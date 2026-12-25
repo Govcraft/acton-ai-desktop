@@ -1,0 +1,283 @@
+//! How one turn is drawn.
+//!
+//! A turn is a record, not a pair of speech bubbles: a numbered header on a
+//! hairline, what the person asked, the answer, and a receipt between two
+//! dashed rules that says what the turn took. A note about the turn in
+//! flight sits in the margin beside it.
+//!
+//! Everything here is a function of a [`Turn`] and the palette, so a turn
+//! looks the same wherever it is drawn.
+
+use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div, px};
+
+use super::format;
+use super::turns::{Answer, Turn};
+use crate::chat::{Ending, EntryId, LiveView, Row, Step};
+use crate::theme::{Palette, Type, Typeset as _, size, space};
+
+/// Whether a window this wide has room for the margin column. In a narrow
+/// window the column would squeeze the answer, and the row under the input
+/// box already names the step and its time.
+pub fn has_margin(window: Pixels) -> bool {
+    window >= size::MARGIN_FROM
+}
+
+/// One turn of the conversation, with the margin column beside it when
+/// `with_margin` is set.
+pub fn turn(turn: &Turn, with_margin: bool, palette: Palette) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_start()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(space::S4)
+                .child(header(turn.number, palette))
+                .children(turn.question.as_ref().map(|row| question(row, palette)))
+                .children(answer(&turn.answer, palette))
+                .children(receipt(&turn.answer, palette)),
+        )
+        .children(with_margin.then(|| margin(&turn.answer, palette)))
+        .into_any_element()
+}
+
+/// `TURN 14`, then a hairline to the edge of the column.
+fn header(number: usize, palette: Palette) -> Div {
+    h_flex()
+        .gap(space::S4)
+        .items_center()
+        .child(
+            div()
+                .typeset(Type::LABEL)
+                .text_color(palette.ink)
+                .child(format!("TURN {number}")),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(palette.line))
+}
+
+/// What the person asked, behind the prompt mark.
+fn question(row: &Row, palette: Palette) -> Div {
+    h_flex()
+        .items_start()
+        .typeset(Type::PROMPT)
+        .child(
+            div()
+                .w(size::INDENT)
+                .flex_none()
+                .text_color(palette.ink)
+                .child("›"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(SharedString::from(row.text.clone())),
+        )
+}
+
+/// The answer as formatted text, or what is known while there is none yet.
+fn answer(answer: &Answer, palette: Palette) -> Option<Div> {
+    let body = match answer {
+        Answer::Missing => return None,
+        Answer::Live(live) if live.text.is_empty() => div()
+            .text_color(palette.mute)
+            .child(format!("{}…", live.step.label())),
+        Answer::Live(live) => div().child(markdown(&live.id, &live.text, true, palette)),
+        Answer::Settled(row) if row.text.is_empty() => return None,
+        Answer::Settled(row) => div().child(markdown(&row.id, &row.text, false, palette)),
+    };
+    Some(body.pl(size::INDENT).typeset(Type::BODY))
+}
+
+/// An answer as formatted text.
+///
+/// The row's id names the text view, so the view an answer streamed into is
+/// the one that shows it once it has finished: nothing is drawn twice and
+/// nothing that was shown changes.
+fn markdown(
+    id: &EntryId,
+    text: &std::sync::Arc<str>,
+    streaming: bool,
+    palette: Palette,
+) -> TextView {
+    self::text(id.to_string(), text.clone(), streaming, palette)
+}
+
+/// Formatted text that can be selected and copied.
+fn text(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    streaming: bool,
+    palette: Palette,
+) -> TextView {
+    let inline_code = HighlightStyle {
+        color: Some(palette.ink),
+        background_color: Some(gpui_kit::transparent_black()),
+        ..HighlightStyle::default()
+    };
+    TextView::markdown(id.into(), text.into())
+        .style(TextViewStyle::default().inline_code(inline_code))
+        .selectable(true)
+        .stream_fade(streaming)
+}
+
+/// A square that says how something ended: filled when it ran to its end,
+/// outlined when it did not. The shape carries the meaning, not only the
+/// color.
+fn mark(color: Hsla, filled: bool) -> Div {
+    let mark = div().size(size::MARK).flex_none();
+    if filled {
+        mark.bg(color)
+    } else {
+        mark.border_1().border_color(color)
+    }
+}
+
+/// What a finished turn took, as one line of Markdown. Code spans are drawn
+/// in the ink color, which is how the record's id stands out.
+fn receipt_line(row: &Row) -> Option<String> {
+    match (&row.ending, &row.receipt) {
+        (Ending::Complete, Some(receipt)) => Some(format!(
+            "{} · turn `{}`",
+            format::receipt(receipt),
+            format::id_tail(&receipt.turn)
+        )),
+        (Ending::Complete, None) => None,
+        (Ending::Stopped, _) => Some("stopped by you · what had arrived is kept".to_owned()),
+        (Ending::Failed(reason), _) => Some(format!("failed · {}", format::plain(reason))),
+    }
+}
+
+/// What a finished turn took, between two dashed rules. The line is a text
+/// view, so it can be selected and copied like the answer above it.
+fn receipt(answer: &Answer, palette: Palette) -> Option<Div> {
+    let Answer::Settled(row) = answer else {
+        return None;
+    };
+    let line = receipt_line(row)?;
+    let (mark, color) = match row.ending {
+        Ending::Complete => (mark(palette.ok, true), palette.mute),
+        Ending::Stopped => (mark(palette.warn, false), palette.mute),
+        Ending::Failed(_) => (mark(palette.bad, false), palette.bad),
+    };
+    Some(
+        h_flex()
+            .ml(size::INDENT)
+            .py(space::S3)
+            .gap(space::S3)
+            .items_center()
+            .border_t_1()
+            .border_b_1()
+            .border_dashed()
+            .border_color(palette.bar)
+            .typeset(Type::META)
+            .text_color(color)
+            .child(mark)
+            .child(div().flex_1().min_w_0().child(text(
+                format!("receipt-{}", row.id),
+                line,
+                false,
+                palette,
+            ))),
+    )
+}
+
+/// The margin beside a turn. While the turn is in flight it names the step,
+/// how long it has run and how to stop it, so working never looks like stuck.
+fn margin(answer: &Answer, palette: Palette) -> Div {
+    let column = v_flex()
+        .w(size::MARGIN)
+        .flex_none()
+        .pl(space::S6)
+        .pt(space::S7)
+        .gap(space::S2);
+    match answer {
+        Answer::Live(live) => column.children(note(live, palette)),
+        Answer::Settled(_) | Answer::Missing => column,
+    }
+}
+
+fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
+    let (color, advice) = match live.step {
+        Step::Stopping => (palette.warn, "Waiting for the engine to confirm."),
+        Step::Sending | Step::Thinking | Step::Answering => (palette.ink, "Esc stops the turn."),
+    };
+    [
+        div().typeset(Type::LABEL).text_color(color).child(format!(
+            "{} · {}",
+            live.step.label().to_uppercase(),
+            format::clock(live.elapsed)
+        )),
+        div().typeset(Type::SMALL).child(advice),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::chat::{Receipt, Role};
+
+    fn answer(ending: Ending, receipt: Option<Receipt>) -> Row {
+        Row {
+            ending,
+            receipt,
+            ..Row::complete(Role::Assistant, "An answer.")
+        }
+    }
+
+    #[test]
+    fn a_finished_turn_shows_what_it_took_and_its_record() {
+        let row = answer(
+            Ending::Complete,
+            Some(Receipt {
+                elapsed: Duration::from_secs(38),
+                input_tokens: 14_210,
+                output_tokens: 1_932,
+                turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+            }),
+        );
+
+        assert_eq!(
+            receipt_line(&row).as_deref(),
+            Some("38s · 14,210 in, 1,932 out · turn `…4sn02q`")
+        );
+    }
+
+    #[test]
+    fn an_answer_restored_without_a_receipt_shows_none() {
+        assert_eq!(receipt_line(&answer(Ending::Complete, None)), None);
+    }
+
+    #[test]
+    fn a_stopped_turn_says_who_stopped_it() {
+        let line = receipt_line(&answer(Ending::Stopped, None));
+
+        assert_eq!(
+            line.as_deref(),
+            Some("stopped by you · what had arrived is kept")
+        );
+    }
+
+    #[test]
+    fn a_failure_is_shown_as_it_was_reported() {
+        let row = answer(Ending::Failed(Arc::from("no route to `host`")), None);
+
+        assert_eq!(
+            receipt_line(&row).as_deref(),
+            Some("failed · no route to \\`host\\`")
+        );
+    }
+
+    #[test]
+    fn only_a_wide_window_has_the_margin_column() {
+        assert!(has_margin(px(1200.0)));
+        assert!(!has_margin(px(960.0)));
+    }
+}

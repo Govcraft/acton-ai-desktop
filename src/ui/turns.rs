@@ -1,0 +1,342 @@
+//! The conversation grouped the way the window shows it: by turn.
+//!
+//! The session publishes a flat list of rows. On screen, a question and its
+//! answer are one numbered turn. This grouping is a pure function of the
+//! published view, so the window holds no conversation state of its own.
+
+use crate::chat::{ChatView, LiveView, Role, Row};
+
+/// The answer half of a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Arriving now.
+    Live(LiveView),
+    /// Finished, stopped or failed.
+    Settled(Row),
+    /// Nothing yet, and nothing on its way.
+    Missing,
+}
+
+/// One question and what came of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    /// Counted from 1, in the order asked.
+    pub number: usize,
+    /// What the person asked. An answer with no question before it, which a
+    /// restored conversation can start with, has none.
+    pub question: Option<Row>,
+    /// The answer.
+    pub answer: Answer,
+}
+
+impl Turn {
+    fn asked(number: usize, question: Row) -> Self {
+        Self {
+            number,
+            question: Some(question),
+            answer: Answer::Missing,
+        }
+    }
+
+    fn unasked(number: usize, answer: Row) -> Self {
+        Self {
+            number,
+            question: None,
+            answer: Answer::Settled(answer),
+        }
+    }
+
+    /// Whether this turn's answer is arriving now.
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        matches!(self.answer, Answer::Live(_))
+    }
+}
+
+impl Turn {
+    /// What is happening in this turn, for the status row.
+    #[must_use]
+    pub fn status(&self) -> String {
+        match &self.answer {
+            Answer::Live(live) => format!(
+                "{} · {} · Esc stops",
+                live.step.label(),
+                super::format::clock(live.elapsed)
+            ),
+            Answer::Settled(_) | Answer::Missing => idle_hint(),
+        }
+    }
+
+    /// What decides how tall the turn is drawn: how its answer stands and
+    /// how much text it has.
+    fn shape(&self) -> (u8, usize) {
+        match &self.answer {
+            Answer::Missing => (0, 0),
+            Answer::Live(live) => (1, live.text.len()),
+            Answer::Settled(row) => (2, row.text.len()),
+        }
+    }
+}
+
+/// What the status row says when nothing is running.
+#[must_use]
+pub fn idle_hint() -> String {
+    "Enter sends · Shift Enter for a new line".to_owned()
+}
+
+/// How the list of turns changed between two published views, in the terms
+/// the transcript's scroller needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Turns were added at the end, an existing one changed height, both,
+    /// or neither.
+    Grew {
+        /// How many turns were added.
+        added: usize,
+        /// The turn that was last before, if its height may have changed.
+        resized: Option<usize>,
+    },
+    /// The list is a different one. It has `count` turns.
+    Replaced {
+        /// How many turns there are now.
+        count: usize,
+    },
+}
+
+impl Change {
+    /// Compares the turns shown with the turns to show.
+    #[must_use]
+    pub fn between(shown: &[Turn], next: &[Turn]) -> Self {
+        if next.len() < shown.len() {
+            return Self::Replaced { count: next.len() };
+        }
+        // Only the last turn shown can still change: every turn before it
+        // has ended.
+        let resized = shown
+            .len()
+            .checked_sub(1)
+            .filter(|last| shown[*last].shape() != next[*last].shape());
+        Self::Grew {
+            added: next.len() - shown.len(),
+            resized,
+        }
+    }
+}
+
+/// Groups the rows of a conversation into turns.
+#[must_use]
+pub fn turns(view: &ChatView) -> Vec<Turn> {
+    let mut turns = view.settled.iter().fold(Vec::new(), |mut turns, row| {
+        let number = turns.len() + 1;
+        match (row.role, turns.last_mut()) {
+            (Role::User, _) => turns.push(Turn::asked(number, row.clone())),
+            (Role::Assistant, Some(Turn { answer, .. })) if *answer == Answer::Missing => {
+                *answer = Answer::Settled(row.clone());
+            }
+            (Role::Assistant, _) => turns.push(Turn::unasked(number, row.clone())),
+        }
+        turns
+    });
+    if let Some(live) = &view.live {
+        match turns.last_mut() {
+            Some(Turn { answer, .. }) if *answer == Answer::Missing => {
+                *answer = Answer::Live(live.clone());
+            }
+            _ => turns.push(Turn {
+                number: turns.len() + 1,
+                question: None,
+                answer: Answer::Live(live.clone()),
+            }),
+        }
+    }
+    turns
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::chat::{EntryId, Step};
+
+    fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
+        ChatView {
+            settled: rows
+                .iter()
+                .map(|(role, text)| Row::complete(*role, text))
+                .collect(),
+            live: live.map(|text| LiveView {
+                id: EntryId::new(),
+                text: Arc::from(text),
+                step: Step::Answering,
+                elapsed: Duration::from_secs(1),
+            }),
+        }
+    }
+
+    fn question(turn: &Turn) -> Option<&str> {
+        turn.question.as_ref().map(|row| row.text.as_ref())
+    }
+
+    #[test]
+    fn a_new_question_adds_a_turn() {
+        let shown = turns(&view(
+            &[(Role::User, "one"), (Role::Assistant, "first")],
+            None,
+        ));
+        let next = turns(&view(
+            &[
+                (Role::User, "one"),
+                (Role::Assistant, "first"),
+                (Role::User, "two"),
+            ],
+            Some(""),
+        ));
+
+        assert_eq!(
+            Change::between(&shown, &next),
+            Change::Grew {
+                added: 1,
+                resized: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_growing_answer_resizes_only_its_own_turn() {
+        let shown = turns(&view(&[(Role::User, "one")], Some("fir")));
+        let next = turns(&view(&[(Role::User, "one")], Some("first")));
+
+        assert_eq!(
+            Change::between(&shown, &next),
+            Change::Grew {
+                added: 0,
+                resized: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_tick_of_the_clock_resizes_nothing() {
+        let shown = turns(&view(&[(Role::User, "one")], Some("first")));
+        let mut later = view(&[(Role::User, "one")], Some("first"));
+        if let Some(live) = later.live.as_mut() {
+            live.elapsed = Duration::from_secs(9);
+        }
+
+        assert_eq!(
+            Change::between(&shown, &turns(&later)),
+            Change::Grew {
+                added: 0,
+                resized: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_finished_answer_resizes_its_turn_for_the_receipt() {
+        let shown = turns(&view(&[(Role::User, "one")], Some("first")));
+        let next = turns(&view(
+            &[(Role::User, "one"), (Role::Assistant, "first")],
+            None,
+        ));
+
+        assert_eq!(
+            Change::between(&shown, &next),
+            Change::Grew {
+                added: 0,
+                resized: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_shorter_list_is_a_different_conversation() {
+        let shown = turns(&view(&[(Role::User, "one"), (Role::User, "two")], None));
+
+        assert_eq!(Change::between(&shown, &[]), Change::Replaced { count: 0 });
+    }
+
+    #[test]
+    fn the_status_row_names_the_step_and_the_time() {
+        let turns = turns(&view(&[(Role::User, "one")], Some("fir")));
+
+        assert_eq!(turns[0].status(), "Writing the answer · 0:01 · Esc stops");
+    }
+
+    #[test]
+    fn an_empty_conversation_has_no_turns() {
+        assert!(turns(&ChatView::default()).is_empty());
+    }
+
+    #[test]
+    fn a_question_and_its_answer_are_one_turn() {
+        let turns = turns(&view(
+            &[
+                (Role::User, "one"),
+                (Role::Assistant, "first"),
+                (Role::User, "two"),
+                (Role::Assistant, "second"),
+            ],
+            None,
+        ));
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(question(&turns[0]), Some("one"));
+        assert_eq!(turns[1].number, 2);
+        assert!(matches!(&turns[1].answer, Answer::Settled(row) if row.text.as_ref() == "second"));
+    }
+
+    #[test]
+    fn the_answer_in_flight_belongs_to_the_last_question() {
+        let turns = turns(&view(
+            &[
+                (Role::User, "one"),
+                (Role::Assistant, "first"),
+                (Role::User, "two"),
+            ],
+            Some("sec"),
+        ));
+
+        assert_eq!(turns.len(), 2);
+        assert!(!turns[0].is_live());
+        assert!(turns[1].is_live());
+        assert_eq!(question(&turns[1]), Some("two"));
+    }
+
+    #[test]
+    fn a_question_with_no_answer_yet_is_still_a_turn() {
+        let turns = turns(&view(&[(Role::User, "one")], None));
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].answer, Answer::Missing);
+    }
+
+    #[test]
+    fn an_answer_with_no_question_gets_its_own_turn() {
+        let turns = turns(&view(
+            &[(Role::Assistant, "hello"), (Role::User, "one")],
+            None,
+        ));
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(question(&turns[0]), None);
+        assert_eq!(question(&turns[1]), Some("one"));
+    }
+
+    #[test]
+    fn two_answers_in_a_row_are_two_turns() {
+        let turns = turns(&view(
+            &[
+                (Role::User, "one"),
+                (Role::Assistant, "first"),
+                (Role::Assistant, "again"),
+            ],
+            None,
+        ));
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(question(&turns[1]), None);
+    }
+}

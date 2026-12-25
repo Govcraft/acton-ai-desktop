@@ -1,0 +1,21 @@
+//! Acton AI for the desktop: the `acton-ai` engine behind a GPUI window.
+//!
+//! The crate has two halves and one bridge between them.
+//!
+//! - Behind the window, [`engine`] starts the `acton-ai` engine and the app's
+//!   own actors. One [`chat::session`] actor owns each conversation and is the
+//!   only thing that changes it. What it decides is written as a pure state
+//!   machine in [`chat::state`].
+//! - In front, [`ui`] draws exactly what the session publishes and sends back
+//!   what the person does.
+//! - [`bridge`] is the only connection between the two.
+//!
+//! `ARCHITECTURE.md` in the repository has the actor tree and follows one
+//! streamed turn from the key press to the receipt.
+
+pub mod bridge;
+pub mod chat;
+pub mod engine;
+pub mod scripted;
+pub mod theme;
+pub mod ui;

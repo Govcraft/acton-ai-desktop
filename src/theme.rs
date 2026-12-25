@@ -1,0 +1,410 @@
+//! Every color, type size and distance the window uses.
+//!
+//! This is the one place the look lives. The values are the shared Acton AI
+//! brand tokens ("Record with receipts", `tokens.json`), which
+//! the terminal chat and the website use too. When the tokens change, this
+//! file changes and nothing else does.
+//!
+//! The window never names a color or a size itself. It asks for a role: the
+//! ground of the conversation, quiet text, the receipt's type.
+
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
+use gpui_kit::{App, FontWeight, Hsla, Pixels, SharedString, Styled, WindowAppearance, px, rgb};
+
+/// The family for text a person or the model wrote.
+pub const SANS: &str = "IBM Plex Sans";
+
+/// The family for anything the machine wrote: receipts, ids, the status row.
+pub const MONO: &str = "IBM Plex Mono";
+
+/// The fonts shipped inside the app, under the SIL Open Font License 1.1
+/// (`assets/fonts/OFL.txt`).
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-Bold.ttf"),
+];
+
+/// One color for each role, as `0xRRGGBB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Swatch {
+    bg: u32,
+    side: u32,
+    surf: u32,
+    inset: u32,
+    line: u32,
+    bar: u32,
+    text: u32,
+    mute: u32,
+    brand: u32,
+    fill: u32,
+    onfill: u32,
+    ink: u32,
+    ok: u32,
+    bad: u32,
+    warn: u32,
+    select: u32,
+}
+
+const DARK: Swatch = Swatch {
+    bg: 0x14_13_18,
+    side: 0x0F_0E_13,
+    surf: 0x1C_1B_22,
+    inset: 0x0F_0E_13,
+    line: 0x30_2E_3A,
+    bar: 0x3A_38_46,
+    text: 0xEC_EB_F2,
+    mute: 0xA3_A0_B2,
+    brand: 0x87_5F_FF,
+    fill: 0x6D_45_E8,
+    onfill: 0xFF_FF_FF,
+    ink: 0xB3_A0_FF,
+    ok: 0x5F_D0_8A,
+    bad: 0xFF_80_78,
+    warn: 0xE5_B8_4B,
+    select: 0x2E_25_59,
+};
+
+const LIGHT: Swatch = Swatch {
+    bg: 0xFA_FA_FB,
+    side: 0xF1_F1_F4,
+    surf: 0xFF_FF_FF,
+    inset: 0xF1_F1_F4,
+    line: 0xD9_D9_E1,
+    bar: 0xD2_D2_DC,
+    text: 0x17_16_1C,
+    mute: 0x5D_5B_6B,
+    brand: 0x87_5F_FF,
+    fill: 0x6D_45_E8,
+    onfill: 0xFF_FF_FF,
+    ink: 0x5B_34_D6,
+    ok: 0x15_7A_45,
+    bad: 0xB8_32_2A,
+    warn: 0x8A_5A_00,
+    select: 0xF0_EC_FF,
+};
+
+/// The colors of the window, by role.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// Ground of the conversation.
+    pub bg: Hsla,
+    /// Sidebar and title bar.
+    pub side: Hsla,
+    /// Cards, buttons, the input box.
+    pub surf: Hsla,
+    /// Hairlines and borders.
+    pub line: Hsla,
+    /// A stronger border, and the receipt's dashed rule.
+    pub bar: Hsla,
+    /// Text.
+    pub text: Hsla,
+    /// Quiet text: labels, times, counts.
+    pub mute: Hsla,
+    /// The wordmark and marks. Never small text.
+    pub brand: Hsla,
+    /// Violet as text: turn numbers, links, inline code.
+    pub ink: Hsla,
+    /// Passed, allowed.
+    pub ok: Hsla,
+    /// Failed.
+    pub bad: Hsla,
+    /// Needs the person, or was cut short.
+    pub warn: Hsla,
+}
+
+impl From<Swatch> for Palette {
+    fn from(swatch: Swatch) -> Self {
+        let color = |hex: u32| Hsla::from(rgb(hex));
+        Self {
+            bg: color(swatch.bg),
+            side: color(swatch.side),
+            surf: color(swatch.surf),
+            line: color(swatch.line),
+            bar: color(swatch.bar),
+            text: color(swatch.text),
+            mute: color(swatch.mute),
+            brand: color(swatch.brand),
+            ink: color(swatch.ink),
+            ok: color(swatch.ok),
+            bad: color(swatch.bad),
+            warn: color(swatch.warn),
+        }
+    }
+}
+
+/// The palette for the appearance the app is showing.
+#[must_use]
+pub fn palette(cx: &App) -> Palette {
+    if cx.theme().is_dark() {
+        DARK.into()
+    } else {
+        LIGHT.into()
+    }
+}
+
+/// A step of the type scale: which family, how large, how heavy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Type {
+    family: &'static str,
+    size: f32,
+    weight: FontWeight,
+    line_height: f32,
+}
+
+impl Type {
+    /// Section labels and key caps.
+    pub const LABEL: Self = Self::mono(11.0, FontWeight::SEMIBOLD, 16.0);
+    /// The receipt, the status row, counts.
+    pub const META: Self = Self::mono(12.0, FontWeight::NORMAL, 18.0);
+    /// Margin notes.
+    pub const SMALL: Self = Self::sans(12.5, FontWeight::NORMAL, 19.0);
+    /// Buttons, lists, the sidebar.
+    pub const UI: Self = Self::sans(13.5, FontWeight::NORMAL, 20.0);
+    /// A name in a list.
+    pub const UI_STRONG: Self = Self::sans(13.5, FontWeight::MEDIUM, 20.0);
+    /// Answers.
+    pub const BODY: Self = Self::sans(14.5, FontWeight::NORMAL, 22.5);
+    /// What the person asked.
+    pub const PROMPT: Self = Self::sans(15.0, FontWeight::SEMIBOLD, 23.0);
+    /// The name of the chat.
+    pub const HEADING: Self = Self::sans(15.0, FontWeight::SEMIBOLD, 22.0);
+
+    const fn sans(size: f32, weight: FontWeight, line_height: f32) -> Self {
+        Self {
+            family: SANS,
+            size,
+            weight,
+            line_height,
+        }
+    }
+
+    const fn mono(size: f32, weight: FontWeight, line_height: f32) -> Self {
+        Self {
+            family: MONO,
+            size,
+            weight,
+            line_height,
+        }
+    }
+}
+
+/// Sets an element's text in a step of the type scale.
+pub trait Typeset: Styled + Sized {
+    /// Family, size, weight and line height in one call.
+    #[must_use]
+    fn typeset(self, step: Type) -> Self {
+        self.font_family(step.family)
+            .text_size(px(step.size))
+            .font_weight(step.weight)
+            .line_height(px(step.line_height))
+    }
+}
+
+impl<E: Styled + Sized> Typeset for E {}
+
+/// Distances, from the tokens' spacing scale.
+pub mod space {
+    use super::{Pixels, px};
+
+    /// 2 px.
+    pub const S1: Pixels = px(2.0);
+    /// 4 px.
+    pub const S2: Pixels = px(4.0);
+    /// 8 px.
+    pub const S3: Pixels = px(8.0);
+    /// 12 px.
+    pub const S4: Pixels = px(12.0);
+    /// 16 px.
+    pub const S5: Pixels = px(16.0);
+    /// 24 px.
+    pub const S6: Pixels = px(24.0);
+    /// 36 px.
+    pub const S7: Pixels = px(36.0);
+}
+
+/// Fixed sizes of the window's parts.
+pub mod size {
+    use super::{Pixels, px};
+
+    /// The sidebar of chats.
+    pub const SIDEBAR: Pixels = px(244.0);
+    /// The margin column for notes beside a turn.
+    pub const MARGIN: Pixels = px(236.0);
+    /// Corners.
+    pub const RADIUS: Pixels = px(3.0);
+    /// A status mark: filled when it passed, outlined when it did not.
+    pub const MARK: Pixels = px(10.0);
+    /// The narrowest window that still shows the margin column.
+    pub const MARGIN_FROM: Pixels = px(1120.0);
+    /// One square of the wordmark in the title bar.
+    pub const WORDMARK_SQUARE: Pixels = px(4.0);
+    /// One square of the wordmark on the start screen.
+    pub const WORDMARK_SQUARE_LARGE: Pixels = px(9.0);
+    /// How far an answer sits in from its question's mark.
+    pub const INDENT: Pixels = px(22.0);
+}
+
+fn css(hex: u32) -> SharedString {
+    format!("#{hex:06X}").into()
+}
+
+/// The component library's theme for one appearance, filled from the roles.
+fn config(mode: ThemeMode, swatch: Swatch) -> ThemeConfig {
+    let mut config = ThemeConfig::default();
+    config.name = if mode.is_dark() {
+        "Acton AI Dark".into()
+    } else {
+        "Acton AI Light".into()
+    };
+    config.mode = mode;
+    config.font_family = Some(SANS.into());
+    config.mono_font_family = Some(MONO.into());
+    config.mono_font_size = Some(12.5);
+    config.radius = Some(3);
+    config.radius_lg = Some(3);
+    config.shadow = Some(false);
+
+    let colors = &mut config.colors;
+    colors.background = Some(css(swatch.bg));
+    colors.foreground = Some(css(swatch.text));
+    colors.border = Some(css(swatch.line));
+    colors.input = Some(css(swatch.line));
+    colors.muted = Some(css(swatch.inset));
+    colors.muted_foreground = Some(css(swatch.mute));
+    colors.accent = Some(css(swatch.surf));
+    colors.accent_foreground = Some(css(swatch.text));
+    colors.primary = Some(css(swatch.fill));
+    colors.primary_hover = Some(css(swatch.brand));
+    colors.primary_active = Some(css(swatch.fill));
+    colors.primary_foreground = Some(css(swatch.onfill));
+    colors.secondary = Some(css(swatch.surf));
+    colors.secondary_hover = Some(css(swatch.line));
+    colors.secondary_active = Some(css(swatch.bar));
+    colors.secondary_foreground = Some(css(swatch.text));
+    colors.popover = Some(css(swatch.surf));
+    colors.popover_foreground = Some(css(swatch.text));
+    colors.ring = Some(css(swatch.brand));
+    colors.caret = Some(css(swatch.brand));
+    colors.selection = Some(css(swatch.select));
+    colors.link = Some(css(swatch.ink));
+    colors.link_hover = Some(css(swatch.ink));
+    colors.link_active = Some(css(swatch.ink));
+    colors.title_bar = Some(css(swatch.side));
+    colors.title_bar_border = Some(css(swatch.line));
+    colors.sidebar = Some(css(swatch.side));
+    colors.sidebar_border = Some(css(swatch.line));
+    colors.sidebar_foreground = Some(css(swatch.text));
+    colors.table_head = Some(css(swatch.inset));
+    colors.table_head_foreground = Some(css(swatch.mute));
+    colors.scrollbar_thumb = Some(css(swatch.bar));
+    colors.scrollbar_thumb_hover = Some(css(swatch.mute));
+    colors.success = Some(css(swatch.ok));
+    colors.danger = Some(css(swatch.bad));
+    colors.warning = Some(css(swatch.warn));
+    config
+}
+
+/// Loads the fonts and gives the component library the brand's look.
+///
+/// Call it once, after the component library is initialised. The app starts
+/// in the appearance the desktop asks for.
+pub fn install(cx: &mut App) {
+    let fonts = FONTS.iter().copied().map(Cow::Borrowed).collect();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(%error, "could not load the built-in fonts");
+    }
+
+    let dark = Rc::new(config(ThemeMode::Dark, DARK));
+    let light = Rc::new(config(ThemeMode::Light, LIGHT));
+    Theme::update(cx, |theme| {
+        theme.dark_theme = dark;
+        theme.light_theme = light;
+    });
+    let mode = match cx.window_appearance() {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+    };
+    Theme::change(mode, None, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG relative luminance of an `0xRRGGBB` color.
+    fn luminance(hex: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = f64::from((hex >> shift) & 0xFF) / 255.0;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(one: u32, other: u32) -> f64 {
+        let (one, other) = (luminance(one), luminance(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn every_text_color_can_be_read_on_every_ground() {
+        for swatch in [DARK, LIGHT] {
+            let grounds = [swatch.bg, swatch.side, swatch.surf, swatch.inset];
+            let texts = [
+                swatch.text,
+                swatch.mute,
+                swatch.ink,
+                swatch.ok,
+                swatch.bad,
+                swatch.warn,
+            ];
+            for ground in grounds {
+                for text in texts {
+                    let ratio = contrast(text, ground);
+                    assert!(
+                        ratio >= 4.5,
+                        "{text:06X} on {ground:06X} is only {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_text_can_be_read() {
+        for swatch in [DARK, LIGHT] {
+            for text in [swatch.text, swatch.mute, swatch.ink] {
+                let ratio = contrast(text, swatch.select);
+                assert!(
+                    ratio >= 4.5,
+                    "{text:06X} on the selection is only {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_primary_button_can_be_read() {
+        for swatch in [DARK, LIGHT] {
+            assert!(contrast(swatch.onfill, swatch.fill) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn a_color_is_written_as_six_hex_digits() {
+        assert_eq!(css(0x0F_0E_13).as_ref(), "#0F0E13");
+    }
+}

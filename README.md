@@ -1,0 +1,47 @@
+# Acton AI Desktop
+
+A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
+
+**Status: a first working slice.** One chat, streamed answers, a receipt under each finished turn, stop, and a clean close. The model is scripted, so the app runs with no model server, no key and no network. Tool calls, approvals, recorded runs and test cases come next.
+
+![Four turns in the chat window: each has a numbered header, the question, the answer and a receipt line. The last turn was stopped and says so.](docs/screenshots/turns.png)
+
+## Run it
+
+```bash
+cargo run
+```
+
+Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight. The scripted model has four answers and repeats them.
+
+On Linux the engine writes its log to the journal under the app's name.
+
+Linux needs the usual GPUI build packages (Wayland, X11, xkbcommon, fontconfig, Vulkan). macOS and Windows are supported by GPUI and have not been tried with this app yet.
+
+## How it is built
+
+[ARCHITECTURE.md](ARCHITECTURE.md) has the actor tree, follows one streamed turn from the key press to the receipt, and lists where each feature of acton-reactive is used.
+
+In short: one session actor owns each conversation, and what it decides is a pure state machine. The window draws what the session publishes and sends back what the person does. One bridge joins the two.
+
+## Check it
+
+```bash
+cargo nextest run
+```
+
+```bash
+cargo clippy --all-targets -- -D warnings
+```
+
+```bash
+cargo deny check licenses sources
+```
+
+## License
+
+Acton AI Desktop is free software under the GNU General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE).
+
+The app ships the IBM Plex Sans and IBM Plex Mono fonts under the SIL Open Font License 1.1. See [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+
+Every dependency is under a license that can be combined with GPL-3.0-or-later. `deny.toml` lists them and CI checks it.
