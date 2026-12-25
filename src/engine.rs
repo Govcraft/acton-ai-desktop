@@ -4,6 +4,7 @@
 //! here and nothing is decided here.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use anyhow::Context as _;
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::chat::session::{self, Session};
 use crate::scripted::{self, Pace, ScriptedModel};
-use crate::setup::{self, Problem, Setup, Using, Via};
+use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
 
 /// What the model is told about where its answers appear.
 const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
@@ -144,9 +145,14 @@ pub struct Opened {
 ///
 /// # Errors
 ///
-/// Fails if the engine or one of the actors cannot start.
-pub async fn open_scripted(pace: Pace) -> anyhow::Result<Opened> {
-    let (engine, bridge) = Engine::launch(Model::Scripted(pace)).await?;
+/// Returns the [`Problem`] to show when the engine or one of the actors
+/// cannot start.
+pub async fn open_scripted(pace: Pace) -> Result<Opened, Problem> {
+    let (engine, bridge) = Engine::launch(Model::Scripted(pace))
+        .await
+        .map_err(|error| Problem::Engine {
+            reason: format!("{error:#}"),
+        })?;
     Ok(Opened {
         engine,
         bridge,
@@ -181,6 +187,74 @@ pub async fn open(setup: Setup) -> Result<Opened, Problem> {
                 file: source.file,
             },
         },
+    })
+}
+
+/// Which model to start the engine on.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// The model built into the app.
+    Script(Pace),
+    /// The first setup file of these that exists.
+    Files(Vec<Candidate>),
+}
+
+/// What a window opens with: an engine on its way, or the reason there is
+/// none.
+pub enum Opening {
+    /// No model can be started, and why. Nothing is running.
+    Refused(Problem),
+    /// The engine is starting on the workers.
+    Starting(Starting),
+}
+
+/// An engine that is starting.
+pub struct Starting {
+    /// The setup file it starts from. `None` for the scripted model.
+    pub source: Option<PathBuf>,
+    /// The engine, when it has started.
+    pub engine: Pending,
+    /// The workers it runs on.
+    pub workers: tokio::runtime::Handle,
+}
+
+/// An engine on its way.
+pub struct Pending(tokio::task::JoinHandle<Result<Opened, Problem>>);
+
+impl Pending {
+    /// Waits for the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Problem`] to show when the engine did not start.
+    pub async fn opened(self) -> Result<Opened, Problem> {
+        self.0.await.unwrap_or_else(|error| {
+            Err(Problem::Engine {
+                reason: format!("it stopped while starting: {error}"),
+            })
+        })
+    }
+}
+
+/// Starts the engine on the workers and returns at once.
+///
+/// Reading the setup is quick, so it happens here and a missing or refused
+/// file is known before any window opens. Starting the engine can take a
+/// minute when a server loads its model first, so nothing waits for it: the
+/// window opens with [`Opening::Starting`] and says what it is waiting for.
+#[must_use]
+pub fn begin(source: Source, workers: &tokio::runtime::Handle) -> Opening {
+    let (source, engine) = match source {
+        Source::Script(pace) => (None, workers.spawn(open_scripted(pace))),
+        Source::Files(candidates) => match setup::read(&candidates) {
+            Ok(setup) => (Some(setup.source.file.clone()), workers.spawn(open(setup))),
+            Err(problem) => return Opening::Refused(problem),
+        },
+    };
+    Opening::Starting(Starting {
+        source,
+        engine: Pending(engine),
+        workers: workers.clone(),
     })
 }
 

@@ -292,17 +292,19 @@ impl ChatWindow {
             )
             .child(
                 h_flex()
+                    .min_w_0()
                     .gap(space::S3)
                     .typeset(Type::META)
                     .text_color(palette.mute)
                     .child(
                         div()
+                            .flex_none()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(palette.text)
                             .child(self.folder.clone()),
                     )
                     .child("·")
-                    .child(self.using.clone()),
+                    .child(div().min_w_0().truncate().child(self.using.clone())),
             )
             .child(
                 div()

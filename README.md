@@ -35,7 +35,7 @@ model = "qwen3:8b"
 base_url = "http://127.0.0.1:11434"
 ```
 
-With no file, or one the engine cannot use, the app still opens and says what is wrong and where it looked.
+The window opens at once and says "Loading the model" until the engine has started, which can take a while when a local server loads its model first. With no file, or one the engine cannot use, the app still opens and says what is wrong and where it looked.
 
 To look around with no model at all, use the scripted one. It has four answers and repeats them:
 
