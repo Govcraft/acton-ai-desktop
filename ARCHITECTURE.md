@@ -132,7 +132,9 @@ sequenceDiagram
 
 ## Where the model comes from
 
-`setup` finds the model before anything starts. It looks for the app's own file first and then for the files the `acton-ai` command reads, and it only reads them. From the file it keeps the providers, the default provider and the rules for cutting a long history, and drops every other section: tools, the sandbox and MCP servers wait until the window can ask for approval, and saved sessions, audit records and telemetry belong to the command's own folders.
+`setup` finds the model before anything starts. It looks for the app's own file first and then for the files the `acton-ai` command reads, and it only reads them. From the file it keeps the providers, the default provider, the rules for cutting a long history and the spend cap, and drops every other section: tools, the sandbox and MCP servers wait until the window can ask for approval, and saved sessions, audit records and telemetry belong to the command's own folders.
+
+A spend cap is never dropped. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
 The result is a value, decided once: a setup to start the engine from, or a problem to show. `main` opens the chat window for the first and a window that explains the problem for the second. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
 

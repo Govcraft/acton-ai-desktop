@@ -22,7 +22,7 @@ The app reads the same kind of file as the `acton-ai` command and uses the first
 2. `acton-ai.toml` in the folder the app was started in
 3. the `acton-ai` command's file, `acton-ai/config.toml` in your configuration folder
 
-So if the command is set up, the app works at once, and the app's own file is the way to give it a different model. The app only reads these files, and takes only the providers from them. The row under the input box names the model and the file in use.
+So if the command is set up, the app works at once, and the app's own file is the way to give it a different model. The app only reads these files, and takes the providers and the spend cap from them. A cap in the command's file stays in force. If that cap keeps its spending in a ledger file, the app does not start a model from the command's file, because it would have to write to the command's ledger: give the app a file of its own for that. The row under the input box names the model and the file in use.
 
 A file like this is enough:
 
@@ -32,8 +32,7 @@ default_provider = "local"
 [providers.local]
 type = "ollama"
 model = "qwen3:8b"
-base_url = "http://127.0.0.1:11434/v1"
-context_window_tokens = 32768
+base_url = "http://127.0.0.1:11434"
 ```
 
 With no file, or one the engine cannot use, the app still opens and says what is wrong and where it looked.

@@ -47,9 +47,9 @@ pub enum Model {
 impl Engine {
     /// Starts the engine with one conversation.
     ///
-    /// The engine is given providers and nothing else: no tools, no MCP
-    /// servers and no database, so it leaves the `acton-ai` command's own
-    /// sessions alone.
+    /// The engine is given providers and their spend cap and nothing else:
+    /// no tools, no MCP servers and no database, so it leaves the `acton-ai`
+    /// command's own sessions alone.
     ///
     /// # Errors
     ///
@@ -105,6 +105,12 @@ impl Engine {
         let provider = self.ai.default_provider_name();
         let model = self.ai.provider_model(provider).unwrap_or_default();
         (provider.to_owned(), model.to_owned())
+    }
+
+    /// Whether a spend cap is in force for every request this engine sends.
+    #[must_use]
+    pub fn enforces_spend_cap(&self) -> bool {
+        self.ai.is_budget_enforced()
     }
 
     /// Stops the actors and the engine, in that order, and waits for them.

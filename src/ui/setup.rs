@@ -43,6 +43,27 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
             file(path),
             format::plain(reason)
         ),
+        Problem::CapNeedsLedger {
+            file: path,
+            ledger,
+            own,
+        } => {
+            let own = own.as_deref().map_or_else(
+                || "a file of the app's own".to_owned(),
+                |own| format!("the app's own file, {}", file(own)),
+            );
+            format!(
+                "{} sets a spend cap and keeps the spending in {}, so the cap lasts \
+                 across restarts. That file belongs to the `acton-ai` command, and the app \
+                 does not write to the command's files. Without the ledger the cap would \
+                 start from zero with every window, so the app has not started a model.\n\n\
+                 To use the app, put a setup in {own}. It can name the same providers, \
+                 with a cap and a ledger of its own.\n\n\
+                 To look around without a model, start the app with `--scripted`.",
+                file(path),
+                file(ledger),
+            )
+        }
     }
 }
 
@@ -137,5 +158,22 @@ mod tests {
 
         assert!(text.contains("`~/.config/acton-ai/config.toml`"));
         assert!(text.contains("> default provider \\'x\\' not found"));
+    }
+
+    #[test]
+    fn a_cap_the_app_cannot_keep_says_why_and_what_starts_it() {
+        let problem = Problem::CapNeedsLedger {
+            file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+            ledger: PathBuf::from("spend.db"),
+            own: Some(PathBuf::from(
+                "/home/dana/.config/acton-ai-desktop/config.toml",
+            )),
+        };
+
+        let text = explanation(&problem, Some(Path::new("/home/dana")));
+
+        assert!(text.starts_with("`~/.config/acton-ai/config.toml` sets a spend cap"));
+        assert!(text.contains("`spend.db`"));
+        assert!(text.contains("the app's own file, `~/.config/acton-ai-desktop/config.toml`"));
     }
 }

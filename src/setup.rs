@@ -5,9 +5,9 @@
 //! up the command therefore has a working app at once, and someone who wants
 //! the app on a different model writes the app's own file.
 //!
-//! The app only reads these files. It takes the providers from them and
-//! leaves the rest: until the window can ask for approval, the model is
-//! offered no tools, and nothing is saved.
+//! The app only reads these files. It takes the providers and the spend cap
+//! from them and leaves the rest: until the window can ask for approval, the
+//! model is offered no tools, and nothing is saved.
 
 use std::path::{Path, PathBuf};
 
@@ -26,8 +26,7 @@ pub const EXAMPLE: &str = r#"default_provider = "local"
 [providers.local]
 type = "ollama"
 model = "qwen3:8b"
-base_url = "http://127.0.0.1:11434/v1"
-context_window_tokens = 32768
+base_url = "http://127.0.0.1:11434"
 "#;
 
 /// Whose file a setup was read from.
@@ -82,19 +81,43 @@ pub fn first_existing(
 }
 
 /// Keeps what a chat needs from a setup: the providers, which one is the
-/// default, and how a long history is cut to fit the model.
+/// default, how a long history is cut to fit the model, and the spend cap.
 ///
-/// Everything else is left out on purpose. Tools, the sandbox and MCP servers
-/// wait until the window can ask for approval. Saved sessions, audit records
-/// and telemetry belong to the `acton-ai` command's own folders, which the
-/// app does not write to.
+/// The cap is kept because leaving it out would let someone spend past a
+/// limit they set and never know. Everything else is left out on purpose.
+/// Tools, the sandbox and MCP servers wait until the window can ask for
+/// approval. Saved sessions, audit records and telemetry belong to the
+/// `acton-ai` command's own folders, which the app does not write to.
 #[must_use]
 pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
     ActonAIConfig {
         providers: config.providers,
         default_provider: config.default_provider,
         context: config.context,
+        budget: config.budget,
         ..ActonAIConfig::default()
+    }
+}
+
+/// The ledger file a setup keeps its spending in, if it has a cap that
+/// lasts across restarts.
+fn ledger(config: &ActonAIConfig) -> Option<&Path> {
+    config.budget.as_ref()?.ledger.as_deref()
+}
+
+/// The ledger the app would have to write to but may not.
+///
+/// A cap with a ledger counts spending across restarts by writing each
+/// request to that file. In the app's own setup the ledger is the app's to
+/// write. In the `acton-ai` command's setup it is the command's, and the app
+/// does not write to the command's files. Starting without the ledger would
+/// quietly turn a lasting cap into one that starts from zero with every
+/// window, so such a setup is refused instead.
+#[must_use]
+pub fn foreign_ledger(origin: Origin, config: &ActonAIConfig) -> Option<&Path> {
+    match origin {
+        Origin::Own => None,
+        Origin::Shared => ledger(config),
     }
 }
 
@@ -122,6 +145,17 @@ pub enum Problem {
         /// What is wrong with it, in the engine's words.
         reason: String,
     },
+    /// The `acton-ai` command's file sets a spend cap that is kept in a
+    /// ledger, and the app may not write to the command's ledger.
+    CapNeedsLedger {
+        /// The command's file.
+        file: PathBuf,
+        /// The ledger it names.
+        ledger: PathBuf,
+        /// Where a file of the app's own would go, if the system has a
+        /// place for one.
+        own: Option<PathBuf>,
+    },
 }
 
 impl Problem {
@@ -131,6 +165,7 @@ impl Problem {
         match self {
             Self::NoFile { .. } => "No model is set up yet",
             Self::Unusable { .. } => "The model setup could not be used",
+            Self::CapNeedsLedger { .. } => "The spend cap cannot be kept from here",
         }
     }
 }
@@ -140,7 +175,8 @@ impl Problem {
 /// # Errors
 ///
 /// Returns the [`Problem`] to show when there is no file, the file cannot be
-/// read, or it names no provider.
+/// read, it names no provider, or its spend cap needs a ledger the app may
+/// not write to.
 pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
     let source = first_existing(candidates, Path::exists)
         .cloned()
@@ -159,6 +195,16 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
         .map_err(|error| unusable(error.to_string()))?;
     if config.is_empty() {
         return Err(unusable("it names no provider".to_owned()));
+    }
+    if let Some(ledger) = foreign_ledger(source.origin, &config) {
+        return Err(Problem::CapNeedsLedger {
+            file: source.file.clone(),
+            ledger: ledger.to_owned(),
+            own: candidates
+                .iter()
+                .find(|candidate| candidate.origin == Origin::Own)
+                .map(|candidate| candidate.file.clone()),
+        });
     }
     Ok(Setup { source, config })
 }
@@ -265,6 +311,46 @@ hypervisor = "kvm"
         assert!(chat.mcp_servers.is_empty());
         assert!(chat.sandbox.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    const CAPPED: &str = r#"
+[providers.paid]
+type = "anthropic"
+model = "a-model"
+
+[providers.paid.pricing]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+
+[budget]
+total_usd = 5.0
+"#;
+
+    #[test]
+    fn a_spend_cap_is_never_dropped() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(CAPPED)?;
+        let cap = full.budget.clone();
+        assert!(cap.is_some());
+
+        let chat = chat_only(full);
+
+        assert_eq!(chat.budget, cap);
+        assert!(chat.providers["paid"].pricing.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_commands_own_ledger_is_out_of_reach() -> Result<(), Box<dyn std::error::Error>> {
+        let in_memory = acton_ai::config::from_str(CAPPED)?;
+        let lasting = acton_ai::config::from_str(&format!("{CAPPED}ledger = \"spend.db\"\n"))?;
+
+        assert_eq!(foreign_ledger(Origin::Shared, &in_memory), None);
+        assert_eq!(foreign_ledger(Origin::Own, &lasting), None);
+        assert_eq!(
+            foreign_ledger(Origin::Shared, &lasting),
+            Some(Path::new("spend.db"))
+        );
         Ok(())
     }
 
