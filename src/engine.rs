@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::config::ActonAIConfig;
 use acton_ai::prelude::{ActonAI, ProviderConfig};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
@@ -14,6 +15,7 @@ use anyhow::Context as _;
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::chat::session::{self, Session};
 use crate::scripted::{self, Pace, ScriptedModel};
+use crate::setup::{self, Problem, Setup, Using, Via};
 
 /// What the model is told about where its answers appear.
 const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
@@ -32,26 +34,39 @@ pub struct Engine {
     intents: Intents,
 }
 
+/// Which model the engine answers with.
+#[derive(Clone, Debug)]
+pub enum Model {
+    /// The model built into the app, answering at this pace. It reads no
+    /// file and uses no network.
+    Scripted(Pace),
+    /// The providers of a setup that was read from a file.
+    Configured(Box<ActonAIConfig>),
+}
+
 impl Engine {
-    /// Starts the engine with the scripted model and one conversation.
+    /// Starts the engine with one conversation.
     ///
-    /// Reads no configuration file and opens no database, so it leaves the
-    /// `acton-ai` command's own settings and sessions alone.
+    /// The engine is given providers and their spend cap and nothing else:
+    /// no tools, no MCP servers and no database, so it leaves the `acton-ai`
+    /// command's own sessions alone.
     ///
     /// # Errors
     ///
     /// Fails if the engine or one of the actors cannot start.
-    pub async fn launch(pace: Pace) -> anyhow::Result<(Self, Bridge)> {
-        let ai = ActonAI::builder()
-            .app_name("acton-ai-desktop")
-            .provider_client(
+    pub async fn launch(model: Model) -> anyhow::Result<(Self, Bridge)> {
+        let builder = ActonAI::builder().app_name(setup::APP);
+        let builder = match model {
+            Model::Scripted(pace) => builder.provider_client(
                 scripted::PROVIDER,
                 ProviderConfig::custom(scripted::MODEL),
                 Arc::new(ScriptedModel::new(pace)),
-            )
-            .launch()
-            .await
-            .context("the engine did not start")?;
+            ),
+            Model::Configured(config) => builder
+                .apply_config(*config)
+                .context("the setup could not be applied")?,
+        };
+        let ai = builder.launch().await.context("the engine did not start")?;
 
         let conversation = ai.conversation().system(SYSTEM_PROMPT).build().await;
         let (bridge, inlet, publish) = bridge::open();
@@ -84,6 +99,20 @@ impl Engine {
         Ok((Self { ai, intents }, bridge))
     }
 
+    /// The provider that answers and the model it serves.
+    #[must_use]
+    pub fn answering(&self) -> (String, String) {
+        let provider = self.ai.default_provider_name();
+        let model = self.ai.provider_model(provider).unwrap_or_default();
+        (provider.to_owned(), model.to_owned())
+    }
+
+    /// Whether a spend cap is in force for every request this engine sends.
+    #[must_use]
+    pub fn enforces_spend_cap(&self) -> bool {
+        self.ai.is_budget_enforced()
+    }
+
     /// Stops the actors and the engine, in that order, and waits for them.
     ///
     /// # Errors
@@ -98,6 +127,61 @@ impl Engine {
             .await
             .context("the engine did not stop cleanly")
     }
+}
+
+/// A running engine with its window's end of the bridge.
+#[derive(Debug)]
+pub struct Opened {
+    /// Everything behind the window.
+    pub engine: Engine,
+    /// The window's connection to it.
+    pub bridge: Bridge,
+    /// What answers, for showing.
+    pub using: Using,
+}
+
+/// Starts the engine on the scripted model.
+///
+/// # Errors
+///
+/// Fails if the engine or one of the actors cannot start.
+pub async fn open_scripted(pace: Pace) -> anyhow::Result<Opened> {
+    let (engine, bridge) = Engine::launch(Model::Scripted(pace)).await?;
+    Ok(Opened {
+        engine,
+        bridge,
+        using: Using {
+            model: scripted::MODEL.to_owned(),
+            via: Via::Script,
+        },
+    })
+}
+
+/// Starts the engine on the model of a setup.
+///
+/// # Errors
+///
+/// Returns the [`Problem`] to show when the engine does not accept the setup.
+pub async fn open(setup: Setup) -> Result<Opened, Problem> {
+    let Setup { source, config } = setup;
+    let (engine, bridge) = Engine::launch(Model::Configured(Box::new(config)))
+        .await
+        .map_err(|error| Problem::Unusable {
+            file: source.file.clone(),
+            reason: format!("{error:#}"),
+        })?;
+    let (name, model) = engine.answering();
+    Ok(Opened {
+        engine,
+        bridge,
+        using: Using {
+            model,
+            via: Via::Provider {
+                name,
+                file: source.file,
+            },
+        },
+    })
 }
 
 /// How long the actors get to stop before the app quits without them.

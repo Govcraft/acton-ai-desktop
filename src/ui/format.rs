@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::chat::Receipt;
+use crate::setup::{Using, Via};
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
@@ -105,6 +106,30 @@ pub fn folder(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
+/// What answers, in one line: the model, then where it is from.
+pub fn using(using: &Using, home: Option<&Path>) -> String {
+    match &using.via {
+        Via::Script => format!("{} · scripted model, no network", using.model),
+        Via::Provider { name, file } => {
+            format!("{} · {name} · {}", using.model, folder(file, home))
+        }
+    }
+}
+
+/// What an empty chat says about the model that will answer.
+pub const fn start_note(using: &Using) -> &'static str {
+    match using.via {
+        Via::Script => {
+            "This window answers from a script, so it needs no server and no key. Every \
+             answer still travels through the engine and its actors, a few words at a time."
+        }
+        Via::Provider { .. } => {
+            "Answers come from the model named above. It is offered no tools yet, and \
+             turns are not saved when the window closes."
+        }
+    }
+}
+
 /// Text that Markdown shows exactly as written: every character Markdown
 /// gives a meaning to is escaped.
 pub fn plain(text: &str) -> String {
@@ -120,6 +145,7 @@ pub fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use super::*;
@@ -203,5 +229,31 @@ mod tests {
     fn plain_text_keeps_its_marks() {
         assert_eq!(plain("a *b* `c`"), "a \\*b\\* \\`c\\`");
         assert_eq!(plain("plain words"), "plain words");
+    }
+
+    #[test]
+    fn the_model_in_use_is_named_with_where_it_is_from() {
+        let home = Path::new("/home/dana");
+        let scripted = Using {
+            model: "scripted-demo".to_owned(),
+            via: Via::Script,
+        };
+        let configured = Using {
+            model: "qwen3:8b".to_owned(),
+            via: Via::Provider {
+                name: "local".to_owned(),
+                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+            },
+        };
+
+        assert_eq!(
+            using(&scripted, Some(home)),
+            "scripted-demo · scripted model, no network"
+        );
+        assert_eq!(
+            using(&configured, Some(home)),
+            "qwen3:8b · local · ~/.config/acton-ai/config.toml"
+        );
+        assert_ne!(start_note(&scripted), start_note(&configured));
     }
 }

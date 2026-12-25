@@ -17,5 +17,6 @@ pub mod bridge;
 pub mod chat;
 pub mod engine;
 pub mod scripted;
+pub mod setup;
 pub mod theme;
 pub mod ui;

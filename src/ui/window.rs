@@ -14,11 +14,11 @@ use gpui_kit::{
 
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{format, transcript};
+use super::{chrome, format, transcript};
 use crate::bridge::{Bridge, Intents};
 use crate::chat::{ChatView, Intent};
 use crate::engine::Shutdown;
-use crate::scripted;
+use crate::setup::Using;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
 actions!(
@@ -46,6 +46,10 @@ pub struct ChatWindow {
     intents: Intents,
     shutdown: Option<Shutdown>,
     folder: SharedString,
+    /// The model in use and where it is from, as the status row shows it.
+    using: SharedString,
+    /// What an empty chat says about that model.
+    start_note: &'static str,
     turns: Rc<[Turn]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -58,7 +62,7 @@ impl ChatWindow {
     pub fn new(
         bridge: Bridge,
         shutdown: Shutdown,
-        folder: SharedString,
+        using: &Using,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -107,7 +111,9 @@ impl ChatWindow {
         Self {
             intents,
             shutdown: Some(shutdown),
-            folder,
+            folder: chrome::folder_here(),
+            using: format::using(using, chrome::home().as_deref()).into(),
+            start_note: format::start_note(using),
             turns: first,
             scroller,
             composer,
@@ -190,20 +196,9 @@ impl ChatWindow {
 
     fn title_bar(&self, palette: Palette, cx: &Context<Self>) -> TitleBar {
         let this = cx.weak_entity();
-        TitleBar::new()
-            .on_close_window(move |_, _, cx| {
-                let _ = this.update(cx, |this, cx| this.close(cx));
-            })
-            .child(wordmark(size::WORDMARK_SQUARE, palette.brand, palette.text))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .typeset(Type::META)
-                    .text_color(palette.mute)
-                    .child(self.folder.clone()),
-            )
+        chrome::title_bar(self.folder.clone(), palette).on_close_window(move |_, _, cx| {
+            let _ = this.update(cx, |this, cx| this.close(cx));
+        })
     }
 
     fn sidebar(&self, palette: Palette) -> Div {
@@ -269,7 +264,7 @@ impl ChatWindow {
                     .flex_none()
                     .typeset(Type::META)
                     .text_color(palette.mute)
-                    .child("scripted model · turns are not recorded yet"),
+                    .child("turns are not recorded yet"),
             )
     }
 
@@ -307,20 +302,14 @@ impl ChatWindow {
                             .child(self.folder.clone()),
                     )
                     .child("·")
-                    .child(scripted::MODEL)
-                    .child("·")
-                    .child("scripted model, no network"),
+                    .child(self.using.clone()),
             )
             .child(
                 div()
                     .max_w(px(560.0))
                     .typeset(Type::BODY)
                     .text_color(palette.mute)
-                    .child(
-                        "This build answers from a script, so it needs no server and no key. \
-                         Every answer still travels through the engine and its actors, a few \
-                         words at a time.",
-                    ),
+                    .child(self.start_note),
             )
     }
 
@@ -416,8 +405,8 @@ impl ChatWindow {
             .gap(space::S5)
             .typeset(Type::META)
             .text_color(palette.mute)
-            .child(format!("{} · scripted model, no network", scripted::MODEL))
-            .child(now)
+            .child(div().min_w_0().truncate().child(self.using.clone()))
+            .child(div().flex_none().child(now))
     }
 }
 

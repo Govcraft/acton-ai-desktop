@@ -130,8 +130,19 @@ sequenceDiagram
 | Test support | Yes | `tests/streamed_turn.rs` runs whole turns through the real engine and actors and reads the result from the bridge, with no sleeps. |
 | IPC, network exports, replicated state, placement, Wasm | No | The app is one process on one machine. The session database belongs to `acton-ai`'s own store actor. |
 
+## Where the model comes from
+
+`setup` finds the model before anything starts. It looks for the app's own file first and then for the files the `acton-ai` command reads, and it only reads them. From the file it keeps the providers, the default provider, the rules for cutting a long history and the spend cap, and drops every other section: tools, the sandbox and MCP servers wait until the window can ask for approval, and saved sessions, audit records and telemetry belong to the command's own folders.
+
+A spend cap is never dropped. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
+
+The result is a value, decided once: a setup to start the engine from, or a problem to show. `main` opens the chat window for the first and a window that explains the problem for the second. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
+
+The scripted model (`--scripted`) goes through the same engine with a provider client of its own. Tests and demos use it, so they need no server.
+
 ## What this slice leaves out
 
-- The model is scripted (`scripted`). No model server, key or network is used, and no configuration file or database is read or written.
+- The model is offered no tools, and nothing is saved: no database is opened and no file is written.
 - One chat. The sidebar lists it and nothing else.
 - Tool calls, approvals, recorded runs, test cases and running a turn again are not drawn yet.
+- Changing the model's setup needs a restart. There is no settings screen yet.
