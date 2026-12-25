@@ -156,6 +156,11 @@ pub enum Problem {
         /// place for one.
         own: Option<PathBuf>,
     },
+    /// The engine did not start, and no file is to blame.
+    Engine {
+        /// What went wrong, in the engine's words.
+        reason: String,
+    },
 }
 
 impl Problem {
@@ -166,6 +171,7 @@ impl Problem {
             Self::NoFile { .. } => "No model is set up yet",
             Self::Unusable { .. } => "The model setup could not be used",
             Self::CapNeedsLedger { .. } => "The spend cap cannot be kept from here",
+            Self::Engine { .. } => "The engine did not start",
         }
     }
 }

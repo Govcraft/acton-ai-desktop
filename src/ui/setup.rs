@@ -43,6 +43,13 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
             file(path),
             format::plain(reason)
         ),
+        Problem::Engine { reason } => format!(
+            "The engine behind the window did not start:\n\n\
+             > {}\n\n\
+             Start the app again. If it happens again, the engine's log says more: on \
+             Linux it is in the journal under `acton-ai-desktop`.",
+            format::plain(reason)
+        ),
         Problem::CapNeedsLedger {
             file: path,
             ledger,

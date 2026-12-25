@@ -19,7 +19,7 @@ This note covers the rules the code follows, the actor tree, one streamed turn f
 | One-way data flow (model, view, intent) | The session publishes a `ChatView`. The window draws exactly that. What the person does goes back as an `Intent`. The window never edits the conversation. |
 | Functional core, imperative shell | `chat::state::ChatState` is a pure state machine: `apply(Event) -> Vec<Effect>`. It knows no window, actor, clock or model, and is tested by replaying events. The session actor is the shell that feeds it and carries out its effects. |
 | Derived view state | `ui::turns` groups the published rows into numbered turns, and `ui::format` writes every number and time. Both are pure functions with tests. |
-| GPUI entities | `ChatWindow` is the one view entity. The component library's `MessageScrollerState` and `TextareaState` are entities it holds. |
+| GPUI entities | `Shell` is the window's root view and holds what is shown: the start, the chat, or the explanation of a missing setup. `ChatWindow` is the chat's view entity. The component library's `MessageScrollerState` and `TextareaState` are entities it holds. |
 | GPUI actions, key contexts and focus | Shortcuts are actions bound in the `Chat` key context (`Esc` is `StopTurn`). The input box has the focus when the window opens. |
 | One theme module | `theme` holds every color, type size and distance, from the shared brand tokens. Nothing else names a color. |
 | Desktop chat conventions | The input is pinned to the bottom and the transcript scrolls above it and follows its end. `Enter` sends, `Shift Enter` makes a new line, `Esc` stops. The step, its running time and how to stop are always on screen while a turn runs. |
@@ -60,7 +60,7 @@ flowchart TD
 
 ## The bridge
 
-`bridge` is the only connection between the window and the actors.
+`bridge` is the only connection between the window and the actors. It is handed to the window once, when the engine has started (see "Opening the window").
 
 | Direction | What | Carried by | Why this one |
 | --- | --- | --- | --- |
@@ -136,7 +136,15 @@ sequenceDiagram
 
 A spend cap is never dropped. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
-The result is a value, decided once: a setup to start the engine from, or a problem to show. `main` opens the chat window for the first and a window that explains the problem for the second. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
+The result is a value, decided once: a setup to start the engine from, or a problem to show. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
+
+## Opening the window
+
+Reading the setup is quick. Starting the engine is not always: a server on the same machine may load its model first, which can take a minute. So `engine::begin` reads the setup, starts the engine in a task on the workers, and returns at once with an `Opening`: either the problem that is already known, or an engine on its way.
+
+The window's root view, `ui::Shell`, is built from that value before the engine exists. While the engine starts it shows "Loading the model", the file the setup came from and a running time, and after a few seconds a sentence on why a start can be slow. When the task ends, the shell becomes the chat window or the window that explains the problem.
+
+This is the one value that crosses from the workers to the window outside the bridge, and it crosses once: it is the task's result, and it carries the bridge. No actor of the app exists before it arrives, so there is nothing to send a message to. Closing the window during the start ends the app without waiting.
 
 The scripted model (`--scripted`) goes through the same engine with a provider client of its own. Tests and demos use it, so they need no server.
 

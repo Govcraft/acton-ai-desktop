@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use acton_ai_desktop::engine;
+use acton_ai_desktop::engine::{self, Opening, Source};
+use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 
 /// A setup with one provider on this machine. Nothing is sent to it: the
@@ -207,6 +208,96 @@ async fn a_setup_the_engine_refuses_is_a_problem_to_show() -> anyhow::Result<()>
 
     assert!(
         matches!(&problem, Err(Problem::Unusable { file: named, reason }) if named == &file && reason.contains("gone")),
+        "got {problem:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_setup_nothing_is_started() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let missing = folder.path().join("missing.toml");
+
+    let opening = engine::begin(
+        Source::Files(vec![candidate(Origin::Own, &missing)]),
+        &tokio::runtime::Handle::current(),
+    );
+
+    assert!(
+        matches!(&opening, Opening::Refused(Problem::NoFile { looked_in }) if looked_in == &[missing]),
+        "a model was started with no setup"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_starts_the_engine_without_waiting_for_it() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("config.toml");
+    std::fs::write(&file, LOCAL)?;
+
+    let opening = engine::begin(
+        Source::Files(vec![candidate(Origin::Own, &file)]),
+        &tokio::runtime::Handle::current(),
+    );
+
+    let Opening::Starting(starting) = opening else {
+        anyhow::bail!("the setup was refused");
+    };
+    assert_eq!(starting.source.as_deref(), Some(file.as_path()));
+    let opened = starting
+        .engine
+        .opened()
+        .await
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    assert_eq!(opened.using.model, "qwen3:8b");
+    opened.engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scripted_model_starts_from_no_file() -> anyhow::Result<()> {
+    let opening = engine::begin(
+        Source::Script(Pace::INSTANT),
+        &tokio::runtime::Handle::current(),
+    );
+
+    let Opening::Starting(starting) = opening else {
+        anyhow::bail!("the scripted model was refused");
+    };
+    assert_eq!(starting.source, None);
+    let opened = starting
+        .engine
+        .opened()
+        .await
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    assert_eq!(opened.using.model, scripted::MODEL);
+    assert_eq!(opened.using.via, Via::Script);
+    opened.engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_the_engine_refuses_is_told_when_the_wait_ends() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("config.toml");
+    std::fs::write(
+        &file,
+        LOCAL.replace(
+            "default_provider = \"local\"",
+            "default_provider = \"gone\"",
+        ),
+    )?;
+
+    let opening = engine::begin(
+        Source::Files(vec![candidate(Origin::Own, &file)]),
+        &tokio::runtime::Handle::current(),
+    );
+
+    let Opening::Starting(starting) = opening else {
+        anyhow::bail!("the file was refused before the engine saw it");
+    };
+    let problem = starting.engine.opened().await.map(|opened| opened.using);
+    assert!(
+        matches!(&problem, Err(Problem::Unusable { file: named, .. }) if named == &file),
         "got {problem:?}"
     );
     Ok(())

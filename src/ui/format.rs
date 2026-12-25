@@ -116,6 +116,26 @@ pub fn using(using: &Using, home: Option<&Path>) -> String {
     }
 }
 
+/// What is starting, in one line: the setup file, or the scripted model.
+pub fn starting(source: Option<&Path>, home: Option<&Path>) -> String {
+    source.map_or_else(
+        || "the scripted model, no network".to_owned(),
+        |file| format!("from {}", folder(file, home)),
+    )
+}
+
+/// How long a start may take before the window explains the wait.
+const SLOW_START: Duration = Duration::from_secs(8);
+
+/// What the window adds once a start has taken a while, so that waiting
+/// does not look like being stuck.
+pub fn slow_start_note(elapsed: Duration) -> Option<&'static str> {
+    (elapsed >= SLOW_START).then_some(
+        "Still starting. A server on this machine may be loading the model into memory, \
+         which can take a minute or more the first time. Closing the window stops the wait.",
+    )
+}
+
 /// What an empty chat says about the model that will answer.
 pub const fn start_note(using: &Using) -> &'static str {
     match using.via {
@@ -255,5 +275,26 @@ mod tests {
             "qwen3:8b · local · ~/.config/acton-ai/config.toml"
         );
         assert_ne!(start_note(&scripted), start_note(&configured));
+    }
+
+    #[test]
+    fn a_start_names_what_is_starting() {
+        let home = Path::new("/home/dana");
+
+        assert_eq!(
+            starting(
+                Some(Path::new("/home/dana/.config/acton-ai/config.toml")),
+                Some(home)
+            ),
+            "from ~/.config/acton-ai/config.toml"
+        );
+        assert_eq!(starting(None, Some(home)), "the scripted model, no network");
+    }
+
+    #[test]
+    fn only_a_slow_start_is_explained() {
+        assert_eq!(slow_start_note(Duration::from_secs(2)), None);
+        assert!(slow_start_note(Duration::from_secs(8)).is_some());
+        assert!(slow_start_note(Duration::from_secs(90)).is_some());
     }
 }

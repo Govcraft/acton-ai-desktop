@@ -1,38 +1,32 @@
 //! Acton AI for the desktop.
 //!
-//! The binary is wiring only: it finds the model's setup, starts the workers
-//! and the engine, and opens a window on GPUI's main thread.
+//! The binary is wiring only: it starts the workers, sets the engine going
+//! on them, and opens a window on GPUI's main thread without waiting for it.
 
 use anyhow::Context as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 
-use acton_ai_desktop::engine::{self, Opened, Shutdown};
+use acton_ai_desktop::engine::{self, Source};
 use acton_ai_desktop::scripted::Pace;
-use acton_ai_desktop::setup::{self, Problem};
+use acton_ai_desktop::setup;
 use acton_ai_desktop::theme;
-use acton_ai_desktop::ui::{self, ChatWindow, SetupNeeded};
+use acton_ai_desktop::ui::{self, Shell};
 
 /// The argument that starts the app on its built-in scripted model.
 const SCRIPTED: &str = "--scripted";
 
-/// Starts the engine on the scripted model if asked to, and otherwise on
-/// the model of the first setup file that exists.
-async fn open(scripted: bool) -> anyhow::Result<Result<Opened, Problem>> {
-    if scripted {
-        return engine::open_scripted(Pace::DEMO).await.map(Ok);
-    }
-    match setup::read(&setup::candidates_here()) {
-        Ok(setup) => Ok(engine::open(setup).await),
-        Err(problem) => Ok(Err(problem)),
+/// The scripted model if it was asked for, and otherwise the setup files of
+/// this machine.
+fn source(mut arguments: impl Iterator<Item = String>) -> Source {
+    if arguments.any(|argument| argument == SCRIPTED) {
+        Source::Script(Pace::DEMO)
+    } else {
+        Source::Files(setup::candidates_here())
     }
 }
 
 fn main() -> anyhow::Result<()> {
-    let scripted = std::env::args()
-        .skip(1)
-        .any(|argument| argument == SCRIPTED);
-
     // The engine and its actors run on these workers. GPUI keeps the main
     // thread for itself. The engine sets up logging when it starts: on Linux
     // it writes to the journal under the app's name.
@@ -41,8 +35,7 @@ fn main() -> anyhow::Result<()> {
         .thread_name("acton-ai-worker")
         .build()
         .context("the workers did not start")?;
-    let opened = workers.block_on(open(scripted))?;
-    let handle = workers.handle().clone();
+    let opening = engine::begin(source(std::env::args().skip(1)), workers.handle());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -58,25 +51,10 @@ fn main() -> anyhow::Result<()> {
                 app_id: Some(env!("CARGO_PKG_NAME").to_owned()),
                 ..TitleBar::window_options()
             };
-            match opened {
-                Ok(Opened {
-                    engine,
-                    bridge,
-                    using,
-                }) => {
-                    let shutdown = Shutdown::new(engine, handle);
-                    gpui_kit::open_window(options, cx, move |window, cx| {
-                        cx.new(|cx| ChatWindow::new(bridge, shutdown, &using, window, cx))
-                    })
-                    .detach_and_log_err(cx);
-                }
-                Err(problem) => {
-                    gpui_kit::open_window(options, cx, move |window, cx| {
-                        cx.new(|cx| SetupNeeded::new(&problem, window, cx))
-                    })
-                    .detach_and_log_err(cx);
-                }
-            }
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| Shell::new(opening, window, cx))
+            })
+            .detach_and_log_err(cx);
         });
 
     Ok(())

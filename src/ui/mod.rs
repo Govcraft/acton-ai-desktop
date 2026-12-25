@@ -8,10 +8,12 @@
 mod chrome;
 mod format;
 mod setup;
+mod shell;
 mod transcript;
 mod turns;
 mod window;
 mod wordmark;
 
 pub use setup::SetupNeeded;
+pub use shell::Shell;
 pub use window::{ChatWindow, init};
