@@ -57,5 +57,10 @@ fn main() -> anyhow::Result<()> {
             .detach_and_log_err(cx);
         });
 
+    // The window has stopped the engine by now, or was closed while the
+    // engine was still starting. Either way nothing is left to wait for, and
+    // a worker stuck in a lookup for a server that does not answer must not
+    // keep a closed app alive.
+    workers.shutdown_background();
     Ok(())
 }

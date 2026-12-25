@@ -33,6 +33,8 @@ pub struct Engine {
     ai: ActonAI,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
+    /// The session, across its restarts.
+    session: SupervisedChild,
 }
 
 /// Which model the engine answers with.
@@ -94,10 +96,21 @@ impl Engine {
             .context("the session did not start")?;
 
         // Tracked by the workspace, so it is part of its shutdown.
-        drop(workspace.tracker().spawn(carry_intents(inlet, session)));
+        drop(
+            workspace
+                .tracker()
+                .spawn(carry_intents(inlet, session.clone())),
+        );
 
         let intents = bridge.intents.clone();
-        Ok((Self { ai, intents }, bridge))
+        Ok((
+            Self {
+                ai,
+                intents,
+                session,
+            },
+            bridge,
+        ))
     }
 
     /// The provider that answers and the model it serves.
@@ -106,6 +119,13 @@ impl Engine {
         let provider = self.ai.default_provider_name();
         let model = self.ai.provider_model(provider).unwrap_or_default();
         (provider.to_owned(), model.to_owned())
+    }
+
+    /// The session as its supervisor sees it: whether it runs, and which
+    /// incarnation of it. It follows the session across a restart.
+    #[must_use]
+    pub fn session(&self) -> SupervisedChild {
+        self.session.clone()
     }
 
     /// Whether a spend cap is in force for every request this engine sends.
