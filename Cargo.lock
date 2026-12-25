@@ -165,7 +165,7 @@ dependencies = [
 [[package]]
 name = "acton-ai"
 version = "0.42.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "acton-ai-core",
  "acton-ai-macros",
@@ -225,7 +225,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-core"
 version = "0.1.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "crc",
  "mti",
@@ -239,9 +239,11 @@ dependencies = [
  "acton-reactive",
  "anyhow",
  "async-trait",
+ "dirs 7.0.0",
  "futures",
  "gpui-kit",
  "mti",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -249,7 +251,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-macros"
 version = "0.32.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -259,7 +261,7 @@ dependencies = [
 [[package]]
 name = "acton-audit"
 version = "0.2.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "blake3",
  "mti",
@@ -297,7 +299,7 @@ dependencies = [
 [[package]]
 name = "acton-inference-accounting"
 version = "0.4.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "acton-llm",
  "beankeeper",
@@ -308,11 +310,12 @@ dependencies = [
 [[package]]
 name = "acton-llm"
 version = "0.4.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures",
+ "mti",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -331,7 +334,7 @@ dependencies = [
 [[package]]
 name = "acton-mcp"
 version = "0.1.1"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -385,7 +388,7 @@ dependencies = [
 [[package]]
 name = "acton-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=2432337#2432337102f23d6f79a737a20a5641d202fe22b4"
+source = "git+https://github.com/Govcraft/acton-ai?rev=3d1a212#3d1a212e180fc3dc460422d6ce98ba04bebfe74c"
 dependencies = [
  "landlock",
  "libc",
@@ -566,7 +569,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -577,7 +580,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2139,6 +2142,15 @@ name = "dirs"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
+dependencies = [
+ "dirs-sys 0.5.0",
+]
+
+[[package]]
+name = "dirs"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
 dependencies = [
  "dirs-sys 0.5.0",
 ]
@@ -4297,7 +4309,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -6860,7 +6872,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7728,7 +7740,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

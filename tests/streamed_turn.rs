@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent, Role, Step};
-use acton_ai_desktop::engine::Engine;
+use acton_ai_desktop::engine::{Engine, Model};
 use acton_ai_desktop::scripted::{self, Pace};
 
 /// Long enough for any machine, short enough to fail a hung test.
@@ -41,7 +41,7 @@ fn settled_turns(view: &ChatView, turns: usize) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_is_answered_piece_by_piece_and_gets_a_receipt() -> anyhow::Result<()> {
-    let (engine, mut bridge) = Engine::launch(Pace::INSTANT).await?;
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
 
     bridge.intents.send(Intent::Submit {
         text: "  what is this?  ".to_owned(),
@@ -75,7 +75,7 @@ async fn a_question_is_answered_piece_by_piece_and_gets_a_receipt() -> anyhow::R
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_conversation_carries_over_to_the_next_turn() -> anyhow::Result<()> {
-    let (engine, mut bridge) = Engine::launch(Pace::INSTANT).await?;
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
 
     bridge.intents.send(Intent::Submit {
         text: "one".to_owned(),
@@ -102,7 +102,7 @@ async fn the_conversation_carries_over_to_the_next_turn() -> anyhow::Result<()> 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_can_be_stopped_while_the_model_is_silent() -> anyhow::Result<()> {
-    let (engine, mut bridge) = Engine::launch(SLOW).await?;
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(SLOW)).await?;
 
     bridge.intents.send(Intent::Submit {
         text: "one".to_owned(),
@@ -128,7 +128,7 @@ async fn a_turn_can_be_stopped_while_the_model_is_silent() -> anyhow::Result<()>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_question_during_a_turn_is_refused() -> anyhow::Result<()> {
-    let (engine, mut bridge) = Engine::launch(SLOW).await?;
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(SLOW)).await?;
 
     bridge.intents.send(Intent::Submit {
         text: "one".to_owned(),
@@ -151,7 +151,7 @@ async fn a_second_question_during_a_turn_is_refused() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_with_a_turn_in_flight_does_not_wait_for_the_model() -> anyhow::Result<()> {
-    let (engine, mut bridge) = Engine::launch(SLOW).await?;
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(SLOW)).await?;
 
     bridge.intents.send(Intent::Submit {
         text: "one".to_owned(),

@@ -1,0 +1,291 @@
+//! Where the model comes from.
+//!
+//! The app reads the same kind of file as the `acton-ai` command, and looks
+//! in two places: its own file first, then the command's. Someone who has set
+//! up the command therefore has a working app at once, and someone who wants
+//! the app on a different model writes the app's own file.
+//!
+//! The app only reads these files. It takes the providers from them and
+//! leaves the rest: until the window can ask for approval, the model is
+//! offered no tools, and nothing is saved.
+
+use std::path::{Path, PathBuf};
+
+use acton_ai::config::ActonAIConfig;
+
+/// The app's name, for its own files and for the engine.
+pub const APP: &str = "acton-ai-desktop";
+
+/// The name of the app's own file inside its folder.
+const OWN_FILE: &str = "config.toml";
+
+/// A file that is a complete setup for a model on this machine. The window
+/// shows it to someone who has no setup yet.
+pub const EXAMPLE: &str = r#"default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+base_url = "http://127.0.0.1:11434/v1"
+context_window_tokens = 32768
+"#;
+
+/// Whose file a setup was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The app's own file.
+    Own,
+    /// The file of the `acton-ai` command.
+    Shared,
+}
+
+/// A file the app looks in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// Whose file it is.
+    pub origin: Origin,
+    /// Where it is.
+    pub file: PathBuf,
+}
+
+/// The files the app looks in, in order: its own under `config_dir`, then
+/// the ones the `acton-ai` command reads.
+#[must_use]
+pub fn candidates(config_dir: Option<&Path>, shared: &[PathBuf]) -> Vec<Candidate> {
+    let own = config_dir.map(|dir| Candidate {
+        origin: Origin::Own,
+        file: dir.join(APP).join(OWN_FILE),
+    });
+    let shared = shared.iter().map(|file| Candidate {
+        origin: Origin::Shared,
+        file: file.clone(),
+    });
+    own.into_iter().chain(shared).collect()
+}
+
+/// The files the app looks in on this machine, as full paths.
+#[must_use]
+pub fn candidates_here() -> Vec<Candidate> {
+    let shared: Vec<PathBuf> = acton_ai::config::search_paths()
+        .into_iter()
+        .map(|file| std::path::absolute(&file).unwrap_or(file))
+        .collect();
+    candidates(dirs::config_dir().as_deref(), &shared)
+}
+
+/// The first candidate that exists.
+pub fn first_existing(
+    candidates: &[Candidate],
+    exists: impl Fn(&Path) -> bool,
+) -> Option<&Candidate> {
+    candidates.iter().find(|candidate| exists(&candidate.file))
+}
+
+/// Keeps what a chat needs from a setup: the providers, which one is the
+/// default, and how a long history is cut to fit the model.
+///
+/// Everything else is left out on purpose. Tools, the sandbox and MCP servers
+/// wait until the window can ask for approval. Saved sessions, audit records
+/// and telemetry belong to the `acton-ai` command's own folders, which the
+/// app does not write to.
+#[must_use]
+pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
+    ActonAIConfig {
+        providers: config.providers,
+        default_provider: config.default_provider,
+        context: config.context,
+        ..ActonAIConfig::default()
+    }
+}
+
+/// A setup the app can start from.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    /// The file it was read from.
+    pub source: Candidate,
+    /// What the chat needs of it.
+    pub config: ActonAIConfig,
+}
+
+/// Why no model could be started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// None of the files exists.
+    NoFile {
+        /// Where the app looked, in order.
+        looked_in: Vec<PathBuf>,
+    },
+    /// A file exists but the app cannot start a model from it.
+    Unusable {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong with it, in the engine's words.
+        reason: String,
+    },
+}
+
+impl Problem {
+    /// The problem in one line.
+    #[must_use]
+    pub const fn headline(&self) -> &'static str {
+        match self {
+            Self::NoFile { .. } => "No model is set up yet",
+            Self::Unusable { .. } => "The model setup could not be used",
+        }
+    }
+}
+
+/// Finds the setup and reads it.
+///
+/// # Errors
+///
+/// Returns the [`Problem`] to show when there is no file, the file cannot be
+/// read, or it names no provider.
+pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
+    let source = first_existing(candidates, Path::exists)
+        .cloned()
+        .ok_or_else(|| Problem::NoFile {
+            looked_in: candidates
+                .iter()
+                .map(|candidate| candidate.file.clone())
+                .collect(),
+        })?;
+    let unusable = |reason: String| Problem::Unusable {
+        file: source.file.clone(),
+        reason,
+    };
+    let config = acton_ai::config::from_path(&source.file)
+        .map(chat_only)
+        .map_err(|error| unusable(error.to_string()))?;
+    if config.is_empty() {
+        return Err(unusable("it names no provider".to_owned()));
+    }
+    Ok(Setup { source, config })
+}
+
+/// What answers in a window, for showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Using {
+    /// The model's name.
+    pub model: String,
+    /// Where the model is from: the scripted one, or a provider and its file.
+    pub via: Via,
+}
+
+/// Where the model in use is from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// The model built into the app.
+    Script,
+    /// A provider read from a file.
+    Provider {
+        /// The provider's name in the file.
+        name: String,
+        /// The file.
+        file: PathBuf,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("/work/acton-ai.toml"),
+            PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+        ]
+    }
+
+    #[test]
+    fn the_apps_own_file_comes_first() {
+        let candidates = candidates(Some(Path::new("/home/dana/.config")), &shared());
+
+        assert_eq!(
+            candidates[0],
+            Candidate {
+                origin: Origin::Own,
+                file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
+            }
+        );
+        assert_eq!(candidates.len(), 3);
+        assert!(
+            candidates[1..]
+                .iter()
+                .all(|candidate| candidate.origin == Origin::Shared)
+        );
+    }
+
+    #[test]
+    fn without_a_config_folder_only_the_shared_files_are_tried() {
+        let candidates = candidates(None, &shared());
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].origin, Origin::Shared);
+    }
+
+    #[test]
+    fn the_first_file_that_exists_is_used() {
+        let candidates = candidates(Some(Path::new("/home/dana/.config")), &shared());
+
+        let found = first_existing(&candidates, |file| {
+            file == Path::new("/home/dana/.config/acton-ai/config.toml")
+        });
+        assert_eq!(found, candidates.get(2));
+
+        let found = first_existing(&candidates, |_| true);
+        assert_eq!(found.map(|candidate| candidate.origin), Some(Origin::Own));
+
+        assert_eq!(first_existing(&candidates, |_| false), None);
+    }
+
+    #[test]
+    fn a_chat_takes_the_providers_and_leaves_the_tools() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[mcp_servers.files]
+command = "some-server"
+
+[sandbox]
+hypervisor = "kvm"
+"#,
+        )?;
+        assert!(!full.mcp_servers.is_empty());
+
+        let chat = chat_only(full);
+
+        assert_eq!(chat.default_provider.as_deref(), Some("local"));
+        assert!(chat.providers.contains_key("local"));
+        assert!(chat.mcp_servers.is_empty());
+        assert!(chat.sandbox.is_none());
+        assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_example_is_a_setup_the_engine_accepts() -> Result<(), Box<dyn std::error::Error>> {
+        let example = acton_ai::config::from_str(EXAMPLE)?;
+
+        assert_eq!(example.default_provider.as_deref(), Some("local"));
+        assert_eq!(example.provider_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn no_file_anywhere_says_where_the_app_looked() {
+        let candidates = candidates(None, &[PathBuf::from("/nowhere/acton-ai.toml")]);
+
+        assert_eq!(
+            read(&candidates).map(|setup| setup.source).unwrap_err(),
+            Problem::NoFile {
+                looked_in: vec![PathBuf::from("/nowhere/acton-ai.toml")],
+            }
+        );
+    }
+}

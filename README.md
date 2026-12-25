@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: a first working slice.** One chat, streamed answers, a receipt under each finished turn, stop, and a clean close. The model is scripted, so the app runs with no model server, no key and no network. Tool calls, approvals, recorded runs and test cases come next.
+**Status: a first working slice.** One chat with a live model, streamed answers, a receipt under each finished turn, stop, and a clean close. The model is offered no tools yet and turns are not saved. Tool calls, approvals, recorded runs and test cases come next.
 
 ![Four turns in the chat window: each has a numbered header, the question, the answer and a receipt line. The last turn was stopped and says so.](docs/screenshots/turns.png)
 
@@ -12,7 +12,37 @@ A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust age
 cargo run
 ```
 
-Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight. The scripted model has four answers and repeats them.
+Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight.
+
+### Which model answers
+
+The app reads the same kind of file as the `acton-ai` command and uses the first of these that exists:
+
+1. its own file, `acton-ai-desktop/config.toml` in your configuration folder (`~/.config` on Linux)
+2. `acton-ai.toml` in the folder the app was started in
+3. the `acton-ai` command's file, `acton-ai/config.toml` in your configuration folder
+
+So if the command is set up, the app works at once, and the app's own file is the way to give it a different model. The app only reads these files, and takes only the providers from them. The row under the input box names the model and the file in use.
+
+A file like this is enough:
+
+```toml
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+base_url = "http://127.0.0.1:11434/v1"
+context_window_tokens = 32768
+```
+
+With no file, or one the engine cannot use, the app still opens and says what is wrong and where it looked.
+
+To look around with no model at all, use the scripted one. It has four answers and repeats them:
+
+```bash
+cargo run -- --scripted
+```
 
 On Linux the engine writes its log to the journal under the app's name.
 
