@@ -54,7 +54,7 @@ flowchart TD
 ```
 
 - **workspace** is the root of the app's own actors. It supervises each session and starts it again if it ends by accident. It holds no state.
-- **session** owns one conversation. It is built from a blueprint (`chat::session::configure`), so a session that is started again rebuilds what it shows from the history the engine still holds.
+- **session** owns one conversation. It is built from a blueprint (`chat::session::configure`), so a session that is started again rebuilds what it shows from the history the engine still holds. The engine keeps a question from the moment it sends it, and an answer only when it is whole. A turn that was cut off therefore comes back as its question and a line that says no answer is on record. Receipts are not part of the engine's history yet, so restored turns have none. `tests/session_restart.rs` ends a session after a turn, and in the middle of one, and reads what the next incarnation shows.
 - **token relay** lives for one turn. The engine's `StreamToken` does not say which turn it belongs to, so each turn has its own relay that marks every piece with the turn's id. A piece still on its way when a turn is stopped arrives at a relay that has gone, and never at the next turn.
 - The **engine's** actors (kernel, provider and the rest) are `acton-ai`'s own. The session shares their runtime and their broker.
 
@@ -117,7 +117,7 @@ sequenceDiagram
 | One actor owns each piece of state | Yes | `Session` owns `ChatState`. |
 | Ordered handlers (`mutate_on`) | Yes | All five handlers of the session, as `mutate_on_sync`, because none of them waits. The relay uses `mutate_on` with a pending reply, so each piece is handed over before the next is taken. |
 | Read-only handlers (`act_on`) | No | Nothing asks the session a question. The window reads the published view. |
-| Supervision and restart | Yes | `workspace` supervises `session`, one for one. |
+| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. |
 | Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. |
 | Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart`, which is how it knows the model has the question. Tool calls and plan updates will arrive the same way. |
 | Request and reply (`ask`) | No | Nothing outside the actors needs one answer now: the window needs the newest state continuously, which is what the watch channel is for. Inside the actors `ask` is avoided on purpose, because a handler that waits for a reply holds its mailbox. |
@@ -144,7 +144,7 @@ Reading the setup is quick. Starting the engine is not always: a server on the s
 
 The window's root view, `ui::Shell`, is built from that value before the engine exists. While the engine starts it shows "Loading the model", the file the setup came from and a running time, and after a few seconds a sentence on why a start can be slow. When the task ends, the shell becomes the chat window or the window that explains the problem.
 
-This is the one value that crosses from the workers to the window outside the bridge, and it crosses once: it is the task's result, and it carries the bridge. No actor of the app exists before it arrives, so there is nothing to send a message to. Closing the window during the start ends the app without waiting.
+This is the one value that crosses from the workers to the window outside the bridge, and it crosses once: it is the task's result, and it carries the bridge. No actor of the app exists before it arrives, so there is nothing to send a message to. Closing the window during the start ends the app without waiting: when the window has gone, `main` lets the workers go without waiting for work that is still blocked on them.
 
 The scripted model (`--scripted`) goes through the same engine with a provider client of its own. Tests and demos use it, so they need no server.
 

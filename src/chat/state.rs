@@ -26,6 +26,18 @@ use mti::prelude::*;
 pub struct EntryId(MagicTypeId);
 
 impl Row {
+    /// The place of an answer that is not on record, with a fresh identifier.
+    #[must_use]
+    pub fn unanswered() -> Self {
+        Self {
+            id: EntryId::new(),
+            role: Role::Assistant,
+            text: Arc::from(""),
+            ending: Ending::Unanswered,
+            receipt: None,
+        }
+    }
+
     /// A row that ran to its end, with a fresh identifier.
     #[must_use]
     pub fn complete(role: Role, text: &str) -> Self {
@@ -80,6 +92,10 @@ pub enum Ending {
     Stopped,
     /// The turn failed, for the reason given.
     Failed(Arc<str>),
+    /// The turn ended with no answer on record, and the reason is not known
+    /// any more. A conversation restored from the engine's history has such
+    /// a turn where one was stopped or cut off before the model answered.
+    Unanswered,
 }
 
 /// What one finished turn took.
@@ -272,10 +288,25 @@ impl ChatState {
 
     /// A conversation that already has finished rows, such as one the engine
     /// kept while its session was started again.
+    ///
+    /// Every question gets an answer row. A question the record holds no
+    /// answer for gets one that says so, because a question left alone on
+    /// screen looks like a turn that is still on its way.
     #[must_use]
     pub fn restored(rows: impl IntoIterator<Item = Row>) -> Self {
+        let mut settled: Vec<Row> = Vec::new();
+        for row in rows {
+            if row.role == Role::User && settled.last().is_some_and(|last| last.role == Role::User)
+            {
+                settled.push(Row::unanswered());
+            }
+            settled.push(row);
+        }
+        if settled.last().is_some_and(|last| last.role == Role::User) {
+            settled.push(Row::unanswered());
+        }
         Self {
-            settled: rows.into_iter().collect(),
+            settled: settled.into(),
             live: None,
         }
     }
@@ -736,5 +767,47 @@ mod tests {
         let after = state.view();
 
         assert!(Arc::ptr_eq(&before.settled, &after.settled));
+    }
+
+    #[test]
+    fn a_restored_question_with_no_answer_on_record_says_so() {
+        let state = ChatState::restored([
+            Row::complete(Role::User, "stopped before the answer"),
+            Row::complete(Role::User, "answered"),
+            Row::complete(Role::Assistant, "the answer"),
+            Row::complete(Role::User, "cut off"),
+        ]);
+
+        let view = state.view();
+
+        let shown: Vec<(Role, &str, &Ending)> = view
+            .settled
+            .iter()
+            .map(|row| (row.role, row.text.as_ref(), &row.ending))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::User, "stopped before the answer", &Ending::Complete),
+                (Role::Assistant, "", &Ending::Unanswered),
+                (Role::User, "answered", &Ending::Complete),
+                (Role::Assistant, "the answer", &Ending::Complete),
+                (Role::User, "cut off", &Ending::Complete),
+                (Role::Assistant, "", &Ending::Unanswered),
+            ]
+        );
+        assert!(view.live.is_none());
+    }
+
+    #[test]
+    fn a_restored_conversation_with_every_answer_is_left_as_it_is() {
+        let rows = [
+            Row::complete(Role::User, "one"),
+            Row::complete(Role::Assistant, "first answer"),
+        ];
+
+        let view = ChatState::restored(rows.clone()).view();
+
+        assert_eq!(view.settled.as_ref(), rows);
     }
 }

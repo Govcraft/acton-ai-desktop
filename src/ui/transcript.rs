@@ -149,6 +149,7 @@ fn receipt_line(row: &Row) -> Option<String> {
         (Ending::Complete, None) => None,
         (Ending::Stopped, _) => Some("stopped by you · what had arrived is kept".to_owned()),
         (Ending::Failed(reason), _) => Some(format!("failed · {}", format::plain(reason))),
+        (Ending::Unanswered, _) => Some("no answer on record for this turn".to_owned()),
     }
 }
 
@@ -161,7 +162,7 @@ fn receipt(answer: &Answer, palette: Palette) -> Option<Div> {
     let line = receipt_line(row)?;
     let (mark, color) = match row.ending {
         Ending::Complete => (mark(palette.ok, true), palette.mute),
-        Ending::Stopped => (mark(palette.warn, false), palette.mute),
+        Ending::Stopped | Ending::Unanswered => (mark(palette.warn, false), palette.mute),
         Ending::Failed(_) => (mark(palette.bad, false), palette.bad),
     };
     Some(
@@ -257,6 +258,10 @@ mod tests {
 
     #[test]
     fn a_stopped_turn_says_who_stopped_it() {
+        assert_eq!(
+            receipt_line(&answer(Ending::Unanswered, None)).as_deref(),
+            Some("no answer on record for this turn")
+        );
         let line = receipt_line(&answer(Ending::Stopped, None));
 
         assert_eq!(
