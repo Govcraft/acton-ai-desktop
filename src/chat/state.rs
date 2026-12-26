@@ -639,9 +639,15 @@ impl ChatState {
                     settled.push(row);
                 }
                 // A turn that called tools has an answer in several pieces,
-                // one for each round. They are one answer.
+                // one for each round. They are one answer, a blank line
+                // between two pieces whatever space each ends or begins
+                // with.
                 (Role::Assistant, Some(last)) if last.role == Role::Assistant => {
-                    last.text = Arc::from(format!("{}\n\n{}", last.text, row.text));
+                    last.text = Arc::from(format!(
+                        "{}\n\n{}",
+                        last.text.trim_end(),
+                        row.text.trim_start()
+                    ));
                 }
                 _ => settled.push(row),
             }
@@ -1458,6 +1464,25 @@ mod tests {
             ]
         );
         assert!(view.live.is_none());
+    }
+
+    #[test]
+    fn the_pieces_of_a_restored_answer_are_one_answer_a_blank_line_apart() {
+        // As the engine keeps a turn that called a tool: what the model
+        // wrote before the call ends with the space it wrote after it.
+        let state = ChatState::restored([
+            Row::complete(Role::User, "list"),
+            Row::complete(Role::Assistant, "I will use a tool for that.\n\n"),
+            Row::complete(Role::Assistant, "\nThat is what it returned."),
+            Row::complete(Role::Assistant, "Done."),
+        ]);
+
+        let rows = state.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            &*rows[1].text,
+            "I will use a tool for that.\n\nThat is what it returned.\n\nDone."
+        );
     }
 
     #[test]

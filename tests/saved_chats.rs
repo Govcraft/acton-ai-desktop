@@ -13,7 +13,7 @@ use acton_ai::memory::{
     CreateSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig, SCHEMA_VERSION,
     SchemaState, schema_state,
 };
-use acton_ai::messages::Message;
+use acton_ai::messages::{Message, MessageRole};
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::AgentId;
 use acton_ai_desktop::bridge::Feed;
@@ -809,7 +809,66 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
     for (again, before) in again.iter().zip(before.settled.iter()) {
         assert_eq!(showing(again), showing(before));
     }
-    drop(reopened);
+
+    // The engine keeps each turn's tool work in its history: what the
+    // model asked for and what came back, between a question and its
+    // answer. It is saved with the chat, it is not drawn as rows of its
+    // own, and it is not counted as something the person asked.
+    let tool_work = |messages: &[Message]| -> Vec<Message> {
+        messages
+            .iter()
+            .filter(|message| message.role == MessageRole::Tool || message.tool_calls.is_some())
+            .cloned()
+            .collect()
+    };
+    let kept = tool_work(&reopened.said);
+    assert_eq!(
+        kept.iter()
+            .filter(|message| message.role == MessageRole::Tool)
+            .count(),
+        2,
+        "the listing and the declined write each left a result"
+    );
+    assert_eq!(note::questions(&reopened.said), 3);
+    // The model gets it back when the chat goes on.
+    assert_eq!(tool_work(&reopened.history), kept);
+    let history = reopened.history.clone();
+    let stored = reopened.said.len();
+    let chats_file = library.feed.clone();
+    let (engine, mut bridge) = Engine::launch(Launch {
+        carried: Some(carried(reopened)),
+        ..Launch::new(
+            Model::Scripted(Pace::INSTANT),
+            ToolSetup::In {
+                folder: work.path().canonicalize()?,
+                changes: Changes::Ask,
+                sandbox: Sandbox::Off,
+            },
+        )
+    })
+    .await?;
+    bridge.intents.send(ask("four"));
+    shown(&mut bridge.feed, "the fourth answer", |view| {
+        view.live.is_none() && view.settled.len() == 8
+    })
+    .await?;
+    let went_on = engine.carried().messages;
+    assert_eq!(went_on.get(..history.len()), Some(&history[..]));
+    let mut chats = chats_file;
+    listed(&mut chats, "the fourth turn", |view| {
+        view.chats
+            .first()
+            .is_some_and(|chat| chat.messages >= stored + 2)
+    })
+    .await?;
+    engine.shutdown().await?;
+
+    // The fourth turn's note is on the fourth question, counted over what
+    // the store holds, tool work and all.
+    let mut notes = library.shelf.noted(&listed_chat.conversation).await?;
+    notes.sort_by_key(|kept| kept.turn);
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    assert_eq!(turns, [0, 1, 2, 3]);
     closing.close().await;
     Ok(())
 }
