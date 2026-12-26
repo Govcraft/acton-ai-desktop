@@ -1145,6 +1145,8 @@ impl ChatWindow {
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs()),
+            answers: &self.answers,
+            tools: &self.tools,
         };
         settings::pane(&shown, palette, cx)
     }

@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use acton_ai::config::ActonAIConfig;
+use acton_ai::config::{ActonAIConfig, ActonAIDefaults};
 use acton_ai::prelude::ProviderConfig;
 
 use crate::account::Choice;
@@ -148,8 +148,15 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// for the same reason: a tool the person denied in writing, or a sandbox
 /// they made stricter, must not come back looser in the window.
 ///
-/// Everything else is left out on purpose. MCP servers and skills wait for
-/// their own place in the window. Saved sessions, audit records and
+/// How many times a turn may call tools is kept too: someone who set it
+/// expects it to count, and the engine lists it among its settings. The
+/// rest of `[defaults]` is left out until each key has been looked at for
+/// a window.
+///
+/// Everything else is left out on purpose. The `acton-ai` command's own
+/// settings, `[cli]`, are the command's: what the window does about a
+/// change is the window's rule ([`Changes::in_setup`]). MCP servers and
+/// skills wait for their own place in the window. Saved sessions, audit records and
 /// telemetry belong to the `acton-ai` command's own folders, which the app
 /// does not write to.
 #[must_use]
@@ -161,7 +168,40 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         budget: config.budget,
         sandbox: config.sandbox,
         tool_policy: config.tool_policy,
+        defaults: config
+            .defaults
+            .and_then(|defaults| defaults.max_tool_rounds)
+            .map(|rounds| ActonAIDefaults {
+                max_tool_rounds: Some(rounds),
+                ..ActonAIDefaults::default()
+            }),
         ..ActonAIConfig::default()
+    }
+}
+
+/// The tables and top keys of a setup file that [`chat_only`] keeps whole.
+const KEPT_WHOLE: [&str; 6] = [
+    "providers",
+    "default_provider",
+    "context",
+    "budget",
+    "sandbox",
+    "tool_policy",
+];
+
+/// Whether the engine is given what a setup file says for `key`, the key
+/// in parts as the engine names its settings.
+///
+/// The engine compares what it holds with its file. For a key that
+/// [`chat_only`] leaves out, the engine never holds what the file says,
+/// at this start or at any other, so whatever it concludes from the
+/// comparison is not true of the app.
+#[must_use]
+pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
+    match key {
+        [table, ..] if KEPT_WHOLE.contains(&table.as_ref()) => true,
+        [table, name] => table.as_ref() == "defaults" && name.as_ref() == "max_tool_rounds",
+        _ => false,
     }
 }
 
@@ -557,6 +597,102 @@ approval = "auto"
         assert!(chat.mcp_servers.is_empty());
         assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_said_to_be_handed_on_is_what_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[context]
+auto_compact = false
+
+[budget]
+total_usd = 5.0
+
+[sandbox]
+enabled = true
+
+[tool_policy]
+deny = ["bash"]
+
+[defaults]
+max_tool_rounds = 3
+date_in_prompt = true
+
+[cli]
+approval = "auto"
+
+[mcp_servers.files]
+command = "some-server"
+"#,
+        )?;
+
+        let kept = serde_json::to_value(chat_only(full))?;
+        let kept = kept.as_object().ok_or("a setup is a table")?;
+        let set = |table: &str| {
+            kept.get(table).is_some_and(|value| {
+                !value.is_null()
+                    && value.as_object().is_none_or(|table| !table.is_empty())
+                    && value.as_array().is_none_or(|list| !list.is_empty())
+            })
+        };
+
+        // Every table said to be handed on whole is kept.
+        for table in KEPT_WHOLE {
+            assert!(set(table), "{table} was dropped");
+            assert!(handed_on(&[table, "anything"]), "{table}");
+        }
+        // And nothing is kept that is not said to be handed on.
+        for table in kept.keys().filter(|table| set(table)) {
+            assert!(
+                handed_on(&[table.as_str()]) || table == "defaults",
+                "{table} is kept and not said to be handed on"
+            );
+        }
+        assert!(handed_on(&["defaults", "max_tool_rounds"]));
+        assert!(!handed_on(&["defaults", "date_in_prompt"]));
+        assert!(!handed_on(&["defaults"]));
+        assert!(!handed_on(&["cli", "approval"]));
+        assert!(!handed_on(&["mcp_servers", "files", "command"]));
+        assert!(!handed_on::<&str>(&[]));
+        Ok(())
+    }
+
+    #[test]
+    fn of_the_defaults_only_the_tool_rounds_are_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[defaults]
+max_tool_rounds = 3
+max_repeated_rounds = 0
+date_in_prompt = true
+"#,
+        )?;
+
+        let kept = chat_only(full)
+            .defaults
+            .ok_or("the tool rounds were dropped")?;
+
+        assert_eq!(kept.max_tool_rounds, Some(3));
+        assert_eq!(kept.max_repeated_rounds, None);
+        assert_eq!(kept.date_in_prompt, None);
+
+        // A file that says nothing about them hands the engine no section.
+        let plain = acton_ai::config::from_str(
+            "[providers.local]\ntype = \"ollama\"\nmodel = \"qwen3:8b\"\n\n[defaults]\ndate_in_prompt = true\n",
+        )?;
+        assert!(chat_only(plain).defaults.is_none());
         Ok(())
     }
 
