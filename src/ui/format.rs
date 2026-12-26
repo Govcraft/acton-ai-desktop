@@ -6,11 +6,11 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
 
 use crate::account::Effort;
-use crate::caps::{Cost, Dollars, TokenCap};
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
@@ -20,7 +20,6 @@ use crate::models::{
 };
 use crate::servers::{Server, Whereabouts};
 use crate::skills::Skill;
-use crate::sources::Sources;
 use crate::trust::{Changes, Tools, shown};
 
 /// How many characters of a chat's first question make its name.
@@ -208,10 +207,10 @@ pub fn no_price_line(unpriced: &[String]) -> Option<String> {
 #[must_use]
 pub fn cost(cost: Cost) -> Option<String> {
     match cost {
-        Cost::NotShown => None,
         Cost::NoPrice => Some("no price in the setup, so what it cost is not known".to_owned()),
         Cost::NotReported => Some("cost not reported".to_owned()),
         Cost::Micros(micros) => Some(dollars(micros)),
+        _ => None,
     }
 }
 
@@ -311,7 +310,7 @@ pub fn page_link(page: &Source) -> Option<&str> {
 /// What the list of pages under an answer adds about the ones it does not
 /// name. `None` when it names them all.
 #[must_use]
-pub fn more_pages(sources: &Sources) -> Option<String> {
+pub fn more_pages(sources: &TurnSources) -> Option<String> {
     let excerpts = match (sources.excerpts, sources.pages.is_empty()) {
         (0, _) => None,
         (1, true) => Some("No page was opened. 1 search result was seen as an excerpt.".to_owned()),
@@ -1128,11 +1127,11 @@ pub fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::session::note::Bill;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     use super::*;
-    use crate::caps::Bill;
 
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
         Listed {
@@ -1193,11 +1192,11 @@ mod tests {
     #[test]
     fn what_the_list_of_pages_leaves_out_is_counted() {
         let said = |pages: usize, excerpts, unnamed| {
-            more_pages(&Sources {
-                pages: vec![page("https://a.example", "read"); pages],
-                excerpts,
-                unnamed,
-            })
+            let mut sources = TurnSources::default();
+            sources.pages = vec![page("https://a.example", "read"); pages];
+            sources.excerpts = excerpts;
+            sources.unnamed = unnamed;
+            more_pages(&sources)
         };
 
         assert_eq!(said(1, 0, 0), None);

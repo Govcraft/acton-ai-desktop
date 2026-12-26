@@ -16,6 +16,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use acton_ai::session::note::Dollars;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -28,7 +29,7 @@ use super::guidance;
 use super::remembered;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
-use crate::caps::{Dollars, TokenCaps};
+use crate::caps::TokenCaps;
 use crate::chat::state::Answers;
 use crate::instructions::InstructionsView;
 use crate::memory::MemoryView;
@@ -1037,6 +1038,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use acton_ai::session::note::TokenCap;
+
     use super::*;
 
     fn candidate(origin: Origin, file: &str) -> Candidate {
@@ -1278,16 +1281,9 @@ mod tests {
         };
         let stands = |used, cap| {
             TokenCaps::new(
-                [(
-                    Arc::from("local"),
-                    crate::caps::TokenCap {
-                        used,
-                        cap,
-                        estimated: false,
-                    },
-                )]
-                .into_iter()
-                .collect(),
+                [(Arc::from("local"), TokenCap::exact(used, cap))]
+                    .into_iter()
+                    .collect(),
             )
         };
 
@@ -1340,7 +1336,7 @@ mod tests {
         assert!(lines[1].starts_with("The setup gives no price for `far`"));
         // Without a cap the figure is said to be the run's.
         assert_eq!(
-            spent_lines(&spend_cap, Some(Dollars { cap: None, ..spent }), &[]),
+            spent_lines(&spend_cap, Some(Dollars::exact(spent.spent, None)), &[]),
             ["$0.42 spent in this run, at the setup's prices."]
         );
         // Nothing to say: nothing said, and never a zero.

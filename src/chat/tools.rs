@@ -7,13 +7,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::session::note::TurnSources;
 use acton_ai::stream::ExecutedToolCall;
 use acton_ai::tools::builtins::{SetupHint, WEB_SEARCH_TOOL, setup_hint};
 use mti::prelude::*;
 use serde_json::Value;
 
 use crate::memory::InQuestion;
-use crate::sources::Sources;
 
 /// Names one question put to the person: may this call run?
 ///
@@ -235,15 +235,15 @@ impl ToolCall {
 /// page's call returned says how far it was read, and a list that is
 /// wrong about that is worse than none.
 #[must_use]
-pub fn sources(tools: &[ToolCall]) -> Sources {
+pub fn sources(tools: &[ToolCall]) -> TurnSources {
     if tools
         .iter()
         .any(|tool| tool.shortened != Shortened::default())
     {
-        return Sources::default();
+        return TurnSources::default();
     }
     let returned: Vec<_> = tools.iter().filter_map(ToolCall::executed).collect();
-    Sources::of(&returned)
+    TurnSources::of(&returned)
 }
 
 /// How many calls of a turn the person approved themself.

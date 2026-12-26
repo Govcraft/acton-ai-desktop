@@ -2,7 +2,7 @@
 //!
 //! The messages of a saved chat hold what was said. What the window
 //! showed besides is in the note the app keeps with each turn
-//! ([`crate::library::note`]): the calls, how the turn ended, what it took
+//! ([`acton_ai::session::note`]): the calls, how the turn ended, what it took
 //! and where it was answered. [`of`] makes the note from the row a turn
 //! left, and [`drawn`] puts the two together again when the chat is
 //! opened.
@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use acton_ai::memory::{self, note::Noted};
 use acton_ai::messages::{Message, MessageRole};
+use acton_ai::session::note::{self, AnsweredBy, Kept, Note};
 use serde_json::Value;
 
 use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row};
 use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
-use crate::library::note::{self, AnsweredBy, Kept, Note};
 
 /// What stands under the start of an answer when the rest of it was not
 /// kept and no message holds it.
@@ -77,27 +77,26 @@ fn kept_consent(consent: &Consent) -> note::Consent {
 }
 
 fn kept_call(tool: &ToolCall) -> note::Tool {
-    note::Tool {
-        call: tool.call.to_string(),
-        name: tool.name.to_string(),
-        arguments: (*tool.arguments).clone(),
-        arguments_clipped: None,
-        at: tool.at,
-        consent: kept_consent(&tool.consent),
-        result: match &tool.progress {
-            Progress::Finished {
-                success,
-                summary,
-                output,
-            } => Some(note::Returned {
-                success: *success,
-                summary: summary.to_string(),
-                output: output.as_deref().cloned(),
-                output_clipped: None,
-            }),
-            Progress::Running | Progress::Unfinished => None,
-        },
-    }
+    let mut kept = note::Tool::new(
+        &*tool.call,
+        &*tool.name,
+        (*tool.arguments).clone(),
+        kept_consent(&tool.consent),
+    );
+    kept.at = tool.at;
+    kept.result = match &tool.progress {
+        Progress::Finished {
+            success,
+            summary,
+            output,
+        } => {
+            let mut returned = note::Returned::new(*success, &**summary);
+            returned.output = output.as_deref().cloned();
+            Some(returned)
+        }
+        Progress::Running | Progress::Unfinished => None,
+    };
+    kept
 }
 
 /// The note for the turn that left `row`.
@@ -123,24 +122,25 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
     };
     let reads_back = row.ending == Ending::Complete && *row.text == *answer_text(answered);
     let shown = (!row.text.is_empty() && !reads_back).then(|| row.text.to_string());
-    Note {
-        ending,
-        why,
-        shown,
-        shown_clipped: None,
-        answered_by: by,
-        receipt: row.receipt.as_ref().map(|receipt| note::Receipt {
-            elapsed_ms: u64::try_from(receipt.elapsed.as_millis()).unwrap_or(u64::MAX),
-            input_tokens: receipt.input_tokens,
-            cached_tokens: receipt.cached_tokens,
-            output_tokens: receipt.output_tokens,
-            cap: receipt.cap,
-            bill: receipt.bill,
-        }),
-        tools: row.tools.iter().map(kept_call).collect(),
-        tools_dropped: None,
-        sources: (*row.sources).clone(),
-    }
+    let mut kept = Note::ended(ending);
+    kept.why = why;
+    kept.shown = shown;
+    kept.answered_by = by;
+    kept.receipt = row.receipt.as_ref().map(kept_receipt);
+    kept.tools = row.tools.iter().map(kept_call).collect();
+    kept.sources = (*row.sources).clone();
+    kept
+}
+
+fn kept_receipt(receipt: &Receipt) -> note::Receipt {
+    let mut kept = note::Receipt::default();
+    kept.elapsed_ms = u64::try_from(receipt.elapsed.as_millis()).unwrap_or(u64::MAX);
+    kept.input_tokens = receipt.input_tokens;
+    kept.cached_tokens = receipt.cached_tokens;
+    kept.output_tokens = receipt.output_tokens;
+    kept.cap = receipt.cap;
+    kept.bill = receipt.bill;
+    kept
 }
 
 /// A place in `text` that is no further than `at` and lies between two
@@ -183,7 +183,8 @@ fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
             note::Consent::Allowed => Consent::Allowed,
             note::Consent::AlwaysAllowed => Consent::AlwaysAllowed,
             note::Consent::Declined => Consent::Declined,
-            note::Consent::Unanswered => Consent::Unanswered,
+            // And whatever word a later version has for it.
+            _ => Consent::Unanswered,
         },
         progress,
         shortened: Shortened {
@@ -224,14 +225,14 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
         note::Ending::Failed => Ending::Failed(Arc::from(note.why.as_deref().unwrap_or_default())),
         // The note does not say, so the messages do: an answer that is
         // there ran to its end, and one that is not was never on record.
-        note::Ending::Unanswered => row.ending,
+        _ => row.ending,
     };
     row.receipt = note.receipt.map(|receipt| Receipt {
         elapsed: Duration::from_millis(receipt.elapsed_ms),
         input_tokens: receipt.input_tokens,
         cached_tokens: receipt.cached_tokens,
         output_tokens: receipt.output_tokens,
-        turn: Arc::clone(&kept.engine_turn),
+        turn: Arc::from(kept.turn_id.to_string()),
         model: Arc::from(note.answered_by.as_ref().map_or("", |by| by.model.as_str())),
         cap: receipt.cap,
         bill: receipt.bill,
@@ -299,33 +300,24 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
 #[cfg(test)]
 mod tests {
     use acton_ai::memory::{COMPACTION_NOTICE, summary_message};
+    use acton_ai::session::note::{Bill, Cost, Dollars, Sent, TokenCap, TurnSources, VALUE_MAX};
     use acton_ai::shell::NOTE_OPENING;
+    use acton_ai::types::TurnId;
     use serde_json::json;
 
     use super::*;
-    use crate::caps::{Bill, Cost, Dollars};
-    use crate::library::note::{NOTE_MAX, Sent, VALUE_MAX};
-    use crate::sources::Sources;
 
     const ENGINE_TURN: &str = "turn_01h455vb4pex5vsknk084sn02q";
 
     fn by(model: &str, place: Sent) -> Option<AnsweredBy> {
-        Some(AnsweredBy {
-            provider: "local".to_owned(),
-            model: model.to_owned(),
-            place,
-        })
+        Some(AnsweredBy::new("local", model, place))
     }
 
     /// A note as the store gives it back: written, and read again.
-    fn kept(turn: usize, note: &Note) -> Kept {
-        let text = note.text(turn, NOTE_MAX).expect("the note is written");
-        let (turn, note) = note::read(&text).expect("the note is read");
-        Kept {
-            turn,
-            engine_turn: Arc::from(ENGINE_TURN),
-            note,
-        }
+    fn kept(question: usize, note: &Note) -> Kept {
+        let turn = TurnId::parse(ENGINE_TURN).expect("the name of a turn");
+        let stored = note.for_turn(turn, question).expect("the note is written");
+        note::read(&stored).expect("the note is read")
     }
 
     fn call(name: &str, at: usize, consent: Consent, progress: Progress) -> ToolCall {
@@ -484,7 +476,7 @@ mod tests {
             Message::assistant("Nothing is new."),
         ];
         let mut note = of(&researched(), by("model-a", Sent::Here), &said[1..]).clipped();
-        note.sources = Sources::default();
+        note.sources = TurnSources::default();
 
         // How far the long page was read went with the rest of it.
         let again = drawn(&said, &[kept(0, &note)]);
@@ -574,7 +566,7 @@ mod tests {
                 model: Arc::from("gemma3:27b"),
                 // Where the provider's tokens stood is part of what the
                 // window showed, and comes back with the rest.
-                cap: Some(crate::caps::TokenCap::exact(412_300, 2_000_000)),
+                cap: Some(TokenCap::exact(412_300, 2_000_000)),
                 // So is what the answer cost, and where the spend cap
                 // stood.
                 bill: Bill::of(
@@ -746,25 +738,11 @@ mod tests {
     fn a_call_is_never_placed_past_the_text_or_inside_a_character() {
         let mut note = of(&Row::complete(Role::Assistant, "né"), None, &[]);
         note.tools = vec![
-            note::Tool {
-                call: "a".to_owned(),
-                name: "bash".to_owned(),
-                arguments: Value::Null,
-                arguments_clipped: None,
-                at: 2,
-                consent: note::Consent::NotAsked,
-                result: None,
-            },
-            note::Tool {
-                call: "b".to_owned(),
-                name: "bash".to_owned(),
-                arguments: Value::Null,
-                arguments_clipped: None,
-                at: 4_000,
-                consent: note::Consent::NotAsked,
-                result: None,
-            },
+            note::Tool::new("a", "bash", Value::Null, note::Consent::NotAsked),
+            note::Tool::new("b", "bash", Value::Null, note::Consent::NotAsked),
         ];
+        note.tools[0].at = 2;
+        note.tools[1].at = 4_000;
 
         let rows = drawn(&[Message::user("hello")], &[kept(0, &note)]);
         let at: Vec<usize> = rows[1].tools.iter().map(|tool| tool.at).collect();
@@ -773,10 +751,7 @@ mod tests {
 
     #[test]
     fn a_note_that_does_not_say_how_its_turn_ended_leaves_that_to_the_messages() {
-        let unsaid = Note {
-            ending: note::Ending::Unanswered,
-            ..Note::default()
-        };
+        let unsaid = Note::ended(note::Ending::Unanswered);
         let said = [
             Message::user("one"),
             Message::assistant("First."),
@@ -790,12 +765,9 @@ mod tests {
 
     #[test]
     fn an_answer_whose_start_alone_was_kept_says_so_when_no_message_holds_it() {
-        let cut = Note {
-            ending: note::Ending::Stopped,
-            shown: Some("It began".to_owned()),
-            shown_clipped: Some(90_000),
-            ..Note::default()
-        };
+        let mut cut = Note::ended(note::Ending::Stopped);
+        cut.shown = Some("It began".to_owned());
+        cut.shown_clipped = Some(90_000);
 
         // Stopped, so no message holds the answer.
         let rows = drawn(&[Message::user("go on")], &[kept(0, &cut)]);

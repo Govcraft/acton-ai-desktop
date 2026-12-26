@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::Waiting;
+use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
 use acton_ai::types::ProposalId;
 use mti::prelude::*;
@@ -25,10 +26,9 @@ use super::Queue;
 use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
-use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
+use crate::caps::TokenCaps;
 use crate::memory::{Beside, Checked, InQuestion};
 use crate::own_command::{Line, Output, Ran};
-use crate::sources::Sources;
 use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -181,7 +181,7 @@ pub struct Row {
     /// says where in the text it was called.
     pub tools: Arc<[ToolCall]>,
     /// The web pages those calls drew on.
-    pub sources: Arc<Sources>,
+    pub sources: Arc<TurnSources>,
     /// How it ended.
     pub ending: Ending,
     /// What it took, for an answer that ran to its end.
@@ -4227,10 +4227,8 @@ mod tests {
         assert_eq!(bill, Bill::of(Cost::Micros(42_100), Some(capped)));
 
         // A total with no cap is the window's to show, not each answer's.
-        let uncapped = Dollars {
-            cap: None,
-            ..capped
-        };
+        let mut uncapped = capped;
+        uncapped.cap = None;
         let Outcome::Answered { bill, .. } =
             billed(Cost::Micros(42_100)).against(None, Some(uncapped))
         else {

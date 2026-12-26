@@ -24,17 +24,18 @@ use acton_ai::chatgpt::ChatGpt;
 use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::memory::{CompactionRecord, MemoryNews, claims_a_change_it_did_not_make};
 use acton_ai::messages::{Content, ContentPart, Message, MessageRole, Usage};
+use acton_ai::session::note::{self, AnsweredBy, Bill, Cost};
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
 use runtime::sync::{oneshot, watch};
+use serde_json::Value;
 
 use super::command;
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
-use crate::caps::{Bill, Books, Cost, Counted};
+use crate::caps::{Books, Counted};
 use crate::instructions::{self, InForce, InForceNow, prompt_with};
-use crate::library::note::{self, AnsweredBy};
 use crate::library::{Noted, OpenChat, TurnRecord};
 use crate::memory::{Checked, Remembering};
 
@@ -88,6 +89,32 @@ pub(super) fn without(text: &str, tokens: &[String]) -> Option<String> {
     }))
 }
 
+/// Applies `clean` to every text in a value: each text, and each name of
+/// a field. `clean` gives `None` for a text it leaves as it is.
+fn clean_value(value: &mut Value, clean: &impl Fn(&str) -> Option<String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(cleaned) = clean(text) {
+                *text = cleaned;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                clean_value(item, clean);
+            }
+        }
+        Value::Object(map) => {
+            let fields = std::mem::take(map);
+            for (name, mut field) in fields {
+                let name = clean(&name).unwrap_or(name);
+                clean_value(&mut field, clean);
+                map.insert(name, field);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// A message as it is saved: with every token of the sign-in taken out.
 ///
 /// The engine's history holds more than what was said: the calls the
@@ -114,11 +141,11 @@ pub fn scrubbed(mut message: Message, tokens: &[String]) -> Message {
     }
     message.content = content;
     for call in message.tool_calls.iter_mut().flatten() {
-        note::clean_value(&mut call.arguments, &clean);
+        clean_value(&mut call.arguments, &clean);
     }
     if let Some(reasoning) = &mut message.reasoning_state {
         for item in &mut reasoning.items {
-            note::clean_value(item, &clean);
+            clean_value(item, &clean);
         }
     }
     message
@@ -716,6 +743,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use acton_ai::messages::MessageRole;
+    use acton_ai::types::TurnId;
 
     use super::*;
 
@@ -848,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_token_is_taken_out_of_a_turns_note_before_the_note_is_cut() {
-        use crate::library::note::{HEAD_MAX, VALUE_MAX};
+        use acton_ai::session::note::{HEAD_MAX, VALUE_MAX};
         let token = "rt_made_up_refresh_token_0123456789";
         // The token lies across the place where a long output is cut.
         let output = format!(
@@ -870,11 +898,11 @@ mod tests {
             .expect("an output this long is kept as its start");
         assert!(!cut.head.contains(&token[..6]), "half a token was kept");
         assert!(cut.head.ends_with("[a sig"));
-        let text = noted
+        let stored = noted
             .note
-            .text(0, crate::library::note::NOTE_MAX)
+            .for_turn(TurnId::new(), 0)
             .expect("the note is written");
-        assert!(!text.contains(token));
+        assert!(!stored.text.contains(token));
     }
 
     #[test]

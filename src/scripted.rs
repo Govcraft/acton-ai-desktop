@@ -22,11 +22,10 @@ use std::time::Duration;
 use acton_ai::llm::{ClientRequest, LLMClientResponse, LLMEventStream};
 use acton_ai::messages::{MessageRole, ToolCall, Usage};
 use acton_ai::prelude::{LLMClient, LLMError, LLMStreamEvent, StopReason};
+use acton_ai::session::note::is_question;
 use async_trait::async_trait;
 use futures::stream;
 use serde_json::json;
-
-use crate::library::note::is_question;
 
 /// The name the scripted provider is registered under.
 pub const PROVIDER: &str = "scripted";

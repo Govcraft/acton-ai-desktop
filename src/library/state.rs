@@ -23,10 +23,10 @@ use std::sync::Arc;
 
 use acton_ai::memory::CompactionRecord;
 use acton_ai::messages::Message;
+use acton_ai::session::note::{self, Note};
 use acton_ai::types::ConversationId;
 
 use super::id::ChatId;
-use super::note::{self, Note};
 use super::place::Unsaved;
 
 /// A saved chat, as the list shows it.

@@ -45,7 +45,6 @@ pub mod servers;
 pub mod settings;
 pub mod setup;
 pub mod skills;
-pub mod sources;
 pub mod spent;
 pub mod theme;
 pub mod trust;

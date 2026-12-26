@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use acton_ai::session::note::TokenCap;
 use acton_ai_desktop::account::choice::{self, Choice};
 use acton_ai_desktop::account::{
     self, AccountBridge, AccountFeed, AccountIntent, AccountView, Browser, Closing, Ended, Models,
     Notice, Phase, service,
 };
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::caps::TokenCap;
 use acton_ai_desktop::chat::Ending;
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine;

@@ -16,10 +16,10 @@ use acton_ai::config::{
     SettingsOutcome, WithdrawChange,
 };
 use acton_ai::llm::ReasoningEffort;
+use acton_ai::session::note::{Dollars, TokenCap};
 use acton_ai::types::SettingsTicket;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Feed as ChatFeed;
-use acton_ai_desktop::caps::{Dollars, TokenCap};
 use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::settings::actor::Settings;

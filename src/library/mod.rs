@@ -23,7 +23,6 @@
 mod actor;
 pub mod hold;
 pub mod id;
-pub mod note;
 mod owner;
 pub mod place;
 pub mod state;
@@ -40,10 +39,10 @@ use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{oneshot, watch};
 use acton_reactive::prelude::*;
 
+pub use acton_ai::session::note::Kept;
 pub use actor::LibraryIntent;
 pub use hold::Hold;
 pub use id::ChatId;
-pub use note::Kept;
 pub use place::{Place, Unsaved};
 pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
 

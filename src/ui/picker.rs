@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use acton_ai::session::note::Dollars;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -17,7 +18,6 @@ use super::account::plan_notice;
 use super::format;
 use super::window::ChatWindow;
 use crate::account::{EFFORTS, Effort};
-use crate::caps::Dollars;
 use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
