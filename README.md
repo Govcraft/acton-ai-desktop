@@ -16,6 +16,8 @@ cargo run
 
 Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight.
 
+Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
+
 ### Which model answers
 
 The app reads the same kind of file as the `acton-ai` command and uses the first of these that exists:
@@ -169,7 +171,7 @@ A few things to know:
 
 ### Saved chats
 
-Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn you stopped, or one that failed, is saved as your question with no answer. Nothing is saved for a chat in which nothing was said.
+Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn you stopped, or one that failed, is saved as your question with no answer. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.
 
 - The chats are in `acton-ai-desktop/chats.db` in your data folder (`~/.local/share` on Linux), a file only you can read. It is the engine's own session store, opened on a file of the app's: the `acton-ai` command's sessions are in another file and are never touched.
 - A token of your ChatGPT sign-in that turns up in a question or an answer is taken out before the turn is saved.

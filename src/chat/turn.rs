@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::chatgpt::ChatGpt;
-use acton_ai::conversation::{Conversation, StreamToken};
+use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::memory::CompactionRecord;
-use acton_ai::messages::{Content, ContentPart, Message, Usage};
+use acton_ai::messages::{Content, ContentPart, Message, MessageRole, Usage};
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
@@ -32,7 +32,7 @@ use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Bill, Books, Cost, Counted};
 use crate::library::note::{self, AnsweredBy};
-use crate::library::{Noted, OpenChat};
+use crate::library::{Noted, OpenChat, TurnRecord};
 
 /// How long the session and the broker each get to answer the task that
 /// saves a turn. Neither waits for anything, so this is only ever used up
@@ -268,6 +268,68 @@ pub fn cut(
     Some((vec![asked.clone()], answered.to_vec()))
 }
 
+/// A question that stands at the end of the history with no answer to it,
+/// as a turn that was stopped or failed leaves it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Standing {
+    question: Message,
+    /// The last message there is: the question, or the last of the tool
+    /// work the turn left after it.
+    last: Message,
+}
+
+/// Whether `message` is part of a tool round: the calls a model asked for,
+/// or what one of them returned.
+fn is_tool_work(message: &Message) -> bool {
+    message.role == MessageRole::Tool
+        || message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+}
+
+/// `question` as it stands unanswered at the end of `history`, if it does.
+///
+/// This is when the engine takes a message sent again for the one that is
+/// there, and does not add it a second time.
+#[must_use]
+pub fn standing(history: &[Message], question: &str) -> Option<Standing> {
+    let asked = history.iter().rfind(|message| !is_tool_work(message))?;
+    (*asked == Message::user(question))
+        .then(|| history.last())
+        .flatten()
+        .map(|last| Standing {
+            question: asked.clone(),
+            last: last.clone(),
+        })
+}
+
+/// What another try at `standing` left in the history: the question, which
+/// was there already, and what came back this time.
+///
+/// Whatever the earlier tries left after the question is theirs and was
+/// saved with them, so what this one left begins after the last message
+/// that was there. A summary the turn made can have taken that message
+/// into itself. Then everything after the summary is new.
+#[must_use]
+pub fn cut_again(history: &[Message], standing: &Standing) -> (Vec<Message>, Vec<Message>) {
+    // An older result can have been shortened since, so a result is known
+    // by its call.
+    let is_last = |message: &Message| match &standing.last.tool_call_id {
+        Some(call) => message.tool_call_id.as_ref() == Some(call),
+        None => *message == standing.last,
+    };
+    let from = history
+        .iter()
+        .rposition(is_last)
+        .or_else(|| history.iter().rposition(|message| !is_tool_work(message)))
+        .map_or(0, |last| last + 1);
+    (
+        vec![standing.question.clone()],
+        history.get(from..).unwrap_or_default().to_vec(),
+    )
+}
+
 /// What the window showed of a turn, as it is kept with the turn.
 ///
 /// `answered` are the messages the turn left after its question, as the
@@ -337,7 +399,7 @@ async fn finishing(
 async fn report(
     conversation: &Conversation,
     saving: &Saving,
-    before: usize,
+    before: &Before,
     compactions: Vec<CompactionRecord>,
     shown: Option<(Finishing, AnsweredBy)>,
 ) {
@@ -348,9 +410,14 @@ async fn report(
         tracing::warn!(%error, "the history was read before the turn had settled");
     }
     let history = conversation.history();
-    let Some((asked, answered)) = cut(&history, before, compactions.len()) else {
+    let left = match &before.standing {
+        Some(standing) => Some(cut_again(&history, standing)),
+        None => cut(&history, before.len, compactions.len()),
+    };
+    let Some((asked, answered)) = left else {
         return;
     };
+    let again = before.standing.is_some();
     // Read now and not once at the start: tokens are replaced as they are
     // renewed. The list is compared against and dropped, never kept.
     let tokens = match &saving.sign_in {
@@ -367,17 +434,31 @@ async fn report(
         .into_iter()
         .map(|record| scrubbed_summary(record, &tokens))
         .collect();
-    let note = shown.map(|(finishing, by)| kept(&finishing, by, &answered, &tokens));
+    // The messages of two tries at a question read back as one answer, so
+    // what each of them showed is kept in its own note.
+    let read_back: &[Message] = if again { &[] } else { &answered };
+    let note = shown.map(|(finishing, by)| Box::new(kept(&finishing, by, read_back, &tokens)));
     saving
         .chat
         .turn_ended(
             Arc::clone(&saving.prompt),
-            clean(asked),
-            compactions,
-            clean(answered),
-            note,
+            TurnRecord {
+                asked: clean(asked),
+                again,
+                compactions,
+                answered: clean(answered),
+                note,
+            },
         )
         .await;
+}
+
+/// The history as a turn found it.
+struct Before {
+    /// How long it was.
+    len: usize,
+    /// The question at its end, when the turn is another try at it.
+    standing: Option<Standing>,
 }
 
 /// One turn to run: the question, the row its answer fills, and the way to
@@ -387,6 +468,8 @@ pub struct Asked {
     pub answer: EntryId,
     /// What the person wrote.
     pub question: String,
+    /// Whether this is another try at a question that has no answer yet.
+    pub again: bool,
     /// Fires when the person stops the turn.
     pub stop: oneshot::Receiver<()>,
     /// What answers it, and where it is sent for that.
@@ -419,14 +502,22 @@ pub async fn run(
     let Asked {
         answer,
         question,
+        again,
         stop,
         by,
         shown,
     } = asked;
     let relay = start_relay(&mut runtime, &session, &answer).await;
-    let before = conversation.len();
+    let history = conversation.history();
+    let before = Before {
+        len: history.len(),
+        standing: again.then(|| standing(&history, &question)).flatten(),
+    };
+    drop(history);
+    let options = TurnOptions::new().stream_to(&relay);
+    let options = if again { options.again() } else { options };
     let (outcome, compactions) = {
-        let turn = std::pin::pin!(conversation.send_streaming(question, &relay));
+        let turn = std::pin::pin!(conversation.send_with(question, options));
         match future::select(turn, stop).await {
             Either::Left((result, _)) => outcome_of(result, |usage| {
                 books.as_ref().map_or(Cost::NotShown, |books| {
@@ -459,7 +550,7 @@ pub async fn run(
         let left = finishing(&runtime, &session, &shown, ends, &by.model)
             .await
             .map(|finishing| (finishing, by));
-        report(&conversation, saving, before, compactions, left).await;
+        report(&conversation, saving, &before, compactions, left).await;
     }
     session
         .send(TurnFinished {
@@ -775,6 +866,52 @@ mod tests {
         let (asked, answered) = cut(&history[..5], 2, 0).expect("the turn left something");
         assert_eq!(texts(&asked), ["read it"]);
         assert_eq!(answered, [asked_for, returned]);
+    }
+
+    #[test]
+    fn a_question_stands_until_it_is_answered() {
+        let [asked_for, returned] = read_a_file();
+        let mut history = vec![Message::user("one"), Message::assistant("1")];
+        assert_eq!(standing(&history, "one"), None);
+
+        history.push(Message::user("read it"));
+        let alone = standing(&history, "read it").expect("it has no answer");
+        assert_eq!(alone.last, Message::user("read it"));
+        assert_eq!(standing(&history, "one"), None);
+
+        // Tool work is not an answer.
+        history.extend([asked_for, returned.clone()]);
+        let worked = standing(&history, "read it").expect("it has no answer");
+        assert_eq!(worked.last, returned);
+
+        history.push(Message::assistant("It says hello."));
+        assert_eq!(standing(&history, "read it"), None);
+        assert_eq!(standing(&[], "read it"), None);
+    }
+
+    #[test]
+    fn another_try_left_only_what_came_after_the_try_before_it() {
+        let [asked_for, returned] = read_a_file();
+        let mut history = vec![Message::user("read it"), asked_for, returned];
+        let before = standing(&history, "read it").expect("it has no answer");
+
+        // Stopped again, before anything came back.
+        let (asked, answered) = cut_again(&history, &before);
+        assert_eq!(texts(&asked), ["read it"]);
+        assert!(answered.is_empty());
+
+        // An older result is shortened when the history grows too long.
+        let shortened = history.last_mut().expect("the result");
+        *shortened = Message::tool("call_01h455vb4pex5vsknk084sn02q", "[left out]");
+        history.push(Message::assistant("It says hello."));
+        let (asked, answered) = cut_again(&history, &before);
+        assert_eq!(texts(&asked), ["read it"]);
+        assert_eq!(texts(&answered), ["It says hello."]);
+
+        // A summary went in before the question.
+        history.insert(0, acton_ai::memory::summary_message("in short"));
+        let (_, answered) = cut_again(&history, &before);
+        assert_eq!(texts(&answered), ["It says hello."]);
     }
 
     #[test]

@@ -1230,6 +1230,19 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.set_value("", window, cx));
     }
 
+    /// Puts the last question to the model again. What is typed in the
+    /// message box stays there.
+    pub(super) fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() {
+            return;
+        }
+        self.missed = None;
+        self.intents.send(Intent::Retry);
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     /// Opens a tool call, or closes it again.
     pub(super) fn toggle(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
         if !self.opened.remove(&call) {

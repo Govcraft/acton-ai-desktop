@@ -94,7 +94,9 @@ fn kept_call(tool: &ToolCall) -> note::Tool {
 /// into the note only when those messages would not give the same text
 /// back: a turn that was stopped leaves none of it among them, and an
 /// answer that called tools is there in pieces, while each call says
-/// where in the text as it arrived it was made.
+/// where in the text as it arrived it was made. A turn that did not run to
+/// its end keeps it either way: the question can be tried again, and the
+/// messages of both tries then read back as one answer.
 ///
 /// Nothing is cleaned or cut here. Whoever saves the note does both, in
 /// that order.
@@ -106,8 +108,8 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
         Ending::Failed(why) => (note::Ending::Failed, Some(why.to_string())),
         Ending::Unanswered => (note::Ending::Unanswered, None),
     };
-    let shown =
-        (!row.text.is_empty() && *row.text != *answer_text(answered)).then(|| row.text.to_string());
+    let reads_back = row.ending == Ending::Complete && *row.text == *answer_text(answered);
+    let shown = (!row.text.is_empty() && !reads_back).then(|| row.text.to_string());
     Note {
         ending,
         why,
@@ -231,6 +233,10 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
 /// ended and what it took. A turn with none, such as one saved before the
 /// app kept notes, is drawn from its messages: what was said, and a row
 /// that says so where no answer is on record.
+///
+/// A question that was tried more than once has a note for each try, in
+/// the order they were made, and gets a row for each. What its messages
+/// hold is the last try's: what an earlier one showed is in its note.
 #[must_use]
 pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
     // Which question each question row is. A note names its question by
@@ -250,22 +256,26 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
     }
     let placed = note::by_question(notes.iter().cloned(), questions);
     let mut numbers = numbers.into_iter();
-    // The note of the question whose answer comes next.
-    let mut due: Option<&Kept> = None;
+    // The notes of the question whose answer comes next.
+    let mut due: &[Kept] = &[];
     ChatState::restored(rows)
         .rows()
         .iter()
-        .map(|row| match row.role {
+        .flat_map(|row| match row.role {
             Role::User => {
                 due = numbers
                     .next()
                     .and_then(|number| placed.get(number))
-                    .and_then(Option::as_ref);
-                row.clone()
+                    .map_or(&[], Vec::as_slice);
+                vec![row.clone()]
             }
-            Role::Assistant => match due.take() {
-                Some(kept) => noted(row.clone(), kept),
-                None => row.clone(),
+            Role::Assistant => match std::mem::take(&mut due).split_last() {
+                Some((last, earlier)) => earlier
+                    .iter()
+                    .map(|kept| noted(Row::unanswered(), kept))
+                    .chain([noted(row.clone(), last)])
+                    .collect(),
+                None => vec![row.clone()],
             },
         })
         .collect()
@@ -370,6 +380,52 @@ mod tests {
 
         assert!(again[1].tools[1].shortened.output.is_some());
         assert_eq!(again[1].sources, row.sources);
+    }
+
+    #[test]
+    fn a_question_that_was_tried_twice_is_drawn_with_both_tries() {
+        let first = Row {
+            text: Arc::from("I will look."),
+            ending: Ending::Stopped,
+            tools: [call(
+                "read_file",
+                12,
+                Consent::Allowed,
+                returned(json!("hi")),
+            )]
+            .into(),
+            ..Row::unanswered()
+        };
+        let second = Row::complete(Role::Assistant, "It says hi.");
+        let round = [
+            Message::assistant_with_tools(
+                "I will look.",
+                vec![acton_ai::messages::ToolCall {
+                    id: "call_read_file".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({ "path": "notes.txt" }),
+                }],
+            ),
+            Message::tool("call_read_file", "hi"),
+        ];
+        let notes = [
+            kept(0, &of(&first, by("model-a", Sent::Here), &round)),
+            // Another try keeps its text, whatever its messages say.
+            kept(0, &of(&second, by("model-b", Sent::Here), &[])),
+        ];
+        let said: Vec<Message> = [Message::user("read it")]
+            .into_iter()
+            .chain(round)
+            .chain([Message::assistant("It says hi."), Message::user("thanks")])
+            .collect();
+
+        let rows = drawn(&said, &notes);
+
+        assert_eq!(rows.len(), 5);
+        assert_eq!(shown(&rows[1]), shown(&first));
+        assert_eq!(shown(&rows[2]), shown(&second));
+        assert_eq!(&*rows[3].text, "thanks");
+        assert_eq!(rows[4].ending, Ending::Unanswered);
     }
 
     #[test]

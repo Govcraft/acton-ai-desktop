@@ -51,6 +51,10 @@ pub enum Intent {
         /// What they wrote.
         text: String,
     },
+    /// Put the last question to the model again. One with no answer is
+    /// tried again where it stands; one that was answered is asked once
+    /// more. Does nothing while a turn runs.
+    Retry,
     /// Stop the turn in flight.
     Stop,
     /// Answer the question of whether a call may run.
@@ -376,6 +380,11 @@ pub fn configure(
                     question: EntryId::new(),
                     answer: EntryId::new(),
                     text: text.clone(),
+                    at,
+                },
+                Intent::Retry => Event::RetryRequested {
+                    question: EntryId::new(),
+                    answer: EntryId::new(),
                     at,
                 },
                 Intent::Stop => Event::StopRequested,
@@ -726,7 +735,11 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             return Some(Handed::Decision((reply, decision)));
         }
         Effect::AnswerProposal { id, answer } => return proposal_answered(actor, &id, answer),
-        Effect::StartTurn { answer, text } => {
+        Effect::StartTurn {
+            answer,
+            text,
+            again,
+        } => {
             let conversation = actor.model.conversation.clone()?;
             let (stop, stopped) = oneshot::channel();
             actor.model.stop = Some(stop);
@@ -748,6 +761,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             let asked = Asked {
                 answer,
                 question: text,
+                again,
                 stop: stopped,
                 by,
                 shown: actor.model.feed.subscribe(),

@@ -17,12 +17,14 @@ use acton_ai::messages::{Message, MessageRole};
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::AgentId;
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::chat::{ChatView, Consent, Ending, Intent, Progress, Role, Row, Step, noted};
+use acton_ai_desktop::chat::{
+    ChatView, Consent, Ending, Intent, Progress, Retry, Role, Row, Step, noted,
+};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::note::{self, Sent};
 use acton_ai_desktop::library::{
     self, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
-    Reopened, Unsaved,
+    Reopened, TurnRecord, Unsaved,
 };
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::trust::{Changes, Sandbox};
@@ -62,10 +64,11 @@ async fn listed(
 async fn turn(chat: &OpenChat, asked: &str, answered: Option<&str>) {
     chat.turn_ended(
         "Be brief.".into(),
-        vec![Message::user(asked)],
-        Vec::new(),
-        answered.map(Message::assistant).into_iter().collect(),
-        None,
+        TurnRecord {
+            asked: vec![Message::user(asked)],
+            answered: answered.map(Message::assistant).into_iter().collect(),
+            ..TurnRecord::default()
+        },
     )
     .await;
 }
@@ -681,6 +684,95 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
         note::latest(&library.shelf.said(&conversation).await?, &notes),
         Some(Sent::BuiltIn)
     );
+    closing.close().await;
+    Ok(())
+}
+
+/// A question whose turn was stopped can be tried again. It is saved once,
+/// with both tries under it, and the chat reads back as the window showed
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_is_tried_again_is_saved_once_with_every_try() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+
+    let slow = Pace {
+        first: Duration::from_secs(600),
+        between: Duration::ZERO,
+    };
+    let (engine, mut bridge) = Engine::launch(saving(slow, &chat, None)).await?;
+    // There is nothing to try again yet.
+    bridge.intents.send(Intent::Retry);
+    bridge.intents.send(ask("one"));
+    shown(&mut bridge.feed, "the model had the question", |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.step == Step::Thinking)
+    })
+    .await?;
+    bridge.intents.send(Intent::Stop);
+    let view = shown(&mut bridge.feed, "the stop", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // The next try is answered by another engine, as when the person picks
+    // another model because the first one hangs.
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    bridge.intents.send(Intent::Retry);
+    let view = shown(&mut bridge.feed, "the answer", |view| {
+        view.live.is_none() && view.settled.len() == 3
+    })
+    .await?;
+    assert_eq!(view.settled[1].ending, Ending::Stopped);
+    assert_eq!(view.settled[2].ending, Ending::Complete);
+    assert_eq!(&*view.settled[2].text, scripted::reply_for(1));
+    // The model was asked one question, not two.
+    let listing = listed(&mut chats, "the answer", |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 2)
+    })
+    .await?;
+    let conversation = listing.chats[0].conversation.clone();
+    let said = library.shelf.said(&conversation).await?;
+    assert_eq!(texts(&said), ["one", scripted::reply_for(1)]);
+    let notes = library.shelf.noted(&conversation).await?;
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    assert_eq!(turns, [0, 0]);
+    let again = noted::drawn(&said, &notes);
+    assert_eq!(
+        again.iter().map(showing).collect::<Vec<_>>(),
+        view.settled.iter().map(showing).collect::<Vec<_>>()
+    );
+
+    // It has its answer now, so another try asks it once more.
+    assert_eq!(view.retry(), Some(Retry::AskAgain));
+    bridge.intents.send(Intent::Retry);
+    shown(&mut bridge.feed, "the second answer", |view| {
+        view.live.is_none() && view.settled.len() == 5
+    })
+    .await?;
+    listed(&mut chats, "the second answer", |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 4)
+    })
+    .await?;
+    let said = library.shelf.said(&conversation).await?;
+    assert_eq!(
+        texts(&said),
+        ["one", scripted::reply_for(1), "one", scripted::reply_for(2)]
+    );
+    let notes = library.shelf.noted(&conversation).await?;
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    assert_eq!(turns, [0, 0, 1]);
+
+    engine.shutdown().await?;
+    drop(chat);
     closing.close().await;
     Ok(())
 }

@@ -19,7 +19,7 @@ use super::calls::{self, Part, Tooling};
 use super::format;
 use super::proposal;
 use super::turns::{Answer, Turn};
-use crate::chat::{Ending, EntryId, LiveView, Row, Step, ToolCall};
+use crate::chat::{Ending, EntryId, LiveView, Retry, Row, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -33,6 +33,17 @@ pub fn has_margin(window: Pixels) -> bool {
 /// One turn of the conversation, with the margin column beside it when
 /// `with_margin` is set.
 pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette) -> AnyElement {
+    let earlier = turn.earlier.iter().flat_map(|row| {
+        [
+            drawn(row, turn.number, tooling, palette),
+            sources(row, palette),
+            receipt(row, palette),
+        ]
+    });
+    let settled = match &turn.answer {
+        Answer::Settled(row) => Some(row),
+        Answer::Live(_) | Answer::Missing => None,
+    };
     h_flex()
         .w_full()
         .items_start()
@@ -43,9 +54,11 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .gap(space::S4)
                 .child(header(turn.number, palette))
                 .children(turn.question.as_ref().map(|row| question(row, palette)))
+                .children(earlier.flatten())
                 .children(answer(turn, tooling, palette))
-                .children(sources(&turn.answer, palette))
-                .children(receipt(&turn.answer, palette)),
+                .children(settled.and_then(|row| sources(row, palette)))
+                .children(settled.and_then(|row| receipt(row, palette)))
+                .children(turn.retry.map(|retry| again(retry, turn.number, tooling))),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
         .into_any_element()
@@ -85,47 +98,82 @@ fn question(row: &Row, palette: Palette) -> Div {
         )
 }
 
+/// What the button that puts the question to the model again says.
+const fn retry_label(retry: Retry) -> &'static str {
+    match retry {
+        Retry::TryAgain => "Try again",
+        Retry::AskAgain => "Ask again",
+    }
+}
+
+/// The button under the last turn that puts its question to the model
+/// again.
+fn again(retry: Retry, turn: usize, tooling: &Tooling) -> Div {
+    let label = retry_label(retry);
+    let window = tooling.window.clone();
+    h_flex().pl(size::INDENT).child(
+        Button::new(SharedString::from(format!("retry-{turn}")))
+            .label(label)
+            .accessibility_label(format!("{label}: turn {turn}"))
+            .outline()
+            .xsmall()
+            .on_click(move |_, app, cx| {
+                // Fails only when the window has closed.
+                let _ = window.update(cx, |window, cx| window.retry(app, cx));
+            }),
+    )
+}
+
 /// The answer: what the model wrote as formatted text, with each tool call
 /// at the place it was made. While nothing has arrived it says what is
 /// known. A proposal the turn waits on stands at its end.
 fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
-    let (id, text, tools, live) = match &turn.answer {
+    let live = match &turn.answer {
         Answer::Missing => return None,
-        Answer::Live(live) => (&live.id, &live.text, &live.tools, Some(live)),
-        Answer::Settled(row) => (&row.id, &row.text, &row.tools, None),
+        Answer::Settled(row) => return drawn(row, turn.number, tooling, palette),
+        Answer::Live(live) => live,
     };
-    let parts = calls::parts(text, tools);
+    let parts = calls::parts(&live.text, &live.tools);
     let asked = live
-        .and_then(|live| live.proposal.as_ref())
+        .proposal
+        .as_ref()
         .map(|asked| proposal::card(asked, tooling, palette));
     if parts.is_empty() && asked.is_none() {
-        return live.map(|live| {
+        return Some(
             div()
                 .pl(size::INDENT)
                 .typeset(Type::BODY)
                 .text_color(palette.mute)
-                .child(format!("{}…", live.step.label()))
-        });
+                .child(format!("{}…", live.step.label())),
+        );
     }
-    let drawn = written(
-        id,
+    let pieces = written(
+        &live.id,
         turn.number,
         &parts,
-        tools,
-        live.is_some(),
+        &live.tools,
+        true,
         tooling,
         palette,
     );
-    Some(v_flex().gap(space::S4).children(drawn).children(asked))
+    Some(v_flex().gap(space::S4).children(pieces).children(asked))
+}
+
+/// An answer that has ended, or what a try that was stopped or failed left
+/// of one. Nothing when nothing had arrived.
+fn drawn(row: &Row, turn: usize, tooling: &Tooling, palette: Palette) -> Option<Div> {
+    let parts = calls::parts(&row.text, &row.tools);
+    (!parts.is_empty()).then(|| {
+        v_flex().gap(space::S4).children(written(
+            &row.id, turn, &parts, &row.tools, false, tooling, palette,
+        ))
+    })
 }
 
 /// The web pages a finished answer drew on: those the turn opened, how far
 /// each was read, and how many more it saw only in a search. The words are
 /// the window's, from the record of the calls, and not the model's.
-fn sources(answer: &Answer, palette: Palette) -> Option<Div> {
-    let Answer::Settled(row) = answer else {
-        return None;
-    };
+fn sources(row: &Row, palette: Palette) -> Option<Div> {
     if row.sources.is_empty() {
         return None;
     }
@@ -296,10 +344,7 @@ fn receipt_line(row: &Row) -> Option<String> {
 
 /// What a finished turn took, between two dashed rules. The line is a text
 /// view, so it can be selected and copied like the answer above it.
-fn receipt(answer: &Answer, palette: Palette) -> Option<Div> {
-    let Answer::Settled(row) = answer else {
-        return None;
-    };
+fn receipt(row: &Row, palette: Palette) -> Option<Div> {
     let line = receipt_line(row)?;
     let (mark, color) = match row.ending {
         Ending::Complete => (mark(palette.ok, true), palette.mute),
