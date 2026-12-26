@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
 use acton_ai_desktop::engine::{self, Source};
+use acton_ai_desktop::instructions::{self, Wanted};
 use acton_ai_desktop::library;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
@@ -54,8 +55,9 @@ fn asked(mut arguments: impl Iterator<Item = String>) -> Asked {
 
 /// The scripted model if it was asked for. Otherwise what the person last
 /// picked to answer with, and how much to reason: a provider of this
-/// machine's setup files, or one of the models of their ChatGPT plan.
-fn source(account: Option<&AccountBridge>) -> Source {
+/// machine's setup files, or one of the models of their ChatGPT plan. With
+/// it go the `instructions` this run uses.
+fn source(account: Option<&AccountBridge>, instructions: Wanted) -> Source {
     account.map_or(Source::Script(Pace::DEMO), |account| {
         let remembered =
             choice::file_here().map_or_else(Default::default, |file| choice::read(&file));
@@ -64,6 +66,7 @@ fn source(account: Option<&AccountBridge>) -> Source {
             answer_with: remembered.choice,
             effort: remembered.effort,
             account: account.plan.clone(),
+            instructions,
         }
     })
 }
@@ -93,13 +96,15 @@ fn main() -> anyhow::Result<()> {
     };
     // The saved chats live as long as the app too. Only the person's own
     // run on a real model keeps them in their data folder.
-    let (library, chats_closing) =
-        library::begin(library::place::place_here(asked.scripted), workers.handle());
+    let place = library::place::place_here(asked.scripted);
+    // What the person answers about a project's files is kept beside them.
+    let steering = instructions::wanted(&place, dirs::home_dir().as_deref());
+    let (library, chats_closing) = library::begin(place, workers.handle());
     // So does the count against the setup's caps: each engine goes on
     // from where the one before it stopped, until the app closes.
     let (spent, spent_closing) = spent::begin(workers.handle());
     let start = Start {
-        source: source(account.as_ref()),
+        source: source(account.as_ref(), steering),
         folder: engine::folder_here(asked.workspace.as_deref()),
         workers: workers.handle().clone(),
         account,

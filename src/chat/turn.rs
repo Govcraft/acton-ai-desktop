@@ -19,6 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::audit::ContextSource;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::memory::CompactionRecord;
@@ -31,6 +32,7 @@ use runtime::sync::{oneshot, watch};
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Bill, Books, Cost, Counted};
+use crate::instructions::{self, InForce, InForceNow, prompt_with};
 use crate::library::note::{self, AnsweredBy};
 use crate::library::{Noted, OpenChat, TurnRecord};
 
@@ -478,6 +480,59 @@ pub struct Asked {
     pub shown: watch::Receiver<ChatView>,
 }
 
+/// The way to the files that steer the model, for the task of each turn.
+#[derive(Clone, Debug)]
+pub struct Guided {
+    /// The actor that knows which files are in force.
+    pub by: SupervisedChild,
+    /// What the app says to the model before any file.
+    pub base: Arc<str>,
+}
+
+/// How long the files get to be looked at before a question goes out
+/// without them.
+const LOOK_WAIT: Duration = Duration::from_secs(2);
+
+impl Guided {
+    /// What the model is given with a question that is sent now. Nothing
+    /// when the actor does not say: a file is used only when it is known
+    /// that the person agreed to it as it is.
+    async fn in_force(&self) -> InForce {
+        let Some(by) = self.by.current() else {
+            tracing::warn!("no actor is running to say which AGENTS.md files are in force");
+            return InForce::default();
+        };
+        match by.ask_with_timeout(InForceNow, LOOK_WAIT).await {
+            Ok(said) => said.given,
+            Err(error) => {
+                tracing::warn!(%error, "the question goes out without the AGENTS.md files");
+                InForce::default()
+            }
+        }
+    }
+
+    /// Sees to it that the next question carries the files in force, and
+    /// names them for the engine's record.
+    ///
+    /// Only one turn runs at a time, so nothing changes the prompt between
+    /// this and the question.
+    async fn steer(&self, conversation: &Conversation) -> Vec<ContextSource> {
+        let InForce { fragment, sources } = self.in_force().await;
+        let prompt = prompt_with(&self.base, &fragment);
+        if conversation.system_prompt().as_deref() != Some(prompt.as_str()) {
+            conversation.set_system_prompt(prompt).await;
+        }
+        sources
+    }
+
+    /// Has the files looked at once more: the model may have changed one.
+    async fn look_again(&self) {
+        if let Some(by) = self.by.current() {
+            by.send(instructions::Intent::Look).await;
+        }
+    }
+}
+
 /// Runs one turn, hands what it left to the saved chats if the session is
 /// saved, and reports its outcome to the session.
 ///
@@ -498,6 +553,7 @@ pub async fn run(
     asked: Asked,
     saving: Option<Saving>,
     books: Option<Books>,
+    guided: Option<Guided>,
 ) {
     let Asked {
         answer,
@@ -507,6 +563,12 @@ pub async fn run(
         by,
         shown,
     } = asked;
+    // Before the turn can be stopped, so that a question the person stops
+    // is in the history like any other. It takes a moment at most.
+    let sources = match &guided {
+        Some(guided) => guided.steer(&conversation).await,
+        None => Vec::new(),
+    };
     let relay = start_relay(&mut runtime, &session, &answer).await;
     let history = conversation.history();
     let before = Before {
@@ -514,7 +576,9 @@ pub async fn run(
         standing: again.then(|| standing(&history, &question)).flatten(),
     };
     drop(history);
-    let options = TurnOptions::new().stream_to(&relay);
+    let options = TurnOptions::new()
+        .stream_to(&relay)
+        .context_sources(sources);
     let options = if again { options.again() } else { options };
     let (outcome, compactions) = {
         let turn = std::pin::pin!(conversation.send_with(question, options));
@@ -559,6 +623,9 @@ pub async fn run(
             counted,
         })
         .await;
+    if let Some(guided) = &guided {
+        guided.look_again().await;
+    }
 }
 
 #[cfg(test)]

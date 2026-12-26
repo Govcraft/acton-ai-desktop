@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -22,13 +23,16 @@ use super::picker::{self, Shown};
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, settings, sidebar, transcript};
+use super::{chrome, format, guidance, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::caps::{Dollars, TokenCaps};
-use crate::chat::state::Answers;
+use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, Intent, Verdict};
 use crate::engine::Shutdown;
+use crate::instructions::{
+    Feed as FilesFeed, InstructionsView, Intent as FilesIntent, Intents as FilesIntents,
+};
 use crate::library::note::{self, Sent};
 use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
@@ -122,6 +126,10 @@ pub struct Behind {
     pub settings: SettingsFeed,
     /// Where the window says what the person does on the settings page.
     pub changes: SettingsIntents,
+    /// The `AGENTS.md` files, as the instructions actor publishes them.
+    pub files: FilesFeed,
+    /// Where the window says what the person answers about them.
+    pub answers: FilesIntents,
 }
 
 /// The saved chats, as a chat window is given them.
@@ -169,6 +177,14 @@ pub struct ChatWindow {
     settings: SettingsView,
     /// Where the window says what the person does on the settings page.
     changes: SettingsIntents,
+    /// The `AGENTS.md` files, as the instructions actor last published
+    /// them.
+    files: InstructionsView,
+    /// Where the window says what the person answers about them.
+    file_answers: FilesIntents,
+    /// The file the window asks about, and since when. A question that has
+    /// only just appeared takes no answer yet.
+    file_asked: Option<(FileShown, Instant)>,
     /// The setting the person is changing, with what they have typed.
     editing: Option<Editing>,
     /// The setting whose choices are open, by its key, where a setting
@@ -231,6 +247,7 @@ pub struct ChatWindow {
     composer: Entity<TextareaState>,
     _feed: Task<()>,
     _settings: Task<()>,
+    _files: Task<()>,
     _signed: Option<Task<()>>,
     _saved: Task<()>,
     _composer_events: Subscription,
@@ -289,7 +306,24 @@ impl ChatWindow {
             tools,
             settings: mut held,
             changes,
+            files: mut steering,
+            answers: file_answers,
         } = behind;
+        let files_now = steering.latest();
+        // The files follow the actor that reads them.
+        let reading = cx.spawn(async move |this, cx| {
+            while steering.changed().await {
+                let view = steering.latest();
+                let shown = this.update(cx, |this, cx| {
+                    this.files = view;
+                    this.ask_about_the_next_file(cx);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
         let settings_now = held.latest();
         // The settings follow the engine's own keeper, through the actor
         // that listens to it.
@@ -343,6 +377,8 @@ impl ChatWindow {
         let activation = cx.observe_window_activation(window, |this, window, _| {
             if window.is_window_active() {
                 this.library.send(LibraryIntent::Refresh);
+                // A file may have been written in an editor meanwhile.
+                this.file_answers.send(FilesIntent::Look);
             }
         });
         // The window lists every model itself, so the panel only signs in.
@@ -407,7 +443,7 @@ impl ChatWindow {
             this.update(cx, |this, cx| this.close(cx)).is_err()
         });
 
-        Self {
+        let mut this = Self {
             intents,
             shutdown: Some(shutdown),
             // The folder the window names is the one the tools work in.
@@ -426,6 +462,9 @@ impl ChatWindow {
             listing: false,
             settings: settings_now,
             changes,
+            files: files_now,
+            file_answers,
+            file_asked: None,
             editing: None,
             choosing: None,
             wording: None,
@@ -454,11 +493,69 @@ impl ChatWindow {
             composer,
             _feed: feed,
             _settings: holding,
+            _files: reading,
             _signed: signing,
             _saved: listing,
             _composer_events: composer_events,
             _activation: activation,
+        };
+        this.ask_about_the_next_file(cx);
+        this
+    }
+
+    /// Notes since when the window has asked about the file it asks about
+    /// now, and draws once more when the question can be answered.
+    fn ask_about_the_next_file(&mut self, cx: &mut Context<Self>) {
+        let next = self.files.next().map(|file| file.shown.clone());
+        if next.as_ref() == self.file_asked.as_ref().map(|(file, _)| file) {
+            return;
         }
+        self.file_asked = next.map(|file| (file, Instant::now()));
+        if self.file_asked.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OPENS_AFTER).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The person answered about a file. The card and the settings page
+    /// show the answer when it is kept.
+    pub(super) fn answer_about(
+        &mut self,
+        shown: FileShown,
+        answer: FileAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_answers
+            .send(FilesIntent::Answer { shown, answer });
+        cx.notify();
+    }
+
+    /// The person wants another look at a file they left out: the chat
+    /// asks about it, so the window goes back there.
+    pub(super) fn ask_again_about(
+        &mut self,
+        shown: FileShown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_answers.send(FilesIntent::AskAgain { shown });
+        if self.settings_open {
+            self.toggle_settings(window, cx);
+        }
+    }
+
+    /// The question about a project's `AGENTS.md`, while one waits for an
+    /// answer.
+    fn file_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let open = self
+            .file_asked
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= OPENS_AFTER);
+        guidance::card(&self.files, open, chrome::home().as_deref(), palette, cx)
     }
 
     /// Hands over the engine's stop, for whoever replaces this chat with
@@ -1400,6 +1497,14 @@ impl ChatWindow {
                     .truncate()
                     .child(self.folder.clone()),
             )
+            .children(guidance::in_use(&self.files).map(|said| {
+                div()
+                    .px(space::S3)
+                    .typeset(Type::SMALL)
+                    .text_color(palette.mute)
+                    .truncate()
+                    .child(said)
+            }))
             .child(sidebar::panel(&shown, palette, cx))
             .children(self.account.clone().map(|panel| {
                 div()
@@ -1447,6 +1552,7 @@ impl ChatWindow {
                 .map_or(0, |since| since.as_secs()),
             answers: &self.answers,
             tools: &self.tools,
+            files: &self.files,
             editing: self
                 .editing
                 .as_ref()
@@ -1782,6 +1888,7 @@ impl Render for ChatWindow {
                             .children(self.safeguard_note(palette))
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
+                            .children(self.file_question(palette, cx))
                             .children(self.leave_question(palette, cx))
                             .children(self.missed_note(palette, cx))
                             .child(self.composer(palette, cx))

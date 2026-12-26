@@ -23,10 +23,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
 use super::format;
+use super::guidance;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
 use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
+use crate::instructions::InstructionsView;
 use crate::settings::{
     APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
     Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
@@ -52,6 +54,8 @@ pub(super) struct Shown<'a> {
     pub(super) answers: &'a Answers,
     /// The tools the model has in this chat.
     pub(super) tools: &'a Tools,
+    /// The `AGENTS.md` files and where each stands.
+    pub(super) files: &'a InstructionsView,
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
     pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
@@ -989,6 +993,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 .child(held(shown, palette, cx))
                 .child(servers(shown.tools, palette))
                 .child(skills(shown.tools, shown.home, palette))
+                .child(guidance::list(shown.files, shown.home, palette, cx))
                 .child(record(shown, palette)),
         )
         .into_any_element()

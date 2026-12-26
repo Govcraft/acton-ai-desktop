@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai 0.43.0 at `84ef3a9`. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have.
+The list was read from the engine this app is built with, acton-ai's main branch at `05e41cb`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have.
 
 ## To try both on the same model
 
@@ -34,6 +34,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Use the tools of an MCP server | A `[mcp_servers.NAME]` section, then ask for something the server does, and answer the question | The same section and the same request. **Settings** lists the servers and their tools |
 | Search the web, and see which pages an answer drew on | Ask about something recent. A `[web_search]` section names the service | The same request and the same section. **Sources** is under the answer |
 | Follow your own written instructions for a kind of work | `[skills] paths`, or `--skill-dir DIR`, then ask what skills there are | `[skills] paths` and the same request. **Settings** lists the skills |
+| Give the model a project's own instructions | `AGENTS.md` in the project, on by default and read without a question. `agents_md = false` under `[cli]` turns it off | The same file and the same setting, after you press **Use in this folder**. **Settings** lists the files and where each stands |
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
@@ -50,7 +51,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds` under `[defaults]`. `approval` under `[cli]` counts in both too, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds` under `[defaults]`. `agents_md` under `[cli]` does too, and so does `approval`, except that the app asks where the file says `auto`.
 
 ## In the command, and only a screen away here
 
@@ -58,6 +59,7 @@ The engine's library has what these need. They are to be built in this order.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
+| A command of your own | `!git status`. The model reads it with your next message | The box sends such a line to the model as a question |
 | Queue a message while the model works | Type and press Enter during an answer. Up takes it back | The box keeps the draft until the answer ends |
 | Earlier messages in the box | Up and Down | Nothing answers the keys |
 | A list of what the app can do | `/help` | A page or a panel for it |
@@ -71,19 +73,18 @@ The command has these in code that belongs to it and is not in the library. The 
 
 | What | How to see it in the command |
 | --- | --- |
-| A command of your own | `!git status`. The model reads it with your next message. The library can put a note in a chat, but what runs the command is the command's |
 | Set up a first model | `acton-ai chat` with no setup file. It looks for Ollama and for keys in the environment, asks, and writes the file. The app shows an example file and offers the ChatGPT sign-in |
 | What the model was sent | `/context`, and `/context summary` |
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
 | A record of each turn | On by default. `/receipt` says where the last one is |
 | What the model remembers about a project | `acton-ai memory`. One store for both is being designed |
-| `AGENTS.md` of a project | On by default. The library can read the file, and the rest of the path is being moved there |
 
 ## Different on purpose
 
 - **A folder's `acton-ai.toml`.** The command reads one after asking whether you trust the folder. The app leaves it unread and says so: what comes with a folder must not decide where a chat is sent.
 - **`approval = "auto"`.** The window asks all the same.
+- **A project's `AGENTS.md`.** The command uses it without a question. The app shows you the text and asks first, once for each file, and again when the file changes. Your own `~/.agents/AGENTS.md` is used in both without a question.
 - **Today's date.** The app always tells the model. In the command, `date_in_prompt` under `[defaults]` decides.
 - **Options for one run**, such as `--seed`, `--top-p`, `--extra-body` or `--set`. A window is not started once for each question. What is worth changing belongs on the settings page.
 - **Output for scripts**, such as `--json`, `-m`, `--no-stream` and `--render`.

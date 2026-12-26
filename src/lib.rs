@@ -12,6 +12,8 @@
 //! - [`settings`] shows what the engine runs on: one actor asks the engine's
 //!   configuration keeper, hears each change, and publishes what the window
 //!   lists.
+//! - [`instructions`] says which `AGENTS.md` files steer the model: the
+//!   ones the person was shown and said yes to, and their own.
 //! - [`library`] keeps the chats, in the engine's own store on a file of the
 //!   app's. It lives as long as the app, beside whichever engine runs.
 //!
@@ -23,6 +25,7 @@ pub mod bridge;
 pub mod caps;
 pub mod chat;
 pub mod engine;
+pub mod instructions;
 pub mod library;
 pub mod models;
 pub mod number;

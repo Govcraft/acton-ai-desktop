@@ -43,6 +43,7 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         // The app starts every engine with the date on, over the file. The
         // engine's list reads the file, so it may say otherwise.
         "defaults.date_in_prompt" => (*entry.shown != *"on").then(|| TELLS_THE_DATE.to_owned()),
+        "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
         _ => {
             let effort = answers.effort?;
@@ -211,6 +212,11 @@ const NO_TOOLS_RUN: &str = "The model has no tools in this chat, so nothing runs
 /// The app's own way with today's date, where the list says otherwise.
 pub const TELLS_THE_DATE: &str =
     "This window always tells the model today's date, whatever this says.";
+
+/// The engine is not told what the file says about this: the app reads the
+/// files itself, after asking.
+const OF_THE_FILES: &str = "In this window you are asked before a project's file is used. The files \
+    and where each stands are listed further down.";
 
 const OF_THE_COMMAND: &str = "A setting of the acton-ai command. This window does not use it.";
 
@@ -647,8 +653,11 @@ mod tests {
     #[test]
     fn a_setting_of_the_command_is_said_not_to_be_used() {
         let answers = Answers::default();
-        let command = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
+        let command = here(&entry("cli.record", "on"), &answers, &no_tools());
         assert!(command.is_some_and(|said| said.contains("does not use it")));
+        // One of them the app goes by, in its own way.
+        let files = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
+        assert!(files.is_some_and(|said| said.contains("you are asked")));
         // The tool rounds are given to the engine, and count as listed.
         let rounds = entry("defaults.max_tool_rounds", "10 a turn");
         assert_eq!(here(&rounds, &answers, &no_tools()), None);
