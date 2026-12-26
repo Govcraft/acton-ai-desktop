@@ -300,6 +300,7 @@ mod tests {
             Some(Receipt {
                 elapsed: Duration::from_secs(38),
                 input_tokens: 14_210,
+                cached_tokens: 0,
                 output_tokens: 1_932,
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             }),
@@ -334,6 +335,7 @@ mod tests {
                 Some(Receipt {
                     elapsed: Duration::from_secs(38),
                     input_tokens: 14_210,
+                    cached_tokens: 0,
                     output_tokens: 1_932,
                     turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                 }),

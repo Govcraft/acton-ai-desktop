@@ -52,10 +52,17 @@ pub fn count(number: u64) -> String {
 }
 
 /// The measured part of a receipt: `38s · 14,210 in, 1,932 out`.
+///
+/// The count going in is the whole prompt. When a prompt cache served part
+/// of it, that part is named beside it: `23,480 in (21,172 from cache)`.
 #[must_use]
 pub fn receipt(receipt: &Receipt) -> String {
+    let cached = match receipt.cached_tokens {
+        0 => String::new(),
+        cached => format!(" ({} from cache)", count(cached)),
+    };
     format!(
-        "{} · {} in, {} out",
+        "{} · {} in{cached}, {} out",
         took(receipt.elapsed),
         count(receipt.input_tokens),
         count(receipt.output_tokens),
@@ -233,11 +240,25 @@ mod tests {
         let receipt = receipt(&Receipt {
             elapsed: Duration::from_secs(38),
             input_tokens: 14_210,
+            cached_tokens: 0,
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
+    }
+
+    #[test]
+    fn a_receipt_names_the_part_of_the_prompt_a_cache_served() {
+        let receipt = receipt(&Receipt {
+            elapsed: Duration::from_secs(13),
+            input_tokens: 23_480,
+            cached_tokens: 21_172,
+            output_tokens: 602,
+            turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+        });
+
+        assert_eq!(receipt, "13s · 23,480 in (21,172 from cache), 602 out");
     }
 
     #[test]

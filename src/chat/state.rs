@@ -117,8 +117,11 @@ pub enum Ending {
 pub struct Receipt {
     /// From sending the question to the end of the answer.
     pub elapsed: Duration,
-    /// Tokens sent to the model.
+    /// Tokens sent to the model: the whole prompt of every request of the
+    /// turn, whether or not a cache already held part of it.
     pub input_tokens: u64,
+    /// How many of those a prompt cache served.
+    pub cached_tokens: u64,
     /// Tokens the model wrote.
     pub output_tokens: u64,
     /// The engine's own name for the turn, for finding its record later.
@@ -209,8 +212,10 @@ pub enum Outcome {
     Answered {
         /// The whole answer.
         text: String,
-        /// Tokens sent to the model.
+        /// Tokens sent to the model, cached or not.
         input_tokens: u64,
+        /// How many of those a prompt cache served.
+        cached_tokens: u64,
         /// Tokens the model wrote.
         output_tokens: u64,
         /// The engine's name for the turn.
@@ -873,6 +878,7 @@ impl ChatState {
             Outcome::Answered {
                 text,
                 input_tokens,
+                cached_tokens,
                 output_tokens,
                 turn,
             } => Row {
@@ -890,6 +896,7 @@ impl ChatState {
                 receipt: Some(Receipt {
                     elapsed,
                     input_tokens,
+                    cached_tokens,
                     output_tokens,
                     turn: Arc::from(turn),
                 }),
@@ -939,6 +946,7 @@ mod tests {
         Outcome::Answered {
             text: text.to_owned(),
             input_tokens: 12,
+            cached_tokens: 5,
             output_tokens: 34,
             turn: "turn_1".to_owned(),
         }
@@ -1069,7 +1077,14 @@ mod tests {
         assert_eq!(row.ending, Ending::Complete);
         let receipt = row.receipt.as_ref().expect("a finished turn has a receipt");
         assert_eq!(receipt.elapsed, Duration::from_secs(2));
-        assert_eq!((receipt.input_tokens, receipt.output_tokens), (12, 34));
+        assert_eq!(
+            (
+                receipt.input_tokens,
+                receipt.cached_tokens,
+                receipt.output_tokens
+            ),
+            (12, 5, 34)
+        );
     }
 
     #[test]
