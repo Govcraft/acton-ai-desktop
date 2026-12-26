@@ -4,7 +4,7 @@
 //! window.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
@@ -604,6 +604,14 @@ pub fn stamp_seconds(stamp: &str) -> Option<u64> {
     let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
     let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The time on the person's clock, in seconds since 1970.
+#[must_use]
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// How long ago a saved chat was used, from the time the store wrote:

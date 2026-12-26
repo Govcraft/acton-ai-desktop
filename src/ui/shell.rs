@@ -383,6 +383,7 @@ impl Shell {
                             files: engine.instructions(),
                             answers: engine.instruction_intents(),
                             memory: engine.memory(),
+                            facts: engine.facts(),
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,

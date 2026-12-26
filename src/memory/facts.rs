@@ -69,6 +69,8 @@ pub enum Why {
     Full(usize),
     /// What the engine says about it, such as what a fact may not hold.
     Said(Arc<str>),
+    /// No answer came in time, so nobody knows whether it was made.
+    Unknown(Arc<str>),
 }
 
 impl From<FactError> for Why {
@@ -77,6 +79,7 @@ impl From<FactError> for Why {
             FactError::NotFound { .. } => Self::Gone,
             FactError::ChangedSince { now } => Self::ChangedSince(now),
             FactError::LimitReached { limit } => Self::Full(limit),
+            FactError::Unanswered { reason } => Self::Unknown(Arc::from(reason)),
             other => Self::Said(Arc::from(other.to_string())),
         }
     }

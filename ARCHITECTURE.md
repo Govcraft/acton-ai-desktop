@@ -43,6 +43,7 @@ flowchart TD
         ST["settings<br/>owns SettingsState"]
         AS["asker<br/>holds nothing"]
         IN["instructions<br/>owns InstructionsState"]
+        FA["facts<br/>owns FactsState"]
         R["token relay<br/>one per turn"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
@@ -51,6 +52,7 @@ flowchart TD
             SP["setting proposals"]
             AG["agreements"]
             SH["shell"]
+            FS["fact store and its watch"]
             B(("broker"))
         end
     end
@@ -62,6 +64,11 @@ flowchart TD
     WS -- supervises --> ST
     WS -- supervises --> AS
     WS -- supervises --> IN
+    WS -- supervises --> FA
+    FA -- "FactsView (latest value)" --> W
+    W -- "facts Intent (queue)" --> FA
+    FA -. "tracked tasks ask ListFacts, SaveFact, UpdateFact and ForgetFact, with a deadline" .-> FS
+    FS -- "ProjectMemoryChanged, while somebody looks" --> FA
     IN -- "InstructionsView (latest value)" --> W
     W -- "instructions Intent (queue)" --> IN
     IN -. "tracked tasks ask CheckAgreement and RecordAnswer, with a deadline" .-> AG
@@ -95,6 +102,7 @@ flowchart TD
 - **settings** owns what the window shows of the engine's settings. See "The settings" below.
 - **asker** is the one address the engine sends a model's proposals to. It hands each to the session that runs now. See "A model's proposal to change a setting" below.
 - **instructions** owns which `AGENTS.md` files are in force. See "A project's AGENTS.md" below.
+- **facts** owns what a person sees when they go through what is remembered. It runs where the chat has a project. See "What is remembered about a project" below.
 - **token relay** lives for one turn. The engine's `StreamToken` does not say which turn it belongs to, so each turn has its own relay that marks every piece with the turn's id. A piece still on its way when a turn is stopped arrives at a relay that has gone, and never at the next turn.
 - The **engine's** actors (kernel, provider and the rest) are `acton-ai`'s own. The session shares their runtime and their broker.
 
@@ -278,13 +286,16 @@ Such a file comes with the folder, and its text goes in front of every question,
 
 ### What is remembered about a project
 
-Two actors of the engine's do the work, and the app adds none (`acton_ai::memory`). `FactStore` owns the facts, on the file the `acton-ai` command uses. `ProjectMemory` knows what this one chat has been told of them, and the model's memory tools send their calls to it. `memory::chat` starts both for a chat and asks them, `memory` says which facts a run uses and why a chat has none, and `ui::remembered` has the words.
+Two actors of the engine's do the work (`acton_ai::memory`). `FactStore` owns the facts, on the file the `acton-ai` command uses. `ProjectMemory` knows what this one chat has been told of them, and the model's memory tools send their calls to it. `memory::chat` starts both for a chat and asks them, `memory` says which facts a run uses and why a chat has none, and `ui::remembered` has the words. The app adds one actor, `memory::desk`, for a person who goes through the facts.
 
 - *Which facts a run uses is one pure function*, `library::place::facts`, with the same rule as for the chats: only the person's own run on a real model opens theirs.
 - *A chat opens without it when it cannot be had.* `Engine::memory` gives the reason as a value, and any front end words it.
 - *What changed elsewhere is asked for by the turn's task*, just before the question goes out, and never by a handler. News that was given counts as told, so it is put into the conversation at once, as a note of its own. Another try at a question asks for none: the note would stand behind the question it was meant for. A stop does not wait for the answer.
 - *A question about a fact has the fact in it.* The gate asks `LookUpCall` before it puts a correction to the session, so the card holds the text as it is now. When the fact is gone, or was changed since the model read it, nobody is asked and the model is told why.
 - *The file is out of the tools' reach*, in every chat, also in one that uses no facts: a fact counts in the chats that come later, and only the memory tools show the person what it will say. The one exception is a chat whose tools work inside the folder of the facts, since closing it would leave them nothing.
+- *A person goes through the facts by way of an actor of their own.* `memory::desk` owns a `FactsState`, which is pure (`memory::facts`), publishes a `FactsView` and takes `Intent`s, so another front end needs only `Engine::facts`. Its handlers start tracked tasks and never wait. The engine's `FactWatch` tells it what changed elsewhere, and runs only while somebody looks.
+- *The desk uses the chat's store, or opens one of its own at the first look.* A chat with memory turned off can still show the facts, and a chat nobody looks in opens nothing. A store it opened stops with it.
+- *A person's correction names the revision they saw.* The store refuses it when the fact has moved on, and the desk shows the fact as it is now. A change that was sent is seen through when the engine stops, since the person asked for it.
 - `tests/project_memory.rs` has all of it with the real engine, on facts of its own.
 
 ## Choosing a folder

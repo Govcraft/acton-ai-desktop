@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `ba7c4e2`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have.
+The list was read from the engine this app is built with, acton-ai's main branch at `ba7c4e2`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -42,8 +42,9 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
-| Have the model remember something about the project | Ask "Remember that the next release is called Grey Wagtail", then say yes | The same request, then **Allow once**. The two share what is remembered: open a chat about the same project in the other one and ask for it |
+| Have the model remember something about the project | Ask "Remember that the next release is called Grey Wagtail", then say yes. Needs 0.44 or newer | The same request, then **Allow once**. The two share what is remembered: open a chat about the same project in the other one and ask for it |
 | Correct or forget a fact | Ask for it, then answer the question, which shows what the fact says now | The same |
+| Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget**. Tags are shown and can't be set there |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap the setup has, and approval |
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
@@ -66,7 +67,6 @@ The engine's library has what these need. They are to be built in this order.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| Go through what is remembered about a project | `acton-ai memory list`, and `add`, `edit` and `forget` beside it | A page for it. **Settings** says how much there is |
 | A list of what the app can do | `/help` | A page or a panel for it |
 | How often a turn may repeat itself, and how long a tool may take | `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]` | The keys are left out |
 | Instructions of your own | `default_system_prompt` under `[cli]`, or `--system` | No place for them |

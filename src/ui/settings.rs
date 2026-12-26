@@ -22,6 +22,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
+use super::facts::FactsPanel;
 use super::format;
 use super::guidance;
 use super::remembered;
@@ -60,6 +61,8 @@ pub(super) struct Shown<'a> {
     pub(super) files: &'a InstructionsView,
     /// The project's memory, as the chat was given it.
     pub(super) memory: &'a MemoryView,
+    /// Where the person goes through it, where there is any to go through.
+    pub(super) facts: Option<&'a Entity<FactsPanel>>,
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
     pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
@@ -998,12 +1001,10 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 .child(servers(shown.tools, palette))
                 .child(skills(shown.tools, shown.home, palette))
                 .child(guidance::list(shown.files, shown.home, palette, cx))
-                .child(remembered::section(
-                    shown.memory,
-                    shown.tools,
-                    shown.home,
-                    palette,
-                ))
+                .child(
+                    remembered::section(shown.memory, shown.tools, shown.home, palette)
+                        .children(shown.facts.cloned()),
+                )
                 .child(record(shown, palette)),
         )
         .into_any_element()
