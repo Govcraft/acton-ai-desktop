@@ -690,3 +690,44 @@ async fn a_turn_that_ends_as_the_app_closes_is_still_saved() -> Outcome {
     assert_eq!(messages_in(&file).await?, [(name, 2)]);
     Ok(())
 }
+
+/// The names of the lock files beside the chats, in order.
+fn lock_files(folder: &Path) -> std::io::Result<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(folder.join("chat-locks"))?
+        .filter_map(Result::ok)
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_in_which_nothing_was_said_leaves_no_lock_file_behind() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+
+    // A run in which one chat is saved, and another is opened and left.
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut list = library.feed.clone();
+    let said = library.shelf.new_chat(None).await;
+    let unsaid = library.shelf.new_chat(None).await;
+    turn(&said, "one", Some("uno")).await;
+    listed(&mut list, "the chat", |view| view.chats.len() == 1).await?;
+    let (kept, left) = (
+        format!("{}.lock", said.id()),
+        format!("{}.lock", unsaid.id()),
+    );
+    drop((said, unsaid));
+    closing.close().await;
+    let mut both = vec![kept.clone(), left];
+    both.sort();
+    assert_eq!(lock_files(folder.path())?, both);
+
+    // The next run clears the file of the chat that was never saved, as
+    // it starts. Closing waits for the start to be over.
+    let (_library, closing) = library::begin(Place::File(file), &workers);
+    closing.close().await;
+    assert_eq!(lock_files(folder.path())?, [kept]);
+    Ok(())
+}

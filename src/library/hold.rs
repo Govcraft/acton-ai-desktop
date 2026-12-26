@@ -11,6 +11,7 @@
 //! The lock is a resource of the process, like an open file. Nothing is
 //! shared through it: whoever holds the [`Hold`] has the chat.
 
+use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,12 @@ pub struct Hold {
     /// nothing to lock.
     file: Option<(File, PathBuf)>,
 }
+
+/// The ending of a chat's lock file.
+const ENDING: &str = ".lock";
+
+/// How often a lock is tried again when its file was removed in between.
+const TRIES: usize = 3;
 
 /// What became of an attempt to take a chat.
 #[derive(Debug)]
@@ -74,20 +81,69 @@ impl Locks {
         if let Err(error) = owner::folder(folder) {
             return Claim::Unprotected(format!("the folder for chat locks: {error}"));
         }
-        let path = folder.join(format!("{chat}.lock"));
-        let file = match owner::file(&path) {
-            Ok(file) => file,
-            Err(error) => return Claim::Unprotected(format!("the chat's lock file: {error}")),
-        };
-        match file.try_lock() {
-            Ok(()) => Claim::Held(Hold {
-                file: Some((file, path)),
-            }),
-            Err(TryLockError::WouldBlock) => Claim::Open,
-            Err(TryLockError::Error(error)) => {
-                Claim::Unprotected(format!("the chat's lock file: {error}"))
+        let path = folder.join(format!("{chat}{ENDING}"));
+        for _ in 0..TRIES {
+            let file = match owner::file(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    return Claim::Unprotected(format!("the chat's lock file: {error}"));
+                }
+            };
+            match file.try_lock() {
+                // A lock file is removed by whoever holds it. One that
+                // was removed between opening it and locking it is a
+                // file nobody else will ever find, so its lock protects
+                // nothing: the one that has the name now is taken.
+                Ok(()) if !owner::is_at(&file, &path) => {}
+                Ok(()) => {
+                    return Claim::Held(Hold {
+                        file: Some((file, path)),
+                    });
+                }
+                Err(TryLockError::WouldBlock) => return Claim::Open,
+                Err(TryLockError::Error(error)) => {
+                    return Claim::Unprotected(format!("the chat's lock file: {error}"));
+                }
             }
         }
+        Claim::Unprotected("the chat's lock file kept being removed".to_owned())
+    }
+
+    /// Removes the lock files of chats that are not kept and that nobody
+    /// has open, and says how many.
+    ///
+    /// Every new chat gets a lock file before anything is said in it, and
+    /// a chat in which nothing was said is never saved. Its file would
+    /// stay for good. A chat another window has open, saved or not, is
+    /// held there and is left alone, and so is any file that is not named
+    /// after a chat.
+    fn clear_now(&self, kept: &HashSet<ChatId>) -> usize {
+        let Some(folder) = &self.folder else {
+            return 0;
+        };
+        let Ok(files) = fs::read_dir(folder) else {
+            return 0;
+        };
+        let names = files
+            .filter_map(Result::ok)
+            .map(|file| file.file_name().to_string_lossy().into_owned());
+        let mut cleared = 0;
+        for chat in unkept(names, kept) {
+            if let Claim::Held(hold) = self.claim_now(&chat) {
+                hold.retire();
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    /// Removes the lock files of chats that are not kept and that nobody
+    /// has open, on the pool for work that blocks. Says how many.
+    pub(super) async fn clear(&self, kept: HashSet<ChatId>) -> usize {
+        let locks = self.clone();
+        task::spawn_blocking(move || locks.clear_now(&kept))
+            .await
+            .unwrap_or(0)
     }
 
     /// Tries to take `chat`, without waiting for whoever has it.
@@ -101,6 +157,15 @@ impl Locks {
             .await
             .unwrap_or_else(|error| Claim::Unprotected(format!("taking the lock: {error:?}")))
     }
+}
+
+/// The chats that have a lock file and are not among the kept ones. A
+/// file that is not named after a chat is nobody's to touch.
+fn unkept(names: impl Iterator<Item = String>, kept: &HashSet<ChatId>) -> Vec<ChatId> {
+    names
+        .filter_map(|name| ChatId::of_session(name.strip_suffix(ENDING)?))
+        .filter(|chat| !kept.contains(chat))
+        .collect()
 }
 
 impl Hold {
@@ -197,6 +262,80 @@ mod tests {
             assert_eq!(mode(&lock), 0o600);
             assert_eq!(mode(lock.parent().expect("it is in a folder")), 0o700);
         }
+    }
+
+    #[test]
+    fn only_the_lock_files_of_chats_that_are_not_kept_are_cleared() {
+        let (kept, gone) = (ChatId::new(), ChatId::new());
+        let names = [
+            format!("{kept}{ENDING}"),
+            format!("{gone}{ENDING}"),
+            "notes.txt".to_owned(),
+            format!("main{ENDING}"),
+            format!("{gone}"),
+        ];
+        let kept = HashSet::from([kept]);
+        assert_eq!(unkept(names.into_iter(), &kept), [gone]);
+    }
+
+    #[test]
+    fn a_chat_that_was_never_saved_leaves_no_lock_file() {
+        let (folder, locks) = locks();
+        let (saved, unsaved, open) = (ChatId::new(), ChatId::new(), ChatId::new());
+        for chat in [&saved, &unsaved] {
+            assert!(matches!(locks.claim_now(chat), Claim::Held(_)));
+        }
+        // An unsaved chat that a window still has open.
+        let Claim::Held(_open) = locks.claim_now(&open) else {
+            panic!("a chat nobody has open can be taken");
+        };
+        let stray = folder.path().join(FOLDER).join("notes.txt");
+        fs::write(&stray, "not a lock").expect("the folder is there");
+
+        let cleared = locks.clear_now(&HashSet::from([saved.clone()]));
+
+        assert_eq!(cleared, 1);
+        let mut left: Vec<String> = fs::read_dir(folder.path().join(FOLDER))
+            .expect("the folder stays")
+            .filter_map(Result::ok)
+            .map(|file| file.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected = vec![
+            format!("{saved}{ENDING}"),
+            format!("{open}{ENDING}"),
+            "notes.txt".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn a_lock_file_that_was_removed_meanwhile_is_not_the_lock() {
+        let (folder, locks) = locks();
+        let chat = ChatId::new();
+        let path = folder
+            .path()
+            .canonicalize()
+            .expect("the scratch folder is there")
+            .join(FOLDER)
+            .join(format!("{chat}{ENDING}"));
+        let Claim::Held(first) = locks.claim_now(&chat) else {
+            panic!("a chat nobody has open can be taken");
+        };
+        // What a window that was slower would have in hand: the file as
+        // it was before the first one removed it.
+        let late = File::open(&path).expect("the lock file is there");
+        first.retire();
+        assert!(late.try_lock().is_ok());
+        assert!(!owner::is_at(&late, &path));
+
+        // Whoever comes now gets a file under the name, and is alone
+        // with it.
+        let Claim::Held(_now) = locks.claim_now(&chat) else {
+            panic!("the chat is free");
+        };
+        assert!(matches!(locks.claim_now(&chat), Claim::Open));
     }
 
     #[test]

@@ -332,6 +332,7 @@ async fn run(
         }
     };
     let left = watch::Sender::new(Left::default());
+    let locks = inlet.1.clone();
     // With no store there is nothing to own: the reason is all there is
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
@@ -353,8 +354,9 @@ async fn run(
         Ok((library, store, carried)) => {
             found.send_replace(Whereabouts::Running {
                 library: library.clone(),
-                store,
+                store: store.clone(),
             });
+            tidy(&store, &locks).await;
             let _ = carried.await;
             settle(&library, left.subscribe()).await;
         }
@@ -367,6 +369,36 @@ async fn run(
         tracing::warn!(%error, "the saved chats did not stop cleanly");
     }
     drop(host);
+}
+
+/// Clears away the lock files of chats that were never saved, once as
+/// the library starts.
+///
+/// A new chat has a lock file from the moment it is opened, and is saved
+/// only with its first turn. So every chat in which nothing was said
+/// would leave a file behind. The store is asked which chats it has, here
+/// and not in a handler, and the files of the others that nobody holds
+/// are removed on the pool for work that blocks.
+async fn tidy(store: &ActorHandle, locks: &Locks) {
+    let kept = match store.ask_with_timeout(store::list(), STORE_WAIT).await {
+        Ok(answer) => store::chats(&answer),
+        Err(error) => {
+            tracing::debug!(%error, "the store did not list the chats for tidying");
+            None
+        }
+    };
+    // With no list every lock file stays: a chat must not lose its lock
+    // because the store was slow.
+    let Some(kept) = kept else {
+        return;
+    };
+    let cleared = locks.clear(kept).await;
+    if cleared > 0 {
+        tracing::debug!(
+            cleared,
+            "lock files of chats that were never saved are gone"
+        );
+    }
 }
 
 /// Waits, as the app closes, until the store has answered every change
