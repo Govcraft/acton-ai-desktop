@@ -80,6 +80,18 @@ pub enum Takes {
     },
     /// A whole number of tokens, above zero.
     Tokens,
+    /// One of these, as far as the window takes them.
+    OneOf(Arc<[Choice]>),
+}
+
+/// One of the values a setting takes, where it takes one of a few.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The value, as a change gives it: `ask`.
+    pub word: Arc<str>,
+    /// What it means, in the engine's words. Empty where the word says
+    /// it.
+    pub means: Arc<str>,
 }
 
 /// How long a change the person asks for is kept.
@@ -94,12 +106,14 @@ pub enum Keep {
 }
 
 /// The value a change gives a setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     /// A number.
     Number(Finite),
     /// A whole number.
     Whole(u64),
+    /// One of the words the setting takes.
+    Word(Arc<str>),
 }
 
 /// A change the person asked for on the page, and what became of it.
@@ -561,7 +575,15 @@ impl SettingsState {
     /// The person typed `typed` for the word of the held change. It goes
     /// to the keeper as it is: the keeper compares it, and a word that is
     /// compared anywhere else would be a second door.
+    ///
+    /// Nothing typed is nothing sent. Enter in the field for the value
+    /// can bring the word's field up under the same key press, and the
+    /// keeper would take an empty word for a wrong one and drop the
+    /// change. Whether anything was typed is all that is looked at.
     fn typed(&mut self, typed: ForEyes<Arc<str>>) -> Vec<Effect> {
+        if typed.shown().is_empty() {
+            return Vec::new();
+        }
         let Some(ticket) = self.held() else {
             return Vec::new();
         };
@@ -636,6 +658,23 @@ impl SettingsState {
         }
         match &entry.takes {
             Takes::Other => Err("This setting is not changed here.".to_owned()),
+            Takes::OneOf(choices) => choices
+                .iter()
+                .find(|choice| &*choice.word == written.trim())
+                .map(|choice| {
+                    (
+                        Arc::clone(&entry.path),
+                        Value::Word(Arc::clone(&choice.word)),
+                    )
+                })
+                .ok_or_else(|| {
+                    let words: Vec<&str> = choices.iter().map(|choice| &*choice.word).collect();
+                    format!(
+                        "\"{}\" is not what it takes here: {}.",
+                        written.trim(),
+                        words.join(" or ")
+                    )
+                }),
             Takes::Tokens => whole_tokens(written)
                 .map(|tokens| (Arc::clone(&entry.path), Value::Whole(tokens)))
                 .ok_or_else(|| {
@@ -1269,6 +1308,80 @@ mod tests {
             standing(&state),
             Some(Standing::Refused(Arc::from("Not now.")))
         );
+    }
+
+    #[test]
+    fn nothing_typed_is_nothing_sent_and_the_change_stays_held() {
+        let held = held();
+        let mut state = holding(&held);
+
+        // Enter in the field for the value can reach the word's field too.
+        assert!(state.apply(typed("")).is_empty());
+
+        assert_eq!(standing(&state), Some(Standing::Held(held.clone())));
+        // A space is something typed, and the keeper's to judge.
+        assert_eq!(
+            state.apply(typed(" ")),
+            vec![Effect::Confirm {
+                ask: 2,
+                ticket: held.ticket.clone(),
+                typed: ForEyes::new(Arc::from(" ")),
+            }]
+        );
+    }
+
+    const APPROVAL: &str = "cli.approval";
+
+    /// A list with the rule about changes, as the window takes it.
+    fn with_the_rule() -> SettingsState {
+        let choice = |word: &str| Choice {
+            word: Arc::from(word),
+            means: Arc::default(),
+        };
+        let mut state = SettingsState::default();
+        state.apply(Event::Listed {
+            revision: 0,
+            file: Some(PathBuf::from("/home/dana/own.toml")),
+            entries: vec![Entry {
+                path: ["cli", "approval"].into_iter().map(str::to_owned).collect(),
+                takes: Takes::OneOf(Arc::from([choice("ask"), choice("deny")])),
+                at_once: true,
+                ..entry(APPROVAL, "\"ask\"")
+            }],
+        });
+        state
+    }
+
+    #[test]
+    fn a_setting_that_takes_one_of_a_few_words_takes_no_other() {
+        let mut state = with_the_rule();
+
+        let effects = state.apply(wanted(APPROVAL, "deny", Keep::ThisRun));
+        assert!(
+            matches!(
+                &effects[..],
+                [Effect::Change { value: Value::Word(word), keep: Keep::ThisRun, .. }]
+                    if &**word == "deny"
+            ),
+            "{effects:?}"
+        );
+        state.apply(answered(&state, Outcome::Changed { note: None }));
+
+        // The engine takes auto. The window does not, so it never asks.
+        for not_taken in ["auto", "", "Deny", "refuse"] {
+            assert!(
+                state
+                    .apply(wanted(APPROVAL, not_taken, Keep::ThisRun))
+                    .is_empty(),
+                "{not_taken:?} went to the keeper"
+            );
+            match standing(&state) {
+                Some(Standing::Refused(why)) => {
+                    assert!(why.contains("ask or deny"), "{why}");
+                }
+                other => panic!("{not_taken:?} was not refused on the page: {other:?}"),
+            }
+        }
     }
 
     #[test]

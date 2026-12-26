@@ -34,7 +34,7 @@ use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
 use crate::account::Effort;
 use crate::caps::{Books, TokenCaps};
 use crate::library::note::{AnsweredBy, Sent};
-use crate::trust;
+use crate::trust::{self, Changes};
 
 /// How often the elapsed time of a running turn is refreshed.
 const TICK: Duration = Duration::from_millis(100);
@@ -137,6 +137,43 @@ pub fn tempered_by(changes: &[(String, Option<String>)]) -> Vec<Event> {
         .collect()
 }
 
+/// The engine's own key for what happens to a call that can change
+/// something.
+const APPROVAL: &str = "cli.approval";
+
+/// What a change to the engine's settings does to the window's rule
+/// about calls that can change something, as an event for the session's
+/// state. `None` when the change is to other settings.
+///
+/// The engine's keeper takes such a change from whoever asks and leaves
+/// it to whoever puts the question, which is the session. Whatever the
+/// new value is, the window asks, unless it is `deny`.
+#[must_use]
+pub fn ruled_by(changes: &[(String, Option<String>)]) -> Option<Event> {
+    changes
+        .iter()
+        .rfind(|(key, _)| key == APPROVAL)
+        .map(|(_, written)| Event::Ruled {
+            changes: Changes::ruled(written.as_deref()),
+        })
+}
+
+/// The same from the keeper's list: what it holds for the rule, where it
+/// holds anything. A list that has nothing for it leaves the rule the
+/// engine was started with.
+#[must_use]
+pub fn ruled_in(entries: &[SettingEntry]) -> Option<Event> {
+    let held = entries
+        .iter()
+        .find(|entry| entry.key.join(".") == APPROVAL)?
+        .value
+        .as_ref()?
+        .to_string();
+    Some(Event::Ruled {
+        changes: Changes::ruled(Some(&held)),
+    })
+}
+
 /// Whether a change to the engine's settings changed a cap. The engine
 /// follows such a change itself. The app reads the count again, so that
 /// what stands under the message box is the cap the next request meets.
@@ -190,6 +227,9 @@ pub struct Start {
     /// holds when it starts, so that a session its supervisor starts
     /// again goes on sending what was changed while the engine ran.
     pub keeper: Option<ActorHandle>,
+    /// What happens to a call that can change something, as the engine
+    /// starts. `None` where the model has no tools.
+    pub changes: Option<Changes>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -319,10 +359,14 @@ pub fn configure(
     } else {
         published
     };
+    // And for the rule about changes: the person may have changed it on
+    // the settings page since the engine started.
+    let changes = feed.borrow().changes.or(start.changes);
     session.model.state = rows
         .answered_by(answers)
         .asking_each_time(Arc::clone(&start.each_time))
-        .counting(caps);
+        .counting(caps)
+        .ruled(changes);
     session.model.books.clone_from(&start.books);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
@@ -374,8 +418,11 @@ pub fn configure(
             if recapped(&ctx.message().changes) {
                 count_again(actor);
             }
-            let handed = tempered_by(&ctx.message().changes)
+            // What happens to a call that can change something is the
+            // session's too: it is the one that puts the question.
+            let handed = ruled_by(&ctx.message().changes)
                 .into_iter()
+                .chain(tempered_by(&ctx.message().changes))
                 .flat_map(|event| advance(actor, event))
                 .collect();
             Reply::pending(deliver(handed))
@@ -393,8 +440,9 @@ pub fn configure(
             if listed.revision < actor.model.heard {
                 return Reply::ready();
             }
-            let handed = tempered_in(&listed.entries)
+            let handed = ruled_in(&listed.entries)
                 .into_iter()
+                .chain(tempered_in(&listed.entries))
                 .flat_map(|event| advance(actor, event))
                 .collect();
             Reply::pending(deliver(handed))

@@ -17,8 +17,11 @@
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
 //! it out ([`offer`]): a provider's temperature, which the session sends
-//! with every message, for the provider that answers this chat, and a cap
-//! in tokens where the engine itself follows a change to it.
+//! with every message, for the provider that answers this chat, a cap in
+//! tokens where the engine itself follows a change to it, and the rule
+//! about calls that can change something, which the session holds and
+//! the engine is told as its approval setting. The window has two such
+//! rules, to ask and to refuse, and offers no other ([`taken_here`]).
 
 use super::state::{Entry, Takes};
 use crate::chat::state::Answers;
@@ -60,6 +63,8 @@ pub enum Offer {
     Nothing,
     /// A change, which counts from the next message of this chat.
     Change,
+    /// A change to one of a few words, which counts at once.
+    Choose,
     /// A change, once the model it belongs to answers the chat. The
     /// session sends a temperature for the provider that answers, so one
     /// changed for another provider would not be seen to count here.
@@ -78,7 +83,46 @@ pub enum Picked {
     Effort,
 }
 
-/// What the page offers to do about `entry` in a chat that `answers`.
+/// The engine's key for what happens to a call that can change
+/// something.
+pub const APPROVAL: &str = "cli.approval";
+
+/// The approval modes the window has a rule for. The engine has `auto`
+/// as well, which runs every tool without asking. The window never does
+/// that, so it never offers it.
+const RULES: [&str; 2] = ["ask", "deny"];
+
+/// What the window takes for the setting under `key`, of what the engine
+/// takes for it.
+#[must_use]
+pub fn taken_here(key: &str, takes: Takes) -> Takes {
+    match takes {
+        Takes::OneOf(choices) if key == APPROVAL => Takes::OneOf(
+            choices
+                .iter()
+                .filter(|choice| RULES.contains(&&*choice.word))
+                .cloned()
+                .collect(),
+        ),
+        takes => takes,
+    }
+}
+
+/// The rule about changes the window will have at its next start, where
+/// that is another one than it has now. `now` and `next` are the
+/// engine's approval setting as it stands and as its file has it, each
+/// as a file writes it.
+///
+/// Both are read the way the window reads them at a start: a file that
+/// says `auto` asks.
+#[must_use]
+pub fn next_rule(now: Option<&str>, next: Option<&str>) -> Option<Changes> {
+    let next = Changes::ruled(next);
+    (next != Changes::ruled(now)).then_some(next)
+}
+
+/// What the page offers to do about `entry` in a chat that `answers` and
+/// has these `tools`.
 ///
 /// A change is offered only for what the app carries out while the engine
 /// runs. Which model answers and how much it reasons are the person's
@@ -86,10 +130,30 @@ pub enum Picked {
 /// every engine with it, so a change to either setting would not count in
 /// this window.
 #[must_use]
-pub fn offer(entry: &Entry, answers: &Answers) -> Offer {
+pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
     let picked = &*answers.provider;
     let own = !picked.is_empty() && entry.provider.as_deref() == Some(picked);
     match &*entry.path {
+        // The session puts the question about a call that can change
+        // something, and follows a change to the rule. Where the model
+        // has no tools nothing is asked, and where the setup lists the
+        // tools that run its calls never reach the window: a change
+        // would not be seen to count in either.
+        [table, name] if table == "cli" && name == "approval" => {
+            let decides = matches!(
+                tools,
+                Tools::On {
+                    changes: Changes::Ask | Changes::Refuse,
+                    ..
+                }
+            );
+            let choice = matches!(&entry.takes, Takes::OneOf(choices) if !choices.is_empty());
+            if decides && choice && entry.at_once {
+                Offer::Choose
+            } else {
+                Offer::Nothing
+            }
+        }
         [key] if key == "default_provider" => Offer::Pick(Picked::Model),
         [table, _, name] if table == "providers" => match name.as_str() {
             "reasoning_effort" if own => Offer::Pick(Picked::Effort),
@@ -127,13 +191,13 @@ const fn asks(tools: &Tools) -> &'static str {
             changes: Changes::Ask,
             ..
         } => {
-            "In this window you are asked before each change. A setup file that says auto is \
-             not followed here."
+            "In this window you are asked before each change. A setting that says auto is not \
+             followed here."
         }
         Tools::On {
             changes: Changes::Refuse,
             ..
-        } => "In this window every change is refused, because the setup file says deny.",
+        } => "In this window every change is refused, and you are not asked.",
         Tools::On {
             changes: Changes::AsListed,
             ..
@@ -162,6 +226,7 @@ mod tests {
     use super::*;
     use crate::account::Effort;
     use crate::number::Finite;
+    use crate::settings::state::Choice;
     use crate::trust::{Confinement, NoFolder, Safeguards};
 
     fn entry(key: &str, shown: &str) -> Entry {
@@ -198,6 +263,11 @@ mod tests {
 
     fn no_tools() -> Tools {
         Tools::Off(NoFolder::Home)
+    }
+
+    /// What the page offers in a chat whose model has no tools.
+    fn offered(entry: &Entry, answers: &Answers) -> Offer {
+        offer(entry, answers, &no_tools())
     }
 
     #[test]
@@ -249,16 +319,19 @@ mod tests {
     fn a_temperature_is_changed_for_the_model_that_answers_and_no_other() {
         let answers = answered_by("local", None);
 
-        assert_eq!(offer(&temperature("local"), &answers), Offer::Change);
-        assert_eq!(offer(&temperature("other"), &answers), Offer::WhenItAnswers);
+        assert_eq!(offered(&temperature("local"), &answers), Offer::Change);
+        assert_eq!(
+            offered(&temperature("other"), &answers),
+            Offer::WhenItAnswers
+        );
         // Before the session has said what answers, none is the chat's.
         assert_eq!(
-            offer(&temperature("local"), &Answers::default()),
+            offered(&temperature("local"), &Answers::default()),
             Offer::WhenItAnswers
         );
         // A provider's name can have a dot in it.
         assert_eq!(
-            offer(&temperature("gpt-5.2"), &answered_by("gpt-5.2", None)),
+            offered(&temperature("gpt-5.2"), &answered_by("gpt-5.2", None)),
             Offer::Change
         );
     }
@@ -276,13 +349,121 @@ mod tests {
         }
     }
 
+    fn the_rule(words: &[&str]) -> Entry {
+        Entry {
+            path: ["cli", "approval"].into_iter().map(str::to_owned).collect(),
+            takes: Takes::OneOf(
+                words
+                    .iter()
+                    .map(|word| Choice {
+                        word: Arc::from(*word),
+                        means: Arc::default(),
+                    })
+                    .collect(),
+            ),
+            at_once: true,
+            value: Some(Arc::from("\"ask\"")),
+            ..entry(APPROVAL, "asks before changes")
+        }
+    }
+
+    #[test]
+    fn the_window_never_offers_to_change_things_without_asking() {
+        let engine = the_rule(&["ask", "auto", "deny"]).takes;
+
+        let Takes::OneOf(taken) = taken_here(APPROVAL, engine.clone()) else {
+            panic!("the rule takes one of a few words");
+        };
+
+        let words: Vec<&str> = taken.iter().map(|choice| &*choice.word).collect();
+        assert_eq!(words, ["ask", "deny"]);
+        // A mode a later engine adds is not offered before the window has
+        // a rule for it.
+        let later = the_rule(&["ask", "auto", "deny", "trust"]).takes;
+        assert_eq!(taken_here(APPROVAL, later), Takes::OneOf(taken));
+        // Any other setting takes what the engine takes.
+        assert_eq!(taken_here("some.other", engine.clone()), engine);
+        assert_eq!(taken_here(APPROVAL, Takes::Tokens), Takes::Tokens);
+    }
+
+    #[test]
+    fn the_rule_is_changed_where_the_window_puts_the_question() {
+        let answers = Answers::default();
+        let rule = the_rule(&["ask", "deny"]);
+        for changes in [Changes::Ask, Changes::Refuse] {
+            assert_eq!(
+                offer(&rule, &answers, &tools(changes, Confinement::Kernel)),
+                Offer::Choose,
+                "{changes:?}"
+            );
+        }
+        // The setup lists the tools that run: no call reaches the window.
+        assert_eq!(
+            offer(
+                &rule,
+                &answers,
+                &tools(Changes::AsListed, Confinement::Kernel)
+            ),
+            Offer::Nothing
+        );
+        // No tools, nothing to ask about.
+        assert_eq!(offer(&rule, &answers, &no_tools()), Offer::Nothing);
+        // An engine that does not say a running program can take it.
+        let at_the_start = Entry {
+            at_once: false,
+            ..the_rule(&["ask", "deny"])
+        };
+        let asks = tools(Changes::Ask, Confinement::Kernel);
+        assert_eq!(offer(&at_the_start, &answers, &asks), Offer::Nothing);
+        // Nothing to choose between.
+        assert_eq!(offer(&the_rule(&[]), &answers, &asks), Offer::Nothing);
+        let fixed = Entry {
+            takes: Takes::Other,
+            ..the_rule(&[])
+        };
+        assert_eq!(offer(&fixed, &answers, &asks), Offer::Nothing);
+    }
+
+    #[test]
+    fn the_next_start_is_read_the_way_the_window_reads_its_file() {
+        // Refusing for this chat, over a file that asks or says nothing.
+        assert_eq!(
+            next_rule(Some("\"deny\""), Some("\"ask\"")),
+            Some(Changes::Ask)
+        );
+        assert_eq!(next_rule(Some("\"deny\""), None), Some(Changes::Ask));
+        // Asking for this chat, over a file that refuses.
+        assert_eq!(
+            next_rule(Some("\"ask\""), Some("\"deny\"")),
+            Some(Changes::Refuse)
+        );
+        // A file that says auto asks at the next start, as it does now.
+        assert_eq!(next_rule(Some("\"ask\""), Some("\"auto\"")), None);
+        assert_eq!(next_rule(Some("\"auto\""), Some("\"ask\"")), None);
+        assert_eq!(next_rule(Some("\"deny\""), Some("\"deny\"")), None);
+        assert_eq!(next_rule(None, None), None);
+    }
+
+    #[test]
+    fn the_line_on_the_rule_says_what_the_window_does_now() {
+        let answers = Answers::default();
+        let rule = the_rule(&["ask", "deny"]);
+        let said = |changes| {
+            here(&rule, &answers, &tools(changes, Confinement::Kernel)).unwrap_or_default()
+        };
+        assert!(said(Changes::Ask).contains("asked before each change"));
+        assert!(said(Changes::Ask).contains("auto is not followed here"));
+        assert!(said(Changes::Refuse).contains("every change is refused"));
+        assert!(said(Changes::AsListed).contains("the setup file lists"));
+    }
+
     #[test]
     fn a_cap_in_tokens_is_changed_where_the_engine_follows_the_change() {
         // Whichever model answers: the engine applies the cap itself.
         let answers = answered_by("local", None);
-        assert_eq!(offer(&cap("local"), &answers), Offer::Change);
-        assert_eq!(offer(&cap("other"), &answers), Offer::Change);
-        assert_eq!(offer(&cap("local"), &Answers::default()), Offer::Change);
+        assert_eq!(offered(&cap("local"), &answers), Offer::Change);
+        assert_eq!(offered(&cap("other"), &answers), Offer::Change);
+        assert_eq!(offered(&cap("local"), &Answers::default()), Offer::Change);
 
         // An engine that was started with caps of the app's making does
         // not follow a change to the setup's.
@@ -290,13 +471,13 @@ mod tests {
             at_once: false,
             ..cap("local")
         };
-        assert_eq!(offer(&at_the_start, &answers), Offer::Nothing);
+        assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
         // A cap the setup does not have is not added here.
         let absent = Entry {
             value: None,
             ..cap("local")
         };
-        assert_eq!(offer(&absent, &answers), Offer::Nothing);
+        assert_eq!(offered(&absent, &answers), Offer::Nothing);
         // The spend cap in dollars is not offered: the app shows no
         // dollars to hold it against.
         let dollars = Entry {
@@ -307,7 +488,7 @@ mod tests {
             at_once: true,
             ..entry("budget.total_usd", "5")
         };
-        assert_eq!(offer(&dollars, &answers), Offer::Nothing);
+        assert_eq!(offered(&dollars, &answers), Offer::Nothing);
     }
 
     #[test]
@@ -319,13 +500,13 @@ mod tests {
             at_once: false,
             ..temperature("local")
         };
-        assert_eq!(offer(&at_the_start, &answers), Offer::Nothing);
+        assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
         // The page has no control for what it takes.
         let unknown = Entry {
             takes: Takes::Other,
             ..temperature("local")
         };
-        assert_eq!(offer(&unknown, &answers), Offer::Nothing);
+        assert_eq!(offered(&unknown, &answers), Offer::Nothing);
         // The engine says a running program can take these too, and the
         // app does not carry them out yet.
         for name in ["model", "max_tokens", "context_window_tokens"] {
@@ -333,14 +514,14 @@ mod tests {
                 at_once: true,
                 ..listed("local", name)
             };
-            assert_eq!(offer(&entry, &answers), Offer::Nothing, "{name}");
+            assert_eq!(offered(&entry, &answers), Offer::Nothing, "{name}");
         }
         let approval = Entry {
             path: ["cli", "approval"].into_iter().map(str::to_owned).collect(),
             at_once: true,
             ..entry("cli.approval", "ask")
         };
-        assert_eq!(offer(&approval, &answers), Offer::Nothing);
+        assert_eq!(offered(&approval, &answers), Offer::Nothing);
     }
 
     #[test]
@@ -352,14 +533,14 @@ mod tests {
             ..entry("default_provider", "local")
         };
 
-        assert_eq!(offer(&provider, &answers), Offer::Pick(Picked::Model));
+        assert_eq!(offered(&provider, &answers), Offer::Pick(Picked::Model));
         assert_eq!(
-            offer(&listed("local", "reasoning_effort"), &answers),
+            offered(&listed("local", "reasoning_effort"), &answers),
             Offer::Pick(Picked::Effort)
         );
         // The effort that is picked goes to the model that answers.
         assert_eq!(
-            offer(&listed("other", "reasoning_effort"), &answers),
+            offered(&listed("other", "reasoning_effort"), &answers),
             Offer::Nothing
         );
     }

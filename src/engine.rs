@@ -162,6 +162,16 @@ impl ToolSetup {
         }
     }
 
+    /// What happens to a call that can change something, where the model
+    /// has tools.
+    #[must_use]
+    pub const fn changes(&self) -> Option<Changes> {
+        match self {
+            Self::In { changes, .. } => Some(*changes),
+            Self::Off(_) => None,
+        }
+    }
+
     /// The same tools, unless nothing would keep them from a sign-in
     /// saved in one of `kept`: then none, with that reason. See
     /// [`trust::apart_from`].
@@ -351,11 +361,14 @@ fn with_providers(
     tools: &ToolSetup,
 ) -> anyhow::Result<ActonAIBuilder> {
     match model {
-        Model::Scripted(pace) => Ok(builder.provider_client(
-            scripted::PROVIDER,
-            ProviderConfig::custom(scripted::MODEL),
-            Arc::new(ScriptedModel::new(pace)),
-        )),
+        // The built-in model reads no file. The engine is still told the
+        // window's rule about changes, so the settings page can change it.
+        Model::Scripted(pace) => Ok(configured(builder, ActonAIConfig::default(), tools)?
+            .provider_client(
+                scripted::PROVIDER,
+                ProviderConfig::custom(scripted::MODEL),
+                Arc::new(ScriptedModel::new(pace)),
+            )),
         Model::Configured(config) => configured(builder, *config, tools),
         Model::Signed(signed) => {
             let Signed {
@@ -393,6 +406,13 @@ fn configured(
         config.sandbox = None;
         config.tool_policy = None;
     }
+    // The engine is told the window's own rule about changes, the one
+    // the gate starts with, so that the settings page can change it
+    // while the engine runs. It is never told what the file says.
+    let config = match tools {
+        ToolSetup::In { changes, .. } => setup::with_approval(config, *changes),
+        ToolSetup::Off(_) => config,
+    };
     builder
         .apply_config(config)
         .context("the setup could not be applied")
@@ -568,6 +588,7 @@ impl Engine {
             books,
             caps: Arc::clone(&caps),
             keeper: Some(ai.config_keeper().clone()),
+            changes: tools.changes(),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -581,6 +602,7 @@ impl Engine {
             live: None,
             answers: start.answers.clone(),
             caps,
+            changes: start.changes,
         });
 
         let mut runtime = ai.runtime().clone();

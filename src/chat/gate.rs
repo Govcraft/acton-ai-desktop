@@ -21,19 +21,27 @@ use crate::trust::{self, Changes, Refusal};
 const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Decides whether a tool call may run. Cheap to clone.
+///
+/// The rule about calls that can change something is the session's: the
+/// settings page can change it while the engine runs, and the session is
+/// who hears of that. So the gate asks the session about every such
+/// call, and the session refuses, or puts the question to the person.
 #[derive(Clone, Debug)]
 pub struct Gate {
-    changes: Changes,
+    /// The rule the engine started with, for what a refusal says while
+    /// there is no session to ask.
+    started: Changes,
     /// The session, across its restarts. Written once.
     session: Arc<OnceLock<SupervisedChild>>,
 }
 
 impl Gate {
-    /// A gate that follows `changes`, with nobody to ask yet.
+    /// A gate for an engine that starts with `started` as its rule, with
+    /// nobody to ask yet.
     #[must_use]
-    pub fn new(changes: Changes) -> Self {
+    pub fn new(started: Changes) -> Self {
         Self {
-            changes,
+            started,
             session: Arc::new(OnceLock::new()),
         }
     }
@@ -46,23 +54,25 @@ impl Gate {
 
     /// Decides one call.
     ///
-    /// A tool that only reads runs. One that can change something waits for
-    /// the person's answer, for as long as that takes. Every way of not
-    /// getting an answer is a refusal: no session to ask, a session that
-    /// ended, a turn that was stopped, a window that closed.
+    /// A tool that only reads runs. One that can change something goes to
+    /// the session, which refuses it where changes are refused and
+    /// otherwise has the person answer, for as long as that takes. Every
+    /// way of not getting an answer is a refusal: no session to ask, a
+    /// session that ended, a turn that was stopped, a window that closed.
     pub async fn decide(&self, invocation: ToolInvocation) -> ApprovalDecision {
         let tool = invocation.tool_name.clone();
         if !trust::can_change(&tool) {
             return ApprovalDecision::Approve;
         }
-        if self.changes == Changes::Refuse {
-            return trust::refuse(&tool, Refusal::NotAllowed);
-        }
         // The handle of the incarnation that runs now. One from before a
         // restart would name a session that is gone.
         let Some(session) = self.session.get().and_then(SupervisedChild::current) else {
             tracing::warn!(%tool, "a call was refused: no session is running to ask");
-            return trust::refuse(&tool, Refusal::Unanswered);
+            let why = match self.started {
+                Changes::Refuse => Refusal::NotAllowed,
+                Changes::Ask | Changes::AsListed => Refusal::Unanswered,
+            };
+            return trust::refuse(&tool, why);
         };
         match session
             .ask_with_timeout(MayRun { invocation }, PATIENCE)

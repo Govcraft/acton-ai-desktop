@@ -349,9 +349,12 @@ async fn a_temperature_changed_for_this_chat_goes_out_with_the_next_message() ->
     let view = page.settings.latest();
     let answers = page.said.latest().answers;
     let own = setting(&view, TEMPERATURE).ok_or("no temperature")?;
-    assert_eq!(offer(own, &answers), Offer::Change);
+    assert_eq!(offer(own, &answers, &page.engine.tools()), Offer::Change);
     let others = setting(&view, "providers.other.temperature").ok_or("no temperature")?;
-    assert_eq!(offer(others, &answers), Offer::WhenItAnswers);
+    assert_eq!(
+        offer(others, &answers, &page.engine.tools()),
+        Offer::WhenItAnswers
+    );
 
     page.ask("first").await?;
     page.change(TEMPERATURE, "0.2", Keep::ThisRun);
@@ -644,7 +647,10 @@ async fn a_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outcome {
     let view = page.settings.latest();
     let cap = setting(&view, CAP).ok_or("no cap")?;
     assert!(cap.at_once, "{cap:?}");
-    assert_eq!(offer(cap, &page.said.latest().answers), Offer::Change);
+    assert_eq!(
+        offer(cap, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
 
     page.ask("first").await?;
     assert_eq!(page.capped_at(1000).await?.used, EACH);

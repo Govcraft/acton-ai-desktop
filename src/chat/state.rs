@@ -21,7 +21,7 @@ use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::account::Effort;
 use crate::caps::{TokenCap, TokenCaps};
 use crate::number::Finite;
-use crate::trust::Refusal;
+use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
 ///
@@ -248,6 +248,10 @@ pub struct ChatView {
     /// The providers the setup caps in tokens, and where each stands as
     /// the engine last counted.
     pub caps: TokenCaps,
+    /// What happens now to a call that can change something. `None`
+    /// where the engine asks the window about no call, and before a
+    /// session has said.
+    pub changes: Option<Changes>,
 }
 
 /// How a turn ended, as the engine reports it.
@@ -423,6 +427,11 @@ pub enum Event {
         /// The temperature. `None` when the setting was taken out, which
         /// leaves the provider with what it was started with.
         temperature: Option<Temperature>,
+    },
+    /// The engine's approval setting says this from now on.
+    Ruled {
+        /// What it comes to in the window.
+        changes: Changes,
     },
 }
 
@@ -699,6 +708,10 @@ pub struct ChatState {
     temperatures: BTreeMap<Arc<str>, Temperature>,
     /// Where the setup's caps in tokens stand, as the engine last said.
     caps: TokenCaps,
+    /// What happens to a call that can change something, where the
+    /// engine asks the window about one. The engine's approval setting
+    /// can change it while the engine runs.
+    changes: Option<Changes>,
 }
 
 impl ChatState {
@@ -793,6 +806,14 @@ impl ChatState {
         self
     }
 
+    /// The same conversation, with this rule for a call that can change
+    /// something. `None` where the engine asks the window about no call.
+    #[must_use]
+    pub const fn ruled(mut self, changes: Option<Changes>) -> Self {
+        self.changes = changes;
+        self
+    }
+
     /// Takes one event and says what has to happen because of it.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
@@ -880,6 +901,18 @@ impl ChatState {
                 self.answers.effort = effort;
                 vec![self.sample()]
             }
+            Event::Ruled { changes } => {
+                let before = self.changes;
+                self.changes = before.map(|now| now.then(changes));
+                // A changed rule ends every "always", so that going back
+                // to asking asks again. A question that is on screen
+                // stays for the person: they can see it, and it was asked
+                // while the window still asked.
+                if self.changes != before {
+                    self.always.clear();
+                }
+                Vec::new()
+            }
             Event::Tempered {
                 provider,
                 temperature,
@@ -927,6 +960,7 @@ impl ChatState {
             }),
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
+            changes: self.changes,
         }
     }
 
@@ -1093,6 +1127,11 @@ impl ChatState {
                 ruling,
             }]
         };
+        // Changes are refused: nobody is asked, whatever was answered
+        // "always" before.
+        if self.changes == Some(Changes::Refuse) {
+            return decide(&tool, Ruling::Refuse(Refusal::NotAllowed));
+        }
         // No turn to ask in, or one that is being stopped: nobody is asked
         // and nothing runs.
         let Some(live) = self
@@ -1276,6 +1315,7 @@ impl ChatState {
             // A row says what answered, not how it was sampled.
             temperatures: BTreeMap::new(),
             caps: Arc::clone(&self.caps),
+            changes: self.changes,
         };
         // What the end would ask of the session is not carried out.
         drop(after.finished(answer, outcome, at));
@@ -2079,6 +2119,112 @@ mod tests {
             matches!(&shown[2].consent, Consent::Asking { approval, .. } if approval == &other),
             "always is for one tool"
         );
+    }
+
+    fn ruled(state: &mut ChatState, changes: Changes) {
+        assert_eq!(state.apply(Event::Ruled { changes }), []);
+    }
+
+    #[test]
+    fn a_call_is_refused_without_a_question_once_changes_are_refused() {
+        let mut state = ChatState::new().ruled(Some(Changes::Ask));
+        let start = Instant::now();
+        running(&mut state, start);
+        ruled(&mut state, Changes::Refuse);
+        assert_eq!(state.view().changes, Some(Changes::Refuse));
+
+        let (approval, effects) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+
+        assert_eq!(
+            effects,
+            [decide(
+                &approval,
+                "write_file",
+                Ruling::Refuse(Refusal::NotAllowed)
+            )]
+        );
+        assert!(tools(&state).is_empty(), "nothing is put to the person");
+        assert_ne!(step(&state), Step::Asking);
+
+        // Asking again from the next call on.
+        ruled(&mut state, Changes::Ask);
+        let (_, effects) = ask(&mut state, "call_2", "write_file", Value::Null, start);
+        assert_eq!(effects, []);
+        assert!(tools(&state)[0].is_asking());
+    }
+
+    #[test]
+    fn a_question_on_screen_stays_for_the_person_when_changes_are_refused() {
+        let mut state = ChatState::new().ruled(Some(Changes::Ask));
+        let start = Instant::now();
+        running(&mut state, start);
+        let (first, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        let (second, _) = ask(&mut state, "call_2", "bash", Value::Null, start);
+
+        ruled(&mut state, Changes::Refuse);
+
+        // Both are still theirs to answer, either way.
+        assert!(tools(&state).iter().all(ToolCall::is_asking));
+        assert_eq!(step(&state), Step::Asking);
+        assert_eq!(
+            answer(&mut state, &first, Answer::Yes, start + LATER),
+            [decide(&first, "write_file", Ruling::Approve)]
+        );
+        assert_eq!(
+            answer(&mut state, &second, Answer::No, start + LATER),
+            [decide(&second, "bash", Ruling::Refuse(Refusal::Declined))]
+        );
+    }
+
+    #[test]
+    fn a_changed_rule_ends_every_always() {
+        let mut state = ChatState::new().ruled(Some(Changes::Ask));
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        answer(&mut state, &approval, Answer::Always, start + LATER);
+        ended(&mut state, "call_1", true);
+
+        // The same rule again changes nothing.
+        ruled(&mut state, Changes::Ask);
+        let (_, effects) = ask(&mut state, "call_2", "write_file", Value::Null, start);
+        assert!(matches!(
+            effects[..],
+            [Effect::Decide {
+                ruling: Ruling::Approve,
+                ..
+            }]
+        ));
+
+        ruled(&mut state, Changes::Refuse);
+        let (refused, effects) = ask(&mut state, "call_3", "write_file", Value::Null, start);
+        assert_eq!(
+            effects,
+            [decide(
+                &refused,
+                "write_file",
+                Ruling::Refuse(Refusal::NotAllowed)
+            )]
+        );
+
+        // Back to asking: the person is asked, and the old "always" is
+        // not an answer any more.
+        ruled(&mut state, Changes::Ask);
+        let (_, effects) = ask(&mut state, "call_4", "write_file", Value::Null, start);
+        assert_eq!(effects, []);
+        assert!(tools(&state).last().is_some_and(ToolCall::is_asking));
+    }
+
+    #[test]
+    fn a_setup_that_lists_its_tools_keeps_its_rule_whatever_the_setting_says() {
+        let mut state = ChatState::new().ruled(Some(Changes::AsListed));
+        ruled(&mut state, Changes::Refuse);
+        assert_eq!(state.view().changes, Some(Changes::AsListed));
+
+        // A session that is asked about no call has no rule to change.
+        let mut state = ChatState::new();
+        ruled(&mut state, Changes::Refuse);
+        assert_eq!(state.view().changes, None);
     }
 
     #[test]

@@ -61,6 +61,47 @@ impl Changes {
         }
     }
 
+    /// The rule the engine's approval setting stands for in the window.
+    /// `written` is the value as the engine announces it, which is how a
+    /// setup file writes it: `"deny"`. `None` is a setting that was taken
+    /// out.
+    ///
+    /// `deny` refuses, and everything else asks. `auto` asks too, by
+    /// whatever road it arrives: from a file, or from a change that
+    /// something other than the page made. The window never changes
+    /// anything without asking. A value this version does not know asks
+    /// as well.
+    #[must_use]
+    pub fn ruled(written: Option<&str>) -> Self {
+        let word = written.map(|written| written.trim().trim_matches(['"', '\'']));
+        match word {
+            Some("deny") => Self::Refuse,
+            _ => Self::Ask,
+        }
+    }
+
+    /// The rule once the engine's approval setting says `ruled`, where
+    /// this one is in force. A setup that lists the tools that may run
+    /// has no question to change: its calls never reach the window.
+    #[must_use]
+    pub const fn then(self, ruled: Self) -> Self {
+        match self {
+            Self::AsListed => Self::AsListed,
+            Self::Ask | Self::Refuse => ruled,
+        }
+    }
+
+    /// The approval mode the engine is told the window has: the window's
+    /// own rule, never what a file says. A file that says `auto` is not
+    /// followed, so the engine is not told `auto`.
+    #[must_use]
+    pub const fn mode(self) -> ApprovalMode {
+        match self {
+            Self::Refuse => ApprovalMode::Deny,
+            Self::Ask | Self::AsListed => ApprovalMode::Ask,
+        }
+    }
+
     /// The rule in the few words the status row has room for.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -88,7 +129,8 @@ pub enum Refusal {
     Declined,
     /// Nobody could be asked: the turn was stopped, or the window is gone.
     Unanswered,
-    /// The setup refuses changes.
+    /// Changes are refused: the setup says so, or the person said so on
+    /// the settings page.
     NotAllowed,
 }
 
@@ -106,8 +148,8 @@ pub fn refusal_text(tool: &str, why: Refusal) -> String {
              without it, or say what you could not do."
         ),
         Refusal::NotAllowed => format!(
-            "`{tool}` is not approved in this app's setup, so it did not run. Do not try it \
-             again. Go on without it, or say what you could not do."
+            "Changes are refused in this app, so `{tool}` did not run. Do not try it again. Go \
+             on without it, or say what you could not do."
         ),
     }
 }
@@ -429,6 +471,15 @@ pub enum Tools {
 }
 
 impl Tools {
+    /// Puts the tools under the rule that is in force now, which the
+    /// settings page can change while the engine runs. A model with no
+    /// tools has no rule.
+    pub const fn rule(&mut self, now: Changes) {
+        if let Self::On { changes, .. } = self {
+            *changes = now;
+        }
+    }
+
     /// How the tools are held back, for the status row: `sandbox on · asks
     /// before changes`.
     #[must_use]
@@ -487,6 +538,63 @@ mod tests {
             Changes::in_setup(&setup("[cli]\napproval = \"deny\"\n")),
             Changes::Refuse
         );
+    }
+
+    #[test]
+    fn only_deny_refuses_and_every_other_mode_asks() {
+        // As the engine announces a value, which is how a file writes it.
+        assert_eq!(Changes::ruled(Some("\"deny\"")), Changes::Refuse);
+        assert_eq!(Changes::ruled(Some("'deny'")), Changes::Refuse);
+        assert_eq!(Changes::ruled(Some("deny")), Changes::Refuse);
+        assert_eq!(Changes::ruled(Some("\"ask\"")), Changes::Ask);
+        // By whatever road `auto` arrives, the window asks.
+        assert_eq!(Changes::ruled(Some("\"auto\"")), Changes::Ask);
+        assert_eq!(Changes::ruled(Some("auto")), Changes::Ask);
+        // Taken out, or a word this version does not know.
+        assert_eq!(Changes::ruled(None), Changes::Ask);
+        assert_eq!(Changes::ruled(Some("\"whatever\"")), Changes::Ask);
+        assert_eq!(Changes::ruled(Some("")), Changes::Ask);
+        // Nothing that only looks like it.
+        assert_eq!(Changes::ruled(Some("\"denying\"")), Changes::Ask);
+    }
+
+    #[test]
+    fn a_changed_mode_changes_the_rule_except_where_the_setup_lists_the_tools() {
+        assert_eq!(Changes::Ask.then(Changes::Refuse), Changes::Refuse);
+        assert_eq!(Changes::Refuse.then(Changes::Ask), Changes::Ask);
+        assert_eq!(Changes::AsListed.then(Changes::Refuse), Changes::AsListed);
+        assert_eq!(Changes::AsListed.then(Changes::Ask), Changes::AsListed);
+    }
+
+    #[test]
+    fn the_engine_is_never_told_that_the_window_changes_things_without_asking() {
+        assert_eq!(Changes::Ask.mode(), ApprovalMode::Ask);
+        assert_eq!(Changes::Refuse.mode(), ApprovalMode::Deny);
+        assert_eq!(Changes::AsListed.mode(), ApprovalMode::Ask);
+        // What a file that says auto comes to.
+        let auto = Changes::in_setup(&setup("[cli]\napproval = \"auto\"\n"));
+        assert_eq!(auto.mode(), ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn the_tools_show_the_rule_in_force_now() {
+        let mut tools = Tools::On {
+            folder: PathBuf::from("/home/dana/work"),
+            confinement: Confinement::Kernel,
+            changes: Changes::Ask,
+            safeguards: Safeguards::default(),
+        };
+        tools.rule(Changes::Refuse);
+        assert!(
+            tools.label().ends_with("refuses changes"),
+            "{}",
+            tools.label()
+        );
+        tools.rule(Changes::Ask);
+        assert!(tools.label().ends_with("asks before changes"));
+        let mut off = Tools::Off(NoFolder::Home);
+        off.rule(Changes::Refuse);
+        assert_eq!(off, Tools::Off(NoFolder::Home));
     }
 
     #[test]
