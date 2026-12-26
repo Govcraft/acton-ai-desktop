@@ -57,6 +57,8 @@ Started in your home folder or in `/`, the model gets no tools. The header says 
 
 Each call is one line in the answer: the tool, what it was given, and how it went. Click the line to open the full arguments and result, and again to close it.
 
+![A turn in which the model listed a folder, read a file and now wants to edit it. The edit waits in a card that shows the file, the lines it adds, the folder it runs in, that the sandbox is on, and three buttons: Allow once, Always allow this tool, and Deny.](docs/screenshots/approval.png)
+
 Before a tool writes a file, edits one or runs a command, the window shows exactly what will run, where, and whether the sandbox is on, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny". No key answers the question. `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
 
 `[cli] approval = "deny"` in the file the app reads turns every such call down without asking, and the row under the input box says "refuses changes". The file's own sandbox and tool rules stay in force.

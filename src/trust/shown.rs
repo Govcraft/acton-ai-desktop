@@ -238,9 +238,12 @@ fn line(side: Side, text: &str) -> Line {
 /// Two texts line by line: what goes, what comes and what stays between.
 fn compared(old: &str, new: &str) -> Change {
     let (old, new) = (safe(old), safe(new));
+    // Compared line by line without the line ends, so a last line that
+    // only gained one does not show as taken out and put back.
+    let (before, after): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let diff = TextDiff::configure()
         .timeout(COMPARE_FOR)
-        .diff_lines(old.as_str(), new.as_str());
+        .diff_slices(&before, &after);
     let all: Vec<Line> = diff
         .iter_all_changes()
         .map(|change| {
@@ -630,6 +633,17 @@ mod tests {
             2
         );
         assert_eq!(block.lines().last(), Some(closing));
+    }
+
+    #[test]
+    fn a_last_line_that_only_gains_its_line_end_is_not_a_change() {
+        let change = compared(
+            "def mean(xs):\n    return 1",
+            "def mean(xs):\n    return 1\n\ndef median(xs):\n    return 2\n",
+        );
+
+        assert_eq!((change.added, change.removed), (3, 0));
+        assert!(change.lines.iter().all(|line| line.side != Side::Gone));
     }
 
     #[test]
