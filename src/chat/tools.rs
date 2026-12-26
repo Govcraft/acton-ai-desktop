@@ -7,8 +7,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::stream::ExecutedToolCall;
+use acton_ai::tools::builtins::{SetupHint, WEB_SEARCH_TOOL, setup_hint};
 use mti::prelude::*;
 use serde_json::Value;
+
+use crate::sources::Sources;
 
 /// Names one question put to the person: may this call run?
 ///
@@ -165,11 +169,77 @@ impl ToolCall {
         matches!(self.consent, Consent::Asking { .. })
     }
 
+    /// The call as the engine records one that returned. `None` for a
+    /// call that has not returned, or never did, and for one of which
+    /// nobody kept what it returned.
+    #[must_use]
+    fn executed(&self) -> Option<ExecutedToolCall> {
+        let Progress::Finished {
+            success,
+            summary,
+            output,
+        } = &self.progress
+        else {
+            return None;
+        };
+        let result = if *success {
+            Ok(output.as_deref()?.clone())
+        } else {
+            Err(summary.to_string())
+        };
+        Some(ExecutedToolCall {
+            id: self.call.to_string(),
+            name: self.name.to_string(),
+            arguments: (*self.arguments).clone(),
+            result,
+        })
+    }
+
+    /// What the person can do about a web search that failed for a reason
+    /// only they can remove, such as a key that was refused.
+    ///
+    /// The engine words the failure for the model, which may not pass it
+    /// on, and gives these words for the person.
+    #[must_use]
+    pub fn setup_hint(&self) -> Option<SetupHint> {
+        let Progress::Finished {
+            success: false,
+            summary,
+            output,
+        } = &self.progress
+        else {
+            return None;
+        };
+        if &*self.name != WEB_SEARCH_TOOL {
+            return None;
+        }
+        // The summary is cut short. The whole error is the output.
+        let error = output.as_deref().and_then(Value::as_str);
+        setup_hint(error.unwrap_or(summary))
+    }
+
     /// Whether the call is still on its way.
     #[must_use]
     pub const fn is_running(&self) -> bool {
         matches!(self.progress, Progress::Running)
     }
+}
+
+/// The web pages the calls of a turn drew on.
+///
+/// Nothing when a saved chat kept only the start of one of them: what a
+/// page's call returned says how far it was read, and a list that is
+/// wrong about that is worse than none.
+#[must_use]
+pub fn sources(tools: &[ToolCall]) -> Sources {
+    if tools
+        .iter()
+        .any(|tool| tool.shortened != Shortened::default())
+    {
+        return Sources::default();
+    }
+    let returned: Vec<_> = tools.iter().filter_map(ToolCall::executed).collect();
+    Sources::of(&returned)
 }
 
 /// How many calls of a turn the person approved themself.

@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::caps::{Bill, TokenCap};
+use crate::sources::Sources;
 
 /// Whose notes these are.
 pub const APP: &str = "acton-ai-desktop";
@@ -319,6 +320,11 @@ pub struct Note {
     /// when there were any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_dropped: Option<usize>,
+    /// The web pages those calls drew on. What a long page returned is cut
+    /// above, so the list is kept apart from the calls. Absent for a turn
+    /// that drew on none, and for one saved before the app listed them.
+    #[serde(default, skip_serializing_if = "Sources::is_empty")]
+    pub sources: Sources,
 }
 
 /// A note as it is written: with whose it is, its version and its turn.
@@ -574,6 +580,7 @@ impl Note {
                 clean_text(host, clean);
             }
         }
+        self.sources = self.sources.cleaned(clean);
         for tool in &mut self.tools {
             clean_text(&mut tool.call, clean);
             clean_text(&mut tool.name, clean);
@@ -621,6 +628,7 @@ impl Note {
                 shorten(host, LINE_MAX);
             }
         }
+        self.sources = self.sources.clipped();
         for tool in &mut self.tools {
             shorten(&mut tool.call, LINE_MAX);
             shorten(&mut tool.name, LINE_MAX);
@@ -797,6 +805,7 @@ mod tests {
                 tool("call_b", json!({ "path": "more.txt" }), None),
             ],
             tools_dropped: None,
+            sources: Sources::default(),
         }
     }
 

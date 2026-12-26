@@ -660,9 +660,22 @@ pub fn call(
             .children(asking.map(|question| answers(question, tool, readable, tooling, palette)))
     });
 
+    // Said without opening the call: the search did not happen, and only
+    // the person can change that.
+    let help = format::search_help(tool).map(|[what, fix]| {
+        v_flex()
+            .ml(size::INDENT)
+            .mt(space::S2)
+            .gap(space::S1)
+            .typeset(Type::SMALL)
+            .child(div().text_color(palette.bad).child(what))
+            .child(div().text_color(palette.mute).child(fix))
+    });
+
     v_flex()
         .w_full()
         .child(line)
+        .children(help)
         .children(body)
         .into_any_element()
 }

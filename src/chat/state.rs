@@ -20,9 +20,10 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::proposal::{About, Proposal, Verdict};
-use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
+use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
 use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
+use crate::sources::Sources;
 use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -51,6 +52,7 @@ impl Row {
             role: Role::Assistant,
             text: Arc::from(""),
             tools: Arc::default(),
+            sources: Arc::default(),
             ending: Ending::Unanswered,
             receipt: None,
         }
@@ -64,6 +66,7 @@ impl Row {
             role,
             text: Arc::from(text),
             tools: Arc::default(),
+            sources: Arc::default(),
             ending: Ending::Complete,
             receipt: None,
         }
@@ -154,6 +157,8 @@ pub struct Row {
     /// The tools an answer called, in the order it called them. Each one
     /// says where in the text it was called.
     pub tools: Arc<[ToolCall]>,
+    /// The web pages those calls drew on.
+    pub sources: Arc<Sources>,
     /// How it ended.
     pub ending: Ending,
     /// What it took, for an answer that ran to its end.
@@ -729,6 +734,7 @@ impl Arrived {
             elapsed,
             model,
         } = self;
+        let sources = Arc::new(sources(&tools));
         match outcome {
             Outcome::Answered {
                 text,
@@ -749,6 +755,7 @@ impl Arrived {
                     Arc::from(streamed)
                 },
                 tools,
+                sources,
                 ending: Ending::Complete,
                 receipt: Some(Receipt {
                     elapsed,
@@ -766,6 +773,7 @@ impl Arrived {
                 role: Role::Assistant,
                 text: Arc::from(streamed),
                 tools,
+                sources,
                 ending: Ending::Stopped,
                 receipt: None,
             },
@@ -774,6 +782,7 @@ impl Arrived {
                 role: Role::Assistant,
                 text: Arc::from(streamed),
                 tools,
+                sources,
                 ending: Ending::Failed(Arc::from(reason)),
                 receipt: None,
             },
@@ -1077,6 +1086,7 @@ impl ChatState {
             role: Role::User,
             text: Arc::from(text),
             tools: Arc::default(),
+            sources: Arc::default(),
             ending: Ending::Complete,
             receipt: None,
         });

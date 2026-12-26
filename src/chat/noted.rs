@@ -17,7 +17,7 @@ use acton_ai::messages::{Message, MessageRole};
 use serde_json::Value;
 
 use super::state::{ChatState, Ending, Receipt, Role, Row};
-use super::tools::{Consent, Progress, Shortened, ToolCall};
+use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
 use crate::library::note::{self, AnsweredBy, Kept, Note};
 
 /// What stands under the start of an answer when the rest of it was not
@@ -124,6 +124,7 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
         }),
         tools: row.tools.iter().map(kept_call).collect(),
         tools_dropped: None,
+        sources: (*row.sources).clone(),
     }
 }
 
@@ -194,6 +195,13 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
         .iter()
         .map(|tool| restored_call(tool, &row.text))
         .collect();
+    // A turn that was saved before the app listed pages has no list. Its
+    // calls give one, as long as all of them are there.
+    row.sources = if note.sources.is_empty() && note.tools_dropped.is_none() {
+        Arc::new(sources(&row.tools))
+    } else {
+        Arc::new(note.sources.clone())
+    };
     row.ending = match note.ending {
         note::Ending::Complete => Ending::Complete,
         note::Ending::Stopped => Ending::Stopped,
@@ -271,6 +279,7 @@ mod tests {
     use super::*;
     use crate::caps::{Bill, Cost, Dollars};
     use crate::library::note::{NOTE_MAX, Sent, VALUE_MAX};
+    use crate::sources::Sources;
 
     const ENGINE_TURN: &str = "turn_01h455vb4pex5vsknk084sn02q";
 
@@ -322,6 +331,69 @@ mod tests {
             &row.ending,
             row.receipt.as_ref(),
         )
+    }
+
+    /// A turn that searched, then read a page that is too long to be kept.
+    fn researched() -> Row {
+        let found = json!({ "results": [
+            { "title": "Notes", "url": "https://a.example/notes", "snippet": "s" },
+            { "title": "Forum", "url": "https://b.example/t/1", "snippet": "s" },
+        ] });
+        let page = json!({ "success": true, "read": "whole", "text": "x".repeat(VALUE_MAX) });
+        let tools: Arc<[ToolCall]> = [
+            call("web_search", 0, Consent::NotAsked, returned(found)),
+            ToolCall {
+                arguments: Arc::new(json!({ "url": "https://a.example/notes" })),
+                ..call("web_fetch", 0, Consent::Allowed, returned(page))
+            },
+        ]
+        .into();
+        Row {
+            sources: Arc::new(sources(&tools)),
+            tools,
+            ..Row::complete(Role::Assistant, "Nothing is new.")
+        }
+    }
+
+    #[test]
+    fn a_long_page_a_turn_read_is_still_listed_when_the_chat_is_opened_again() {
+        let row = researched();
+        assert_eq!(row.sources.pages.len(), 1);
+        assert_eq!(row.sources.excerpts, 1);
+        let said = [
+            Message::user("news?"),
+            Message::assistant("Nothing is new."),
+        ];
+        let note = of(&row, by("model-a", Sent::Here), &said[1..]).clipped();
+
+        let again = drawn(&said, &[kept(0, &note)]);
+
+        assert!(again[1].tools[1].shortened.output.is_some());
+        assert_eq!(again[1].sources, row.sources);
+    }
+
+    #[test]
+    fn a_turn_saved_before_pages_were_listed_lists_them_only_when_all_is_there() {
+        let said = [
+            Message::user("news?"),
+            Message::assistant("Nothing is new."),
+        ];
+        let mut note = of(&researched(), by("model-a", Sent::Here), &said[1..]).clipped();
+        note.sources = Sources::default();
+
+        // How far the long page was read went with the rest of it.
+        let again = drawn(&said, &[kept(0, &note)]);
+        assert!(again[1].sources.is_empty());
+
+        // With every call whole, the calls say it.
+        note.tools.truncate(1);
+        let again = drawn(&said, &[kept(0, &note)]);
+        assert_eq!(again[1].sources.excerpts, 2);
+
+        // Unless some of the calls had no room.
+        note.tools_dropped = Some(1);
+        let again = drawn(&said, &[kept(0, &note)]);
+        assert!(again[1].sources.is_empty());
     }
 
     #[test]

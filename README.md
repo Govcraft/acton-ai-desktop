@@ -143,7 +143,7 @@ A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers have a section of the app's own: see "MCP servers" below.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers have a section of the app's own: see "MCP servers" below.
 
 ### Sign in with ChatGPT
 
@@ -239,6 +239,23 @@ Your setup can change this in two ways, and the header says so when it does:
 
 `approval = "auto"` does not switch the question off here: the app may be stricter than your setup, never looser. The setup's own sandbox and tool rules stay in force.
 
+#### Web search
+
+The model can search the web, look up a program's latest release and open a page. A search and a release lookup change nothing here, so they run without a question, and what the model searches for is sent to the search service. Before it opens a page you are asked.
+
+With nothing in the setup, a search goes to Brave when `BRAVE_API_KEY` is set in the environment, to Tavily when `TAVILY_API_KEY` is, and otherwise to DuckDuckGo, which soon refuses programs. A `[web_search]` section names a service, as it does for the `acton-ai` command:
+
+```toml
+[web_search]
+provider = "searxng"                  # or duckduckgo, brave, tavily
+base_url = "http://localhost:8888"    # the address of your SearXNG server
+```
+
+- A key is read from the environment and never from this section: `api_key_env` names another variable for it. An app started from a launcher may not have the variables of your shell.
+- `latest_release = false` takes the release lookup away.
+- **Sources**, under an answer, lists the pages the model opened or tried to, and how far each was read. Results it saw only as an excerpt are counted. The list comes from the record of the calls and not from what the model says. **Open** shows a page it read in your browser. The list is saved with the chat.
+- When a search is refused for a reason only you can remove, such as a key, the call says what happened and what fixes it.
+
 #### MCP servers
 
 A server your setup names gives the model tools of its own:
@@ -248,7 +265,7 @@ A server your setup names gives the model tools of its own:
 command = "note-server"
 ```
 
-The app starts the servers with each chat and stops them with it, as the `acton-ai` command does. A server that is a program starts in the folder the tools work in, unless its section has a `cwd`. **Settings** has a section that names each server, where it is and the tools it offers. A server added to the file is there from the next chat you open.
+The app starts the servers with each chat and stops them with it, as the `acton-ai` command does. A server that is a program starts in the folder the tools work in, unless its section has a `cwd`. A command such as `npx` may pick up a program that came with that folder, and a `cwd` in the server's section avoids that. **Settings** has a section that names each server, where it is and the tools it offers. A server added to the file is there from the next chat you open.
 
 - **The folder and the sandbox do not hold a server.** They hold the built-in tools. A server is a program with your own rights, or a machine somewhere else, so name only servers you trust. The question about a call to one says so, and names the server where the question about a built-in tool names the folder.
 - You are asked before a call to a server, whatever the tool says it does. "Always allow this tool" is for that one tool until the app closes. `approval = "deny"` refuses the calls, and an `allow` list decides about them by name, such as `mcp__notes__add_note`.

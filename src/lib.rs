@@ -30,6 +30,7 @@ pub mod scripted;
 pub mod servers;
 pub mod settings;
 pub mod setup;
+pub mod sources;
 pub mod spent;
 pub mod theme;
 pub mod trust;

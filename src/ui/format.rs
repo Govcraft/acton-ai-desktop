@@ -6,6 +6,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::tools::builtins::SetupHint;
+use acton_ai::tools::{HowRead, Source};
+
 use crate::account::Effort;
 use crate::caps::{Cost, Dollars, TokenCap};
 use crate::chat::tools::approved_by_person;
@@ -16,6 +19,7 @@ use crate::models::{
     Blocked, Capped, Line, Missed, Offer, Origin, Place, PlanCap, PlanNote, Running,
 };
 use crate::servers::{Server, Whereabouts};
+use crate::sources::Sources;
 use crate::trust::{Changes, Tools, shown};
 
 /// How many characters of a chat's first question make its name.
@@ -275,6 +279,69 @@ pub fn tool_count(tools: &[ToolCall]) -> Option<String> {
         0 => calls,
         approved => format!("{calls}, {approved} you approved"),
     })
+}
+
+/// The longest title of a page that is shown, in characters.
+const PAGE_TITLE_MAX: usize = 60;
+
+/// What a page is called in the list under an answer: its title, when a
+/// search gave one.
+#[must_use]
+pub fn page_title(page: &Source) -> Option<String> {
+    page.title
+        .as_deref()
+        .map(|title| shown::one_line(title, PAGE_TITLE_MAX))
+        .filter(|title| !title.is_empty())
+}
+
+/// The address a page's button opens in the browser.
+///
+/// The address is the search's or the model's word, so only one that is
+/// for the web and shows exactly as it is gets a button. A page that could
+/// not be opened has nothing to go and read.
+#[must_use]
+pub fn page_link(page: &Source) -> Option<&str> {
+    let url = page.url.as_str();
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    let read = matches!(page.how, HowRead::Read | HowRead::ReadInPart);
+    (web && read && shown::safe(url) == url).then_some(url)
+}
+
+/// What the list of pages under an answer adds about the ones it does not
+/// name. `None` when it names them all.
+#[must_use]
+pub fn more_pages(sources: &Sources) -> Option<String> {
+    let excerpts = match (sources.excerpts, sources.pages.is_empty()) {
+        (0, _) => None,
+        (1, true) => Some("No page was opened. 1 search result was seen as an excerpt.".to_owned()),
+        (many, true) => Some(format!(
+            "No page was opened. {many} search results were seen as excerpts."
+        )),
+        (1, false) => Some("1 more search result was seen only as an excerpt.".to_owned()),
+        (many, false) => Some(format!(
+            "{many} more search results were seen only as excerpts."
+        )),
+    };
+    let unnamed = match sources.unnamed {
+        0 => None,
+        1 => Some("1 more page was not kept by name.".to_owned()),
+        many => Some(format!("{many} more pages were not kept by name.")),
+    };
+    let said: Vec<String> = excerpts.into_iter().chain(unnamed).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// What the person can do about a web search that failed for want of
+/// setup: what happened, and what fixes it.
+#[must_use]
+pub fn search_help(tool: &ToolCall) -> Option<[String; 2]> {
+    let SetupHint { what, fix } = tool.setup_hint()?;
+    // The engine speaks of starting the chat again. In this app a new chat
+    // is not enough: the environment and the setup are read at the start.
+    Some([
+        what,
+        format!("{fix} After a change to a variable or to the setup file, start the app again."),
+    ])
 }
 
 /// Where a call runs, in a sentence for the question about it.
@@ -940,22 +1007,24 @@ pub fn slow_start_note(elapsed: Duration) -> Option<&'static str> {
     )
 }
 
-/// What an empty chat says about the model that will answer.
-pub const fn start_note(origin: Origin) -> &'static str {
-    match origin {
+/// What an empty chat says about the model that will answer, and that the
+/// chat is saved, when it is. Where it is not, the sidebar says so and why
+/// ([`keeps_note`]).
+pub fn start_note(origin: Origin, keeps: Keeps) -> String {
+    let answers = match origin {
         Origin::Script => {
             "This window answers from a script, so it needs no server and no key. Every \
              answer still travels through the engine and its actors, a few words at a time."
         }
         Origin::Plan => {
             "Answers come from the model named above, on your ChatGPT plan. What you ask \
-             here counts against your plan's limits. Turns are not saved when the window \
-             closes."
+             here counts against your plan's limits."
         }
-        Origin::Setup => {
-            "Answers come from the model named above. Turns are not saved when the window \
-             closes."
-        }
+        Origin::Setup => "Answers come from the model named above.",
+    };
+    match keeps {
+        Keeps::Saved => format!("{answers} Each turn is saved on this computer when it ends."),
+        Keeps::WhileOpen(_) => answers.to_owned(),
     }
 }
 
@@ -991,6 +1060,69 @@ mod tests {
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
         }
+    }
+
+    fn page(url: &str, how: &str) -> Source {
+        serde_json::from_value(serde_json::json!({ "url": url, "how": how }))
+            .expect("a page as the engine writes it")
+    }
+
+    #[test]
+    fn only_a_page_of_the_web_that_was_read_can_be_opened() {
+        let link = |url, how| page_link(&page(url, how)).map(str::to_owned);
+        let url = "https://a.example/notes";
+
+        assert_eq!(link(url, "read").as_deref(), Some(url));
+        assert_eq!(link(url, "read_in_part").as_deref(), Some(url));
+        assert_eq!(link(url, "failed_to_open"), None);
+        assert_eq!(link(url, "no_answer"), None);
+        // Nothing but the web, and nothing that shows as something else.
+        for other in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://a.example/\u{202e}moc",
+        ] {
+            assert_eq!(link(other, "read"), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_pages_title_is_one_short_line() {
+        let mut named = page("https://a.example", "read");
+        assert_eq!(page_title(&named), None);
+        named.title = Some("Release\nnotes".to_owned());
+        assert_eq!(page_title(&named).as_deref(), Some("Release notes"));
+        named.title = Some("x".repeat(PAGE_TITLE_MAX * 2));
+        let cut = page_title(&named).expect("a title");
+        assert!(cut.chars().count() <= PAGE_TITLE_MAX + 1, "{cut}");
+    }
+
+    #[test]
+    fn what_the_list_of_pages_leaves_out_is_counted() {
+        let said = |pages: usize, excerpts, unnamed| {
+            more_pages(&Sources {
+                pages: vec![page("https://a.example", "read"); pages],
+                excerpts,
+                unnamed,
+            })
+        };
+
+        assert_eq!(said(1, 0, 0), None);
+        assert_eq!(
+            said(0, 1, 0).as_deref(),
+            Some("No page was opened. 1 search result was seen as an excerpt.")
+        );
+        assert_eq!(
+            said(2, 5, 0).as_deref(),
+            Some("5 more search results were seen only as excerpts.")
+        );
+        assert_eq!(
+            said(2, 1, 3).as_deref(),
+            Some(
+                "1 more search result was seen only as an excerpt. \
+                 3 more pages were not kept by name."
+            )
+        );
     }
 
     #[test]
@@ -1638,8 +1770,15 @@ mod tests {
             answering(&configured, &unread, Some(home))
                 .ends_with("· acton-ai.toml in this folder is not read")
         );
-        assert_ne!(start_note(Origin::Script), start_note(Origin::Setup));
-        assert!(start_note(Origin::Plan).contains("plan's limits"));
+        let kept = |origin| start_note(origin, Keeps::Saved);
+        assert_ne!(kept(Origin::Script), kept(Origin::Setup));
+        assert!(kept(Origin::Plan).contains("plan's limits"));
+        // It says that the chat is saved only where it is.
+        for origin in [Origin::Script, Origin::Plan, Origin::Setup] {
+            assert!(kept(origin).contains("is saved on this computer"));
+            let open = start_note(origin, Keeps::WhileOpen(Unsaved::NoDataFolder));
+            assert!(!open.contains("saved"), "{open}");
+        }
     }
 
     #[test]
