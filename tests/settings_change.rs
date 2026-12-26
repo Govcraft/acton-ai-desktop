@@ -19,7 +19,7 @@ use acton_ai::llm::ReasoningEffort;
 use acton_ai::types::SettingsTicket;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Feed as ChatFeed;
-use acton_ai_desktop::caps::TokenCap;
+use acton_ai_desktop::caps::{Dollars, TokenCap};
 use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::settings::actor::Settings;
@@ -119,6 +119,22 @@ impl Rig {
             local: MockServer::start_looping(vec![Round::text("Hello.").with_usage(30, 10)]).await,
             budget: format!(
                 "\n[budget]\nallow_unpriced = true\n\n[budget.provider_tokens]\nlocal = {cap}\n"
+            ),
+            ..Self::start().await?
+        })
+    }
+
+    /// A rig whose setup prices `local` and caps what the run may spend
+    /// at `cap` dollars. Each answer of `local` costs [`COSTS`].
+    async fn spending(cap: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            local: MockServer::start_looping(vec![
+                Round::text("Hello.").with_usage(30_000, 10_000),
+            ])
+            .await,
+            budget: format!(
+                "\n[providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\n\
+                 [budget]\ntotal_usd = {cap}\nallow_unpriced = true\n"
             ),
             ..Self::start().await?
         })
@@ -244,7 +260,18 @@ impl Page {
     /// Asks for a cap of `written` tokens for this chat and waits for the
     /// keeper to hold the change for the person's word.
     async fn held(&mut self, written: &str) -> Result<Held, Box<dyn std::error::Error>> {
-        self.change(CAP, written, Keep::ThisRun);
+        self.held_for(CAP, written, Keep::ThisRun).await
+    }
+
+    /// Asks for `key` to be `written` and waits for the keeper to hold
+    /// the change for the person's word.
+    async fn held_for(
+        &mut self,
+        key: &str,
+        written: &str,
+        keep: Keep,
+    ) -> Result<Held, Box<dyn std::error::Error>> {
+        self.change(key, written, keep);
         // Whatever the page said of the change before this one, a held
         // change is this one's: the keeper holds one at a time.
         let view = shown(&mut self.settings, "the change held", |view| {
@@ -288,6 +315,16 @@ impl Page {
         Ok(*view.caps.get("local").ok_or("no cap")?)
     }
 
+    /// Waits until the chat's figure is against a spend cap of `cap`, in
+    /// millionths of a dollar.
+    async fn may_spend(&mut self, cap: u64) -> Result<Dollars, Box<dyn std::error::Error>> {
+        let view = said(&mut self.said, "the changed spend cap", |view| {
+            view.spend.is_some_and(|spend| spend.cap == Some(cap))
+        })
+        .await?;
+        view.spend.ok_or_else(|| "no figure".into())
+    }
+
     /// What the keeper says to the word for `held`, asked directly. A
     /// change it no longer holds is refused whatever the word.
     async fn keeper_on(&self, held: &Held) -> Result<String, Box<dyn std::error::Error>> {
@@ -317,6 +354,13 @@ impl Page {
 }
 
 const CAP: &str = "budget.provider_tokens.local";
+
+/// The key of the setup's spend cap.
+const SPEND: &str = "budget.total_usd";
+
+/// What each answer costs in [`Rig::spending`], in millionths of a
+/// dollar.
+const COSTS: u64 = 240_000;
 
 /// What `local` reports for each answer in a capped rig.
 const EACH: u64 = 40;
@@ -711,6 +755,99 @@ async fn a_cap_that_is_raised_waits_for_the_word_the_person_types() -> Outcome {
     assert_eq!(page.capped_at(2000).await?.cap, 2000);
     // For this chat only: the file is as it was.
     assert_eq!(rig.written()?, before);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outcome {
+    let rig = Rig::spending("5.0").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+
+    let view = page.settings.latest();
+    let cap = setting(&view, SPEND).ok_or("no spend cap")?;
+    assert_eq!(
+        offer(cap, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
+
+    page.ask("first").await?;
+    assert_eq!(page.may_spend(5_000_000).await?.spent, COSTS);
+
+    // Lowered: made without a word, and the figure is against the new cap.
+    page.change(SPEND, "$1.50", Keep::ThisRun);
+    let view = page.answered().await?;
+    assert_eq!(
+        view.asked.map(|asked| asked.standing),
+        Some(Standing::Made { note: None })
+    );
+    let stands = page.may_spend(1_500_000).await?;
+    assert_eq!(stands.spent, COSTS);
+    assert!(!stands.reached());
+    assert_eq!(rig.written()?, before);
+
+    // Lowered below what this run has spent: the engine refuses the next
+    // message before it reaches the model.
+    page.change(SPEND, "0.10", Keep::ThisRun);
+    assert!(page.may_spend(100_000).await?.reached());
+    page.chat.send(ChatIntent::Submit {
+        text: "second".to_owned(),
+    });
+    said(&mut page.said, "the refused message", |view| {
+        view.live.is_none() && view.settled.len() > 2
+    })
+    .await?;
+    assert_eq!(rig.local.requests().len(), 1);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_cap_that_is_raised_and_saved_waits_for_the_word_the_person_types() -> Outcome {
+    let rig = Rig::spending("0.20").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+    // The first answer takes the run past its cap.
+    page.ask("first").await?;
+    assert!(page.may_spend(200_000).await?.reached());
+
+    // Not an amount: nothing is asked of the keeper.
+    page.change(SPEND, "2,00", Keep::Saved);
+    let view = page.answered().await?;
+    assert!(
+        matches!(
+            view.asked.map(|asked| asked.standing),
+            Some(Standing::Refused(_))
+        ),
+        "a comma is not a point"
+    );
+
+    // Raised: held, and nothing is changed or written while it waits.
+    let held = page.held_for(SPEND, "2.00", Keep::Saved).await?;
+    assert!(!held.word.shown().is_empty());
+    assert!(!held.means.shown().is_empty());
+    assert!(page.may_spend(200_000).await?.reached());
+    assert_eq!(rig.written()?, before);
+
+    let typed = held.word.shown().to_string();
+    page.type_word(&typed);
+    assert!(matches!(
+        page.after_the_word().await?,
+        Standing::Made { .. }
+    ));
+    assert!(!page.may_spend(2_000_000).await?.reached());
+    // Written to the app's own file, and nothing else in it is changed.
+    assert_eq!(
+        rig.written()?,
+        before.replace("total_usd = 0.20", "total_usd = 2.0")
+    );
+    // So the model answers again.
+    page.ask("second").await?;
+    assert_eq!(rig.local.requests().len(), 2);
+    assert_eq!(page.may_spend(2_000_000).await?.spent, 2 * COSTS);
 
     page.engine.shutdown().await?;
     Ok(())

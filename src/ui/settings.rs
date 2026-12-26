@@ -176,6 +176,7 @@ pub fn takes_line(takes: &Takes) -> String {
     match takes {
         Takes::Number { least, most } => format!("{least} to {most}"),
         Takes::Tokens => "tokens, above zero".to_owned(),
+        Takes::Dollars => "dollars, above zero".to_owned(),
         // One of a few words is picked, not typed.
         Takes::OneOf(_) | Takes::Other => String::new(),
     }
@@ -292,7 +293,7 @@ pub fn reached_line(entry: &Entry, caps: &TokenCaps) -> Option<String> {
     cap.reached().then(|| {
         format!(
             "{}. The cap is reached, so this model's next message is refused.",
-            format::token_cap(*cap)
+            format::tokens_against(*cap)
         )
     })
 }
@@ -398,6 +399,16 @@ pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so 
 /// What the field for a cap says about lowering and raising it.
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
     to type something first, so that nothing but you can raise it.";
+
+/// What the field for a setting says about raising it, where that is a
+/// cap.
+#[must_use]
+pub const fn raising(takes: &Takes) -> Option<&'static str> {
+    match takes {
+        Takes::Tokens | Takes::Dollars => Some(CAP_NOTE),
+        Takes::Number { .. } | Takes::OneOf(_) | Takes::Other => None,
+    }
+}
 
 /// What the pane says while the model waits for the person's yes or no.
 pub const WAITS: &str = "The model asks whether a tool may run. Nothing goes on until you answer.";
@@ -512,7 +523,7 @@ fn editor(
                 ),
         )
         .child(note(keeps_note(saves), palette))
-        .children((entry.takes == Takes::Tokens).then(|| note(CAP_NOTE, palette)))
+        .children(raising(&entry.takes).map(|says| note(says, palette)))
 }
 
 /// The choices of a setting that takes one of a few words, each with the
@@ -1112,6 +1123,7 @@ mod tests {
             "0 to 2"
         );
         assert_eq!(takes_line(&Takes::Tokens), "tokens, above zero");
+        assert_eq!(takes_line(&Takes::Dollars), "dollars, above zero");
         assert_eq!(takes_line(&Takes::Other), "");
     }
 
@@ -1135,6 +1147,9 @@ mod tests {
         assert_eq!(line, "Nothing is changed until you have typed it.");
         assert!(NOTHING_YET.contains("as you typed it"));
         assert!(CAP_NOTE.contains("asks you to type"));
+        assert_eq!(raising(&Takes::Tokens), Some(CAP_NOTE));
+        assert_eq!(raising(&Takes::Dollars), Some(CAP_NOTE));
+        assert_eq!(raising(&Takes::Other), None);
     }
 
     #[test]
@@ -1166,8 +1181,8 @@ mod tests {
         assert_eq!(
             reached_line(&cap, &stands(40, 30)).as_deref(),
             Some(
-                "40 of 30 tokens used, cap reached. The cap is reached, so this model's next \
-                 message is refused."
+                "40 of 30 tokens used. The cap is reached, so this model's next message is \
+                 refused."
             )
         );
         // Room is left: nothing to say.

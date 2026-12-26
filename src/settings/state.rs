@@ -80,6 +80,8 @@ pub enum Takes {
     },
     /// A whole number of tokens, above zero.
     Tokens,
+    /// An amount in dollars, above zero.
+    Dollars,
     /// One of these, as far as the window takes them.
     OneOf(Arc<[Choice]>),
 }
@@ -197,6 +199,39 @@ pub fn whole_tokens(written: &str) -> Option<u64> {
     }
     let tokens = digits.parse::<u64>().ok()?;
     (tokens > 0 && i64::try_from(tokens).is_ok()).then_some(tokens)
+}
+
+/// An amount in dollars as a person writes one: `5`, `$5.00`, `1,250.50`.
+/// `None` for anything else, for nothing, and for less than a millionth
+/// of a dollar, which is the least the engine counts.
+///
+/// A comma sets thousands apart and is taken only where it does. `5,00`
+/// is five for one person and five hundred for another, and a cap is not
+/// the place to guess.
+#[must_use]
+pub fn dollar_amount(written: &str) -> Option<Finite> {
+    /// The least the engine counts.
+    const MICRO: f64 = 0.000_001;
+    let digits = |part: &str| part.chars().all(|sign| sign.is_ascii_digit());
+
+    let written = written.trim();
+    let written = written.strip_prefix('$').unwrap_or(written).trim_start();
+    let (whole, part) = written.split_once('.').unwrap_or((written, ""));
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default();
+    // `0,500` is half a dollar to whoever writes it.
+    let thousands =
+        !whole.contains(',') || ((1..=3).contains(&first.len()) && !first.starts_with('0'));
+    let fits = digits(first)
+        && digits(part)
+        && thousands
+        && groups.all(|group| group.len() == 3 && digits(group));
+    if !fits {
+        return None;
+    }
+    // Nothing written reads as zero here, which is not above zero.
+    Finite::written(&format!("0{}.{part}0", whole.replace(',', "")))
+        .filter(|amount| amount.get() >= MICRO)
 }
 
 /// What the next start of the engine will have for a setting.
@@ -683,6 +718,14 @@ impl SettingsState {
                         written.trim()
                     )
                 }),
+            Takes::Dollars => dollar_amount(written)
+                .map(|amount| (Arc::clone(&entry.path), Value::Number(amount)))
+                .ok_or_else(|| {
+                    format!(
+                        "\"{}\" is not an amount in dollars above zero, such as 5 or 12.50.",
+                        written.trim()
+                    )
+                }),
             Takes::Number { least, most } => {
                 let number = Finite::written(written).ok_or_else(|| {
                     format!(
@@ -1156,6 +1199,91 @@ mod tests {
         assert_eq!(
             standing(&state),
             Some(Standing::Refused(Arc::from("Not now.")))
+        );
+    }
+
+    #[test]
+    fn an_amount_in_dollars_is_read_the_way_a_person_writes_one() {
+        let read = |written| dollar_amount(written).map(Finite::get);
+        for (written, amount) in [
+            ("5", 5.0),
+            (" $5.00 ", 5.0),
+            ("$ 5", 5.0),
+            ("0.25", 0.25),
+            (".5", 0.5),
+            ("5.", 5.0),
+            ("1,250.50", 1250.5),
+            ("1,000,000", 1_000_000.0),
+            ("0.000001", 0.000_001),
+        ] {
+            assert_eq!(read(written), Some(amount), "{written:?}");
+        }
+        for not_one in [
+            "",
+            " ",
+            "$",
+            ".",
+            "0",
+            "0.00",
+            "-5",
+            "+5",
+            "5e3",
+            "inf",
+            "nan",
+            "five",
+            "5 dollars",
+            "5,00",
+            "0,500",
+            "1250,50",
+            "1,25",
+            "1000,000",
+            ",500",
+            "5,",
+            "1.2.3",
+            "5.00,000",
+            "1 000",
+            "0.0000001",
+            "$$5",
+        ] {
+            assert_eq!(read(not_one), None, "{not_one:?}");
+        }
+    }
+
+    #[test]
+    fn a_spend_cap_goes_to_the_keeper_as_an_amount_and_nothing_else_does() {
+        const SPEND: &str = "budget.total_usd";
+        let mut state = SettingsState::default();
+        state.apply(Event::Listed {
+            revision: 0,
+            file: Some(PathBuf::from("/home/dana/own.toml")),
+            entries: vec![Entry {
+                path: ["budget", "total_usd"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                takes: Takes::Dollars,
+                at_once: true,
+                ..entry(SPEND, "5")
+            }],
+        });
+
+        // Refused here, in a sentence, and not sent.
+        assert!(state.apply(wanted(SPEND, "5,00", Keep::Saved)).is_empty());
+        assert_eq!(
+            state.view().asked.map(|asked| asked.standing),
+            Some(Standing::Refused(Arc::from(
+                "\"5,00\" is not an amount in dollars above zero, such as 5 or 12.50."
+            )))
+        );
+
+        let sent = state.apply(wanted(SPEND, "$12.50", Keep::Saved));
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Effect::Change { value: Value::Number(amount), keep: Keep::Saved, .. }]
+                    if amount.get().to_bits() == 12.5_f64.to_bits()
+            ),
+            "{sent:?}"
         );
     }
 
