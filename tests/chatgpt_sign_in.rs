@@ -1048,7 +1048,8 @@ async fn a_capped_providers_tokens_are_counted_on_the_receipt_and_in_the_picker(
     // The picker shows the same on the provider's line. The models of the
     // plan's list are shown, and cannot be picked: the cap is on the
     // provider the file names, and they would go around it.
-    let menu = models::menu(&opened.running, Some(&somebody), "plan", false).counting(&view.caps);
+    let menu =
+        models::menu(&opened.running, Some(&somebody), "plan", false).counting(&view.caps, false);
     let line = menu.line("plan").ok_or("the setup's provider is listed")?;
     assert_eq!(line.standing, Standing::Answering);
     assert_eq!(line.cap, Some(stands(7)));

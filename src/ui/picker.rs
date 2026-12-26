@@ -162,7 +162,8 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
         .filter(|line| line.offer.origin == Origin::Plan);
     // The file is named once, however many models its cap keeps out.
     let capped = menu.lines.iter().find_map(|line| match &line.standing {
-        Standing::Blocked(Blocked::Capped(capped)) => Some(capped),
+        Standing::Blocked(Blocked::Capped(capped)) => Some(format::capped_note(capped, shown.home)),
+        Standing::Blocked(Blocked::CapSetHere(cap)) => Some(format::cap_set_here(*cap).to_owned()),
         _ => None,
     });
     // OpenAI asks an app to say this before the first request on a plan.
@@ -178,7 +179,7 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
-                    .child(format::capped_note(capped, shown.home))
+                    .child(capped)
             })),
     )
 }

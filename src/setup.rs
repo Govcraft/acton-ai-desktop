@@ -390,7 +390,17 @@ pub fn plan_kept_out(config: &ActonAIConfig) -> Option<PlanCap> {
         return Some(PlanCap::Tokens);
     }
     let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
-    (in_dollars && budget.allow_unpriced != Some(true)).then_some(PlanCap::Dollars)
+    (in_dollars && !allows_unpriced(config)).then_some(PlanCap::Dollars)
+}
+
+/// Whether the setup says that requests without a price are all right
+/// under a cap in dollars.
+#[must_use]
+pub fn allows_unpriced(config: &ActonAIConfig) -> bool {
+    config
+        .budget
+        .as_ref()
+        .is_some_and(|budget| budget.allow_unpriced == Some(true))
 }
 
 /// The ledger file a setup keeps its spending in, if it has a cap that

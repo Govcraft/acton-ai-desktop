@@ -47,10 +47,10 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Correct or forget a fact | Ask for it, then answer the question, which shows what the fact says now | The same |
 | Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget**. Tags are shown and can't be set there |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
-| Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap the setup has, and approval |
+| Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap, and approval |
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
 | See what an answer took | `/receipt` | The line under each answer |
-| Keep to a spend cap | `[budget]` in the setup file | The same section. The count is under the message box and on each receipt |
+| Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**. The count is in the list of models, on the page, and on each receipt |
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
 | Start from nothing | `/clear` | **New chat** |
 | Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list` | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |

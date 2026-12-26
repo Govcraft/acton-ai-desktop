@@ -771,6 +771,88 @@ async fn a_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outcome {
     Ok(())
 }
 
+/// A setup without a word on caps, and a first one set on the page: what
+/// was used before counts, and the engine holds the next message to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_cap_in_tokens_counts_what_was_used_before_it() -> Outcome {
+    let rig = Rig {
+        budget: String::new(),
+        ..Rig::capped(1000).await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    let view = page.settings.latest();
+    let cap = setting(&view, CAP).ok_or("no line for the cap")?;
+    assert_eq!(cap.value, None);
+    assert_eq!(
+        offer(cap, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
+    let view = page.ask("first").await?;
+    assert!(view.caps.is_empty());
+
+    // It loosens nothing, so no word is asked for.
+    page.change(CAP, "30", Keep::Saved);
+    let view = page.answered().await?;
+    assert!(matches!(
+        view.asked.map(|asked| asked.standing),
+        Some(Standing::Made { .. })
+    ));
+    let stands = page.capped_at(30).await?;
+    assert_eq!(stands.used, EACH);
+    assert!(stands.reached());
+    page.chat.send(ChatIntent::Submit {
+        text: "second".to_owned(),
+    });
+    said(&mut page.said, "the refused message", |view| {
+        view.live.is_none() && view.settled.len() > 2
+    })
+    .await?;
+    assert_eq!(rig.local.requests().len(), 1);
+
+    page.engine.shutdown().await?;
+    // The next start has the cap from the file.
+    let kept = acton_ai::config::from_str(&rig.written()?)?;
+    let budget = kept.budget.ok_or("no cap was saved")?;
+    assert_eq!(budget.provider_tokens.get("local").copied(), Some(30));
+    Ok(())
+}
+
+/// A first cap in dollars holds where every model has a price, and the
+/// engine says why not where one has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_spend_cap_is_taken_only_where_it_would_hold() -> Outcome {
+    let priced = Rig::spending("5.0").await?;
+    let priced = Rig {
+        budget: format!(
+            "\n[providers.other.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n{}",
+            priced
+                .budget
+                .split("[budget]")
+                .next()
+                .ok_or("no prices in the setup")?
+        ),
+        ..priced
+    };
+    let mut page = priced.open(Origin::Own).await?;
+    page.ask("first").await?;
+    page.change(SPEND, "$1.50", Keep::ThisRun);
+    page.answered().await?;
+    let stands = page.may_spend(1_500_000).await?;
+    assert_eq!(stands.spent, COSTS);
+    page.engine.shutdown().await?;
+
+    let unpriced = Rig::start().await?;
+    let mut page = unpriced.open(Origin::Own).await?;
+    page.change(SPEND, "5", Keep::ThisRun);
+    let view = page.answered().await?;
+    let Some(Standing::Refused(why)) = view.asked.map(|asked| asked.standing) else {
+        return Err("a cap that would not hold was taken".into());
+    };
+    assert!(why.contains("prices"), "{why}");
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cap_that_is_raised_waits_for_the_word_the_person_types() -> Outcome {
     let rig = Rig::capped(1000).await?;

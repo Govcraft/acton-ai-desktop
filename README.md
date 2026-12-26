@@ -79,7 +79,7 @@ The whole chat is sent to whichever model answers next. So before a chat with me
 
 The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". A provider that has no place for an effort in its requests, such as Anthropic's, is sent none, and the list says so. The app cannot tell which levels a model takes. If a model refuses one, the answer fails with the provider's own reason, which the list shows beside the levels so you can pick another.
 
-A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under a cap the plan's models are listed and cannot be picked, and the list names the file. The app never changes the cap.
+A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under a cap the plan's models are listed and cannot be picked, and the list names the file. Only you change the cap, under **Settings**.
 
 A provider with no price can be capped in tokens instead, which is how a ChatGPT plan is capped:
 
@@ -138,7 +138,7 @@ The model can propose nothing else. For any other setting it is told where in th
 - A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Three kinds of setting can be changed on the page so far: a model's temperature, a cap the setup has, in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
+Three kinds of setting can be changed on the page so far: a model's temperature, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
 - **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
@@ -146,9 +146,10 @@ Three kinds of setting can be changed on the page so far: a model's temperature,
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
 - The temperature of a model that does not answer now can be changed too. It counts once you pick that model.
 
-A cap in your setup file can be changed here too, in tokens or in dollars. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. The spend cap takes an amount in dollars above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
+A cap can be set and changed here too, in tokens for each provider or in dollars for everything. Where there is none yet, the button says **Set a cap**. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. The spend cap takes an amount in dollars above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
 
-- A lower cap is changed at once, and the count under the message box and the dollars on the page are against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
+- A first cap counts at once, and so does what was used before it: in this chat, and in your earlier chats since the app was started. A cap in dollars is counted with prices, so every provider of your setup needs a price or a cap in tokens first. Without one the engine refuses the cap and says which provider it is. A cap in tokens needs no price.
+- A lower cap is changed at once, and the count in the list of models and the dollars on the page are against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
 - A higher cap is held by the engine until you agree to it. The line shows what the change means in the engine's own sentences and what to type, with a field, **Go ahead** and **Leave it as it is**. Nothing is changed until you have typed it. What you type goes to the engine as you typed it, and the engine decides. The app never fills the field in and never checks it. The same goes for a cap saved to the file above the one the file has.
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
@@ -164,7 +165,9 @@ A cap in your setup file can be changed here too, in tokens or in dollars. A cap
 - The choice is not offered when the model has no tools in this chat.
 - Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. If the file itself said deny when the chat was opened, the window asks about each change until the next start instead.
 
-A cap is not added or taken away here. That is done in the setup file.
+- A cap in tokens on a ChatGPT provider of your setup does not cover the models of your plan's list. They can't be picked from the moment you set one. If one of them answers the chat, pick another model first: until then the page does not offer the cap.
+
+A cap is not taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
