@@ -25,7 +25,7 @@ use acton_ai::prelude::ProviderConfig;
 
 use crate::account::Choice;
 use crate::models::{Capped, PlanCap, plan_provider};
-use crate::trust::{Changes, Sandbox};
+use crate::trust::Changes;
 
 /// The app's name, for its own files and for the engine.
 pub const APP: &str = "acton-ai-desktop";
@@ -339,14 +339,6 @@ pub struct Setup {
     pub changes: Changes,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
-}
-
-impl Setup {
-    /// The sandbox the setup asks for.
-    #[must_use]
-    pub const fn sandbox(&self) -> Sandbox {
-        Sandbox::in_setup(&self.config)
-    }
 }
 
 /// Why no model could be started.

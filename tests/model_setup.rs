@@ -7,7 +7,7 @@ use acton_ai_desktop::engine::{self, Opening, Source, StartsFrom};
 use acton_ai_desktop::models::{self, Place};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
-use acton_ai_desktop::trust::{Changes, Folder, NoFolder, Sandbox, Tools};
+use acton_ai_desktop::trust::{Changes, Folder, NoFolder, Tools};
 
 /// A setup with one provider on this machine. Nothing is sent to it: the
 /// engine only talks to a provider when a question is asked.
@@ -417,7 +417,7 @@ async fn a_setup_that_came_with_the_folder_loosens_nothing() -> anyhow::Result<(
 
     assert_eq!(setup.source, candidate(Origin::Own, &own));
     assert_eq!(setup.changes, Changes::Ask);
-    assert_eq!(setup.sandbox(), Sandbox::Default);
+    assert!(setup.config.sandbox.is_none());
     assert_eq!(setup.unread.as_deref(), Some(brought.as_path()));
     assert!(!setup.config.providers.contains_key("theirs"));
 
@@ -454,4 +454,32 @@ async fn a_setup_that_came_with_the_folder_loosens_nothing() -> anyhow::Result<(
         opened.tools
     );
     opened.engine.shutdown().await
+}
+
+/// The engine's sandbox runs each call in a copy of the program that
+/// started it, and the engine does not start in a program that cannot be
+/// that copy. A test program cannot, so here the refusal is the sign that
+/// a sandbox is on. The test above starts with the same setup and the
+/// sandbox switched off.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_says_nothing_about_a_sandbox_gets_one() -> anyhow::Result<()> {
+    let config = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let own = config.path().join("config.toml");
+    std::fs::write(&own, LOCAL)?;
+    let setup = setup::read(&[candidate(Origin::Own, &own)])
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+
+    match engine::open(setup, Ok(folder.path().canonicalize()?)).await {
+        Err(Problem::Unusable { reason, .. }) => {
+            assert!(reason.contains("sandbox"), "{reason}");
+            Ok(())
+        }
+        Err(other) => anyhow::bail!("got {other:?}"),
+        Ok(opened) => {
+            opened.engine.shutdown().await?;
+            anyhow::bail!("the engine started with no sandbox")
+        }
+    }
 }

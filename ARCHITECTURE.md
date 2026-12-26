@@ -136,7 +136,7 @@ sequenceDiagram
 
 ## Tools and approvals
 
-`trust` is the one module that knows the safety rules, and it takes them from the `acton-ai` command: which tools can change something (`cli::trust::needs_approval`), the default sandbox, and the folder rule. When `acton-ai` offers these as one call, this module is where the app switches to it.
+`trust` is the one module that knows the safety rules, and the rules are the engine's own, the ones the `acton-ai` command follows too: which tools can change something (`acton_ai::approval::needs_approval`), and the folder, the sandbox and the built-in tools as one call (`acton_ai::safe_defaults`, in `trust::confine`). That call leaves the engine refusing every change until someone can be asked, or following the setup's list of tools where it has one. The app then puts in its own gate with `on_tool_approval` rather than `SafeDefaults::ask`. The engine leaves the latter out where the setup lists tools, so a setup that lists tools and also refuses changes would run what it lists. How a call is laid out for the person is still the app's (`trust::shown`), because the engine's layout (`approval::question_parts`) always leaves out the middle of a long call and cannot show all of it.
 
 **Where tools work.** The tools are confined to one folder, the one the app was started in or the one named with `--workspace`. Started in the home folder or in `/`, the model gets no tools at all, and the header says why and offers "Choose a folder". The header names the folder, what the sandbox keeps in and what happens before a change.
 

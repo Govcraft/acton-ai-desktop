@@ -146,7 +146,7 @@ impl ToolSetup {
     /// nothing to say about it holds them back.
     #[must_use]
     pub fn in_folder(folder: Folder) -> Self {
-        Self::of(folder, Changes::Ask, Sandbox::Default)
+        Self::of(folder, Changes::Ask, Sandbox::AsSetUp)
     }
 
     /// The built-in tools in `folder`, or none when there is no folder.
@@ -394,42 +394,43 @@ fn with_providers(
     }
 }
 
-/// Gives the builder the providers and the rules of a setup.
+/// Gives the builder the providers and the rules of a setup, and the
+/// model its tools where it has any.
 fn configured(
     builder: ActonAIBuilder,
     mut config: ActonAIConfig,
     tools: &ToolSetup,
 ) -> anyhow::Result<ActonAIBuilder> {
-    // The setup's rules for tools mean nothing to a model that has none,
-    // and a sandbox nobody uses must not stop the app starting.
-    if matches!(tools, ToolSetup::Off(_)) {
-        config.sandbox = None;
-        config.tool_policy = None;
-    }
-    // The engine is told the window's own rule about changes, the one
-    // the gate starts with, so that the settings page can change it
-    // while the engine runs. It is never told what the file says.
-    let config = match tools {
-        ToolSetup::In { changes, .. } => setup::with_approval(config, *changes),
-        ToolSetup::Off(_) => config,
+    let applied = match tools {
+        ToolSetup::In {
+            folder,
+            changes,
+            sandbox,
+        } => {
+            // The engine is told the window's own rule about changes, the
+            // one the gate starts with, so that the settings page can
+            // change it while the engine runs. It is never told what the
+            // file says.
+            let config = setup::with_approval(config, *changes);
+            trust::confine(builder, config, folder, *sandbox)
+        }
+        // The setup's rules for tools mean nothing to a model that has
+        // none, and a sandbox nobody uses must not stop the app starting.
+        ToolSetup::Off(_) => {
+            config.sandbox = None;
+            config.tool_policy = None;
+            builder.apply_config(config)
+        }
     };
-    builder
-        .apply_config(config)
-        .context("the setup could not be applied")
+    applied.context("the setup could not be applied")
 }
 
-/// Gives the builder its tools, and the gate every call that can change
-/// something has to pass.
-fn with_tools(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Option<Gate>) {
-    let ToolSetup::In {
-        folder,
-        changes,
-        sandbox,
-    } = tools
-    else {
+/// Gives the builder the gate every call that can change something has to
+/// pass, where the model has tools.
+fn with_gate(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Option<Gate>) {
+    let ToolSetup::In { changes, .. } = tools else {
         return (builder, None);
     };
-    let builder = trust::confine(builder, folder, *sandbox);
     // A setup that lists the tools that may run has approved them in
     // writing. The engine's own rules refuse every other call, and nobody
     // is asked.
@@ -510,7 +511,7 @@ impl Engine {
             Some(file) => builder.config_file(file),
             None => builder,
         };
-        let (builder, gate) = with_tools(builder, &tools);
+        let (builder, gate) = with_gate(builder, &tools);
         let builder = kept
             .iter()
             .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
@@ -981,24 +982,14 @@ pub async fn open_counting(
     carried: Option<Carried>,
     spent: Option<Keeper>,
 ) -> Result<Opened, Problem> {
-    let (config, source, changes, sandbox, unread) = match setup {
-        Some(setup) => {
-            let sandbox = setup.sandbox();
-            (
-                setup.config,
-                Some(setup.source),
-                setup.changes,
-                sandbox,
-                setup.unread,
-            )
-        }
-        None => (
-            ActonAIConfig::default(),
-            None,
-            Changes::Ask,
-            Sandbox::Default,
-            None,
+    let (config, source, changes, unread) = match setup {
+        Some(setup) => (
+            setup.config,
+            Some(setup.source),
+            setup.changes,
+            setup.unread,
         ),
+        None => (ActonAIConfig::default(), None, Changes::Ask, None),
     };
     // The sign-in this run uses is kept from the tools too, wherever it is.
     let kept: Vec<PathBuf> = account
@@ -1012,7 +1003,7 @@ pub async fn open_counting(
         .into_iter()
         .chain(kept.iter().cloned())
         .collect();
-    let tools = ToolSetup::of(folder, changes, sandbox).kept_from(&everywhere);
+    let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp).kept_from(&everywhere);
     let answering = setup::answering(&config, &picked.choice);
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);

@@ -9,26 +9,28 @@
 //!   starts in that folder, unless the setup says otherwise.
 //! - **A yes.** A tool that can change something waits for the person.
 //!
-//! Which tools only read, and what the default sandbox allows, are the
-//! command's own answers: this module calls the functions the engine makes
-//! public and decides neither. What it adds is the one thing a window needs
-//! and a terminal does not: no tools at all when the app was started from
-//! the home folder or from `/`, which is where a launcher starts it.
+//! Which tools only read, what the default sandbox allows and when it is
+//! used are the engine's own answers ([`acton_ai::approval`] and
+//! [`acton_ai::safe_defaults`]), the ones the command follows too. This
+//! module decides none of them. What it adds is the one thing a window
+//! needs and a terminal does not: no tools at all when the app was started
+//! from the home folder or from `/`, which is where a launcher starts it.
 //!
-//! Everything the two programs must agree on for safety is in this module
-//! and in [`shown`], so it can be replaced in one place when the engine
-//! offers it ready made.
+//! How a call is laid out for the person is still the app's own, in
+//! [`shown`]: the engine's layout always leaves out the middle of a long
+//! call, and the window can show all of it.
 
 pub mod shown;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acton_ai::approval::refusal;
-use acton_ai::cli::trust::{SANDBOX_BY_DEFAULT, default_sandbox, needs_approval};
-use acton_ai::config::{ActonAIConfig, ApprovalMode};
+use acton_ai::approval::{needs_approval, refusal};
+use acton_ai::config::{ActonAIConfig, ApprovalMode, SandboxFileConfig};
+use acton_ai::error::ActonAIError;
 use acton_ai::policy::ApprovalDecision;
 use acton_ai::prelude::ActonAIBuilder;
+use acton_ai::safe_defaults::SafeDefaults;
 use acton_ai::tools::sandbox::HardeningMode;
 
 /// What happens to a call that can change something.
@@ -170,26 +172,13 @@ pub fn refuse(tool: &str, why: Refusal) -> ApprovalDecision {
 /// How the tools' commands and file writes are kept in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sandbox {
-    /// The command's default sandbox, where the platform has one.
-    Default,
-    /// Whatever the setup's own `[sandbox]` section says.
-    FromSetup,
-    /// None: every call runs in this process. The tests use it, because the
-    /// sandbox runs each call in a copy of the program that started it, and
-    /// a test program cannot serve as one.
+    /// The way the setup's own `[sandbox]` section says, and in the
+    /// engine's default sandbox where the setup has no such section.
+    AsSetUp,
+    /// Not at all: every call runs in this process. The tests use it,
+    /// because the sandbox runs each call in a copy of the program that
+    /// started it, and a test program cannot serve as one.
     Off,
-}
-
-impl Sandbox {
-    /// The sandbox a setup asks for.
-    #[must_use]
-    pub const fn in_setup(config: &ActonAIConfig) -> Self {
-        if config.sandbox.is_some() {
-            Self::FromSetup
-        } else {
-            Self::Default
-        }
-    }
 }
 
 /// What really keeps a tool's commands and file writes in. It is what the
@@ -279,18 +268,38 @@ pub const fn system_confines() -> bool {
     false
 }
 
-/// Gives the model the built-in tools, confined the way the command
-/// confines them: to `folder`, and in the default sandbox when `sandbox`
-/// asks for it.
-#[must_use]
-pub fn confine(builder: ActonAIBuilder, folder: &Path, sandbox: Sandbox) -> ActonAIBuilder {
-    let builder = builder.workspace(folder);
-    let builder = if sandbox == Sandbox::Default && SANDBOX_BY_DEFAULT {
-        builder.with_process_sandbox_config(default_sandbox())
-    } else {
-        builder
+/// Gives the builder a setup and the model the built-in tools, with the
+/// engine's own safe defaults: confined to `folder`, and in the default
+/// sandbox where the setup has no `[sandbox]` section.
+///
+/// Nobody is asked yet. Until a gate is put in with
+/// `ActonAIBuilder::on_tool_approval`, the engine refuses every call that
+/// could change something, unless the setup lists the tools that may run.
+/// The gate is not given here as the one to ask
+/// (`SafeDefaults::ask`): the engine leaves that one out where a setup
+/// lists tools, and a setup that lists tools and refuses changes would
+/// then run what it lists.
+///
+/// # Errors
+///
+/// Fails if the engine does not accept the setup.
+pub fn confine(
+    builder: ActonAIBuilder,
+    config: ActonAIConfig,
+    folder: &Path,
+    sandbox: Sandbox,
+) -> Result<ActonAIBuilder, ActonAIError> {
+    let config = match sandbox {
+        Sandbox::AsSetUp => config,
+        Sandbox::Off => ActonAIConfig {
+            sandbox: Some(SandboxFileConfig {
+                enabled: Some(false),
+                ..SandboxFileConfig::default()
+            }),
+            ..config
+        },
     };
-    builder.with_builtins()
+    builder.with_safe_defaults(config, SafeDefaults::new(folder))
 }
 
 /// Why the model has no tools.

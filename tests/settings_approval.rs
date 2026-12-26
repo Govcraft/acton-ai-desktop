@@ -583,6 +583,33 @@ async fn a_saved_deny_is_what_the_next_start_reads() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_refuses_changes_refuses_the_tools_it_lists_too() -> Outcome {
+    // The list alone would run `write_file` without a question.
+    let rig = Rig::start().await?;
+    rig.write("[tool_policy]\nallow = [\"write_file\"]\n\n[cli]\napproval = \"deny\"\n")?;
+    let mut page = rig.open(Origin::Own).await?;
+    assert_eq!(page.said.latest().changes, Some(Changes::Refuse));
+
+    page.ask_unasked("Write the note.").await?;
+    assert!(!rig.note().exists(), "a refused call wrote the file");
+    let told = last_results(&rig.model);
+    assert!(
+        told.iter().any(|result| result.contains(NOT_APPROVED)),
+        "{told:?}"
+    );
+    page.engine.shutdown().await?;
+
+    // Without the refusal, the list is the person's yes in writing.
+    rig.write("[tool_policy]\nallow = [\"write_file\"]\n")?;
+    let mut page = rig.open(Origin::Own).await?;
+    assert_eq!(page.said.latest().changes, Some(Changes::AsListed));
+    page.ask_unasked("Write the note.").await?;
+    assert!(rig.note().exists(), "a listed tool did not run");
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_starts_again_goes_on_refusing() -> Outcome {
     let rig = Rig::start().await?;
     rig.write("")?;
