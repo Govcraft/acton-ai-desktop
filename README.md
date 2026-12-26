@@ -100,7 +100,7 @@ The app remembers the model and the effort for its next start.
 - A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Three kinds of setting can be changed on the page so far: the temperature of the model that answers the chat, a cap in tokens that the setup has, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
+Three kinds of setting can be changed on the page so far: the temperature of the model that answers the chat, a cap the setup has, in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
 - **Use in this chat** keeps it until a new chat or another start of the engine, and writes nothing. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
@@ -108,9 +108,9 @@ Three kinds of setting can be changed on the page so far: the temperature of the
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
 - The temperature of another model is changed in a chat that this model answers.
 
-A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`.
+A cap in your setup file can be changed here too, in tokens or in dollars. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. The spend cap takes an amount in dollars above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
 
-- A lower cap is changed at once, and the count under the message box is against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
+- A lower cap is changed at once, and the count under the message box and the dollars on the page are against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
 - A higher cap is held by the engine until you agree to it. The line shows what the change means in the engine's own sentences and what to type, with a field, **Go ahead** and **Leave it as it is**. Nothing is changed until you have typed it. What you type goes to the engine as you typed it, and the engine decides. The app never fills the field in and never checks it. The same goes for a cap saved to the file above the one the file has.
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
@@ -124,7 +124,8 @@ A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000
 - A changed rule ends every "Always allow this tool" you gave before, so `ask` asks again.
 - Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. For this chat only, the line says what the next start will have.
 - The choice is not offered where the window puts no question: when the model has no tools in this chat, and when your setup lists the tools that may run under `[tool_policy]`.
-- The spend cap in dollars is shown and not changed here yet, and a cap is not added or taken away here.
+
+A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 

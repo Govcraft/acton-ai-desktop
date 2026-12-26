@@ -64,17 +64,24 @@ pub fn count(number: u64) -> String {
 /// what a request used, is said to be about that much.
 #[must_use]
 pub fn token_cap(cap: TokenCap) -> String {
-    let about = if cap.estimated { "about " } else { "" };
-    let stands = format!(
-        "{about}{} of {} tokens used",
-        count(cap.used),
-        count(cap.cap)
-    );
+    let stands = tokens_against(cap);
     if cap.reached() {
         format!("{stands}, cap reached")
     } else {
         stands
     }
+}
+
+/// The tokens against the cap on them, without a word on whether it is
+/// reached, for a line that goes on to say what a reached cap means.
+#[must_use]
+pub fn tokens_against(cap: TokenCap) -> String {
+    let about = if cap.estimated { "about " } else { "" };
+    format!(
+        "{about}{} of {} tokens used",
+        count(cap.used),
+        count(cap.cap)
+    )
 }
 
 /// An amount of money, from millionths of a dollar: `$12.35`, `$0.42`,

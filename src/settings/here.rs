@@ -166,10 +166,19 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             }
             _ => Offer::Nothing,
         },
-        // The engine applies a cap in tokens itself, for whichever model
-        // answers, where it started with caps from its setup. A cap the
-        // setup does not have is not offered: the app counts against the
-        // caps the engine started with.
+        // The engine applies a cap itself, for whichever model answers,
+        // where it started with caps from its setup. A cap the setup does
+        // not have is not offered: the app counts against the caps the
+        // engine started with.
+        [table, name]
+            if table == "budget"
+                && name == "total_usd"
+                && entry.at_once
+                && entry.takes == Takes::Dollars
+                && entry.value.is_some() =>
+        {
+            Offer::Change
+        }
         [table, kind, _]
             if table == "budget"
                 && kind == "provider_tokens"
@@ -458,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_in_tokens_is_changed_where_the_engine_follows_the_change() {
+    fn a_cap_is_changed_where_the_engine_follows_the_change() {
         // Whichever model answers: the engine applies the cap itself.
         let answers = answered_by("local", None);
         assert_eq!(offered(&cap("local"), &answers), Offer::Change);
@@ -478,17 +487,44 @@ mod tests {
             ..cap("local")
         };
         assert_eq!(offered(&absent, &answers), Offer::Nothing);
-        // The spend cap in dollars is not offered yet. The page shows
-        // what was spent on its line.
+        // The spend cap in dollars, under the same conditions.
         let dollars = Entry {
+            takes: Takes::Dollars,
             path: ["budget", "total_usd"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            value: Some(Arc::from("5.0")),
             at_once: true,
-            ..entry("budget.total_usd", "5")
+            ..entry("budget.total_usd", "$5.00")
         };
-        assert_eq!(offered(&dollars, &answers), Offer::Nothing);
+        assert_eq!(offered(&dollars, &answers), Offer::Change);
+        for not_offered in [
+            Entry {
+                at_once: false,
+                ..dollars.clone()
+            },
+            Entry {
+                value: None,
+                ..dollars.clone()
+            },
+            Entry {
+                takes: Takes::Other,
+                ..dollars.clone()
+            },
+        ] {
+            assert_eq!(offered(&not_offered, &answers), Offer::Nothing);
+        }
+        // A cap on what one provider may spend is not listed as a setting
+        // the page knows, and is not taken for the cap on everything.
+        let one_provider = Entry {
+            path: ["budget", "providers", "local"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..dollars
+        };
+        assert_eq!(offered(&one_provider, &answers), Offer::Nothing);
     }
 
     #[test]

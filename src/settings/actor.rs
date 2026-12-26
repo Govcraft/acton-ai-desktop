@@ -559,6 +559,7 @@ pub fn takes(kind: &SettingKind) -> Takes {
             }
         }
         SettingKind::Tokens => Takes::Tokens,
+        SettingKind::Dollars => Takes::Dollars,
         SettingKind::Choice(choices) => choices
             .iter()
             .map(|choice| {
@@ -661,7 +662,7 @@ mod tests {
         );
         assert_eq!(takes(&SettingKind::Text), Takes::Other);
         assert_eq!(takes(&SettingKind::Tokens), Takes::Tokens);
-        assert_eq!(takes(&SettingKind::Dollars), Takes::Other);
+        assert_eq!(takes(&SettingKind::Dollars), Takes::Dollars);
         assert_eq!(
             takes(&SettingKind::Whole { least: 1, most: 9 }),
             Takes::Other
