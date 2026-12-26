@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::agreements::Agreements;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
@@ -29,6 +30,7 @@ use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
+use crate::instructions::{self, InstructionsView, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
@@ -104,6 +106,69 @@ async fn settings_tool(ai: &ActonAI, asker: &SupervisedChild) -> Option<StartedS
     )
 }
 
+/// What an engine has of the `AGENTS.md` files.
+struct Steering {
+    /// The way to them for a turn. `None` for an engine that uses none.
+    guided: Option<session::Guided>,
+    /// Where they are published.
+    files: watch::Sender<InstructionsView>,
+    /// Where a window answers about them.
+    answered: instructions::Intents,
+}
+
+/// Starts what finds the `AGENTS.md` files of a chat whose tools work in
+/// `folder`, and has the person asked about them. `base` is what the model
+/// is told before any of them.
+async fn steer(
+    runtime: &mut ActorRuntime,
+    workspace: &SupervisorHandle,
+    wanted: Wanted,
+    folder: Option<PathBuf>,
+    base: Arc<str>,
+) -> anyhow::Result<Steering> {
+    let (answered, inlet) = instructions::actor::intents();
+    let places = match wanted {
+        Wanted::On(places) => places,
+        Wanted::Off(why) => {
+            return Ok(Steering {
+                guided: None,
+                files: watch::Sender::new(InstructionsView::off(why)),
+                answered,
+            });
+        }
+    };
+    let files = watch::Sender::new(InstructionsView::default());
+    let start = instructions::Start {
+        folder,
+        own: places.own,
+        agreements: Agreements::spawn(runtime, places.answers).await,
+        feed: files.clone(),
+    };
+    let config = ActorConfig::for_supervised_child(
+        "instructions",
+        (**workspace).clone(),
+        Some(runtime.broker()),
+    )
+    .context("the instructions could not be named")?;
+    let by = workspace
+        .supervise_with::<instructions::actor::Instructions, _>(runtime, config, move |actor| {
+            instructions::configure(actor, &start);
+        })
+        .await
+        .context("the instructions did not start")?;
+    // Tracked by the workspace, so it is part of its shutdown.
+    drop(
+        workspace
+            .tracker()
+            .spawn(instructions::actor::carry(inlet, by.clone())),
+    );
+    Ok(Steering {
+        guided: Some(session::Guided { by, base }),
+        files,
+        answered,
+    })
+}
+
 /// The root of the app's own actors. It starts each conversation's session
 /// and starts it again if it ever ends by accident.
 #[acton_actor]
@@ -121,6 +186,10 @@ pub struct Engine {
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
     changes_asked: settings::Intents,
+    /// Where the instructions actor publishes the `AGENTS.md` files.
+    files: watch::Sender<InstructionsView>,
+    /// Where the window says what the person answers about them.
+    files_answered: instructions::Intents,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
     /// The session, across its restarts.
@@ -247,6 +316,15 @@ impl ToolSetup {
         }
     }
 
+    /// The folder the tools work in, where the model has tools.
+    #[must_use]
+    pub fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::In { folder, .. } => Some(folder),
+            Self::Off(_) => None,
+        }
+    }
+
     /// How the tools' folder lies to the sign-ins saved in `kept`.
     fn reach(&self, kept: &[PathBuf]) -> Reach {
         match self {
@@ -307,6 +385,9 @@ pub struct Launch {
     /// what it uses itself is added when it stops. With `None` its caps
     /// start at nothing and what it uses is kept nowhere.
     pub spent: Option<Keeper>,
+    /// Whether the model is given `AGENTS.md` files, and where the
+    /// person's answers about them are kept.
+    pub instructions: Wanted,
 }
 
 impl Launch {
@@ -322,6 +403,7 @@ impl Launch {
             kept: Vec::new(),
             source: None,
             spent: None,
+            instructions: Wanted::Off(instructions::Off::ThisRun),
         }
     }
 }
@@ -535,6 +617,7 @@ impl Engine {
             kept,
             source,
             spent,
+            instructions,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
         // answers: its tokens are files. The engine keeps its tools out of
@@ -546,6 +629,10 @@ impl Engine {
             .collect();
         let tools = tools.kept_from(&kept);
         let reach = tools.reach(&kept);
+        // The person's answers about a project's files are only theirs
+        // where no tool can write them.
+        let folder = tools.folder().map(Path::to_path_buf);
+        let instructions = instructions.out_of_reach(folder.as_deref());
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
@@ -585,6 +672,8 @@ impl Engine {
         let (builder, gate) = with_gate(builder, &tools);
         let builder = kept
             .iter()
+            .map(PathBuf::as_path)
+            .chain(instructions.kept_in())
             .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
@@ -655,6 +744,16 @@ impl Engine {
             ToolSetup::Off(_) => None,
         };
 
+        // The files that steer the model, which every question asks for.
+        let steering = steer(
+            &mut runtime,
+            &workspace,
+            instructions,
+            folder,
+            Arc::from(prompt.as_str()),
+        )
+        .await?;
+
         let conversation = ai
             .conversation()
             .system(prompt)
@@ -703,6 +802,7 @@ impl Engine {
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
+            guided: steering.guided,
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -793,6 +893,8 @@ impl Engine {
                 published,
                 settings,
                 changes_asked,
+                files: steering.files,
+                files_answered: steering.answered,
                 intents,
                 session,
                 listing: listed,
@@ -876,6 +978,19 @@ impl Engine {
         self.changes_asked.clone()
     }
 
+    /// The `AGENTS.md` files there are and where each stands, for a window
+    /// to read.
+    #[must_use]
+    pub fn instructions(&self) -> instructions::Feed {
+        instructions::Feed::of(&self.files)
+    }
+
+    /// Where a window says what the person answers about a file.
+    #[must_use]
+    pub fn instruction_intents(&self) -> instructions::Intents {
+        self.files_answered.clone()
+    }
+
     /// The engine's configuration keeper: the actor that holds what the
     /// engine runs on and makes every change to it.
     #[must_use]
@@ -946,6 +1061,7 @@ impl Engine {
         // ends it, so the workspace that tracks it can stop.
         self.intents.close();
         self.changes_asked.close();
+        self.files_answered.close();
         // The app's own actors stop while the engine still answers. The
         // session hangs up its turn and waits for the task that ran it,
         // which settles the history and hands the turn to the saved chats
@@ -1085,11 +1201,14 @@ pub async fn open_signed(
     folder: Folder,
     carried: Option<Carried>,
 ) -> Result<Opened, Problem> {
-    open_counting(setup, picked, account, folder, carried, None).await
+    let wanted = Wanted::default();
+    open_counting(setup, picked, account, folder, carried, None, wanted).await
 }
 
 /// [`open_signed`], for an engine whose caps go on from where the engines
-/// before it in this run left them: `spent` keeps the count between them.
+/// before it in this run left them, `spent` keeping the count between
+/// them, and whose model is given the `instructions` the setup lets it
+/// have.
 ///
 /// # Errors
 ///
@@ -1101,7 +1220,9 @@ pub async fn open_counting(
     folder: Folder,
     carried: Option<Carried>,
     spent: Option<Keeper>,
+    instructions: Wanted,
 ) -> Result<Opened, Problem> {
+    let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
     let (config, source, changes, unread) = match setup {
         Some(setup) => (
             setup.config,
@@ -1221,6 +1342,7 @@ pub async fn open_counting(
         kept,
         source,
         spent,
+        instructions,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
@@ -1308,6 +1430,8 @@ pub enum Source {
         effort: Effort,
         /// Where the engine gets its client for the plan.
         account: Plan,
+        /// Whether the model is given `AGENTS.md` files.
+        instructions: Wanted,
     },
 }
 
@@ -1321,12 +1445,14 @@ impl Source {
                 files,
                 effort,
                 account,
+                instructions,
                 ..
             } => Self::Picked {
                 files,
                 answer_with,
                 effort,
                 account,
+                instructions,
             },
             other => other,
         }
@@ -1340,12 +1466,14 @@ impl Source {
                 files,
                 answer_with,
                 account,
+                instructions,
                 ..
             } => Self::Picked {
                 files,
                 answer_with,
                 effort,
                 account,
+                instructions,
             },
             other => other,
         }
@@ -1550,7 +1678,7 @@ fn start(
     first: impl Future<Output = Option<Carried>> + Send + 'static,
     spent: Option<Keeper>,
 ) -> Opening {
-    let (files, picked, account) = match source {
+    let (files, picked, account, wanted) = match source {
         Source::Script(pace) => {
             let engine =
                 workers.spawn(async move { open_scripted(pace, folder, first.await).await });
@@ -1560,12 +1688,13 @@ fn start(
                 workers: workers.clone(),
             });
         }
-        Source::Files(files) => (files, Remembered::default(), None),
+        Source::Files(files) => (files, Remembered::default(), None, Wanted::default()),
         Source::Picked {
             files,
             answer_with,
             effort,
             account,
+            instructions,
         } => (
             files,
             Remembered {
@@ -1573,6 +1702,7 @@ fn start(
                 effort,
             },
             Some(account),
+            instructions,
         ),
     };
     let (setup, source) = match (setup::read(&files), picked.choice.plan()) {
@@ -1587,7 +1717,8 @@ fn start(
     };
     let engine = workers.spawn(async move {
         let carried = first.await;
-        open_counting(setup, &picked, account.as_ref(), folder, carried, spent).await
+        let account = account.as_ref();
+        open_counting(setup, &picked, account, folder, carried, spent, wanted).await
     });
     Opening::Starting(Starting {
         source,

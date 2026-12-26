@@ -9,6 +9,7 @@ mod account;
 mod calls;
 mod chrome;
 mod format;
+mod guidance;
 mod picker;
 mod proposal;
 mod reveal;

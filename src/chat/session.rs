@@ -33,8 +33,8 @@ use super::noted::restored_row;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
-pub use super::turn::Saving;
 use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
+pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Counted, Dollars, TokenCaps};
 use crate::library::note::{AnsweredBy, Sent};
@@ -198,6 +198,9 @@ pub struct Start {
     /// The engine's actor that holds the rules for a model's proposals to
     /// change a setting. `None` where the model has no way to make one.
     pub proposals: Option<ActorHandle>,
+    /// The way to the files that steer the model. `None` for an engine
+    /// that uses none.
+    pub guided: Option<Guided>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -271,6 +274,9 @@ pub struct Session {
     keeper: Option<ActorHandle>,
     /// The engine's actor that waits for the answer to each proposal.
     proposals: Option<ActorHandle>,
+    /// The way to the files that steer the model, for the task of each
+    /// turn.
+    guided: Option<Guided>,
     /// The keeper's revision with the latest change the session heard of.
     /// A list older than that says less than the session knows.
     heard: u64,
@@ -295,6 +301,7 @@ impl Default for Session {
             books: None,
             keeper: None,
             proposals: None,
+            guided: None,
             heard: 0,
             ended: None,
         }
@@ -355,6 +362,7 @@ pub fn configure(
     session.model.places = Arc::clone(&start.places);
     session.model.keeper.clone_from(&start.keeper);
     session.model.proposals.clone_from(&start.proposals);
+    session.model.guided.clone_from(&start.guided);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -775,6 +783,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 asked,
                 actor.model.saving.clone(),
                 actor.model.books.clone(),
+                actor.model.guided.clone(),
             )));
             return actor.model.proposals.clone().map(Handed::Spoke);
         }

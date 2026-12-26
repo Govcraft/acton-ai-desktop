@@ -16,6 +16,13 @@ const FILE: &str = "chats.db";
 /// The file of a run against a stand-in for OpenAI.
 const STAND_IN_FILE: &str = "chats-stand-in.db";
 
+/// The file the person's answers about a project's files are kept in,
+/// beside the chats.
+const ANSWERS: &str = "agreed-files.jsonl";
+
+/// The same, of a run against a stand-in for OpenAI.
+const STAND_IN_ANSWERS: &str = "agreed-files-stand-in.jsonl";
+
 /// The variable that names a folder to keep the chats in instead.
 pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
 
@@ -39,6 +46,21 @@ pub enum Place {
     File(PathBuf),
     /// Nowhere: they are gone when the app closes.
     Memory(Unsaved),
+}
+
+impl Place {
+    /// The file this run keeps the person's answers about a project's
+    /// files in. `None` for a run that keeps nothing.
+    #[must_use]
+    pub fn answers(&self) -> Option<PathBuf> {
+        match self {
+            Self::File(chats) if chats.ends_with(STAND_IN_FILE) => {
+                Some(chats.with_file_name(STAND_IN_ANSWERS))
+            }
+            Self::File(chats) => Some(chats.with_file_name(ANSWERS)),
+            Self::Memory(_) => None,
+        }
+    }
 }
 
 /// What kind of run this is.
@@ -185,6 +207,19 @@ mod tests {
             place(Some(Path::new(DATA)), Some(Path::new("/tmp/trial")), driven),
             Place::File(PathBuf::from("/tmp/trial/chats.db"))
         );
+    }
+
+    #[test]
+    fn a_trials_answers_are_not_the_persons() {
+        let answers = |stand_in| {
+            place(Some(Path::new(DATA)), None, Run { stand_in, ..own() })
+                .answers()
+                .expect("the run keeps its chats")
+        };
+
+        assert_ne!(answers(false), answers(true));
+        assert_eq!(answers(false).parent(), answers(true).parent());
+        assert_eq!(Place::Memory(Unsaved::Driven).answers(), None);
     }
 
     #[test]

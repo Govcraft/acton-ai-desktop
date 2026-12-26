@@ -113,7 +113,7 @@ The model can propose nothing else. For any other setting it is told where in th
 
 - The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
 - The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the config file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
-- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
+- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
 Three kinds of setting can be changed on the page so far: a model's temperature, a cap the setup has, in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
@@ -145,7 +145,7 @@ A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers and the skills have sections of the app's own: see "MCP servers" and "Skills" below.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). It also reads whether you want `AGENTS.md` files used. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
 
 ### Sign in with ChatGPT
 
@@ -302,6 +302,19 @@ A folder with a `SKILL.md` is one skill, and the other files in it are not read 
 - Where a `[tool_policy]` lists the tools that may run, the list needs `list_skills` and `activate_skill` too.
 - Where the model has no tools, it is given no skills.
 - A path that is not there keeps the model from starting, and the window says which one. A file that is not a skill is passed over.
+
+#### Instructions from AGENTS.md
+
+A project can carry an `AGENTS.md` that tells a model how to work in it: which commands run the tests, how the code is written. The app looks for one in the project's root and in each folder from there down to the folder the tools work in. The model is given such a file only after you have read it and said yes.
+
+- When there is a file you have not answered about, a box above the message box shows where it is, where it leads if it is a link, and what it says. **Use in this folder** gives it to the model with every message from then on. **Leave out** keeps it from the model. Until you answer, it is left out and you can chat as usual.
+- Only the two buttons answer. `Enter` in the message box never does.
+- Your answer holds for that file with that text. When the text changes, or a link leads somewhere else, the file is left out again and the box comes back, saying that it has changed. The app reads the files again before each message and when you come back to the window.
+- **Settings** lists the files and where each stands. **Leave out** there takes back a yes, and **Look at it again** brings the box back for a file you left out.
+- Your own `AGENTS.md`, in `~/.agents`, is used in every folder without a question.
+- A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. The settings say which one and why.
+- `agents_md = false` under `[cli]` in the setup file turns all of this off, as it does for the `acton-ai` command.
+- Your answers are in `acton-ai-desktop/agreed-files.jsonl` in your data folder. Where the model's tools could reach that file, no `AGENTS.md` is used, and the settings say so.
 
 With the scripted model you can try the built-in tools without a model of your own: ask it to `list`, `write notes.txt` or `run ls`.
 

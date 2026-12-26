@@ -360,6 +360,8 @@ impl Shell {
                             bridge,
                             settings: engine.settings(),
                             changes: engine.settings_intents(),
+                            files: engine.instructions(),
+                            answers: engine.instruction_intents(),
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,

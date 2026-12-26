@@ -154,8 +154,9 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// a window.
 ///
 /// Everything else is left out on purpose. The `acton-ai` command's own
-/// settings, `[cli]`, are the command's: what the window does about a
-/// change is the window's rule ([`Changes::in_setup`]). Saved sessions, audit
+/// settings, `[cli]`, are the command's. Two of them are read on their own:
+/// what the window does about a change ([`Changes::in_setup`]), and whether
+/// `AGENTS.md` files are used ([`agents_md`]). Saved sessions, audit
 /// records and telemetry belong to the `acton-ai` command's own folders,
 /// which the app does not write to.
 #[must_use]
@@ -179,6 +180,17 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
             }),
         ..ActonAIConfig::default()
     }
+}
+
+/// Whether a setup lets the model be given `AGENTS.md` files, as the
+/// `acton-ai` command reads it.
+#[must_use]
+pub fn agents_md(whole: &ActonAIConfig) -> bool {
+    whole
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.agents_md)
+        .unwrap_or(true)
 }
 
 /// Tells the engine the window's own rule for a call that can change
@@ -342,6 +354,9 @@ pub struct Setup {
     pub config: ActonAIConfig,
     /// What it says happens to a tool call that can change something.
     pub changes: Changes,
+    /// Whether it lets the model be given `AGENTS.md` files. It does
+    /// unless it says `agents_md = false`.
+    pub agents_md: bool,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
 }
@@ -441,6 +456,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
     // Read from the whole file: the section that says so is not one a chat
     // keeps.
     let changes = Changes::in_setup(&whole);
+    let agents_md = agents_md(&whole);
     let config = chat_only(whole);
     if config.is_empty() {
         return Err(unusable("it names no provider".to_owned()));
@@ -459,6 +475,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
         source,
         config,
         changes,
+        agents_md,
         unread,
     })
 }
