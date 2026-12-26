@@ -20,9 +20,6 @@ use std::path::{Path, PathBuf};
 
 use acton_ai::instructions::{AgentInstructions, InstructionScope, InstructionsError};
 
-use crate::library::Place;
-use crate::trust::{self, Reach};
-
 pub mod actor;
 pub mod state;
 
@@ -51,9 +48,6 @@ pub enum Off {
     Setup,
     /// There is nowhere to keep the person's answers.
     NoPlace,
-    /// The person's answers are kept where the model's tools work, so a
-    /// tool could give an answer in the person's place.
-    InReach,
 }
 
 /// Whether an engine is to use the files.
@@ -90,19 +84,6 @@ impl Wanted {
             Self::Off(_) => None,
         }
     }
-
-    /// The same, unless the answers are where the tools in `folder` work.
-    #[must_use]
-    pub fn out_of_reach(self, folder: Option<&Path>) -> Self {
-        let Self::On(places) = &self else {
-            return self;
-        };
-        let kept: Vec<PathBuf> = places.kept_in().map(Path::to_owned).into_iter().collect();
-        match folder.map(|folder| trust::reach(folder, &kept)) {
-            None | Some(Reach::Apart) => self,
-            Some(Reach::Inside | Reach::Holds) => Self::Off(Off::InReach),
-        }
-    }
 }
 
 impl Places {
@@ -113,22 +94,18 @@ impl Places {
     }
 }
 
-/// What a run that keeps its chats in `place` uses, for a person whose
-/// home folder is `home`.
+/// What a run that keeps the person's answers in the file `answers` uses,
+/// for a person whose home folder is `home`.
 ///
-/// The answers are kept beside the chats. So the rule for the chats holds
-/// for them too: a run that is not the person's own never writes to the
-/// person's folder.
+/// Which file that is, [`crate::library::place::answers`] says.
 #[must_use]
-pub fn wanted(place: &Place, home: Option<&Path>) -> Wanted {
-    place
-        .answers()
-        .map_or(Wanted::Off(Off::NoPlace), |answers| {
-            Wanted::On(Places {
-                answers,
-                own: home.map(|home| home.join(OWN[0]).join(OWN[1])),
-            })
+pub fn wanted(answers: Option<PathBuf>, home: Option<&Path>) -> Wanted {
+    answers.map_or(Wanted::Off(Off::NoPlace), |answers| {
+        Wanted::On(Places {
+            answers,
+            own: home.map(|home| home.join(OWN[0]).join(OWN[1])),
         })
+    })
 }
 
 /// Reads the files for a chat whose tools work in `folder`: the project's,
@@ -175,7 +152,6 @@ pub fn prompt_with(base: &str, fragment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::place::Unsaved;
 
     type Outcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -187,21 +163,18 @@ mod tests {
     }
 
     #[test]
-    fn the_answers_are_kept_beside_the_chats_or_nowhere() {
+    fn without_a_place_for_the_answers_no_file_is_used() {
         let home = Path::new("/home/dana");
-        let kept = Place::File(PathBuf::from("/data/acton-ai-desktop/chats.db"));
+        let answers = PathBuf::from("/config/agreed/files.jsonl");
 
         assert_eq!(
-            wanted(&kept, Some(home)),
+            wanted(Some(answers.clone()), Some(home)),
             Wanted::On(Places {
-                answers: PathBuf::from("/data/acton-ai-desktop/agreed-files.jsonl"),
+                answers,
                 own: Some(PathBuf::from("/home/dana/.agents/AGENTS.md")),
             })
         );
-        assert_eq!(
-            wanted(&Place::Memory(Unsaved::Driven), Some(home)),
-            Wanted::Off(Off::NoPlace)
-        );
+        assert_eq!(wanted(None, Some(home)), Wanted::Off(Off::NoPlace));
     }
 
     #[test]
@@ -214,25 +187,6 @@ mod tests {
             Wanted::Off(Off::NoPlace).allowed_by(true),
             Wanted::Off(Off::NoPlace)
         );
-    }
-
-    #[test]
-    fn answers_the_tools_could_write_are_not_trusted() -> Outcome {
-        let data = tempfile::tempdir()?;
-        let project = tempfile::tempdir()?;
-        let app = data.path().join("app");
-        std::fs::create_dir(&app)?;
-        let on = Wanted::On(places(&app.join("agreed-files.jsonl")));
-
-        assert_eq!(on.clone().out_of_reach(None), on);
-        assert_eq!(on.clone().out_of_reach(Some(project.path())), on);
-        for folder in [data.path(), app.as_path()] {
-            assert_eq!(
-                on.clone().out_of_reach(Some(folder)),
-                Wanted::Off(Off::InReach)
-            );
-        }
-        Ok(())
     }
 
     #[test]

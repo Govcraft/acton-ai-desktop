@@ -321,8 +321,8 @@ pub enum NoFolder {
     Root,
     /// The folder could not be used, and why.
     Unusable(String),
-    /// The folder is one a ChatGPT sign-in is kept in or would be, or is
-    /// inside one.
+    /// The folder is one a ChatGPT sign-in or the app's own files are kept
+    /// in or would be, or is inside one.
     HoldsSignIn,
     /// A ChatGPT sign-in is kept inside the folder or would be, and the
     /// setup lists tools that run without a question.
@@ -342,8 +342,8 @@ impl NoFolder {
                     .to_owned()
             }
             Self::SignInUnasked => {
-                "tools off: ChatGPT sign-ins or the app's own files are kept inside this folder, \
-                                    and your setup runs tools without asking"
+                "tools off: ChatGPT sign-ins are kept inside this folder, and your setup runs \
+                                    tools without asking"
                     .to_owned()
             }
         }
@@ -436,6 +436,29 @@ pub fn reach(folder: &Path, kept: &[PathBuf]) -> Reach {
     }
 }
 
+/// Folders the model's tools are kept from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Closed {
+    /// Where ChatGPT sign-ins are kept. No tool may read one, so these are
+    /// closed to shell commands too. That has a price once such a folder
+    /// exists: in a folder around it, no tool can create a file directly.
+    pub sign_ins: Vec<PathBuf>,
+    /// Where the app keeps files of its own and what the person agreed to.
+    /// The file tools refuse these. A shell command the person allows can
+    /// reach one that lies inside the folder the tools work in.
+    pub own: Vec<PathBuf>,
+}
+
+impl Closed {
+    /// These folders and those of `more`.
+    #[must_use]
+    pub fn and(mut self, more: Self) -> Self {
+        self.sign_ins.extend(more.sign_ins);
+        self.own.extend(more.own);
+        self
+    }
+}
+
 /// Takes the tools away from a folder where nothing would keep them from
 /// a saved sign-in.
 ///
@@ -449,13 +472,19 @@ pub fn reach(folder: &Path, kept: &[PathBuf]) -> Reach {
 /// - one a sign-in is kept inside of, when the setup lists tools that run
 ///   without a question: nobody would read a command before it runs.
 ///
+/// A folder of the app's own files, or one inside it, gets none either: its
+/// file tools would refuse everything there.
+///
 /// # Errors
 ///
 /// Returns the reason for such a folder, and the reason it was given for
 /// a folder that was already refused.
-pub fn apart_from(folder: Folder, kept: &[PathBuf], changes: Changes) -> Folder {
+pub fn apart_from(folder: Folder, closed: &Closed, changes: Changes) -> Folder {
     let folder = folder?;
-    match (reach(&folder, kept), changes) {
+    if reach(&folder, &closed.own) == Reach::Inside {
+        return Err(NoFolder::HoldsSignIn);
+    }
+    match (reach(&folder, &closed.sign_ins), changes) {
         (Reach::Inside, _) => Err(NoFolder::HoldsSignIn),
         (Reach::Holds, Changes::AsListed) => Err(NoFolder::SignInUnasked),
         (Reach::Holds | Reach::Apart, _) => Ok(folder),
@@ -806,45 +835,72 @@ mod tests {
         std::fs::create_dir_all(kept.join("accounts")).expect("the sign-in's folder");
         let project = home.join("project");
         std::fs::create_dir_all(&project).expect("a project");
-        let kept = [kept];
+        let closed = Closed {
+            sign_ins: vec![kept.clone()],
+            ..Closed::default()
+        };
 
         for changes in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
             // Beside it: fine, whatever the setup says.
             assert_eq!(
-                apart_from(Ok(project.clone()), &kept, changes),
+                apart_from(Ok(project.clone()), &closed, changes),
                 Ok(project.clone())
             );
             // In it: never.
             assert_eq!(
-                apart_from(Ok(kept[0].clone()), &kept, changes),
+                apart_from(Ok(kept.clone()), &closed, changes),
                 Err(NoFolder::HoldsSignIn)
             );
             assert_eq!(
-                apart_from(Ok(kept[0].join("accounts")), &kept, changes),
+                apart_from(Ok(kept.join("accounts")), &closed, changes),
                 Err(NoFolder::HoldsSignIn)
             );
             // No folder stays no folder, with its own reason.
             assert_eq!(
-                apart_from(Err(NoFolder::Home), &kept, changes),
+                apart_from(Err(NoFolder::Home), &closed, changes),
                 Err(NoFolder::Home)
             );
         }
         // Around it: where a command waits for a yes, or never runs.
         assert_eq!(
-            apart_from(Ok(home.clone()), &kept, Changes::Ask),
+            apart_from(Ok(home.clone()), &closed, Changes::Ask),
             Ok(home.clone())
         );
         assert_eq!(
-            apart_from(Ok(home.clone()), &kept, Changes::Refuse),
+            apart_from(Ok(home.clone()), &closed, Changes::Refuse),
             Ok(home.clone())
         );
         // Not where the setup lets tools run without a question.
         assert_eq!(
-            apart_from(Ok(home.clone()), &kept, Changes::AsListed),
+            apart_from(Ok(home.clone()), &closed, Changes::AsListed),
             Err(NoFolder::SignInUnasked)
         );
         assert!(NoFolder::HoldsSignIn.label().contains("ChatGPT sign-in"));
         assert!(NoFolder::SignInUnasked.label().contains("without asking"));
+    }
+
+    #[test]
+    fn tools_work_around_the_apps_own_files_whatever_the_setup_says() {
+        let home = tempfile::tempdir().expect("a folder for the test");
+        let home = home.path().canonicalize().expect("it exists");
+        let own = home.join("app");
+        let closed = Closed {
+            own: vec![own.clone()],
+            ..Closed::default()
+        };
+
+        for changes in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
+            assert_eq!(
+                apart_from(Ok(home.clone()), &closed, changes),
+                Ok(home.clone())
+            );
+            for inside in [own.clone(), own.join("trial")] {
+                assert_eq!(
+                    apart_from(Ok(inside), &closed, changes),
+                    Err(NoFolder::HoldsSignIn)
+                );
+            }
+        }
     }
 
     #[test]
@@ -856,8 +912,12 @@ mod tests {
         let kept = [home.join(".config/acton-ai-desktop/chatgpt")];
 
         assert_eq!(reach(&home.join(".config"), &kept), Reach::Holds);
+        let closed = Closed {
+            sign_ins: kept.to_vec(),
+            ..Closed::default()
+        };
         assert_eq!(
-            apart_from(Ok(home.join(".config")), &kept, Changes::AsListed),
+            apart_from(Ok(home.join(".config")), &closed, Changes::AsListed),
             Err(NoFolder::SignInUnasked)
         );
     }

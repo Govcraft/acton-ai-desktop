@@ -31,12 +31,11 @@
 use std::sync::Arc;
 
 use acton_ai::memory::COMPACTION_NOTICE;
-use acton_ai::messages::{Message, MessageRole};
+use acton_ai::messages::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::caps::{Bill, TokenCap};
-use crate::own_command;
 use crate::sources::Sources;
 
 /// Whose notes these are.
@@ -424,11 +423,8 @@ pub fn latest(said: &[Message], notes: &[Kept]) -> Option<Sent> {
 /// gave the model, such as the one about a command the person ran.
 #[must_use]
 pub fn is_question(message: &Message) -> bool {
-    if message.role != MessageRole::User {
-        return false;
-    }
-    let text = message.text();
-    !text.starts_with(COMPACTION_NOTICE) && !own_command::is_note(&text)
+    acton_ai::memory::note::read(message)
+        .is_some_and(|said| said.asks && !said.words.starts_with(COMPACTION_NOTICE))
 }
 
 /// How many questions a saved chat holds.

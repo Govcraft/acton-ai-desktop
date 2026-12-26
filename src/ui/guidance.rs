@@ -148,10 +148,6 @@ pub fn files_note(view: &InstructionsView) -> &'static str {
             "The model is given no AGENTS.md in this run, because there is no place to keep \
              what you say about one."
         }
-        Some(Off::InReach) => {
-            "The model is given no AGENTS.md in this folder. Your answers are kept inside it, \
-             where a tool could change them."
-        }
         Some(Off::ThisRun) => "The model is given no AGENTS.md in this run.",
         None if !view.looked => "Looking for AGENTS.md files.",
         None if view.files.is_empty() && view.left_out.is_empty() => {
@@ -472,7 +468,6 @@ mod tests {
         for (off, words) in [
             (Off::Setup, "agents_md = false"),
             (Off::NoPlace, "no place to keep"),
-            (Off::InReach, "a tool could change them"),
             (Off::ThisRun, "in this run"),
         ] {
             assert!(

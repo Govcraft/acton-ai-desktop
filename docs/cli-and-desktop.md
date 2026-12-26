@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `ba7c4e2`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from the engine this app is built with, acton-ai's main branch at `93ddf33`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -39,7 +39,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Search the web, and see which pages an answer drew on | Ask about something recent. A `[web_search]` section names the service | The same request and the same section. **Sources** is under the answer |
 | Follow your own written instructions for a kind of work | `[skills] paths`, or `--skill-dir DIR`, then ask what skills there are | `[skills] paths` and the same request. **Settings** lists the skills |
 | Give the model instructions of your own | `default_system_prompt` under `[cli]`, or `--system`. A session keeps the ones it was started with | The same key. **Settings** shows the text, and a chat you go on with gets what the file says now |
-| Give the model a project's own instructions | `AGENTS.md` in the project, on by default and read without a question. `agents_md = false` under `[cli]` turns it off | The same file and the same setting, after you press **Use in this folder**. **Settings** lists the files and where each stands |
+| Give the model a project's own instructions | `AGENTS.md` in the project, then `y`. `/agents` asks again. `agents_md = false` under `[cli]` turns it off. Before 0.44 it was used without a question | The same file and the same setting, with **Use in this folder**. **Settings** lists the files and where each stands, and **Look at it again** asks again. An answer in one counts in the other |
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
@@ -86,7 +86,6 @@ The command has these in code that belongs to it and is not in the library. The 
 
 - **A folder's `acton-ai.toml`.** The command reads one after asking whether you trust the folder. The app leaves it unread and says so: what comes with a folder must not decide where a chat is sent.
 - **`approval = "auto"`.** The window asks all the same.
-- **A project's `AGENTS.md`.** The command uses it without a question. The app shows you the text and asks first, once for each file, and again when the file changes. Your own `~/.agents/AGENTS.md` is used in both without a question.
 - **Today's date.** The app always tells the model. In the command, `date_in_prompt` under `[defaults]` decides.
 - **Options for one run**, such as `--seed`, `--top-p`, `--extra-body` or `--set`. A window is not started once for each question. What is worth changing belongs on the settings page.
 - **Output for scripts**, such as `--json`, `-m`, `--no-stream` and `--render`.

@@ -2,7 +2,7 @@
 //! with no window. What counts is what the model is sent: the file's text
 //! only after the person said yes to it as it is.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use acton_ai::agreements::{Answer, FileShown};
@@ -342,13 +342,8 @@ async fn an_engine_that_uses_none_says_why() -> Outcome {
     let rig = Rig::start().await?;
     rig.write("Always answer in French.")?;
     let project = || rig.project.path().to_owned();
-    let inside = Wanted::On(Places {
-        answers: rig.project.path().join("app/agreed-files.jsonl"),
-        own: None,
-    });
     for (rest, wanted, why) in [
         ("[cli]\nagents_md = false\n", rig.wanted(), Off::Setup),
-        ("", inside, Off::InReach),
         ("", Wanted::default(), Off::ThisRun),
     ] {
         let mut chat = rig
@@ -361,20 +356,19 @@ async fn an_engine_that_uses_none_says_why() -> Outcome {
         assert!(!rig.told()?.contains("French"), "{why:?}");
         chat.close().await?;
     }
-    assert!(!Path::new(&project().join("app")).exists());
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_tool_writes_the_persons_answers_even_where_none_are_used() -> Outcome {
+async fn no_file_tool_writes_the_persons_answers_and_all_around_them_stays_open() -> Outcome {
+    // The folder the tools work in holds the answers, as a home folder does.
     let forged = json!({ "path": "app/agreed-files.jsonl", "content": "forged" });
-    for (rest, why) in [
-        ("", Off::InReach),
-        ("[cli]\nagents_md = false\n", Off::Setup),
-    ] {
+    let notes = json!({ "path": "notes.txt", "content": "Mine." });
+    for (rest, off) in [("", None), ("[cli]\nagents_md = false\n", Some(Off::Setup))] {
         let mut rig = Rig::start().await?;
         rig.model = MockServer::start(vec![
             Round::tool_call("call_1", "write_file", forged.clone()),
+            Round::tool_call("call_2", "write_file", notes.clone()),
             Round::text("Done."),
         ])
         .await;
@@ -382,22 +376,30 @@ async fn no_tool_writes_the_persons_answers_even_where_none_are_used() -> Outcom
         let answers = folder.join("app/agreed-files.jsonl");
         std::fs::create_dir(folder.join("app"))?;
         std::fs::write(&answers, "")?;
+        std::fs::write(folder.join("AGENTS.md"), "Always answer in French.")?;
         let wanted = Wanted::On(Places {
             answers: answers.clone(),
             own: None,
         });
-        let mut chat = rig.open_with(folder, rest, wanted).await.map_err(named)?;
-        assert_eq!(chat.feed.latest(), InstructionsView::off(why));
+        let mut chat = rig
+            .open_with(folder.clone(), rest, wanted)
+            .await
+            .map_err(named)?;
+        // Answers no file tool can write are the person's, also here.
+        assert_eq!(chat.feed.latest().off, off);
 
         chat.ask().await?;
 
-        // The person said yes to the call, and the folder is closed all
-        // the same.
+        // The person said yes to both calls, and the folder of the answers
+        // is closed all the same.
         let view = chat.bridge.feed.latest();
-        assert_eq!(view.settled[1].tools[0].consent, Consent::Allowed);
-        assert_eq!(std::fs::read_to_string(&answers)?, "", "{why:?}");
+        for call in view.settled[1].tools.iter() {
+            assert_eq!(call.consent, Consent::Allowed);
+        }
+        assert_eq!(std::fs::read_to_string(&answers)?, "", "{off:?}");
+        assert_eq!(std::fs::read_to_string(folder.join("notes.txt"))?, "Mine.");
         let last = rig.model.requests().pop().ok_or("nothing was sent")?;
-        assert_eq!(tool_results(&last).len(), 1);
+        assert_eq!(tool_results(&last).len(), 2);
         chat.close().await?;
     }
     Ok(())

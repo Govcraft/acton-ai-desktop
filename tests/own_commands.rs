@@ -160,9 +160,12 @@ async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it(
     assert!(place("$ ls && exit 3")? < place("notes.txt")?);
     assert!(place("[exit code 3]")? < place("What is in the folder?")?);
 
-    // Another command after an answer: the question can be asked again.
-    send(&bridge, "!true");
+    // Another command after an answer, of several lines: the question can
+    // be asked again.
+    send(&bridge, "!echo one\necho two");
     let view = shown(&mut bridge, at_rest(4)).await?;
+    assert_eq!(&*view.settled[3].text, "echo one\necho two");
+    assert_eq!(ran(&view.settled[3])?.output.text(), "one\ntwo");
     assert_eq!(view.retry(), Some(Retry::AskAgain));
 
     // Opened again, the chat shows the same rows.
@@ -182,6 +185,7 @@ async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it(
     assert_eq!(drawn(&again), drawn(&view.settled));
     assert_eq!(ran(&again[0])?.output, ran(&view.settled[0])?.output);
     assert_eq!(ran(&again[0])?.ending, ran(&view.settled[0])?.ending);
+    assert_eq!(ran(&again[3])?.output, ran(&view.settled[3])?.output);
     assert!(again[2].receipt.is_some());
 
     engine.shutdown().await?;
