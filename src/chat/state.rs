@@ -15,13 +15,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
+use acton_ai::input::Waiting;
 use acton_ai::shell::{self, command_in};
 use acton_ai::types::ProposalId;
 use mti::prelude::*;
 use serde_json::Value;
 
+use super::Queue;
 use super::proposal::{About, Proposal, Verdict};
-use super::queue::{Queue, Waiting};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
 use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
@@ -1433,10 +1434,7 @@ impl ChatState {
         // One thing at a time: what is sent meanwhile waits its turn. So
         // does what is sent while another model is about to take over.
         if self.is_busy() || self.queue.is_paused() {
-            self.queue.push(Waiting {
-                id: question,
-                text: Arc::from(text),
-            });
+            self.queue.push(Waiting::new(question, text));
             return Vec::new();
         }
         self.send(question, answer, text, at)
@@ -1463,7 +1461,7 @@ impl ChatState {
         self.go(next, at)
     }
 
-    fn go(&mut self, next: Option<Waiting>, at: Instant) -> Vec<Effect> {
+    fn go(&mut self, next: Option<Waiting<EntryId>>, at: Instant) -> Vec<Effect> {
         next.map_or_else(Vec::new, |next| {
             self.send(next.id, EntryId::new(), &next.text, at)
         })

@@ -1,6 +1,6 @@
 //! The messages that wait for their turn, above the message box.
 //!
-//! Which message goes when is decided in [`crate::chat::queue`]. This says
+//! Which message goes when is decided by [`crate::chat::Queue`]. This says
 //! it in words and draws the list.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
