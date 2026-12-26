@@ -28,6 +28,7 @@ use super::id::ChatId;
 use super::note::{self, Kept};
 use super::place::Place;
 use super::state::{Listed, Noted, Turn, TurnRecord};
+use crate::own_command;
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -107,7 +108,10 @@ pub(super) fn listed(session: SessionSummary) -> Option<Listed> {
         id,
         conversation: session.conversation_id,
         title: session.title.map(Arc::from),
-        opening: session.opening.map(Arc::from),
+        opening: session
+            .opening
+            .and_then(|opening| own_command::opening(&opening))
+            .map(Arc::from),
         folder: session.project.map(Arc::from),
         created: Arc::from(session.created_at),
         last_active: Arc::from(session.last_active),

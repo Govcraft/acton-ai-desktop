@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
+use acton_ai::shell::{self, command_in};
 use acton_ai::types::ProposalId;
 use mti::prelude::*;
 use serde_json::Value;
@@ -23,6 +24,7 @@ use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
 use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
+use crate::own_command::{Line, Output, Ran};
 use crate::sources::Sources;
 use crate::trust::{Changes, Refusal};
 
@@ -55,6 +57,7 @@ impl Row {
             sources: Arc::default(),
             ending: Ending::Unanswered,
             receipt: None,
+            ran: None,
         }
     }
 
@@ -69,6 +72,17 @@ impl Row {
             sources: Arc::default(),
             ending: Ending::Complete,
             receipt: None,
+            ran: None,
+        }
+    }
+
+    /// A command the person ran themself, and what came of it.
+    #[must_use]
+    pub fn command(id: EntryId, command: &str, ran: Ran) -> Self {
+        Self {
+            id,
+            ran: Some(Arc::new(ran)),
+            ..Self::complete(Role::Command, command)
         }
     }
 }
@@ -103,6 +117,10 @@ pub enum Role {
     User,
     /// The model.
     Assistant,
+    /// The person, as a command they ran on their own computer. It is
+    /// neither a question nor an answer: the model reads what came of it
+    /// with the next question.
+    Command,
 }
 
 /// How a row came to its end.
@@ -152,7 +170,7 @@ pub struct Row {
     pub id: EntryId,
     /// Who wrote it.
     pub role: Role,
-    /// The text, as Markdown for an answer.
+    /// The text, as Markdown for an answer. Of a command, the command.
     pub text: Arc<str>,
     /// The tools an answer called, in the order it called them. Each one
     /// says where in the text it was called.
@@ -163,6 +181,8 @@ pub struct Row {
     pub ending: Ending,
     /// What it took, for an answer that ran to its end.
     pub receipt: Option<Receipt>,
+    /// What came of a command.
+    pub ran: Option<Arc<Ran>>,
 }
 
 /// What a running turn is doing right now.
@@ -216,6 +236,23 @@ pub struct LiveView {
     pub elapsed: Duration,
 }
 
+/// A command of the person's own that runs now, as the window shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningView {
+    /// The row it will be.
+    pub id: EntryId,
+    /// The command, without the `!`.
+    pub command: Arc<str>,
+    /// What it has printed so far.
+    pub output: Output,
+    /// The line it is still writing, if there is anything on it.
+    pub partial: Option<Arc<Line>>,
+    /// Since it was sent.
+    pub elapsed: Duration,
+    /// Whether the person asked to stop it.
+    pub stopping: bool,
+}
+
 /// What answers the next message, and how much it reasons first.
 ///
 /// A turn in flight finishes with what it started with. This is what the
@@ -238,18 +275,25 @@ pub enum Retry {
     /// on record. It is tried again where it stands, and the model takes
     /// up from the tool work that is there.
     TryAgain,
-    /// It was answered. It is asked once more, as a question of its own.
+    /// It was answered, or the person ran a command after it. It is asked
+    /// once more, as a question of its own.
     AskAgain,
 }
 
 /// What another try at the last question among `settled` would be, and
 /// that question. `None` when nothing was asked yet.
+///
+/// A question a command was run after is asked as a new one, answered or
+/// not: what the command printed stands after it, and the model is to read
+/// that before it answers.
 fn retry_of(settled: &[Row]) -> Option<(Retry, &Row)> {
     let question = settled.iter().rfind(|row| row.role == Role::User)?;
-    let answered = settled
-        .last()
-        .is_some_and(|last| last.role == Role::Assistant && last.ending == Ending::Complete);
-    let retry = if answered {
+    let settles = settled.last().is_some_and(|last| match last.role {
+        Role::Assistant => last.ending == Ending::Complete,
+        Role::Command => true,
+        Role::User => false,
+    });
+    let retry = if settles {
         Retry::AskAgain
     } else {
         Retry::TryAgain
@@ -259,14 +303,17 @@ fn retry_of(settled: &[Row]) -> Option<(Retry, &Row)> {
 
 /// Everything the window needs to draw the conversation.
 ///
-/// Cheap to clone: the finished rows are shared, and only the turn in flight
-/// is copied.
+/// Cheap to clone: the finished rows and the lines of a command are shared,
+/// and only the turn in flight is copied.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatView {
     /// The finished rows, oldest first.
     pub settled: Arc<[Row]>,
     /// The turn in flight, if there is one.
     pub live: Option<LiveView>,
+    /// The person's own command that runs now, if there is one. Never at
+    /// the same time as a turn.
+    pub running: Option<RunningView>,
     /// What answers the next message.
     pub answers: Answers,
     /// The providers the setup caps in tokens, and where each stands as
@@ -283,10 +330,10 @@ pub struct ChatView {
 
 impl ChatView {
     /// How the last question can be put to the model again. `None` while
-    /// a turn runs, and when nothing was asked yet.
+    /// a turn or a command runs, and when nothing was asked yet.
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
-        if self.live.is_some() {
+        if self.live.is_some() || self.running.is_some() {
             return None;
         }
         retry_of(&self.settled).map(|(retry, _)| retry)
@@ -394,9 +441,10 @@ impl Outcome {
 /// Something that happened.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The person sent a question.
+    /// The person sent a question, or a command of their own: a line that
+    /// starts with `!`.
     Submitted {
-        /// The row for the question.
+        /// The row for the question, or for the command.
         question: EntryId,
         /// The row the answer will fill.
         answer: EntryId,
@@ -415,8 +463,29 @@ pub enum Event {
         /// When.
         at: Instant,
     },
-    /// The person asked to stop the turn in flight.
+    /// The person asked to stop the turn in flight, or their command.
     StopRequested,
+    /// The command that runs printed something.
+    CommandPrinted {
+        /// The row it will be.
+        id: EntryId,
+        /// The lines it finished since the last time.
+        lines: Vec<Line>,
+        /// The line it is still writing, in the place of the one before.
+        partial: Option<Line>,
+    },
+    /// The command is over, and the engine's history has what the model is
+    /// told about it.
+    CommandEnded {
+        /// The row it will be.
+        id: EntryId,
+        /// How it ended.
+        ending: shell::Ending,
+        /// How many lines of its output the model is not given.
+        left_out: usize,
+        /// When it ended.
+        at: Instant,
+    },
     /// The engine sent a request to the model.
     RoundStarted,
     /// A piece of the answer arrived.
@@ -577,6 +646,18 @@ pub enum Effect {
     CancelTurn {
         /// The turn to stop.
         answer: EntryId,
+    },
+    /// Run a command the person sent, as them.
+    RunCommand {
+        /// The row it will be, which also names it.
+        id: EntryId,
+        /// The command.
+        command: Arc<str>,
+    },
+    /// Stop that command.
+    StopCommand {
+        /// The command to stop.
+        id: EntryId,
     },
     /// Start sending [`Event::Ticked`].
     StartClock,
@@ -818,6 +899,7 @@ impl Arrived {
                     cap,
                     bill,
                 }),
+                ran: None,
             },
             Outcome::Stopped => Row {
                 id: answer,
@@ -827,6 +909,7 @@ impl Arrived {
                 sources,
                 ending: Ending::Stopped,
                 receipt: None,
+                ran: None,
             },
             Outcome::Failed { reason } => Row {
                 id: answer,
@@ -836,6 +919,7 @@ impl Arrived {
                 sources,
                 ending: Ending::Failed(Arc::from(reason)),
                 receipt: None,
+                ran: None,
             },
         }
     }
@@ -859,11 +943,52 @@ pub fn cut_off(live: &LiveView, outcome: Outcome, model: Arc<str>) -> Row {
     .ended(outcome)
 }
 
+/// The person's own command that runs now.
+#[derive(Clone, Debug)]
+struct Running {
+    id: EntryId,
+    command: Arc<str>,
+    output: Output,
+    partial: Option<Arc<Line>>,
+    started: Instant,
+    now: Instant,
+    stopping: bool,
+}
+
+impl Running {
+    fn view(&self) -> RunningView {
+        RunningView {
+            id: self.id.clone(),
+            command: Arc::clone(&self.command),
+            output: self.output.clone(),
+            partial: self.partial.clone(),
+            elapsed: self.now.saturating_duration_since(self.started),
+            stopping: self.stopping,
+        }
+    }
+
+    /// The row it leaves. Whatever it was still writing is the last of its
+    /// output.
+    fn ended(self, ending: shell::Ending, left_out: usize, at: Instant) -> Row {
+        let rest = self.partial.map(Arc::unwrap_or_clone);
+        let ran = Ran {
+            output: self.output.followed_by(rest),
+            ending: Some(ending),
+            left_out,
+            took: Some(at.saturating_duration_since(self.started)),
+        };
+        Row::command(self.id, &self.command, ran)
+    }
+}
+
 /// The conversation.
 #[derive(Clone, Debug, Default)]
 pub struct ChatState {
     settled: Arc<[Row]>,
     live: Option<Live>,
+    /// The command that runs. One thing runs at a time, so never while a
+    /// turn does.
+    running: Option<Running>,
     /// The tools the person answered "always" for. It lasts as long as this
     /// state does: until the app closes, or its session is started again.
     always: BTreeSet<Arc<str>>,
@@ -899,11 +1024,11 @@ impl ChatState {
     pub fn restored(rows: impl IntoIterator<Item = Row>) -> Self {
         let mut settled: Vec<Row> = Vec::new();
         for row in rows {
+            let answers = row.role == Role::Assistant;
+            if !answers && settled.last().is_some_and(|last| last.role == Role::User) {
+                settled.push(Row::unanswered());
+            }
             match (row.role, settled.last_mut()) {
-                (Role::User, Some(last)) if last.role == Role::User => {
-                    settled.push(Row::unanswered());
-                    settled.push(row);
-                }
                 // A turn that called tools has an answer in several pieces,
                 // one for each round. They are one answer, a blank line
                 // between two pieces whatever space each ends or begins
@@ -1004,6 +1129,25 @@ impl ChatState {
                 at,
             } => self.retried(question, answer, at),
             Event::StopRequested => self.stop_requested(),
+            Event::CommandPrinted { id, lines, partial } => {
+                if let Some(running) = self.running.as_mut().filter(|running| running.id == id) {
+                    running.output = running.output.followed_by(lines);
+                    running.partial = partial.map(Arc::new);
+                }
+                Vec::new()
+            }
+            Event::CommandEnded {
+                id,
+                ending,
+                left_out,
+                at,
+            } => {
+                let Some(running) = self.running.take_if(|running| running.id == id) else {
+                    return Vec::new();
+                };
+                self.settle(running.ended(ending, left_out, at));
+                vec![Effect::StopClock]
+            }
             Event::RoundStarted => {
                 self.round_started();
                 Vec::new()
@@ -1068,6 +1212,9 @@ impl ChatState {
                 if let Some(live) = self.live.as_mut() {
                     live.now = live.now.max(at);
                 }
+                if let Some(running) = self.running.as_mut() {
+                    running.now = running.now.max(at);
+                }
                 Vec::new()
             }
             Event::Finished {
@@ -1117,6 +1264,7 @@ impl ChatState {
                 step: live.step(),
                 elapsed: live.now.saturating_duration_since(live.started),
             }),
+            running: self.running.as_ref().map(Running::view),
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
             spend: self.spend,
@@ -1132,19 +1280,46 @@ impl ChatState {
         at: Instant,
     ) -> Vec<Effect> {
         let text = text.trim();
-        // One turn at a time, and never an empty question. The window also
-        // disables its send button, but the decision is made here.
-        if self.live.is_some() || text.is_empty() {
+        // One thing at a time, and never an empty question or command. The
+        // window also disables its send button, but the decision is made
+        // here.
+        if self.is_busy() || text.is_empty() {
             return Vec::new();
         }
+        // This is the one place a command is looked for: what the person
+        // just wrote. Nothing that is read back from a chat ever gets here.
+        match command_in(text) {
+            Some("") => Vec::new(),
+            Some(command) => self.run(question, command, at),
+            None => self.ask(question, answer, text, at),
+        }
+    }
+
+    /// Whether something runs that has to end before the next thing starts.
+    const fn is_busy(&self) -> bool {
+        self.live.is_some() || self.running.is_some()
+    }
+
+    /// Runs the person's own command.
+    fn run(&mut self, id: EntryId, command: &str, at: Instant) -> Vec<Effect> {
+        let command: Arc<str> = Arc::from(command);
+        self.running = Some(Running {
+            id: id.clone(),
+            command: Arc::clone(&command),
+            output: Output::default(),
+            partial: None,
+            started: at,
+            now: at,
+            stopping: false,
+        });
+        vec![Effect::RunCommand { id, command }, Effect::StartClock]
+    }
+
+    /// Puts a question to the model, whatever it begins with.
+    fn ask(&mut self, question: EntryId, answer: EntryId, text: &str, at: Instant) -> Vec<Effect> {
         self.settle(Row {
             id: question,
-            role: Role::User,
-            text: Arc::from(text),
-            tools: Arc::default(),
-            sources: Arc::default(),
-            ending: Ending::Complete,
-            receipt: None,
+            ..Row::complete(Role::User, text)
         });
         self.begin(answer, text.to_owned(), false, at)
     }
@@ -1156,7 +1331,7 @@ impl ChatState {
     /// wrote is written, whatever the next try does. Only the row that
     /// says no answer is on record makes way.
     fn retried(&mut self, question: EntryId, answer: EntryId, at: Instant) -> Vec<Effect> {
-        if self.live.is_some() {
+        if self.is_busy() {
             return Vec::new();
         }
         let Some((retry, asked)) = retry_of(&self.settled) else {
@@ -1164,7 +1339,7 @@ impl ChatState {
         };
         let text = asked.text.to_string();
         match retry {
-            Retry::AskAgain => self.submitted(question, answer, &text, at),
+            Retry::AskAgain => self.ask(question, answer, &text, at),
             Retry::TryAgain => {
                 let placeholder = self.settled.last().is_some_and(|last| {
                     last.ending == Ending::Unanswered
@@ -1204,6 +1379,14 @@ impl ChatState {
     }
 
     fn stop_requested(&mut self) -> Vec<Effect> {
+        if let Some(running) = self.running.as_mut() {
+            if std::mem::replace(&mut running.stopping, true) {
+                return Vec::new();
+            }
+            return vec![Effect::StopCommand {
+                id: running.id.clone(),
+            }];
+        }
         match self.live.as_mut() {
             Some(live) if live.step != Step::Stopping => {
                 live.step = Step::Stopping;
@@ -1587,6 +1770,7 @@ impl ChatState {
         let mut after = Self {
             settled: Arc::default(),
             live: Some(live.clone()),
+            running: None,
             always: BTreeSet::new(),
             each_time: Arc::clone(&self.each_time),
             answers: self.answers.clone(),
@@ -1687,6 +1871,187 @@ mod tests {
             .iter()
             .map(|row| (row.role, row.text.to_string(), row.ending.clone()))
             .collect()
+    }
+
+    /// The row a command will be, once it was sent.
+    fn command_of(state: &ChatState) -> EntryId {
+        state.view().running.expect("a command runs").id
+    }
+
+    fn command_ended(state: &mut ChatState, ending: shell::Ending, at: Instant) -> Vec<Effect> {
+        let id = command_of(state);
+        state.apply(Event::CommandEnded {
+            id,
+            ending,
+            left_out: 0,
+            at,
+        })
+    }
+
+    #[test]
+    fn a_line_behind_the_mark_runs_and_asks_the_model_nothing() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (_, effects) = submit(&mut state, " !git status ", at);
+        let id = command_of(&state);
+        let command = Arc::from("git status");
+        assert_eq!(
+            effects,
+            [
+                Effect::RunCommand {
+                    id: id.clone(),
+                    command
+                },
+                Effect::StartClock
+            ]
+        );
+        assert_eq!(state.view().live, None);
+        assert!(state.rows().is_empty());
+
+        state.apply(Event::CommandPrinted {
+            id: id.clone(),
+            lines: vec![Line::plain("clean")],
+            partial: Some(Line::plain("half")),
+        });
+        state.apply(Event::Ticked {
+            at: at + Duration::from_secs(2),
+        });
+        let shown = state.view().running.expect("it still runs");
+        assert_eq!(shown.output.text(), "clean");
+        assert_eq!(shown.partial.expect("a line").text, "half");
+        assert_eq!(shown.elapsed, Duration::from_secs(2));
+
+        let effects = command_ended(
+            &mut state,
+            shell::Ending::Exited(Some(0)),
+            at + Duration::from_secs(3),
+        );
+        assert_eq!(effects, [Effect::StopClock]);
+        assert_eq!(state.view().running, None);
+        let [row] = &*state.rows() else {
+            panic!("one row");
+        };
+        assert_eq!((row.role, &*row.text), (Role::Command, "git status"));
+        let ran = row.ran.as_ref().expect("what came of it");
+        assert_eq!(ran.output.text(), "clean\nhalf");
+        assert_eq!(ran.took, Some(Duration::from_secs(3)));
+        // Nothing was asked, so there is nothing to ask again.
+        assert_eq!(state.view().retry(), None);
+    }
+
+    #[test]
+    fn a_mark_with_nothing_behind_it_does_nothing() {
+        let mut state = ChatState::new();
+        for text in ["!", " ! ", "!\n"] {
+            assert_eq!(submit(&mut state, text, Instant::now()).1, []);
+        }
+        assert_eq!(state.view(), ChatState::new().view());
+    }
+
+    #[test]
+    fn one_thing_runs_at_a_time() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        assert_eq!(submit(&mut state, "!ls", at).1, []);
+        finish(&mut state, &answer, answered("first"));
+
+        submit(&mut state, "!ls", at);
+        assert_eq!(submit(&mut state, "two", at).1, []);
+        assert_eq!(submit(&mut state, "!pwd", at).1, []);
+        assert_eq!(state.view().retry(), None);
+        assert_eq!(retry(&mut state, at).1, []);
+        command_ended(&mut state, shell::Ending::Exited(Some(0)), at);
+        assert_eq!(submit(&mut state, "two", at).1.len(), 2);
+    }
+
+    #[test]
+    fn a_command_is_stopped_once() {
+        let mut state = ChatState::new();
+        submit(&mut state, "!sleep 100", Instant::now());
+        let id = command_of(&state);
+        assert_eq!(
+            state.apply(Event::StopRequested),
+            [Effect::StopCommand { id }]
+        );
+        assert_eq!(state.apply(Event::StopRequested), []);
+        assert!(state.view().running.expect("it still runs").stopping);
+        command_ended(&mut state, shell::Ending::Stopped, Instant::now());
+        assert_eq!(state.apply(Event::StopRequested), []);
+    }
+
+    #[test]
+    fn what_another_command_says_is_not_this_ones() {
+        let mut state = ChatState::new();
+        submit(&mut state, "!ls", Instant::now());
+        let before = state.view();
+        assert_eq!(
+            state.apply(Event::CommandEnded {
+                id: EntryId::new(),
+                ending: shell::Ending::Stopped,
+                left_out: 0,
+                at: Instant::now(),
+            }),
+            []
+        );
+        state.apply(Event::CommandPrinted {
+            id: EntryId::new(),
+            lines: vec![Line::plain("no")],
+            partial: None,
+        });
+        assert_eq!(state.view(), before);
+    }
+
+    #[test]
+    fn a_question_before_a_command_is_asked_again_as_a_new_one() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        finish(&mut state, &answer, Outcome::Stopped);
+        assert_eq!(state.view().retry(), Some(Retry::TryAgain));
+        submit(&mut state, "!ls", at);
+        command_ended(&mut state, shell::Ending::Exited(Some(0)), at);
+        assert_eq!(state.view().retry(), Some(Retry::AskAgain));
+        let (again, effects) = retry(&mut state, at);
+        assert!(effects.contains(&Effect::StartTurn {
+            answer: again,
+            text: "one".to_owned(),
+            again: false,
+        }));
+    }
+
+    #[test]
+    fn a_question_that_is_read_back_is_never_run() {
+        // One an older version of the app saved, which sent it to the model.
+        let rows = [
+            Row::complete(Role::User, "!rm -r build"),
+            Row::complete(Role::Assistant, "Done."),
+        ];
+        let mut state = ChatState::restored(rows);
+        let (_, effects) = retry(&mut state, Instant::now());
+        assert!(matches!(effects[..], [Effect::StartTurn { .. }, _]));
+        assert_eq!(state.view().running, None);
+    }
+
+    #[test]
+    fn a_restored_command_is_neither_a_question_nor_an_answer() {
+        let ran = Ran {
+            output: Output::default(),
+            ending: None,
+            left_out: 0,
+            took: None,
+        };
+        let state = ChatState::restored([
+            Row::complete(Role::User, "one"),
+            Row::command(EntryId::new(), "ls", ran),
+            Row::complete(Role::Assistant, "hello"),
+        ]);
+        let roles: Vec<_> = state.rows().iter().map(|row| row.role).collect();
+        assert_eq!(
+            roles,
+            [Role::User, Role::Assistant, Role::Command, Role::Assistant]
+        );
+        assert_eq!(state.rows()[1].ending, Ending::Unanswered);
     }
 
     #[test]

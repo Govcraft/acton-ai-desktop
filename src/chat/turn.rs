@@ -53,6 +53,18 @@ pub struct Saving {
     pub sign_in: Option<ChatGpt>,
 }
 
+impl Saving {
+    /// The tokens of the sign-in as they are now. They are replaced as
+    /// they are renewed, so this is asked each time something is saved.
+    /// The list is compared against and dropped, never kept.
+    pub(super) async fn tokens(&self) -> Vec<String> {
+        match &self.sign_in {
+            Some(sign_in) => sign_in.tokens_to_scrub().await,
+            None => Vec::new(),
+        }
+    }
+}
+
 /// What stands where a token of the sign-in was.
 const REMOVED: &str = "[a sign-in token was removed here]";
 
@@ -63,7 +75,7 @@ const SHORTEST_TOKEN: usize = 8;
 
 /// `text` without any of `tokens` in it. `None` when there was none, which
 /// is nearly always.
-fn without(text: &str, tokens: &[String]) -> Option<String> {
+pub(super) fn without(text: &str, tokens: &[String]) -> Option<String> {
     let mut found = tokens
         .iter()
         .filter(|token| token.len() >= SHORTEST_TOKEN && text.contains(token.as_str()))
@@ -420,12 +432,7 @@ async fn report(
         return;
     };
     let again = before.standing.is_some();
-    // Read now and not once at the start: tokens are replaced as they are
-    // renewed. The list is compared against and dropped, never kept.
-    let tokens = match &saving.sign_in {
-        Some(sign_in) => sign_in.tokens_to_scrub().await,
-        None => Vec::new(),
-    };
+    let tokens = saving.tokens().await;
     let clean = |messages: Vec<Message>| -> Vec<Message> {
         messages
             .into_iter()
@@ -526,7 +533,7 @@ impl Guided {
     }
 
     /// Has the files looked at once more: the model may have changed one.
-    async fn look_again(&self) {
+    pub(super) async fn look_again(&self) {
         if let Some(by) = self.by.current() {
             by.send(instructions::Intent::Look).await;
         }

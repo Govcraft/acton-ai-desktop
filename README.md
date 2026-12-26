@@ -18,6 +18,8 @@ Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stop
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
+A message that starts with `!` is a command of your own, such as `!git status`. See "Your own commands" below.
+
 ### Which model answers
 
 The app reads the same kind of file as the `acton-ai` command and uses the first of these that exists:
@@ -302,6 +304,18 @@ A folder with a `SKILL.md` is one skill, and the other files in it are not read 
 - Where a `[tool_policy]` lists the tools that may run, the list needs `list_skills` and `activate_skill` too.
 - Where the model has no tools, it is given no skills.
 - A path that is not there keeps the model from starting, and the window says which one. A file that is not a skill is passed over.
+
+#### Your own commands
+
+Type `!` and a command to run it yourself, without leaving the chat: `!cargo test`. The output comes in as it is printed, in its own colors. The model reads the command and its output with your next message, so you can go on with "why does the second one fail?".
+
+- The command runs as you, in the folder the header names. It is not asked about and it is not in the sandbox: those hold back the model, and this is you. A line under the message box says so as soon as the `!` is typed.
+- Only what you type in the message box and send is looked at for a `!`. An answer, a tool's result, a saved chat or a question asked again never runs anything.
+- One thing goes on at a time: a command waits for no answer, and no answer for a command. `Esc` or **Stop** stops the command.
+- Every command starts in the same folder with a new shell. A `cd` on a line of its own changes nothing for the next command: write `!cd docs && ls`.
+- A long output shows its last 24 lines, and **Show all** the rest. The window keeps the last 2,000 lines. The model is given no more of it than a small part of its context, and the line under the command says how many lines it was not given.
+- A program that needs a whole terminal, such as an editor, is stopped, and the window says so.
+- The command and what the model was given of its output are saved with the chat. A command that still runs when you close the app is stopped and not saved.
 
 #### Instructions from AGENTS.md
 

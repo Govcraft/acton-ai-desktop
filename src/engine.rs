@@ -18,6 +18,7 @@ use acton_ai::launch::LaunchEvent;
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
+use acton_ai::shell::{Shell, ShellOptions};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
@@ -749,7 +750,7 @@ impl Engine {
             &mut runtime,
             &workspace,
             instructions,
-            folder,
+            folder.clone(),
             Arc::from(prompt.as_str()),
         )
         .await?;
@@ -780,6 +781,21 @@ impl Engine {
                 (name.to_owned(), model.to_owned())
             })
             .collect();
+        let rooms = providers
+            .keys()
+            .filter_map(|name| {
+                let window = ai.context_window_for(name)?;
+                Some((name.clone(), window.available_tokens()))
+            })
+            .collect();
+        // Runs what the person sends with a `!` in front, in the folder the
+        // tools work in. Where the model has no tools the person's own
+        // commands still run, in the folder the app was started in.
+        let options = match &folder {
+            Some(folder) => ShellOptions::new().dir(folder),
+            None => ShellOptions::new(),
+        };
+        let shell = Shell::start(&mut runtime, options).await;
         let answering = ai.default_provider_name();
         let start = session::Start {
             answers: Answers {
@@ -803,6 +819,8 @@ impl Engine {
             changes: tools.changes(),
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
             guided: steering.guided,
+            shell: Some(shell),
+            rooms: Arc::new(rooms),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -814,6 +832,7 @@ impl Engine {
                 .map(|(rows, _)| Arc::clone(rows))
                 .unwrap_or_default(),
             live: None,
+            running: None,
             answers: start.answers.clone(),
             caps,
             spend,

@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use acton_ai::shell::Color;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{App, FontWeight, Hsla, Pixels, SharedString, Styled, WindowAppearance, px, rgb};
 
@@ -129,6 +130,85 @@ impl Palette {
     pub fn wash(self, color: Hsla) -> Hsla {
         color.opacity(0.14)
     }
+
+    /// The color for text a command asked to have in `color`: the one of
+    /// the window's own that is nearest to it in kind. A program picks its
+    /// colors for a terminal's ground and not for this one, and every
+    /// color here can be read on every ground the window has.
+    #[must_use]
+    pub const fn terminal(self, color: Color) -> Hsla {
+        match kind(color) {
+            Kind::Plain => self.text,
+            Kind::Quiet => self.mute,
+            Kind::Red => self.bad,
+            Kind::Yellow => self.warn,
+            Kind::Green => self.ok,
+            Kind::Blue => self.ink,
+        }
+    }
+}
+
+/// What a terminal's color is, as far as the window tells them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Quiet,
+    Red,
+    Yellow,
+    Green,
+    Blue,
+}
+
+const fn kind(color: Color) -> Kind {
+    match color {
+        Color::Indexed(0 | 8) => Kind::Quiet,
+        Color::Indexed(1 | 9) => Kind::Red,
+        Color::Indexed(2 | 10) => Kind::Green,
+        Color::Indexed(3 | 11) => Kind::Yellow,
+        Color::Indexed(4..=6 | 12..=14) => Kind::Blue,
+        // The cube of six steps for each of red, green and blue.
+        Color::Indexed(index @ 16..=231) => {
+            let index = index - 16;
+            mixed(step(index / 36), step(index / 6 % 6), step(index % 6))
+        }
+        Color::Indexed(index @ 232..=255) => {
+            let grey = 8 + (index - 232) * 10;
+            mixed(grey, grey, grey)
+        }
+        Color::Rgb(red, green, blue) => mixed(red, green, blue),
+        // White, which is what a terminal's text is anyway.
+        _ => Kind::Plain,
+    }
+}
+
+/// How bright one step of the cube is.
+const fn step(place: u8) -> u8 {
+    if place == 0 { 0 } else { 55 + place * 40 }
+}
+
+/// The kind of a mixed color, by which of its parts lead.
+const fn mixed(red: u8, green: u8, blue: u8) -> Kind {
+    let brightest = largest(red, largest(green, blue));
+    let darkest = 255 - largest(255 - red, largest(255 - green, 255 - blue));
+    // Too little between the parts to call it a color.
+    if brightest - darkest < 40 {
+        return if brightest < 160 {
+            Kind::Quiet
+        } else {
+            Kind::Plain
+        };
+    }
+    let halfway = darkest + (brightest - darkest) / 2;
+    match (red > halfway, green > halfway, blue > halfway) {
+        (true, true, false) => Kind::Yellow,
+        (false, true, false) => Kind::Green,
+        (true, false, false) => Kind::Red,
+        _ => Kind::Blue,
+    }
+}
+
+const fn largest(one: u8, other: u8) -> u8 {
+    if one > other { one } else { other }
 }
 
 impl From<Swatch> for Palette {
@@ -352,8 +432,13 @@ pub fn install(cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The dark palette, for a test of something drawn with it.
+    pub(crate) fn dark() -> Palette {
+        DARK.into()
+    }
 
     /// WCAG relative luminance of an `0xRRGGBB` color.
     fn luminance(hex: u32) -> f64 {
@@ -414,6 +499,57 @@ mod tests {
     fn the_primary_button_can_be_read() {
         for swatch in [DARK, LIGHT] {
             assert!(contrast(swatch.onfill, swatch.fill) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn a_terminals_colors_become_the_windows_own() {
+        let kinds = |colors: &[Color]| colors.iter().map(|color| kind(*color)).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(&[
+                Color::Indexed(1),
+                Color::Indexed(10),
+                Color::Indexed(3),
+                Color::Indexed(6),
+                Color::Indexed(8),
+                Color::Indexed(15),
+            ]),
+            [
+                Kind::Red,
+                Kind::Green,
+                Kind::Yellow,
+                Kind::Blue,
+                Kind::Quiet,
+                Kind::Plain,
+            ]
+        );
+        // The same from the cube, the greys, and as a mixture.
+        assert_eq!(
+            kinds(&[
+                Color::Indexed(196),
+                Color::Indexed(46),
+                Color::Indexed(226),
+                Color::Indexed(21),
+                Color::Indexed(240),
+                Color::Indexed(255),
+                Color::Rgb(255, 165, 0),
+                Color::Rgb(200, 40, 40),
+            ]),
+            [
+                Kind::Red,
+                Kind::Green,
+                Kind::Yellow,
+                Kind::Blue,
+                Kind::Quiet,
+                Kind::Plain,
+                Kind::Yellow,
+                Kind::Red,
+            ]
+        );
+        for index in 0..=255 {
+            let palette = Palette::from(DARK);
+            let color = palette.terminal(Color::Indexed(index));
+            assert_ne!(color, palette.bg);
         }
     }
 

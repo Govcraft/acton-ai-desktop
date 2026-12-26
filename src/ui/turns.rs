@@ -6,7 +6,9 @@
 
 use acton_ai::types::ProposalId;
 
-use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, Step, ToolCall};
+use acton_ai::shell::MARK;
+
+use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall};
 
 /// The answer half of a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,15 +19,21 @@ pub enum Answer {
     Settled(Row),
     /// Nothing yet, and nothing on its way.
     Missing,
+    /// No answer: the turn is a command of the person's own, which runs
+    /// now.
+    Running(RunningView),
+    /// No answer: the turn is a command of the person's own, which is over.
+    Ran(Row),
 }
 
-/// One question and what came of it.
+/// One question and what came of it, or one command the person ran.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     /// Counted from 1, in the order asked.
     pub number: usize,
     /// What the person asked. An answer with no question before it, which a
-    /// restored conversation can start with, has none.
+    /// restored conversation can start with, has none, and neither has a
+    /// command.
     pub question: Option<Row>,
     /// What earlier tries at the question left, oldest first.
     pub earlier: Vec<Row>,
@@ -65,10 +73,20 @@ impl Turn {
         }
     }
 
-    /// Whether this turn's answer is arriving now.
+    /// Whether this turn's answer is arriving now, or its command runs.
     #[must_use]
     pub const fn is_live(&self) -> bool {
-        matches!(self.answer, Answer::Live(_))
+        matches!(self.answer, Answer::Live(_) | Answer::Running(_))
+    }
+
+    /// The command the person ran, if the turn is one.
+    #[must_use]
+    pub fn command(&self) -> Option<&str> {
+        match &self.answer {
+            Answer::Running(running) => Some(&running.command),
+            Answer::Ran(row) => Some(&row.text),
+            Answer::Live(_) | Answer::Settled(_) | Answer::Missing => None,
+        }
     }
 }
 
@@ -98,14 +116,19 @@ impl Turn {
                 live.step.label(),
                 super::format::clock(live.elapsed)
             )),
-            Answer::Settled(_) | Answer::Missing => None,
+            Answer::Running(running) => Some(format!(
+                "{} · {}",
+                running_label(running),
+                super::format::clock(running.elapsed)
+            )),
+            Answer::Settled(_) | Answer::Missing | Answer::Ran(_) => None,
         }
     }
 
     /// What decides how tall the turn is drawn: how its answer stands, how
     /// much text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
-    /// it offers another.
+    /// it offers another. Of a command, how much it printed.
     fn shape(&self) -> Shape<'_> {
         let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
         let (stands, text, calls, proposal) = match &self.answer {
@@ -117,10 +140,20 @@ impl Turn {
                 live.proposal.as_ref().map(|proposal| &proposal.id),
             ),
             Answer::Settled(row) => (2, row.text.len(), calls(&row.tools), None),
+            Answer::Running(running) => {
+                let printed = running.output.dropped + running.output.lines.len();
+                (3, printed, Vec::new(), None)
+            }
+            Answer::Ran(_) => (4, 0, Vec::new(), None),
+        };
+        let partial = match &self.answer {
+            Answer::Running(running) => running.partial.as_ref().map(|line| line.text.len()),
+            _ => None,
         };
         Shape {
             stands,
             text,
+            partial,
             calls,
             proposal,
             earlier: self.earlier.len(),
@@ -134,32 +167,56 @@ impl Turn {
 struct Shape<'a> {
     stands: u8,
     text: usize,
+    partial: Option<usize>,
     calls: Vec<u8>,
     proposal: Option<&'a ProposalId>,
     earlier: usize,
     offers: bool,
 }
 
-/// Why the last answer failed, if it did.
+/// What a chat is named after: its first question, or the first command of
+/// one in which nothing was asked.
+#[must_use]
+pub fn opening(turns: &[Turn]) -> Option<String> {
+    let asked = turns.iter().find_map(|turn| turn.question.as_ref());
+    asked.map(|row| row.text.to_string()).or_else(|| {
+        let command = turns.iter().find_map(Turn::command)?;
+        Some(format!("{MARK}{command}"))
+    })
+}
+
+/// What a command that has not ended is doing.
+#[must_use]
+pub const fn running_label(running: &RunningView) -> &'static str {
+    if running.stopping {
+        "Stopping your command"
+    } else {
+        "Running your command"
+    }
+}
+
+/// Why the last answer failed, if it did. A command says nothing about the
+/// model, so the answer before it still counts.
 ///
 /// A provider that refuses a request says so here, in its own words: an
 /// effort the model does not take, for one. The next answer that is not a
 /// failure clears it.
 #[must_use]
 pub fn last_failure(turns: &[Turn]) -> Option<&str> {
-    match &turns.last()?.answer {
+    let last = turns.iter().rfind(|turn| turn.command().is_none())?;
+    match &last.answer {
         Answer::Settled(Row {
             ending: Ending::Failed(why),
             ..
         }) => Some(why),
-        Answer::Settled(_) | Answer::Live(_) | Answer::Missing => None,
+        _ => None,
     }
 }
 
 /// What the status row says when nothing is running.
 #[must_use]
 pub fn idle_hint() -> String {
-    "Enter sends · Shift Enter for a new line".to_owned()
+    "Enter sends · Shift Enter for a new line · ! runs a command".to_owned()
 }
 
 /// How the list of turns changed between two published views, in the terms
@@ -204,7 +261,8 @@ impl Change {
 /// Groups the rows of a conversation into turns.
 ///
 /// An answer belongs to the question before it. A question that was tried
-/// more than once has several, and they are all in its turn.
+/// more than once has several, and they are all in its turn. A command the
+/// person ran is a turn of its own.
 #[must_use]
 pub fn turns(view: &ChatView) -> Vec<Turn> {
     let mut turns = view.settled.iter().fold(Vec::new(), |mut turns, row| {
@@ -215,6 +273,7 @@ pub fn turns(view: &ChatView) -> Vec<Turn> {
             (Role::Assistant, None) => {
                 turns.push(Turn::unasked(number, Answer::Settled(row.clone())));
             }
+            (Role::Command, _) => turns.push(Turn::unasked(number, Answer::Ran(row.clone()))),
         }
         turns
     });
@@ -224,6 +283,10 @@ pub fn turns(view: &ChatView) -> Vec<Turn> {
             Some(turn) => turn.answer(answer),
             None => turns.push(Turn::unasked(1, answer)),
         }
+    }
+    if let Some(running) = &view.running {
+        let number = turns.len() + 1;
+        turns.push(Turn::unasked(number, Answer::Running(running.clone())));
     }
     if let Some(last) = turns.last_mut() {
         last.retry = view.retry();
@@ -238,6 +301,7 @@ mod tests {
 
     use super::*;
     use crate::chat::EntryId;
+    use crate::own_command::{Line, Output};
 
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
@@ -256,8 +320,92 @@ mod tests {
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),
             }),
+            running: None,
             answers: crate::chat::state::Answers::default(),
         }
+    }
+
+    fn running(command: &str, printed: &[&str], partial: Option<&str>) -> RunningView {
+        RunningView {
+            id: EntryId::new(),
+            command: Arc::from(command),
+            output: Output::plain(printed.iter().copied()),
+            partial: partial.map(|text| Arc::new(Line::plain(text))),
+            elapsed: Duration::from_secs(3),
+            stopping: false,
+        }
+    }
+
+    #[test]
+    fn a_command_is_a_turn_of_its_own() {
+        let mut said = view(
+            &[
+                (Role::User, "one"),
+                (Role::Assistant, "first"),
+                (Role::Command, "ls"),
+            ],
+            None,
+        );
+        let ran = turns(&said);
+        assert_eq!(ran.len(), 2);
+        assert_eq!((ran[1].number, ran[1].command()), (2, Some("ls")));
+        assert!(!ran[1].is_live());
+        // The question before it can be asked again, from the last turn.
+        assert_eq!(ran[0].retry, None);
+        assert_eq!(ran[1].retry, Some(Retry::AskAgain));
+
+        said.running = Some(running("cargo test", &[], None));
+        let busy = turns(&said);
+        assert_eq!(busy.len(), 3);
+        assert!(busy[2].is_live());
+        assert_eq!(busy[2].retry, None);
+        assert_eq!(busy[2].status(), "Running your command · 0:03 · Esc stops");
+    }
+
+    #[test]
+    fn a_chat_is_named_after_its_first_question_or_else_its_first_command() {
+        let named = |rows: &[(Role, &str)]| opening(&turns(&view(rows, None)));
+        assert_eq!(named(&[]), None);
+        assert_eq!(
+            named(&[(Role::Command, "ls"), (Role::Command, "pwd")]).as_deref(),
+            Some("!ls")
+        );
+        assert_eq!(
+            named(&[(Role::Command, "ls"), (Role::User, "one")]).as_deref(),
+            Some("one")
+        );
+    }
+
+    #[test]
+    fn a_command_grows_as_it_prints() {
+        let mut said = view(&[], None);
+        let mut shown = |printed: &[&str], partial| {
+            said.running = Some(running("make", printed, partial));
+            turns(&said)
+        };
+        let quiet = shown(&[], None);
+        let writing = shown(&[], Some("compi"));
+        let wrote = shown(&["compiled"], None);
+        let resized = |resized| Change::Grew { added: 0, resized };
+        assert_eq!(Change::between(&quiet, &writing), resized(Some(0)));
+        assert_eq!(Change::between(&writing, &wrote), resized(Some(0)));
+        assert_eq!(Change::between(&wrote, &wrote), resized(None));
+    }
+
+    #[test]
+    fn a_command_does_not_hide_why_the_last_answer_failed() {
+        let refused = Row {
+            ending: Ending::Failed(Arc::from("no key")),
+            ..Row::complete(Role::Assistant, "")
+        };
+        let mut said = view(&[(Role::User, "one")], None);
+        said.settled = said
+            .settled
+            .iter()
+            .cloned()
+            .chain([refused, Row::complete(Role::Command, "ls")])
+            .collect();
+        assert_eq!(last_failure(&turns(&said)), Some("no key"));
     }
 
     fn question(turn: &Turn) -> Option<&str> {
