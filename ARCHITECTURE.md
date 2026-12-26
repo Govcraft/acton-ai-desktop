@@ -333,6 +333,34 @@ The parts, all in `library`:
 | Test support | Yes | `tests/streamed_turn.rs` and `tests/tool_approval.rs` run whole turns through the real engine and actors and read the result from the bridge, with no sleeps. `tests/chatgpt_sign_in.rs` runs the sign-in through the real account actor, the engine's real service and its stand-in for OpenAI. `tests/saved_chats.rs` runs the library against the engine's real store on a scratch file, alone and behind a real engine on the scripted model. |
 | IPC, network exports, replicated state, placement, Wasm | No | The app is one process on one machine. The session database belongs to `acton-ai`'s own store actor. |
 
+### A finding: where a task tracked from outside an actor runs
+
+The engine runs its actors on an `ActorHost`: acton workers that carry the application's Tokio context, so actor code can use Tokio's network, timers and blocking pool. A task takes the runtime of the thread that spawns it. `TaskTracker::spawn` uses `Handle::current()`, and for a thread that is not an acton worker that is acton's shared process-wide runtime, whose threads have no Tokio context.
+
+So the same call lands in two places:
+
+```rust
+// Inside a handler: the caller is one of the host's workers. The task
+// runs on the host, and Tokio is there.
+actor.handle().tracker().spawn(async {
+    tokio::task::spawn_blocking(work).await // fine
+});
+
+// From the wiring, which runs on a Tokio worker: the caller is no acton
+// worker. The task runs on acton's shared runtime.
+let (_host, mut runtime) = ActorHost::launch().await?;
+let root = runtime.new_supervisor::<Root>(SupervisionStrategy::OneForOne).start().await;
+root.tracker().spawn(async {
+    tokio::task::spawn_blocking(work).await
+    // panics: "there is no reactor running, must be called from the
+    // context of a Tokio 1.x runtime"
+});
+```
+
+The task is still tracked, and stopping the root still waits for it. Only its thread differs, and nothing says so until the task first needs Tokio.
+
+Two ways around it, and the saved chats use both. `TaskTracker::spawn_on(task, host.runtime().handle())` names the host, so the library's carrier runs beside its actors. And acton's own `runtime::task::spawn_blocking` has a pool of its own and works from either runtime, so taking a chat's lock can be awaited from that carrier and from an engine's start alike. The older carriers (`carry` in `account`, `carry_intents` in `engine`) are still spawned the plain way. They only use acton's channels and sends, which work on any runtime, and the engine keeps its host to itself.
+
 ## Where the model comes from
 
 `setup` finds the model before anything starts. It looks for the app's own file first and then for the `acton-ai` command's file in the person's configuration folder, and it only reads them. It does not read the `acton-ai.toml` that the command reads from the folder it is started in ("Whose setup counts" above says why). From the file it keeps the providers, the default provider, the rules for cutting a long history, the spend cap, the sandbox and the rules for the built-in tools, and reads how the file wants changes approved. It drops every other section: MCP servers and skills wait for their own place in the window, and saved sessions, audit records and telemetry belong to the command's own folders.

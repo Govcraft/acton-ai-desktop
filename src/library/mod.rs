@@ -310,7 +310,7 @@ async fn run(
     // With no store there is nothing to own: the reason is all there is
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
-        Ok(store) => start(store, keeps, &publish, &mut runtime, inlet)
+        Ok(store) => start(store, keeps, &publish, (&mut runtime, &host), inlet)
             .await
             .map_err(Arc::from),
         Err(why) => Err(why),
@@ -368,7 +368,7 @@ async fn start(
     store: ActorHandle,
     keeps: Keeps,
     publish: &watch::Sender<LibraryView>,
-    runtime: &mut ActorRuntime,
+    (runtime, host): (&mut ActorRuntime, &ActorHost),
     (inlet, locks): Inlet,
 ) -> Result<Started, String> {
     let parts = Parts {
@@ -394,13 +394,14 @@ async fn start(
         .await
         .map_err(|error| format!("the library did not start: {error}"))?;
 
-    // Tracked by the root, so it is part of the shutdown.
+    // Tracked by the root, so it is part of the shutdown. Put on the
+    // host's workers by name: this is called from a Tokio worker, and a
+    // plain `spawn` from there lands on acton's shared runtime instead.
     let (carried, all_carried) = oneshot::channel();
-    drop(
-        standing
-            .tracker()
-            .spawn(carry(inlet, locks, library.clone(), carried)),
-    );
+    drop(standing.tracker().spawn_on(
+        carry(inlet, locks, library.clone(), carried),
+        host.runtime().handle(),
+    ));
     Ok((library, store, all_carried))
 }
 
