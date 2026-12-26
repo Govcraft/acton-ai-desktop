@@ -432,6 +432,7 @@ mod tests {
                     approval: crate::chat::ApprovalId::new(),
                     waited: Duration::from_secs(2),
                     open: true,
+                    each_time: false,
                 },
                 Progress::Running,
             )]

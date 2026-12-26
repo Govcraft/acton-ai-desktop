@@ -1059,6 +1059,29 @@ impl ChatWindow {
             .child(self.tools_note(palette, cx))
     }
 
+    /// What keeps a command from a ChatGPT sign-in saved inside the
+    /// tools' folder, under the header for as long as the chat is open:
+    /// it is why a command cannot do something here, or why each one is
+    /// asked about.
+    fn safeguard_note(&self, palette: Palette) -> Option<Div> {
+        let lines = format::safeguard_lines(&self.tools);
+        if lines.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .flex_none()
+                .px(space::S7)
+                .py(space::S3)
+                .gap(space::S2)
+                .border_b_1()
+                .border_color(palette.line)
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .children(lines.into_iter().map(|line| div().child(line))),
+        )
+    }
+
     /// Where the model's tools work, or why it has none and how to give it
     /// some.
     fn tools_note(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -1298,6 +1321,7 @@ impl Render for ChatWindow {
                             .min_w_0()
                             .h_full()
                             .child(self.header(palette, cx))
+                            .children(self.safeguard_note(palette))
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
                             .children(self.leave_question(palette, cx))

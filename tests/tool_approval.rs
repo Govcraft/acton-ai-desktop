@@ -10,7 +10,7 @@
 //! The rule under test is that no answer means no. A file that must not be
 //! written is the witness in every case.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
@@ -23,7 +23,9 @@ use acton_ai_desktop::chat::{
 use acton_ai_desktop::engine::{self, Engine, Launch, Model, Opening, Shutdown, Source, ToolSetup};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{Candidate, Origin};
-use acton_ai_desktop::trust::{self, Changes, Confinement, NoFolder, Refusal, Sandbox, Tools};
+use acton_ai_desktop::trust::{
+    self, Changes, Confinement, NoFolder, Refusal, Safeguards, Sandbox, Tools,
+};
 use acton_reactive::prelude::*;
 use serde_json::json;
 
@@ -195,6 +197,7 @@ async fn the_engine_reports_the_folder_and_the_rule() -> anyhow::Result<()> {
             folder: folder.path().canonicalize()?,
             confinement: Confinement::None,
             changes: Changes::Ask,
+            safeguards: Safeguards::default(),
         }
     );
     engine.shutdown().await
@@ -413,6 +416,176 @@ async fn always_answers_for_that_tool_until_the_app_closes() -> anyhow::Result<(
     assert!(folder.path().join("third.txt").exists());
     assert_eq!(view.settled[3].tools[0].consent, Consent::AlwaysAllowed);
     engine.shutdown().await
+}
+
+/// The engine on the scripted model with its tools in `folder`, told that
+/// a ChatGPT sign-in is kept in `kept`. The sandbox is off, so nothing but
+/// the person keeps a command from a file.
+async fn launch_knowing(folder: &Path, kept: PathBuf) -> anyhow::Result<(Engine, Bridge)> {
+    Engine::launch(Launch {
+        kept: vec![kept],
+        ..Launch::new(
+            Model::Scripted(Pace::INSTANT),
+            ToolSetup::In {
+                folder: folder.canonicalize()?,
+                changes: Changes::Ask,
+                sandbox: Sandbox::Off,
+            },
+        )
+    })
+    .await
+}
+
+fn safeguards(engine: &Engine) -> Safeguards {
+    match engine.tools() {
+        Tools::On { safeguards, .. } => safeguards,
+        Tools::Off(why) => panic!("the model has no tools: {why:?}"),
+    }
+}
+
+/// Whether the one question that is up is put every time.
+fn asked_each_time(view: &ChatView) -> Vec<bool> {
+    view.live
+        .iter()
+        .flat_map(|live| live.tools.iter())
+        .filter_map(|tool| match &tool.consent {
+            Consent::Asking { each_time, .. } => Some(*each_time),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_command_is_asked_about_where_a_sign_in_is_kept_inside_the_folder()
+-> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let kept = folder.path().canonicalize()?.join("sign-in");
+    std::fs::create_dir_all(&kept)?;
+    std::fs::write(kept.join("token"), "not for a tool")?;
+    let (engine, mut bridge) = launch_knowing(folder.path(), kept.clone()).await?;
+
+    // The engine says so when it starts, and the window has its words.
+    let held = safeguards(&engine);
+    assert!(held.shell_each_time);
+    assert_eq!(held.notices.len(), 1, "{:?}", held.notices);
+    assert!(
+        held.notices[0].contains("every shell command will be asked about"),
+        "{:?}",
+        held.notices
+    );
+
+    // A command is asked about, and "always" is a yes to it alone.
+    ask(&bridge, "run touch first.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked_each_time(&bridge.feed.latest()), [true]);
+    reply(&bridge, &asked[0].1, Answer::Always);
+    let view = until(&mut bridge.feed, "the first turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+    assert!(folder.path().join("first.txt").exists());
+    assert_eq!(view.settled[1].tools[0].consent, Consent::Allowed);
+
+    // So the next one is asked about too.
+    ask(&bridge, "run touch second.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert!(!folder.path().join("second.txt").exists());
+    reply(&bridge, &asked[0].1, Answer::Yes);
+    until(&mut bridge.feed, "the second turn ended", |view| {
+        settled_turns(view, 2)
+    })
+    .await;
+    assert!(folder.path().join("second.txt").exists());
+
+    // Another tool keeps its "always".
+    ask(&bridge, "write a.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked_each_time(&bridge.feed.latest()), [false]);
+    reply(&bridge, &asked[0].1, Answer::Always);
+    until(&mut bridge.feed, "the third turn ended", |view| {
+        settled_turns(view, 3)
+    })
+    .await;
+    assert!(folder.path().join("a.txt").exists());
+
+    // And no tool writes into the sign-in, allowed or not: the engine
+    // refuses the folder itself.
+    ask(&bridge, "write sign-in/planted.txt");
+    let view = until(&mut bridge.feed, "the fourth turn ended", |view| {
+        settled_turns(view, 4)
+    })
+    .await;
+    let call = &view.settled[7].tools[0];
+    assert_eq!(call.consent, Consent::AlwaysAllowed);
+    assert!(refused(call), "{:?}", call.progress);
+    assert!(!kept.join("planted.txt").exists());
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_that_would_be_inside_the_folder_counts_before_it_is_made() -> anyhow::Result<()>
+{
+    let folder = tempfile::tempdir()?;
+    // Nobody has signed in: the folder is not there, and the engine finds
+    // nothing to say when it starts.
+    let kept = folder.path().canonicalize()?.join("sign-in");
+    let (engine, mut bridge) = launch_knowing(folder.path(), kept).await?;
+
+    let held = safeguards(&engine);
+    assert!(held.shell_each_time);
+    assert!(held.notices.is_empty(), "{:?}", held.notices);
+    ask(&bridge, "run touch ran.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked_each_time(&bridge.feed.latest()), [true]);
+    reply(&bridge, &asked[0].1, Answer::No);
+    until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_beside_the_folder_leaves_the_shell_its_always() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let kept = home.path().canonicalize()?.join("sign-in");
+    std::fs::create_dir_all(&kept)?;
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project)?;
+    let (engine, mut bridge) = launch_knowing(&project, kept).await?;
+
+    assert!(!safeguards(&engine).shell_each_time);
+    ask(&bridge, "run touch first.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked_each_time(&bridge.feed.latest()), [false]);
+    reply(&bridge, &asked[0].1, Answer::Always);
+    until(&mut bridge.feed, "the first turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+    // The next command runs without a question.
+    ask(&bridge, "run touch second.txt");
+    let view = until(&mut bridge.feed, "the second turn ended", |view| {
+        settled_turns(view, 2)
+    })
+    .await;
+    assert_eq!(view.settled[3].tools[0].consent, Consent::AlwaysAllowed);
+    assert!(project.join("second.txt").exists());
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_inside_a_sign_in_gets_no_tools() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let kept = home.path().canonicalize()?.join("sign-in");
+    std::fs::create_dir_all(kept.join("accounts"))?;
+
+    for folder in [kept.clone(), kept.join("accounts")] {
+        let (engine, _bridge) = launch_knowing(&folder, kept.clone()).await?;
+        assert_eq!(engine.tools(), Tools::Off(NoFolder::HoldsSignIn));
+        engine.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

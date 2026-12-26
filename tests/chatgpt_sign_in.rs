@@ -326,7 +326,7 @@ base_url = "http://127.0.0.1:9"
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
+async fn tools_around_the_sign_in_ask_about_every_command_and_none_work_inside_it() -> Outcome {
     let stand_in = StandIn::start(service::NAME).await;
     let mut rig = Rig::at(&stand_in)?;
     rig.sign_in().await?;
@@ -336,30 +336,52 @@ async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
     assert!(home.join("chatgpt").join("accounts").is_dir());
     let project = home.join("project");
     std::fs::create_dir_all(&project)?;
+    // The sandbox is off in every setup here: it runs each call in a copy
+    // of the program that started it, and a test program cannot be one.
+    // So nothing but the person keeps a command from a file.
+    let unsandboxed = format!("{LOCAL}\n[sandbox]\nenabled = false\n");
+    let asked_each_time = |tools: &Tools| match tools {
+        Tools::On {
+            folder, safeguards, ..
+        } => Some((folder.clone(), safeguards.shell_each_time)),
+        Tools::Off(_) => None,
+    };
 
     // A model that is not on the plan, so the engine is given no sign-in
-    // service and has nothing to check the folder against itself.
-    for folder in [home.clone(), home.join("chatgpt")] {
-        let opened = engine::open_signed(
-            Some(setup_file(&project, LOCAL)?),
-            &Choice::Setup.into(),
-            Some(&rig.account.plan),
-            Ok(folder),
-            None,
-        )
-        .await
-        .map_err(|problem| format!("{problem:?}"))?;
-        assert_eq!(opened.tools, Tools::Off(NoFolder::HoldsSignIn));
-        opened.engine.shutdown().await?;
-    }
-
-    // A model of the plan is held to the same rule by the app, before the
-    // engine's own check.
+    // service: the app names the sign-in's folder to it. Around the
+    // sign-in the tools work, and every command is asked about.
     let opened = engine::open_signed(
-        None,
-        &plan("gpt-stand-in").into(),
+        Some(setup_file(&project, &unsandboxed)?),
+        &Choice::Setup.into(),
         Some(&rig.account.plan),
-        Ok(home),
+        Ok(home.clone()),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert_eq!(
+        asked_each_time(&opened.tools),
+        Some((home.clone(), true)),
+        "{:?}",
+        opened.tools
+    );
+    assert!(
+        opened
+            .tools
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("every shell command will be asked about")),
+        "{:?}",
+        opened.tools
+    );
+    opened.engine.shutdown().await?;
+
+    // In the sign-in's own folder there are none.
+    let opened = engine::open_signed(
+        Some(setup_file(&project, &unsandboxed)?),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Ok(home.join("chatgpt")),
         None,
     )
     .await
@@ -367,10 +389,42 @@ async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
     assert_eq!(opened.tools, Tools::Off(NoFolder::HoldsSignIn));
     opened.engine.shutdown().await?;
 
-    // Beside the sign-in the tools are on. The sandbox is off for this
-    // one: it runs each call in a copy of the program that started it, and
-    // a test program cannot be one.
-    let unsandboxed = format!("{LOCAL}\n[sandbox]\nenabled = false\n");
+    // Nor around it, when the setup lists tools that run without a
+    // question: nobody would read a command before it runs.
+    let listed = format!("{unsandboxed}\n[tool_policy]\nallow = [\"bash\"]\n");
+    let opened = engine::open_signed(
+        Some(setup_file(&project, &listed)?),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Ok(home.clone()),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert_eq!(opened.tools, Tools::Off(NoFolder::SignInUnasked));
+    opened.engine.shutdown().await?;
+
+    // A model of the plan is held to the same rule: the engine knows the
+    // sign-in it was given, and says the same.
+    let opened = engine::open_signed(
+        Some(setup_file(&project, &unsandboxed)?),
+        &plan("gpt-stand-in").into(),
+        Some(&rig.account.plan),
+        Ok(home.clone()),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert_eq!(opened.using.model, "gpt-stand-in");
+    assert_eq!(
+        asked_each_time(&opened.tools),
+        Some((home, true)),
+        "{:?}",
+        opened.tools
+    );
+    opened.engine.shutdown().await?;
+
+    // Beside the sign-in the tools are on, and the shell is as anywhere.
     let opened = engine::open_signed(
         Some(setup_file(&project, &unsandboxed)?),
         &Choice::Setup.into(),
@@ -380,11 +434,13 @@ async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
-    assert!(
-        matches!(&opened.tools, Tools::On { folder, .. } if *folder == project),
+    assert_eq!(
+        asked_each_time(&opened.tools),
+        Some((project, false)),
         "{:?}",
         opened.tools
     );
+    assert!(opened.tools.notices().is_empty(), "{:?}", opened.tools);
     opened.engine.shutdown().await?;
     rig.closing.close().await;
     Ok(())

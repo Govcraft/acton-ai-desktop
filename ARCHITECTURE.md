@@ -167,7 +167,7 @@ This is the reply path acton-reactive already has, used across two messages inst
 
 **An answer names its question.** The window sends back the approval id it was shown. An id the session does not know (a click that arrived after the question was gone) changes nothing, so a late yes can never approve the next call. Several calls can wait at once and each has its own id. The engine asks for the calls of one round one after another, so on screen there is usually one question at a time.
 
-**"Always allow this tool"** lasts as long as the session's state: until the app closes or the session is started again. It is not written anywhere.
+**"Always allow this tool"** lasts as long as the session's state: until the app closes or the session is started again. It is not written anywhere. A tool the person is asked about every time has none: see "What the model can read".
 
 **The refusal the model reads** is written in `trust::refusal_text`: the tool did not run, why, and not to try again. It never claims the person said something they did not.
 
@@ -252,7 +252,15 @@ The parts:
 
 **The end of a session is a broadcast.** The engine's service broadcasts `SessionEnded` on the broker of the runtime it was started on, which is the sign-in's own. The account actor subscribes in `after_start`.
 
-**What the model can read.** A tool reads files in its folder without a question, and the tokens of a sign-in are files. So `trust::apart_from` takes the tools away from any folder that contains a sign-in folder or lies inside one, with links followed on both sides and whether or not the sign-in folder exists yet. `Engine::launch` applies it to every engine, whatever model answers, against the three places a sign-in is kept on a machine (the app's, the app's for a stand-in, and the `acton-ai` command's), and `engine::open_signed` adds the folder this run's sign-in really uses. The engine has a check of its own, but only when it is handed the sign-in service, which happens only for a plan model. The app's check does not depend on that. Without tools the app names an empty folder of its own as the workspace, because an engine that is told none goes by the folder the app was started in.
+**What the model can read.** A tool reads files in its folder without a question, and the tokens of a sign-in are files. Three things keep a tool from them, and the app uses the engine's for the first two.
+
+- *The engine keeps its tools out of the folder.* `Engine::launch` names every folder a sign-in is kept in to every engine with `keep_tools_out_of`, whatever model answers: the three places on a machine (the app's, the app's for a stand-in, and the `acton-ai` command's), and the folder this run's sign-in really uses, which `engine::open_signed` adds. The file tools then refuse the folder by where a path really leads, and the sandbox gives a command everything around it and not the folder itself.
+- *Where the sandbox does not hold, the person reads every command.* The app gives the engine its word that a shell command always waits for the person (`shell_asked_each_time`), which is true wherever the window decides. When a sign-in is inside the tools' folder and the engine cannot prove that its sandbox keeps a command out, it relies on that word and says so (`shell_needs_asking`). The session is then started with the shell among the tools it asks about every time, and its state takes no "always" for one of those: the question says so, the window draws no "Always allow this tool" under it, and an "always" that arrives anyway is a yes to that one call. What the engine said when it started (`LaunchEvent::Safeguard`, heard through a channel and read once the engine has started) stays under the header in its own words.
+- *Where neither would, there are no tools.* `trust::apart_from` takes them away from a folder that is a sign-in's or lies inside one, and from a folder around a sign-in when the setup lists tools that run without a question, since nobody would read a command before it runs. The engine would refuse to start there. The app says why in the header and starts without tools.
+
+The engine decides once, when it starts, from the sign-ins that exist then. A person can sign in later, while the same engine runs. So `trust::shell_each_time` also asks about every command when a sign-in would be inside the folder and the system does not itself keep commands in. Where it does, a command started after the sign-in was made is kept out of it, because the sandbox works that out for each command.
+
+Links are followed on both sides throughout. Without tools the app names an empty folder of its own as the workspace, because an engine that is told none goes by the folder the app was started in.
 
 **A stand-in is kept apart.** A run with the stand-in variable set keeps its sign-in in `chatgpt-stand-in` and its choice of model in `answering-stand-in.json`. A made-up account can then never replace the person's real one as the active account, and a stand-in's model can never become the model their next real start answers with.
 

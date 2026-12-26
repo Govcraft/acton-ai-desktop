@@ -104,6 +104,51 @@ pub fn place(tools: &Tools, home: Option<&Path>) -> String {
     }
 }
 
+/// What the window says about a sign-in inside the tools' folder, a line
+/// each: the engine's own words from its start, as given. Where the
+/// engine had nothing to say and every command is asked about all the
+/// same, the app says why.
+#[must_use]
+pub fn safeguard_lines(tools: &Tools) -> Vec<String> {
+    let said: Vec<String> = tools
+        .notices()
+        .iter()
+        .map(|notice| notice.to_string())
+        .collect();
+    if said.is_empty() && tools.shell_each_time() {
+        vec![EACH_TIME.to_owned()]
+    } else {
+        said
+    }
+}
+
+/// Why every command is asked about, when the engine did not say.
+const EACH_TIME: &str = "ChatGPT sign-ins are kept inside this folder and the sandbox does not \
+                         keep commands out of them here, so every shell command will be asked \
+                         about.";
+
+/// What stands under the answers to a question about a call.
+///
+/// `readable` says whether all of the call can be shown, and `each_time`
+/// whether the person is asked about every call of the tool.
+#[must_use]
+pub const fn answers_note(readable: bool, each_time: bool) -> &'static str {
+    match (readable, each_time) {
+        (false, _) => {
+            "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
+             the model for something shorter."
+        }
+        (true, false) => {
+            "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until the \
+             app closes."
+        }
+        (true, true) => {
+            "Nothing runs until you answer. Esc stops the turn. Every command is asked about \
+             here, because ChatGPT sign-ins are kept inside this folder."
+        }
+    }
+}
+
 /// The end of a long id, enough to tell two apart: `…9edd1r`.
 #[must_use]
 pub fn id_tail(id: &str) -> String {
@@ -848,11 +893,56 @@ mod tests {
     }
 
     #[test]
+    fn what_keeps_a_command_from_a_sign_in_is_said_in_the_engines_words() {
+        use crate::trust::{Changes, Confinement, NoFolder, Safeguards};
+
+        let tools = |shell_each_time, notices: &[&str]| Tools::On {
+            folder: PathBuf::from("/home/dana"),
+            confinement: Confinement::None,
+            changes: Changes::Ask,
+            safeguards: Safeguards {
+                shell_each_time,
+                notices: notices.iter().map(|notice| Arc::from(*notice)).collect(),
+            },
+        };
+
+        // Nothing to say in a folder with no sign-in in it.
+        assert!(safeguard_lines(&tools(false, &[])).is_empty());
+        assert!(safeguard_lines(&Tools::Off(NoFolder::Home)).is_empty());
+        // The engine's words, as given.
+        assert_eq!(
+            safeguard_lines(&tools(true, &["Every shell command will be asked about."])),
+            ["Every shell command will be asked about."]
+        );
+        assert_eq!(
+            safeguard_lines(&tools(false, &["Commands cannot list this folder."])),
+            ["Commands cannot list this folder."]
+        );
+        // The engine found no sign-in when it started, and the app asks
+        // all the same: it says why itself.
+        let own = safeguard_lines(&tools(true, &[]));
+        assert_eq!(own.len(), 1);
+        assert!(own[0].contains("every shell command will be asked about"));
+    }
+
+    #[test]
+    fn the_note_under_a_question_says_what_always_means_or_why_it_is_not_there() {
+        assert!(answers_note(true, false).contains("\"Always\" lasts until"));
+        let each_time = answers_note(true, true);
+        assert!(!each_time.contains("Always"));
+        assert!(each_time.contains("Every command is asked about"));
+        // A call that cannot be read is not allowed, either way.
+        assert_eq!(answers_note(false, false), answers_note(false, true));
+        assert!(answers_note(false, true).contains("cannot be allowed"));
+    }
+
+    #[test]
     fn a_chat_started_in_another_folder_says_where_the_tools_work_now() {
         let tools = |folder: &str| Tools::On {
             folder: PathBuf::from(folder),
             confinement: crate::trust::Confinement::Kernel,
             changes: crate::trust::Changes::Ask,
+            safeguards: crate::trust::Safeguards::default(),
         };
         let home = Path::new("/home/dana");
         let here = tools("/home/dana/code/acton-ai");

@@ -412,18 +412,34 @@ fn details(
     (details, showing)
 }
 
-/// The three answers, and what they mean.
+/// A question about a call, as it stands.
+#[derive(Clone, Copy)]
+struct Question<'a> {
+    /// Its own name, which its answer carries.
+    approval: &'a ApprovalId,
+    /// Whether an answer is taken yet.
+    open: bool,
+    /// Whether the person is asked about every call of the tool.
+    each_time: bool,
+}
+
+/// The answers, and what they mean: once, always, or no. A tool the
+/// person is asked about every time has no "always".
 ///
 /// `readable` says whether all of the call can be shown. One that cannot be
 /// read in full cannot be allowed: only "Deny" answers it.
 fn answers(
-    approval: &ApprovalId,
+    question: Question<'_>,
     tool: &ToolCall,
-    open: bool,
     readable: bool,
     tooling: &Tooling,
     palette: Palette,
 ) -> Div {
+    let Question {
+        approval,
+        open,
+        each_time,
+    } = question;
     let name = shown::name(&tool.name);
     let button = |id: &str, text: String, answer: Answer| {
         let window = tooling.window.clone();
@@ -466,27 +482,21 @@ fn answers(
             h_flex()
                 .gap(space::S3)
                 .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
-                .child(
+                .children((!each_time).then(|| {
                     button(
                         "always",
                         "Always allow this tool".to_owned(),
                         Answer::Always,
                     )
-                    .outline(),
-                )
+                    .outline()
+                }))
                 .child(button("no", "Deny".to_owned(), Answer::No).ghost()),
         )
         .child(
             div()
                 .typeset(Type::SMALL)
                 .text_color(palette.mute)
-                .child(if readable {
-                    "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until \
-                     the app closes."
-                } else {
-                    "It cannot be allowed here, because you cannot read all of it. Deny it, \
-                     and ask the model for something shorter."
-                }),
+                .child(format::answers_note(readable, each_time)),
         )
 }
 
@@ -502,9 +512,16 @@ pub fn call(
     let key = key(answer, index);
     let standing = standing(tool);
     let asking = match &tool.consent {
-        Consent::Asking { approval, open, .. } if standing == Standing::Asking => {
-            Some((approval, *open))
-        }
+        Consent::Asking {
+            approval,
+            open,
+            each_time,
+            ..
+        } if standing == Standing::Asking => Some(Question {
+            approval,
+            open: *open,
+            each_time: *each_time,
+        }),
         _ => None,
     };
     let opened = asking.is_some() || tooling.opened.contains(&key);
@@ -586,28 +603,25 @@ pub fn call(
             })
     };
 
-    let body =
-        opened.then(|| {
-            let border = if asking.is_some() {
-                palette.warn
-            } else {
-                palette.line
-            };
-            let (details, showing) = details(&key, tool, turn, tooling, palette);
-            let readable = !matches!(showing, Showing::TooLong(_));
-            v_flex()
-                .ml(size::INDENT)
-                .mt(space::S3)
-                .p(space::S4)
-                .gap(space::S4)
-                .rounded(size::RADIUS)
-                .border_1()
-                .border_color(border)
-                .child(details)
-                .children(asking.map(|(approval, open)| {
-                    answers(approval, tool, open, readable, tooling, palette)
-                }))
-        });
+    let body = opened.then(|| {
+        let border = if asking.is_some() {
+            palette.warn
+        } else {
+            palette.line
+        };
+        let (details, showing) = details(&key, tool, turn, tooling, palette);
+        let readable = !matches!(showing, Showing::TooLong(_));
+        v_flex()
+            .ml(size::INDENT)
+            .mt(space::S3)
+            .p(space::S4)
+            .gap(space::S4)
+            .rounded(size::RADIUS)
+            .border_1()
+            .border_color(border)
+            .child(details)
+            .children(asking.map(|question| answers(question, tool, readable, tooling, palette)))
+    });
 
     v_flex()
         .w_full()
@@ -650,6 +664,7 @@ mod tests {
             approval: ApprovalId::new(),
             waited: Duration::ZERO,
             open: false,
+            each_time: false,
         }
     }
 

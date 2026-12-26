@@ -72,7 +72,10 @@ A few things to know:
 - The app signs in under its own name, "Acton AI Desktop", and keeps its sign-in in `acton-ai-desktop/chatgpt` in your configuration folder, in files only you can read. Signing in here does not sign the `acton-ai` command in, or out.
 - Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change.
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
-- No model gets tools in a folder that a ChatGPT sign-in is kept in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder, the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder) and every folder above or inside them, so your home folder and your configuration folder cannot be the tools' folder. The header then says "tools off: ChatGPT sign-ins are kept in this folder", and "Choose a folder" picks another.
+- No tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder).
+  - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.
+  - In a sign-in's own folder, or inside it, the model gets no tools. The header says "tools off: ChatGPT sign-ins are kept in this folder", and "Choose a folder" picks another.
+  - A setup that lists tools to run without a question gets no tools in a folder with a sign-in inside it, because nobody would read a command before it runs.
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
 - The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
 
@@ -126,13 +129,13 @@ The folder is the one the app was started in. Name another like this:
 cargo run -- --workspace ~/some/project
 ```
 
-Started in your home folder or in `/`, or given a folder that a ChatGPT sign-in is kept in, the model gets no tools. The header says so and has a "Choose a folder" button, which starts a new chat with tools in the folder you pick.
+Started in your home folder or in `/`, the model gets no tools: a launcher starts the app there, and that is not you choosing the folder. The header says so and has a "Choose a folder" button, which starts a new chat with tools in the folder you pick. A folder you name yourself is used, your home folder too. See "Sign in with ChatGPT" for what then keeps a tool from a saved sign-in.
 
 Each call is one line in the answer: the tool, what it was given, and how it went. Click the line to open the full arguments and result, and again to close it.
 
 ![A turn in which the model listed a folder, read a file and now wants to edit it. The edit waits in a card that shows the file, the lines it adds, the folder it runs in, what the sandbox keeps in, and three buttons: Allow once, Always allow this tool, and Deny.](docs/screenshots/approval.png)
 
-Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny".
+Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny". Where every command is asked about, a command's question has only the first and the last.
 
 - A file edit is shown as the lines that go and the lines that come. A file write is shown as every line it writes, under a notice that it replaces the whole file.
 - A long command or change shows its start and its end and says how much is between them. "Show all" shows the rest. A call of more than 200,000 bytes cannot be shown in full, so it cannot be allowed: only "Deny" answers it.

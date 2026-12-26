@@ -12,6 +12,7 @@ use std::time::Duration;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::conversation::Conversation;
+use acton_ai::launch::LaunchEvent;
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
@@ -29,7 +30,9 @@ use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
-use crate::trust::{self, Changes, Confinement, Folder, NoFolder, Sandbox, Tools};
+use crate::trust::{
+    self, Changes, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
+};
 
 /// What the model is told about where its answers appear.
 const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
@@ -74,6 +77,8 @@ pub struct Engine {
     changes: Option<Changes>,
     /// Why the model has no tools, when it has none.
     no_tools: Option<NoFolder>,
+    /// What keeps a command from a sign-in saved inside the tools' folder.
+    safeguards: Safeguards,
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
@@ -145,8 +150,9 @@ impl ToolSetup {
         }
     }
 
-    /// The same tools, unless their folder would let them read a saved
-    /// sign-in in one of `kept`: then none, with that reason.
+    /// The same tools, unless nothing would keep them from a sign-in
+    /// saved in one of `kept`: then none, with that reason. See
+    /// [`trust::apart_from`].
     #[must_use]
     pub fn kept_from(self, kept: &[PathBuf]) -> Self {
         match self {
@@ -154,8 +160,20 @@ impl ToolSetup {
                 folder,
                 changes,
                 sandbox,
-            } => Self::of(trust::apart_from(Ok(folder), kept), changes, sandbox),
+            } => Self::of(
+                trust::apart_from(Ok(folder), kept, changes),
+                changes,
+                sandbox,
+            ),
             off @ Self::Off(_) => off,
+        }
+    }
+
+    /// How the tools' folder lies to the sign-ins saved in `kept`.
+    fn reach(&self, kept: &[PathBuf]) -> Reach {
+        match self {
+            Self::In { folder, .. } => trust::reach(folder, kept),
+            Self::Off(_) => Reach::Apart,
         }
     }
 }
@@ -199,6 +217,10 @@ pub struct Launch {
     pub effort: Effort,
     /// The chat to go on with, if this engine takes one over.
     pub carried: Option<Carried>,
+    /// Folders a ChatGPT sign-in is kept in besides the ones every run
+    /// of the app knows of: the folder of the sign-in this run was given.
+    /// No tool reads any of them.
+    pub kept: Vec<PathBuf>,
 }
 
 impl Launch {
@@ -211,8 +233,36 @@ impl Launch {
             answer_with: None,
             effort: None,
             carried: None,
+            kept: Vec::new(),
         }
     }
+}
+
+/// Takes what the engine says while it starts.
+///
+/// What it says about a sign-in inside the tools' folder goes to the
+/// window, through `said`. The rest is written to the log, as the engine
+/// writes it when nobody listens.
+fn hearing(
+    builder: ActonAIBuilder,
+    said: runtime::mpsc::UnboundedSender<Arc<str>>,
+) -> ActonAIBuilder {
+    builder.launch_reporter(move |event| match event {
+        LaunchEvent::Safeguard { text } => {
+            tracing::warn!("{text}");
+            // The engine that started is the only one that reads these.
+            // One that did not start has nobody to tell.
+            let _ = said.send(Arc::from(text));
+        }
+        LaunchEvent::Waiting {
+            provider,
+            model,
+            text,
+        } => tracing::warn!(provider, model, "{text}"),
+        LaunchEvent::Notice { provider, text } => tracing::warn!(provider, "{text}"),
+        LaunchEvent::McpNotice { server, text } => tracing::info!(server, "{text}"),
+        other => tracing::warn!(?other, "the engine said something while it started"),
+    })
 }
 
 impl From<Model> for Launch {
@@ -311,6 +361,11 @@ fn with_tools(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Op
     if *changes == Changes::AsListed {
         return (builder, None);
     }
+    // Every command waits for the person here, or is refused. The engine
+    // is told so: where nothing else keeps a command from a sign-in saved
+    // inside the folder, it relies on that and says so when it has
+    // started, and the session then takes no "always" for the shell.
+    let builder = builder.shell_asked_each_time(true);
     let gate = Gate::new(*changes);
     let asked = gate.clone();
     let builder = builder.on_tool_approval(move |invocation| {
@@ -337,10 +392,18 @@ impl Engine {
             answer_with,
             effort,
             carried,
+            kept,
         } = launch.into();
-        // No engine's tools work where a ChatGPT sign-in is saved, whatever
-        // model answers: its tokens are files a tool could read.
-        let tools = tools.kept_from(&crate::account::service::sign_ins_here());
+        // No engine's tools read a saved ChatGPT sign-in, whatever model
+        // answers: its tokens are files. The engine keeps its tools out of
+        // every folder one can be in, and the tools are taken away where
+        // that is not enough.
+        let kept: Vec<PathBuf> = crate::account::service::sign_ins_here()
+            .into_iter()
+            .chain(kept)
+            .collect();
+        let tools = tools.kept_from(&kept);
+        let reach = tools.reach(&kept);
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
@@ -359,7 +422,26 @@ impl Engine {
         };
         let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
         let (builder, gate) = with_tools(builder, &tools);
-        let ai = builder.launch().await.context("the engine did not start")?;
+        let builder = kept
+            .iter()
+            .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
+        let (said, mut heard) = runtime::mpsc::unbounded_channel();
+        let ai = hearing(builder, said)
+            .launch()
+            .await
+            .context("the engine did not start")?;
+        let safeguards = Safeguards {
+            shell_each_time: trust::shell_each_time(
+                ai.shell_needs_asking(),
+                reach,
+                Confinement::in_force(
+                    ai.sandbox_config().map(|sandbox| sandbox.hardening),
+                    trust::system_confines(),
+                ),
+            ),
+            // The engine has started, so it has said all it will.
+            notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
+        };
 
         let Carried {
             messages,
@@ -401,6 +483,11 @@ impl Engine {
             carried,
             saving,
             places: Arc::new(models::places(offers, &ai.providers())),
+            each_time: if safeguards.shell_each_time {
+                Arc::from([Arc::from(trust::SHELL)])
+            } else {
+                Arc::default()
+            },
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -464,6 +551,7 @@ impl Engine {
                 gate,
                 changes,
                 no_tools,
+                safeguards,
                 saved,
             },
             bridge,
@@ -490,6 +578,7 @@ impl Engine {
                     trust::system_confines(),
                 ),
                 changes,
+                safeguards: self.safeguards.clone(),
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
             _ => Tools::Off(NoFolder::Unusable(
@@ -692,7 +781,13 @@ pub async fn open_signed(
         .map(Path::to_path_buf)
         .into_iter()
         .collect();
-    let tools = ToolSetup::of(trust::apart_from(folder, &kept), changes, sandbox);
+    // Decided here as the engine's start decides it, because a model of
+    // the plan that has no tools is given an empty folder of its own.
+    let everywhere: Vec<PathBuf> = crate::account::service::sign_ins_here()
+        .into_iter()
+        .chain(kept.iter().cloned())
+        .collect();
+    let tools = ToolSetup::of(folder, changes, sandbox).kept_from(&everywhere);
     let answering = setup::answering(&config, &picked.choice);
     let file = source.map(|source| source.file);
     let offers = models::of_setup(&config);
@@ -770,6 +865,7 @@ pub async fn open_signed(
         answer_with: answering,
         effort: picked.effort,
         carried,
+        kept,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
