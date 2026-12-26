@@ -91,6 +91,48 @@ pub fn place_here(scripted: bool) -> Place {
     )
 }
 
+/// How many copies of one version's chats can stand beside the file.
+const MOST_COPIES: u32 = 100;
+
+/// The name of the copy that is taken of the chats before a newer engine
+/// changes how they are kept: beside the file, named after the version of
+/// the layout they were found in. `attempt` counts from 1, for when a copy
+/// from an earlier try is already there.
+#[must_use]
+pub fn copy_name(file: &Path, found: u32, attempt: u32) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .map_or_else(|| "chats".into(), |stem| stem.to_string_lossy());
+    let again = if attempt > 1 {
+        format!(".{attempt}")
+    } else {
+        String::new()
+    };
+    file.with_file_name(format!("{stem}.before-upgrade-from-{found}{again}.db"))
+}
+
+/// Makes the empty file a copy of the chats goes into, for its owner
+/// alone, and says where it is. A copy that is already there is never
+/// written over: the next free name is taken.
+///
+/// # Errors
+///
+/// When the file cannot be made, or every name is taken.
+pub fn new_copy(file: &Path, found: u32) -> io::Result<PathBuf> {
+    for attempt in 1..=MOST_COPIES {
+        let copy = copy_name(file, found, attempt);
+        match owner::new_file(&copy) {
+            Ok(_) => return Ok(copy),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "there are too many copies of the chats beside their file already",
+    ))
+}
+
 /// Makes the file and its folder, for their owner alone.
 ///
 /// The store would make the file itself, readable by whoever the system
@@ -205,5 +247,36 @@ mod tests {
         prepare(&file).expect("the file is closed again");
         assert_eq!(mode(&file), 0o600);
         assert_eq!(std::fs::read(&file).expect("read"), b"kept");
+    }
+
+    #[test]
+    fn a_copy_stands_beside_the_file_and_says_which_version_it_is_of() {
+        let file = Path::new("/home/dana/.local/share/acton-ai-desktop/chats.db");
+        assert_eq!(
+            copy_name(file, 9, 1),
+            Path::new("/home/dana/.local/share/acton-ai-desktop/chats.before-upgrade-from-9.db")
+        );
+        // A second copy of the same version does not take the first one's
+        // name.
+        assert_eq!(
+            copy_name(file, 9, 2),
+            Path::new("/home/dana/.local/share/acton-ai-desktop/chats.before-upgrade-from-9.2.db")
+        );
+        assert_eq!(
+            copy_name(Path::new("/tmp/trial/chats-stand-in.db"), 6, 1),
+            Path::new("/tmp/trial/chats-stand-in.before-upgrade-from-6.db")
+        );
+    }
+
+    #[test]
+    fn a_copy_that_is_there_is_never_written_over() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("chats.db");
+        let first = new_copy(&file, 9)?;
+        let second = new_copy(&file, 9)?;
+        assert_eq!(first, copy_name(&file, 9, 1));
+        assert_eq!(second, copy_name(&file, 9, 2));
+        assert!(first.is_file() && second.is_file());
+        Ok(())
     }
 }

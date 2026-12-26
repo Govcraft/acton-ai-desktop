@@ -9,15 +9,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use acton_ai::memory::{
-    ListSessions, OperationCompleted, SessionCreated, SessionList, SessionTurnSaved,
-};
+use acton_ai::memory::{OperationCompleted, SessionCreated, SessionSummaryList, SessionTurnSaved};
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 
 use super::hold::Hold;
 use super::id::ChatId;
-use super::state::{Effect, Event, Keeps, LibraryState, LibraryView, Turn};
+use super::state::{Effect, Event, Keeps, LibraryState, LibraryView, Notice, Turn};
 use super::store;
 
 /// What the person does about the saved chats.
@@ -25,6 +23,13 @@ use super::store;
 pub enum LibraryIntent {
     /// Delete this chat. The window has asked whether they are sure.
     Delete(ChatId),
+    /// Give this chat a title, or take its title away with `None`.
+    Rename {
+        /// The chat.
+        chat: ChatId,
+        /// The title.
+        title: Option<Arc<str>>,
+    },
     /// Read the list again.
     Refresh,
     /// The notice has been read.
@@ -42,6 +47,13 @@ pub(super) struct Delete {
 /// A chat the person wants deleted is open in a window, so it stays.
 #[acton_message]
 pub(super) struct DeleteRefused;
+
+/// Give this chat a title, or take its title away.
+#[acton_message]
+pub(super) struct Rename {
+    pub(super) chat: ChatId,
+    pub(super) title: Option<Arc<str>>,
+}
 
 /// Read the list again.
 #[acton_message]
@@ -66,6 +78,8 @@ pub(super) struct Parts {
     pub(super) store: ActorHandle,
     /// Whether the chats outlive the app.
     pub(super) keeps: Keeps,
+    /// What opening the store did that the person should hear of.
+    pub(super) told: Option<Notice>,
     /// Where the window reads the list from.
     pub(super) feed: watch::Sender<LibraryView>,
 }
@@ -104,7 +118,7 @@ type Asked = (OutboundEnvelope, Effect);
 /// list shows which.
 pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts) {
     library.model.feed = parts.feed.clone();
-    library.model.state = LibraryState::new(parts.keeps);
+    library.model.state = LibraryState::new(parts.keeps).telling(parts.told.clone());
     library.model.store = Some(parts.store.clone());
 
     // Every handler changes the state, so every one takes its turn. What
@@ -126,11 +140,15 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
         .mutate_on::<DeleteRefused>(|actor, _| {
             Reply::pending(deliver(advance(actor, Event::DeleteRefused)))
         })
+        .mutate_on::<Rename>(|actor, ctx| {
+            let Rename { chat, title } = ctx.message().clone();
+            Reply::pending(deliver(advance(actor, Event::RenameAsked { chat, title })))
+        })
         .mutate_on::<Refresh>(|actor, _| Reply::pending(deliver(advance(actor, Event::Refresh))))
         .mutate_on::<NoticeRead>(|actor, _| {
             Reply::pending(deliver(advance(actor, Event::NoticeRead)))
         })
-        .mutate_on::<SessionList>(|actor, ctx| {
+        .mutate_on::<SessionSummaryList>(|actor, ctx| {
             let listed = ctx
                 .message()
                 .result
@@ -156,8 +174,8 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
                 .map_err(|error| store::why(&error));
             Reply::pending(deliver(advance(actor, Event::Done(saved))))
         })
-        // The store answers a deletion with this. It is the only request of
-        // the library's that it answers so.
+        // The store answers a deletion and a title with this. One change
+        // is out at a time, so the answer is always that one's.
         .mutate_on::<OperationCompleted>(|actor, ctx| {
             let done = ctx
                 .message()
@@ -228,8 +246,19 @@ fn let_go(actor: &mut ManagedActor<Started, Library>, chat: &ChatId, gone: bool)
 async fn deliver(asked: Vec<Asked>) {
     for (envelope, effect) in asked {
         match effect {
-            Effect::List => envelope.send(ListSessions).await,
-            Effect::Create { chat, prompt } => envelope.send(store::create(&chat, &prompt)).await,
+            Effect::List => envelope.send(store::list()).await,
+            Effect::Create {
+                chat,
+                prompt,
+                folder,
+            } => {
+                envelope
+                    .send(store::create(&chat, &prompt, folder.as_deref()))
+                    .await;
+            }
+            Effect::Title { chat, title } => {
+                envelope.send(store::title(&chat, title.as_deref())).await;
+            }
             Effect::Save { conversation, turn } => {
                 envelope.send(store::save(conversation, turn)).await;
             }

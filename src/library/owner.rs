@@ -27,6 +27,14 @@ mod system {
         fs::set_permissions(file, Permissions::from_mode(0o600))?;
         Ok(opened)
     }
+
+    pub(in crate::library) fn new_file(file: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .mode(0o600)
+            .open(file)
+    }
 }
 
 #[cfg(not(unix))]
@@ -42,6 +50,10 @@ mod system {
     pub(in crate::library) fn file(file: &Path) -> io::Result<File> {
         OpenOptions::new().create(true).append(true).open(file)
     }
+
+    pub(in crate::library) fn new_file(file: &Path) -> io::Result<File> {
+        OpenOptions::new().create_new(true).append(true).open(file)
+    }
 }
 
 /// Makes the folder and whatever is missing above it. Only a folder this
@@ -52,3 +64,7 @@ pub(super) use system::folder;
 /// Opens the file, making it if it is not there, and closes it to
 /// everyone but its owner either way. Nothing in it is changed.
 pub(super) use system::file;
+
+/// Makes a file that is not there yet, for its owner alone. Fails when
+/// one with that name is.
+pub(super) use system::new_file;

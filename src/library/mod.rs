@@ -2,9 +2,14 @@
 //!
 //! The engine's own store keeps them, in a file of the app's. This module
 //! is the app's side of that: which sessions in the file are chats
-//! ([`id`]), where the file is ([`place`]), what is saved, listed and
-//! deleted when ([`state`]), which window may write to a chat ([`hold`]),
-//! and the actor that owns the list.
+//! ([`id`]), where the file is ([`place`]), what is saved, listed, given a
+//! title and deleted when ([`state`]), which window may write to a chat
+//! ([`hold`]), and the actor that owns the list.
+//!
+//! A file that an older engine wrote is copied beside itself before the
+//! store opens it, because opening changes how the chats are kept. A file
+//! that a newer engine wrote is not opened, and the list says so in the
+//! store's own words.
 //!
 //! The library lives as long as the app, beside whichever engine is
 //! running, like the sign-in: a chat outlives the engine that answered it.
@@ -42,6 +47,7 @@ pub use state::{Keeps, LibraryView, Listed, Notice, Turn};
 
 use actor::{Library, Parts, TurnEnded};
 use hold::{Claim, Locks};
+use store::Opening;
 
 /// The root the library runs under. It holds no state: it exists so that
 /// a library that fails is started again.
@@ -112,6 +118,8 @@ enum Whereabouts {
 #[derive(Clone, Debug)]
 pub struct OpenChat {
     id: ChatId,
+    /// The folder the chat's tools work in, as its session carries it.
+    folder: Option<Arc<str>>,
     shelf: Shelf,
     /// Never read: it is the claim on the chat. `None` where the chat
     /// could not be locked.
@@ -145,6 +153,7 @@ impl OpenChat {
         let turn = Turn {
             chat: self.id.clone(),
             prompt,
+            folder: self.folder.clone(),
             asked,
             compactions,
             answered,
@@ -184,7 +193,10 @@ impl Shelf {
 
     /// A chat nobody has yet, open in this app. The store hears of it
     /// when its first turn ends.
-    pub async fn new_chat(&self) -> OpenChat {
+    ///
+    /// `folder` is the folder the chat's tools work in, which is kept
+    /// with the chat. Write the same folder the same way each time.
+    pub async fn new_chat(&self, folder: Option<Arc<str>>) -> OpenChat {
         let id = ChatId::new();
         let hold = match self.locks.claim(&id).await {
             Claim::Held(hold) => Some(Arc::new(hold)),
@@ -197,6 +209,7 @@ impl Shelf {
         };
         OpenChat {
             id,
+            folder,
             shelf: self.clone(),
             _hold: hold,
         }
@@ -310,9 +323,17 @@ async fn run(
     // With no store there is nothing to own: the reason is all there is
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
-        Ok(store) => start(store, keeps, &publish, (&mut runtime, &host), inlet)
-            .await
-            .map_err(Arc::from),
+        Ok((store, told)) => {
+            let parts = Parts {
+                store,
+                keeps,
+                told,
+                feed: publish.clone(),
+            };
+            start(parts, (&mut runtime, &host), inlet)
+                .await
+                .map_err(Arc::from)
+        }
         Err(why) => Err(why),
     };
     match started {
@@ -333,15 +354,24 @@ async fn run(
     drop(host);
 }
 
-/// Opens the store on the app's own file. `Err` says why there is none.
-async fn open(place: &Place, runtime: &mut ActorRuntime) -> Result<ActorHandle, Arc<str>> {
+/// Opens the store on the app's own file, and says what the person should
+/// hear about how it went. `Err` says why there is no store.
+///
+/// A file an older engine wrote is copied before the store opens it,
+/// because opening changes it for good. With no copy there is no store.
+async fn open(
+    place: &Place,
+    runtime: &mut ActorRuntime,
+) -> Result<(ActorHandle, Option<Notice>), Arc<str>> {
+    let mut told = None;
     if let Place::File(file) = place {
-        let file = file.clone();
+        let made = file.clone();
         // Making a file can wait on the disk.
-        tokio::task::spawn_blocking(move || place::prepare(&file))
+        tokio::task::spawn_blocking(move || place::prepare(&made))
             .await
             .map_err(|error| Arc::from(format!("making the file was interrupted: {error}")))?
             .map_err(|error| Arc::from(format!("the file could not be made: {error}")))?;
+        told = copied_first(file).await?;
     }
     let store = MemoryStore::spawn(runtime).await;
     // The one question asked while starting: whether the store came up.
@@ -356,7 +386,47 @@ async fn open(place: &Place, runtime: &mut ActorRuntime) -> Result<ActorHandle, 
         .map_err(|error| Arc::from(format!("the store did not answer: {error}")))?
         .result
         .map_err(|error| store::why(&error))?;
-    Ok(store)
+    Ok((store, told))
+}
+
+/// Copies the chats beside their file when opening the file would change
+/// how they are kept, and says where the copy is. `None` for a file that
+/// opening leaves as it is.
+///
+/// # Errors
+///
+/// When the file cannot be looked at or the copy cannot be made. The file
+/// is then left unopened and unchanged.
+async fn copied_first(file: &std::path::Path) -> Result<Option<Notice>, Arc<str>> {
+    let found = match store::opening(file).await {
+        Ok(Opening::AsItIs) => return Ok(None),
+        Ok(Opening::Changes(found)) => found,
+        Err(why) => return Err(Arc::from(format!("the chats could not be read: {why}"))),
+    };
+    let not_copied = |why: &dyn std::fmt::Display| -> Arc<str> {
+        Arc::from(format!(
+            "an older version of the app wrote the chats, and they could not be copied before \
+             this version changes how they are kept ({why}). Nothing was changed"
+        ))
+    };
+    let beside = file.to_owned();
+    let copy = tokio::task::spawn_blocking(move || place::new_copy(&beside, found))
+        .await
+        .map_err(|error| not_copied(&error))?
+        .map_err(|error| not_copied(&error))?;
+    if let Err(why) = store::copy(file, &copy).await {
+        // An empty file with the copy's name would pass for one.
+        let empty = copy.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(empty)).await;
+        return Err(not_copied(&why));
+    }
+    tracing::info!(
+        found,
+        "the chats were copied before their file was upgraded"
+    );
+    Ok(Some(Notice::CopiedFirst(Arc::from(
+        copy.to_string_lossy().as_ref(),
+    ))))
 }
 
 type Started = (SupervisedChild, ActorHandle, oneshot::Receiver<()>);
@@ -365,17 +435,11 @@ type Started = (SupervisedChild, ActorHandle, oneshot::Receiver<()>);
 type Inlet = (mpsc::UnboundedReceiver<Inbound>, Locks);
 
 async fn start(
-    store: ActorHandle,
-    keeps: Keeps,
-    publish: &watch::Sender<LibraryView>,
+    parts: Parts,
     (runtime, host): (&mut ActorRuntime, &ActorHost),
     (inlet, locks): Inlet,
 ) -> Result<Started, String> {
-    let parts = Parts {
-        store: store.clone(),
-        keeps,
-        feed: publish.clone(),
-    };
+    let store = parts.store.clone();
 
     let standing = runtime
         .new_supervisor_with_name::<Standing>(
@@ -426,6 +490,11 @@ async fn carry(
         match intent {
             LibraryIntent::Refresh => library.send(actor::Refresh).await,
             LibraryIntent::NoticeRead => library.send(actor::NoticeRead).await,
+            // A title is not part of what was said, so no window has to
+            // let go of the chat for it.
+            LibraryIntent::Rename { chat, title } => {
+                library.send(actor::Rename { chat, title }).await;
+            }
             LibraryIntent::Delete(chat) => match locks.claim(&chat).await {
                 Claim::Held(hold) => {
                     let hold = Some(Arc::new(hold));

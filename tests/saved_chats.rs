@@ -8,8 +8,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::memory::persistence::connect;
 use acton_ai::memory::{
-    CreateSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig,
+    CreateSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig, SCHEMA_VERSION,
+    SchemaState, schema_state,
 };
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
@@ -109,7 +111,7 @@ async fn a_turn_that_ended_is_in_the_file_when_the_app_starts_again() -> Outcome
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut feed = bridge.feed.clone();
     assert_eq!(feed.latest().keeps, Keeps::Saved);
-    let chat = bridge.shelf.new_chat().await;
+    let chat = bridge.shelf.new_chat(None).await;
 
     turn(&chat, "hello", Some("Hi.")).await;
     let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
@@ -173,8 +175,8 @@ async fn only_the_apps_own_chats_are_listed_and_only_they_can_be_deleted() -> Ou
 
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut feed = bridge.feed.clone();
-    let chat = bridge.shelf.new_chat().await;
-    let other = bridge.shelf.new_chat().await;
+    let chat = bridge.shelf.new_chat(None).await;
+    let other = bridge.shelf.new_chat(None).await;
     turn(&chat, "one", Some("1")).await;
     turn(&other, "two", Some("2")).await;
     let view = listed(&mut feed, "both chats", |view| view.chats.len() == 2).await?;
@@ -229,7 +231,7 @@ async fn two_apps_on_the_same_chats_do_not_delete_what_the_other_has_open() -> O
     // Two libraries on one file stand for two windows of the app.
     let (first, closing_first) = library::begin(Place::File(file.clone()), &workers);
     let mut first_feed = first.feed.clone();
-    let chat = first.shelf.new_chat().await;
+    let chat = first.shelf.new_chat(None).await;
     turn(&chat, "hello", Some("Hi.")).await;
     listed(&mut first_feed, "the chat", |view| view.chats.len() == 1).await?;
 
@@ -265,7 +267,7 @@ async fn a_run_that_keeps_nothing_lists_its_chats_while_it_runs() -> Outcome {
     let mut feed = bridge.feed.clone();
     assert_eq!(feed.latest().keeps, Keeps::WhileOpen(Unsaved::Driven));
 
-    let chat = bridge.shelf.new_chat().await;
+    let chat = bridge.shelf.new_chat(None).await;
     turn(&chat, "hello", Some("Hi.")).await;
     let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
     let saved = bridge.shelf.saved(&view.chats[0].conversation).await?;
@@ -289,10 +291,216 @@ async fn a_file_that_cannot_be_opened_is_said_and_nothing_is_saved() -> Outcome 
     assert!(view.chats.is_empty());
 
     // A turn that ends is not saved, and nothing waits for that.
-    let chat = bridge.shelf.new_chat().await;
+    let chat = bridge.shelf.new_chat(None).await;
     turn(&chat, "hello", Some("Hi.")).await;
     let nothing = acton_ai::types::ConversationId::new();
     assert!(bridge.shelf.saved(&nothing).await.is_err());
     closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_listed_with_how_it_begins_its_folder_and_its_title() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+
+    let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut feed = bridge.feed.clone();
+    let older = bridge
+        .shelf
+        .new_chat(Some("/home/dana/project".into()))
+        .await;
+    turn(&older, "How do I get to Lisbon?", Some("By train.")).await;
+    let newer = bridge.shelf.new_chat(None).await;
+    turn(&newer, "And to Porto?", Some("Also by train.")).await;
+
+    let view = listed(&mut feed, "both chats", |view| view.chats.len() == 2).await?;
+    let of = |view: &LibraryView, chat: &OpenChat| {
+        view.chats
+            .iter()
+            .find(|listed| listed.id == *chat.id())
+            .cloned()
+            .expect("the chat is listed")
+    };
+    let lisbon = of(&view, &older);
+    assert_eq!(lisbon.opening.as_deref(), Some("How do I get to Lisbon?"));
+    assert_eq!(lisbon.folder.as_deref(), Some("/home/dana/project"));
+    assert_eq!(lisbon.title, None);
+    assert_eq!(of(&view, &newer).folder, None);
+
+    // A title is the person's name for the chat. It is trimmed by the
+    // store, and giving one is not a use of the chat: the chat keeps its
+    // time, and so its place in the list.
+    bridge.intents.send(LibraryIntent::Rename {
+        chat: older.id().clone(),
+        title: Some("  Trip to Lisbon ".into()),
+    });
+    let view = listed(&mut feed, "the title", |view| {
+        view.chats.iter().any(|chat| chat.title.is_some())
+    })
+    .await?;
+    let titled = of(&view, &older);
+    assert_eq!(titled.title.as_deref(), Some("Trip to Lisbon"));
+    assert_eq!(titled.last_active, lisbon.last_active);
+    assert_eq!(titled.opening, lisbon.opening);
+
+    // It is still there when the app starts again, and can be taken away.
+    closing.close().await;
+    drop((older, newer));
+    let (bridge, closing) = library::begin(Place::File(file), &workers);
+    let mut feed = bridge.feed.clone();
+    let view = listed(&mut feed, "the saved title", |view| {
+        view.chats.iter().any(|chat| chat.title.is_some())
+    })
+    .await?;
+    let titled = view
+        .chats
+        .iter()
+        .find(|chat| chat.title.is_some())
+        .cloned()
+        .expect("one chat has a title");
+    bridge.intents.send(LibraryIntent::Rename {
+        chat: titled.id.clone(),
+        title: None,
+    });
+    listed(&mut feed, "no title", |view| {
+        view.chats.iter().all(|chat| chat.title.is_none())
+    })
+    .await?;
+
+    // A title the store refuses is said, and the chat keeps what it had.
+    bridge.intents.send(LibraryIntent::Rename {
+        chat: titled.id,
+        title: Some("x".repeat(4096).into()),
+    });
+    let view = listed(&mut feed, "the refusal", |view| view.notice.is_some()).await?;
+    assert!(matches!(view.notice, Some(Notice::NotRenamed(_))));
+    assert!(view.chats.iter().all(|chat| chat.title.is_none()));
+    closing.close().await;
+    Ok(())
+}
+
+/// Makes the file look as an engine with another version of the layout
+/// left it.
+async fn written_at(file: &Path, version: u32) -> Outcome {
+    let (database, connection) = connect(&PersistenceConfig::new(file.to_string_lossy())).await?;
+    connection
+        .execute("UPDATE schema_version SET version = ?1", [version])
+        .await?;
+    drop((connection, database));
+    Ok(())
+}
+
+async fn layout_of(file: &Path) -> Result<SchemaState, Box<dyn std::error::Error>> {
+    Ok(schema_state(&PersistenceConfig::new(file.to_string_lossy())).await?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_an_older_version_wrote_are_copied_before_they_are_changed() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+
+    let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut feed = bridge.feed.clone();
+    let chat = bridge.shelf.new_chat(None).await;
+    turn(&chat, "keep this", Some("Kept.")).await;
+    let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
+    // This version wrote the file, so there was nothing to copy.
+    assert_eq!(view.notice, None);
+    closing.close().await;
+    drop(chat);
+
+    let older = SCHEMA_VERSION - 1;
+    written_at(&file, older).await?;
+    assert_eq!(
+        layout_of(&file).await?,
+        SchemaState::Behind { found: older }
+    );
+
+    let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut feed = bridge.feed.clone();
+    let view = listed(&mut feed, "the chat again", |view| view.chats.len() == 1).await?;
+    let copy = folder
+        .path()
+        .join(format!("chats.before-upgrade-from-{older}.db"));
+    assert_eq!(
+        view.notice,
+        Some(Notice::CopiedFirst(copy.to_string_lossy().as_ref().into()))
+    );
+    closing.close().await;
+
+    // The copy is the file as it was, whole, and its owner's alone. The
+    // file itself is now this version's.
+    assert_eq!(
+        layout_of(&copy).await?,
+        SchemaState::Behind { found: older }
+    );
+    assert_eq!(layout_of(&file).await?, SchemaState::Current);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&copy)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let kept = sessions_in(&copy).await?;
+    assert_eq!(kept.len(), 1);
+
+    // A copy that is there is never written over.
+    written_at(&file, older).await?;
+    let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut feed = bridge.feed.clone();
+    let view = listed(&mut feed, "a second copy", |view| view.notice.is_some()).await?;
+    let second = folder
+        .path()
+        .join(format!("chats.before-upgrade-from-{older}.2.db"));
+    assert_eq!(
+        view.notice,
+        Some(Notice::CopiedFirst(
+            second.to_string_lossy().as_ref().into()
+        ))
+    );
+    closing.close().await;
+    assert!(second.is_file());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_a_newer_version_wrote_are_not_opened_and_the_window_is_told() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let newer = SCHEMA_VERSION + 5;
+    written_at(&file, newer).await?;
+
+    let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut feed = bridge.feed.clone();
+    let view = listed(&mut feed, "why there are no chats", |view| {
+        view.notice.is_some()
+    })
+    .await?;
+    let Some(Notice::Closed(why)) = &view.notice else {
+        return Err(format!("the list said {:?}", view.notice).into());
+    };
+    assert!(why.contains("newer version"), "{why}");
+    assert!(view.chats.is_empty());
+
+    // A turn that ends now is not saved, and nothing waits for it.
+    let chat = bridge.shelf.new_chat(None).await;
+    turn(&chat, "is this kept?", Some("No.")).await;
+    closing.close().await;
+
+    // Nothing was changed, and nothing was copied: there was no change to
+    // copy before.
+    assert_eq!(layout_of(&file).await?, SchemaState::Ahead { found: newer });
+    let beside: Vec<String> = std::fs::read_dir(folder.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("before-upgrade"))
+        .collect();
+    assert!(beside.is_empty(), "{beside:?}");
     Ok(())
 }

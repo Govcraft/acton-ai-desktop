@@ -31,8 +31,11 @@ pub struct Listed {
     pub conversation: ConversationId,
     /// The title the person gave it, if they gave it one.
     pub title: Option<Arc<str>>,
-    /// How its first question begins, where the store says.
+    /// How its first question begins. `None` for a chat nobody has
+    /// written in.
     pub opening: Option<Arc<str>>,
+    /// The folder its tools worked in when it was started, if it had one.
+    pub folder: Option<Arc<str>>,
     /// When it was started, as the store wrote it.
     pub created: Arc<str>,
     /// When it was last used, as the store wrote it.
@@ -52,6 +55,9 @@ pub struct Turn {
     /// The instructions the chat runs under, for a chat the store does
     /// not know yet.
     pub prompt: Arc<str>,
+    /// The folder the chat's tools work in, for a chat the store does not
+    /// know yet. The same folder is always written the same way.
+    pub folder: Option<Arc<str>>,
     /// What was sent.
     pub asked: Vec<Message>,
     /// The summaries the engine made during the turn.
@@ -75,6 +81,11 @@ pub enum Notice {
     /// A chat was not deleted because a window has it open: this one, or
     /// another one of the app on the same chats.
     StillOpen,
+    /// A chat was not given its new title, and why.
+    NotRenamed(Arc<str>),
+    /// An older version of the app wrote the chats. They were copied to
+    /// this file before this version changed how they are kept.
+    CopiedFirst(Arc<str>),
 }
 
 /// Whether what the person says here outlives the window.
@@ -110,6 +121,13 @@ pub enum Event {
     DeleteAsked(ChatId),
     /// The person wants a chat deleted that a window has open.
     DeleteRefused,
+    /// The person gave a chat a title, or took its title away.
+    RenameAsked {
+        /// The chat.
+        chat: ChatId,
+        /// The title. `None` takes it away.
+        title: Option<Arc<str>>,
+    },
     /// The window wants the list read again.
     Refresh,
     /// The person has read the notice.
@@ -119,7 +137,8 @@ pub enum Event {
     /// The store answered the request for a session: the conversation it
     /// made for the chat, or why it made none.
     Created(Result<ConversationId, Arc<str>>),
-    /// The store answered the turn or the deletion that was out.
+    /// The store answered the turn, the deletion or the title that was
+    /// out.
     Done(Result<(), Arc<str>>),
 }
 
@@ -134,6 +153,15 @@ pub enum Effect {
         chat: ChatId,
         /// The instructions it runs under.
         prompt: Arc<str>,
+        /// The folder its tools work in.
+        folder: Option<Arc<str>>,
+    },
+    /// A chat's title, set or taken away.
+    Title {
+        /// The chat.
+        chat: ChatId,
+        /// The title. `None` takes it away.
+        title: Option<Arc<str>>,
     },
     /// One turn, whole or not at all.
     Save {
@@ -163,6 +191,8 @@ enum Out {
     Saving(ChatId),
     /// This chat is being deleted.
     Deleting(ChatId),
+    /// A chat is being given a title.
+    Titling,
 }
 
 /// A change that waits for the one that is out.
@@ -170,6 +200,7 @@ enum Out {
 enum Wanted {
     Save(Turn),
     Delete(ChatId),
+    Title(ChatId, Option<Arc<str>>),
 }
 
 /// The library's whole state.
@@ -195,6 +226,14 @@ impl LibraryState {
             keeps,
             ..Self::default()
         }
+    }
+
+    /// The same, with something to tell the person about how the store
+    /// was opened.
+    #[must_use]
+    pub fn telling(mut self, notice: Option<Notice>) -> Self {
+        self.notice = notice;
+        self
     }
 
     /// A library with no store, and why. It lists nothing and saves
@@ -240,6 +279,7 @@ impl LibraryState {
                 self.notice = Some(Notice::StillOpen);
                 Vec::new()
             }
+            Event::RenameAsked { chat, title } => self.want(Wanted::Title(chat, title)),
             Event::Refresh if self.started => vec![Effect::List],
             Event::Refresh => Vec::new(),
             Event::NoticeRead => {
@@ -284,11 +324,13 @@ impl LibraryState {
                     let effect = Effect::Create {
                         chat: turn.chat.clone(),
                         prompt: Arc::clone(&turn.prompt),
+                        folder: turn.folder.clone(),
                     };
                     (Out::Creating(turn), effect)
                 }
             },
             Wanted::Delete(chat) => (Out::Deleting(chat.clone()), Effect::Delete(chat)),
+            Wanted::Title(chat, title) => (Out::Titling, Effect::Title { chat, title }),
         };
         self.out = Some(out);
         Some(effect)
@@ -332,8 +374,9 @@ impl LibraryState {
                 self.notice = Some(Notice::NotDeleted(why));
                 effects.push(Effect::LetGo { chat, gone: false });
             }
-            // Neither a turn nor a deletion is out, so this answers
-            // nothing.
+            (Some(Out::Titling), Ok(())) => effects.push(Effect::List),
+            (Some(Out::Titling), Err(why)) => self.notice = Some(Notice::NotRenamed(why)),
+            // No turn, deletion or title is out, so this answers nothing.
             (other, _) => {
                 self.out = other;
                 return Vec::new();
@@ -349,11 +392,13 @@ mod tests {
     use super::*;
 
     const PROMPT: &str = "Be brief.";
+    const FOLDER: &str = "/home/dana/project";
 
     fn turn(chat: &ChatId, asked: &str, answered: Option<&str>) -> Turn {
         Turn {
             chat: chat.clone(),
             prompt: Arc::from(PROMPT),
+            folder: Some(Arc::from(FOLDER)),
             asked: vec![Message::user(asked)],
             compactions: Vec::new(),
             answered: answered.map(Message::assistant).into_iter().collect(),
@@ -366,6 +411,7 @@ mod tests {
             conversation: ConversationId::new(),
             title: None,
             opening: None,
+            folder: None,
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
@@ -394,6 +440,7 @@ mod tests {
         Effect::Create {
             chat: chat.clone(),
             prompt: Arc::from(PROMPT),
+            folder: Some(Arc::from(FOLDER)),
         }
     }
 
@@ -564,6 +611,81 @@ mod tests {
             state.apply(Event::TurnEnded(turn(&chat, "still here", None))),
             vec![create(&chat)]
         );
+    }
+
+    #[test]
+    fn a_title_goes_to_the_store_and_the_list_is_read_again() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+        let title: Option<Arc<str>> = Some(Arc::from("Trip to Lisbon"));
+
+        assert_eq!(
+            state.apply(Event::RenameAsked {
+                chat: chat.clone(),
+                title: title.clone(),
+            }),
+            vec![Effect::Title {
+                chat: chat.clone(),
+                title,
+            }]
+        );
+        // The list shows the title once the store has it.
+        assert_eq!(state.apply(Event::Done(Ok(()))), vec![Effect::List]);
+
+        // Taking the title away is the same request with none.
+        assert_eq!(
+            state.apply(Event::RenameAsked {
+                chat: chat.clone(),
+                title: None,
+            }),
+            vec![Effect::Title { chat, title: None }]
+        );
+        let why: Arc<str> = Arc::from("no session has that name");
+        assert_eq!(state.apply(Event::Done(Err(Arc::clone(&why)))), Vec::new());
+        assert_eq!(state.view().notice, Some(Notice::NotRenamed(why)));
+    }
+
+    #[test]
+    fn a_title_waits_for_the_turn_that_is_being_saved() {
+        let chat = ChatId::new();
+        let (mut state, save) = holding(&chat);
+        let ended = turn(&chat, "hello", Some("Hi."));
+        assert_eq!(
+            state.apply(Event::TurnEnded(ended.clone())),
+            vec![save(ended)]
+        );
+
+        let title: Option<Arc<str>> = Some(Arc::from("Greetings"));
+        assert_eq!(
+            state.apply(Event::RenameAsked {
+                chat: chat.clone(),
+                title: title.clone(),
+            }),
+            Vec::new()
+        );
+        // The turn is saved: the list is read, and the title goes out.
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![
+                Effect::List,
+                Effect::Title {
+                    chat: chat.clone(),
+                    title
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn what_the_store_did_on_opening_is_told_until_it_is_read() {
+        let copy: Arc<str> = Arc::from("/home/dana/chats.before-upgrade-from-9.db");
+        let told = Some(Notice::CopiedFirst(Arc::clone(&copy)));
+        let mut state = LibraryState::new(Keeps::Saved).telling(told.clone());
+        assert_eq!(state.apply(Event::Started), vec![Effect::List]);
+        assert_eq!(state.view().notice, told);
+
+        state.apply(Event::NoticeRead);
+        assert_eq!(state.view().notice, None);
     }
 
     #[test]
