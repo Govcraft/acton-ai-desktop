@@ -481,11 +481,16 @@ async fn run(
     };
     match started {
         Ok((library, store, carried)) => {
+            // Before anyone is told where the library is: no turn of this
+            // run is saved yet, so the store's list is every chat that
+            // can have a lock file and no holder. Told first, a chat could
+            // be saved and let go between the list and the clearing, and
+            // lose its file to a list that did not know it.
+            tidy(&store, &locks).await;
             found.send_replace(Whereabouts::Running {
                 library: library.clone(),
                 store: store.clone(),
             });
-            tidy(&store, &locks).await;
             let _ = carried.await;
             settle(&library, left.subscribe()).await;
         }

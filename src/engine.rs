@@ -65,6 +65,8 @@ pub struct Engine {
     intents: Intents,
     /// The session, across its restarts.
     session: SupervisedChild,
+    /// The root of the app's own actors, which stops before the engine.
+    workspace: ActorHandle,
     /// What every call that can change something has to pass, when the
     /// window is the one that decides.
     gate: Option<Gate>,
@@ -458,6 +460,7 @@ impl Engine {
                 published,
                 intents,
                 session,
+                workspace: (*workspace).clone(),
                 gate,
                 changes,
                 no_tools,
@@ -558,6 +561,15 @@ impl Engine {
         // The carrier waits on the window's queue. Closing the queue ends it,
         // so the workspace that tracks it can stop.
         self.intents.close();
+        // The app's own actors stop while the engine still answers. The
+        // session hangs up its turn and waits for the task that ran it,
+        // which settles the history and hands the turn to the saved chats
+        // as after any stop. Stopped side by side with the engine, the
+        // turn could end with whatever error a provider that is going
+        // away gave it, and be saved as a failure.
+        if let Err(error) = self.workspace.stop().await {
+            tracing::warn!(%error, "the app's own actors did not stop cleanly");
+        }
         self.ai
             .shutdown()
             .await
