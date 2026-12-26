@@ -371,6 +371,9 @@ pub enum Problem {
         /// A setup file that came with the folder, which the app does not
         /// read.
         unread: Option<PathBuf>,
+        /// Where a file of the app's own goes, if the system has a place
+        /// for one.
+        own: Option<PathBuf>,
     },
     /// A file exists but the app cannot start a model from it.
     Unusable {
@@ -437,6 +440,12 @@ impl Problem {
 /// not write to.
 pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
     let unread = left_unread(candidates, Path::exists).map(|candidate| candidate.file.clone());
+    let own = || {
+        candidates
+            .iter()
+            .find(|candidate| candidate.origin == Origin::Own)
+            .map(|candidate| candidate.file.clone())
+    };
     let source = first_existing(candidates, Path::exists)
         .cloned()
         .ok_or_else(|| Problem::NoFile {
@@ -446,6 +455,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
                 .map(|candidate| candidate.file.clone())
                 .collect(),
             unread: unread.clone(),
+            own: own(),
         })?;
     let unusable = |reason: String| Problem::Unusable {
         file: source.file.clone(),
@@ -465,10 +475,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
         return Err(Problem::CapNeedsLedger {
             file: source.file.clone(),
             ledger: ledger.to_owned(),
-            own: candidates
-                .iter()
-                .find(|candidate| candidate.origin == Origin::Own)
-                .map(|candidate| candidate.file.clone()),
+            own: own(),
         });
     }
     Ok(Setup {
@@ -860,6 +867,7 @@ total_usd = 5.0
             Problem::NoFile {
                 looked_in: vec![PathBuf::from("/nowhere/config.toml")],
                 unread: None,
+                own: None,
             }
         );
     }

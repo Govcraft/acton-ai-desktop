@@ -32,7 +32,7 @@ So if the command is set up, the app works at once, and the app's own file is th
 The command also reads an `acton-ai.toml` in the folder it is started in. The app does not. A setup names the server your conversation is sent to, switches the sandbox, and can list tools that run without a question. A folder you open, such as a cloned repository, must not decide any of that for you. When the app finds such a file it leaves it unread and says so in the row under the input box. To use one that is yours, copy it to the app's own file.
  The app only reads these files, and takes the providers and the spend cap from them. A cap in the command's file stays in force. If that cap keeps its spending in a ledger file, the app does not start a model from the command's file, because it would have to write to the command's ledger: give the app a file of its own for that. The row under the input box names the model and the file in use.
 
-A file like this is enough:
+With neither file, the app asks you to choose a model and writes its own file for you: see "Choose a first model" below. To write it yourself, a file like this is enough:
 
 ```toml
 default_provider = "local"
@@ -43,7 +43,18 @@ model = "qwen3:8b"
 base_url = "http://127.0.0.1:11434"
 ```
 
-The window opens at once and says "Loading the model" until the engine has started, which can take a while when a local server loads its model first. With no file, or one the engine cannot use, the app still opens and says what is wrong and where it looked.
+The window opens at once and says "Loading the model" until the engine has started, which can take a while when a local server loads its model first. With a file the engine cannot use, the app still opens and says what is wrong and where it looked.
+
+### Choose a first model
+
+When nothing is set up, the first screen lists what you can use, and **Use** beside a model writes the app's own setup file and starts the chat.
+
+- **On this machine** are the models of your Ollama server, with their sizes. The app asks the server that `OLLAMA_HOST` names, or the usual address. After you start Ollama or pull a model, **Look again** asks once more.
+- **With an API key** are Anthropic's models and a field for the name of an OpenAI model. Each is there when the app was started with that provider's key, in `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. The app never shows a key and never writes one: the setup file names the variable. An app started from a menu often does not get the variables of your terminal, and the page says so when a key is missing.
+- **A server of your own** is any server that speaks OpenAI's API, by its address, such as `http://localhost:8080/v1`. **List its models** asks it, without a key. If it has no list to give, you type the model's name. If it wants a key, you write the file yourself, with `type = "openai-compatible"` and `api_key_env` for the variable that holds the key.
+- **ChatGPT plan** needs no file. See "Sign in with ChatGPT" below.
+
+The choice goes to the app's own file and never to the one of the `acton-ai` command. A file that is there is never written over.
 
 The engine tells the model today's date, so a question about dates is answered from the day you ask it.
 

@@ -90,33 +90,48 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let account = start.account.clone();
+        let screen = Self::opening(
+            opening,
+            &start.workers,
+            start.account.as_ref(),
+            false,
+            window,
+            cx,
+        );
         Self {
             folder: chrome::folder_here(),
             start,
             carried: None,
             picking: false,
-            screen: Self::opening(opening, account.as_ref(), false, window, cx),
+            screen,
         }
     }
 
     fn opening(
         opening: Opening,
+        workers: &tokio::runtime::Handle,
         account: Option<&AccountBridge>,
         keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
         match opening {
-            Opening::Refused(problem) => Self::setup(&problem, account, keeps_chat, window, cx),
+            Opening::Refused(problem) => {
+                Self::setup(&problem, workers, account, keeps_chat, window, cx)
+            }
             Opening::Starting(starting) => Self::starting(starting, window, cx),
         }
     }
 
     fn show(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let account = self.start.account.clone();
-        let keeps_chat = self.carried.is_some();
-        self.screen = Self::opening(opening, account.as_ref(), keeps_chat, window, cx);
+        self.screen = Self::opening(
+            opening,
+            &self.start.workers,
+            self.start.account.as_ref(),
+            self.carried.is_some(),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -312,12 +327,14 @@ impl Shell {
 
     fn setup(
         problem: &Problem,
+        workers: &tokio::runtime::Handle,
         account: Option<&AccountBridge>,
         keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
-        let setup = cx.new(|cx| SetupNeeded::new(problem, account, keeps_chat, window, cx));
+        let setup =
+            cx.new(|cx| SetupNeeded::new(problem, workers, account, keeps_chat, window, cx));
         cx.subscribe_in(&setup, window, |this, _, Picked(choice), window, cx| {
             this.answer_with(choice.clone(), window, cx);
         })
@@ -415,11 +432,14 @@ impl Shell {
                         .detach();
                         Screen::Chat(chat)
                     }
-                    Err(problem) => {
-                        let account = this.start.account.clone();
-                        let keeps_chat = this.carried.is_some();
-                        Self::setup(&problem, account.as_ref(), keeps_chat, window, cx)
-                    }
+                    Err(problem) => Self::setup(
+                        &problem,
+                        &this.start.workers,
+                        this.start.account.as_ref(),
+                        this.carried.is_some(),
+                        window,
+                        cx,
+                    ),
                 };
                 cx.notify();
             });

@@ -996,6 +996,18 @@ fn size(bytes: usize) -> String {
     }
 }
 
+/// How large a model is on disk, as model servers say it: in thousands.
+pub fn on_disk(bytes: u64) -> String {
+    const MB: u64 = 1_000_000;
+    const TENTH_OF_GB: u64 = 100 * MB;
+    if bytes < 1_000 * MB {
+        format!("{} MB", bytes.div_ceil(MB))
+    } else {
+        let tenths = bytes.saturating_add(TENTH_OF_GB / 2) / TENTH_OF_GB;
+        format!("{}.{} GB", tenths / 10, tenths % 10)
+    }
+}
+
 /// The line on the open chat's card when the chat was started in another
 /// folder than the one this window's tools work in. `None` when they are
 /// the same, when the chat has no folder on record, and when this window
@@ -1105,6 +1117,14 @@ mod tests {
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
         }
+    }
+
+    #[test]
+    fn a_model_on_disk_reads_as_its_server_says_it() {
+        assert_eq!(on_disk(0), "0 MB");
+        assert_eq!(on_disk(274_302_450), "275 MB");
+        assert_eq!(on_disk(5_225_388_164), "5.2 GB");
+        assert_eq!(on_disk(17_050_000_000), "17.1 GB");
     }
 
     fn page(url: &str, how: &str) -> Source {

@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `05e41cb`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have.
+The list was read from the engine this app is built with, acton-ai's main branch at `ba7c4e2`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have.
 
 ## To try both on the same model
 
@@ -24,6 +24,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 
 | What | In the command | In the app |
 | --- | --- | --- |
+| Set up a first model | `acton-ai chat` with no setup file. It looks for Ollama and for keys in the environment, asks, and writes the command's file | `acton-ai-desktop` with no setup file. The same choices are on one page, with **Use** beside each model, and the app's own file is written. Where the command has a file, the app starts with that. To see the page anyway, start the app with `XDG_CONFIG_HOME` set to an empty folder |
 | Ask, and read the answer as it arrives | Type and press Enter | The same |
 | More than one line | Alt+Enter or Ctrl+J | Shift+Enter |
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
@@ -73,7 +74,6 @@ The command has these in code that belongs to it and is not in the library. The 
 
 | What | How to see it in the command |
 | --- | --- |
-| Set up a first model | `acton-ai chat` with no setup file. It looks for Ollama and for keys in the environment, asks, and writes the file. The app shows an example file and offers the ChatGPT sign-in |
 | What the model was sent | `/context`, and `/context summary` |
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |

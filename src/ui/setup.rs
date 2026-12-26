@@ -11,9 +11,11 @@ use gpui_kit::{Context, Div, Entity, EventEmitter, SharedString, Window, div, px
 
 use super::account::{AccountPanel, Lists, Picked};
 use super::chrome;
+use super::first_model::FirstModelPanel;
 use super::format;
 use super::wordmark::wordmark;
 use crate::account::{AccountBridge, Choice};
+use crate::first_model;
 use crate::models::PlanCap;
 use crate::setup::{self, Problem};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
@@ -23,7 +25,9 @@ use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
     let file = |file: &std::path::Path| format!("`{}`", format::folder(file, home));
     match problem {
-        Problem::NoFile { looked_in, unread } => {
+        Problem::NoFile {
+            looked_in, unread, ..
+        } => {
             let files: String = looked_in
                 .iter()
                 .map(|path| format!("- {}\n", file(path)))
@@ -47,7 +51,7 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
                  The first one is the app's own. The other belongs to the `acton-ai` command, \
                  so a model set up there works here too.\n\n\
                  {unread}\
-                 A file like this one is enough:\n\n\
+                 To write the setup yourself, a file like this one is enough:\n\n\
                  ```toml\n{}```\n\n\
                  Save it, then start the app again. To look around without a model, start \
                  the app with `--scripted`.",
@@ -137,15 +141,18 @@ pub struct SetupNeeded {
     folder: SharedString,
     headline: &'static str,
     explanation: SharedString,
+    /// Where the person chooses a first model, when nothing is set up and
+    /// the app has a place for a file of its own.
+    first: Option<Entity<FirstModelPanel>>,
     /// Where the person signs in with ChatGPT and picks a model, which is
     /// a way out of every problem this window shows.
     account: Option<Entity<AccountPanel>>,
     /// Whether a chat is waiting for a model: the one it was handed to did
     /// not start.
     keeps_chat: bool,
-    /// Whether signing in is the first thing to offer, ahead of the
-    /// explanation: nothing is set up at all.
-    sign_in_first: bool,
+    /// Whether the ways to a model come ahead of the explanation: nothing
+    /// is set up at all.
+    choices_first: bool,
     /// Whether the plan was picked to answer, so there is a way back to
     /// the setup's model to offer.
     plan_was_picked: bool,
@@ -158,9 +165,11 @@ const KEEPS_CHAT: &str = "The chat you were in is kept while this window is open
 impl EventEmitter<Picked> for SetupNeeded {}
 
 impl SetupNeeded {
-    /// Builds the window for a problem.
+    /// Builds the window for a problem. What there is to choose a first
+    /// model from is found out on the workers.
     pub fn new(
         problem: &Problem,
+        workers: &tokio::runtime::Handle,
         account: Option<&AccountBridge>,
         keeps_chat: bool,
         window: &mut Window,
@@ -178,21 +187,46 @@ impl SetupNeeded {
                 .detach();
             panel
         });
+        let first = match problem {
+            Problem::NoFile { own: Some(own), .. } => {
+                let bridge = first_model::begin(own.clone(), workers);
+                let panel = cx.new(|cx| FirstModelPanel::new(bridge, own, window, cx));
+                cx.subscribe(&panel, |_, _, picked: &Picked, cx| cx.emit(picked.clone()))
+                    .detach();
+                Some(panel)
+            }
+            _ => None,
+        };
         Self {
             folder: chrome::folder_here(),
             headline: problem.headline(),
             explanation: explanation(problem, chrome::home().as_deref()).into(),
+            first,
             account,
             keeps_chat,
-            sign_in_first: matches!(problem, Problem::NoFile { .. }),
+            choices_first: matches!(problem, Problem::NoFile { .. }),
             plan_was_picked: matches!(problem, Problem::SignIn { .. } | Problem::Plan { .. }),
         }
     }
 
-    /// The sign-in panel in a box of its own, with the way back to the
-    /// setup's model when the plan was picked and did not start.
-    fn sign_in(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
-        let panel = self.account.clone()?;
+    /// A panel in a box of its own.
+    fn boxed(panel: impl IntoElement, palette: Palette) -> Div {
+        div()
+            .p(space::S5)
+            .rounded(size::RADIUS)
+            .bg(palette.surf)
+            .border_1()
+            .border_color(palette.line)
+            .child(panel)
+    }
+
+    /// The ways to a model: choosing a first one, and signing in with
+    /// ChatGPT, with the way back to the setup's model when the plan was
+    /// picked and did not start.
+    fn choices(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        if self.first.is_none() && self.account.is_none() {
+            return None;
+        }
         let back = self.plan_was_picked.then(|| {
             h_flex().child(
                 Button::new("setup-use-setup")
@@ -206,14 +240,11 @@ impl SetupNeeded {
             v_flex()
                 .max_w(px(680.0))
                 .gap(space::S4)
-                .child(
-                    div()
-                        .p(space::S5)
-                        .rounded(size::RADIUS)
-                        .bg(palette.surf)
-                        .border_1()
-                        .border_color(palette.line)
-                        .child(panel),
+                .children(self.first.clone().map(|panel| Self::boxed(panel, palette)))
+                .children(
+                    self.account
+                        .clone()
+                        .map(|panel| Self::boxed(panel, palette)),
                 )
                 .children(back),
         )
@@ -224,16 +255,16 @@ impl SetupNeeded {
             .max_w(px(680.0))
             .typeset(Type::BODY)
             .child(TextView::markdown("explanation", self.explanation.clone()).selectable(true));
-        let sign_in = self.sign_in(palette, cx);
-        let (first, second) = if self.sign_in_first {
+        let choices = self.choices(palette, cx);
+        let (first, second) = if self.choices_first {
             (
-                sign_in.map(IntoElement::into_any_element),
+                choices.map(IntoElement::into_any_element),
                 Some(explanation.into_any_element()),
             )
         } else {
             (
                 Some(explanation.into_any_element()),
-                sign_in.map(IntoElement::into_any_element),
+                choices.map(IntoElement::into_any_element),
             )
         };
         div()
@@ -296,6 +327,7 @@ mod tests {
                 PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
             ],
             unread: None,
+            own: None,
         };
 
         let text = explanation(&problem, Some(Path::new("/home/dana")));
@@ -314,6 +346,7 @@ mod tests {
                 "/home/dana/.config/acton-ai-desktop/config.toml",
             )],
             unread: Some(PathBuf::from("/home/dana/code/cloned/acton-ai.toml")),
+            own: None,
         };
 
         let text = explanation(&problem, Some(Path::new("/home/dana")));
