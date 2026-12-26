@@ -442,7 +442,15 @@ async fn tools_around_the_sign_in_ask_about_every_command_and_none_work_inside_i
         "{:?}",
         opened.tools
     );
-    assert!(opened.tools.notices().is_empty(), "{:?}", opened.tools);
+    // With the sandbox off, the question is all that stands between a
+    // command and the sign-in beside the project, and the engine says so.
+    let notices = opened.tools.notices();
+    assert_eq!(notices.len(), 1, "{:?}", opened.tools);
+    assert!(
+        notices[0].starts_with("The sandbox is off"),
+        "{:?}",
+        opened.tools
+    );
     opened.engine.shutdown().await?;
     rig.closing.close().await;
     Ok(())
@@ -1012,7 +1020,7 @@ async fn a_capped_providers_tokens_are_counted_on_the_receipt_and_in_the_picker(
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
-    let stands = |used| TokenCap { used, cap: 10 };
+    let stands = |used| TokenCap::exact(used, 10);
     // The setup names no file for the count, so this engine keeps it.
     assert_eq!(opened.running.ledger, None);
     let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;

@@ -168,13 +168,7 @@ async fn only_the_apps_own_chats_are_listed_and_only_they_can_be_deleted() -> Ou
     // Something else wrote a session into the file.
     with_store(&file, |store| async move {
         store
-            .ask(CreateSession {
-                name: "main".to_owned(),
-                agent_id: AgentId::new(),
-                system_prompt: None,
-                metadata: None,
-                project: None,
-            })
+            .ask(CreateSession::named("main", AgentId::new()))
             .await?
             .result?;
         Ok(())

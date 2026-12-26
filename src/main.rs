@@ -14,6 +14,7 @@ use acton_ai_desktop::engine::{self, Source};
 use acton_ai_desktop::library;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
+use acton_ai_desktop::spent;
 use acton_ai_desktop::theme;
 use acton_ai_desktop::ui::{self, Shell, Start};
 
@@ -94,18 +95,23 @@ fn main() -> anyhow::Result<()> {
     // run on a real model keeps them in their data folder.
     let (library, chats_closing) =
         library::begin(library::place::place_here(asked.scripted), workers.handle());
+    // So does the count against the setup's caps: each engine goes on
+    // from where the one before it stopped, until the app closes.
+    let (spent, spent_closing) = spent::begin(workers.handle());
     let start = Start {
         source: source(account.as_ref()),
         folder: engine::folder_here(asked.workspace.as_deref()),
         workers: workers.handle().clone(),
         account,
         library,
+        spent,
     };
     let opening = engine::begin(
         start.source.clone(),
         start.folder.clone(),
         workers.handle(),
         Some(&start.library.shelf),
+        Some(&start.spent),
     );
 
     gpui_kit::application()
@@ -135,6 +141,8 @@ fn main() -> anyhow::Result<()> {
     // The window stopped the engine before it closed, and the engine handed
     // over every turn that ended. The saved chats put those away and stop.
     workers.block_on(chats_closing.close());
+    // No engine is left to ask for the count or to add to it.
+    workers.block_on(spent_closing.close());
     // The window has stopped the engine by now, or was closed while the
     // engine was still starting. Either way nothing is left to wait for, and
     // a worker stuck in a lookup for a server that does not answer must not

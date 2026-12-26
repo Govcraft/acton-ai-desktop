@@ -168,14 +168,30 @@ fn refused(tool: &ToolCall) -> bool {
 
 /// A call as the engine's hook is shown it.
 fn invocation(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
-    ToolInvocation {
-        tool_name: tool.to_owned(),
+    ToolInvocation::new(
+        tool,
         arguments,
-        tool_call_id: "call_from_the_test".to_owned(),
-        correlation_id: CorrelationId::new(),
-        turn_id: TurnId::new(),
-        agent: None,
-        delegated_by: None,
+        "call_from_the_test",
+        CorrelationId::new(),
+        TurnId::new(),
+    )
+}
+
+/// Whether `notices` are what an engine with its sandbox off says where
+/// no sign-in is inside its folder.
+///
+/// It says nothing on a machine that has no sign-in saved. On one that
+/// has, anywhere, it says that only the question keeps a command from it.
+/// The engine looks for the folders itself, so the test does too: whether
+/// one is there, and nothing of what is in it.
+fn as_the_sandbox_being_off_calls_for(notices: &[std::sync::Arc<str>]) -> bool {
+    let saved_here = acton_ai_desktop::account::service::sign_ins_here()
+        .iter()
+        .any(|folder| folder.is_dir());
+    match notices {
+        [] => !saved_here,
+        [one] => saved_here && one.starts_with("The sandbox is off"),
+        _ => false,
     }
 }
 
@@ -191,14 +207,23 @@ async fn the_engine_reports_the_folder_and_the_rule() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, _bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
 
-    assert_eq!(
-        engine.tools(),
-        Tools::On {
-            folder: folder.path().canonicalize()?,
-            confinement: Confinement::None,
-            changes: Changes::Ask,
-            safeguards: Safeguards::default(),
-        }
+    let Tools::On {
+        folder: reported,
+        confinement,
+        changes,
+        safeguards,
+    } = engine.tools()
+    else {
+        panic!("the model has no tools: {:?}", engine.tools());
+    };
+    assert_eq!(reported, folder.path().canonicalize()?);
+    assert_eq!(confinement, Confinement::None);
+    assert_eq!(changes, Changes::Ask);
+    assert!(!safeguards.shell_each_time);
+    assert!(
+        as_the_sandbox_being_off_calls_for(&safeguards.notices),
+        "{:?}",
+        safeguards.notices
     );
     engine.shutdown().await
 }
@@ -533,7 +558,12 @@ async fn a_sign_in_that_would_be_inside_the_folder_counts_before_it_is_made() ->
 
     let held = safeguards(&engine);
     assert!(held.shell_each_time);
-    assert!(held.notices.is_empty(), "{:?}", held.notices);
+    // Nothing about the sign-in that is not there yet.
+    assert!(
+        as_the_sandbox_being_off_calls_for(&held.notices),
+        "{:?}",
+        held.notices
+    );
     ask(&bridge, "run touch ran.txt");
     let asked = questions(&mut bridge.feed, 1).await;
     assert_eq!(asked_each_time(&bridge.feed.latest()), [true]);
@@ -746,14 +776,16 @@ async fn a_session_that_ends_tells_the_engine_no() -> anyhow::Result<()> {
         tokio::time::timeout(PATIENCE, decision).await??,
         no_answer()
     );
-    // The new session knows of no question, and asks nobody about it.
+    // The new session knows of no question, and asks nobody about it. The
+    // session that ended may have shown its call as ended first, so this
+    // waits for what the new one rebuilds from the history.
     let view = until(
         &mut bridge.feed,
-        "the new session showed the history",
-        |view| view.live.is_none(),
+        "the new session showed the history without the call",
+        |view| view.live.is_none() && view.settled.iter().all(|row| row.tools.is_empty()),
     )
     .await;
-    assert!(view.settled.iter().all(|row| row.tools.is_empty()));
+    assert!(!view.settled.is_empty());
     engine.shutdown().await
 }
 
@@ -841,7 +873,8 @@ async fn picking_a_folder_starts_the_engine_again_with_tools_in_it() -> anyhow::
         }])
     };
     // Started where the model gets no tools, as from a launcher.
-    let Opening::Starting(starting) = engine::begin(source(), Err(NoFolder::Home), &workers, None)
+    let Opening::Starting(starting) =
+        engine::begin(source(), Err(NoFolder::Home), &workers, None, None)
     else {
         anyhow::bail!("the setup was refused");
     };
