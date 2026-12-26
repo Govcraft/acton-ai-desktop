@@ -9,7 +9,8 @@
 use std::path::Path;
 
 use acton_ai::first_model::{
-    AddressProblem, CreateError, ListedModel, Machine, Provider, Server, ServerAnswer,
+    AddressProblem, Asked, CreateError, ListedModel, Machine, Provider, Server, ServerAnswer,
+    Writing,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -24,7 +25,7 @@ use gpui_kit::{
 use super::account::Picked;
 use super::format;
 use crate::account::Choice;
-use crate::first_model::{Asked, Bridge, Intent, Intents, View, Writing};
+use crate::first_model::{Bridge, Intents, View};
 use crate::theme::{self, Palette, Type, Typeset as _, space};
 
 /// How many models of one server are listed before the person asks for the
@@ -207,7 +208,8 @@ impl FirstModelPanel {
     /// Draws what the actor published. Once the file is there, whoever
     /// holds the panel starts a chat from it.
     fn show(&mut self, view: View, cx: &mut Context<Self>) {
-        let written = view.writing == Writing::Done && self.view.writing != Writing::Done;
+        let done = |view: &View| matches!(view.choosing.writing, Writing::Done(_));
+        let written = done(&view) && !done(&self.view);
         self.view = view;
         if written {
             Self::start(cx);
@@ -228,12 +230,12 @@ impl FirstModelPanel {
         let address = Self::typed(&self.address, cx);
         if !address.is_empty() {
             self.all_served = false;
-            self.intents.send(Intent::Ask(address));
+            self.intents.ask(address);
         }
     }
 
     fn choose(&self, provider: Provider, model: String) {
-        self.intents.send(Intent::Use { provider, model });
+        self.intents.choose(provider, model);
     }
 
     fn choose_openai(&mut self, cx: &mut Context<Self>) {
@@ -241,7 +243,7 @@ impl FirstModelPanel {
     }
 
     fn choose_served(&mut self, cx: &mut Context<Self>) {
-        if let Asked::Answered { server, .. } = &self.view.server {
+        if let Asked::Answered { server, .. } = &self.view.choosing.server {
             let provider = Provider::Server(server.clone());
             self.choose(provider, Self::typed(&self.served, cx));
         }
@@ -312,7 +314,7 @@ impl FirstModelPanel {
                         .accessibility_label(format!("Use {chosen}"))
                         .outline()
                         .xsmall()
-                        .disabled(!self.view.writing.takes_a_choice())
+                        .disabled(!self.view.choosing.writing.takes_a_choice())
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.choose(from.clone(), chosen.clone());
                         })),
@@ -401,7 +403,7 @@ impl FirstModelPanel {
     }
 
     fn with_a_key(&self, machine: &Machine, palette: Palette, cx: &Context<Self>) -> Div {
-        let ready = self.view.writing.takes_a_choice();
+        let ready = self.view.choosing.writing.takes_a_choice();
         let anthropic = machine.anthropic_key.then(|| {
             let known: Vec<_> = Provider::Anthropic
                 .known_models()
@@ -435,9 +437,8 @@ impl FirstModelPanel {
     }
 
     fn own_server(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        let ready = self.view.writing.takes_a_choice();
-        let said = match &self.view.server {
-            Asked::Nothing => None,
+        let ready = self.view.choosing.writing.takes_a_choice();
+        let said = match &self.view.choosing.server {
             Asked::Refused(problem) => Some(Self::line(address_problem(*problem), palette.warn)),
             Asked::Asking(server) => {
                 Some(Self::busy(format!("Asking {}", server.address()), palette))
@@ -467,6 +468,7 @@ impl FirstModelPanel {
                         })),
                 )
             }
+            _ => None,
         };
         v_flex()
             .gap(space::S3)
@@ -488,10 +490,12 @@ impl FirstModelPanel {
 
     /// How the writing of the file went, while there is something to say.
     fn writing(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
-        match &self.view.writing {
-            Writing::NotYet => None,
-            Writing::Underway { model } => Some(Self::busy(format!("Setting up {model}"), palette)),
-            Writing::Done => Some(Self::busy("Starting the chat", palette)),
+        match &self.view.choosing.writing {
+            Writing::Underway(starter) => Some(Self::busy(
+                format!("Setting up {}", starter.model()),
+                palette,
+            )),
+            Writing::Done(_) => Some(Self::busy("Starting the chat", palette)),
             Writing::Failed(why) => {
                 let there = matches!(why, CreateError::AlreadyThere(_)).then(|| {
                     h_flex().child(
@@ -510,6 +514,7 @@ impl FirstModelPanel {
                         .children(there),
                 )
             }
+            _ => None,
         }
     }
 
@@ -519,8 +524,8 @@ impl FirstModelPanel {
             .accessibility_label("Look for models on this machine again")
             .ghost()
             .xsmall()
-            .disabled(self.view.looking)
-            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::Look)))
+            .disabled(self.view.choosing.looking)
+            .on_click(cx.listener(|this, _, _, _| this.intents.look()))
             .into_any_element()
     }
 }
@@ -537,7 +542,7 @@ impl Render for FirstModelPanel {
                 palette.warn,
             );
         }
-        let machine = self.view.machine.as_ref();
+        let machine = self.view.choosing.machine.as_ref();
         let here = machine.map_or_else(
             || Self::busy("Looking for Ollama", palette),
             |machine| self.here(machine, palette, cx),
