@@ -115,17 +115,24 @@ pub fn dollars(micros: u64) -> String {
 /// `None` where the setup has no spend cap.
 #[must_use]
 pub fn spend_cap(spend: Dollars) -> Option<String> {
-    let cap = spend.cap?;
-    let about = if spend.estimated { "about " } else { "" };
-    let stands = format!(
-        "{about}{} of the {} spend cap used",
-        dollars(spend.spent),
-        dollars(cap)
-    );
+    let stands = against_the_cap(spend)?;
     Some(if spend.reached() {
         format!("{stands}, cap reached")
     } else {
         stands
+    })
+}
+
+/// The dollars against the spend cap, without a word on whether it is
+/// reached. `None` where the setup has no spend cap.
+fn against_the_cap(spend: Dollars) -> Option<String> {
+    let about = if spend.estimated { "about " } else { "" };
+    spend.cap.map(|cap| {
+        format!(
+            "{about}{} of the {} spend cap used",
+            dollars(spend.spent),
+            dollars(cap)
+        )
     })
 }
 
@@ -138,7 +145,7 @@ pub fn spend_cap(spend: Dollars) -> Option<String> {
 /// missing: the sentence says that such a model adds nothing.
 #[must_use]
 pub fn spend_line(spend: Dollars) -> String {
-    let figure = match spend_cap(spend) {
+    let figure = match against_the_cap(spend) {
         Some(stands) if spend.reached() => {
             format!("{stands}. The cap is reached, so the next message is refused.")
         }
@@ -182,13 +189,15 @@ pub fn no_price_line(unpriced: &[String]) -> Option<String> {
 }
 
 /// What an answer cost, for its receipt: `$0.0421`. An answer from a
-/// service the setup gives no price for says so, and is not shown as
-/// costing nothing. `None` where nothing is said about dollars.
+/// service the setup gives no price for says so, as does one whose
+/// provider did not report its tokens. Neither is shown as costing
+/// nothing. `None` where nothing is said about dollars.
 #[must_use]
 pub fn cost(cost: Cost) -> Option<String> {
     match cost {
         Cost::NotShown => None,
         Cost::NoPrice => Some("no price in the setup, so what it cost is not known".to_owned()),
+        Cost::NotReported => Some("cost not reported".to_owned()),
         Cost::Micros(micros) => Some(dollars(micros)),
     }
 }
@@ -1065,6 +1074,9 @@ mod tests {
 
     #[test]
     fn a_receipt_never_shows_an_answer_with_no_price_as_free() {
+        let line = costing(Bill::of(Cost::NotReported, None));
+        assert!(line.ends_with(" · cost not reported"), "{line}");
+        assert!(!line.contains('$'), "{line}");
         let line = costing(Bill::of(Cost::NoPrice, None));
 
         assert_eq!(
@@ -1111,8 +1123,8 @@ mod tests {
         );
         assert_eq!(
             spend_line(stands(5_000_000, Some(5_000_000))),
-            "$5.00 of the $5.00 spend cap used, cap reached. The cap is reached, so the next \
-             message is refused."
+            "$5.00 of the $5.00 spend cap used. The cap is reached, so the next message is \
+             refused."
         );
         // Without a cap it is said to be the run's, and whose prices.
         assert_eq!(

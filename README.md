@@ -85,7 +85,8 @@ output_per_mtok = 15.0
 - With a spend cap in the file, the figure is what the cap counts: "$0.42 of the $5.00 spend cap used." Each receipt then ends with where the cap stood after its turn, and says when the cap is reached. A total is put on a receipt only against a cap, where it says that it is one.
 - A model on this machine, the models of a ChatGPT plan and the model built into the app show no dollars. They have no price and miss none. When one of them has answered in a run that also spent money, the run's figure says that such a model adds nothing to it.
 - A service that the file gives no price for never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it.
-- Some servers do not say what a request used. The engine then estimates it, and the figure reads "about" from there on.
+- Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
+- Where the file names other providers to try when the first cannot answer (`failover`), receipts show no dollars, because the app is not told which of them answered. The run's figure counts each request at the prices of the one that did.
 - A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
 
 The app remembers the model and the effort for its next start.

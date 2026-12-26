@@ -39,6 +39,11 @@ fn reporting() -> Round {
     Round::text("Hi.").with_usage(30_000, 10_000)
 }
 
+/// An answer from a server that does not say what it used.
+fn silent() -> Round {
+    Round::text("Hi.")
+}
+
 /// These tests are about the count, and the model gets no tools.
 fn no_tools() -> Folder {
     Err(NoFolder::Home)
@@ -334,6 +339,71 @@ async fn a_run_on_a_model_without_a_price_never_shows_a_zero() -> anyhow::Result
     let view = ask(&mut chat.bridge, 1).await;
     assert_eq!(billed(&view)?, Bill::default());
     assert_eq!(view.spend, None);
+
+    chat.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_whose_tokens_were_not_reported_is_not_shown_as_free() -> anyhow::Result<()> {
+    let server = MockServer::start(vec![silent(), reporting()]).await;
+    let folder = tempfile::tempdir()?;
+    let source = setup(folder.path(), &server, None, "")?;
+    let (keeper, closing) = spent::begin(&tokio::runtime::Handle::current());
+
+    // The model has a price and its server reported no tokens. The
+    // receipt says that, and not that the answer cost nothing.
+    let mut chat = first(&source, &keeper).await?;
+    let view = ask(&mut chat.bridge, 1).await;
+    assert_eq!(billed(&view)?, Bill::of(Cost::NotReported, None));
+    // The run's figure counts the engine's estimate, and is about that.
+    let run = view
+        .spend
+        .ok_or_else(|| anyhow::anyhow!("the estimate is in no figure"))?;
+    assert!(run.estimated && run.spent > 0, "{run:?}");
+
+    // An answer that was reported has its cost again.
+    let view = ask(&mut chat.bridge, 2).await;
+    assert_eq!(billed(&view)?, Bill::of(Cost::Micros(EACH), None));
+
+    chat.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_another_provider_may_have_given_is_not_priced_at_the_first_ones_rates()
+-> anyhow::Result<()> {
+    // The one the turn is sent to does not answer, and its stand-in, at
+    // a tenth of the price, does.
+    let failing = MockServer::start_looping(vec![Round::server_error()]).await;
+    let other = MockServer::start_looping(vec![reporting()]).await;
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("config.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "default_provider = \"priced\"\n\n{}\nfailover = [\"other\"]\n\n\
+             [providers.priced.pricing]\n{PRICES}\n{}\n[providers.other.pricing]\n\
+             input_per_mtok = 0.3\noutput_per_mtok = 1.5\n",
+            failing.provider_toml("priced", "a-priced-model"),
+            other.provider_toml("other", "a-cheaper-model"),
+        ),
+    )?;
+    let source = Source::Files(vec![Candidate {
+        origin: Origin::Own,
+        file,
+    }]);
+    let (keeper, closing) = spent::begin(&tokio::runtime::Handle::current());
+
+    let mut chat = first(&source, &keeper).await?;
+    let view = ask(&mut chat.bridge, 1).await;
+    assert_eq!(other.request_count(), 1);
+    // The receipt names no dollars. The run's figure is the engine's, at
+    // the prices of the one that answered.
+    assert_eq!(billed(&view)?, Bill::default());
+    assert_eq!(view.spend, Some(Dollars::exact(EACH / 10, None)));
 
     chat.engine.shutdown().await?;
     closing.close().await;

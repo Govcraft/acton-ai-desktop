@@ -11,7 +11,7 @@
 //! engine's estimate, and the count is then shown as "about".
 //!
 //! Dollars are the engine's as well. Where the setup gives a provider a
-//! price, the engine says what an answer cost ([`Books::price`]) and what
+//! price, the engine says what an answer cost ([`Books::cost`]) and what
 //! was spent so far, against the setup's spend cap when it has one
 //! ([`spent`]). The app prices nothing itself: a provider with no price
 //! has no cost here, and that is never shown as zero.
@@ -89,13 +89,17 @@ pub type TokenCaps = Arc<BTreeMap<Arc<str>, TokenCap>>;
 #[serde(rename_all = "snake_case")]
 pub enum Cost {
     /// Nothing is said about dollars: the model runs on this machine, on
-    /// a plan or in the app, or the turn was answered before the app
-    /// showed what an answer costs.
+    /// a plan or in the app, another provider may have answered in its
+    /// place, or the turn was answered before the app showed what an
+    /// answer costs.
     #[default]
     NotShown,
     /// The answer came from a service the setup gives no price for, so
     /// what it cost is not known. It is not zero.
     NoPrice,
+    /// The setup gives a price, and the provider did not say what the
+    /// answer used, so there is nothing to price. It is not zero.
+    NotReported,
     /// What the setup's prices make of the tokens the answer took, in
     /// millionths of a dollar.
     Micros(u64),
@@ -103,16 +107,22 @@ pub enum Cost {
 
 impl Cost {
     /// What an answer cost: `priced` is what the engine's rates make of
-    /// its tokens, and `place` is where the turn was sent.
+    /// `usage`, the tokens its provider reported, and `place` is where
+    /// the turn was sent.
     ///
     /// A price in the setup is taken at its word wherever the model runs.
     /// Without one, an answer from another machine or a service by name
     /// cost something nobody here can name. One from this machine, from
     /// the app's own model or on a ChatGPT plan is not paid for by the
     /// token, and one from a place nobody can name is not guessed about.
+    ///
+    /// A usage of nothing at all means that the provider reported none,
+    /// never that none was used. The engine then prices nothing, and that
+    /// is not what the answer cost.
     #[must_use]
-    pub const fn of(priced: Option<u64>, place: &Sent) -> Self {
+    pub const fn of(priced: Option<u64>, usage: &Usage, place: &Sent) -> Self {
         match (priced, place) {
+            (Some(_), _) if usage.is_empty() => Self::NotReported,
             (Some(micros), _) => Self::Micros(micros),
             (None, Sent::Host(_)) => Self::NoPrice,
             (None, Sent::Here | Sent::BuiltIn | Sent::ChatGptPlan | Sent::Unknown) => {
@@ -370,18 +380,29 @@ impl Books {
         usage(&self.ai).await.map(|usage| Counted::of(&usage))
     }
 
-    /// What the setup's prices for `provider` make of `usage`, in
-    /// millionths of a dollar. `None` for a provider with no price.
+    /// What an answer to a turn sent to `provider`, at `place`, cost at
+    /// the setup's prices for `usage`.
     ///
     /// The rates and the arithmetic are the engine's, the ones its own
     /// count is made with. They are fixed when the engine starts, so this
     /// asks no actor and waits for nothing.
+    ///
+    /// Where the setup names others to try when `provider` cannot answer,
+    /// nothing is said: the engine does not tell which of them a turn's
+    /// tokens went to, and `provider`'s prices may be the wrong ones. The
+    /// run's figure is right there too, because the engine counts each
+    /// request at the prices of the provider that answered it.
     #[must_use]
-    pub fn price(&self, provider: &str, usage: &Usage) -> Option<u64> {
-        self.ai
+    pub fn cost(&self, provider: &str, usage: &Usage, place: &Sent) -> Cost {
+        if self.ai.provider_failover(provider).is_some() {
+            return Cost::NotShown;
+        }
+        let priced = self
+            .ai
             .pricing()
             .cost_for(provider, usage)
-            .map(|cost| cost.total_microusd)
+            .map(|cost| cost.total_microusd);
+        Cost::of(priced, usage, place)
     }
 }
 
@@ -491,18 +512,42 @@ mod tests {
     #[test]
     fn an_answer_costs_what_the_engine_priced_or_is_said_to_have_no_price() {
         let far = Sent::Host("api.example.com".to_owned());
+        let used = Usage {
+            input_tokens: 14_210,
+            output_tokens: 1_932,
+            ..Usage::default()
+        };
         // A price is taken at its word, wherever the model runs.
         for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(Cost::of(Some(42_100), place), Cost::Micros(42_100));
+            assert_eq!(Cost::of(Some(42_100), &used, place), Cost::Micros(42_100));
         }
         // An answer the setup prices at nothing cost nothing, and says so.
-        assert_eq!(Cost::of(Some(0), &Sent::Here), Cost::Micros(0));
+        assert_eq!(Cost::of(Some(0), &used, &Sent::Here), Cost::Micros(0));
         // No price for a service: not known, which is not nothing.
-        assert_eq!(Cost::of(None, &far), Cost::NoPrice);
+        assert_eq!(Cost::of(None, &used, &far), Cost::NoPrice);
         // No price for what is not paid for by the token: nothing is said.
         for place in [Sent::Here, Sent::BuiltIn, Sent::ChatGptPlan, Sent::Unknown] {
-            assert_eq!(Cost::of(None, &place), Cost::NotShown, "{place:?}");
+            assert_eq!(Cost::of(None, &used, &place), Cost::NotShown, "{place:?}");
         }
+    }
+
+    #[test]
+    fn an_answer_whose_tokens_were_not_reported_is_not_said_to_be_free() {
+        let far = Sent::Host("api.example.com".to_owned());
+        let silent = Usage::default();
+        // The engine prices no tokens at nothing. That is not the cost.
+        for place in [&far, &Sent::Here, &Sent::Unknown] {
+            assert_eq!(Cost::of(Some(0), &silent, place), Cost::NotReported);
+        }
+        // Without a price it is the price that is missing, or nothing is.
+        assert_eq!(Cost::of(None, &silent, &far), Cost::NoPrice);
+        assert_eq!(Cost::of(None, &silent, &Sent::Here), Cost::NotShown);
+        // Tokens from a cache alone are a report.
+        let cached = Usage {
+            cache_read_tokens: 10,
+            ..silent
+        };
+        assert_eq!(Cost::of(Some(3), &cached, &far), Cost::Micros(3));
     }
 
     #[test]

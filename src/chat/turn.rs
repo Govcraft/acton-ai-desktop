@@ -402,8 +402,8 @@ pub struct Asked {
 /// whichever way it ended: a turn that failed or was stopped used tokens
 /// too. This task asks, so the session never waits for the engine's
 /// accountant. What the answer cost is the engine's prices for the
-/// provider that answered, applied by the engine to the tokens it says
-/// the turn took.
+/// provider the turn was sent to, applied by the engine to the tokens it
+/// says the turn took (`Books::cost`).
 ///
 /// Stopping is hanging up: when `stop` fires, or the session that held its
 /// other end is gone, the engine's future is dropped and the engine cancels
@@ -429,12 +429,9 @@ pub async fn run(
         let turn = std::pin::pin!(conversation.send_streaming(question, &relay));
         match future::select(turn, stop).await {
             Either::Left((result, _)) => outcome_of(result, |usage| {
-                Cost::of(
-                    books
-                        .as_ref()
-                        .and_then(|books| books.price(&by.provider, usage)),
-                    &by.place,
-                )
+                books.as_ref().map_or(Cost::NotShown, |books| {
+                    books.cost(&by.provider, usage, &by.place)
+                })
             }),
             Either::Right(_) => (Outcome::Stopped, Vec::new()),
         }
