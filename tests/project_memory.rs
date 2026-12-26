@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::FactStoreConfig;
+use acton_ai::memory::{Fact, FactOrigin, FactStoreConfig};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent, Progress, Retry, Row, ToolCall};
 use acton_ai_desktop::engine::{self, Background, Engine, Opened};
+use acton_ai_desktop::memory::desk::{self, FactsBridge};
+use acton_ai_desktop::memory::facts::{self, Change, FactsView, History, Why};
 use acton_ai_desktop::memory::{Beside, Checked, InQuestion, MemoryView, Off, Wanted};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
@@ -499,4 +501,230 @@ fn starts(file: &Path) -> Fallible<Vec<u8>> {
 
 fn starts_of(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().copied().take(16).collect()
+}
+
+/// The facts as a person goes through them.
+struct Page(FactsBridge);
+
+impl Page {
+    /// Shows the facts of `chat`, once they were read.
+    async fn of(chat: &Chat) -> Fallible<Self> {
+        let mut page = Self(chat.engine.facts().ok_or("the chat has a project")?);
+        page.0.intents.send(desk::Intent::Open);
+        page.until(|view| view.facts.is_some()).await?;
+        Ok(page)
+    }
+
+    async fn until(&mut self, wanted: impl Fn(&FactsView) -> bool) -> Fallible<FactsView> {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let view = self.0.feed.latest();
+                if wanted(&view) {
+                    return Ok(view);
+                }
+                if !self.0.feed.changed().await {
+                    return Err("the facts are published no more".into());
+                }
+            }
+        })
+        .await?
+    }
+
+    async fn change(&mut self, change: Change) -> Fallible<facts::Outcome> {
+        let before = self.0.feed.latest().settled;
+        self.0.intents.send(desk::Intent::Change(change));
+        let view = self.until(|view| view.settled > before).await?;
+        Ok(view.outcome.ok_or("a change has an outcome")?)
+    }
+
+    async fn add(&mut self, content: &str) -> Fallible<Fact> {
+        let content = content.to_owned();
+        match self.change(Change::Add { content }).await? {
+            facts::Outcome::Saved(fact) => Ok(fact),
+            other => Err(format!("it was not saved: {other:?}").into()),
+        }
+    }
+
+    fn says(&mut self) -> Vec<String> {
+        let facts = self.0.feed.latest().facts;
+        facts
+            .iter()
+            .flat_map(|facts| facts.iter())
+            .map(|fact| fact.content.clone())
+            .collect()
+    }
+}
+
+/// `fact` with `content` in the place of what it says.
+fn correction(fact: &Fact, content: &str) -> Change {
+    Change::Correct {
+        fact: fact.id.clone(),
+        revision: fact.revision,
+        content: content.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_adds_corrects_and_forgets_and_the_open_chat_is_told() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let mut chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+    assert_eq!(page.says(), Vec::<String>::new());
+
+    let fact = page.add(FACT).await?;
+    assert_eq!(fact.source.origin, FactOrigin::Person);
+    assert_eq!(fact.source.app.as_deref(), Some(setup::APP));
+    assert_eq!(page.says(), [FACT]);
+    chat.ask(Answer::No).await?;
+    assert!(told(&model)?.contains(FACT));
+
+    let corrected = page.change(correction(&fact, CORRECTED)).await?;
+    assert!(matches!(corrected, facts::Outcome::Corrected(_)));
+    assert_eq!(page.says(), [CORRECTED]);
+    chat.ask(Answer::No).await?;
+    assert!(told(&model)?.contains(CORRECTED));
+
+    let gone = page
+        .change(Change::Forget {
+            fact: fact.id.clone(),
+            revision: 2,
+            erase: true,
+        })
+        .await?;
+    assert_eq!(
+        gone,
+        facts::Outcome::Forgotten {
+            fact: fact.id,
+            history: History::Erased
+        }
+    );
+    assert_eq!(page.says(), Vec::<String>::new());
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_follows_another_chat_and_writes_over_nothing() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let (one, other) = (rig.open(&model).await?, rig.open(&model).await?);
+    let (mut here, mut there) = (Page::of(&one).await?, Page::of(&other).await?);
+
+    let fact = here.add(FACT).await?;
+    // Nobody tells the other one: it looks.
+    there
+        .until(|view| view.facts.as_ref().is_some_and(|facts| facts.len() == 1))
+        .await?;
+    here.change(correction(&fact, CORRECTED)).await?;
+
+    // The second person still has the old text in front of them.
+    let refused = there.change(correction(&fact, "Something else.")).await?;
+    let facts::Outcome::NotDone(Why::ChangedSince(now)) = refused else {
+        panic!("it was written over: {refused:?}");
+    };
+    assert_eq!(now.content, CORRECTED);
+    assert_eq!(there.says(), [CORRECTED]);
+    one.close().await?;
+    other.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_saved_or_found_says_why() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+
+    let blank = Change::Add {
+        content: "  ".to_owned(),
+    };
+    let refused = page.change(blank).await?;
+    assert!(matches!(refused, facts::Outcome::NotDone(Why::Said(_))));
+
+    let fact = page.add(FACT).await?;
+    let again = Change::Add {
+        content: FACT.to_owned(),
+    };
+    assert_eq!(
+        page.change(again).await?,
+        facts::Outcome::AlreadySaved(fact.clone())
+    );
+
+    let forget = Change::Forget {
+        fact: fact.id,
+        revision: 1,
+        erase: false,
+    };
+    page.change(forget.clone()).await?;
+    assert_eq!(
+        page.change(forget).await?,
+        facts::Outcome::NotDone(Why::Gone)
+    );
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_without_memory_still_shows_what_is_remembered() -> Outcome {
+    let rig = Rig::new()?;
+    rig.saved().await?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let opening = Opening {
+        rest: "[cli]\nmemory = false\n",
+        ..rig.usual()
+    };
+    let mut chat = rig.open_with(&model, opening).await?;
+    assert_eq!(chat.engine.memory(), MemoryView::Off(Off::Setup));
+
+    let mut page = Page::of(&chat).await?;
+    assert_eq!(page.says(), [FACT]);
+    page.add("Tabs, not spaces.").await?;
+    page.0.intents.send(desk::Intent::Close);
+    page.until(|view| !view.open).await?;
+    page.0.intents.send(desk::Intent::Open);
+    page.until(|view| view.facts.as_ref().is_some_and(|facts| facts.len() == 2))
+        .await?;
+
+    // The person sees them. The model of this chat is told none.
+    chat.ask(Answer::No).await?;
+    assert!(!told(&model)?.contains(FACT));
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_opened_before_the_person_looks() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let opening = Opening {
+        rest: "[cli]\nmemory = false\n",
+        ..rig.usual()
+    };
+    let chat = rig.open_with(&model, opening).await?;
+    chat.close().await?;
+    assert!(!rig.facts().exists());
+
+    let opening = Opening {
+        memory: Wanted::default(),
+        ..rig.usual()
+    };
+    let chat = rig.open_with(&model, opening).await?;
+    assert!(chat.engine.facts().is_none());
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn facts_that_cannot_be_read_say_why_and_can_be_tried_again() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    // A folder stands where the file would.
+    std::fs::create_dir_all(rig.facts())?;
+    let chat = rig.open(&model).await?;
+    let bridge = chat.engine.facts().ok_or("the chat has a project")?;
+    let mut page = Page(bridge);
+    page.0.intents.send(desk::Intent::Open);
+    page.until(|view| view.unread.is_some()).await?;
+
+    std::fs::remove_dir(rig.facts())?;
+    page.0.intents.send(desk::Intent::Open);
+    page.until(|view| view.facts.is_some()).await?;
+    chat.close().await
 }
