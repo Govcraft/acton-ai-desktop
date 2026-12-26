@@ -4,14 +4,21 @@
 //! of settings, and each change it announces. The list is the engine's
 //! own, in the engine's order and words: what each setting is called,
 //! which heading it stands under, how its value reads and where the value
-//! came from. The app adds no setting and names none itself. The actor feeds them in as
-//! [`Event`]s and carries out the one [`Effect`] there is, which is to ask
-//! for the list again.
+//! came from. The app adds no setting and names none itself.
+//!
+//! A change the person asks for on the page goes the same way round: the
+//! state says what to ask the keeper, the keeper decides, and what it
+//! answers is shown under the setting. Nothing is changed in the list by
+//! the app: the keeper announces the change and lists the setting anew.
+//!
+//! The actor feeds all of it in as [`Event`]s and carries out each
+//! [`Effect`].
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::number::Finite;
 use crate::setup::Candidate;
 
 /// How many changes the record keeps. An engine that runs for days does
@@ -41,7 +48,106 @@ pub struct Entry {
     pub next: Option<Next>,
     /// The provider it belongs to, for a setting kept under a provider.
     pub provider: Option<Arc<str>>,
+    /// The key in parts, one for each table of the setup file, as the
+    /// keeper takes it in a change. A provider's name can have a dot in
+    /// it, so the parts cannot be read back out of [`key`](Self::key).
+    pub path: Arc<[String]>,
+    /// What a change to it takes.
+    pub takes: Takes,
+    /// Whether the engine says that something running can take a change
+    /// to it. That is the engine's word on the setting, and not yet a
+    /// promise: whoever owns the value has to carry the change out.
+    pub at_once: bool,
 }
+
+/// What a change to a setting takes, as far as the page can ask for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Takes {
+    /// Something the page has no control for.
+    #[default]
+    Other,
+    /// A number in this range, which is the engine's own. The engine's
+    /// keeper takes a number outside it, so the page holds a change to
+    /// the range before it asks.
+    Number {
+        /// The least it may be.
+        least: Finite,
+        /// The most it may be.
+        most: Finite,
+    },
+}
+
+/// How long a change the person asks for is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// For as long as this engine runs. A new chat starts an engine from
+    /// the file again.
+    ThisRun,
+    /// Written to the setup file, which the keeper does only for a file
+    /// the app named to it: the app's own.
+    Saved,
+}
+
+/// The value a change gives a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// A number.
+    Number(Finite),
+}
+
+/// A change the person asked for on the page, and what became of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// The setting it is about.
+    pub key: Arc<str>,
+    /// How long it was to be kept.
+    pub keep: Keep,
+    /// What became of it.
+    pub standing: Standing,
+}
+
+/// What became of a change the person asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The keeper has it and has not answered.
+    Asking,
+    /// The keeper made it.
+    Made {
+        /// Something the keeper wants known about how it was saved.
+        note: Option<Arc<str>>,
+    },
+    /// Nothing was changed, and why, in a sentence.
+    Refused(Arc<str>),
+}
+
+/// What the keeper said to a change.
+///
+/// A change the keeper holds for a typed word arrives here as
+/// [`Outcome::Held`] and nothing more: the word and what it stands for
+/// are for the person's eyes, and this version has no place to show them,
+/// so they are not taken in at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It is made.
+    Changed {
+        /// Something the keeper wants known about how it was saved.
+        note: Option<Arc<str>>,
+    },
+    /// It is not made, and why.
+    Refused(Arc<str>),
+    /// The keeper holds it until a word is typed.
+    Held,
+    /// An answer this build does not know.
+    Other,
+}
+
+/// What the page says when the keeper holds a change for a typed word.
+pub const NEEDS_A_WORD: &str = "Nothing was changed. The engine holds this change until a word \
+    is typed, and this version cannot ask you for one yet.";
+
+/// What the page says to an answer this build does not know.
+pub const NOT_UNDERSTOOD: &str =
+    "The engine answered in a way this version does not know. Look at the value above.";
 
 /// What the next start of the engine will have for a setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,11 +268,25 @@ pub struct SettingsView {
     pub entries: Arc<[Entry]>,
     /// The changes announced in this run, oldest first.
     pub record: Arc<[Change]>,
+    /// The change the person last asked for on the page, and what became
+    /// of it.
+    pub asked: Option<Asked>,
 }
 
-/// Something the keeper said.
+/// Something the keeper said, or the person asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The person asked for a setting to be changed.
+    Wanted {
+        /// The setting.
+        key: Arc<str>,
+        /// The new value, as the person typed it.
+        written: Arc<str>,
+        /// How long to keep it.
+        keep: Keep,
+    },
+    /// The keeper answered the change that was asked for.
+    Answered(Outcome),
     /// Its list of settings.
     Listed {
         /// The keeper's revision of the list.
@@ -193,10 +313,19 @@ pub enum Event {
 }
 
 /// What the actor does about an event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Ask the keeper for its list.
     Read,
+    /// Ask the keeper to change a setting, as the person.
+    Change {
+        /// The setting's key in parts.
+        path: Arc<[String]>,
+        /// Its new value.
+        value: Value,
+        /// How long to keep it.
+        keep: Keep,
+    },
 }
 
 /// What the engine holds, as far as the keeper has said.
@@ -209,6 +338,7 @@ pub struct SettingsState {
     /// In the keeper's order.
     entries: Vec<Entry>,
     record: VecDeque<Change>,
+    asked: Option<Asked>,
 }
 
 impl SettingsState {
@@ -230,9 +360,26 @@ impl SettingsState {
         self
     }
 
-    /// Takes in what the keeper said.
+    /// Takes in what the keeper said or the person asked for.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
+            Event::Wanted { key, written, keep } => self.wanted(key, &written, keep),
+            Event::Answered(outcome) => {
+                // An answer nobody waits for is not about what is shown.
+                if let Some(asked) = self
+                    .asked
+                    .as_mut()
+                    .filter(|asked| asked.standing == Standing::Asking)
+                {
+                    asked.standing = match outcome {
+                        Outcome::Changed { note } => Standing::Made { note },
+                        Outcome::Refused(why) => Standing::Refused(why),
+                        Outcome::Held => Standing::Refused(Arc::from(NEEDS_A_WORD)),
+                        Outcome::Other => Standing::Refused(Arc::from(NOT_UNDERSTOOD)),
+                    };
+                }
+                Vec::new()
+            }
             Event::Listed {
                 revision,
                 file,
@@ -256,6 +403,70 @@ impl SettingsState {
                 kept,
                 by,
             } => self.changed(at, revision, changes, kept, by),
+        }
+    }
+
+    /// The person asked for `key` to be `written`.
+    ///
+    /// What can be told here without the keeper is told here: that the
+    /// setting is not one the page can change, that what was typed is not
+    /// a number or is outside the range the engine lists for it, that
+    /// there is no file to save to. Everything else is the keeper's to
+    /// judge.
+    fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
+        // One at a time: the keeper's answer names no change, so it is
+        // the answer to the one that waits.
+        if self
+            .asked
+            .as_ref()
+            .is_some_and(|asked| asked.standing == Standing::Asking)
+        {
+            return Vec::new();
+        }
+        let judged = self.judge(&key, written, keep);
+        let (standing, effects) = match judged {
+            Ok((path, value)) => (Standing::Asking, vec![Effect::Change { path, value, keep }]),
+            Err(why) => (Standing::Refused(Arc::from(why)), Vec::new()),
+        };
+        self.asked = Some(Asked {
+            key,
+            keep,
+            standing,
+        });
+        effects
+    }
+
+    fn judge(
+        &self,
+        key: &str,
+        written: &str,
+        keep: Keep,
+    ) -> Result<(Arc<[String]>, Value), String> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| &*entry.key == key)
+            .ok_or("The engine does not list this setting any more.")?;
+        if keep == Keep::Saved && self.saves_to.is_none() {
+            return Err("There is no file of the app's own to save to.".to_owned());
+        }
+        match &entry.takes {
+            Takes::Other => Err("This setting is not changed here.".to_owned()),
+            Takes::Number { least, most } => {
+                let number = Finite::written(written).ok_or_else(|| {
+                    format!(
+                        "\"{}\" is not a number. It takes one from {least} to {most}.",
+                        written.trim()
+                    )
+                })?;
+                if number.within(*least, *most) {
+                    Ok((Arc::clone(&entry.path), Value::Number(number)))
+                } else {
+                    Err(format!(
+                        "{number} is outside what it takes: a number from {least} to {most}."
+                    ))
+                }
+            }
         }
     }
 
@@ -324,6 +535,7 @@ impl SettingsState {
             saves_to: self.saves_to.clone(),
             entries: self.entries.iter().cloned().collect(),
             record: self.record.iter().cloned().collect(),
+            asked: self.asked.clone(),
         }
     }
 }
@@ -617,6 +829,215 @@ mod tests {
             view.record[RECORD_MAX - 1].now.as_deref(),
             Some(last.as_str())
         );
+    }
+
+    /// A list with one temperature the page can change, saved to `file`.
+    fn with_a_temperature(file: Option<&str>) -> SettingsState {
+        let number = |written| Finite::written(written).expect("a number");
+        let mut state = SettingsState::default();
+        state.apply(Event::Listed {
+            revision: 0,
+            file: file.map(PathBuf::from),
+            entries: vec![
+                Entry {
+                    path: ["providers", "gpt-5.2", "temperature"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    takes: Takes::Number {
+                        least: number("0"),
+                        most: number("2"),
+                    },
+                    at_once: true,
+                    ..entry("providers.gpt-5.2.temperature", "0.7")
+                },
+                entry("providers.gpt-5.2.model", "\"gpt-5.2\""),
+            ],
+        });
+        state
+    }
+
+    fn wanted(key: &str, written: &str, keep: Keep) -> Event {
+        Event::Wanted {
+            key: Arc::from(key),
+            written: Arc::from(written),
+            keep,
+        }
+    }
+
+    fn standing(state: &SettingsState) -> Option<Standing> {
+        state.view().asked.map(|asked| asked.standing)
+    }
+
+    const WARMTH: &str = "providers.gpt-5.2.temperature";
+
+    #[test]
+    fn a_change_the_person_asks_for_goes_to_the_keeper_by_the_keys_own_parts() {
+        let mut state = with_a_temperature(None);
+
+        let effects = state.apply(wanted(WARMTH, " 0.2 ", Keep::ThisRun));
+
+        // The provider's name has a dot in it: the parts are the keeper's
+        // own, and not read back out of the key as it is shown.
+        assert_eq!(
+            effects,
+            vec![Effect::Change {
+                path: ["providers", "gpt-5.2", "temperature"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                value: Value::Number(Finite::written("0.2").expect("a number")),
+                keep: Keep::ThisRun,
+            }]
+        );
+        assert_eq!(standing(&state), Some(Standing::Asking));
+        // Nothing in the list is changed by asking.
+        assert_eq!(
+            state.view().entries[0].value.as_deref(),
+            Some("0.7"),
+            "the keeper says what a setting holds"
+        );
+    }
+
+    #[test]
+    fn the_keepers_answer_is_shown_under_the_setting() {
+        let mut state = with_a_temperature(None);
+        state.apply(wanted(WARMTH, "0.2", Keep::ThisRun));
+
+        assert!(
+            state
+                .apply(Event::Answered(Outcome::Changed { note: None }))
+                .is_empty()
+        );
+        assert_eq!(standing(&state), Some(Standing::Made { note: None }));
+
+        state.apply(wanted(WARMTH, "0.3", Keep::ThisRun));
+        state.apply(Event::Answered(Outcome::Refused(Arc::from("Not now."))));
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from("Not now.")))
+        );
+    }
+
+    #[test]
+    fn a_change_the_keeper_holds_for_a_word_reads_as_not_made() {
+        let mut state = with_a_temperature(None);
+        state.apply(wanted(WARMTH, "0.2", Keep::ThisRun));
+
+        state.apply(Event::Answered(Outcome::Held));
+
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(NEEDS_A_WORD)))
+        );
+        assert!(NEEDS_A_WORD.starts_with("Nothing was changed."));
+    }
+
+    #[test]
+    fn what_is_not_a_number_or_out_of_range_never_reaches_the_keeper() {
+        let mut state = with_a_temperature(None);
+
+        for (written, says) in [
+            (
+                "warm",
+                "\"warm\" is not a number. It takes one from 0 to 2.",
+            ),
+            ("", "\"\" is not a number. It takes one from 0 to 2."),
+            ("5", "5 is outside what it takes: a number from 0 to 2."),
+            (
+                "-0.1",
+                "-0.1 is outside what it takes: a number from 0 to 2.",
+            ),
+        ] {
+            assert!(
+                state
+                    .apply(wanted(WARMTH, written, Keep::ThisRun))
+                    .is_empty(),
+                "{written}"
+            );
+            assert_eq!(standing(&state), Some(Standing::Refused(Arc::from(says))));
+        }
+        // The ends of the range are in it.
+        for written in ["0", "2"] {
+            assert_eq!(
+                state.apply(wanted(WARMTH, written, Keep::ThisRun)).len(),
+                1,
+                "{written}"
+            );
+            state.apply(Event::Answered(Outcome::Changed { note: None }));
+        }
+    }
+
+    #[test]
+    fn a_setting_the_page_has_no_control_for_is_not_changed() {
+        let mut state = with_a_temperature(None);
+
+        assert!(
+            state
+                .apply(wanted("providers.gpt-5.2.model", "0.2", Keep::ThisRun))
+                .is_empty()
+        );
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(
+                "This setting is not changed here."
+            )))
+        );
+        assert!(
+            state
+                .apply(wanted("cli.approval", "\"auto\"", Keep::ThisRun))
+                .is_empty()
+        );
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(
+                "The engine does not list this setting any more."
+            )))
+        );
+    }
+
+    #[test]
+    fn a_change_is_saved_only_where_the_keeper_has_a_file_to_write() {
+        let mut none = with_a_temperature(None);
+        assert!(none.apply(wanted(WARMTH, "0.2", Keep::Saved)).is_empty());
+        assert_eq!(
+            standing(&none),
+            Some(Standing::Refused(Arc::from(
+                "There is no file of the app's own to save to."
+            )))
+        );
+
+        let mut own = with_a_temperature(Some("/home/dana/own.toml"));
+        let effects = own.apply(wanted(WARMTH, "0.2", Keep::Saved));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Change {
+                    keep: Keep::Saved,
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn one_change_is_asked_at_a_time_and_a_stray_answer_changes_nothing() {
+        let mut state = with_a_temperature(None);
+
+        // An answer nobody waits for.
+        state.apply(Event::Answered(Outcome::Changed { note: None }));
+        assert_eq!(standing(&state), None);
+
+        assert_eq!(state.apply(wanted(WARMTH, "0.2", Keep::ThisRun)).len(), 1);
+        // The keeper's answer names no change, so a second is not sent
+        // while the first waits.
+        assert!(state.apply(wanted(WARMTH, "0.9", Keep::ThisRun)).is_empty());
+        assert_eq!(standing(&state), Some(Standing::Asking));
+        state.apply(Event::Answered(Outcome::Changed { note: None }));
+        // A second answer is not about what is shown.
+        state.apply(Event::Answered(Outcome::Refused(Arc::from("Late."))));
+        assert_eq!(standing(&state), Some(Standing::Made { note: None }));
     }
 
     #[test]

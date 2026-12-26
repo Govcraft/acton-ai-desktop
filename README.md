@@ -74,16 +74,23 @@ The engine counts what the provider is sent and what it writes, and refuses its 
 
 The app remembers the model and the effort for its next start.
 
-### See the settings
+### See and change the settings
 
 **Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
 
 - The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
 - The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the config file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
-- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ. The approval line says what the window does: it asks before each change, and a file that says `auto` is not followed. The sandbox line says what the tools really have in this chat. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
+- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does: it asks before each change, and a file that says `auto` is not followed. The sandbox line says what the tools really have in this chat. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-The page shows settings and does not change them yet. The model and the effort are changed under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
+One setting can be changed on the page so far: the temperature of the model that answers the chat. **Change** on its line opens a field, and the change counts from your next message.
+
+- **Use in this chat** keeps it until a new chat or another start of the engine, and writes nothing. `Enter` in the field does the same.
+- **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
+- A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
+- The temperature of another model is changed in a chat that this model answers.
+
+The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
 The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed.
 

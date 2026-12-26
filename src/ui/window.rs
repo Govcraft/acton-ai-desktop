@@ -32,7 +32,10 @@ use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
-use crate::settings::{Feed as SettingsFeed, SettingsView};
+use crate::settings::{
+    Feed as SettingsFeed, Intent as SettingsIntent, Intents as SettingsIntents, Keep, SettingsView,
+    Standing as ChangeStanding,
+};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
 
@@ -111,6 +114,8 @@ pub struct Behind {
     pub tools: Tools,
     /// What the engine holds, as its settings actor publishes it.
     pub settings: SettingsFeed,
+    /// Where the window says what the person does on the settings page.
+    pub changes: SettingsIntents,
 }
 
 /// The saved chats, as a chat window is given them.
@@ -154,6 +159,10 @@ pub struct ChatWindow {
     listing: bool,
     /// What the engine holds, as the settings actor last published it.
     settings: SettingsView,
+    /// Where the window says what the person does on the settings page.
+    changes: SettingsIntents,
+    /// The setting the person is changing, with what they have typed.
+    editing: Option<Editing>,
     /// Whether the settings are open in the place of the chat.
     settings_open: bool,
     /// What has the keyboard while the settings are open, so that the
@@ -225,6 +234,14 @@ struct Opening {
     leaves: Leaves,
 }
 
+/// A setting that is being given a new value.
+struct Editing {
+    /// The setting, by the key the page shows it under.
+    key: Arc<str>,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
 /// A chat that is being given a title.
 struct Renaming {
     chat: ChatId,
@@ -247,6 +264,7 @@ impl ChatWindow {
             running,
             tools,
             settings: mut held,
+            changes,
         } = behind;
         let settings_now = held.latest();
         // The settings follow the engine's own keeper, through the actor
@@ -256,6 +274,7 @@ impl ChatWindow {
                 let view = held.latest();
                 let shown = this.update(cx, |this, cx| {
                     this.settings = view;
+                    this.close_a_change_that_was_made();
                     cx.notify();
                 });
                 if shown.is_err() {
@@ -373,6 +392,8 @@ impl ChatWindow {
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
             settings: settings_now,
+            changes,
+            editing: None,
             settings_open: false,
             settings_focus: cx.focus_handle(),
             queued: None,
@@ -553,7 +574,11 @@ impl ChatWindow {
                 this.rename(window, cx);
             }
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        // The title it has is selected, so typing takes its place.
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
         self.confirming = None;
         self.renaming = Some(Renaming {
             chat: chat.id.clone(),
@@ -660,10 +685,95 @@ impl ChatWindow {
         if self.settings_open {
             window.focus(&self.settings_focus, cx);
         } else {
+            // A value that was typed and not sent is let go with the page.
+            self.editing = None;
             self.composer
                 .update(cx, |composer, cx| composer.focus(window, cx));
         }
         cx.notify();
+    }
+
+    /// Goes to what is picked under the message box: back to the chat,
+    /// with the list of models and the effort levels open.
+    pub(super) fn show_the_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
+        self.listing = true;
+        cx.notify();
+    }
+
+    /// Opens a field for a new value of the setting under `key`, holding
+    /// the value it has. Enter in the field uses the value in this chat,
+    /// which is the way that writes nothing.
+    pub(super) fn edit_setting(
+        &mut self,
+        key: &Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.settings.entries.iter().find(|entry| entry.key == *key) else {
+            return;
+        };
+        let has = entry.value.as_deref().unwrap_or_default().to_owned();
+        let takes = settings::takes_line(&entry.takes);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(SharedString::from(has))
+                .placeholder(SharedString::from(takes))
+        });
+        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.change_setting(Keep::ThisRun, cx);
+            }
+        });
+        // The value it has is selected, so typing takes its place.
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.editing = Some(Editing {
+            key: Arc::clone(key),
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Asks the engine for the change that was typed. The field stays
+    /// until the engine has made the change, so that a value it refuses
+    /// can be put right.
+    pub(super) fn change_setting(&mut self, keep: Keep, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        let written = editing.input.read(cx).value();
+        self.changes.send(SettingsIntent::Change {
+            key: Arc::clone(&editing.key),
+            written: Arc::from(written.as_ref()),
+            keep,
+        });
+        cx.notify();
+    }
+
+    /// The person leaves the setting as it is after all.
+    pub(super) fn keep_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        window.focus(&self.settings_focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the field of a change the engine has made. One it refused
+    /// keeps its field.
+    fn close_a_change_that_was_made(&mut self) {
+        let made = self.settings.asked.as_ref().is_some_and(|asked| {
+            matches!(asked.standing, ChangeStanding::Made { .. })
+                && self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|editing| editing.key == asked.key)
+        });
+        if made {
+            self.editing = None;
+        }
     }
 
     /// The person picked a model in the list.
@@ -1147,6 +1257,10 @@ impl ChatWindow {
                 .map_or(0, |since| since.as_secs()),
             answers: &self.answers,
             tools: &self.tools,
+            editing: self
+                .editing
+                .as_ref()
+                .map(|editing| (&*editing.key, &editing.input)),
         };
         settings::pane(&shown, palette, cx)
     }
