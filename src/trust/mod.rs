@@ -22,6 +22,7 @@
 pub mod shown;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use acton_ai::cli::trust::{SANDBOX_BY_DEFAULT, default_sandbox, needs_approval};
 use acton_ai::config::{ActonAIConfig, ApprovalMode};
@@ -76,6 +77,9 @@ impl Changes {
 pub fn can_change(tool: &str) -> bool {
     needs_approval(tool)
 }
+
+/// The tool that runs a shell command, by the engine's name for it.
+pub const SHELL: &str = "bash";
 
 /// Why a call did not run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,9 +253,12 @@ pub enum NoFolder {
     Root,
     /// The folder could not be used, and why.
     Unusable(String),
-    /// A ChatGPT sign-in is kept in the folder or would be, or the folder
-    /// is inside the one it is kept in.
+    /// The folder is one a ChatGPT sign-in is kept in or would be, or is
+    /// inside one.
     HoldsSignIn,
+    /// A ChatGPT sign-in is kept inside the folder or would be, and the
+    /// setup lists tools that run without a question.
+    SignInUnasked,
 }
 
 impl NoFolder {
@@ -263,6 +270,9 @@ impl NoFolder {
             Self::Root => "tools off: started in /".to_owned(),
             Self::Unusable(reason) => format!("tools off: {}", shown::one_line(reason, 80)),
             Self::HoldsSignIn => "tools off: ChatGPT sign-ins are kept in this folder".to_owned(),
+            Self::SignInUnasked => "tools off: ChatGPT sign-ins are kept inside this folder, \
+                                    and your setup runs tools without asking"
+                .to_owned(),
         }
     }
 }
@@ -319,31 +329,85 @@ fn resolved(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Takes the tools away from a folder that would let them read a saved
-/// sign-in: one that contains a folder of `kept`, or lies inside one.
+/// How the tools' folder lies to the folders a ChatGPT sign-in is kept in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// No sign-in is kept in the folder, and none would be.
+    Apart,
+    /// A sign-in is kept somewhere inside the folder, or would be once
+    /// one is made.
+    Holds,
+    /// The folder is one a sign-in is kept in, or is inside one.
+    Inside,
+}
+
+/// How `folder` lies to the folders of `kept`.
 ///
-/// The model's tools read files in their folder without a question. The
-/// tokens of a ChatGPT sign-in are files, so no model gets tools in a
-/// folder they are in, whichever model answers and whoever is signed in.
 /// Links are followed on both sides, since a tool follows them too. A
-/// folder that is kept need not exist yet: a sign-in can be made later.
+/// folder that is kept need not exist yet: a sign-in can be made later,
+/// while the tools are at work.
+#[must_use]
+pub fn reach(folder: &Path, kept: &[PathBuf]) -> Reach {
+    let tools = resolved(folder);
+    let kept: Vec<PathBuf> = kept.iter().map(|kept| resolved(kept)).collect();
+    if kept.iter().any(|kept| tools.starts_with(kept)) {
+        Reach::Inside
+    } else if kept.iter().any(|kept| kept.starts_with(&tools)) {
+        Reach::Holds
+    } else {
+        Reach::Apart
+    }
+}
+
+/// Takes the tools away from a folder where nothing would keep them from
+/// a saved sign-in.
+///
+/// The tokens of a ChatGPT sign-in are files. The engine keeps its file
+/// tools out of the folder they are in, and its sandbox keeps commands
+/// out. Where the sandbox does not, a person reading every command is
+/// what is left. So two folders still get no tools:
+///
+/// - one that is a sign-in's folder or lies inside one, where everything
+///   the tools could touch is the sign-in;
+/// - one a sign-in is kept inside of, when the setup lists tools that run
+///   without a question: nobody would read a command before it runs.
 ///
 /// # Errors
 ///
-/// Returns [`NoFolder::HoldsSignIn`] for such a folder, and the reason it
-/// was given for a folder that was already refused.
-pub fn apart_from(folder: Folder, kept: &[PathBuf]) -> Folder {
+/// Returns the reason for such a folder, and the reason it was given for
+/// a folder that was already refused.
+pub fn apart_from(folder: Folder, kept: &[PathBuf], changes: Changes) -> Folder {
     let folder = folder?;
-    let tools = resolved(&folder);
-    let reaches = kept
-        .iter()
-        .map(|kept| resolved(kept))
-        .any(|kept| kept.starts_with(&tools) || tools.starts_with(&kept));
-    if reaches {
-        Err(NoFolder::HoldsSignIn)
-    } else {
-        Ok(folder)
+    match (reach(&folder, kept), changes) {
+        (Reach::Inside, _) => Err(NoFolder::HoldsSignIn),
+        (Reach::Holds, Changes::AsListed) => Err(NoFolder::SignInUnasked),
+        (Reach::Holds | Reach::Apart, _) => Ok(folder),
     }
+}
+
+/// Whether the person is asked about every shell command, with no way to
+/// allow the rest in advance.
+///
+/// The engine says so when a sign-in is kept inside the tools' folder
+/// and it could not prove that its sandbox keeps a command out. It
+/// decides that once, when it starts, from the sign-ins that exist then.
+/// A person can sign in later, so the app also says so for a sign-in
+/// that would be kept inside the folder, unless the system itself keeps
+/// every command in: that is checked again for each command.
+#[must_use]
+pub fn shell_each_time(engine_says: bool, reach: Reach, confinement: Confinement) -> bool {
+    engine_says || (reach == Reach::Holds && confinement != Confinement::Kernel)
+}
+
+/// What keeps a shell command from a sign-in saved inside the tools'
+/// folder, beyond the sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Safeguards {
+    /// The person is asked about every shell command. "Always" is not an
+    /// answer for the shell.
+    pub shell_each_time: bool,
+    /// What the engine said about it when it started, a sentence each.
+    pub notices: Arc<[Arc<str>]>,
 }
 
 /// The tools a window's model has, as the engine reports them.
@@ -359,6 +423,8 @@ pub enum Tools {
         confinement: Confinement,
         /// What happens to a call that can change something.
         changes: Changes,
+        /// What keeps a command from a sign-in saved inside the folder.
+        safeguards: Safeguards,
     },
 }
 
@@ -372,8 +438,32 @@ impl Tools {
             Self::On {
                 confinement,
                 changes,
+                safeguards,
                 ..
-            } => format!("{} · {}", confinement.label(), changes.label()),
+            } => {
+                let held = format!("{} · {}", confinement.label(), changes.label());
+                // Only where the person is asked at all.
+                if safeguards.shell_each_time && *changes == Changes::Ask {
+                    format!("{held} · asks about every command")
+                } else {
+                    held
+                }
+            }
+        }
+    }
+
+    /// Whether the person is asked about every shell command.
+    #[must_use]
+    pub fn shell_each_time(&self) -> bool {
+        matches!(self, Self::On { safeguards, .. } if safeguards.shell_each_time)
+    }
+
+    /// What the engine said about a sign-in inside the tools' folder.
+    #[must_use]
+    pub fn notices(&self) -> &[Arc<str>] {
+        match self {
+            Self::On { safeguards, .. } => &safeguards.notices,
+            Self::Off(_) => &[],
         }
     }
 }
@@ -489,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_holds_a_sign_in_gives_the_model_no_tools() {
+    fn where_a_folder_lies_to_a_sign_in_is_told_apart() {
         let home = tempfile::tempdir().expect("a folder for the test");
         let home = home.path().canonicalize().expect("it exists");
         let kept = home.join(".config/acton-ai-desktop/chatgpt");
@@ -497,41 +587,106 @@ mod tests {
         let project = home.join("project");
         std::fs::create_dir_all(&project).expect("a project");
         let kept = [kept];
-        let refused = Err(NoFolder::HoldsSignIn);
 
-        // Beside it: fine.
-        assert_eq!(apart_from(Ok(project.clone()), &kept), Ok(project.clone()));
+        // Beside it.
+        assert_eq!(reach(&project, &kept), Reach::Apart);
         // Above it, at any height.
-        assert_eq!(apart_from(Ok(home.clone()), &kept), refused);
-        assert_eq!(apart_from(Ok(home.join(".config")), &kept), refused);
+        assert_eq!(reach(&home, &kept), Reach::Holds);
+        assert_eq!(reach(&home.join(".config"), &kept), Reach::Holds);
         assert_eq!(
-            apart_from(Ok(home.join(".config/acton-ai-desktop")), &kept),
-            refused
+            reach(&home.join(".config/acton-ai-desktop"), &kept),
+            Reach::Holds
         );
         // The folder itself, and inside it.
-        assert_eq!(apart_from(Ok(kept[0].clone()), &kept), refused);
-        assert_eq!(apart_from(Ok(kept[0].join("accounts")), &kept), refused);
+        assert_eq!(reach(&kept[0], &kept), Reach::Inside);
+        assert_eq!(reach(&kept[0].join("accounts"), &kept), Reach::Inside);
         // A name that only starts the same is another folder.
         let alike = home.join(".conf");
         std::fs::create_dir_all(&alike).expect("a folder");
-        assert_eq!(apart_from(Ok(alike.clone()), &kept), Ok(alike));
-        // No folder stays no folder, with its own reason.
-        assert_eq!(apart_from(Err(NoFolder::Home), &kept), Err(NoFolder::Home));
-        assert!(NoFolder::HoldsSignIn.label().contains("ChatGPT sign-in"));
+        assert_eq!(reach(&alike, &kept), Reach::Apart);
+        // With no sign-in anywhere, every folder is apart.
+        assert_eq!(reach(&home, &[]), Reach::Apart);
     }
 
     #[test]
-    fn a_sign_in_that_is_not_made_yet_is_kept_apart_too() {
+    fn tools_work_around_a_sign_in_only_where_the_person_is_asked() {
+        let home = tempfile::tempdir().expect("a folder for the test");
+        let home = home.path().canonicalize().expect("it exists");
+        let kept = home.join(".config/acton-ai-desktop/chatgpt");
+        std::fs::create_dir_all(kept.join("accounts")).expect("the sign-in's folder");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).expect("a project");
+        let kept = [kept];
+
+        for changes in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
+            // Beside it: fine, whatever the setup says.
+            assert_eq!(
+                apart_from(Ok(project.clone()), &kept, changes),
+                Ok(project.clone())
+            );
+            // In it: never.
+            assert_eq!(
+                apart_from(Ok(kept[0].clone()), &kept, changes),
+                Err(NoFolder::HoldsSignIn)
+            );
+            assert_eq!(
+                apart_from(Ok(kept[0].join("accounts")), &kept, changes),
+                Err(NoFolder::HoldsSignIn)
+            );
+            // No folder stays no folder, with its own reason.
+            assert_eq!(
+                apart_from(Err(NoFolder::Home), &kept, changes),
+                Err(NoFolder::Home)
+            );
+        }
+        // Around it: where a command waits for a yes, or never runs.
+        assert_eq!(
+            apart_from(Ok(home.clone()), &kept, Changes::Ask),
+            Ok(home.clone())
+        );
+        assert_eq!(
+            apart_from(Ok(home.clone()), &kept, Changes::Refuse),
+            Ok(home.clone())
+        );
+        // Not where the setup lets tools run without a question.
+        assert_eq!(
+            apart_from(Ok(home.clone()), &kept, Changes::AsListed),
+            Err(NoFolder::SignInUnasked)
+        );
+        assert!(NoFolder::HoldsSignIn.label().contains("ChatGPT sign-in"));
+        assert!(NoFolder::SignInUnasked.label().contains("without asking"));
+    }
+
+    #[test]
+    fn a_sign_in_that_is_not_made_yet_counts_too() {
         let home = tempfile::tempdir().expect("a folder for the test");
         let home = home.path().canonicalize().expect("it exists");
         std::fs::create_dir_all(home.join(".config")).expect("a folder");
         // Nobody has signed in: the folder is not there yet.
         let kept = [home.join(".config/acton-ai-desktop/chatgpt")];
 
+        assert_eq!(reach(&home.join(".config"), &kept), Reach::Holds);
         assert_eq!(
-            apart_from(Ok(home.join(".config")), &kept),
-            Err(NoFolder::HoldsSignIn)
+            apart_from(Ok(home.join(".config")), &kept, Changes::AsListed),
+            Err(NoFolder::SignInUnasked)
         );
+    }
+
+    #[test]
+    fn every_command_is_asked_about_where_nothing_else_keeps_it_from_a_sign_in() {
+        let (off, partial, on) = (Confinement::None, Confinement::Apart, Confinement::Kernel);
+
+        // The engine could not prove its sandbox keeps a command out.
+        assert!(shell_each_time(true, Reach::Holds, on));
+        assert!(shell_each_time(true, Reach::Holds, off));
+        // The engine found no sign-in when it started. One made later is
+        // inside the folder, and only the system would keep a command out.
+        assert!(shell_each_time(false, Reach::Holds, off));
+        assert!(shell_each_time(false, Reach::Holds, partial));
+        assert!(!shell_each_time(false, Reach::Holds, on));
+        // No sign-in is or would be inside the folder.
+        assert!(!shell_each_time(false, Reach::Apart, off));
+        assert!(!shell_each_time(false, Reach::Apart, on));
     }
 
     #[cfg(unix)]
@@ -545,14 +700,16 @@ mod tests {
         std::os::unix::fs::symlink(&real, home.join(".config")).expect("a link");
         let kept = [home.join(".config/acton-ai-desktop/chatgpt")];
 
-        assert_eq!(
-            apart_from(Ok(home.join("dotfiles")), &kept),
-            Err(NoFolder::HoldsSignIn)
-        );
+        assert_eq!(reach(&home.join("dotfiles"), &kept), Reach::Holds);
         // And a link that leads to it is the folder it leads to.
         let way_in = home.join("project");
         std::os::unix::fs::symlink(&real, &way_in).expect("a link");
-        assert_eq!(apart_from(Ok(way_in), &kept), Err(NoFolder::HoldsSignIn));
+        assert_eq!(reach(&way_in, &kept), Reach::Holds);
+        // One that leads into the sign-in is inside it.
+        let straight_in = home.join("tokens");
+        std::os::unix::fs::symlink(real.join("acton-ai-desktop/chatgpt"), &straight_in)
+            .expect("a link");
+        assert_eq!(reach(&straight_in, &kept), Reach::Inside);
     }
 
     #[test]
@@ -571,13 +728,32 @@ mod tests {
 
     #[test]
     fn the_status_row_says_how_the_tools_are_held_back() {
-        let on = Tools::On {
+        let on = |changes, shell_each_time| Tools::On {
             folder: PathBuf::from("/work"),
             confinement: Confinement::Kernel,
-            changes: Changes::Ask,
+            changes,
+            safeguards: Safeguards {
+                shell_each_time,
+                notices: Arc::default(),
+            },
         };
 
-        assert_eq!(on.label(), "sandbox on · asks before changes");
+        assert_eq!(
+            on(Changes::Ask, false).label(),
+            "sandbox on · asks before changes"
+        );
+        assert_eq!(
+            on(Changes::Ask, true).label(),
+            "sandbox on · asks before changes · asks about every command"
+        );
+        // Nothing is asked where changes are refused.
+        assert_eq!(
+            on(Changes::Refuse, true).label(),
+            "sandbox on · refuses changes"
+        );
+        assert!(on(Changes::Ask, true).shell_each_time());
+        assert!(!on(Changes::Ask, false).shell_each_time());
+        assert!(!Tools::Off(NoFolder::Home).shell_each_time());
         assert_eq!(
             Tools::Off(NoFolder::Home).label(),
             "tools off: started in the home folder"

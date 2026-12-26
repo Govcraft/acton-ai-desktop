@@ -612,6 +612,9 @@ pub struct ChatState {
     /// The tools the person answered "always" for. It lasts as long as this
     /// state does: until the app closes, or its session is started again.
     always: BTreeSet<Arc<str>>,
+    /// The tools the person is asked about every time. "Always" is no
+    /// answer for one of them.
+    each_time: Arc<[Arc<str>]>,
     /// What answers the next message.
     answers: Answers,
 }
@@ -657,9 +660,7 @@ impl ChatState {
         }
         Self {
             settled: settled.into(),
-            live: None,
-            always: BTreeSet::new(),
-            answers: Answers::default(),
+            ..Self::default()
         }
     }
 
@@ -691,6 +692,14 @@ impl ChatState {
     #[must_use]
     pub fn answered_by(mut self, answers: Answers) -> Self {
         self.answers = answers;
+        self
+    }
+
+    /// The same conversation, in which the person is asked about every
+    /// call of these tools.
+    #[must_use]
+    pub fn asking_each_time(mut self, tools: Arc<[Arc<str>]>) -> Self {
+        self.each_time = tools;
         self
     }
 
@@ -961,7 +970,9 @@ impl ChatState {
         else {
             return decide(&tool, Ruling::Refuse(Refusal::Unanswered));
         };
-        let always = self.always.contains(&tool);
+        let each_time = self.each_time.contains(&tool);
+        // An "always" from before the tool was one of these does not count.
+        let always = !each_time && self.always.contains(&tool);
         let consent = if always {
             Consent::AlwaysAllowed
         } else {
@@ -969,6 +980,7 @@ impl ChatState {
                 approval: approval.clone(),
                 waited: Duration::ZERO,
                 open: false,
+                each_time,
             }
         };
         let asked = (!always).then_some(at);
@@ -1021,6 +1033,17 @@ impl ChatState {
             return Vec::new();
         }
         let name = tool.call.name.clone();
+        // The window offers no "always" for a question that is put every
+        // time. One that arrives anyway is a yes to this call alone.
+        let answer = match (answer, &tool.call.consent) {
+            (
+                Answer::Always,
+                Consent::Asking {
+                    each_time: true, ..
+                },
+            ) => Answer::Yes,
+            (answer, _) => answer,
+        };
         let (consent, ruling) = match answer {
             Answer::Yes => (Consent::Allowed, Ruling::Approve),
             Answer::Always => (Consent::AlwaysAllowed, Ruling::Approve),
@@ -1116,6 +1139,7 @@ impl ChatState {
             settled: Arc::default(),
             live: Some(live.clone()),
             always: BTreeSet::new(),
+            each_time: Arc::clone(&self.each_time),
             answers: self.answers.clone(),
         };
         // What the end would ask of the session is not carried out.
@@ -1680,6 +1704,7 @@ mod tests {
                 approval,
                 waited: Duration::ZERO,
                 open: false,
+                each_time: false,
             }
         );
         // What is shown is what will run.
@@ -1776,6 +1801,7 @@ mod tests {
                 approval: approval.clone(),
                 waited: OPENS_AFTER / 2,
                 open: false,
+                each_time: false,
             }
         );
 
@@ -1786,6 +1812,7 @@ mod tests {
                 approval,
                 waited: LATER,
                 open: true,
+                each_time: false,
             }
         );
     }
@@ -1945,6 +1972,70 @@ mod tests {
 
         let (_, effects) = ask(&mut state, "call_3", "bash", Value::Null, start + LATER);
         assert!(effects.is_empty(), "another tool still asks");
+    }
+
+    #[test]
+    fn a_tool_that_is_asked_about_every_time_takes_no_always() {
+        let each_time: Arc<[Arc<str>]> = Arc::from([Arc::from("bash")]);
+        let mut state = ChatState::new().asking_each_time(each_time);
+        let start = Instant::now();
+        let first_turn = running(&mut state, start);
+        let (first, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+        let (second, _) = ask(&mut state, "call_2", "bash", Value::Null, start);
+        let (write, _) = ask(&mut state, "call_3", "write_file", Value::Null, start);
+        // The question says that it is put every time, and only the
+        // shell's does.
+        let shown = tools(&state);
+        assert!(matches!(
+            shown[0].consent,
+            Consent::Asking {
+                each_time: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            shown[2].consent,
+            Consent::Asking {
+                each_time: false,
+                ..
+            }
+        ));
+
+        // An "always" that arrives anyway is a yes to that call alone.
+        let effects = answer(&mut state, &first, Answer::Always, start + LATER);
+        assert_eq!(effects, [decide(&first, "bash", Ruling::Approve)]);
+        let shown = tools(&state);
+        assert_eq!(shown[0].consent, Consent::Allowed);
+        assert!(
+            matches!(&shown[1].consent, Consent::Asking { approval, .. } if approval == &second),
+            "the other command still waits"
+        );
+
+        // Another tool keeps its "always".
+        let effects = answer(&mut state, &write, Answer::Always, start + LATER);
+        assert_eq!(effects, [decide(&write, "write_file", Ruling::Approve)]);
+        answer(&mut state, &second, Answer::No, start + LATER);
+        for call in ["call_1", "call_2", "call_3"] {
+            ended(&mut state, call, true);
+        }
+        state.apply(Event::Finished {
+            answer: first_turn,
+            outcome: answered("done"),
+            at: start + LATER,
+        });
+
+        // And the next turn asks about the shell again.
+        running(&mut state, start + LATER);
+        let (_, effects) = ask(&mut state, "call_4", "bash", Value::Null, start + LATER);
+        assert!(effects.is_empty(), "every command is asked about");
+        let (again, effects) = ask(
+            &mut state,
+            "call_5",
+            "write_file",
+            Value::Null,
+            start + LATER,
+        );
+        assert_eq!(effects, [decide(&again, "write_file", Ruling::Approve)]);
     }
 
     #[test]

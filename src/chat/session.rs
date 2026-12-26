@@ -94,6 +94,9 @@ pub struct Start {
     /// Where each provider's turns are sent, by the provider's name, for
     /// what is kept with a saved turn.
     pub places: Arc<BTreeMap<String, Sent>>,
+    /// The tools the person is asked about every time, by name: the
+    /// shell, where nothing else keeps a command from a saved sign-in.
+    pub each_time: Arc<[Arc<str>]>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -197,7 +200,9 @@ pub fn configure(
     } else {
         published
     };
-    session.model.state = rows.answered_by(answers);
+    session.model.state = rows
+        .answered_by(answers)
+        .asking_each_time(Arc::clone(&start.each_time));
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
