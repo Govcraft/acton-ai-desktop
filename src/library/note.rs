@@ -778,10 +778,7 @@ mod tests {
                 input_tokens: 1_200,
                 cached_tokens: 800,
                 output_tokens: 310,
-                cap: Some(TokenCap {
-                    used: 412_300,
-                    cap: 2_000_000,
-                }),
+                cap: Some(TokenCap::exact(412_300, 2_000_000)),
             }),
             tools: vec![
                 tool(

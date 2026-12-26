@@ -59,10 +59,17 @@ pub fn count(number: u64) -> String {
 
 /// Where a provider's tokens stand against the setup's cap on them:
 /// `412,300 of 2,000,000 tokens used`. A cap that is reached says so,
-/// because the engine refuses the provider's next request.
+/// because the engine refuses the provider's next request. A count that
+/// is partly the engine's estimate, because the provider did not report
+/// what a request used, is said to be about that much.
 #[must_use]
 pub fn token_cap(cap: TokenCap) -> String {
-    let stands = format!("{} of {} tokens used", count(cap.used), count(cap.cap));
+    let about = if cap.estimated { "about " } else { "" };
+    let stands = format!(
+        "{about}{} of {} tokens used",
+        count(cap.used),
+        count(cap.cap)
+    );
     if cap.reached() {
         format!("{stands}, cap reached")
     } else {
@@ -72,7 +79,8 @@ pub fn token_cap(cap: TokenCap) -> String {
 
 /// What the picker says about how long a cap in tokens counts for, which
 /// is as long as whatever keeps the count: the file the setup names for
-/// it, or else the engine that runs.
+/// it, or else this run of the app, which hands it from each engine to
+/// the next.
 #[must_use]
 pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
     match ledger {
@@ -81,8 +89,8 @@ pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
              start again by itself.",
             folder(ledger, home)
         ),
-        None => "The tokens are counted by the engine that runs. A new chat starts the count \
-                 again, and so does a model that starts the engine again."
+        None => "The tokens are counted for as long as the app runs, across chats and \
+                 models. Closing the app starts the count again."
             .to_owned(),
     }
 }
@@ -1304,10 +1312,7 @@ mod tests {
 
     #[test]
     fn tokens_against_a_cap_are_said_as_counts_and_a_reached_cap_says_so() {
-        let stands = |used| TokenCap {
-            used,
-            cap: 2_000_000,
-        };
+        let stands = |used| TokenCap::exact(used, 2_000_000);
 
         assert_eq!(token_cap(stands(0)), "0 of 2,000,000 tokens used");
         assert_eq!(
@@ -1323,6 +1328,15 @@ mod tests {
             token_cap(stands(2_014_210)),
             "2,014,210 of 2,000,000 tokens used, cap reached"
         );
+        // A count the engine estimated is not said as if it were exact.
+        assert_eq!(
+            token_cap(stands(412_300).about()),
+            "about 412,300 of 2,000,000 tokens used"
+        );
+        assert_eq!(
+            token_cap(stands(2_014_210).about()),
+            "about 2,014,210 of 2,000,000 tokens used, cap reached"
+        );
     }
 
     #[test]
@@ -1334,10 +1348,7 @@ mod tests {
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             model: Arc::from("gpt-5.2"),
-            cap: Some(TokenCap {
-                used: 412_300,
-                cap: 2_000_000,
-            }),
+            cap: Some(TokenCap::exact(412_300, 2_000_000)),
         });
 
         assert_eq!(
@@ -1350,9 +1361,10 @@ mod tests {
     fn how_long_a_cap_in_tokens_counts_for_is_said_as_it_is() {
         let home = Some(Path::new("/home/dana"));
 
-        let engine = cap_scope(None, home);
-        assert!(engine.starts_with("The tokens are counted by the engine that runs."));
-        assert!(engine.contains("A new chat starts the count again"));
+        let run = cap_scope(None, home);
+        assert!(run.starts_with("The tokens are counted for as long as the app runs"));
+        assert!(run.contains("across chats and models"));
+        assert!(run.ends_with("Closing the app starts the count again."));
 
         let ledger = cap_scope(Some(Path::new("/home/dana/.local/share/spend.db")), home);
         assert!(ledger.starts_with("The tokens are counted in ~/.local/share/spend.db"));

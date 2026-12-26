@@ -23,6 +23,7 @@ use crate::chat::noted;
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
+use crate::spent::Keeper;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Folder;
 
@@ -59,6 +60,9 @@ pub struct Start {
     pub account: Option<AccountBridge>,
     /// The window's ends of the saved chats.
     pub library: LibraryBridge,
+    /// Where the count against the setup's caps is kept between the
+    /// engines of this run.
+    pub spent: Keeper,
 }
 
 /// The root view of the app's window.
@@ -297,6 +301,7 @@ impl Shell {
             &self.start.workers,
             self.carried.clone(),
             Some(&self.start.library.shelf),
+            Some(&self.start.spent),
         );
         self.show(opening, window, cx);
     }

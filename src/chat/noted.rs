@@ -394,10 +394,7 @@ mod tests {
                 model: Arc::from("gemma3:27b"),
                 // Where the provider's tokens stood is part of what the
                 // window showed, and comes back with the rest.
-                cap: Some(crate::caps::TokenCap {
-                    used: 412_300,
-                    cap: 2_000_000,
-                }),
+                cap: Some(crate::caps::TokenCap::exact(412_300, 2_000_000)),
             }),
             ..Row::complete(Role::Assistant, streamed)
         };

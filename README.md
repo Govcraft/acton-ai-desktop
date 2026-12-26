@@ -66,10 +66,10 @@ model = "gpt-5.2"
 plan = 2000000
 ```
 
-The engine counts what the provider is sent and what it writes, and refuses its next request once the count has reached the cap. The app shows the engine's count and keeps none of its own: each receipt ends with where the count stood after its turn, such as "412,300 of 2,000,000 tokens used", and the provider's line in the list of models says the same.
+The engine counts what the provider is sent and what it writes, and refuses its next request once the count has reached the cap. The app shows the engine's count and keeps none of its own: each receipt ends with where the count stood after its turn, such as "412,300 of 2,000,000 tokens used", and the provider's line in the list of models says the same. Some servers do not say what a request used. The engine then estimates it, and the count reads "about 412,300 of 2,000,000 tokens used" from there on.
 
 - A cap in tokens covers only the provider it names. So while your file caps a ChatGPT provider in tokens, the models of your plan's list are shown and cannot be picked: each would use the same plan with no cap. To use one of them, name it as a provider in the file and give it a cap of its own.
-- The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the engine that runs keeps it, so a new chat starts the count again, and so does a model that needs the engine to start again. The list says which of the two holds.
+- The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 
 The app remembers the model and the effort for its next start.

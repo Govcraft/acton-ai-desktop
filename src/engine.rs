@@ -22,16 +22,18 @@ use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
-use crate::caps::Books;
+use crate::caps::{self, Books};
 use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Capped, PlanCap, Running};
+use crate::rounds::{self, WhenQuiet};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
+use crate::spent::{self, Keeper, Spent};
 use crate::trust::{
     self, Changes, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
 };
@@ -86,6 +88,12 @@ pub struct Engine {
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
+    /// Where this run's count against the caps is kept between engines.
+    /// It is told what this engine used when the engine stops.
+    spent: Option<Keeper>,
+    /// Knows when no request of this engine is open, which is when its
+    /// count is whole. Started only where the count is handed on.
+    rounds: Option<ActorHandle>,
 }
 
 /// Which model the engine answers with.
@@ -228,6 +236,11 @@ pub struct Launch {
     /// The setup file the model's configuration was read from, and whose
     /// it is. `None` for an engine that was started from no file.
     pub source: Option<Candidate>,
+    /// Where this run's count against the caps is kept between engines.
+    /// The engine's caps start from what the engines before it used, and
+    /// what it uses itself is added when it stops. With `None` its caps
+    /// start at nothing and what it uses is kept nowhere.
+    pub spent: Option<Keeper>,
 }
 
 impl Launch {
@@ -242,7 +255,28 @@ impl Launch {
             carried: None,
             kept: Vec::new(),
             source: None,
+            spent: None,
         }
+    }
+}
+
+/// What an engine's caps start from: what the engines before it in this
+/// run used.
+///
+/// Nothing for a setup that keeps its count in a ledger file. The file
+/// has what every engine before this one used, in this run and in earlier
+/// ones, and the engine counts from the file alone. Giving it a count as
+/// well would have it leave the count out and say so in the log at every
+/// start.
+async fn starts_with(spent: Option<&Keeper>, model: &Model) -> Spent {
+    let ledger = match model {
+        Model::Scripted(_) => None,
+        Model::Configured(config) => setup::ledger(config),
+        Model::Signed(signed) => setup::ledger(&signed.config),
+    };
+    match (spent, ledger) {
+        (Some(keeper), None) => keeper.so_far().await,
+        (None, _) | (_, Some(_)) => Spent::new(),
     }
 }
 
@@ -415,6 +449,7 @@ impl Engine {
             carried,
             kept,
             source,
+            spent,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
         // answers: its tokens are files. The engine keeps its tools out of
@@ -441,6 +476,14 @@ impl Engine {
             Model::Scripted(_) => vec![models::scripted()],
             Model::Configured(config) => models::of_setup(config),
             Model::Signed(signed) => models::of_setup(&signed.config),
+        };
+        // The caps go on from where the engines before this one left
+        // them. The engine prices what it is given at its own rates.
+        let before = starts_with(spent.as_ref(), &model).await;
+        let builder = if before.is_empty() {
+            builder
+        } else {
+            builder.spend_carried(before)
         };
         let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
         let builder = match written_by_the_keeper(source.as_ref()) {
@@ -469,8 +512,9 @@ impl Engine {
             notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
         };
 
-        // Where the setup's caps in tokens stand as the engine starts. One
-        // that keeps its count in a file goes on from what the file says.
+        // Where the setup's caps in tokens stand as the engine starts: where
+        // the engines before it in this run left them. One that keeps its
+        // count in a file goes on from what the file says.
         let (books, caps) = Books::open(&ai).await.unzip();
         let caps = caps.unwrap_or_default();
 
@@ -537,6 +581,11 @@ impl Engine {
         });
 
         let mut runtime = ai.runtime().clone();
+        // Listening before the first request can be sent.
+        let rounds = match &spent {
+            Some(_) => Some(rounds::start(&mut runtime).await),
+            None => None,
+        };
         let workspace = runtime
             .new_supervisor_with_name::<Workspace>(
                 "workspace".to_string(),
@@ -609,6 +658,8 @@ impl Engine {
                 no_tools,
                 safeguards,
                 saved,
+                spent,
+                rounds,
             },
             bridge,
         ))
@@ -684,6 +735,60 @@ impl Engine {
         self.saved.as_ref().map(OpenChat::id)
     }
 
+    /// Tells the keeper of this run's count what this engine used itself,
+    /// for the caps of the engine that starts next.
+    ///
+    /// Called once, when the session has stopped: no turn runs any more,
+    /// and no new request is sent. A request the person stopped is closed
+    /// by its provider a moment after the turn is, and the provider says
+    /// what it used as it closes it. So the count is read only when no
+    /// request is open, and then it has every request in it, once. The
+    /// engine itself is stopped after this.
+    async fn hand_on(&self) {
+        let Some(keeper) = &self.spent else {
+            return;
+        };
+        if tokio::time::timeout(SETTLE_DEADLINE, self.settled())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                ?SETTLE_DEADLINE,
+                "a request was still open, so what it used may not be counted on"
+            );
+        }
+        match caps::usage(&self.ai).await {
+            Some(usage) => keeper.used(spent::own(&usage)).await,
+            None => tracing::warn!("the engine did not say what it used, so it is not counted on"),
+        }
+    }
+
+    /// Ends when the last turn has been put away and no request is open.
+    async fn settled(&self) {
+        // A turn that was stopped is put away by the conversation first.
+        if let Err(error) = self.conversation.sync().await {
+            tracing::debug!(%error, "the conversation did not say that its last turn was put away");
+        }
+        let Some(rounds) = &self.rounds else {
+            return;
+        };
+        // Once the broker has answered, every start it was told of is in
+        // the mailbox of the actor that keeps the open requests, ahead of
+        // the question that follows.
+        if let Err(error) = self
+            .ai
+            .runtime()
+            .broker()
+            .ask_with_timeout(FlushBroadcasts, SETTLE_DEADLINE)
+            .await
+        {
+            tracing::debug!(%error, "the broker did not say that the requests were told of");
+        }
+        if let Err(error) = rounds.ask_with_timeout(WhenQuiet, SETTLE_DEADLINE).await {
+            tracing::debug!(%error, "the open requests were not waited for");
+        }
+    }
+
     /// The chat as it stands, for an engine that takes it over: the
     /// history the engine holds and the rows the session last published.
     ///
@@ -729,6 +834,7 @@ impl Engine {
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
         }
+        self.hand_on().await;
         self.ai
             .shutdown()
             .await
@@ -831,6 +937,23 @@ pub async fn open_signed(
     account: Option<&Plan>,
     folder: Folder,
     carried: Option<Carried>,
+) -> Result<Opened, Problem> {
+    open_counting(setup, picked, account, folder, carried, None).await
+}
+
+/// [`open_signed`], for an engine whose caps go on from where the engines
+/// before it in this run left them: `spent` keeps the count between them.
+///
+/// # Errors
+///
+/// As [`open_signed`].
+pub async fn open_counting(
+    setup: Option<Setup>,
+    picked: &Remembered,
+    account: Option<&Plan>,
+    folder: Folder,
+    carried: Option<Carried>,
+    spent: Option<Keeper>,
 ) -> Result<Opened, Problem> {
     let (config, source, changes, sandbox, unread) = match setup {
         Some(setup) => {
@@ -960,6 +1083,7 @@ pub async fn open_signed(
         carried,
         kept,
         source,
+        spent,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
@@ -1163,15 +1287,18 @@ impl Pending {
 /// window opens with [`Opening::Starting`] and says what it is waiting for.
 ///
 /// With a `shelf` the engine's chat is a new saved chat: each of its turns
-/// is saved when it ends.
+/// is saved when it ends. With `spent` its caps start from what the
+/// engines before it in this run used, and what it uses is added to that
+/// when it stops.
 #[must_use]
 pub fn begin(
     source: Source,
     folder: Folder,
     workers: &tokio::runtime::Handle,
     shelf: Option<&Shelf>,
+    spent: Option<&Keeper>,
 ) -> Opening {
-    begin_carrying(source, folder, workers, None, shelf)
+    begin_carrying(source, folder, workers, None, shelf, spent)
 }
 
 /// [`begin`], for an engine that goes on with a chat whose own engine has
@@ -1183,10 +1310,11 @@ pub fn begin_carrying(
     workers: &tokio::runtime::Handle,
     carried: Option<Carried>,
     shelf: Option<&Shelf>,
+    spent: Option<&Keeper>,
 ) -> Opening {
     let kept_with = chat_folder(&folder);
     let first = on_shelf(std::future::ready(carried), shelf.cloned(), kept_with);
-    start(source, folder, workers, first)
+    start(source, folder, workers, first, spent.cloned())
 }
 
 /// The folder that is kept with a chat started now: the one its tools
@@ -1234,6 +1362,7 @@ pub fn reopen(
     shelf: Option<&Shelf>,
 ) -> Opening {
     let workers = previous.workers.clone();
+    let spent = previous.engine.spent.clone();
     // The stop is under way from here on, whatever becomes of the start.
     let stopped = previous.begin();
     let first = async move {
@@ -1241,7 +1370,7 @@ pub fn reopen(
         None
     };
     let first = on_shelf(first, shelf.cloned(), chat_folder(&folder));
-    start(source, folder, &workers, first)
+    start(source, folder, &workers, first, spent)
 }
 
 /// Stops an engine and starts another in its place that goes on with the
@@ -1258,20 +1387,28 @@ pub fn reopen_carrying(
     carried: Carried,
 ) -> Opening {
     let workers = previous.workers.clone();
+    let spent = previous.engine.spent.clone();
     let stopped = previous.begin();
-    start(source, folder, &workers, async move {
+    let first = async move {
         stopped.await;
         Some(carried)
-    })
+    };
+    start(source, folder, &workers, first, spent)
 }
 
 /// Starts the engine on the workers once `first` has ended, with the chat
 /// `first` hands over, if it hands one over.
+///
+/// `first` ends when the engine before this one has stopped, which is
+/// after it has told `spent` what it used. So the new engine asks `spent`
+/// only then, and its caps start from a count that has the old engine's
+/// last turn in it, once.
 fn start(
     source: Source,
     folder: Folder,
     workers: &tokio::runtime::Handle,
     first: impl Future<Output = Option<Carried>> + Send + 'static,
+    spent: Option<Keeper>,
 ) -> Opening {
     let (files, picked, account) = match source {
         Source::Script(pace) => {
@@ -1310,7 +1447,7 @@ fn start(
     };
     let engine = workers.spawn(async move {
         let carried = first.await;
-        open_signed(setup, &picked, account.as_ref(), folder, carried).await
+        open_counting(setup, &picked, account.as_ref(), folder, carried, spent).await
     });
     Opening::Starting(Starting {
         source,
@@ -1321,6 +1458,12 @@ fn start(
 
 /// How long the actors get to stop before the app quits without them.
 const STOP_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long an engine that stops waits for its open requests to end
+/// before it reads its count. A provider closes a stopped request at once,
+/// so this passes only when something is wrong, and the rest of the stop
+/// still has its time.
+pub const SETTLE_DEADLINE: Duration = Duration::from_secs(1);
 
 /// Stops the engine on behalf of the window.
 ///

@@ -118,12 +118,10 @@ pub(super) fn listed(session: SessionSummary) -> Option<Listed> {
 /// The request for a chat's session. The session is named after the chat,
 /// and its folder is stored as it is given.
 pub(super) fn create(chat: &ChatId, prompt: &str, folder: Option<&str>) -> CreateSession {
-    CreateSession {
-        name: chat.to_string(),
-        agent_id: AgentId::new(),
-        system_prompt: Some(prompt.to_owned()),
-        metadata: None,
-        project: folder.map(str::to_owned),
+    let session = CreateSession::named(chat.to_string(), AgentId::new()).with_system_prompt(prompt);
+    match folder {
+        Some(folder) => session.in_project(folder),
+        None => session,
     }
 }
 
@@ -207,14 +205,12 @@ pub(super) fn save(
     let note = note
         .zip(question)
         .and_then(|(noted, question)| written(&noted, question));
+    let turn = SessionTurn::new(chat.to_string(), conversation, asked, answered)
+        .with_compactions(compactions);
     SaveSessionTurn {
-        turn: SessionTurn {
-            session: chat.to_string(),
-            conversation_id: conversation,
-            asked,
-            compactions,
-            answered,
-            note,
+        turn: match note {
+            Some(note) => turn.with_note(note),
+            None => turn,
         },
     }
 }
@@ -254,16 +250,19 @@ mod tests {
     use super::*;
 
     fn session(name: &str) -> SessionSummary {
-        SessionSummary {
-            name: name.to_owned(),
-            conversation_id: ConversationId::new(),
-            project: Some("/home/dana/project".to_owned()),
-            created_at: "2026-12-25 10:00:00".to_owned(),
-            last_active: "2026-12-25 10:05:00".to_owned(),
-            message_count: 4,
-            opening: Some("How do I get to Lisbon".to_owned()),
-            title: Some("Trip to Lisbon".to_owned()),
-        }
+        // The engine builds these itself, so a test reads one the way
+        // the engine writes it down.
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "conversation_id": ConversationId::new(),
+            "project": "/home/dana/project",
+            "created_at": "2026-12-25 10:00:00",
+            "last_active": "2026-12-25 10:05:00",
+            "message_count": 4,
+            "opening": "How do I get to Lisbon",
+            "title": "Trip to Lisbon",
+        }))
+        .expect("a session summary as the engine writes it")
     }
 
     #[test]
