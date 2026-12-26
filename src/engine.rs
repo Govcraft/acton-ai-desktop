@@ -25,7 +25,7 @@ use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
-use crate::library::{OpenChat, Shelf};
+use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
@@ -506,6 +506,12 @@ impl Engine {
     /// The names of the providers this engine can answer with.
     pub fn providers(&self) -> impl Iterator<Item = &str> {
         self.ai.provider_names()
+    }
+
+    /// The saved chat this engine writes to, if its chat is saved.
+    #[must_use]
+    pub fn chat(&self) -> Option<&ChatId> {
+        self.saved.as_ref().map(OpenChat::id)
     }
 
     /// The chat as it stands, for an engine that takes it over: the

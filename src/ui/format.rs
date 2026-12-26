@@ -10,6 +10,7 @@ use crate::account::Effort;
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
+use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::trust::Tools;
 
@@ -137,6 +138,160 @@ pub fn chat_title(first_question: Option<&str>) -> String {
     // Break at the last space when there is one, so no word is cut in half.
     let kept = cut.rsplit_once(' ').map_or(cut.as_str(), |(kept, _)| kept);
     format!("{}…", kept.trim_end())
+}
+
+/// The name of a saved chat in the list: the title it was given, or the
+/// start of its first question.
+#[must_use]
+pub fn chat_name(chat: &Listed) -> String {
+    match (chat.title.as_deref(), chat.opening.as_deref()) {
+        (Some(title), _) if !title.trim().is_empty() => chat_title(Some(title.trim())),
+        (_, Some(opening)) if !opening.trim().is_empty() => chat_title(Some(opening.trim())),
+        _ => "Untitled chat".to_owned(),
+    }
+}
+
+/// The seconds since 1970 of a time as the store writes it: `2026-12-25
+/// 10:05:00`, in UTC. `None` for anything else.
+#[must_use]
+pub fn stamp_seconds(stamp: &str) -> Option<u64> {
+    let (date, time) = stamp.trim().split_once([' ', 'T'])?;
+    let mut date = date.splitn(3, '-').map(str::parse::<u64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    // Seconds can carry a fraction or a zone letter. Neither matters here.
+    let time = time.trim_end_matches('Z');
+    let mut time = time.splitn(3, ':').map(|part| {
+        part.split('.')
+            .next()
+            .and_then(|whole| whole.parse::<u64>().ok())
+    });
+    let (hour, minute, second) = (time.next()??, time.next()??, time.next().flatten()?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days since 1970, counting years from March so the leap day is last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year / 400;
+    let of_era = year % 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// How long ago a saved chat was used, from the time the store wrote:
+/// `just now`, `12 min ago`, `3 h ago`, `yesterday`, `5 days ago`,
+/// `4 months ago`. Empty for a time that cannot be read.
+#[must_use]
+pub fn ago(stamp: &str, now_seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let Some(then) = stamp_seconds(stamp) else {
+        return String::new();
+    };
+    // A clock that was set back makes a chat look like it is from later.
+    let passed = now_seconds.saturating_sub(then);
+    match passed {
+        0..MINUTE => "just now".to_owned(),
+        MINUTE..HOUR => format!("{} min ago", passed / MINUTE),
+        HOUR..DAY => format!("{} h ago", passed / HOUR),
+        _ => match passed / DAY {
+            1 => "yesterday".to_owned(),
+            days @ 2..60 => format!("{days} days ago"),
+            days @ 60..730 => format!("{} months ago", days / 30),
+            days => format!("{} years ago", days / 365),
+        },
+    }
+}
+
+/// What the saved chats could not do, as the sidebar says it.
+#[must_use]
+pub fn library_notice(notice: &Notice) -> String {
+    match notice {
+        Notice::Closed(why) => format!("Chats are not being saved: {why}"),
+        Notice::NotSaved(why) => {
+            format!("The last turn was not saved. It is on screen and not in the saved chat: {why}")
+        }
+        Notice::NotListed(why) => format!("The saved chats could not be listed: {why}"),
+        Notice::NotDeleted(why) => format!("The chat was not deleted: {why}"),
+        Notice::StillOpen => {
+            "The chat was not deleted: a window has it open. Close it there first.".to_owned()
+        }
+        Notice::NotRenamed(why) => format!("The chat was not renamed: {why}"),
+        Notice::CopiedFirst(copy) => format!(
+            "An older version of the app wrote your chats. Before this version changed how \
+             they are kept, it copied them to {copy}"
+        ),
+        Notice::Interrupted(1) => {
+            "The saved chats had to be started again. One change may not have been saved."
+                .to_owned()
+        }
+        Notice::Interrupted(changes) => format!(
+            "The saved chats had to be started again. {changes} changes may not have been saved."
+        ),
+    }
+}
+
+/// The title a chat is given from what the person typed: trimmed, and
+/// `None` for nothing, which takes the title away and leaves the chat
+/// named by how it begins.
+#[must_use]
+pub fn typed_title(typed: &str) -> Option<&str> {
+    let title = typed.trim();
+    (!title.is_empty()).then_some(title)
+}
+
+/// The line under a saved chat's name: when it was last used, and the
+/// folder its tools worked in, by the folder's own name.
+#[must_use]
+pub fn chat_meta(chat: &Listed, now_seconds: u64) -> String {
+    let when = ago(&chat.last_active, now_seconds);
+    let folder = chat
+        .folder
+        .as_deref()
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy());
+    match (when.is_empty(), folder) {
+        (_, None) => when,
+        (true, Some(folder)) => folder.into_owned(),
+        (false, Some(folder)) => format!("{when} · {folder}"),
+    }
+}
+
+/// Why a saved chat was not opened, as the sidebar says it.
+#[must_use]
+pub fn not_opened(why: &NotOpened) -> String {
+    match why {
+        NotOpened::Elsewhere => {
+            "That chat is open in another window of the app. It can be written from one              window at a time."
+                .to_owned()
+        }
+        NotOpened::Gone => "That chat has been deleted.".to_owned(),
+        NotOpened::Unread(why) => format!("That chat could not be opened: {why}"),
+    }
+}
+
+/// What the sidebar says about a run whose chats do not outlive it. `None`
+/// when each turn is saved.
+#[must_use]
+pub const fn keeps_note(keeps: Keeps) -> Option<&'static str> {
+    match keeps {
+        Keeps::Saved => None,
+        Keeps::WhileOpen(Unsaved::Scripted) => {
+            Some("Chats with the scripted model last until the app closes.")
+        }
+        Keeps::WhileOpen(Unsaved::Driven) => {
+            Some("A driven build keeps its chats until it closes.")
+        }
+        Keeps::WhileOpen(Unsaved::NoDataFolder) => Some(
+            "Chats last until the app closes: the system names no data folder to keep them in.",
+        ),
+    }
 }
 
 /// A folder as a person writes it, with `~` for their home.
@@ -378,6 +533,95 @@ mod tests {
 
     use super::*;
 
+    fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
+        Listed {
+            id: crate::library::ChatId::new(),
+            conversation: acton_ai::types::ConversationId::new(),
+            title: title.map(Arc::from),
+            opening: opening.map(Arc::from),
+            folder: None,
+            created: Arc::from("2026-12-25 10:00:00"),
+            last_active: Arc::from("2026-12-25 10:05:00"),
+            messages: 2,
+        }
+    }
+
+    #[test]
+    fn a_saved_chat_is_named_by_its_title_or_how_it_began() {
+        assert_eq!(
+            chat_name(&listed(Some("  Tax notes "), Some("what is"))),
+            "Tax notes"
+        );
+        assert_eq!(
+            chat_name(&listed(None, Some("What is a monad?\nIn one line."))),
+            "What is a monad?"
+        );
+        // A title that was cleared to nothing is no title.
+        assert_eq!(chat_name(&listed(Some(" "), Some("hello"))), "hello");
+        assert_eq!(chat_name(&listed(None, None)), "Untitled chat");
+        let long = "word ".repeat(30);
+        assert!(chat_name(&listed(None, Some(&long))).ends_with('…'));
+    }
+
+    #[test]
+    fn the_stores_times_are_read_as_seconds() {
+        assert_eq!(stamp_seconds("1970-01-01 00:00:00"), Some(0));
+        assert_eq!(stamp_seconds("1970-01-02 00:00:01"), Some(86_401));
+        assert_eq!(stamp_seconds("2000-03-01 00:00:00"), Some(951_868_800));
+        // A leap day, and the day after a century that is one.
+        assert_eq!(stamp_seconds("2024-02-29 12:00:00"), Some(1_709_208_000));
+        assert_eq!(stamp_seconds("2026-12-25 10:05:00"), Some(1_798_193_100));
+        assert_eq!(
+            stamp_seconds("2026-12-25T10:05:00.250Z"),
+            Some(1_798_193_100)
+        );
+        for unreadable in [
+            "",
+            "yesterday",
+            "2026-13-01 00:00:00",
+            "2026-12-25",
+            "1969-12-31 23:59:59",
+        ] {
+            assert_eq!(stamp_seconds(unreadable), None, "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn a_saved_chat_says_how_long_ago_it_was_used() {
+        let then = "2026-12-25 10:05:00";
+        let at = |later: u64| ago(then, 1_798_193_100 + later);
+        assert_eq!(at(0), "just now");
+        assert_eq!(at(59), "just now");
+        assert_eq!(at(60), "1 min ago");
+        assert_eq!(at(59 * 60), "59 min ago");
+        assert_eq!(at(3 * 3_600 + 5), "3 h ago");
+        assert_eq!(at(86_400), "yesterday");
+        assert_eq!(at(5 * 86_400), "5 days ago");
+        assert_eq!(at(90 * 86_400), "3 months ago");
+        assert_eq!(at(800 * 86_400), "2 years ago");
+        // A clock set back since, and a time that cannot be read.
+        assert_eq!(ago(then, 0), "just now");
+        assert_eq!(ago("some day", 1_798_193_100), "");
+    }
+
+    #[test]
+    fn what_the_saved_chats_could_not_do_is_said_in_words() {
+        assert_eq!(
+            library_notice(&Notice::StillOpen),
+            "The chat was not deleted: a window has it open. Close it there first."
+        );
+        assert_eq!(
+            library_notice(&Notice::Closed(Arc::from(
+                "the file is newer than this app"
+            ))),
+            "Chats are not being saved: the file is newer than this app"
+        );
+        assert!(not_opened(&NotOpened::Elsewhere).contains("another window"));
+        assert_eq!(not_opened(&NotOpened::Gone), "That chat has been deleted.");
+        assert_eq!(keeps_note(Keeps::Saved), None);
+        assert!(keeps_note(Keeps::WhileOpen(Unsaved::Scripted)).is_some());
+    }
+
     #[test]
     fn a_running_time_reads_as_a_clock() {
         assert_eq!(clock(Duration::ZERO), "0:00");
@@ -441,6 +685,51 @@ mod tests {
         assert_eq!(turn_count(0), "0 turns");
         assert_eq!(turn_count(1), "1 turn");
         assert_eq!(turn_count(15), "15 turns");
+    }
+
+    #[test]
+    fn a_typed_title_is_trimmed_and_nothing_typed_is_no_title() {
+        assert_eq!(typed_title("  The budget  "), Some("The budget"));
+        assert_eq!(typed_title(""), None);
+        assert_eq!(typed_title(" \t "), None);
+    }
+
+    #[test]
+    fn a_saved_chat_says_when_it_was_used_and_in_which_folder() {
+        let now = stamp_seconds("2026-12-25 10:17:00").expect("a time the store writes");
+        let mut chat = listed(None, Some("one"));
+        assert_eq!(chat_meta(&chat, now), "12 min ago");
+        // The folder goes by its own name: the path above it is the
+        // person's business and too long for the list.
+        chat.folder = Some(Arc::from("/home/dana/projects/ledger"));
+        assert_eq!(chat_meta(&chat, now), "12 min ago · ledger");
+        // A time that cannot be read leaves the folder alone.
+        chat.last_active = Arc::from("some day");
+        assert_eq!(chat_meta(&chat, now), "ledger");
+        // The top of the file system has no name of its own.
+        chat.folder = Some(Arc::from("/"));
+        assert_eq!(chat_meta(&chat, now), "");
+    }
+
+    #[test]
+    fn what_the_saved_chats_went_through_is_said_in_words() {
+        assert_eq!(
+            library_notice(&Notice::NotRenamed(Arc::from("the file is busy"))),
+            "The chat was not renamed: the file is busy"
+        );
+        let copied = library_notice(&Notice::CopiedFirst(Arc::from(
+            "/home/dana/.local/share/acton-ai-desktop/chats.before-upgrade-from-9.db",
+        )));
+        assert!(copied.contains("copied them to /home/dana/.local/share/acton-ai-desktop/"));
+        assert!(copied.ends_with("chats.before-upgrade-from-9.db"));
+        assert!(library_notice(&Notice::Interrupted(1)).contains("One change may not"));
+        assert!(library_notice(&Notice::Interrupted(3)).contains("3 changes may not"));
+        // A file a newer version wrote is the store's own sentence, said
+        // as the reason nothing is saved: the list is never just empty.
+        let newer = library_notice(&Notice::Closed(Arc::from(
+            "the chats were written by a newer version",
+        )));
+        assert!(newer.starts_with("Chats are not being saved: the chats were written"));
     }
 
     #[test]
