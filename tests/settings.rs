@@ -390,3 +390,63 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
     opened.engine.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_says_auto_is_not_said_to_count_at_the_next_start() -> Outcome {
+    // The engine compares what it holds with the file, and would say
+    // that the next start has what the file says. For a key the app
+    // never hands the engine that is false at every start, so the line
+    // says nothing about a next start.
+    let rig = Rig::start().await?;
+    let text = format!(
+        "{}\n[cli]\napproval = \"auto\"\nagents_md = false\n\n[defaults]\nmax_tool_rounds = 3\n",
+        rig.text()
+    );
+    let opened = rig.open_on(Origin::Own, &text).await?;
+    let mut feed = opened.engine.settings();
+
+    let view = shown(&mut feed, "the keeper's list", |view| {
+        view.listing == Listing::Listed
+    })
+    .await?;
+    // The keeper has the file, so it could compare.
+    assert_eq!(view.saves_to, Some(rig.file()));
+
+    for key in ["cli.approval", "cli.agents_md"] {
+        let entry = setting(&view, key).ok_or_else(|| format!("{key} is not listed"))?;
+        assert_eq!(&*entry.source, "default", "{key}");
+        assert_eq!(entry.next, None, "{key}");
+    }
+    // The window asks, and says so on the line.
+    let approval = setting(&view, "cli.approval").ok_or("no approval")?;
+    let tools = Tools::On {
+        folder: rig.folder.path().to_owned(),
+        confinement: Confinement::Kernel,
+        changes: Changes::Ask,
+        safeguards: Safeguards::default(),
+    };
+    let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
+    assert!(said.contains("auto is not followed here"), "{said}");
+
+    // A change for this run to a setting the engine was given still says
+    // what the next start has.
+    opened
+        .engine
+        .config_keeper()
+        .ask(ChangeSettings::for_this_run(
+            [SettingChange::set(["defaults", "max_tool_rounds"], 5)],
+            Caller::Person,
+        ))
+        .await?;
+    let view = shown(&mut feed, "the change, as the keeper lists it", |view| {
+        setting(view, "defaults.max_tool_rounds").is_some_and(|entry| entry.next.is_some())
+    })
+    .await?;
+    let next = setting(&view, "defaults.max_tool_rounds")
+        .and_then(|entry| entry.next.as_ref())
+        .ok_or("no next start")?;
+    assert_eq!(&*next.source, "config file");
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}

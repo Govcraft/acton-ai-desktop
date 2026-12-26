@@ -179,6 +179,32 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
     }
 }
 
+/// The tables and top keys of a setup file that [`chat_only`] keeps whole.
+const KEPT_WHOLE: [&str; 6] = [
+    "providers",
+    "default_provider",
+    "context",
+    "budget",
+    "sandbox",
+    "tool_policy",
+];
+
+/// Whether the engine is given what a setup file says for `key`, the key
+/// in parts as the engine names its settings.
+///
+/// The engine compares what it holds with its file. For a key that
+/// [`chat_only`] leaves out, the engine never holds what the file says,
+/// at this start or at any other, so whatever it concludes from the
+/// comparison is not true of the app.
+#[must_use]
+pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
+    match key {
+        [table, ..] if KEPT_WHOLE.contains(&table.as_ref()) => true,
+        [table, name] => table.as_ref() == "defaults" && name.as_ref() == "max_tool_rounds",
+        _ => false,
+    }
+}
+
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
 const SIGNED_TYPE: &str = "chatgpt";
 
@@ -571,6 +597,71 @@ approval = "auto"
         assert!(chat.mcp_servers.is_empty());
         assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_said_to_be_handed_on_is_what_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[context]
+auto_compact = false
+
+[budget]
+total_usd = 5.0
+
+[sandbox]
+enabled = true
+
+[tool_policy]
+deny = ["bash"]
+
+[defaults]
+max_tool_rounds = 3
+date_in_prompt = true
+
+[cli]
+approval = "auto"
+
+[mcp_servers.files]
+command = "some-server"
+"#,
+        )?;
+
+        let kept = serde_json::to_value(chat_only(full))?;
+        let kept = kept.as_object().ok_or("a setup is a table")?;
+        let set = |table: &str| {
+            kept.get(table).is_some_and(|value| {
+                !value.is_null()
+                    && value.as_object().is_none_or(|table| !table.is_empty())
+                    && value.as_array().is_none_or(|list| !list.is_empty())
+            })
+        };
+
+        // Every table said to be handed on whole is kept.
+        for table in KEPT_WHOLE {
+            assert!(set(table), "{table} was dropped");
+            assert!(handed_on(&[table, "anything"]), "{table}");
+        }
+        // And nothing is kept that is not said to be handed on.
+        for table in kept.keys().filter(|table| set(table)) {
+            assert!(
+                handed_on(&[table.as_str()]) || table == "defaults",
+                "{table} is kept and not said to be handed on"
+            );
+        }
+        assert!(handed_on(&["defaults", "max_tool_rounds"]));
+        assert!(!handed_on(&["defaults", "date_in_prompt"]));
+        assert!(!handed_on(&["defaults"]));
+        assert!(!handed_on(&["cli", "approval"]));
+        assert!(!handed_on(&["mcp_servers", "files", "command"]));
+        assert!(!handed_on::<&str>(&[]));
         Ok(())
     }
 

@@ -274,9 +274,11 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette) -> Div {
                         .typeset(Type::UI_STRONG)
                         .child(SharedString::from(called(entry))),
                 )
+                // A long value, such as a model's name, wraps in a
+                // narrow window and does not push past its edge.
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
                         .typeset(Type::META)
                         .child(SharedString::from(entry.shown.to_string())),
                 ),
