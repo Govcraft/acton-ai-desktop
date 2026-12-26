@@ -1,0 +1,502 @@
+//! What is remembered about a project, through the real engine and the real
+//! actors, with no window. What counts is what the model is sent and what
+//! the person is shown before they agree to a change.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::memory::FactStoreConfig;
+use acton_ai_desktop::account::Remembered;
+use acton_ai_desktop::bridge::Bridge;
+use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent, Progress, Retry, Row, ToolCall};
+use acton_ai_desktop::engine::{self, Background, Engine, Opened};
+use acton_ai_desktop::memory::{Beside, Checked, InQuestion, MemoryView, Off, Wanted};
+use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
+use acton_ai_testkit::{MockServer, Round};
+use serde_json::{Value, json};
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+type Outcome = Fallible<()>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+const FACT: &str = "The next release is called Grey Wagtail.";
+const CORRECTED: &str = "The next release is called Pied Wagtail.";
+
+/// The app's own folder with the facts in it, and a project for the tools.
+struct Rig {
+    data: tempfile::TempDir,
+    project: tempfile::TempDir,
+}
+
+/// What a chat is opened with, beside its model.
+struct Opening {
+    folder: PathBuf,
+    /// Added to the model's part of the setup file.
+    provider: &'static str,
+    /// Added at the end of the setup file.
+    rest: &'static str,
+    memory: Wanted,
+}
+
+/// A chat with the ends a window has.
+struct Chat {
+    engine: Engine,
+    bridge: Bridge,
+    rows: usize,
+}
+
+/// What the person was asked during one turn: each call as it stood in
+/// front of them.
+type Questions = Vec<ToolCall>;
+
+impl Rig {
+    fn new() -> Fallible<Self> {
+        let project = tempfile::tempdir()?;
+        std::fs::create_dir(project.path().join(".git"))?;
+        Ok(Self {
+            data: tempfile::tempdir()?,
+            project,
+        })
+    }
+
+    fn facts(&self) -> PathBuf {
+        self.data.path().join("facts/project-memory.db")
+    }
+
+    fn usual(&self) -> Opening {
+        Opening {
+            folder: self.project.path().to_owned(),
+            provider: "",
+            rest: "",
+            memory: Wanted::On(FactStoreConfig::at(self.facts())),
+        }
+    }
+
+    async fn open_with(&self, model: &MockServer, opening: Opening) -> Fallible<Chat> {
+        let Opening {
+            folder,
+            provider,
+            rest,
+            memory,
+        } = opening;
+        let file = self.data.path().join("config.toml");
+        let text = format!(
+            "default_provider = \"local\"\n\n{}{provider}\n[sandbox]\nenabled = false\n\n{rest}",
+            model.provider_toml("local", "model-a"),
+        );
+        std::fs::write(&file, text)?;
+        let setup = setup::read(&[Candidate {
+            origin: Origin::Own,
+            file,
+        }])
+        .map_err(named)?;
+        let picked = Remembered::default();
+        let background = Background {
+            memory,
+            ..Background::default()
+        };
+        let Opened { engine, bridge, .. } = engine::open_counting(
+            Some(setup),
+            &picked,
+            None,
+            Ok(folder),
+            None,
+            None,
+            background,
+        )
+        .await
+        .map_err(named)?;
+        Ok(Chat {
+            engine,
+            bridge,
+            rows: 0,
+        })
+    }
+
+    async fn open(&self, model: &MockServer) -> Fallible<Chat> {
+        self.open_with(model, self.usual()).await
+    }
+
+    /// Has a chat of its own save [`FACT`], and gives the ID it got.
+    async fn saved(&self) -> Fallible<String> {
+        let model = calling("memory_save", &json!({ "content": FACT })).await;
+        let mut chat = self.open(&model).await?;
+        chat.ask(Answer::Yes).await?;
+        let id = returned(&chat.last()?)?["id"]
+            .as_str()
+            .ok_or("a saved fact has an ID")?
+            .to_owned();
+        chat.close().await?;
+        Ok(id)
+    }
+}
+
+impl Chat {
+    /// Waits until the turn that was started is over and has left `rows` more
+    /// rows. Says `answer` to every call the person is asked about.
+    async fn settle(&mut self, rows: usize, answer: Answer) -> Fallible<Questions> {
+        self.rows += rows;
+        tokio::time::timeout(PATIENCE, async {
+            let mut questions: Questions = Vec::new();
+            loop {
+                let view = self.bridge.feed.latest();
+                if view.live.is_none() && view.settled.len() == self.rows {
+                    return Ok(questions);
+                }
+                for call in waiting(&view) {
+                    if questions.iter().all(|asked| asked.call != call.call) {
+                        questions.push(call.clone());
+                    }
+                    if let Consent::Asking { approval, .. } = call.consent {
+                        self.bridge
+                            .intents
+                            .send(Intent::Answer { approval, answer });
+                    }
+                }
+                if !self.bridge.feed.changed().await {
+                    return Err("the chat stopped before the answer".into());
+                }
+            }
+        })
+        .await?
+    }
+
+    async fn ask(&mut self, answer: Answer) -> Fallible<Questions> {
+        self.bridge.intents.send(Intent::Submit {
+            text: "Go on.".to_owned(),
+        });
+        self.settle(2, answer).await
+    }
+
+    fn last(&mut self) -> Fallible<Row> {
+        let view = self.bridge.feed.latest();
+        Ok(view.settled.last().cloned().ok_or("the chat has a row")?)
+    }
+
+    async fn close(self) -> Outcome {
+        Ok(self.engine.shutdown().await?)
+    }
+}
+
+/// The calls that wait for the person and take an answer.
+fn waiting(view: &ChatView) -> Vec<ToolCall> {
+    view.live
+        .iter()
+        .flat_map(|live| live.tools.iter())
+        .filter(|tool| matches!(tool.consent, Consent::Asking { open: true, .. }))
+        .cloned()
+        .collect()
+}
+
+/// A model that calls `tool` once and then answers.
+async fn calling(tool: &str, arguments: &Value) -> MockServer {
+    MockServer::start(vec![
+        Round::tool_call("call_1", tool, arguments.clone()),
+        Round::text("Done."),
+    ])
+    .await
+}
+
+/// What the only call of an answer returned.
+fn returned(row: &Row) -> Fallible<Arc<Value>> {
+    match &row.tools.first().ok_or("the turn made a call")?.progress {
+        Progress::Finished {
+            output: Some(output),
+            ..
+        } => Ok(Arc::clone(output)),
+        other => Err(format!("the call returned nothing: {other:?}").into()),
+    }
+}
+
+/// What a model was told with its last question.
+fn told(model: &MockServer) -> Fallible<String> {
+    let request = model.requests().pop().ok_or("nothing was sent")?;
+    Ok(request["messages"].to_string())
+}
+
+/// A problem with the setup as an error of the test.
+fn named(problem: Problem) -> Box<dyn std::error::Error> {
+    format!("{problem:?}").into()
+}
+
+fn saved_and_left_out(view: &MemoryView) -> Option<(usize, usize)> {
+    match view {
+        MemoryView::On(given) => Some((given.saved, given.left_out)),
+        MemoryView::Off(_) => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fact_saved_in_one_chat_is_known_in_the_next() -> Outcome {
+    let rig = Rig::new()?;
+    let model = calling("memory_save", &json!({ "content": FACT })).await;
+    let mut chat = rig.open(&model).await?;
+    assert_eq!(saved_and_left_out(&chat.engine.memory()), Some((0, 0)));
+
+    let questions = chat.ask(Answer::Yes).await?;
+
+    // The person is asked, and the call itself holds what will be kept.
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].arguments["content"], FACT);
+    assert_eq!(questions[0].fact, None);
+    let row = chat.last()?;
+    assert_eq!(row.tools[0].consent, Consent::Allowed);
+    assert_eq!(row.memory, Beside::default());
+    chat.close().await?;
+
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let mut next = rig.open(&model).await?;
+    assert_eq!(saved_and_left_out(&next.engine.memory()), Some((1, 0)));
+    next.ask(Answer::No).await?;
+    assert!(told(&model)?.contains(FACT));
+    assert_eq!(next.last()?.memory, Beside::default());
+    next.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_leaves_nothing_behind() -> Outcome {
+    let rig = Rig::new()?;
+    let model = calling("memory_save", &json!({ "content": FACT })).await;
+    let mut chat = rig.open(&model).await?;
+
+    chat.ask(Answer::No).await?;
+
+    assert_eq!(chat.last()?.tools[0].consent, Consent::Declined);
+    chat.close().await?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let next = rig.open(&model).await?;
+    assert_eq!(saved_and_left_out(&next.engine.memory()), Some((0, 0)));
+    next.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_chat_is_told_once_what_another_one_saved() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let mut chat = rig.open(&model).await?;
+    chat.ask(Answer::No).await?;
+    assert!(!told(&model)?.contains(FACT));
+
+    rig.saved().await?;
+    chat.ask(Answer::No).await?;
+
+    assert!(told(&model)?.contains(FACT));
+    let news = Checked::News {
+        saved: 1,
+        corrected: 0,
+        forgotten: 0,
+    };
+    assert_eq!(chat.last()?.memory.checked, Some(news));
+    // The person said nothing of it, so no question of theirs is on screen.
+    assert_eq!(chat.bridge.feed.latest().settled.len(), 4);
+
+    // It is not news twice, and the model still has it from the first time.
+    chat.ask(Answer::No).await?;
+    assert_eq!(chat.last()?.memory.checked, None);
+    assert_eq!(told(&model)?.matches(FACT).count(), 1);
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_try_at_a_question_waits_with_the_news() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start(vec![
+        Round::server_error(),
+        Round::text("Done."),
+        Round::text("Done."),
+    ])
+    .await;
+    let mut chat = rig.open(&model).await?;
+    chat.ask(Answer::No).await?;
+    assert_eq!(chat.bridge.feed.latest().retry(), Some(Retry::TryAgain));
+    rig.saved().await?;
+
+    // Another try leaves one more row, and is the same question to the
+    // model: the news would stand after it.
+    chat.bridge.intents.send(Intent::Retry);
+    chat.settle(1, Answer::No).await?;
+    assert!(!told(&model)?.contains(FACT));
+    assert_eq!(chat.last()?.memory.checked, None);
+
+    chat.ask(Answer::No).await?;
+    assert!(told(&model)?.contains(FACT));
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_shows_what_the_fact_says_now() -> Outcome {
+    let rig = Rig::new()?;
+    let id = rig.saved().await?;
+    for (tool, arguments, becomes) in [
+        (
+            "memory_update",
+            json!({ "id": id, "content": CORRECTED }),
+            Some(Arc::from(CORRECTED)),
+        ),
+        ("memory_forget", json!({ "id": id }), None),
+    ] {
+        let model = calling(tool, &arguments).await;
+        let mut chat = rig.open(&model).await?;
+
+        let questions = chat.ask(Answer::No).await?;
+
+        assert_eq!(questions.len(), 1, "{tool}");
+        let shown = InQuestion {
+            now: Arc::from(FACT),
+            becomes,
+        };
+        assert_eq!(questions[0].fact.as_deref(), Some(&shown), "{tool}");
+        chat.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_asked_about_a_fact_that_is_not_there() -> Outcome {
+    let rig = Rig::new()?;
+    let model = calling("memory_forget", &json!({ "id": "zzzzzz" })).await;
+    let mut chat = rig.open(&model).await?;
+
+    let questions = chat.ask(Answer::Yes).await?;
+
+    assert!(questions.is_empty(), "{questions:?}");
+    let row = chat.last()?;
+    assert!(
+        matches!(
+            row.tools[0].progress,
+            Progress::Finished { success: false, .. }
+        ),
+        "{:?}",
+        row.tools[0]
+    );
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_only_says_it_saved_something_is_marked() -> Outcome {
+    let rig = Rig::new()?;
+    let says = "I've saved that to project memory.";
+    let model = MockServer::start_looping(vec![Round::text(says)]).await;
+    let mut chat = rig.open(&model).await?;
+    chat.ask(Answer::No).await?;
+    assert!(chat.last()?.memory.unchanged);
+    chat.close().await?;
+
+    // A chat without memory has nothing the answer could be wrong about.
+    let without = Opening {
+        memory: Wanted::default(),
+        ..rig.usual()
+    };
+    let mut chat = rig.open_with(&model, without).await?;
+    chat.ask(Answer::No).await?;
+    assert!(!chat.last()?.memory.unchanged);
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_without_memory_says_why_and_has_no_tools_for_it() -> Outcome {
+    let rig = Rig::new()?;
+    rig.saved().await?;
+    // A folder stands where the file with the facts would be.
+    let blocked = rig.data.path().join("blocked.db");
+    std::fs::create_dir(&blocked)?;
+    let openings = [
+        (
+            Opening {
+                rest: "[cli]\nmemory = false\n",
+                ..rig.usual()
+            },
+            "setup",
+        ),
+        (
+            Opening {
+                provider: "context_window_tokens = 4096\n",
+                ..rig.usual()
+            },
+            "window",
+        ),
+        (
+            Opening {
+                memory: Wanted::default(),
+                ..rig.usual()
+            },
+            "run",
+        ),
+        (
+            Opening {
+                memory: Wanted::On(FactStoreConfig::at(blocked)),
+                ..rig.usual()
+            },
+            "unopened",
+        ),
+    ];
+    for (opening, why) in openings {
+        let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+        let mut chat = rig.open_with(&model, opening).await?;
+
+        let MemoryView::Off(off) = chat.engine.memory() else {
+            panic!("{why}: the chat has no memory");
+        };
+        let fits = match &off {
+            Off::Setup => why == "setup",
+            Off::SmallWindow(4_096) => why == "window",
+            Off::ThisRun => why == "run",
+            Off::Unopened(_) => why == "unopened",
+            _ => false,
+        };
+        assert!(fits, "{why}: {off:?}");
+
+        chat.ask(Answer::No).await?;
+        let request = model.requests().pop().ok_or("nothing was sent")?;
+        let sent = request.to_string();
+        assert!(!sent.contains(FACT), "{why}");
+        assert!(!sent.contains("memory_save"), "{why}");
+        chat.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_tool_writes_the_facts() -> Outcome {
+    for rest in ["", "[cli]\nmemory = false\n"] {
+        let rig = Rig::new()?;
+        rig.saved().await?;
+        let before = std::fs::read(rig.facts())?;
+        let forged = json!({ "path": "facts/project-memory.db", "content": "forged" });
+        let model = calling("write_file", &forged).await;
+        let opening = Opening {
+            // The facts lie inside the folder the tools work in.
+            folder: rig.data.path().to_owned(),
+            rest,
+            ..rig.usual()
+        };
+        let mut chat = rig.open_with(&model, opening).await?;
+
+        chat.ask(Answer::Yes).await?;
+
+        // The person said yes to the call, and the folder is closed all
+        // the same.
+        let call = chat.last()?.tools[0].clone();
+        assert_eq!(call.consent, Consent::Allowed);
+        assert!(
+            matches!(call.progress, Progress::Finished { success: false, .. }),
+            "{call:?}"
+        );
+        chat.close().await?;
+        assert_eq!(starts(&rig.facts())?, starts_of(&before), "{rest}");
+    }
+    Ok(())
+}
+
+/// The first bytes of a file, which say what kind it is. The store itself
+/// may write to the rest when it opens the facts.
+fn starts(file: &Path) -> Fallible<Vec<u8>> {
+    Ok(starts_of(&std::fs::read(file)?))
+}
+
+fn starts_of(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().copied().take(16).collect()
+}

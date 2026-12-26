@@ -635,23 +635,34 @@ async fn a_session_that_starts_again_goes_on_refusing() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_rule_is_not_offered_where_the_window_puts_no_question() -> Outcome {
-    // A setup that lists the tools that may run: the engine says the
-    // setting is fixed, and the page offers nothing.
+async fn a_refusal_set_in_the_window_holds_for_the_tools_the_setup_lists() -> Outcome {
     let rig = Rig::start().await?;
-    rig.write("[tool_policy]\nallow = [\"read_file\"]\n")?;
+    rig.write("[tool_policy]\nallow = [\"write_file\"]\n")?;
     let mut page = rig.open(Origin::Own).await?;
     let rule = page.rule()?;
-    assert_eq!(rule.takes, Takes::Other);
+    assert!(matches!(&rule.takes, Takes::OneOf(choices) if choices.len() == 2));
     assert_eq!(
         offer(&rule, &page.said.latest().answers, &page.engine.tools()),
-        Offer::Nothing
+        Offer::Choose
     );
-    page.choose("deny", Keep::ThisRun);
-    assert!(matches!(page.answered().await?, Standing::Refused(_)));
-    page.engine.shutdown().await?;
 
-    // A model with no tools: nothing would be seen to count.
+    // The list alone runs the tool without a question.
+    page.ask_unasked("Write the note.").await?;
+    assert_eq!(std::fs::read_to_string(rig.note())?, "written");
+    std::fs::remove_file(rig.note())?;
+
+    page.choose("deny", Keep::ThisRun);
+    assert_eq!(page.answered().await?, Standing::Made { note: None });
+    page.goes_by(Changes::Refuse, "\"deny\"").await?;
+    page.ask_unasked("Write it again.").await?;
+    assert!(!rig.note().exists(), "a refused call wrote the file");
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_is_not_offered_where_the_model_has_no_tools() -> Outcome {
+    // Nothing would be seen to count.
     let rig = Rig::start().await?;
     rig.write("")?;
     let setup = setup::read(&[Candidate {

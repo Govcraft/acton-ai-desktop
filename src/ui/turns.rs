@@ -10,6 +10,7 @@ use acton_ai::shell::MARK;
 use acton_ai::types::ProposalId;
 
 use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall};
+use crate::memory::Checked;
 
 /// The answer half of a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +81,17 @@ impl Turn {
         matches!(self.answer, Answer::Live(_) | Answer::Running(_))
     }
 
+    /// The look at the project's memory before this turn's answer, where
+    /// there is something to say about it.
+    #[must_use]
+    pub const fn checked(&self) -> Option<&Checked> {
+        match &self.answer {
+            Answer::Live(live) => live.checked.as_ref(),
+            Answer::Settled(row) => row.memory.checked.as_ref(),
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
+        }
+    }
+
     /// The command the person ran, if the turn is one.
     #[must_use]
     pub fn command(&self) -> Option<&str> {
@@ -129,7 +141,7 @@ impl Turn {
     /// What decides how tall the turn is drawn: how its answer stands, how
     /// much text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
-    /// it offers another. Of a command, how much it printed.
+    /// it offers another or speaks of the project's memory. Of a command, how much it printed.
     fn shape(&self) -> Shape<'_> {
         let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
         let (stands, text, calls, proposal) = match &self.answer {
@@ -159,6 +171,7 @@ impl Turn {
             proposal,
             earlier: self.earlier.len(),
             offers: self.retry.is_some(),
+            checked: self.checked().is_some(),
         }
     }
 }
@@ -173,6 +186,7 @@ struct Shape<'a> {
     proposal: Option<&'a ProposalId>,
     earlier: usize,
     offers: bool,
+    checked: bool,
 }
 
 /// What a chat is named after: its first question, or the first command of
@@ -329,6 +343,7 @@ mod tests {
                 id: EntryId::new(),
                 text: Arc::from(text),
                 tools: Arc::default(),
+                checked: None,
                 proposal: None,
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),

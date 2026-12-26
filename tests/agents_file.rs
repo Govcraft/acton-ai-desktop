@@ -9,7 +9,7 @@ use acton_ai::agreements::{Answer, FileShown};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{Answer as Consented, ApprovalId, ChatView, Consent, Intent};
-use acton_ai_desktop::engine::{self, Engine, Opened};
+use acton_ai_desktop::engine::{self, Background, Engine, Opened};
 use acton_ai_desktop::instructions::{self, File, InstructionsView, Off, Places, Standing, Wanted};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round, tool_results};
@@ -75,9 +75,20 @@ impl Rig {
             file,
         }])?;
         let picked = Remembered::default();
-        let Opened { engine, bridge, .. } =
-            engine::open_counting(Some(setup), &picked, None, Ok(folder), None, None, wanted)
-                .await?;
+        let background = Background {
+            instructions: wanted,
+            ..Background::default()
+        };
+        let Opened { engine, bridge, .. } = engine::open_counting(
+            Some(setup),
+            &picked,
+            None,
+            Ok(folder),
+            None,
+            None,
+            background,
+        )
+        .await?;
         let feed = engine.instructions();
         Ok(Running {
             engine,

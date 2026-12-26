@@ -24,6 +24,7 @@ use super::account::{AccountPanel, Lists};
 use super::calls::{CallKey, Tooling};
 use super::picker::{self, Shown};
 use super::queued::{self, WaitsFor};
+use super::remembered;
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
@@ -41,6 +42,7 @@ use crate::library::note::{self, Sent};
 use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };
+use crate::memory::MemoryView;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::recall::{self, Recall};
 use crate::settings::{
@@ -141,6 +143,8 @@ pub struct Behind {
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
     pub answers: FilesIntents,
+    /// The project's memory, as this chat was given it.
+    pub memory: MemoryView,
 }
 
 /// The saved chats, as a chat window is given them.
@@ -200,6 +204,8 @@ pub struct ChatWindow {
     files: InstructionsView,
     /// Where the window says what the person answers about them.
     file_answers: FilesIntents,
+    /// The project's memory, as this chat was given it.
+    memory: MemoryView,
     /// The file the window asks about, and since when. A question that has
     /// only just appeared takes no answer yet.
     file_asked: Option<(FileShown, Instant)>,
@@ -341,6 +347,7 @@ impl ChatWindow {
             changes,
             files: mut steering,
             answers: file_answers,
+            memory,
         } = behind;
         let files_now = steering.latest();
         // The files follow the actor that reads them.
@@ -509,6 +516,7 @@ impl ChatWindow {
             changes,
             files: files_now,
             file_answers,
+            memory,
             file_asked: None,
             editing: None,
             choosing: None,
@@ -1727,14 +1735,22 @@ impl ChatWindow {
                     .truncate()
                     .child(self.folder.clone()),
             )
-            .children(guidance::in_use(&self.files).map(|said| {
-                div()
-                    .px(space::S3)
-                    .typeset(Type::SMALL)
-                    .text_color(palette.mute)
-                    .truncate()
-                    .child(said)
-            }))
+            .children(
+                [
+                    guidance::in_use(&self.files),
+                    remembered::in_use(&self.memory),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|said| {
+                    div()
+                        .px(space::S3)
+                        .typeset(Type::SMALL)
+                        .text_color(palette.mute)
+                        .truncate()
+                        .child(said)
+                }),
+            )
             .child(sidebar::panel(&shown, palette, cx))
             .children(self.account.clone().map(|panel| {
                 div()
@@ -1783,6 +1799,7 @@ impl ChatWindow {
             answers: &self.answers,
             tools: &self.tools,
             files: &self.files,
+            memory: &self.memory,
             editing: self
                 .editing
                 .as_ref()

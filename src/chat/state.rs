@@ -25,6 +25,7 @@ use super::queue::{Queue, Waiting};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
 use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
+use crate::memory::{Beside, Checked, InQuestion};
 use crate::own_command::{Line, Output, Ran};
 use crate::sources::Sources;
 use crate::trust::{Changes, Refusal};
@@ -59,6 +60,7 @@ impl Row {
             ending: Ending::Unanswered,
             receipt: None,
             ran: None,
+            memory: Beside::default(),
         }
     }
 
@@ -74,6 +76,7 @@ impl Row {
             ending: Ending::Complete,
             receipt: None,
             ran: None,
+            memory: Beside::default(),
         }
     }
 
@@ -184,6 +187,8 @@ pub struct Row {
     pub receipt: Option<Receipt>,
     /// What came of a command.
     pub ran: Option<Arc<Ran>>,
+    /// What there is to say about the project's memory, for an answer.
+    pub memory: Beside,
 }
 
 /// What a running turn is doing right now.
@@ -231,6 +236,9 @@ pub struct LiveView {
     /// The change to one of its settings the model proposed, while it
     /// waits for the person. There is never more than one.
     pub proposal: Option<Proposal>,
+    /// The look at the project's memory before the question went out,
+    /// where there is something to say about it.
+    pub checked: Option<Checked>,
     /// What the turn is doing.
     pub step: Step,
     /// Since the question was sent.
@@ -364,6 +372,9 @@ pub enum Outcome {
         /// What the answer cost, and where the dollars stand against the
         /// setup's spend cap, the turn included.
         bill: Bill,
+        /// Whether the answer speaks of a change to the project's memory
+        /// that the turn did not make.
+        unchanged: bool,
     },
     /// The turn was stopped before it finished.
     Stopped,
@@ -390,6 +401,7 @@ impl Outcome {
                 turn,
                 cap: _,
                 bill,
+                unchanged,
             } => Self::Answered {
                 text,
                 input_tokens,
@@ -398,6 +410,7 @@ impl Outcome {
                 turn,
                 cap: standing,
                 bill: Bill::of(bill.cost, spend),
+                unchanged,
             },
             other @ (Self::Stopped | Self::Failed { .. }) => other,
         }
@@ -552,6 +565,13 @@ pub enum Event {
         /// Everything the tool returned, when the engine kept it.
         output: Option<Arc<Value>>,
     },
+    /// The project's memory was looked at before the question went out.
+    Remembered {
+        /// The row the answer will fill.
+        answer: EntryId,
+        /// What came of it.
+        checked: Checked,
+    },
     /// The engine will not run a call until someone says it may.
     Asked {
         /// The name this question goes by from now on.
@@ -562,6 +582,8 @@ pub enum Event {
         tool: Arc<str>,
         /// The arguments that will run.
         arguments: Arc<Value>,
+        /// The remembered fact the call would correct or forget.
+        fact: Option<Arc<InQuestion>>,
         /// When.
         at: Instant,
     },
@@ -713,6 +735,8 @@ pub enum Effect {
 pub enum Ruling {
     /// It may.
     Approve,
+    /// It may, because the setup lists the tool. Nobody was asked.
+    AsListed,
     /// It may not, and why.
     Refuse(Refusal),
 }
@@ -760,6 +784,8 @@ struct Live {
     /// is for the next one, so this is fixed when the turn starts.
     model: Arc<str>,
     tools: Vec<LiveTool>,
+    /// What came of the look at the project's memory.
+    checked: Option<Checked>,
     /// The proposal in front of the person, and since when.
     proposal: Option<(Instant, Proposal)>,
 }
@@ -870,6 +896,14 @@ pub struct Finishing {
     pub engine_turn: Option<Arc<str>>,
 }
 
+/// What a row says about memory when no answer claims anything.
+const fn beside(checked: Option<Checked>) -> Beside {
+    Beside {
+        checked,
+        unchanged: false,
+    }
+}
+
 /// What had arrived of an answer when its turn ended.
 struct Arrived {
     answer: EntryId,
@@ -877,6 +911,8 @@ struct Arrived {
     text: String,
     /// The calls, as they stand at the end of a turn.
     tools: Arc<[ToolCall]>,
+    /// The look at the project's memory before the question.
+    checked: Option<Checked>,
     /// Since the question was sent.
     elapsed: Duration,
     /// The model the question went to.
@@ -890,6 +926,7 @@ impl Arrived {
             answer,
             text: streamed,
             tools,
+            checked,
             elapsed,
             model,
         } = self;
@@ -903,6 +940,7 @@ impl Arrived {
                 turn,
                 cap,
                 bill,
+                unchanged,
             } => Row {
                 id: answer,
                 role: Role::Assistant,
@@ -927,6 +965,7 @@ impl Arrived {
                     bill,
                 }),
                 ran: None,
+                memory: Beside { checked, unchanged },
             },
             Outcome::Stopped => Row {
                 id: answer,
@@ -937,6 +976,7 @@ impl Arrived {
                 ending: Ending::Stopped,
                 receipt: None,
                 ran: None,
+                memory: beside(checked),
             },
             Outcome::Failed { reason } => Row {
                 id: answer,
@@ -947,6 +987,7 @@ impl Arrived {
                 ending: Ending::Failed(Arc::from(reason)),
                 receipt: None,
                 ran: None,
+                memory: beside(checked),
             },
         }
     }
@@ -964,6 +1005,7 @@ pub fn cut_off(live: &LiveView, outcome: Outcome, model: Arc<str>) -> Row {
         answer: live.id.clone(),
         text: live.text.to_string(),
         tools: live.tools.iter().cloned().map(ToolCall::settled).collect(),
+        checked: live.checked.clone(),
         elapsed: live.elapsed,
         model,
     }
@@ -1034,6 +1076,9 @@ pub struct ChatState {
     /// engine asks the window about one. The engine's approval setting
     /// can change it while the engine runs.
     changes: Option<Changes>,
+    /// Whether the setup's list of tools stands in for the question, so
+    /// that a rule that stops refusing goes back to the list.
+    by_list: bool,
 }
 
 impl ChatState {
@@ -1151,6 +1196,14 @@ impl ChatState {
         self
     }
 
+    /// The same conversation, in a chat where the setup's list of tools
+    /// stands in for the person's yes, if `by_list` says so.
+    #[must_use]
+    pub const fn listing(mut self, by_list: bool) -> Self {
+        self.by_list = by_list;
+        self
+    }
+
     /// Takes one event and says what has to happen because of it.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
@@ -1243,13 +1296,36 @@ impl ChatState {
                 summary,
                 output,
             } => self.tool_finished(&turn, &call, success, summary, output),
+            Event::Remembered { answer, checked } => {
+                if let Some(live) = self.live.as_mut().filter(|live| live.answer == answer) {
+                    live.checked = Some(checked);
+                }
+                Vec::new()
+            }
             Event::Asked {
                 approval,
                 call,
                 tool,
                 arguments,
+                fact,
                 at,
-            } => self.asked(approval, call, tool, arguments, at),
+            } => {
+                let asked = LiveTool {
+                    turn: None,
+                    asked: Some(at),
+                    call: ToolCall {
+                        call,
+                        name: tool,
+                        arguments,
+                        at: 0,
+                        consent: Consent::NotAsked,
+                        progress: Progress::Running,
+                        shortened: Shortened::default(),
+                        fact,
+                    },
+                };
+                self.asked(approval, asked, at)
+            }
             Event::Answered {
                 approval,
                 answer,
@@ -1305,7 +1381,7 @@ impl ChatState {
             Event::EffortPicked { effort } => self.effort_picked(effort).into_iter().collect(),
             Event::Ruled { changes } => {
                 let before = self.changes;
-                self.changes = before.map(|now| now.then(changes));
+                self.changes = before.map(|_| changes.with_list(self.by_list));
                 // A changed rule ends every "always", so that going back
                 // to asking asks again. A question that is on screen
                 // stays for the person: they can see it, and it was asked
@@ -1328,6 +1404,7 @@ impl ChatState {
                 text: Arc::from(live.text.as_str()),
                 tools: live.tools.iter().map(|tool| tool.shown(live.now)).collect(),
                 proposal: live.proposal(),
+                checked: live.checked.clone(),
                 step: live.step(),
                 elapsed: live.now.saturating_duration_since(live.started),
             }),
@@ -1463,6 +1540,7 @@ impl ChatState {
             engine: None,
             model: self.answers.model.clone(),
             tools: Vec::new(),
+            checked: None,
             proposal: None,
         });
         vec![
@@ -1550,6 +1628,7 @@ impl ChatState {
                 consent: Consent::NotAsked,
                 progress: Progress::Running,
                 shortened: Shortened::default(),
+                fact: None,
             },
         });
     }
@@ -1598,14 +1677,9 @@ impl ChatState {
         vec![effect]
     }
 
-    fn asked(
-        &mut self,
-        approval: ApprovalId,
-        call: Arc<str>,
-        tool: Arc<str>,
-        arguments: Arc<Value>,
-        at: Instant,
-    ) -> Vec<Effect> {
+    /// The engine asks about a call. `question` is the call as it will run.
+    fn asked(&mut self, approval: ApprovalId, question: LiveTool, at: Instant) -> Vec<Effect> {
+        let tool = question.call.name.clone();
         let decide = |tool: &Arc<str>, ruling| {
             vec![Effect::Decide {
                 approval: approval.clone(),
@@ -1627,6 +1701,11 @@ impl ChatState {
         else {
             return decide(&tool, Ruling::Refuse(Refusal::Unanswered));
         };
+        // The engine asks only about a call that its own rules admit, so
+        // this tool is on the setup's list.
+        if self.changes == Some(Changes::AsListed) {
+            return decide(&tool, Ruling::AsListed);
+        }
         let each_time = self.each_time.contains(&tool);
         // An "always" from before the tool was one of these does not count.
         let always = !each_time && self.always.contains(&tool);
@@ -1642,27 +1721,24 @@ impl ChatState {
         };
         let asked = (!always).then_some(at);
         let at_text = live.text.len();
-        match live.running(&call) {
+        match live.running(&question.call.call) {
             Some(known) => {
                 // The question says what will run. The row shows that, name
                 // and arguments both, whatever was announced before it.
                 known.call.name = tool.clone();
-                known.call.arguments = arguments;
+                known.call.arguments = question.call.arguments;
+                known.call.fact = question.call.fact;
                 known.call.consent = consent;
                 known.asked = asked;
             }
             None => live.tools.push(LiveTool {
-                turn: None,
                 asked,
                 call: ToolCall {
-                    call,
-                    name: tool.clone(),
-                    arguments,
                     at: at_text,
                     consent,
-                    progress: Progress::Running,
-                    shortened: Shortened::default(),
+                    ..question.call
                 },
+                ..question
             }),
         }
         // Time moves with the question, so it is never shown as older than
@@ -1829,6 +1905,7 @@ impl ChatState {
             answer: live.answer,
             text: live.text,
             tools,
+            checked: live.checked,
             elapsed,
             model: live.model,
         };
@@ -1878,6 +1955,7 @@ impl ChatState {
             caps: Arc::clone(&self.caps),
             spend: self.spend,
             changes: self.changes,
+            by_list: self.by_list,
         };
         // What the end would ask of the session is not carried out. The
         // copy has none of the rows before, so what they have already
@@ -1919,6 +1997,7 @@ mod tests {
             turn: "turn_1".to_owned(),
             cap: None,
             bill: Bill::default(),
+            unchanged: false,
         }
     }
 
@@ -2756,6 +2835,7 @@ mod tests {
             call: Arc::from(call),
             tool: Arc::from(tool),
             arguments: Arc::new(arguments),
+            fact: None,
             at,
         });
         (approval, effects)
@@ -2792,6 +2872,95 @@ mod tests {
 
     /// Long enough after a question for an answer to count.
     const LATER: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn what_changed_in_memory_stays_with_the_answer_it_was_told_before() {
+        let news = Checked::News {
+            saved: 2,
+            corrected: 0,
+            forgotten: 1,
+        };
+        let outcomes = [
+            (
+                Outcome::Answered {
+                    text: "I've noted that.".to_owned(),
+                    input_tokens: 12,
+                    cached_tokens: 5,
+                    output_tokens: 34,
+                    turn: "turn_1".to_owned(),
+                    cap: None,
+                    bill: Bill::default(),
+                    unchanged: true,
+                },
+                true,
+            ),
+            (Outcome::Stopped, false),
+            (
+                Outcome::Failed {
+                    reason: "no".to_owned(),
+                },
+                false,
+            ),
+        ];
+        for (outcome, unchanged) in outcomes {
+            let mut state = ChatState::new();
+            let (first, _) = submit(&mut state, "one", Instant::now());
+            state.apply(Event::Remembered {
+                answer: first.clone(),
+                checked: news.clone(),
+            });
+            let live = state.view().live.expect("a turn is in flight");
+            assert_eq!(live.checked, Some(news.clone()));
+
+            finish(&mut state, &first, outcome);
+            let beside = Beside {
+                checked: Some(news.clone()),
+                unchanged,
+            };
+            assert_eq!(state.rows()[1].memory, beside);
+
+            // It was told before that answer, and before no later one.
+            let (second, _) = submit(&mut state, "two", Instant::now());
+            state.apply(Event::Remembered {
+                answer: first,
+                checked: news.clone(),
+            });
+            let live = state.view().live.expect("a turn is in flight");
+            assert_eq!(live.checked, None);
+            finish(&mut state, &second, answered("Done."));
+            assert_eq!(state.rows()[3].memory, Beside::default());
+        }
+    }
+
+    #[test]
+    fn a_question_about_a_fact_shows_the_fact() {
+        let fact = Arc::new(InQuestion {
+            now: Arc::from("It is grey."),
+            becomes: Some(Arc::from("It is pied.")),
+        });
+        // Once for a call that was announced, and once for one that was not.
+        for announced in [true, false] {
+            let mut state = ChatState::new();
+            let at = Instant::now();
+            running(&mut state, at);
+            let arguments = serde_json::json!({ "id": "abc", "content": "It is pied." });
+            if announced {
+                started(&mut state, "call_1", "memory_update", arguments.clone());
+            }
+            state.apply(Event::Asked {
+                approval: ApprovalId::new(),
+                call: Arc::from("call_1"),
+                tool: Arc::from("memory_update"),
+                arguments: Arc::new(arguments),
+                fact: Some(Arc::clone(&fact)),
+                at,
+            });
+
+            let shown = tools(&state);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].fact.as_ref(), Some(&fact), "{announced}");
+        }
+    }
 
     #[test]
     fn a_call_is_shown_where_the_answer_had_got_to() {
@@ -3272,10 +3441,31 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_that_lists_its_tools_keeps_its_rule_whatever_the_setting_says() {
-        let mut state = ChatState::new().ruled(Some(Changes::AsListed));
+    fn a_refusal_holds_for_listed_tools_and_the_list_comes_back_after_it() {
+        let mut state = ChatState::new()
+            .ruled(Some(Changes::AsListed))
+            .listing(true);
+        let start = Instant::now();
+        running(&mut state, start);
+        let write = |state: &mut ChatState, call: &str| {
+            let (approval, effects) = ask(state, call, "write_file", Value::Null, start);
+            (effects, approval)
+        };
+
+        let (effects, approval) = write(&mut state, "call_1");
+        assert_eq!(effects, [decide(&approval, "write_file", Ruling::AsListed)]);
+
         ruled(&mut state, Changes::Refuse);
+        assert_eq!(state.view().changes, Some(Changes::Refuse));
+        let (effects, approval) = write(&mut state, "call_2");
+        let refused = Ruling::Refuse(Refusal::NotAllowed);
+        assert_eq!(effects, [decide(&approval, "write_file", refused)]);
+
+        ruled(&mut state, Changes::Ask);
         assert_eq!(state.view().changes, Some(Changes::AsListed));
+        let (effects, approval) = write(&mut state, "call_3");
+        assert_eq!(effects, [decide(&approval, "write_file", Ruling::AsListed)]);
+        assert!(!tools(&state).iter().any(ToolCall::is_asking));
 
         // A session that is asked about no call has no rule to change.
         let mut state = ChatState::new();
@@ -3864,6 +4054,7 @@ mod tests {
                 turn: "turn_1".to_owned(),
                 cap: None,
                 bill: Bill::default(),
+                unchanged: false,
             },
             at: start,
         });

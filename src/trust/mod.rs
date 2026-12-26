@@ -56,10 +56,7 @@ impl Changes {
     /// make them without asking is not: the window asks.
     #[must_use]
     pub fn in_setup(config: &ActonAIConfig) -> Self {
-        let listed = config
-            .tool_policy
-            .as_ref()
-            .is_some_and(|policy| policy.allow.is_some());
+        let listed = lists_tools(config);
         match config.cli.as_ref().and_then(|cli| cli.approval) {
             Some(ApprovalMode::Deny) => Self::Refuse,
             Some(ApprovalMode::Ask | ApprovalMode::Auto) | None if listed => Self::AsListed,
@@ -86,14 +83,15 @@ impl Changes {
         }
     }
 
-    /// The rule once the engine's approval setting says `ruled`, where
-    /// this one is in force. A setup that lists the tools that may run
-    /// has no question to change: its calls never reach the window.
+    /// The same rule where the setup's list of tools stands in for the
+    /// person's yes, if `by_list` says it does: there is no question to
+    /// go back to, so what would ask runs the listed tools. A refusal
+    /// comes before the list.
     #[must_use]
-    pub const fn then(self, ruled: Self) -> Self {
+    pub const fn with_list(self, by_list: bool) -> Self {
         match self {
-            Self::AsListed => Self::AsListed,
-            Self::Ask | Self::Refuse => ruled,
+            Self::Ask if by_list => Self::AsListed,
+            Self::Ask | Self::Refuse | Self::AsListed => self,
         }
     }
 
@@ -117,6 +115,15 @@ impl Changes {
             Self::AsListed => "runs the tools your setup lists without asking",
         }
     }
+}
+
+/// Whether a setup lists the tools that may run.
+#[must_use]
+pub fn lists_tools(config: &ActonAIConfig) -> bool {
+    config
+        .tool_policy
+        .as_ref()
+        .is_some_and(|policy| policy.allow.is_some())
 }
 
 /// Whether a tool can change something, and so waits for a yes.
@@ -614,11 +621,12 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_mode_changes_the_rule_except_where_the_setup_lists_the_tools() {
-        assert_eq!(Changes::Ask.then(Changes::Refuse), Changes::Refuse);
-        assert_eq!(Changes::Refuse.then(Changes::Ask), Changes::Ask);
-        assert_eq!(Changes::AsListed.then(Changes::Refuse), Changes::AsListed);
-        assert_eq!(Changes::AsListed.then(Changes::Ask), Changes::AsListed);
+    fn a_list_of_tools_stands_in_for_the_question_and_not_for_a_refusal() {
+        assert_eq!(Changes::Ask.with_list(true), Changes::AsListed);
+        assert_eq!(Changes::Refuse.with_list(true), Changes::Refuse);
+        for rule in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
+            assert_eq!(rule.with_list(false), rule);
+        }
     }
 
     #[test]

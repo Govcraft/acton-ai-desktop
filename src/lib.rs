@@ -34,6 +34,7 @@ pub mod engine;
 pub mod first_model;
 pub mod instructions;
 pub mod library;
+pub mod memory;
 pub mod models;
 pub mod number;
 pub mod own_command;

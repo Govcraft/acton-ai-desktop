@@ -24,11 +24,13 @@ use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div,
 
 use super::format;
 use super::guidance;
+use super::remembered;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
 use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
 use crate::instructions::InstructionsView;
+use crate::memory::MemoryView;
 use crate::settings::{
     APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
     Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
@@ -56,6 +58,8 @@ pub(super) struct Shown<'a> {
     pub(super) tools: &'a Tools,
     /// The `AGENTS.md` files and where each stands.
     pub(super) files: &'a InstructionsView,
+    /// The project's memory, as the chat was given it.
+    pub(super) memory: &'a MemoryView,
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
     pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
@@ -248,8 +252,8 @@ pub const fn rule_note(saves: bool) -> &'static str {
 /// What the choices for the rule about changes leave out, and what going
 /// back to asking takes.
 pub const RULE_HELD: &str = "To go from deny back to ask, the engine has you type something \
-    first, so that nothing but you can do it. Auto is not offered: this window never changes \
-    anything without asking.";
+    first, so that nothing but you can do it. Auto is not offered: in this window nothing but \
+    a list of tools in your setup file lets a change run without asking.";
 
 /// From when a change to the setting under `key` counts.
 const fn counts_from(approval: bool) -> &'static str {
@@ -994,6 +998,12 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 .child(servers(shown.tools, palette))
                 .child(skills(shown.tools, shown.home, palette))
                 .child(guidance::list(shown.files, shown.home, palette, cx))
+                .child(remembered::section(
+                    shown.memory,
+                    shown.tools,
+                    shown.home,
+                    palette,
+                ))
                 .child(record(shown, palette)),
         )
         .into_any_element()

@@ -19,6 +19,7 @@ use super::calls::{self, Part, Tooling};
 use super::format;
 use super::own_command;
 use super::proposal;
+use super::remembered;
 use super::turns::{self, Answer, Turn};
 use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -36,8 +37,10 @@ pub fn has_margin(window: Pixels) -> bool {
 pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette) -> AnyElement {
     let earlier = turn.earlier.iter().flat_map(|row| {
         [
+            remembered::line_before(row.memory.checked.as_ref(), palette),
             drawn(row, turn.number, tooling, palette),
             sources(row, palette),
+            remembered::line_after(&row.memory, palette),
             receipt(row, palette),
         ]
     });
@@ -60,8 +63,10 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 )
                 .children(turn.question.as_ref().map(|row| question(row, palette)))
                 .children(earlier.flatten())
+                .children(remembered::line_before(turn.checked(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
+                .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
@@ -494,6 +499,7 @@ mod tests {
             consent,
             progress: Progress::Unfinished,
             shortened: crate::chat::Shortened::default(),
+            fact: None,
         };
         let row = Row {
             tools: [

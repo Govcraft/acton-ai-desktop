@@ -161,7 +161,8 @@ A cap in your setup file can be changed here too, in tokens or in dollars. A cap
 - `auto` is not offered. The window never changes anything without asking. If something else sets `auto` in the engine, the window still asks, and the line says so.
 - A changed rule ends every "Always allow this tool" you gave before, so `ask` asks again.
 - Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. Used for now, the line says what the next start will have.
-- The choice is not offered where the window puts no question: when the model has no tools in this chat, and when your setup lists the tools that may run under `[tool_policy]`.
+- The choice is not offered when the model has no tools in this chat.
+- Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. If the file itself said deny when the chat was opened, the window asks about each change until the next start instead.
 
 A cap is not added or taken away here. That is done in the setup file.
 
@@ -203,7 +204,7 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 - When a newer version of the app changes how the chats are kept, it first copies them to a file beside `chats.db`, such as `chats.before-upgrade-from-9.db`, and tells you where the copy is. If the copy cannot be made, the chats are left as they are and nothing is saved until that is fixed. An older version of the app does not open chats that a newer one wrote: it says so and changes nothing.
 - Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The folder `chat-locks` beside the file is how the windows know. It holds an empty file for each chat, and the app clears out the ones no chat needs when it starts.
 - A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`.
-- `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone.
+- `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone. What such a run remembers about projects is kept there too.
 
 The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.
 
@@ -260,7 +261,7 @@ Before a tool writes a file, edits one or runs a command, the window shows what 
 Your setup can change this in two ways, and the header says so when it does:
 
 - `[cli] approval = "deny"` turns every such call down without asking. The header says "refuses changes". The settings page can change this while the app runs.
-- A `[tool_policy]` section with an `allow` list is your standing yes. The tools it lists run without a question and every other tool is refused. The header says "runs the tools your setup lists without asking".
+- A `[tool_policy]` section with an `allow` list is your standing yes. The tools it lists run without a question and every other tool is refused. Choosing deny on the Settings page refuses the listed ones as well. The header says "runs the tools your setup lists without asking".
 
 `approval = "auto"` does not switch the question off here: the app may be stricter than your setup, never looser. The setup's own sandbox and tool rules stay in force.
 
@@ -350,6 +351,19 @@ A project can carry an `AGENTS.md` that tells a model how to work in it: which c
 - A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. The settings say which one and why.
 - `agents_md = false` under `[cli]` in the setup file turns all of this off, as it does for the `acton-ai` command.
 - Your answers are in `acton-ai-desktop/agreed-files.jsonl` in your data folder. Where the model's tools could reach that file, no `AGENTS.md` is used, and the settings say so.
+
+#### What is remembered about a project
+
+Tell the model something worth knowing in later chats, such as "Remember that the next release is called Grey Wagtail". It asks before it saves the fact, and every later chat about the project starts with it. A project is the folder with the `.git` in it, whichever folder inside it the tools work in.
+
+- The app and the `acton-ai` command share these facts. What you save in one is known in the other.
+- To correct or forget a fact, ask for it. The model names a fact only by an ID, so the question shows what the fact says now and what it would say.
+- When a fact is saved, corrected or forgotten outside the chat you have open, the model is told with your next message, and a line before its answer says so.
+- When an answer speaks of a change to these facts and the model made none, a line under it says that nothing was changed.
+- **Settings** says how much is remembered, and why a chat has none: the setup turns it off, the model works in no folder, its window is under 8,000 tokens, or the facts could not be opened.
+- `memory = false` under `[cli]` in the setup file turns it off, as it does for the command.
+- The facts are where the command keeps them: `project-memory.db` beside its sessions, in `acton-ai` in your data folder unless its own setup names another place. The model's file tools are kept out of that folder.
+- A run on the scripted model or against a stand-in, and a build with the `driver` feature, never open your facts.
 
 With the scripted model you can try the built-in tools without a model of your own: ask it to `list`, `write notes.txt` or `run ls`.
 

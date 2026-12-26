@@ -32,6 +32,7 @@ use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
 use serde_json::Value;
 
 use super::format;
+use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
@@ -438,6 +439,11 @@ fn details(
         });
     let details = v_flex()
         .gap(space::S3)
+        .children(
+            tool.fact
+                .as_deref()
+                .map(|fact| remembered::fact(key, fact, palette)),
+        )
         .children(given)
         .children(extent_note(key, tool, turn, showing, tooling, palette))
         .children(returned)
@@ -475,7 +481,7 @@ fn answers(
     } = question;
     let name = shown::name(&tool.name);
     let place = servers::behind(&tooling.servers, &tool.name).map_or_else(
-        || tooling.place.clone(),
+        || remembered::place(&tool.name).map_or_else(|| tooling.place.clone(), Into::into),
         |server| format::given_to(server).into(),
     );
     let button = |id: &str, text: String, answer: Answer| {
@@ -698,6 +704,7 @@ mod tests {
             consent,
             progress,
             shortened: crate::chat::Shortened::default(),
+            fact: None,
         }
     }
 

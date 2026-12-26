@@ -23,6 +23,10 @@ const ANSWERS: &str = "agreed-files.jsonl";
 /// The same, of a run against a stand-in for OpenAI.
 const STAND_IN_ANSWERS: &str = "agreed-files-stand-in.jsonl";
 
+/// The file a trial keeps the facts about its projects in, beside its
+/// chats.
+const FACTS: &str = "project-memory.db";
+
 /// The variable that names a folder to keep the chats in instead.
 pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
 
@@ -102,12 +106,53 @@ pub fn place_here(scripted: bool) -> Place {
     place(
         dirs::data_dir().as_deref(),
         named_here().as_deref(),
-        Run {
-            scripted,
-            driven: cfg!(feature = "driver"),
-            stand_in: crate::account::service::stand_in_here().is_some(),
-        },
+        run_here(scripted),
     )
+}
+
+/// What kind of run this is, on this machine.
+fn run_here(scripted: bool) -> Run {
+    Run {
+        scripted,
+        driven: cfg!(feature = "driver"),
+        stand_in: crate::account::service::stand_in_here().is_some(),
+    }
+}
+
+/// Where a run finds what is remembered about projects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Facts {
+    /// Where the `acton-ai` command has them: the two share them.
+    Shared,
+    /// In this file, which nothing else uses.
+    File(PathBuf),
+    /// Nowhere: they are gone when the app closes.
+    Unsaved,
+}
+
+/// Where a run finds what is remembered about projects.
+///
+/// The rule is the one for the chats. A folder that was named wins, so a
+/// trial has facts of its own beside its chats. Otherwise only the
+/// person's own run, on a real model, uses the person's facts.
+#[must_use]
+pub fn facts(named: Option<&Path>, run: Run) -> Facts {
+    let Run {
+        scripted,
+        driven,
+        stand_in,
+    } = run;
+    match named {
+        Some(folder) => Facts::File(folder.join(FACTS)),
+        None if scripted || driven || stand_in => Facts::Unsaved,
+        None => Facts::Shared,
+    }
+}
+
+/// Where this run of the app finds what is remembered about projects.
+#[must_use]
+pub fn facts_here(scripted: bool) -> Facts {
+    facts(named_here().as_deref(), run_here(scripted))
 }
 
 /// The folders the app keeps its own files in, whatever this run uses: its
@@ -205,6 +250,38 @@ mod tests {
 
     fn own() -> Run {
         Run::default()
+    }
+
+    #[test]
+    fn only_the_persons_own_run_uses_the_shared_facts() {
+        assert_eq!(facts(None, own()), Facts::Shared);
+        let trials = [
+            Run {
+                scripted: true,
+                ..own()
+            },
+            Run {
+                driven: true,
+                ..own()
+            },
+            Run {
+                stand_in: true,
+                ..own()
+            },
+        ];
+        for run in trials {
+            assert_eq!(facts(None, run), Facts::Unsaved, "{run:?}");
+            // A folder that was named has facts of its own.
+            assert_eq!(
+                facts(Some(Path::new("/tmp/trial")), run),
+                Facts::File(PathBuf::from("/tmp/trial/project-memory.db")),
+                "{run:?}"
+            );
+        }
+        assert_eq!(
+            facts(Some(Path::new("/tmp/trial")), own()),
+            Facts::File(PathBuf::from("/tmp/trial/project-memory.db"))
+        );
     }
 
     #[test]

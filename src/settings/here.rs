@@ -108,11 +108,12 @@ pub fn taken_here(key: &str, takes: Takes) -> Takes {
 /// as a file writes it.
 ///
 /// Both are read the way the window reads them at a start: a file that
-/// says `auto` asks.
+/// says `auto` asks, and one that `lists_tools` runs those where it does
+/// not refuse.
 #[must_use]
-pub fn next_rule(now: Option<&str>, next: Option<&str>) -> Option<Changes> {
-    let next = Changes::ruled(next);
-    (next != Changes::ruled(now)).then_some(next)
+pub fn next_rule(now: Option<&str>, next: Option<&str>, lists_tools: bool) -> Option<Changes> {
+    let next = Changes::ruled(next).with_list(lists_tools);
+    (next != Changes::ruled(now).with_list(lists_tools)).then_some(next)
 }
 
 /// What the page offers to do about `entry` in a chat that `answers` and
@@ -128,19 +129,11 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
     let picked = &*answers.provider;
     let own = !picked.is_empty() && entry.provider.as_deref() == Some(picked);
     match &*entry.path {
-        // The session puts the question about a call that can change
-        // something, and follows a change to the rule. Where the model
-        // has no tools nothing is asked, and where the setup lists the
-        // tools that run its calls never reach the window: a change
-        // would not be seen to count in either.
+        // The session decides about a call that can change something, and
+        // follows a change to the rule. Where the model has no tools there
+        // is no such call, and a change would not be seen to count.
         [table, name] if table == "cli" && name == "approval" => {
-            let decides = matches!(
-                tools,
-                Tools::On {
-                    changes: Changes::Ask | Changes::Refuse,
-                    ..
-                }
-            );
+            let decides = matches!(tools, Tools::On { .. });
             let choice = matches!(&entry.takes, Takes::OneOf(choices) if !choices.is_empty());
             if decides && choice && entry.at_once {
                 Offer::Choose
@@ -394,22 +387,14 @@ mod tests {
     fn the_rule_is_changed_where_the_window_puts_the_question() {
         let answers = Answers::default();
         let rule = the_rule(&["ask", "deny"]);
-        for changes in [Changes::Ask, Changes::Refuse] {
+        // A refusal comes before the setup's list too.
+        for changes in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
             assert_eq!(
                 offer(&rule, &answers, &tools(changes, Confinement::Kernel)),
                 Offer::Choose,
                 "{changes:?}"
             );
         }
-        // The setup lists the tools that run: no call reaches the window.
-        assert_eq!(
-            offer(
-                &rule,
-                &answers,
-                &tools(Changes::AsListed, Confinement::Kernel)
-            ),
-            Offer::Nothing
-        );
         // No tools, nothing to ask about.
         assert_eq!(offer(&rule, &answers, &no_tools()), Offer::Nothing);
         // An engine that does not say a running program can take it.
@@ -430,6 +415,7 @@ mod tests {
 
     #[test]
     fn the_next_start_is_read_the_way_the_window_reads_its_file() {
+        let next_rule = |now, next| super::next_rule(now, next, false);
         // Refusing for this chat, over a file that asks or says nothing.
         assert_eq!(
             next_rule(Some("\"deny\""), Some("\"ask\"")),
@@ -446,6 +432,16 @@ mod tests {
         assert_eq!(next_rule(Some("\"auto\""), Some("\"ask\"")), None);
         assert_eq!(next_rule(Some("\"deny\""), Some("\"deny\"")), None);
         assert_eq!(next_rule(None, None), None);
+        // A file that lists the tools that may run does not go back to
+        // asking.
+        assert_eq!(
+            super::next_rule(Some("\"deny\""), Some("\"ask\""), true),
+            Some(Changes::AsListed)
+        );
+        assert_eq!(
+            super::next_rule(None, Some("\"deny\""), true),
+            Some(Changes::Refuse)
+        );
     }
 
     #[test]

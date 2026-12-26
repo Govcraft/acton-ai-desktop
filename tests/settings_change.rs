@@ -1081,6 +1081,7 @@ async fn a_change_the_keeper_holds_after_its_time_was_up_is_given_back() -> Outc
             keeper,
             answer_within: WAITED,
             source: None,
+            lists_tools: false,
             feed: publish.clone(),
         },
     );
