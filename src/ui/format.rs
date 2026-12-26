@@ -826,11 +826,13 @@ pub fn blocked(why: &Blocked) -> &'static str {
         Blocked::Capped(Capped {
             cap: PlanCap::Dollars,
             ..
-        }) => "kept out by the spend cap",
+        })
+        | Blocked::CapSetHere(PlanCap::Dollars) => "kept out by the spend cap",
         Blocked::Capped(Capped {
             cap: PlanCap::Tokens,
             ..
-        }) => "not covered by the cap in tokens",
+        })
+        | Blocked::CapSetHere(PlanCap::Tokens) => "not covered by the cap in tokens",
         Blocked::Busy => "takes over after this answer",
     }
 }
@@ -844,11 +846,15 @@ pub fn missed(name: &str, why: &Missed) -> String {
         Missed::Blocked(Blocked::Capped(Capped {
             cap: PlanCap::Dollars,
             ..
-        })) => "the spend cap keeps it out",
+        }))
+        | Missed::Blocked(Blocked::CapSetHere(PlanCap::Dollars)) => "the spend cap keeps it out",
         Missed::Blocked(Blocked::Capped(Capped {
             cap: PlanCap::Tokens,
             ..
-        })) => "the cap in tokens does not cover it",
+        }))
+        | Missed::Blocked(Blocked::CapSetHere(PlanCap::Tokens)) => {
+            "the cap in tokens does not cover it"
+        }
         Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
     };
     format!("{name} did not take over: {why}.")
@@ -898,6 +904,20 @@ pub fn capped_note(capped: &Capped, home: Option<&Path>) -> String {
              one of them, name it as a provider in that file and give it a cap in tokens. The \
              app leaves the file as it is."
         ),
+    }
+}
+
+/// The same, of a first cap that was set while the engine runs.
+pub const fn cap_set_here(cap: PlanCap) -> &'static str {
+    match cap {
+        PlanCap::Dollars => {
+            "A spend cap was set under Settings. It counts dollars and the plan has no prices, so \
+             its models cannot be held to it."
+        }
+        PlanCap::Tokens => {
+            "A cap in tokens was set under Settings. It covers only the provider it names, and \
+             these models would use the same plan with no cap."
+        }
     }
 }
 

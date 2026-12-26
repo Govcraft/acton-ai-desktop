@@ -41,6 +41,13 @@ pub fn plan_provider(model: &str) -> String {
     format!("{PLAN_PREFIX}{model}")
 }
 
+/// Whether `provider` is a model picked from the plan's list, by the
+/// engine's name for it.
+#[must_use]
+pub fn is_from_plan(provider: &str) -> bool {
+    provider.starts_with(PLAN_PREFIX)
+}
+
 /// Where a model's requests go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -273,6 +280,9 @@ pub struct Running {
     /// The setup file whose cap keeps the plan's listed models out, if it
     /// has one, and the kind of cap.
     pub capped_in: Option<Capped>,
+    /// Whether the setup says that requests without a price are all right
+    /// under a cap in dollars.
+    pub allows_unpriced: bool,
     /// The file the setup's cap keeps its count in, if it names one. A
     /// cap without one is counted by the engine that runs, from nothing.
     pub ledger: Option<PathBuf>,
@@ -319,6 +329,8 @@ pub enum Blocked {
     /// The setup has a cap, which the requests of a model from the
     /// plan's list cannot be counted against.
     Capped(Capped),
+    /// The same, of a first cap that was set while the engine runs.
+    CapSetHere(PlanCap),
     /// It needs a new engine, which has to wait for the answer in flight.
     Busy,
 }
@@ -401,11 +413,39 @@ impl Menu {
             .find(|line| line.standing == Standing::Answering)
     }
 
-    /// The same list, with where each capped provider's tokens stand.
+    /// The same list, with the caps the engine counts against now: where
+    /// each capped provider's tokens stand, and no model of the plan's
+    /// list to pick where a cap would not cover it.
+    ///
+    /// A first cap can be set while the engine runs, so what the setup
+    /// said at the start (`Running::capped_in`) is not the last word.
+    /// `in_dollars` says that a cap in dollars is in force, which requests
+    /// without a price are held against unless the setup allows them.
     #[must_use]
-    pub fn counting(mut self, caps: &BTreeMap<Arc<str>, TokenCap>) -> Self {
+    pub fn counting(mut self, caps: &BTreeMap<Arc<str>, TokenCap>, in_dollars: bool) -> Self {
         for line in &mut self.lines {
             line.cap = caps.get(line.offer.provider.as_str()).copied();
+        }
+        let on_the_plan = self.lines.iter().any(|line| {
+            line.offer.origin == Origin::Setup && line.offer.signed && line.cap.is_some()
+        });
+        let kept_out = if on_the_plan {
+            Some(PlanCap::Tokens)
+        } else {
+            in_dollars.then_some(PlanCap::Dollars)
+        };
+        if let Some(cap) = kept_out {
+            for line in &mut self.lines {
+                if line.offer.origin == Origin::Plan
+                    && !matches!(
+                        line.standing,
+                        Standing::Answering
+                            | Standing::Blocked(Blocked::SignIn | Blocked::Capped(_))
+                    )
+                {
+                    line.standing = Standing::Blocked(Blocked::CapSetHere(cap));
+                }
+            }
         }
         self
     }
@@ -428,9 +468,9 @@ impl Menu {
     pub fn after_waiting(&self, provider: &str) -> Result<&Line, Missed> {
         let line = self.line(provider).ok_or(Missed::Gone)?;
         match &line.standing {
-            Standing::Blocked(why @ (Blocked::SignIn | Blocked::Capped(_))) => {
-                Err(Missed::Blocked(why.clone()))
-            }
+            Standing::Blocked(
+                why @ (Blocked::SignIn | Blocked::Capped(_) | Blocked::CapSetHere(_)),
+            ) => Err(Missed::Blocked(why.clone())),
             // Still busy means it goes on waiting, which picking it does.
             Standing::Blocked(Blocked::Busy)
             | Standing::Answering
@@ -1379,6 +1419,49 @@ model = "gpt-stand-in"
         );
         // The setup's own models are not held back by its cap.
         assert_eq!(standing_of(&menu, "claude"), Standing::Ready);
+    }
+
+    #[test]
+    fn a_first_cap_set_here_keeps_the_plans_models_out_at_once() {
+        let account = signed_in(listed());
+        let from_the_list = plan_provider("gpt-stand-in");
+        // The engine that runs has the plan's model already.
+        let mut running = running(&["local", "plan", &from_the_list]);
+        running.offers.push(Offer {
+            provider: "plan".to_owned(),
+            origin: Origin::Setup,
+            signed: true,
+            ..scripted()
+        });
+        let caps = |provider: &str| {
+            BTreeMap::from([(Arc::<str>::from(provider), TokenCap::exact(0, 100))])
+        };
+        let kept_out = |cap| Standing::Blocked(Blocked::CapSetHere(cap));
+        let listing = || super::menu(&running, Some(&account), "local", false);
+
+        // Without a cap, or with one that has nothing to do with the plan.
+        for (caps, in_dollars) in [(BTreeMap::new(), false), (caps("local"), false)] {
+            let menu = listing().counting(&caps, in_dollars);
+            assert_eq!(standing_of(&menu, &from_the_list), Standing::Ready);
+        }
+        let menu = listing().counting(&caps("plan"), false);
+        assert_eq!(
+            standing_of(&menu, &from_the_list),
+            kept_out(PlanCap::Tokens)
+        );
+        // The provider the cap names is the way to the plan.
+        assert_eq!(standing_of(&menu, "plan"), Standing::Ready);
+        // One that was picked during an answer does not take over.
+        assert_eq!(
+            menu.after_waiting(&from_the_list).err(),
+            Some(Missed::Blocked(Blocked::CapSetHere(PlanCap::Tokens)))
+        );
+        let menu = listing().counting(&BTreeMap::new(), true);
+        assert_eq!(
+            standing_of(&menu, &from_the_list),
+            kept_out(PlanCap::Dollars)
+        );
+        assert_eq!(standing_of(&menu, "local"), Standing::Answering);
     }
 
     #[test]

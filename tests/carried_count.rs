@@ -6,6 +6,7 @@
 //! the test's own, and read each engine's caps as the window reads them.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::messages::Usage;
@@ -13,6 +14,7 @@ use acton_ai_desktop::bridge::{Bridge, Feed};
 use acton_ai_desktop::caps::TokenCap;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent};
 use acton_ai_desktop::engine::{self, Opened, Opening, Shutdown, Source};
+use acton_ai_desktop::settings;
 use acton_ai_desktop::setup::{Candidate, Origin, Problem};
 use acton_ai_desktop::spent::{self, Keeper, Spent};
 use acton_ai_desktop::trust::{Folder, NoFolder};
@@ -125,6 +127,53 @@ fn standing(view: &ChatView) -> Option<TokenCap> {
 /// Where it stands as an engine starts, before anything is asked.
 fn at_the_start(opened: &mut Opened) -> Option<TokenCap> {
     standing(&opened.bridge.feed.latest())
+}
+
+/// A first cap set in the second chat, on a setup that has none, counts
+/// what the first chat used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_cap_counts_the_chats_before_it() -> anyhow::Result<()> {
+    let server = MockServer::start_looping(vec![reporting()]).await;
+    let folder = tempfile::tempdir()?;
+    let source = setup(folder.path(), &server, 100, "")?;
+    std::fs::write(
+        folder.path().join("config.toml"),
+        format!(
+            "default_provider = \"local\"\n\n{}",
+            server.provider_toml("local", "a-local-model")
+        ),
+    )?;
+    let (keeper, closing) = spent::begin(&tokio::runtime::Handle::current());
+
+    let mut chat = first(&source, &keeper).await?;
+    assert_eq!(standing(&ask(&mut chat.bridge, 1).await), None);
+    let mut chat = next(chat, &source).await?;
+    // The page has nothing to change until the engine has listed it.
+    let mut page = chat.engine.settings();
+    tokio::time::timeout(PATIENCE, async {
+        while page.latest().listing != settings::Listing::Listed {
+            assert!(page.changed().await, "the settings closed before the list");
+        }
+    })
+    .await?;
+    chat.engine
+        .settings_intents()
+        .send(settings::Intent::Change {
+            key: Arc::from("budget.provider_tokens.local"),
+            written: Arc::from("100"),
+            keep: settings::Keep::ThisRun,
+        });
+    let view = until(
+        &mut chat.bridge.feed,
+        "the cap is counted against",
+        |view| standing(view).is_some(),
+    )
+    .await;
+    assert_eq!(standing(&view), Some(TokenCap::exact(EACH, 100)));
+
+    chat.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

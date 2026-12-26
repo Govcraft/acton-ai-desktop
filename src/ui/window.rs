@@ -891,7 +891,10 @@ impl ChatWindow {
             &self.answers.provider,
             self.is_working(),
         )
-        .counting(&self.caps)
+        .counting(
+            &self.caps,
+            self.spend.is_some_and(|spend| spend.cap.is_some()) && !self.running.allows_unpriced,
+        )
     }
 
     /// Opens the list of models, or closes it again.
@@ -1906,7 +1909,7 @@ impl ChatWindow {
             reveal: &self.reveal,
             caps: &self.caps,
             spend: self.spend,
-            unpriced: &self.running.unpriced,
+            running: &self.running,
         };
         settings::pane(&shown, palette, cx)
     }

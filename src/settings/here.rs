@@ -16,14 +16,15 @@
 //! The same care goes for a change. The engine marks a setting as one a
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
-//! it out ([`offer`]): a provider's temperature and a cap in tokens, where
-//! the engine itself follows a change to it, and the rule
+//! it out ([`offer`]): a provider's temperature and a cap, a first one
+//! too, where the engine itself follows a change to it, and the rule
 //! about calls that can change something, which the session holds and
 //! the engine is told as its approval setting. The window has two such
 //! rules, to ask and to refuse, and offers no other ([`taken_here`]).
 
 use super::state::{Entry, Takes};
 use crate::chat::state::Answers;
+use crate::models::{self, Origin};
 use crate::trust::{Changes, Tools};
 
 /// What the window does where it does not go by the engine's setting,
@@ -150,15 +151,12 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             _ => Offer::Nothing,
         },
         // The engine applies a cap itself, for whichever model answers,
-        // where it started with caps from its setup. A cap the setup does
-        // not have is not offered: the app counts against the caps the
-        // engine started with.
+        // and a first one as well as a change to the one there is.
         [table, name]
             if table == "budget"
                 && name == "total_usd"
                 && entry.at_once
-                && entry.takes == Takes::Dollars
-                && entry.value.is_some() =>
+                && entry.takes == Takes::Dollars =>
         {
             Offer::Change
         }
@@ -166,14 +164,39 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             if table == "budget"
                 && kind == "provider_tokens"
                 && entry.at_once
-                && entry.takes == Takes::Tokens
-                && entry.value.is_some() =>
+                && entry.takes == Takes::Tokens =>
         {
             Offer::Change
         }
         _ => Offer::Nothing,
     }
 }
+
+/// Whether a first cap for `entry` has to wait until another model is
+/// picked, because the one that answers would go around it.
+///
+/// A cap in tokens covers the provider it names. A model picked from the
+/// plan's list is a provider of its own and uses the same plan, so while
+/// one answers, a cap on a ChatGPT provider of the setup would look as if
+/// it held and count nothing. Once there is a cap, no such model can be
+/// picked (`Menu::counting`).
+#[must_use]
+pub fn waits_for_another_model(entry: &Entry, answers: &Answers, models: &[models::Offer]) -> bool {
+    let [table, kind, provider] = &*entry.path else {
+        return false;
+    };
+    table == "budget"
+        && kind == "provider_tokens"
+        && entry.value.is_none()
+        && models::is_from_plan(&answers.provider)
+        && models.iter().any(|model| {
+            model.origin == Origin::Setup && model.signed && model.provider == *provider
+        })
+}
+
+/// What the page says where [`waits_for_another_model`] holds.
+pub const PICK_ANOTHER_FIRST: &str = "This chat is answered by a model from your plan's list, \
+    which this cap would not cover. Pick another model under the message box to set it.";
 
 /// What the window does about a tool call that can change something.
 const fn asks(tools: &Tools) -> &'static str {
@@ -472,12 +495,12 @@ mod tests {
             ..cap("local")
         };
         assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
-        // A cap the setup does not have is not added here.
+        // A first cap is set here too.
         let absent = Entry {
             value: None,
             ..cap("local")
         };
-        assert_eq!(offered(&absent, &answers), Offer::Nothing);
+        assert_eq!(offered(&absent, &answers), Offer::Change);
         // The spend cap in dollars, under the same conditions.
         let dollars = Entry {
             takes: Takes::Dollars,
@@ -493,10 +516,6 @@ mod tests {
         for not_offered in [
             Entry {
                 at_once: false,
-                ..dollars.clone()
-            },
-            Entry {
-                value: None,
                 ..dollars.clone()
             },
             Entry {
@@ -516,6 +535,32 @@ mod tests {
             ..dollars
         };
         assert_eq!(offered(&one_provider, &answers), Offer::Nothing);
+    }
+
+    #[test]
+    fn a_first_cap_on_the_plan_waits_while_a_model_of_its_list_answers() {
+        let setups = |provider: &str, signed| models::Offer {
+            provider: provider.to_owned(),
+            origin: Origin::Setup,
+            signed,
+            ..models::scripted()
+        };
+        let models = [setups("plan", true), setups("local", false)];
+        let first = |provider| Entry {
+            value: None,
+            ..cap(provider)
+        };
+        let waits =
+            |entry: &Entry, answers: &Answers| waits_for_another_model(entry, answers, &models);
+        let from_the_list = answered_by(&models::plan_provider("gpt-stand-in"), None);
+
+        assert!(waits(&first("plan"), &from_the_list));
+        // Another provider's cap has nothing to do with the plan.
+        assert!(!waits(&first("local"), &from_the_list));
+        // The setup's own model on the plan is the one the cap covers.
+        assert!(!waits(&first("plan"), &answered_by("plan", None)));
+        // A cap that is there can always be changed.
+        assert!(!waits(&cap("plan"), &from_the_list));
     }
 
     #[test]

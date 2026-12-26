@@ -25,7 +25,10 @@ pub mod state;
 
 pub use actor::{ANSWER_DEADLINE, Feed, Intent, Intents, Start, configure};
 pub use held::{ForEyes, Held};
-pub use here::{APPROVAL, Offer, Picked, TELLS_THE_DATE, here, offer};
+pub use here::{
+    APPROVAL, Offer, PICK_ANOTHER_FIRST, Picked, TELLS_THE_DATE, here, offer,
+    waits_for_another_model,
+};
 pub use state::{
     ASK_AGAIN, Asked, By, Change, Choice, Entry, GIVEN_BACK, Group, Keep, Kept, Listing, NOT_KNOWN,
     Next, SettingsState, SettingsView, Standing, Takes, Was, grouped,

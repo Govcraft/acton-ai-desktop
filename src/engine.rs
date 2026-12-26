@@ -1357,6 +1357,7 @@ pub async fn open_scripted(
         offers: models::as_running(vec![models::scripted()], &engine.listed()),
         providers: engine.providers().map(str::to_owned).collect(),
         capped_in: None,
+        allows_unpriced: false,
         ledger: None,
         signs_in: false,
         file: None,
@@ -1473,6 +1474,7 @@ pub async fn open_counting(
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
     let capped = config.budget.is_some();
+    let allows_unpriced = setup::allows_unpriced(&config);
     let plan_cap = setup::plan_kept_out(&config);
     let capped_in = file
         .clone()
@@ -1598,6 +1600,7 @@ pub async fn open_counting(
         offers,
         providers,
         capped_in,
+        allows_unpriced,
         ledger,
         signs_in: account.is_some(),
         file: file.clone(),

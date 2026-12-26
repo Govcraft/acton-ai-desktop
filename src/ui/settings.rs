@@ -32,9 +32,11 @@ use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
 use crate::instructions::InstructionsView;
 use crate::memory::MemoryView;
+use crate::models::Running;
 use crate::settings::{
     APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
-    Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
+    PICK_ANOTHER_FIRST, Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
+    waits_for_another_model,
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -79,8 +81,8 @@ pub(super) struct Shown<'a> {
     pub(super) caps: &'a TokenCaps,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
-    /// The providers that cost money and have no price in the setup.
-    pub(super) unpriced: &'a [String],
+    /// What the engine was started with.
+    pub(super) running: &'a Running,
 }
 
 /// The chat behind the pane, while an answer arrives there.
@@ -346,6 +348,15 @@ pub fn spent_lines(entry: &Entry, spend: Option<Dollars>, unpriced: &[String]) -
         .collect()
 }
 
+/// The button that opens the field for a setting.
+#[must_use]
+pub const fn change_label(entry: &Entry) -> &'static str {
+    match entry.takes {
+        Takes::Tokens | Takes::Dollars if entry.value.is_none() => "Set a cap",
+        _ => "Change",
+    }
+}
+
 /// The button that leads to what is picked under the message box.
 #[must_use]
 pub const fn pick_label(picked: Picked) -> &'static str {
@@ -412,7 +423,7 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
 
 /// What can be changed on the page, said at its top.
 pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: a \
-    model's temperature, a cap the setup has, in tokens or in dollars, and whether you are asked \
+    model's temperature, a cap in tokens or in dollars, and whether you are asked \
     before a change or every change is refused. The model and the effort are picked under the \
     message box. The other settings are shown and cannot be changed here yet.";
 
@@ -420,12 +431,17 @@ pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so 
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
     to type something first, so that nothing but you can raise it.";
 
-/// What the field for a setting says about raising it, where that is a
-/// cap.
+/// What the field for a first cap says of the count it starts from, where
+/// the setup names no file for the count.
+pub const FIRST_CAP_NOTE: &str = "Your earlier chats since the app was started count too.";
+
+/// What the field for a setting says about how a change to it counts,
+/// where that is a cap. `lasts` says that the count is kept in a file.
 #[must_use]
-pub const fn raising(takes: &Takes) -> Option<&'static str> {
-    match takes {
-        Takes::Tokens | Takes::Dollars => Some(CAP_NOTE),
+pub fn cap_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
+    match entry.takes {
+        Takes::Tokens | Takes::Dollars if entry.value.is_some() => Some(CAP_NOTE),
+        Takes::Tokens | Takes::Dollars => (!lasts).then_some(FIRST_CAP_NOTE),
         Takes::Number { .. } | Takes::OneOf(_) | Takes::Other => None,
     }
 }
@@ -544,7 +560,7 @@ fn editor(
                 ),
         )
         .child(note(keeps_note(saves), palette))
-        .children(raising(&entry.takes).map(|says| note(says, palette)))
+        .children(cap_note(entry, shown.running.ledger.is_some()).map(|says| note(says, palette)))
 }
 
 /// The choices of a setting that takes one of a few words, each with the
@@ -693,6 +709,9 @@ fn offered(
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let key = &entry.key;
+    if waits_for_another_model(entry, shown.answers, &shown.running.offers) {
+        return Some(div().child(note(PICK_ANOTHER_FIRST, palette)));
+    }
     match offer(entry, shown.answers, shown.tools) {
         Offer::Nothing => None,
         Offer::Pick(picked) => Some(
@@ -735,8 +754,8 @@ fn offered(
                 let entry_key = Arc::clone(key);
                 h_flex().child(
                     Button::new(SharedString::from(format!("setting-change-{key}")))
-                        .label("Change")
-                        .accessibility_label(format!("Change {}", called(entry)))
+                        .label(change_label(entry))
+                        .accessibility_label(format!("{} {}", change_label(entry), called(entry)))
                         .outline()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -823,7 +842,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
             }
         }))
         .children(
-            spent_lines(entry, shown.spend, shown.unpriced)
+            spent_lines(entry, shown.spend, &shown.running.unpriced)
                 .into_iter()
                 .map(|line| {
                     div()
@@ -1230,9 +1249,21 @@ mod tests {
         assert_eq!(line, "Nothing is changed until you have typed it.");
         assert!(NOTHING_YET.contains("as you typed it"));
         assert!(CAP_NOTE.contains("asks you to type"));
-        assert_eq!(raising(&Takes::Tokens), Some(CAP_NOTE));
-        assert_eq!(raising(&Takes::Dollars), Some(CAP_NOTE));
-        assert_eq!(raising(&Takes::Other), None);
+        for takes in [Takes::Tokens, Takes::Dollars] {
+            let first = Entry {
+                takes,
+                ..Entry::default()
+            };
+            let there = Entry {
+                value: Some(Arc::from("5")),
+                ..first.clone()
+            };
+            assert_eq!(cap_note(&there, false), Some(CAP_NOTE));
+            assert_eq!(cap_note(&first, false), Some(FIRST_CAP_NOTE));
+            // A file has its own count, which can be older than this run.
+            assert_eq!(cap_note(&first, true), None);
+        }
+        assert_eq!(cap_note(&Entry::default(), false), None);
     }
 
     #[test]
@@ -1334,7 +1365,7 @@ mod tests {
     #[test]
     fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
         assert!(CAN_BE_CHANGED.contains("temperature"));
-        assert!(CAN_BE_CHANGED.contains("a cap the setup has, in tokens or in dollars"));
+        assert!(CAN_BE_CHANGED.contains("a cap in tokens or in dollars"));
         assert!(CAN_BE_CHANGED.contains("asked before a change"));
         assert!(CAN_BE_CHANGED.contains("under the message box"));
         assert_eq!(
