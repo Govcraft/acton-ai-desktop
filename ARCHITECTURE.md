@@ -164,7 +164,7 @@ sequenceDiagram
 
 **Trying again.** `Intent::Retry` puts the last question to the model again. `ChatView::retry` says what that would be, so a front end only has to offer it: `TryAgain` for a question with no answer, `AskAgain` for one that was answered. An answered question is submitted once more. One with no answer keeps its row and the row of the try before, and its turn goes to the engine as another try (`TurnOptions::again`), which does not add the question to the history a second time and leaves the tool work of the earlier try in front of the model. So a question can have several answers in a row. The window draws them in one turn.
 
-**Messages that wait.** One thing runs at a time, and what the person sends meanwhile waits in the session. `chat::queue` has the rules as a plain value that `ChatState` owns, and they are the ones `acton-ai chat` goes by:
+**Messages that wait.** One thing runs at a time, and what the person sends meanwhile waits in the session. The rules are the engine's, `acton_ai::input::MessageQueue`, a plain value that `ChatState` owns, so they are the ones `acton-ai chat` goes by. `chat::Queue` is that value with the names of the app's own rows in it:
 
 - *What lets the next one go.* An answer that arrived or was stopped does. One that failed holds them all, and `Intent::SendNext` sends the first. A command of the person's own changes neither.
 - *A message that waits is still what the person typed.* It is submitted when it goes, by the same way as one that did not wait, so a `!` in front of it is a command then. Nothing read from a saved chat gets into the queue, and nothing in it is saved.
@@ -172,7 +172,7 @@ sequenceDiagram
 - *Another model.* A pick made while messages wait pauses them (`Intent::Pause`) until that model has taken over, and `Intent::GoOn` lets them go. When it needs a new engine, the window sends `Intent::HandOver` and stops the engine only when a view says `is_handed_over`. The session takes its intents in order, so everything the person sent before is in that view, and the queue goes along in `Carried`. The next engine keeps them until its window says `GoOn`.
 - *A session that was started again* gets the messages back held, because what became of the turn before is not known.
 
-`ui::queued` draws the list. `recall` is the way back through earlier messages with `Up` and `Down`, a pure value the window keeps, since what stands in the box is the window's alone.
+`ui::queued` draws the list. `acton_ai::input::Recall` is the way back through earlier messages with `Up` and `Down`, a plain value the window keeps, since what stands in the box is the window's alone.
 
 **A command of the person's own.** A submitted text that starts with `!` is a command. Only `Event::Submitted`, at once or after it has waited, is looked at for one (`ChatState::submitted`): a question that is asked again, a restored row and anything a model or a tool wrote go another way and are never run. The engine's `shell` actor runs it, in the folder the tools work in, and the session is where its messages come back:
 

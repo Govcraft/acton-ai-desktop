@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
+use acton_ai::input::{Recall, sent_list};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,7 +47,6 @@ use crate::library::{
 use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
-use crate::recall::{self, Recall};
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
     SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
@@ -1626,7 +1626,7 @@ impl ChatWindow {
     /// Puts an earlier message in the box, or what was being written
     /// before the first of them.
     fn bring_back(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
-        let sent = recall::list(turns::sent(&self.turns));
+        let sent = sent_list(turns::sent(&self.turns));
         let text = match way {
             Way::Up => self
                 .recall

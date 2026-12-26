@@ -4,16 +4,18 @@ mod command;
 pub mod gate;
 pub mod noted;
 pub mod proposal;
-pub mod queue;
 pub mod session;
 pub mod state;
 pub mod tools;
 mod turn;
 
 pub use proposal::{About, Proposal, Verdict};
-pub use queue::{Queue, Waiting};
 pub use session::Intent;
 pub use state::{
     ChatView, Ending, EntryId, LiveView, Receipt, Retry, Role, Row, RunningView, Step,
 };
 pub use tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
+
+/// The messages that wait for their turn, by the engine's rules for them.
+/// Each has the name of the row it gets when it goes.
+pub type Queue = acton_ai::input::MessageQueue<EntryId>;
