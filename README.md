@@ -73,7 +73,7 @@ A few things to know:
 - Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change.
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No model gets tools in a folder that a ChatGPT sign-in is kept in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder, the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder) and every folder above or inside them, so your home folder and your configuration folder cannot be the tools' folder. The header then says "tools off: ChatGPT sign-ins are kept in this folder", and "Choose a folder" picks another.
-- When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your ID token as a hint of who you are. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
+- When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
 - The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
 
 To try the screens without an account, run the engine's stand-in for OpenAI, which lives on your machine and approves every sign-in as an account it makes up:

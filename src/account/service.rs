@@ -257,12 +257,11 @@ impl Browser {
     ///
     /// The address is never logged. It names the attempt, and when
     /// somebody signs in again while a sign-in is still saved (to allow
-    /// plan usage, say) the engine adds their ID token to it as a hint of
-    /// who they are. That token says who the person is and is no key to
-    /// their plan, but it is theirs. The address goes to the opener as an
-    /// argument, where other programs of the same user can see it while
-    /// the opener runs, and to the clipboard when the person asks for it.
-    /// Whether the hint can be left out is the engine's to decide.
+    /// plan usage, say) the engine adds their email address to it as a
+    /// hint of who they are. It carries no token. The address goes to the
+    /// opener as an argument, where other programs of the same user can
+    /// see it while the opener runs, and to the clipboard when the person
+    /// asks for it. What the hint is made of is the engine's to decide.
     ///
     /// The answer says only that the opener started, not that a browser
     /// showed the page.

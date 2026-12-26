@@ -4,19 +4,23 @@
 //! Everything here is a pure function of the setup, the sign-in and the
 //! engine that runs. The window draws the result and decides nothing.
 //!
-//! [`of_setup`], [`of_plan`] and [`scripted`] are the one place that works
-//! out a model's facts from the engine's own types. The engine is getting a
-//! public list of its providers with the same facts, and these three are
-//! what that list replaces.
+//! Where a model's requests go and which efforts they can carry are the
+//! engine's to say, and the app asks it both ways it answers. For a
+//! provider of the engine that runs, [`as_running`] takes them from the
+//! engine's own list, [`ActonAI::providers`](acton_ai::prelude::ActonAI::providers).
+//! A model that is listed before any engine has it, such as one of the
+//! plan's right after a sign-in, gets them from the same functions the
+//! engine fills that list with ([`of_setup`], [`of_plan`]). The app works
+//! out none of it from an address itself.
 
 use std::collections::BTreeSet;
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use acton_ai::config::ActonAIConfig;
-use acton_ai::llm::{ProviderConfig, ProviderType, ReasoningEffort};
+use acton_ai::llm::{ProviderConfig, ReasoningEffort};
+use acton_ai::providers::{ProviderInfo, ProviderLocation, reasoning_efforts};
 
-use crate::account::{AccountView, Choice, EFFORTS, Models, Phase, PlanModel};
+use crate::account::{AccountView, Choice, Models, Phase, PlanModel};
 use crate::scripted;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
@@ -45,20 +49,41 @@ pub enum Place {
     BuiltIn,
 }
 
+/// What the window says for an address that names no host.
+const UNREADABLE: &str = "an address the app cannot read";
+
+/// What the window says for a provider whose client is not the engine's.
+const UNKNOWN: &str = "somewhere only its own client knows";
+
 impl Place {
-    /// The place of a provider that sends its requests to `base_url`.
+    /// The place the engine says a provider's requests go to.
     ///
-    /// Only an address that names this machine itself counts as here. A
-    /// machine on the same network is another machine: what is sent to it
-    /// has left this one. An address the app cannot read is somewhere
-    /// else too, by its own words.
+    /// Only what the engine calls this machine counts as here. A machine
+    /// on the same network is another machine: what is sent to it has left
+    /// this one, and it is named by its address. A place the engine cannot
+    /// name is somewhere else too, by its own words.
     #[must_use]
-    pub fn of(base_url: &str) -> Self {
-        match host(base_url) {
-            Some(host) if is_this_machine(host) => Self::Here,
-            Some(host) => Self::Away(host.to_owned()),
-            None => Self::Away("an address the app cannot read".to_owned()),
+    pub fn of(location: &ProviderLocation) -> Self {
+        match location {
+            ProviderLocation::ThisMachine => Self::Here,
+            ProviderLocation::PrivateNetwork { host } | ProviderLocation::Hosted { host } => {
+                if host.is_empty() {
+                    Self::Away(UNREADABLE.to_owned())
+                } else {
+                    Self::Away(host.clone())
+                }
+            }
+            // A client somebody supplied, or a kind of place a later
+            // engine adds: nothing says it stays here.
+            _ => Self::Away(UNKNOWN.to_owned()),
         }
+    }
+
+    /// The place of a provider that sends its requests to `base_url`, as
+    /// the engine reads the address.
+    #[must_use]
+    pub fn at(base_url: &str) -> Self {
+        Self::of(&ProviderLocation::at(base_url.trim()))
     }
 
     /// Whether a request stays on this machine.
@@ -66,31 +91,6 @@ impl Place {
     pub const fn is_here(&self) -> bool {
         matches!(self, Self::Here | Self::BuiltIn)
     }
-}
-
-/// The host of an address, without the sign-in, the port or the path that
-/// may come with it. `None` when the address names none.
-fn host(base_url: &str) -> Option<&str> {
-    let rest = base_url.trim();
-    let rest = rest.split_once("://").map_or(rest, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next()?;
-    // Whatever stands before an `@` is a name or a password, never a host.
-    let host = authority.rsplit('@').next()?;
-    let host = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next()?,
-        None => host.split(':').next()?,
-    };
-    (!host.is_empty()).then_some(host)
-}
-
-fn is_this_machine(host: &str) -> bool {
-    host.parse::<IpAddr>().map_or_else(
-        |_| {
-            let name = host.trim_end_matches('.').to_ascii_lowercase();
-            name == "localhost" || name.ends_with(".localhost")
-        },
-        |address| address.is_loopback(),
-    )
 }
 
 /// Where a model is from.
@@ -143,20 +143,12 @@ impl Offer {
     }
 }
 
-/// The efforts a request to a provider of this kind can carry.
+/// A provider of a setup, with the facts the engine gives a provider that
+/// is configured this way.
 ///
-/// The engine sends the setting to every kind but two: an Anthropic
-/// provider's requests have no place for it, and a client the app supplies
-/// itself is not the engine's to speak for. Which of the levels a given
-/// model accepts is not known to the engine: the provider refuses the ones
-/// it does not take, and the window shows that refusal.
-fn efforts(kind: &ProviderType) -> Vec<ReasoningEffort> {
-    match kind {
-        ProviderType::Anthropic | ProviderType::Custom => Vec::new(),
-        _ => EFFORTS.to_vec(),
-    }
-}
-
+/// The efforts are the ones a request to it can carry. Which of them a
+/// given model accepts is not known to the engine: the provider refuses
+/// the ones it does not take, and the window shows that refusal.
 fn of_provider(
     name: &str,
     provider: &ProviderConfig,
@@ -171,9 +163,9 @@ fn of_provider(
         place: if signed {
             Place::Away(PLAN_PLACE.to_owned())
         } else {
-            Place::of(&provider.base_url)
+            Place::of(&ProviderLocation::of(provider))
         },
-        efforts: efforts(&provider.provider_type),
+        efforts: reasoning_efforts(&provider.provider_type),
         own_effort,
         signed,
     }
@@ -220,9 +212,34 @@ pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
             name: model.name.to_string(),
             origin: Origin::Plan,
             place: Place::Away(PLAN_PLACE.to_owned()),
-            efforts: EFFORTS.to_vec(),
+            efforts: reasoning_efforts(&ProviderConfig::chatgpt_plan(&*model.slug).provider_type),
             own_effort: None,
             signed: true,
+        })
+        .collect()
+}
+
+/// The same models, as the engine that runs lists the ones it has.
+///
+/// The engine's list says what the next request will do, so for a provider
+/// it has, its word on where requests go and which efforts they carry
+/// replaces what was worked out from the setup. A model the engine does
+/// not have is left as it is, and so is the plan's own name for where its
+/// requests go, and the place of a client the engine cannot speak for:
+/// the app's built-in model.
+#[must_use]
+pub fn as_running(offers: Vec<Offer>, listed: &[ProviderInfo]) -> Vec<Offer> {
+    offers
+        .into_iter()
+        .map(|mut offer| {
+            let Some(info) = listed.iter().find(|info| info.name == offer.provider) else {
+                return offer;
+            };
+            offer.efforts.clone_from(&info.reasoning_efforts);
+            if !offer.signed && info.location != ProviderLocation::Unknown {
+                offer.place = Place::of(&info.location);
+            }
+            offer
         })
         .collect()
 }
@@ -465,7 +482,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::account::Who;
+    use crate::account::{EFFORTS, Who};
 
     fn setup(toml: &str) -> ActonAIConfig {
         acton_ai::config::from_str(toml).expect("the setup parses")
@@ -539,40 +556,45 @@ base_url = "http://gpu-box.lan:8000/v1"
         for here in [
             "http://127.0.0.1:11434",
             "http://localhost:8080/v1",
-            "http://LOCALHOST./v1",
+            "http://LOCALHOST/v1",
             "http://[::1]:8080/v1",
             "http://models.localhost/v1",
             "127.0.0.1:18892",
+            // Every address of this machine, which a request reaches here.
+            "http://0.0.0.0:8000",
+            " http://127.0.0.1:11434 ",
         ] {
-            assert_eq!(Place::of(here), Place::Here, "{here}");
+            assert_eq!(Place::at(here), Place::Here, "{here}");
         }
+        // A machine on the same network is another machine, and is named.
         for (away, host) in [
             ("https://api.openai.com/v1", "api.openai.com"),
             ("http://192.168.1.20:8000/v1", "192.168.1.20"),
             ("http://gpu-box.lan:8000", "gpu-box.lan"),
             ("http://gpu-box", "gpu-box"),
-            ("http://0.0.0.0:8000", "0.0.0.0"),
             ("https://localhost.example.com/v1", "localhost.example.com"),
             ("https://[2001:db8::1]/v1", "2001:db8::1"),
         ] {
-            assert_eq!(Place::of(away), Place::Away(host.to_owned()), "{away}");
+            assert_eq!(Place::at(away), Place::Away(host.to_owned()), "{away}");
         }
     }
 
     #[test]
     fn a_sign_in_in_an_address_is_never_taken_for_the_host_or_shown() {
         assert_eq!(
-            Place::of("https://dana:secret@api.example.com/v1"),
+            Place::at("https://dana:secret@api.example.com/v1"),
             Place::Away("api.example.com".to_owned())
         );
         // What stands before the `@` does not make an address local.
         assert_eq!(
-            Place::of("https://localhost@api.example.com/v1"),
+            Place::at("https://localhost@api.example.com/v1"),
             Place::Away("api.example.com".to_owned())
         );
+        assert_eq!(Place::at(""), Place::Away(UNREADABLE.to_owned()));
+        // Nothing says a client somebody supplied keeps a chat here.
         assert_eq!(
-            Place::of(""),
-            Place::Away("an address the app cannot read".to_owned())
+            Place::of(&ProviderLocation::Unknown),
+            Place::Away(UNKNOWN.to_owned())
         );
     }
 

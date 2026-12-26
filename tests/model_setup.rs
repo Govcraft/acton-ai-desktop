@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
+use acton_ai_desktop::account::EFFORTS;
 use acton_ai_desktop::engine::{self, Opening, Source, StartsFrom};
+use acton_ai_desktop::models::{self, Place};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 use acton_ai_desktop::trust::{Changes, Folder, NoFolder, Sandbox, Tools};
@@ -194,6 +196,27 @@ async fn the_engine_starts_on_the_provider_the_setup_names() -> anyhow::Result<(
             unread: None,
         }
     );
+
+    // The picker says of the model what the engine that runs says: where
+    // a chat sent to it goes, and the efforts a request to it can carry.
+    let [local] = opened.running.offers.as_slice() else {
+        anyhow::bail!("the setup's one provider is offered");
+    };
+    assert_eq!(local.provider, "local");
+    assert_eq!(local.place, Place::Here);
+    assert_eq!(local.efforts, EFFORTS);
+
+    // Whatever was worked out before the engine ran, its word wins.
+    let mut guessed = local.clone();
+    guessed.place = Place::Away("somewhere else".to_owned());
+    guessed.efforts.clear();
+    let mut elsewhere = local.clone();
+    elsewhere.provider = "one the engine does not have".to_owned();
+    elsewhere.place = Place::Away("api.example.com".to_owned());
+    let shown = models::as_running(vec![guessed, elsewhere.clone()], &opened.engine.listed());
+    assert_eq!(shown[0], *local);
+    // A model the engine does not have is left as it was.
+    assert_eq!(shown[1], elsewhere);
     opened.engine.shutdown().await
 }
 
@@ -284,6 +307,13 @@ async fn the_scripted_model_starts_from_no_file() -> anyhow::Result<()> {
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
     assert_eq!(opened.using.model, scripted::MODEL);
     assert_eq!(opened.using.via, Via::Script);
+    // The engine cannot say where a client of the app's own sends a chat.
+    // The app knows: the built-in model sends nothing anywhere.
+    let [built_in] = opened.running.offers.as_slice() else {
+        anyhow::bail!("the built-in model is offered");
+    };
+    assert_eq!(built_in.place, Place::BuiltIn);
+    assert!(built_in.efforts.is_empty());
     opened.engine.shutdown().await
 }
 
