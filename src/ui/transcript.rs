@@ -15,6 +15,7 @@ use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div,
 
 use super::calls::{self, Part, Tooling};
 use super::format;
+use super::proposal;
 use super::turns::{Answer, Turn};
 use crate::chat::{Ending, EntryId, LiveView, Row, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -82,7 +83,7 @@ fn question(row: &Row, palette: Palette) -> Div {
 
 /// The answer: what the model wrote as formatted text, with each tool call
 /// at the place it was made. While nothing has arrived it says what is
-/// known.
+/// known. A proposal the turn waits on stands at its end.
 fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
     let (id, text, tools, live) = match &turn.answer {
         Answer::Missing => return None,
@@ -90,7 +91,10 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         Answer::Settled(row) => (&row.id, &row.text, &row.tools, None),
     };
     let parts = calls::parts(text, tools);
-    if parts.is_empty() {
+    let asked = live
+        .and_then(|live| live.proposal.as_ref())
+        .map(|asked| proposal::card(asked, tooling, palette));
+    if parts.is_empty() && asked.is_none() {
         return live.map(|live| {
             div()
                 .pl(size::INDENT)
@@ -108,7 +112,7 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         tooling,
         palette,
     );
-    Some(v_flex().gap(space::S4).children(drawn))
+    Some(v_flex().gap(space::S4).children(drawn).children(asked))
 }
 
 /// The parts of an answer, drawn in order.
@@ -264,7 +268,7 @@ fn margin(answer: &Answer, palette: Palette) -> Div {
 fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
     let (color, advice) = match live.step {
         Step::Stopping => (palette.warn, "Waiting for the engine to confirm."),
-        Step::Asking => (palette.warn, "Nothing runs until you answer."),
+        Step::Asking => (palette.warn, "Nothing goes on until you answer."),
         Step::Sending | Step::Thinking | Step::Answering | Step::Working => {
             (palette.ink, "Esc stops the turn.")
         }

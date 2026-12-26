@@ -16,9 +16,8 @@
 //! The same care goes for a change. The engine marks a setting as one a
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
-//! it out ([`offer`]): a provider's temperature, which the session sends
-//! with every message, for the provider that answers this chat, a cap in
-//! tokens where the engine itself follows a change to it, and the rule
+//! it out ([`offer`]): a provider's temperature and a cap in tokens, where
+//! the engine itself follows a change to it, and the rule
 //! about calls that can change something, which the session holds and
 //! the engine is told as its approval setting. The window has two such
 //! rules, to ask and to refuse, and offers no other ([`taken_here`]).
@@ -49,9 +48,7 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
             let effort = answers.effort?;
             let of_the_pick = entry.provider.as_deref() == Some(picked)
                 && entry.key.ends_with(".reasoning_effort");
-            of_the_pick.then(|| {
-                format!("This chat asks for {effort}, which was picked under the message box.")
-            })
+            of_the_pick.then(|| format!("This chat asks for {effort}, whatever the settings say."))
         }
     }
 }
@@ -61,14 +58,10 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
 pub enum Offer {
     /// Nothing. The setting is shown.
     Nothing,
-    /// A change, which counts from the next message of this chat.
+    /// A change, which counts from the next message it is about.
     Change,
     /// A change to one of a few words, which counts at once.
     Choose,
-    /// A change, once the model it belongs to answers the chat. The
-    /// session sends a temperature for the provider that answers, so one
-    /// changed for another provider would not be seen to count here.
-    WhenItAnswers,
     /// Nothing here: it is picked under the message box, and the page
     /// leads there.
     Pick(Picked),
@@ -158,11 +151,7 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
         [table, _, name] if table == "providers" => match name.as_str() {
             "reasoning_effort" if own => Offer::Pick(Picked::Effort),
             "temperature" if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
-                if own {
-                    Offer::Change
-                } else {
-                    Offer::WhenItAnswers
-                }
+                Offer::Change
             }
             _ => Offer::Nothing,
         },
@@ -325,18 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn a_temperature_is_changed_for_the_model_that_answers_and_no_other() {
+    fn a_temperature_is_changed_for_any_model_of_the_setup() {
         let answers = answered_by("local", None);
 
         assert_eq!(offered(&temperature("local"), &answers), Offer::Change);
-        assert_eq!(
-            offered(&temperature("other"), &answers),
-            Offer::WhenItAnswers
-        );
-        // Before the session has said what answers, none is the chat's.
+        // Each provider follows a change to its own by itself, whichever
+        // of them answers this chat.
+        assert_eq!(offered(&temperature("other"), &answers), Offer::Change);
         assert_eq!(
             offered(&temperature("local"), &Answers::default()),
-            Offer::WhenItAnswers
+            Offer::Change
         );
         // A provider's name can have a dot in it.
         assert_eq!(

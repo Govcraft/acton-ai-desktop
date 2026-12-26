@@ -16,18 +16,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use acton_ai::config::tool::{
+    ConversationOn, PersonSpoke, ProposalAnswer, ProposalAnswered, ProposalStillOpen,
+    ProposalWithdrawn, ProposeSetting,
+};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::conversation::Conversation;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+use acton_ai::types::ProposalId;
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
 use super::noted::restored_row;
-use super::state::{
-    Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, Temperature, tempered,
-};
+use super::proposal::{Proposal, Verdict, chat_on};
+use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
 pub use super::turn::Saving;
 use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
@@ -68,73 +72,28 @@ pub enum Intent {
         /// How much. `None` leaves it to the model.
         effort: Effort,
     },
+    /// Answer the model's proposal to change one of its settings.
+    Judge {
+        /// The proposal being answered. An answer reaches only the one it
+        /// names.
+        proposal: ProposalId,
+        /// What they said.
+        verdict: Verdict,
+    },
 }
 
-/// The sampling settings that ask for an effort, and for a temperature
-/// the engine's settings were changed to while it runs.
+/// The sampling settings a turn is sent with: the effort the person
+/// picked, if they picked one.
 ///
-/// Whatever is left unset here is the provider's own, which is where a
-/// setup file's settings for it are. What is set here wins over the
-/// provider's own, so nothing here can take back a temperature the
-/// provider was started with.
+/// Whatever is left unset is the provider's own, which is where a setup
+/// file's settings for it are and where the engine makes a change to them.
+/// What is set here wins over the provider's own and would hide a later
+/// change, so a temperature is never set.
 #[must_use]
-pub fn sampling(effort: Effort, temperature: Option<Temperature>) -> SamplingParams {
-    let asked = effort.map_or_else(SamplingParams::default, |effort| {
+pub fn sampling(effort: Effort) -> SamplingParams {
+    effort.map_or_else(SamplingParams::default, |effort| {
         SamplingParams::default().with_reasoning_effort(effort)
-    });
-    temperature.map_or(asked.clone(), |temperature| {
-        asked.with_temperature(temperature.get())
     })
-}
-
-/// The temperatures the engine's keeper holds for its providers, each as
-/// an event for the session's state.
-///
-/// A provider that is given none is left out: it has what it was started
-/// with, which is what the session's state says of a provider it has not
-/// heard of.
-#[must_use]
-pub fn tempered_in(entries: &[SettingEntry]) -> Vec<Event> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            let [table, provider, name] = entry.key.as_slice() else {
-                return None;
-            };
-            if table != "providers" || name != "temperature" {
-                return None;
-            }
-            let held = entry.value.as_ref()?.to_string();
-            Some(Event::Tempered {
-                provider: Arc::from(provider.as_str()),
-                temperature: Some(Temperature::written(&held)?),
-            })
-        })
-        .collect()
-}
-
-/// The temperatures a change to the engine's settings gives its
-/// providers, each as an event for the session's state. A change to any
-/// other setting is not the session's to carry out.
-#[must_use]
-pub fn tempered_by(changes: &[(String, Option<String>)]) -> Vec<Event> {
-    changes
-        .iter()
-        .filter_map(|(key, value)| {
-            let provider = tempered(key)?;
-            let temperature = match value {
-                // Taken out of the settings.
-                None => None,
-                // A value that is not a number changes nothing: the
-                // engine would not have taken it either.
-                Some(written) => Some(Temperature::written(written)?),
-            };
-            Some(Event::Tempered {
-                provider: Arc::from(provider),
-                temperature,
-            })
-        })
-        .collect()
 }
 
 /// The engine's own key for what happens to a call that can change
@@ -227,11 +186,14 @@ pub struct Start {
     pub spend: Option<Dollars>,
     /// The engine's configuration keeper. The session asks it what it
     /// holds when it starts, so that a session its supervisor starts
-    /// again goes on sending what was changed while the engine ran.
+    /// again goes on by a rule that was changed while the engine ran.
     pub keeper: Option<ActorHandle>,
     /// What happens to a call that can change something, as the engine
     /// starts. `None` where the model has no tools.
     pub changes: Option<Changes>,
+    /// The engine's actor that holds the rules for a model's proposals to
+    /// change a setting. `None` where the model has no way to make one.
+    pub proposals: Option<ActorHandle>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -255,9 +217,16 @@ enum Handed {
     Decision(Decided),
     /// The provider that answers from here on.
     Provider(Conversation, Arc<str>),
-    /// What the turns from here on are sent with: how much reasoning is
-    /// asked for, and the temperature if the settings changed it.
-    Sampling(Conversation, Effort, Option<Temperature>),
+    /// How much reasoning the turns from here on ask for.
+    Sampling(Conversation, Effort),
+    /// Which provider the chat is on and the effort it holds, for the
+    /// rules about proposals.
+    On(ActorHandle, ConversationOn),
+    /// That the person sent a message, for the same rules: what they said
+    /// no to may be proposed again.
+    Spoke(ActorHandle),
+    /// What came of a proposal.
+    Proposal(ActorHandle, ProposalAnswered),
 }
 
 /// The clock, while a turn runs.
@@ -296,6 +265,8 @@ pub struct Session {
     /// The engine's configuration keeper, asked what it holds when the
     /// session starts.
     keeper: Option<ActorHandle>,
+    /// The engine's actor that waits for the answer to each proposal.
+    proposals: Option<ActorHandle>,
     /// The keeper's revision with the latest change the session heard of.
     /// A list older than that says less than the session knows.
     heard: u64,
@@ -319,6 +290,7 @@ impl Default for Session {
             places: Arc::default(),
             books: None,
             keeper: None,
+            proposals: None,
             heard: 0,
             ended: None,
         }
@@ -378,6 +350,7 @@ pub fn configure(
     session.model.saving.clone_from(&start.saving);
     session.model.places = Arc::clone(&start.places);
     session.model.keeper.clone_from(&start.keeper);
+    session.model.proposals.clone_from(&start.proposals);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -411,12 +384,44 @@ pub fn configure(
                     answer: *answer,
                     at,
                 },
+                Intent::Judge { proposal, verdict } => Event::Judged {
+                    id: proposal.clone(),
+                    verdict: *verdict,
+                    at,
+                },
             };
             Reply::pending(deliver(advance(actor, event)))
         })
+        // The model proposes a change to one of its settings. The engine
+        // has judged that the person may be asked.
+        .mutate_on::<ProposeSetting>(|actor, ctx| {
+            let asked = ctx.message();
+            let at = now(actor);
+            let handed = match Proposal::of(asked) {
+                Some(proposal) => advance(actor, Event::Proposed { proposal, at }),
+                None => {
+                    tracing::warn!(
+                        setting = asked.name,
+                        "a proposal cannot be carried out here"
+                    );
+                    proposal_answered(actor, &asked.id, ProposalAnswer::Withdrawn)
+                        .into_iter()
+                        .collect()
+                }
+            };
+            Reply::pending(deliver(handed))
+        })
+        .mutate_on_sync::<ProposalWithdrawn>(|actor, ctx| {
+            let id = ctx.message().id.clone();
+            note(actor, Event::ProposalWithdrawn { id });
+        })
+        .mutate_on::<ProposalStillOpen>(|actor, ctx| {
+            let id = ctx.message().id.clone();
+            Reply::pending(deliver(advance(actor, Event::ProposalStillOpen { id })))
+        })
         // The engine's keeper announces a change to the settings and
-        // leaves it to whoever owns the value. A provider's temperature
-        // goes out with each turn, and the session sends the turns.
+        // leaves it to whoever owns the value. A provider follows a change
+        // to its own temperature or effort by itself.
         .mutate_on::<ConfigChanged>(|actor, ctx| {
             actor.model.heard = actor.model.heard.max(ctx.message().revision);
             if recapped(&ctx.message().changes) {
@@ -425,10 +430,8 @@ pub fn configure(
             // What happens to a call that can change something is the
             // session's too: it is the one that puts the question.
             let handed = ruled_by(&ctx.message().changes)
-                .into_iter()
-                .chain(tempered_by(&ctx.message().changes))
-                .flat_map(|event| advance(actor, event))
-                .collect();
+                .map(|event| advance(actor, event))
+                .unwrap_or_default();
             Reply::pending(deliver(handed))
         })
         // Where the caps stand since one of them was changed.
@@ -438,17 +441,15 @@ pub fn configure(
         })
         // What the keeper held when the session started. A session its
         // supervisor starts again learns here what was changed while the
-        // engine ran, and goes on sending it.
+        // engine ran, and goes on by it.
         .mutate_on::<SettingsList>(|actor, ctx| {
             let listed = ctx.message();
             if listed.revision < actor.model.heard {
                 return Reply::ready();
             }
             let handed = ruled_in(&listed.entries)
-                .into_iter()
-                .chain(tempered_in(&listed.entries))
-                .flat_map(|event| advance(actor, event))
-                .collect();
+                .map(|event| advance(actor, event))
+                .unwrap_or_default();
             Reply::pending(deliver(handed))
         })
         .mutate_on::<MayRun>(|actor, ctx| {
@@ -560,7 +561,12 @@ pub fn configure(
             .keeper
             .as_ref()
             .map(|keeper| handle.create_envelope(Some(keeper.reply_address())));
+        // The engine starts out assuming that the chat holds no effort of
+        // its own, and a session that was started again may be on another
+        // provider than the engine started with.
+        let on = chat_is_on(actor);
         Reply::pending(async move {
+            deliver(on.into_iter().collect()).await;
             handle.subscribe::<LLMStreamStart>().await;
             handle.subscribe::<TurnLifecycle>().await;
             handle.subscribe::<LLMStreamToolResult>().await;
@@ -623,15 +629,42 @@ fn lifecycle_event(lifecycle: &TurnLifecycle) -> Option<Event> {
 /// Feeds one event to the state machine, carries out what it asks for and
 /// publishes the result. Returns what is left to hand to the engine.
 fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Handed> {
-    let decided = actor
-        .model
-        .state
-        .apply(event)
+    let before = actor.model.state.answers().clone();
+    let effects = actor.model.state.apply(event);
+    // What the chat holds itself is told first: the engine then never
+    // hears that a change is made while it still goes by the old value.
+    let on = (*actor.model.state.answers() != before)
+        .then(|| chat_is_on(actor))
+        .flatten();
+    let handed = on
         .into_iter()
-        .filter_map(|effect| perform(actor, effect))
+        .chain(
+            effects
+                .into_iter()
+                .filter_map(|effect| perform(actor, effect)),
+        )
         .collect();
     actor.model.feed.send_replace(actor.model.state.view());
-    decided
+    handed
+}
+
+/// What the rules about proposals are told of the chat as it stands.
+fn chat_is_on(actor: &ManagedActor<Started, Session>) -> Option<Handed> {
+    let proposals = actor.model.proposals.clone()?;
+    Some(Handed::On(proposals, chat_on(actor.model.state.answers())))
+}
+
+/// What came of a proposal, on its way to the engine.
+fn proposal_answered(
+    actor: &ManagedActor<Started, Session>,
+    id: &ProposalId,
+    answer: ProposalAnswer,
+) -> Option<Handed> {
+    let proposals = actor.model.proposals.clone()?;
+    Some(Handed::Proposal(
+        proposals,
+        ProposalAnswered::new(id.clone(), answer),
+    ))
 }
 
 /// [`advance`] for an event that settles no question.
@@ -647,7 +680,8 @@ fn note(actor: &mut ManagedActor<Started, Session>, event: Event) {
 /// The one thing a handler of the session waits for. A decision goes into
 /// a channel whose other end is a request that is waiting for exactly
 /// this. A change of provider or of sampling is put in the conversation's
-/// queue, and nothing waits for it to be carried out. Because the session
+/// queue, and nothing waits for it to be carried out. What the engine's
+/// rules about proposals are told is a message like any other. Because the session
 /// takes its next message only after this, the question that follows a
 /// pick is queued behind it and is answered by what was picked.
 async fn deliver(handed: Vec<Handed>) {
@@ -659,11 +693,12 @@ async fn deliver(handed: Vec<Handed>) {
                     tracing::warn!(%error, %provider, "the engine did not take the provider");
                 }
             }
-            Handed::Sampling(conversation, effort, temperature) => {
-                conversation
-                    .set_sampling(sampling(effort, temperature))
-                    .await;
+            Handed::Sampling(conversation, effort) => {
+                conversation.set_sampling(sampling(effort)).await;
             }
+            Handed::On(proposals, on) => proposals.send(on).await,
+            Handed::Spoke(proposals) => proposals.send(PersonSpoke).await,
+            Handed::Proposal(proposals, answered) => proposals.send(answered).await,
         }
     }
 }
@@ -674,12 +709,9 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             let conversation = actor.model.conversation.clone()?;
             return Some(Handed::Provider(conversation, provider));
         }
-        Effect::Sample {
-            effort,
-            temperature,
-        } => {
+        Effect::Sample { effort } => {
             let conversation = actor.model.conversation.clone()?;
-            return Some(Handed::Sampling(conversation, effort, temperature));
+            return Some(Handed::Sampling(conversation, effort));
         }
         Effect::Decide {
             approval,
@@ -693,6 +725,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             };
             return Some(Handed::Decision((reply, decision)));
         }
+        Effect::AnswerProposal { id, answer } => return proposal_answered(actor, &id, answer),
         Effect::StartTurn { answer, text } => {
             let conversation = actor.model.conversation.clone()?;
             let (stop, stopped) = oneshot::channel();
@@ -729,6 +762,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 actor.model.saving.clone(),
                 actor.model.books.clone(),
             )));
+            return actor.model.proposals.clone().map(Handed::Spoke);
         }
         Effect::CancelTurn { .. } => hang_up(actor.model.stop.take().as_ref()),
         Effect::StartClock => {
@@ -751,53 +785,13 @@ mod tests {
 
     use super::*;
 
-    fn change(key: &str, value: Option<&str>) -> (String, Option<String>) {
-        (key.to_owned(), value.map(str::to_owned))
-    }
-
     #[test]
-    fn a_turn_is_sent_with_the_effort_and_the_temperature_side_by_side() {
-        let warm = Temperature::written("0.9");
+    fn a_turn_is_sent_with_the_effort_that_was_picked_and_nothing_else() {
         let high = Some(ReasoningEffort::High);
 
-        let neither = sampling(None, None);
-        assert_eq!(neither.temperature, None);
-        assert_eq!(neither.reasoning_effort, None);
-
-        let both = sampling(high, warm);
-        assert_eq!(both.temperature, Some(0.9));
-        assert_eq!(both.reasoning_effort, high);
-
-        // One does not take the other's place.
-        assert_eq!(sampling(None, warm).reasoning_effort, None);
-        assert_eq!(sampling(high, None).temperature, None);
-    }
-
-    #[test]
-    fn only_a_changed_temperature_is_the_sessions_to_carry_out() {
-        let events = tempered_by(&[
-            change("providers.local.temperature", Some("0.2")),
-            change("providers.local.model", Some("\"another\"")),
-            change("default_provider", Some("\"other\"")),
-            change("cli.approval", Some("\"auto\"")),
-            // Taken out of the settings.
-            change("providers.other.temperature", None),
-            // Not a number: nothing is made of it.
-            change("providers.third.temperature", Some("\"warm\"")),
-        ]);
-
-        assert_eq!(
-            events,
-            vec![
-                Event::Tempered {
-                    provider: Arc::from("local"),
-                    temperature: Temperature::written("0.2"),
-                },
-                Event::Tempered {
-                    provider: Arc::from("other"),
-                    temperature: None,
-                },
-            ]
-        );
+        assert_eq!(sampling(high).reasoning_effort, high);
+        assert_eq!(sampling(None).reasoning_effort, None);
+        // One that was set here would hide what the settings say later.
+        assert_eq!(sampling(high).temperature, None);
     }
 }

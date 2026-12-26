@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::config::{
-    ChangeSettings, ConfirmChange, ListSettings, ReadSettings, SettingsList, SettingsOutcome,
-    WithdrawChange,
+    Caller, ChangeSettings, ConfirmChange, ListSettings, ReadSettings, SettingChange, SettingsList,
+    SettingsOutcome, WithdrawChange,
 };
 use acton_ai::llm::ReasoningEffort;
 use acton_ai::types::SettingsTicket;
@@ -377,6 +377,52 @@ fn temperature(request: &Value) -> Option<f64> {
     request.get("temperature").and_then(Value::as_f64)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn each_change_of_a_temperature_counts_and_one_taken_out_is_gone() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    // The effort goes out with every message, as the chat's own. A
+    // temperature sent the same way would hide what the settings say
+    // later.
+    page.chat.send(ChatIntent::Reason {
+        effort: Some(ReasoningEffort::High),
+    });
+
+    for written in ["0.2", "1.1"] {
+        page.change(TEMPERATURE, written, Keep::ThisRun);
+        page.holds(TEMPERATURE, written).await?;
+        page.ask("again").await?;
+    }
+
+    let out = SettingChange::unset(["providers", "local", "temperature"]);
+    let keeper = page.engine.config_keeper().clone();
+    let outcome = keeper
+        .ask_with_timeout(
+            ChangeSettings::for_this_run([out], Caller::Person),
+            PATIENCE,
+        )
+        .await?;
+    assert!(matches!(outcome, SettingsOutcome::Changed { .. }));
+    let broker = keeper.broker().cloned().ok_or("no broker")?;
+    broker.ask_with_timeout(FlushBroadcasts, PATIENCE).await?;
+    page.ask("and now").await?;
+
+    let requests = rig.local.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(asked_for(&requests[0], 0.2), "{:?}", requests[0]);
+    assert!(asked_for(&requests[1], 1.1), "{:?}", requests[1]);
+    assert_eq!(temperature(&requests[2]), None);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["reasoning_effort"] == "high"),
+        "{requests:?}"
+    );
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
 /// Whether a request asked for the temperature `wanted`.
 fn asked_for(request: &Value, wanted: f64) -> bool {
     temperature(request).is_some_and(|asked| (asked - wanted).abs() < 1e-6)
@@ -388,17 +434,13 @@ async fn a_temperature_changed_for_this_chat_goes_out_with_the_next_message() ->
     let mut page = rig.open(Origin::Own).await?;
     let before = rig.written()?;
 
-    // The page offers the change for the model that answers, and for no
-    // other.
+    // The page offers the change for every model of the setup.
     let view = page.settings.latest();
     let answers = page.said.latest().answers;
     let own = setting(&view, TEMPERATURE).ok_or("no temperature")?;
     assert_eq!(offer(own, &answers, &page.engine.tools()), Offer::Change);
     let others = setting(&view, "providers.other.temperature").ok_or("no temperature")?;
-    assert_eq!(
-        offer(others, &answers, &page.engine.tools()),
-        Offer::WhenItAnswers
-    );
+    assert_eq!(offer(others, &answers, &page.engine.tools()), Offer::Change);
 
     page.ask("first").await?;
     page.change(TEMPERATURE, "0.2", Keep::ThisRun);
@@ -562,8 +604,6 @@ async fn another_models_temperature_goes_out_when_that_model_answers() -> Outcom
     let rig = Rig::start().await?;
     let mut page = rig.open(Origin::Own).await?;
 
-    // The page does not offer this. The keeper takes it from anyone who
-    // asks as the person, so the session has to get it right as well.
     page.change("providers.other.temperature", "0.9", Keep::ThisRun);
     page.holds("providers.other.temperature", "0.9").await?;
 
