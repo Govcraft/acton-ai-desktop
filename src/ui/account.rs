@@ -271,8 +271,8 @@ impl AccountPanel {
                     )
                     // The address names the attempt, and when somebody
                     // signs in again while a sign-in is still saved it
-                    // also carries their ID token as a hint of who they
-                    // are. It goes to the clipboard only when asked for.
+                    // also carries their email address as a hint of who
+                    // they are. It goes to the clipboard only when asked for.
                     .child(
                         Button::new("account-copy-address")
                             .label("Copy the address")

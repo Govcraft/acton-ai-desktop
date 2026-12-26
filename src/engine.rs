@@ -14,6 +14,7 @@ use acton_ai::config::ActonAIConfig;
 use acton_ai::conversation::Conversation;
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
+use acton_ai::providers::ProviderInfo;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
@@ -469,6 +470,14 @@ impl Engine {
         (provider.to_owned(), model.to_owned())
     }
 
+    /// The providers this engine can answer with, as the engine itself
+    /// lists them for somebody who picks one: where a chat sent to each
+    /// goes, and which reasoning efforts a request to it can carry.
+    #[must_use]
+    pub fn listed(&self) -> Vec<ProviderInfo> {
+        self.ai.providers()
+    }
+
     /// The names of the providers this engine can answer with.
     pub fn providers(&self) -> impl Iterator<Item = &str> {
         self.ai.provider_names()
@@ -546,7 +555,7 @@ pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem
         })?;
     let tools = engine.tools();
     let running = Running {
-        offers: vec![models::scripted()],
+        offers: models::as_running(vec![models::scripted()], &engine.listed()),
         providers: engine.providers().map(str::to_owned).collect(),
         capped_in: None,
         signs_in: false,
@@ -721,7 +730,8 @@ pub async fn open_signed(
     let (name, model) = engine.answering();
     let tools = engine.tools();
     let running = Running {
-        offers,
+        // The engine that runs has the last word on its own providers.
+        offers: models::as_running(offers, &engine.listed()),
         providers: engine.providers().map(str::to_owned).collect(),
         capped_in,
         signs_in: account.is_some(),
