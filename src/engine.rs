@@ -48,17 +48,26 @@ use crate::trust::{
     self, Changes, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
 };
 
-/// What the model is told about where its answers appear.
-const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
-shown as formatted Markdown: headings, lists, tables and code blocks.";
+/// What the model is told it is, where the person says nothing about it.
+const ROLE: &str = "You are a helpful assistant in a desktop app.";
 
-/// What the model is told when it has tools, and `of_skills` when it has
-/// skills as well.
-fn system_prompt(tools: &ToolSetup, of_skills: Option<&str>) -> String {
+/// What the model is told about where its answers appear.
+const SHOWN_AS: &str = "Your answers are shown as formatted Markdown: headings, lists, tables \
+and code blocks.";
+
+/// What the model is told: the person's `own` instructions in place of the
+/// app's few words on what it is, then what is true of this chat whatever
+/// they say, which is how its answers are shown, that it has tools, and
+/// `of_skills` when it has skills as well.
+fn system_prompt(own: Option<&str>, tools: &ToolSetup, of_skills: Option<&str>) -> String {
+    let base = own.map_or_else(
+        || format!("{ROLE} {SHOWN_AS}"),
+        |own| format!("{own}\n\nYou answer in a desktop app. {SHOWN_AS}"),
+    );
     let told = match tools {
-        ToolSetup::Off(_) => SYSTEM_PROMPT.to_owned(),
+        ToolSetup::Off(_) => base,
         ToolSetup::In { folder, .. } => format!(
-            "{SYSTEM_PROMPT} You have tools that read and change files and run commands in the \
+            "{base} You have tools that read and change files and run commands in the \
              folder {}. Use paths inside that folder. The person sees every call, and approves \
              each one that changes something before it runs.",
             folder.display()
@@ -281,6 +290,8 @@ pub struct Engine {
     memory: Result<Remembering, memory::Off>,
     /// The way to the project's facts, for the person to go through.
     facts: Option<FactsBridge>,
+    /// What the person's setup has the model told with every message.
+    own_instructions: Option<Arc<str>>,
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
@@ -461,6 +472,9 @@ pub struct Launch {
     pub instructions: Wanted,
     /// Whether the chat has project memory, and which facts it uses.
     pub memory: memory::Wanted,
+    /// The person's own instructions, which the model is given with every
+    /// message. `None` leaves it at the app's few words.
+    pub own_instructions: Option<Arc<str>>,
 }
 
 impl Launch {
@@ -478,6 +492,7 @@ impl Launch {
             spent: None,
             instructions: Wanted::Off(instructions::Off::ThisRun),
             memory: memory::Wanted::Off(memory::Off::ThisRun),
+            own_instructions: None,
         }
     }
 }
@@ -693,6 +708,7 @@ impl Engine {
             spent,
             instructions,
             memory: remembered,
+            own_instructions,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
         // answers: its tokens are files. Nor do they write what the person
@@ -795,7 +811,11 @@ impl Engine {
             saved,
         } = carried.unwrap_or_default();
         let carried = (!messages.is_empty()).then_some((rows, messages.len()));
-        let prompt = system_prompt(&tools, skills::told(skills.as_deref().unwrap_or_default()));
+        let prompt = system_prompt(
+            own_instructions.as_deref(),
+            &tools,
+            skills::told(skills.as_deref().unwrap_or_default()),
+        );
         let saving = saved.clone().map(|chat| session::Saving {
             chat,
             prompt: Arc::from(prompt.as_str()),
@@ -1053,6 +1073,7 @@ impl Engine {
                 skills,
                 memory,
                 facts,
+                own_instructions,
                 saved,
                 spent,
             },
@@ -1145,6 +1166,12 @@ impl Engine {
             Ok(memory) => MemoryView::On(memory.given()),
             Err(why) => MemoryView::Off(why.clone()),
         }
+    }
+
+    /// The person's own instructions, as the model has them.
+    #[must_use]
+    pub fn own_instructions(&self) -> Option<Arc<str>> {
+        self.own_instructions.clone()
     }
 
     /// The way to the facts of the chat's project, for a person to see and
@@ -1407,6 +1434,9 @@ pub async fn open_counting(
     let answers = instructions.kept_in().map(Path::to_path_buf);
     let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
     let memory = memory.allowed_by(setup.as_ref().is_none_or(|setup| setup.memory));
+    let own_instructions = setup
+        .as_ref()
+        .and_then(|setup| setup.own_instructions.clone());
     let (config, source, changes, unread) = match setup {
         Some(setup) => (
             setup.config,
@@ -1526,6 +1556,7 @@ pub async fn open_counting(
         spent,
         instructions,
         memory,
+        own_instructions,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
@@ -1996,6 +2027,21 @@ async fn carry_intents(mut inlet: Inlet, session: SupervisedChild) {
 mod tests {
     use super::*;
     use crate::library::{self, Place, Unsaved};
+
+    #[test]
+    fn the_persons_instructions_stand_first_and_leave_the_rest_true() {
+        let tools = ToolSetup::Off(NoFolder::Home);
+        let usual = system_prompt(None, &tools, Some("Skills."));
+        assert!(usual.starts_with(ROLE), "{usual}");
+
+        let own = system_prompt(Some("Answer in French."), &tools, Some("Skills."));
+        assert!(own.starts_with("Answer in French.\n\n"), "{own}");
+        assert!(!own.contains(ROLE), "{own}");
+        for told in [&usual, &own] {
+            assert!(told.contains(SHOWN_AS), "{told}");
+            assert!(told.ends_with("Skills."), "{told}");
+        }
+    }
 
     #[test]
     fn the_model_can_say_where_the_person_changes_a_setting() {

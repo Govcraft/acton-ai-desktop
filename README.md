@@ -168,7 +168,7 @@ A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and the limits of a turn. Those are three keys under `[defaults]`: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and the limits of a turn. Those are three keys under `[defaults]`: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
 
 ### Sign in with ChatGPT
 
@@ -340,6 +340,17 @@ Type `!` and a command to run it yourself, without leaving the chat: `!cargo tes
 - A long output shows its last 24 lines, and **Show all** the rest. The window keeps the last 2,000 lines. The model is given no more of it than a small part of its context, and the line under the command says how many lines it was not given.
 - A program that needs a whole terminal, such as an editor, is stopped, and the window says so.
 - The command and what the model was given of its output are saved with the chat. A command that still runs when you close the app is stopped and not saved.
+
+#### Your own instructions
+
+To have the model told something with every message, whatever the folder, write it in the setup file:
+
+```toml
+[cli]
+default_system_prompt = "Answer in French. Keep it short."
+```
+
+It takes the place of the app's few words about being a helpful assistant, as it does for the `acton-ai` command. The app still tells the model how its answers are shown and which folder its tools work in. **Settings** shows the text. A change to it counts from the next chat you open, also for a chat you go on with.
 
 #### Instructions from AGENTS.md
 

@@ -277,6 +277,39 @@ async fn the_persons_own_file_is_used_without_a_question() -> Outcome {
     chat.close().await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_in_the_setup_stand_before_a_projects_file() -> Outcome {
+    let rig = Rig::start().await?;
+    rig.write("Use tabs.")?;
+    let folder = rig.project.path().to_owned();
+    let rest = "[cli]\ndefault_system_prompt = \"Always answer in French.\"\n";
+    let mut chat = rig
+        .open_with(folder, rest, rig.wanted())
+        .await
+        .map_err(named)?;
+    assert_eq!(
+        chat.engine.own_instructions().as_deref(),
+        Some("Always answer in French.")
+    );
+
+    // They are the person's own, so nobody is asked about them.
+    chat.ask().await?;
+    let told = rig.told()?;
+    assert!(told.contains("Always answer in French."), "{told}");
+    assert!(told.contains("formatted Markdown"), "{told}");
+    assert!(!told.contains("helpful assistant"), "{told}");
+
+    // They stay when a project's file comes in after them.
+    let file = chat.asked().await?;
+    chat.say(file.shown, Answer::Use).await?;
+    chat.ask().await?;
+    let told = rig.told()?;
+    let own = told.find("Always answer in French.").ok_or("not told")?;
+    let project = told.find("Use tabs.").ok_or("the file is missing")?;
+    assert!(own < project, "{told}");
+    chat.close().await
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_is_shown_with_where_it_leads_and_not_followed_outside() -> Outcome {

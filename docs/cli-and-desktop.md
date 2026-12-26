@@ -38,6 +38,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Use the tools of an MCP server | A `[mcp_servers.NAME]` section, then ask for something the server does, and answer the question | The same section and the same request. **Settings** lists the servers and their tools |
 | Search the web, and see which pages an answer drew on | Ask about something recent. A `[web_search]` section names the service | The same request and the same section. **Sources** is under the answer |
 | Follow your own written instructions for a kind of work | `[skills] paths`, or `--skill-dir DIR`, then ask what skills there are | `[skills] paths` and the same request. **Settings** lists the skills |
+| Give the model instructions of your own | `default_system_prompt` under `[cli]`, or `--system`. A session keeps the ones it was started with | The same key. **Settings** shows the text, and a chat you go on with gets what the file says now |
 | Give the model a project's own instructions | `AGENTS.md` in the project, on by default and read without a question. `agents_md = false` under `[cli]` turns it off | The same file and the same setting, after you press **Use in this folder**. **Settings** lists the files and where each stands |
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
@@ -59,7 +60,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md` and `memory` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory` and `default_system_prompt` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 ## In the command, and only a screen away here
 
@@ -68,7 +69,6 @@ The engine's library has what these need. They are to be built in this order.
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
 | A list of what the app can do | `/help` | A page or a panel for it |
-| Instructions of your own | `default_system_prompt` under `[cli]`, or `--system` | No place for them |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 
 ## In the command's own code
