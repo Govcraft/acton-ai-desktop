@@ -31,6 +31,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
 | Be asked, or refuse every change | `/settings approval deny --session` | **Settings**, **approval**, **Change**. `auto` is not offered: the window always asks |
 | Use the tools of an MCP server | A `[mcp_servers.NAME]` section, then ask for something the server does, and answer the question | The same section and the same request. **Settings** lists the servers and their tools |
+| Search the web, and see which pages an answer drew on | Ask about something recent. A `[web_search]` section names the service | The same request and the same section. **Sources** is under the answer |
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
@@ -47,7 +48,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, and `max_tool_rounds` under `[defaults]`. `approval` under `[cli]` counts in both too, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, and `max_tool_rounds` under `[defaults]`. `approval` under `[cli]` counts in both too, except that the app asks where the file says `auto`.
 
 ## In the command, and only a screen away here
 
@@ -55,7 +56,6 @@ The engine's library has what these need. They are to be built in this order.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| Web search | A `[web_search]` section, then ask about something recent | The section is left out |
 | Skills | `[skills] paths`, or `--skill-dir DIR`, then ask what skills there are | The section is left out |
 | Try again | `/retry` | A button on the last turn |
 | Queue a message while the model works | Type and press Enter during an answer. Up takes it back | The box keeps the draft until the answer ends |

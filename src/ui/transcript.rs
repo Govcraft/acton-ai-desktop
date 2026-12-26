@@ -8,8 +8,10 @@
 //! Everything here is a function of a [`Turn`] and the palette, so a turn
 //! looks the same wherever it is drawn.
 
+use acton_ai::tools::{HowRead, Source};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewStyle};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div, px};
 
@@ -19,6 +21,7 @@ use super::proposal;
 use super::turns::{Answer, Turn};
 use crate::chat::{Ending, EntryId, LiveView, Row, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
+use crate::trust::shown;
 
 /// Whether a window this wide has room for the margin column. In a narrow
 /// window the column would squeeze the answer, and the row under the input
@@ -41,6 +44,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .child(header(turn.number, palette))
                 .children(turn.question.as_ref().map(|row| question(row, palette)))
                 .children(answer(turn, tooling, palette))
+                .children(sources(&turn.answer, palette))
                 .children(receipt(&turn.answer, palette)),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
@@ -113,6 +117,80 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         palette,
     );
     Some(v_flex().gap(space::S4).children(drawn).children(asked))
+}
+
+/// The web pages a finished answer drew on: those the turn opened, how far
+/// each was read, and how many more it saw only in a search. The words are
+/// the window's, from the record of the calls, and not the model's.
+fn sources(answer: &Answer, palette: Palette) -> Option<Div> {
+    let Answer::Settled(row) = answer else {
+        return None;
+    };
+    if row.sources.is_empty() {
+        return None;
+    }
+    let pages = row.sources.pages.iter().enumerate();
+    Some(
+        v_flex()
+            .pl(size::INDENT)
+            .gap(space::S3)
+            .child(
+                div()
+                    .typeset(Type::LABEL)
+                    .text_color(palette.mute)
+                    .child("SOURCES"),
+            )
+            .children(pages.map(|(place, page)| source(&row.id, place, page, palette)))
+            .children(format::more_pages(&row.sources).map(|more| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.mute)
+                    .child(more)
+            })),
+    )
+}
+
+/// One page: its title when there is one, how far it was read, and its
+/// whole address, which is what the button opens.
+fn source(id: &EntryId, place: usize, page: &Source, palette: Palette) -> Div {
+    let color = match page.how {
+        HowRead::FailedToOpen => palette.warn,
+        _ => palette.mute,
+    };
+    let open = format::page_link(page).map(|url| {
+        let url = url.to_owned();
+        Button::new(SharedString::from(format!("{id}-source-{place}")))
+            .label("Open")
+            .accessibility_label(format!("Open {url} in the browser"))
+            .ghost()
+            .xsmall()
+            .on_click(move |_, _, cx| cx.open_url(&url))
+    });
+    h_flex()
+        .items_start()
+        .gap(space::S3)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .children(
+                    format::page_title(page).map(|title| div().typeset(Type::SMALL).child(title)),
+                )
+                .child(
+                    div()
+                        .typeset(Type::META)
+                        .text_color(palette.mute)
+                        .child(shown::safe(&page.url)),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .typeset(Type::META)
+                .text_color(color)
+                .child(page.how.label()),
+        )
+        .children(open)
 }
 
 /// The parts of an answer, drawn in order.

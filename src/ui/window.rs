@@ -1160,11 +1160,12 @@ impl ChatWindow {
     }
 
     /// What an empty chat says about the model that will answer.
-    fn start_note(&self) -> &'static str {
+    fn start_note(&self) -> String {
         format::start_note(
             self.menu()
                 .answering()
                 .map_or(Origin::Setup, |line| line.offer.origin),
+            self.saved.keeps,
         )
     }
 
