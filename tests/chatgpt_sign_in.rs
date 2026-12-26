@@ -18,9 +18,11 @@ use acton_ai_desktop::account::{
     Notice, Phase, service,
 };
 use acton_ai_desktop::bridge::Feed;
+use acton_ai_desktop::caps::TokenCap;
+use acton_ai_desktop::chat::Ending;
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine;
-use acton_ai_desktop::models::{self, Blocked, Place, PlanNote, Standing};
+use acton_ai_desktop::models::{self, Blocked, Capped, Place, PlanCap, PlanNote, Standing};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 use acton_ai_desktop::trust::{NoFolder, Tools};
 use acton_ai_testkit::chatgpt::{Person, StandIn, browse};
@@ -492,7 +494,13 @@ total_usd = 5.0
         return Err(format!("{problem:?}").into());
     };
     assert_eq!(model, "gpt-stand-in");
-    assert_eq!(capped_in, Some(file));
+    assert_eq!(
+        capped_in,
+        Some(Capped {
+            file,
+            cap: PlanCap::Dollars
+        })
+    );
     assert!(reason.contains("pric"), "{reason}");
     rig.closing.close().await;
     Ok(())
@@ -941,11 +949,15 @@ async fn a_spend_cap_keeps_the_plans_models_out_and_the_setups_model_still_start
     // The cap is kept: the plan's models are shown, and cannot be picked.
     let on_plan = models::plan_provider("gpt-stand-in");
     assert!(!opened.running.providers.contains(&on_plan));
-    assert_eq!(opened.running.capped_in.as_ref(), Some(&file));
+    let capped = Capped {
+        file,
+        cap: PlanCap::Dollars,
+    };
+    assert_eq!(opened.running.capped_in.as_ref(), Some(&capped));
     let menu = models::menu(&opened.running, Some(&somebody), "local", false);
     assert_eq!(
         menu.line(&on_plan).map(|line| &line.standing),
-        Some(&Standing::Blocked(Blocked::Capped(file)))
+        Some(&Standing::Blocked(Blocked::Capped(capped)))
     );
 
     // A pick that got past the window all the same changes nothing.
@@ -962,6 +974,165 @@ async fn a_spend_cap_keeps_the_plans_models_out_and_the_setups_model_still_start
     assert!(stand_in.with(|service| service.bearers.is_empty()));
 
     opened.engine.shutdown().await?;
+    rig.closing.close().await;
+    Ok(())
+}
+
+/// A setup that caps its ChatGPT provider at ten tokens. The stand-in
+/// reports seven for each answer: three in and four out.
+const CAPPED_IN_TOKENS: &str = r#"
+default_provider = "plan"
+
+[providers.plan]
+type = "chatgpt"
+model = "gpt-stand-in"
+
+[budget]
+allow_unpriced = true
+
+[budget.provider_tokens]
+plan = 10
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_providers_tokens_are_counted_on_the_receipt_and_in_the_picker() -> Outcome {
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    rig.sign_in().await?;
+    let somebody = rig.until("signed in with models", listed).await?;
+    let setup = setup_file(rig.folder.path(), CAPPED_IN_TOKENS)?;
+    let file = setup.source.file.clone();
+
+    let opened = engine::open_signed(
+        Some(setup),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    let stands = |used| TokenCap { used, cap: 10 };
+    // The setup names no file for the count, so this engine keeps it.
+    assert_eq!(opened.running.ledger, None);
+    let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
+
+    // Before anything is asked, the cap is there and nothing is used.
+    assert_eq!(feed.latest().caps.get("plan"), Some(&stands(0)));
+
+    let ask = |text: &str| {
+        intents.send(Intent::Submit {
+            text: text.to_owned(),
+        });
+    };
+    ask("Hello?");
+    let view = said(&mut feed, "an answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    // The receipt says where the count stood after its turn, and the count
+    // is the engine's: what went in and what came out.
+    let receipt = view.settled[1].receipt.as_ref().ok_or("no receipt")?;
+    assert_eq!(receipt.input_tokens + receipt.output_tokens, 7);
+    assert_eq!(receipt.cap, Some(stands(7)));
+    assert_eq!(view.caps.get("plan"), Some(&stands(7)));
+
+    // The picker shows the same on the provider's line. The models of the
+    // plan's list are shown, and cannot be picked: the cap is on the
+    // provider the file names, and they would go around it.
+    let menu = models::menu(&opened.running, Some(&somebody), "plan", false).counting(&view.caps);
+    let line = menu.line("plan").ok_or("the setup's provider is listed")?;
+    assert_eq!(line.standing, Standing::Answering);
+    assert_eq!(line.cap, Some(stands(7)));
+    let listed = menu
+        .line(&models::plan_provider("gpt-stand-in"))
+        .ok_or("the plan's model is listed")?;
+    assert_eq!(
+        listed.standing,
+        Standing::Blocked(Blocked::Capped(Capped {
+            file,
+            cap: PlanCap::Tokens
+        }))
+    );
+    assert_eq!(listed.cap, None);
+
+    // Seven of ten leaves room for a request, and that one passes the cap.
+    ask("And again?");
+    let view = said(&mut feed, "a second answer", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    let receipt = view.settled[3].receipt.as_ref().ok_or("no receipt")?;
+    assert_eq!(receipt.cap, Some(stands(14)));
+    assert!(stands(14).reached());
+    // The first receipt still says what was true when its turn ended.
+    assert_eq!(
+        view.settled[1]
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.cap),
+        Some(stands(7))
+    );
+
+    // The engine refuses the next one, and nothing more is counted or sent.
+    let sent = stand_in.with(|service| service.bearers.len());
+    ask("Once more?");
+    let view = said(&mut feed, "a refusal", |view| {
+        view.live.is_none() && view.settled.len() == 6
+    })
+    .await?;
+    let Ending::Failed(why) = &view.settled[5].ending else {
+        return Err(format!("{:?}", view.settled[5].ending).into());
+    };
+    assert!(why.contains("token"), "{why}");
+    assert_eq!(view.caps.get("plan"), Some(&stands(14)));
+    assert_eq!(stand_in.with(|service| service.bearers.len()), sent);
+
+    opened.engine.shutdown().await?;
+    rig.closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_picked_from_the_plans_list_is_not_started_past_a_cap_in_tokens() -> Outcome {
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    rig.sign_in().await?;
+    rig.until("signed in", signed_in).await?;
+    // The setup says that requests without a price are all right, so the
+    // engine itself would start the picked model, with no cap on it.
+    let setup = setup_file(rig.folder.path(), CAPPED_IN_TOKENS)?;
+    let file = setup.source.file.clone();
+
+    let problem = engine::open_signed(
+        Some(setup),
+        &plan("gpt-stand-in").into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map(|opened| opened.using)
+    .expect_err("a cap on the plan is not gone around by a model of its list");
+
+    let Problem::Plan {
+        model,
+        reason,
+        capped_in,
+    } = problem
+    else {
+        return Err(format!("{problem:?}").into());
+    };
+    assert_eq!(model, "gpt-stand-in");
+    assert_eq!(
+        capped_in,
+        Some(Capped {
+            file,
+            cap: PlanCap::Tokens
+        })
+    );
+    assert!(reason.contains("the cap would not count it"), "{reason}");
+    assert!(stand_in.with(|service| service.bearers.is_empty()));
     rig.closing.close().await;
     Ok(())
 }

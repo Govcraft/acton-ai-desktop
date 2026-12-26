@@ -15,12 +15,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{ProviderInfo, ProviderLocation, reasoning_efforts};
 
 use crate::account::{AccountView, Choice, Models, Phase, PlanModel};
+use crate::caps::TokenCap;
 use crate::library::note::Sent;
 use crate::scripted;
 
@@ -268,9 +270,12 @@ pub struct Running {
     /// The names of the providers the engine was started with. Only these
     /// can take over a chat without a new engine.
     pub providers: BTreeSet<String>,
-    /// The setup file whose spend cap keeps the plan's models out, if it
-    /// has one.
-    pub capped_in: Option<PathBuf>,
+    /// The setup file whose cap keeps the plan's listed models out, if it
+    /// has one, and the kind of cap.
+    pub capped_in: Option<Capped>,
+    /// The file the setup's cap keeps its count in, if it names one. A
+    /// cap without one is counted by the engine that runs, from nothing.
+    pub ledger: Option<PathBuf>,
     /// Whether the app can sign in with ChatGPT in this run at all.
     pub signs_in: bool,
     /// The setup file the offers are from, if there is one.
@@ -279,15 +284,37 @@ pub struct Running {
     pub unread: Option<PathBuf>,
 }
 
+/// The kind of cap that keeps the plan's listed models out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanCap {
+    /// A cap in dollars. The plan has no prices, so the engine does not
+    /// start with both.
+    Dollars,
+    /// A cap in tokens on a ChatGPT provider of the setup. It covers the
+    /// provider it names. A model picked from the plan's list is another
+    /// provider, and would use the same plan with no cap.
+    Tokens,
+}
+
+/// The setup file whose cap keeps the plan's listed models out, and the
+/// kind of cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capped {
+    /// The file.
+    pub file: PathBuf,
+    /// The kind of cap.
+    pub cap: PlanCap,
+}
+
 /// Why a model cannot be picked right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocked {
     /// Its requests need the ChatGPT sign-in, and nobody is signed in with
     /// a plan.
     SignIn,
-    /// The setup has a spend cap, which the plan's requests cannot be
-    /// counted against.
-    Capped(PathBuf),
+    /// The setup has a cap, which the requests of a model from the
+    /// plan's list cannot be counted against.
+    Capped(Capped),
     /// It needs a new engine, which has to wait for the answer in flight.
     Busy,
 }
@@ -322,6 +349,9 @@ pub struct Line {
     pub offer: Offer,
     /// What picking it does.
     pub standing: Standing,
+    /// Where its tokens stand against the setup's cap on them, when the
+    /// setup caps it in tokens and the engine has said.
+    pub cap: Option<TokenCap>,
 }
 
 /// What the picker says about the person's ChatGPT plan.
@@ -365,6 +395,15 @@ impl Menu {
         self.lines
             .iter()
             .find(|line| line.standing == Standing::Answering)
+    }
+
+    /// The same list, with where each capped provider's tokens stand.
+    #[must_use]
+    pub fn counting(mut self, caps: &BTreeMap<Arc<str>, TokenCap>) -> Self {
+        for line in &mut self.lines {
+            line.cap = caps.get(line.offer.provider.as_str()).copied();
+        }
+        self
     }
 
     /// The line of a provider, by the engine's name for it.
@@ -412,7 +451,11 @@ pub fn menu(running: &Running, account: Option<&AccountView>, answering: &str, b
         .chain(listed)
         .map(|offer| {
             let standing = standing(&offer, running, answering, on_plan, busy);
-            Line { offer, standing }
+            Line {
+                offer,
+                standing,
+                cap: None,
+            }
         })
         .collect();
     Menu { lines, plan }
@@ -457,7 +500,9 @@ fn standing(
         return Standing::Ready;
     }
     match &running.capped_in {
-        Some(file) if offer.signed => Standing::Blocked(Blocked::Capped(file.clone())),
+        // The setup's own ChatGPT providers are among the engine's. What
+        // is left here is a model from the plan's list.
+        Some(capped) if offer.signed => Standing::Blocked(Blocked::Capped(capped.clone())),
         _ if busy => Standing::Blocked(Blocked::Busy),
         _ => Standing::Restart,
     }
@@ -1234,7 +1279,10 @@ model = "gpt-stand-in"
         );
 
         // A spend cap that came between keeps it out.
-        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
+        let file = Capped {
+            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
+            cap: PlanCap::Dollars,
+        };
         let capped = Running {
             capped_in: Some(file.clone()),
             ..running(&["local"])
@@ -1253,7 +1301,10 @@ model = "gpt-stand-in"
     #[test]
     fn a_spend_cap_keeps_the_plans_models_out_and_says_where_it_is() {
         let account = signed_in(listed());
-        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
+        let file = Capped {
+            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
+            cap: PlanCap::Dollars,
+        };
         let capped = Running {
             capped_in: Some(file.clone()),
             ..running(&["box", "claude", "local"])

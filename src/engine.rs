@@ -22,12 +22,13 @@ use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
+use crate::caps::Books;
 use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
 use crate::library::{ChatId, OpenChat, Shelf};
-use crate::models::{self, Running};
+use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
 use crate::trust::{
@@ -443,6 +444,11 @@ impl Engine {
             notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
         };
 
+        // Where the setup's caps in tokens stand as the engine starts. One
+        // that keeps its count in a file goes on from what the file says.
+        let (books, caps) = Books::open(&ai).await.unzip();
+        let caps = caps.unwrap_or_default();
+
         let Carried {
             messages,
             rows,
@@ -488,6 +494,8 @@ impl Engine {
             } else {
                 Arc::default()
             },
+            books,
+            caps: Arc::clone(&caps),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -500,6 +508,7 @@ impl Engine {
                 .unwrap_or_default(),
             live: None,
             answers: start.answers.clone(),
+            caps,
         });
 
         let mut runtime = ai.runtime().clone();
@@ -706,6 +715,7 @@ pub async fn open_scripted(
         offers: models::as_running(vec![models::scripted()], &engine.listed()),
         providers: engine.providers().map(str::to_owned).collect(),
         capped_in: None,
+        ledger: None,
         signs_in: false,
         file: None,
         unread: None,
@@ -721,6 +731,11 @@ pub async fn open_scripted(
         running,
     })
 }
+
+/// Why a model picked from the plan's list is not started under a cap in
+/// tokens on the plan.
+const UNCOUNTED: &str = "the setup file caps a ChatGPT provider in tokens, and a model picked \
+                         from your plan's list is not that provider, so the cap would not count it";
 
 /// Starts the engine on the model of a setup.
 ///
@@ -792,7 +807,24 @@ pub async fn open_signed(
     let file = source.map(|source| source.file);
     let offers = models::of_setup(&config);
     let capped = config.budget.is_some();
-    let capped_in = file.clone().filter(|_| setup::cap_keeps_plan_out(&config));
+    let plan_cap = setup::plan_kept_out(&config);
+    let capped_in = file
+        .clone()
+        .zip(plan_cap)
+        .map(|(file, cap)| Capped { file, cap });
+    let ledger = setup::ledger(&config).map(Path::to_path_buf);
+    // A cap in tokens is on the provider the setup names. A model picked
+    // from the plan's list is another provider, which the engine would
+    // start beside it with no cap at all, so the app does not start it.
+    if let (Some(model), Some(capped_in)) = (picked.choice.plan(), &capped_in)
+        && capped_in.cap == PlanCap::Tokens
+    {
+        return Err(Problem::Plan {
+            model: model.to_owned(),
+            reason: UNCOUNTED.to_owned(),
+            capped_in: Some(capped_in.clone()),
+        });
+    }
 
     // The model on the plan that answers, when the plan is what answers.
     let wanted: Vec<String> = picked
@@ -873,7 +905,10 @@ pub async fn open_signed(
             (Some(model), _) => Problem::Plan {
                 model: model.clone(),
                 reason,
-                capped_in: file.clone().filter(|_| capped),
+                capped_in: file.clone().filter(|_| capped).map(|file| Capped {
+                    file,
+                    cap: plan_cap.unwrap_or(PlanCap::Dollars),
+                }),
             },
             (None, Some(file)) => Problem::Unusable {
                 file: file.clone(),
@@ -889,6 +924,7 @@ pub async fn open_signed(
         offers: models::as_running(offers, &engine.listed()),
         providers: engine.providers().map(str::to_owned).collect(),
         capped_in,
+        ledger,
         signs_in: account.is_some(),
         file: file.clone(),
         unread: unread.clone(),

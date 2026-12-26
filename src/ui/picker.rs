@@ -39,6 +39,8 @@ pub(super) struct Shown<'a> {
     pub(super) failed: Option<&'a str>,
     /// The person's home folder, for writing paths the way they do.
     pub(super) home: Option<&'a Path>,
+    /// The file the setup's cap keeps its count in, if it names one.
+    pub(super) ledger: Option<&'a Path>,
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -131,7 +133,7 @@ fn line(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWi
                         .truncate()
                         .typeset(Type::META)
                         .text_color(palette.mute)
-                        .child(format::offer_note(&line.offer)),
+                        .child(format::line_note(line)),
                 ),
         )
         .child(action(line, queued, palette, cx))
@@ -150,7 +152,7 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
         .filter(|line| line.offer.origin == Origin::Plan);
     // The file is named once, however many models its cap keeps out.
     let capped = menu.lines.iter().find_map(|line| match &line.standing {
-        Standing::Blocked(Blocked::Capped(file)) => Some(file.as_path()),
+        Standing::Blocked(Blocked::Capped(capped)) => Some(capped),
         _ => None,
     });
     // OpenAI asks an app to say this before the first request on a plan.
@@ -162,11 +164,11 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
             .children(told.map(|told| note(told, palette)))
             .children(listed.map(|each| line(each, shown.queued, palette, cx)))
             .children(format::plan_note(&menu.plan).map(|said| note(said, palette)))
-            .children(capped.map(|file| {
+            .children(capped.map(|capped| {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
-                    .child(format::capped_note(file, shown.home))
+                    .child(format::capped_note(capped, shown.home))
             })),
     )
 }
@@ -216,6 +218,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .lines
         .iter()
         .filter(|line| line.offer.origin != Origin::Plan);
+    let counted = shown.menu.lines.iter().any(|line| line.cap.is_some());
     v_flex()
         .id("models")
         .flex_none()
@@ -245,7 +248,11 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
                         ),
                 )
-                .children(own.map(|each| line(each, shown.queued, palette, cx))),
+                .children(own.map(|each| line(each, shown.queued, palette, cx)))
+                // Said once, under the models the count is shown on.
+                .children(
+                    counted.then(|| note(format::cap_scope(shown.ledger, shown.home), palette)),
+                ),
         )
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx))

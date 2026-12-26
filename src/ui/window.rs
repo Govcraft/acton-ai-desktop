@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,6 +23,7 @@ use super::wordmark::wordmark;
 use super::{chrome, format, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
+use crate::caps::TokenCaps;
 use crate::chat::state::Answers;
 use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
@@ -138,6 +140,9 @@ pub struct ChatWindow {
     running: Running,
     /// What answers the next message, as the session last published it.
     answers: Answers,
+    /// Where the setup's caps in tokens stand, as the session last
+    /// published it.
+    caps: TokenCaps,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
@@ -336,6 +341,7 @@ impl ChatWindow {
             },
             running,
             answers: view.answers,
+            caps: view.caps,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
@@ -597,6 +603,7 @@ impl ChatWindow {
             &self.answers.provider,
             self.is_working(),
         )
+        .counting(&self.caps)
     }
 
     /// Opens the list of models, or closes it again.
@@ -825,6 +832,7 @@ impl ChatWindow {
                 .is_some_and(|who| who.untold),
             failed: turns::last_failure(&self.turns),
             home: home.as_deref(),
+            ledger: self.running.ledger.as_deref(),
         };
         Some(picker::panel(&shown, palette, cx))
     }
@@ -856,6 +864,7 @@ impl ChatWindow {
         let change = turns::Change::between(&self.turns, &turns);
         self.turns = turns;
         self.answers = view.answers.clone();
+        self.caps = Arc::clone(&view.caps);
         // The engine says the model that was picked answers now.
         if self
             .handed

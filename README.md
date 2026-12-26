@@ -55,6 +55,23 @@ The effort is picked in the same list and goes out with your next message. "the 
 
 A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under a cap the plan's models are listed and cannot be picked, and the list names the file. The app never changes the cap.
 
+A provider with no price can be capped in tokens instead, which is how a ChatGPT plan is capped:
+
+```toml
+[providers.plan]
+type = "chatgpt"
+model = "gpt-5.2"
+
+[budget.provider_tokens]
+plan = 2000000
+```
+
+The engine counts what the provider is sent and what it writes, and refuses its next request once the count has reached the cap. The app shows the engine's count and keeps none of its own: each receipt ends with where the count stood after its turn, such as "412,300 of 2,000,000 tokens used", and the provider's line in the list of models says the same.
+
+- A cap in tokens covers only the provider it names. So while your file caps a ChatGPT provider in tokens, the models of your plan's list are shown and cannot be picked: each would use the same plan with no cap. To use one of them, name it as a provider in the file and give it a cap of its own.
+- The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the engine that runs keeps it, so a new chat starts the count again, and so does a model that needs the engine to start again. The list says which of the two holds.
+- The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
+
 The app remembers the model and the effort for its next start.
 
 ### Sign in with ChatGPT
@@ -70,7 +87,7 @@ Once you are signed in, the models your plan offers this app join the list of mo
 A few things to know:
 
 - The app signs in under its own name, "Acton AI Desktop", and keeps its sign-in in `acton-ai-desktop/chatgpt` in your configuration folder, in files only you can read. Signing in here does not sign the `acton-ai` command in, or out.
-- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change.
+- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change. A cap in tokens on a ChatGPT provider of the file is the cap for a plan: see "Change the model and the effort" above.
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder).
   - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.

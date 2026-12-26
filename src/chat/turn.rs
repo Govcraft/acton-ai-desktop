@@ -30,6 +30,7 @@ use runtime::sync::{oneshot, watch};
 
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
+use crate::caps::{Books, TokenCaps};
 use crate::library::note::{self, AnsweredBy};
 use crate::library::{Noted, OpenChat};
 
@@ -153,6 +154,9 @@ pub struct TurnFinished {
     pub answer: EntryId,
     /// How it ended.
     pub outcome: Outcome,
+    /// Where the setup's caps in tokens stand after it. `None` when no
+    /// provider is capped that way, or the engine did not say.
+    pub caps: Option<TokenCaps>,
 }
 
 /// Receives the engine's tokens for one turn and passes them on, marked with
@@ -217,6 +221,7 @@ fn outcome_of(
                 cached_tokens: response.usage.cache_read_tokens,
                 output_tokens: response.usage.output_tokens,
                 turn: response.turn_id.to_string(),
+                cap: None,
             },
             response.compactions,
         ),
@@ -391,6 +396,11 @@ pub struct Asked {
 /// Runs one turn, hands what it left to the saved chats if the session is
 /// saved, and reports its outcome to the session.
 ///
+/// Where the setup caps a provider in tokens, the engine is asked where
+/// the count stands once the turn has ended, whichever way it ended: a
+/// turn that failed or was stopped used tokens too. This task asks, so
+/// the session never waits for the engine's accountant.
+///
 /// Stopping is hanging up: when `stop` fires, or the session that held its
 /// other end is gone, the engine's future is dropped and the engine cancels
 /// the request.
@@ -400,6 +410,7 @@ pub async fn run(
     session: ActorHandle,
     asked: Asked,
     saving: Option<Saving>,
+    books: Option<Books>,
 ) {
     let Asked {
         answer,
@@ -422,6 +433,15 @@ pub async fn run(
     if let Err(error) = relay.stop().await {
         tracing::warn!(%error, %answer, "the token relay did not stop cleanly");
     }
+    let caps = match &books {
+        Some(books) => books.caps().await,
+        None => None,
+    };
+    let standing = caps
+        .as_deref()
+        .and_then(|caps| caps.get(by.provider.as_str()))
+        .copied();
+    let outcome = outcome.against(standing);
     if let Some(saving) = &saving {
         let ends = Ends {
             answer: answer.clone(),
@@ -432,7 +452,13 @@ pub async fn run(
             .map(|finishing| (finishing, by));
         report(&conversation, saving, before, compactions, left).await;
     }
-    session.send(TurnFinished { answer, outcome }).await;
+    session
+        .send(TurnFinished {
+            answer,
+            outcome,
+            caps,
+        })
+        .await;
 }
 
 #[cfg(test)]
@@ -558,6 +584,7 @@ mod tests {
                     output_tokens: 1,
                     turn: Arc::from(turn),
                     model: Arc::from("gemma3:27b"),
+                    cap: None,
                 }),
                 ..Row::complete(Role::Assistant, "Done.")
             },

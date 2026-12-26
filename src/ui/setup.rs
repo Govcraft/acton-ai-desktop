@@ -14,6 +14,7 @@ use super::chrome;
 use super::format;
 use super::wordmark::wordmark;
 use crate::account::{AccountBridge, Choice};
+use crate::models::PlanCap;
 use crate::setup::{self, Problem};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
@@ -80,14 +81,23 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
             reason,
             capped_in,
         } => {
-            let cap = capped_in.as_deref().map_or_else(String::new, |capped_in| {
-                format!(
-                    "{} sets a spend cap, and the cap stays in force when your plan answers. \
-                     A cap counts dollars and the plan has no prices, so the engine refuses a \
-                     cap it could not keep. That file is where to say that requests without \
-                     a price are all right, or to remove the cap.\n\n",
-                    file(capped_in)
-                )
+            let cap = capped_in.as_ref().map_or_else(String::new, |capped| {
+                let named = file(&capped.file);
+                match capped.cap {
+                    PlanCap::Dollars => format!(
+                        "{named} sets a spend cap, and the cap stays in force when your plan \
+                         answers. A cap counts dollars and the plan has no prices, so the \
+                         engine refuses a cap it could not keep. That file is where to say \
+                         that requests without a price are all right, or to remove the cap.\n\n"
+                    ),
+                    PlanCap::Tokens => format!(
+                        "{named} caps a ChatGPT provider in tokens. A cap in tokens covers \
+                         only the provider it names. To use `{}`, name it as a provider in \
+                         that file and give it a cap in tokens, or pick the provider the file \
+                         already caps.\n\n",
+                        format::plain(model)
+                    ),
+                }
             });
             format!(
                 "The app could not start `{}` on your ChatGPT plan:\n\n\
@@ -276,6 +286,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::models::Capped;
 
     #[test]
     fn a_missing_setup_names_every_file_and_shows_an_example() {
@@ -363,14 +374,26 @@ mod tests {
         };
         let home = Some(Path::new("/home/dana"));
 
-        let capped = explanation(
-            &problem(Some(PathBuf::from(
-                "/home/dana/.config/acton-ai-desktop/config.toml",
-            ))),
-            home,
-        );
+        let capped_by = |cap| {
+            explanation(
+                &problem(Some(Capped {
+                    file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
+                    cap,
+                })),
+                home,
+            )
+        };
+        let capped = capped_by(PlanCap::Dollars);
         assert!(capped.contains("> provider \\`chatgpt\\` has no pricing"));
         assert!(capped.contains("`~/.config/acton-ai-desktop/config.toml` sets a spend cap"));
+
+        // A cap in tokens says what it covers, and the way to the model.
+        let counted = capped_by(PlanCap::Tokens);
+        assert!(counted.contains(
+            "`~/.config/acton-ai-desktop/config.toml` caps a ChatGPT provider in tokens"
+        ));
+        assert!(counted.contains("To use `gpt\\-stand\\-in`, name it as a provider in that file"));
+        assert!(!counted.contains("spend cap"));
 
         let free = explanation(&problem(None), home);
         assert!(!free.contains("spend cap"));
