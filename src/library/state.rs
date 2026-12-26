@@ -276,8 +276,8 @@ pub struct LibraryState {
     /// How many questions the store holds of a chat, for the chats where
     /// that is known. The next question of such a chat has that number.
     questions: HashMap<ChatId, usize>,
-    /// The chats whose latest turn could not be saved. The store does not
-    /// have the question of it.
+    /// The chats whose latest question could not be saved, so the store
+    /// does not have it.
     lost: HashSet<ChatId>,
     out: Option<Out>,
     wanted: VecDeque<Wanted>,
@@ -504,11 +504,15 @@ impl LibraryState {
                 }
                 effects.push(Effect::List);
             }
-            (Some(Out::Saving(chat, _)), Err(why)) => {
+            (Some(Out::Saving(chat, asked)), Err(why)) => {
                 // What the store holds of the chat is not what was
                 // counted on any more. It is asked before the next note.
                 self.questions.remove(&chat);
-                self.lost.insert(chat);
+                // Another try whose question the store has loses only
+                // itself.
+                if asked > 0 {
+                    self.lost.insert(chat);
+                }
                 self.notice = Some(Notice::NotSaved(why));
             }
             (Some(Out::Deleting(chat)), Ok(())) => {
@@ -877,6 +881,31 @@ mod tests {
             effects.as_slice(),
             [Effect::Save { turn, question: Some(2), .. }] if turn.record.asked.is_empty()
         ));
+    }
+
+    #[test]
+    fn another_try_that_is_not_saved_does_not_bring_the_question_again() {
+        let chat = ChatId::new();
+        let (mut state, conversation) = listing(&chat);
+        state.questions.insert(chat.clone(), 2);
+        // The question is saved with the turn that was stopped.
+        state.apply(Event::TurnEnded(noted(&chat, "three", None)));
+        state.apply(Event::Done(Ok(())));
+        // The next try is not saved.
+        state.apply(Event::TurnEnded(again(&chat, "three", None)));
+        state.apply(Event::Done(Err(Arc::from("the disk is full"))));
+
+        // The one after it answers the question the store has.
+        let mut tried = again(&chat, "three", Some("3"));
+        assert_eq!(
+            state.apply(Event::TurnEnded(tried.clone())),
+            [Effect::Count(conversation.clone())]
+        );
+        tried.record.asked.clear();
+        assert_eq!(
+            state.apply(Event::Counted(Ok(3))),
+            [numbered(&conversation, tried, Some(2))]
+        );
     }
 
     #[test]
