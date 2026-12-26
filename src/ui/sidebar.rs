@@ -242,10 +242,11 @@ fn row(
                         .ghost()
                         .xsmall()
                         .disabled(shown.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             // The row under the button hears the same
                             // click.
                             cx.stop_propagation();
+                            this.leave_settings(window, cx);
                             this.open_saved(&by_button, cx);
                         })),
                 )
@@ -278,7 +279,10 @@ fn row(
     }
     row.cursor_pointer()
         .hover(|row| row.bg(palette.surf))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_saved(&picked, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.leave_settings(window, cx);
+            this.open_saved(&picked, cx);
+        }))
 }
 
 /// What went wrong last, with a way to put it away.
@@ -342,7 +346,10 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .outline()
                 .small()
                 .disabled(shown.busy || fresh)
-                .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.leave_settings(window, cx);
+                    this.new_chat(cx);
+                })),
         )
         .child(open_card(shown, palette, cx))
         .children(format::keeps_note(shown.saved.keeps).map(|note| {

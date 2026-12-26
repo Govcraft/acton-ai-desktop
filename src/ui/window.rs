@@ -11,8 +11,8 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, EventEmitter, KeyBinding, PathPromptOptions, SharedString,
-    StyleRefinement, Subscription, Task, Window, actions, div, px,
+    App, Context, Div, Entity, EventEmitter, FocusHandle, KeyBinding, PathPromptOptions,
+    SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -20,7 +20,7 @@ use super::calls::{CallKey, Tooling};
 use super::picker::{self, Shown};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, sidebar, transcript};
+use super::{chrome, format, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::caps::TokenCaps;
@@ -32,6 +32,7 @@ use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
+use crate::settings::{Feed as SettingsFeed, SettingsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
 
@@ -108,6 +109,8 @@ pub struct Behind {
     pub running: Running,
     /// The tools the model has.
     pub tools: Tools,
+    /// What the engine holds, as its settings actor publishes it.
+    pub settings: SettingsFeed,
 }
 
 /// The saved chats, as a chat window is given them.
@@ -149,6 +152,13 @@ pub struct ChatWindow {
     account_intents: Option<AccountIntents>,
     /// Whether the list of models is open.
     listing: bool,
+    /// What the engine holds, as the settings actor last published it.
+    settings: SettingsView,
+    /// Whether the settings are open in the place of the chat.
+    settings_open: bool,
+    /// What has the keyboard while the settings are open, so that the
+    /// window's shortcuts go on working with the message box away.
+    settings_focus: FocusHandle,
     /// The model the person picked while an answer was arriving and the
     /// engine could not take it yet. It takes over when the answer has
     /// finished, unless the person takes the pick back first.
@@ -194,6 +204,7 @@ pub struct ChatWindow {
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     _feed: Task<()>,
+    _settings: Task<()>,
     _signed: Option<Task<()>>,
     _saved: Task<()>,
     _composer_events: Subscription,
@@ -235,7 +246,23 @@ impl ChatWindow {
             shutdown,
             running,
             tools,
+            settings: mut held,
         } = behind;
+        let settings_now = held.latest();
+        // The settings follow the engine's own keeper, through the actor
+        // that listens to it.
+        let holding = cx.spawn(async move |this, cx| {
+            while held.changed().await {
+                let view = held.latest();
+                let shown = this.update(cx, |this, cx| {
+                    this.settings = view;
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
         let Chats {
             library:
                 LibraryBridge {
@@ -345,6 +372,9 @@ impl ChatWindow {
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
+            settings: settings_now,
+            settings_open: false,
+            settings_focus: cx.focus_handle(),
             queued: None,
             missed: None,
             place: format::place(&tools, chrome::home().as_deref()).into(),
@@ -366,6 +396,7 @@ impl ChatWindow {
             scroller,
             composer,
             _feed: feed,
+            _settings: holding,
             _signed: signing,
             _saved: listing,
             _composer_events: composer_events,
@@ -609,6 +640,29 @@ impl ChatWindow {
     /// Opens the list of models, or closes it again.
     pub(super) fn toggle_models(&mut self, cx: &mut Context<Self>) {
         self.listing = !self.listing;
+        cx.notify();
+    }
+
+    /// Goes back to the chat if the settings are open. Picking a chat in
+    /// the sidebar does: what the window says or asks about a chat stands
+    /// where the chat is.
+    pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.toggle_settings(window, cx);
+        }
+    }
+
+    /// Opens the settings in the place of the chat, or goes back to the
+    /// chat. The chat goes on behind the settings: an answer that is
+    /// arriving keeps arriving.
+    pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            window.focus(&self.settings_focus, cx);
+        } else {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -952,8 +1006,11 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.is_working() {
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Escape leaves what is in front first.
+        if self.settings_open {
+            self.toggle_settings(window, cx);
+        } else if self.is_working() {
             self.intents.send(Intent::Stop);
         } else {
             cx.propagate();
@@ -973,6 +1030,13 @@ impl ChatWindow {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The setup file's name, if the engine was started from one.
+    fn setup_file(&self) -> Option<SharedString> {
+        let file = self.running.file.as_deref()?;
+        let name = file.file_name()?.to_string_lossy().into_owned();
+        Some(name.into())
     }
 
     fn title(&self) -> String {
@@ -1047,6 +1111,37 @@ impl ChatWindow {
                     .border_color(palette.line)
                     .child(panel)
             }))
+            .child(
+                h_flex().flex_none().child(
+                    Button::new("settings")
+                        .label("Settings")
+                        .tooltip(if self.settings_open {
+                            "Back to the chat"
+                        } else {
+                            "What the engine runs on, and what has changed since it started"
+                        })
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_settings(window, cx);
+                        })),
+                ),
+            )
+    }
+
+    /// The settings, in the place of the chat.
+    fn settings_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        let home = chrome::home();
+        let shown = settings::Shown {
+            view: &self.settings,
+            focus: &self.settings_focus,
+            chat: self.turns.last().and_then(Turn::progress),
+            home: home.as_deref(),
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        };
+        settings::pane(&shown, palette, cx)
     }
 
     fn header(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -1209,7 +1304,7 @@ impl ChatWindow {
                 .label("Stop")
                 .outline()
                 .small()
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
         } else {
             Button::new("send")
                 .icon(IconName::ArrowUp)
@@ -1301,6 +1396,21 @@ impl ChatWindow {
                             .flex_none()
                             .text_color(palette.ok)
                             .child(format::waiting(&waiting.name))
+                    }))
+                    // The setup file by its name, which is the way to
+                    // everything else it sets.
+                    .children(self.setup_file().map(|name| {
+                        div().flex_none().child(
+                            Button::new("setup-file")
+                                .accessibility_label(format!("Settings, from {name}"))
+                                .label(name)
+                                .tooltip("What the engine runs on")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_settings(window, cx);
+                                })),
+                        )
                     })),
             )
             .child(div().flex_none().child(now))
@@ -1313,7 +1423,7 @@ impl Render for ChatWindow {
         v_flex()
             .size_full()
             .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &StopTurn, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.stop(window, cx)))
             .bg(palette.bg)
             .text_color(palette.text)
             .typeset(Type::UI)
@@ -1324,7 +1434,13 @@ impl Render for ChatWindow {
                     .min_h_0()
                     .items_start()
                     .child(self.sidebar(palette, cx))
-                    .child(
+                    .child(if self.settings_open {
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.settings_pane(palette, cx))
+                    } else {
                         v_flex()
                             .flex_1()
                             .min_w_0()
@@ -1335,8 +1451,8 @@ impl Render for ChatWindow {
                             .children(self.models(palette, cx))
                             .children(self.leave_question(palette, cx))
                             .children(self.missed_note(palette, cx))
-                            .child(self.composer(palette, cx)),
-                    ),
+                            .child(self.composer(palette, cx))
+                    }),
             )
     }
 }

@@ -270,13 +270,17 @@ pub fn stamp_seconds(stamp: &str) -> Option<u64> {
 /// `4 months ago`. Empty for a time that cannot be read.
 #[must_use]
 pub fn ago(stamp: &str, now_seconds: u64) -> String {
+    stamp_seconds(stamp).map_or_else(String::new, |then| since(then, now_seconds))
+}
+
+/// How long ago `then` was, both in seconds since 1970, in the words of
+/// [`ago`].
+#[must_use]
+pub fn since(then: u64, now_seconds: u64) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
-    let Some(then) = stamp_seconds(stamp) else {
-        return String::new();
-    };
-    // A clock that was set back makes a chat look like it is from later.
+    // A clock that was set back makes a time look like it is from later.
     let passed = now_seconds.saturating_sub(then);
     match passed {
         0..MINUTE => "just now".to_owned(),

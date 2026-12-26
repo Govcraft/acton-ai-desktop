@@ -74,6 +74,18 @@ The engine counts what the provider is sent and what it writes, and refuses its 
 
 The app remembers the model and the effort for its next start.
 
+### See the settings
+
+**Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing, so a question that waits for you is not missed.
+
+- The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
+- **What the engine holds** lists every key the engine was started with, by name, written the way a setup file writes it. The list is the engine's own, not a second reading of the file. A key or token is never shown: the engine says only that one is set.
+- **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
+
+The page shows settings and does not change them yet. The model and the effort are changed under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
+
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox and the rules for tools. The rest of the file is not listed, and neither are the models of a ChatGPT plan.
+
 ### Sign in with ChatGPT
 
 If you have a ChatGPT Plus or Pro plan, the app can answer with your plan's models, and needs no key and no setup file. OpenAI offers this to open-source apps that run on your own machine.

@@ -30,7 +30,8 @@ use crate::chat::{ChatView, Row};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
-use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
+use crate::settings::{self, SettingsView};
+use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::trust::{
     self, Changes, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
 };
@@ -65,6 +66,8 @@ pub struct Engine {
     conversation: Conversation,
     /// Where the session publishes the chat as the window draws it.
     published: watch::Sender<ChatView>,
+    /// Where the settings actor publishes what the engine holds.
+    settings: watch::Sender<SettingsView>,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
     /// The session, across its restarts.
@@ -222,6 +225,9 @@ pub struct Launch {
     /// of the app knows of: the folder of the sign-in this run was given.
     /// No tool reads any of them.
     pub kept: Vec<PathBuf>,
+    /// The setup file the model's configuration was read from, and whose
+    /// it is. `None` for an engine that was started from no file.
+    pub source: Option<Candidate>,
 }
 
 impl Launch {
@@ -235,8 +241,22 @@ impl Launch {
             effort: None,
             carried: None,
             kept: Vec::new(),
+            source: None,
         }
     }
+}
+
+/// The file the engine may write a saved setting to: the setup file, when
+/// it is the app's own.
+///
+/// The engine's configuration keeper writes to the file it is told the
+/// configuration came from. The app only reads the `acton-ai` command's
+/// file, so the keeper is never told of that one, and an engine started
+/// from it can change a setting for its own run and no further.
+fn written_by_the_keeper(source: Option<&Candidate>) -> Option<&Path> {
+    source
+        .filter(|source| source.origin == Origin::Own)
+        .map(|source| source.file.as_path())
 }
 
 /// Takes what the engine says while it starts.
@@ -394,6 +414,7 @@ impl Engine {
             effort,
             carried,
             kept,
+            source,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
         // answers: its tokens are files. The engine keeps its tools out of
@@ -422,6 +443,10 @@ impl Engine {
             Model::Signed(signed) => models::of_setup(&signed.config),
         };
         let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
+        let builder = match written_by_the_keeper(source.as_ref()) {
+            Some(file) => builder.config_file(file),
+            None => builder,
+        };
         let (builder, gate) = with_tools(builder, &tools);
         let builder = kept
             .iter()
@@ -537,6 +562,27 @@ impl Engine {
             gate.staff(session.clone());
         }
 
+        // What the engine holds, for the window to list: asked of the
+        // engine's own keeper, which also announces every change to it.
+        let (settings, _) = watch::channel(SettingsView::default());
+        let listing = settings::Start {
+            keeper: ai.config_keeper().clone(),
+            source,
+            feed: settings.clone(),
+        };
+        let config = ActorConfig::for_supervised_child(
+            "settings",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("the settings could not be named")?;
+        workspace
+            .supervise_with::<settings::actor::Settings, _>(&runtime, config, move |actor| {
+                settings::configure(actor, &listing);
+            })
+            .await
+            .context("the settings did not start")?;
+
         // Tracked by the workspace, so it is part of its shutdown.
         drop(
             workspace
@@ -554,6 +600,7 @@ impl Engine {
                 ai,
                 conversation,
                 published,
+                settings,
                 intents,
                 session,
                 workspace: (*workspace).clone(),
@@ -615,6 +662,20 @@ impl Engine {
     /// The names of the providers this engine can answer with.
     pub fn providers(&self) -> impl Iterator<Item = &str> {
         self.ai.provider_names()
+    }
+
+    /// What the engine holds, as its configuration keeper lists it, for
+    /// a window to read.
+    #[must_use]
+    pub fn settings(&self) -> settings::Feed {
+        settings::Feed::of(&self.settings)
+    }
+
+    /// The engine's configuration keeper: the actor that holds what the
+    /// engine runs on and makes every change to it.
+    #[must_use]
+    pub fn config_keeper(&self) -> &ActorHandle {
+        self.ai.config_keeper()
     }
 
     /// The saved chat this engine writes to, if its chat is saved.
@@ -804,7 +865,7 @@ pub async fn open_signed(
         .collect();
     let tools = ToolSetup::of(folder, changes, sandbox).kept_from(&everywhere);
     let answering = setup::answering(&config, &picked.choice);
-    let file = source.map(|source| source.file);
+    let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
     let capped = config.budget.is_some();
     let plan_cap = setup::plan_kept_out(&config);
@@ -898,6 +959,7 @@ pub async fn open_signed(
         effort: picked.effort,
         carried,
         kept,
+        source,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");

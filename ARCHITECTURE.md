@@ -21,7 +21,7 @@ This note covers the rules the code follows, the actor tree, one streamed turn f
 | Functional core, imperative shell | `chat::state::ChatState` is a pure state machine: `apply(Event) -> Vec<Effect>`. It knows no window, actor, clock or model, and is tested by replaying events. The session actor is the shell that feeds it and carries out its effects. |
 | Derived view state | `ui::turns` groups the published rows into numbered turns, and `ui::format` writes every number and time. Both are pure functions with tests. |
 | GPUI entities | `Shell` is the window's root view and holds what is shown: the start, the chat, or the explanation of a missing setup. `ChatWindow` is the chat's view entity. The component library's `MessageScrollerState` and `TextareaState` are entities it holds. |
-| GPUI actions, key contexts and focus | Shortcuts are actions bound in the `Chat` key context (`Esc` is `StopTurn`). The input box has the focus when the window opens. |
+| GPUI actions, key contexts and focus | Shortcuts are actions bound in the `Chat` key context (`Esc` is `StopTurn`). The input box has the focus when the window opens. While the settings are open in its place, the pane has the focus, and `Esc` leaves the pane before it stops a turn. |
 | One theme module | `theme` holds every color, type size and distance, from the shared brand tokens. Nothing else names a color. |
 | Progressive disclosure | Each tool call is one line: its name, what it was given, who allowed it and how it went. The line opens to the full arguments and result and closes again. Which lines are open is the window's own state, like the scroll position. |
 | A confirmation that cannot be answered by accident | A waiting question is a card in the transcript with three buttons. No button has the focus when it appears, `Enter` still belongs to the message box and never answers, and the buttons stay off for the first half second so a click aimed at something else cannot land on them. The buttons can be reached with `Tab` and pressed from the keyboard, which takes two deliberate keys and keeps the question usable without a pointer. `Esc` stops the turn, which is a no. |
@@ -40,16 +40,23 @@ flowchart TD
     subgraph workers["Workers (acton-reactive)"]
         WS["workspace<br/>supervisor, one for one"]
         S["session<br/>owns ChatState"]
+        ST["settings<br/>owns SettingsState"]
         R["token relay<br/>one per turn"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
             P["provider"]
+            CK["configuration keeper"]
             B(("broker"))
         end
     end
     W -- "Intent (queue)" --> S
     S -- "ChatView (latest value)" --> W
+    ST -- "SettingsView (latest value)" --> W
     WS -- supervises --> S
+    WS -- supervises --> ST
+    ST -- "ReadSettings" --> CK
+    CK -. "Settings (reply, as a message)" .-> ST
+    B -- "ConfigChanged" --> ST
     S -. "starts a tracked task for each turn" .-> R
     P -- "StreamToken" --> R
     R -- "TurnToken" --> S
@@ -61,6 +68,7 @@ flowchart TD
 
 - **workspace** is the root of the app's own actors. It supervises each session and starts it again if it ends by accident. It holds no state.
 - **session** owns one conversation, its tool calls and the questions that wait for the person. It is built from a blueprint (`chat::session::configure`), so a session that is started again rebuilds what it shows from the history the engine still holds. The engine keeps a question from the moment it sends it, and an answer only when it is whole. A turn that was cut off therefore comes back as its question and a line that says no answer is on record. Receipts are not part of the engine's history yet, so restored turns have none. `tests/session_restart.rs` ends a session after a turn, and in the middle of one, and reads what the next incarnation shows.
+- **settings** owns what the window shows of the engine's settings. See "The settings" below.
 - **token relay** lives for one turn. The engine's `StreamToken` does not say which turn it belongs to, so each turn has its own relay that marks every piece with the turn's id. A piece still on its way when a turn is stopped arrives at a relay that has gone, and never at the next turn.
 - The **engine's** actors (kernel, provider and the rest) are `acton-ai`'s own. The session shares their runtime and their broker.
 
@@ -72,6 +80,8 @@ flowchart TD
 | --- | --- | --- | --- |
 | Window to actors | `Intent` | An unbounded queue | Every intent matters and their order matters. Sending never blocks the main thread. A person cannot type fast enough to make the queue long. |
 | Actors to window | `ChatView` | A watch channel: the latest value only | When pieces of an answer arrive faster than the window draws, the window skips to the newest view. No backlog can build up, so streaming stays smooth however fast the model is. |
+
+The settings have a channel of the same kind beside it: the settings actor publishes a `SettingsView` on a watch channel and `Engine::settings` hands out a reader. Nothing goes the other way yet, because the page changes nothing.
 
 A task tracked by the workspace takes intents off the queue and sends them to the session. It asks the supervisor for the session's current handle each time, because a handle names one incarnation of an actor and goes stale across a restart.
 
@@ -203,6 +213,19 @@ flowchart LR
 - **Remembering is the account actor's.** `Shell` forwards a pick as `AccountIntent::Choose` or `AccountIntent::Reason`, and the account actor writes `answering.json`. It also keeps `Start.source` in step, so an engine started later in this run, for a new folder for example, answers with the same model and effort.
 
 **The facts about a model are the engine's.** Where a provider's requests go and which efforts they can carry come from the engine's own list of its providers, `ActonAI::providers()`: when an engine has started, `models::as_running` gives every model it has the engine's word. A model can be listed before any engine has it, such as one of the plan's right after a sign-in, and then `models::of_setup` and `of_plan` ask the functions the engine fills that list with (`ProviderLocation::of`, `providers::reasoning_efforts`). The app reads no address itself. It keeps two things of its own: a machine on the same network is named by its address and never called this machine, and the built-in model, whose client the engine cannot speak for, sends nothing anywhere. The app does not know which effort levels a model takes and does not claim to: it offers the levels the engine lists, and a refusal fails the turn with the provider's words.
+
+## The settings
+
+The engine has a configuration keeper: the actor that holds what the setup said, with every credential taken out, makes each change to it and announces the change. The app keeps no list of settings of its own. It asks the keeper and draws the answer.
+
+- **One actor owns what is shown.** `settings::actor::Settings` is a supervised child of the workspace, started with every engine, beside the session. Its state, `settings::state::SettingsState`, is a pure function of what the keeper says: `apply(Event) -> Vec<Effect>`, with tests that need no actor.
+- **It asks by message and never waits.** `ReadSettings` goes to the keeper in an envelope that names the settings actor as the place the answer comes back to (`create_envelope(Some(keeper.reply_address()))`), and the keeper's `Settings` is handled as a message like any other. No handler asks.
+- **It hears of every change through the broker.** The keeper broadcasts `ConfigChanged` whoever asked for the change: the person, the model through a tool, or a program. The actor subscribes in `after_start`, before it asks for the list, so no change falls between the two. Each change is recorded with what the key held before, how long the change is kept and who asked, and then the keeper is asked for its list again: a change can take a whole table out, and only the keeper knows what is left.
+- **The revision orders the two.** A change and a list can arrive either way round. A change that follows the list in hand is applied at once. One that does not is recorded without a guess at what the key held, and the keeper's next list settles it. A list older than what is held is let go.
+- **The record is the run's.** An actor that is started again asks for the list afresh and goes on with the record its last incarnation published, the way the session goes on with what it published. The record keeps the newest 200 changes.
+- **The window reads the latest value.** The actor publishes a `SettingsView` on a watch channel, and `Engine::settings` hands out a reader. `ui::settings` draws it in the place of the chat and keeps no state. The pane has a focus handle of its own, so `Esc` goes on working while the message box is away.
+- **Only the app's own file is named to the engine.** The keeper writes a saved change to the file it was told the configuration came from (`ActonAIBuilder::config_file`). `engine::written_by_the_keeper` names that file only when it is the app's own. An engine started from the `acton-ai` command's file has a keeper with no file, so nothing in the engine can write to it: a change to keep is refused, whoever asks. `tests/settings.rs` checks both.
+- **What is listed is what the engine was given.** The app starts the engine with `setup::chat_only` of the file, and the models of a ChatGPT plan are added to the builder afterwards. Neither the keys the app leaves out nor those models are in the keeper's list, and the page says so.
 
 ## The ChatGPT sign-in
 
@@ -350,14 +373,14 @@ The parts, all in `library`:
 | One actor owns each piece of state | Yes | `Session` owns `ChatState`. `Account` owns `AccountState`, the sign-in for the whole app. `Library` owns `LibraryState`, the saved chats, and is the only writer to the store. |
 | Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The same reply hands a pick of model or effort to the conversation, so the question behind it is answered by what was picked. The relay uses `mutate_on` the same way for each piece of text. |
 | Read-only handlers (`act_on`) | No | The window reads the published view. The one question the session is asked, what a turn leaves (`Ends`), has to come behind the events before it and records when the turn ended, so it is an ordered handler. |
-| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime, and the saved chats have a `standing` of their own over `library`. |
-| Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor, and `library::actor::configure` every incarnation of the library, which reads the list afresh. |
-| Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). The account actor subscribes to the sign-in service's `SessionEnded`. A turn task asks the broker `FlushBroadcasts` before it asks the session what the turn leaves: the broker's answer means every event broadcast before it is in the session's mailbox. It does the same before it asks the engine where a cap in tokens stands, so that what the turn used is in the accountant's mailbox first. |
+| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime, and the saved chats have a `standing` of their own over `library`. `workspace` supervises `settings` too. |
+| Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor, and `library::actor::configure` every incarnation of the library, which reads the list afresh. `settings::actor::configure` builds every incarnation of the settings actor, which asks the keeper afresh and keeps the run's record of changes. |
+| Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). The account actor subscribes to the sign-in service's `SessionEnded`. A turn task asks the broker `FlushBroadcasts` before it asks the session what the turn leaves: the broker's answer means every event broadcast before it is in the session's mailbox. It does the same before it asks the engine where a cap in tokens stands, so that what the turn used is in the accountant's mailbox first. The settings actor subscribes to the keeper's `ConfigChanged`. |
 | Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. An engine on its way asks the account actor for the sign-in service (`ServiceWanted`), also from a task of its own. The saved chats ask outside every mailbox only: while starting, whether the store opened its file and which chats it has (to clear lock files nobody needs), and when a saved chat is read to go on with. A turn task waits for the conversation to settle with the engine's `sync`, which is an `ask` too, and asks its session what the turn leaves (`Ends`), with a deadline, from the task and never from a handler. Where the setup caps a provider in tokens, the same task asks the engine's accountant where the count stands (`caps::Books`), and so does the start of an engine, before any actor of the app runs. |
-| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". The account actor keeps the envelope of a `ServiceWanted` that came before the saved sign-in was read. The library sends every request to the store in an envelope that names itself as the return address, and handles the answer as a message. |
+| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". The account actor keeps the envelope of a `ServiceWanted` that came before the saved sign-in was read. The library sends every request to the store in an envelope that names itself as the return address, and handles the answer as a message. The settings actor asks the engine's configuration keeper the same way. |
 | Scheduled sends | Yes | The elapsed time of a running turn is a `Tick` from `send_every`, cancelled when the turn ends. |
 | The actor's clock | Yes | Time enters the state machine from `handle.clock()`, so a test can run on a manual clock. |
-| Lifecycle hooks | Yes | `after_start` publishes the restored conversation and subscribes to the broker. `before_stop` hangs up the turn and cancels the clock. The account actor's `after_start` subscribes and sends itself the message that reads the saved sign-in. |
+| Lifecycle hooks | Yes | `after_start` publishes the restored conversation and subscribes to the broker. `before_stop` hangs up the turn and cancels the clock. The account actor's `after_start` subscribes and sends itself the message that reads the saved sign-in. The settings actor's `after_start` subscribes and then asks the keeper for its list. |
 | Tracked tasks | Yes | Each turn runs in a task tracked by its session, and the intent carrier is tracked by the workspace. Stopping an actor waits for its tasks. Every question the account actor puts to the sign-in service is a tracked task whose result comes back as a message. The turn task also hands the saved chats what the turn left, so stopping a session waits for that. |
 | Runtime channels | Yes | The bridge (`mpsc`, `watch`) and the stop signal of a turn (`oneshot`). Not for approvals: those use the reply envelope. The sign-in has a bridge of the same shape, a `watch` that says where the account actor is, and a `oneshot` per attempt for giving it up. The saved chats have a bridge of that shape as well, and a `watch` on which the library says how much is still on its way to the store, which is what the app waits for when it closes. |
 | Child actors | Partly | The session is a supervised child of the workspace. The token relay is a root actor, not a child of the session: a running actor's list of children is never pruned, so one child for every turn would grow for as long as the chat is open. |
@@ -421,4 +444,5 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 - A reopened chat is asked about by where its latest question was answered. There is no list yet of every place a chat has been sent.
 - Recorded runs, test cases and running a turn again are not drawn yet.
 - A cap whose setup names no ledger file is counted by the engine that runs, and the app starts a new engine for a new chat, for another folder, and for a model the running engine does not have. Each starts the count again, for a cap in dollars as for one in tokens. The list of models says so for a cap in tokens. A ledger file in the app's own setup keeps the count across all of them.
-- Changing the setup file needs a restart. There is no settings screen yet. Picking a model or an effort in the window does not.
+- Changing the setup file needs a restart. Picking a model or an effort in the window does not. The settings page shows what the engine holds and changes nothing yet, and it lists the keys by name: the engine's own grouping of its settings is not public yet.
+- The keeper does not watch its file. A file changed by hand while the engine runs is not noticed until the app starts again.
