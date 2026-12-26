@@ -95,7 +95,7 @@ The app remembers the model and the effort for its next start.
 
 A model that has tools can look up its settings, which changes nothing and asks nothing. It can also propose another **effort** or another **temperature** for itself. The proposal is a box in the answer that shows the value now, the value proposed and, apart from the app's own words, the reason the model gave. The model's turn waits until you answer:
 
-- **Use in this chat** makes the change from your next message on. An effort becomes the chat's own pick, as if you had picked it in the list under the message box.
+- **Use for now** makes the change from your next message on. An effort holds for as long as this chat is open. New chats, and this one when you open it again, have the effort you picked under the message box. A temperature lasts until you open another chat or close the app. A model the engine was not started with needs another start of the engine, which ends it too.
 - **Save to the app's file** is there for a temperature, when the engine was started from the app's own file. An effort is never saved from here.
 - **Leave it as it is** changes nothing. The same value is not proposed again until you have sent another message.
 
@@ -114,7 +114,7 @@ The model can propose nothing else. For any other setting it is told where in th
 
 Three kinds of setting can be changed on the page so far: a model's temperature, a cap the setup has, in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
-- **Use in this chat** keeps it until a new chat or another start of the engine, and writes nothing. `Enter` in the field does the same.
+- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
 - A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
@@ -128,13 +128,13 @@ A cap in your setup file can be changed here too, in tokens or in dollars. A cap
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
 - What the engine asks you to type is shown on the page and nowhere else. It is not in the chat, in a saved chat or in a log, so a model cannot read it.
 
-**approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use in this chat** and **Save to the app's file**:
+**approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use for now** and **Save to the app's file**:
 
 - `deny` refuses every such call without asking you. It counts at once, from the next call. A question that is already on screen stays yours to answer, and your yes to it still counts. The header then says "refuses changes".
 - `ask` shows you each change and waits. Going from `deny` back to `ask` loosens what holds the model back, so the engine holds it until you have typed what it asks for, as it does for a higher cap.
 - `auto` is not offered. The window never changes anything without asking. If something else sets `auto` in the engine, the window still asks, and the line says so.
 - A changed rule ends every "Always allow this tool" you gave before, so `ask` asks again.
-- Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. For this chat only, the line says what the next start will have.
+- Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. Used for now, the line says what the next start will have.
 - The choice is not offered where the window puts no question: when the model has no tools in this chat, and when your setup lists the tools that may run under `[tool_policy]`.
 
 A cap is not added or taken away here. That is done in the setup file.

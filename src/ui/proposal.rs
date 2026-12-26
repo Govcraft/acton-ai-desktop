@@ -14,6 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Div, SharedString, div};
 
 use super::calls::{Tooling, block, label};
+use super::settings::FOR_NOW;
 use crate::chat::{About, Proposal, Verdict};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -37,16 +38,19 @@ pub fn question(proposal: &Proposal) -> String {
 pub const fn consequence(proposal: &Proposal) -> &'static str {
     match (proposal.about, proposal.can_save) {
         (About::Effort(_), _) => {
-            "A yes holds for this chat, from your next message. New chats keep the effort you \
-             picked. Nothing changes until you answer."
+            "A yes counts from your next message, for as long as this chat is open. New chats, \
+             and this one when you open it again, have the effort you picked. Nothing changes \
+             until you answer."
         }
         (About::Temperature, true) => {
-            "A yes counts from your next message. Saved, it also holds the next time the app \
-             starts. Nothing changes until you answer."
+            "A yes counts from your next message. For now, it lasts until you open another chat \
+             or close the app, and a change of model can end it sooner. Saved, it is written to \
+             the app's own file as well. Nothing changes until you answer."
         }
         (About::Temperature, false) => {
-            "A yes counts from your next message and is not saved. Nothing changes until you \
-             answer."
+            "A yes counts from your next message and is not saved. It lasts until you open \
+             another chat or close the app, and a change of model can end it sooner. Nothing \
+             changes until you answer."
         }
     }
 }
@@ -57,7 +61,7 @@ pub fn choices(proposal: &Proposal) -> Vec<(Verdict, &'static str)> {
     let save = proposal
         .can_save
         .then_some((Verdict::Save, "Save to the app's file"));
-    [(Verdict::ForNow, "Use in this chat")]
+    [(Verdict::ForNow, FOR_NOW)]
         .into_iter()
         .chain(save)
         .chain([(Verdict::No, "Leave it as it is")])
@@ -183,10 +187,23 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_to_an_effort_says_that_it_is_for_this_chat() {
-        assert!(
-            consequence(&proposal(About::Effort(ReasoningEffort::High), false))
-                .contains("holds for this chat")
-        );
+    fn a_yes_to_an_effort_is_promised_only_while_the_chat_is_open() {
+        let said = consequence(&proposal(About::Effort(ReasoningEffort::High), false));
+        assert!(said.contains("for as long as this chat is open"));
+        assert!(said.contains("this one when you open it again"));
+    }
+
+    #[test]
+    fn a_yes_to_a_temperature_is_never_promised_to_the_chat() {
+        for can_save in [true, false] {
+            let asked = proposal(About::Temperature, can_save);
+            assert!(consequence(&asked).contains("until you open another chat or close the app"));
+            assert!(consequence(&asked).contains("change of model can end it sooner"));
+            assert!(
+                choices(&asked)
+                    .iter()
+                    .all(|(_, text)| !text.contains("chat"))
+            );
+        }
     }
 }
