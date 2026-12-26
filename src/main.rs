@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
 use acton_ai_desktop::engine::{self, Source};
+use acton_ai_desktop::library;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::theme;
@@ -89,13 +90,23 @@ fn main() -> anyhow::Result<()> {
         let (account, closing) = account::begin(account::Setup::here(), workers.handle());
         (Some(account), Some(closing))
     };
+    // The saved chats live as long as the app too. Only the person's own
+    // run on a real model keeps them in their data folder.
+    let (library, chats_closing) =
+        library::begin(library::place::place_here(asked.scripted), workers.handle());
     let start = Start {
         source: source(account.as_ref()),
         folder: engine::folder_here(asked.workspace.as_deref()),
         workers: workers.handle().clone(),
         account,
+        library,
     };
-    let opening = engine::begin(start.source.clone(), start.folder.clone(), workers.handle());
+    let opening = engine::begin(
+        start.source.clone(),
+        start.folder.clone(),
+        workers.handle(),
+        Some(&start.library.shelf),
+    );
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -121,6 +132,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(closing) = closing {
         workers.block_on(closing.close());
     }
+    // The window stopped the engine before it closed, and the engine handed
+    // over every turn that ended. The saved chats put those away and stop.
+    workers.block_on(chats_closing.close());
     // The window has stopped the engine by now, or was closed while the
     // engine was still starting. Either way nothing is left to wait for, and
     // a worker stuck in a lookup for a server that does not answer must not

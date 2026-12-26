@@ -4,7 +4,7 @@
 //! Everything here is a pure function of the setup, the sign-in and the
 //! engine that runs. The window draws the result and decides nothing.
 //!
-//! [`of_setup`], [`of_plan`] and [`scripted`] are the one place that works
+//! [`of_setup`], [`of_plan`] and [`scripted()`] are the one place that works
 //! out a model's facts from the engine's own types. The engine is getting a
 //! public list of its providers with the same facts, and these three are
 //! what that list replaces.

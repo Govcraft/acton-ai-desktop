@@ -668,7 +668,8 @@ async fn picking_a_folder_starts_the_engine_again_with_tools_in_it() -> anyhow::
         }])
     };
     // Started where the model gets no tools, as from a launcher.
-    let Opening::Starting(starting) = engine::begin(source(), Err(NoFolder::Home), &workers) else {
+    let Opening::Starting(starting) = engine::begin(source(), Err(NoFolder::Home), &workers, None)
+    else {
         anyhow::bail!("the setup was refused");
     };
     let first = starting
@@ -684,6 +685,7 @@ async fn picking_a_folder_starts_the_engine_again_with_tools_in_it() -> anyhow::
         Shutdown::new(first.engine, workers),
         source(),
         Ok(picked.clone()),
+        None,
     ) else {
         anyhow::bail!("the setup was refused the second time");
     };

@@ -2,14 +2,14 @@
 
 Acton AI for the desktop is the `acton-ai` engine behind a GPUI window. The engine is the same one the `acton-ai` command uses. Nothing of it is reimplemented here and no command is run as a subprocess.
 
-This note covers the rules the code follows, the actor tree, one streamed turn from the key press to the receipt, how a tool call waits for the person's answer, how the ChatGPT sign-in lives beside the engine, and where each feature of acton-reactive 12 is used or why it is not.
+This note covers the rules the code follows, the actor tree, one streamed turn from the key press to the receipt, how a tool call waits for the person's answer, how the ChatGPT sign-in and the saved chats live beside the engine, and where each feature of acton-reactive 12 is used or why it is not.
 
 ## The rules
 
 1. **Every piece of changing state has one owner.** A conversation is owned by one session actor. The window owns only what is the window's: where the transcript is scrolled to, which tool calls are opened and what is typed in the input box.
 2. **Work and results are messages.** A question, a piece of the answer, a tick of the clock and the outcome of a turn all reach the session as messages.
 3. **Nothing waits inside a handler.** A handler of the session decides and returns. The only thing one of them awaits is the delivery of an answer it has already decided, to a caller that is waiting for it. Waiting on the model happens in a task the session tracks, and waiting on the person happens nowhere: the question is state, and the answer is a later message.
-4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate's own code. One value is shared and written once: the approval gate's reference to the session's supervisor, in a `OnceLock`, because the engine needs its hook before a session exists.
+4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate's own code. (The lock file of a saved chat is a different thing: it keeps another window of the app out, and nothing in this process is shared through it. See "Saved chats".) One value is shared and written once: the approval gate's reference to the session's supervisor, in a `OnceLock`, because the engine needs its hook before a session exists.
 5. **GPUI owns the main thread.** The actors run on their own workers. One bridge joins the two, and neither side ever blocks the other.
 6. **No answer means no.** A tool call that can change something runs only on an answer the person gave to that very question. Every way of not getting one refuses the call.
 
@@ -260,27 +260,77 @@ The parts:
 
 **Closing loses nothing.** `Closing::close` puts a closing mark behind everything the window has sent. The carrier hands each intent to the account actor in order and reports when it reaches the mark, and only then are the actors told to stop. An actor handles what is in its mailbox before it stops and waits for its tracked tasks, so a model picked just before the app closes is still written down.
 
-**Tokens stay in the engine.** The app never holds a token: it has the service handle, and the address of the sign-in page for as long as the attempt lasts. That address goes to the browser and to the clipboard when asked, and is never logged. The app writes no record of a conversation yet. When it does, each record must be cleaned with the service's `tokens_to_scrub` first.
+**Tokens stay in the engine.** The app never holds a token: it has the service handle, and the address of the sign-in page for as long as the attempt lasts. That address goes to the browser and to the clipboard when asked, and is never logged. A turn that is saved is cleaned with the service's `tokens_to_scrub` first, read at that moment, compared against and dropped ("Saved chats" below).
+
+## Saved chats
+
+A chat outlives the engine that answered it, as the sign-in does. So the saved chats have a runtime of their own for the life of the app (`library::begin`, called in `main`), and every engine is handed a way to them.
+
+```mermaid
+flowchart TD
+    subgraph main["Main thread (GPUI)"]
+        SH["Shell<br/>starts engines"]
+    end
+    subgraph lib["Workers: the saved chats' runtime, for the life of the app"]
+        ST["standing<br/>supervisor, one for one"]
+        L["library<br/>owns LibraryState"]
+        MS["memory_store<br/>acton-ai's store actor,<br/>on the app's own file"]
+    end
+    subgraph engine["Workers: an engine's runtime, one at a time"]
+        S["session"]
+        T["turn task<br/>tracked by the session"]
+    end
+    SH -- "LibraryIntent (queue)" --> L
+    L -- "LibraryView (latest value)" --> SH
+    ST -- supervises --> L
+    S -. starts .-> T
+    T -- "TurnEnded" --> L
+    L -- "CreateSession, SaveSessionTurn,<br/>DeleteSession, ListSessions" --> MS
+    MS -. "the answers, as messages<br/>to the library's own mailbox" .-> L
+```
+
+The parts, all in `library`:
+
+- `id::ChatId` names a chat. It is an identifier with the prefix `chat`, and it is the name of the chat's session in the store. A session whose name does not parse as one is not the app's: it is never listed and never deleted.
+- `place` decides, in one pure function, where a run keeps its chats. Only the person's own run on a real model uses their data folder. The scripted model and a build with the `driver` feature keep chats in memory, so a test or a driven trial can never open the person's file. The file and a folder made for it are their owner's alone.
+- `state::LibraryState` is the functional core: `apply(Event) -> Vec<Effect>`. Its one rule is that the store is asked for **one change at a time**. A chat's session is made before its first turn goes in, two turns of a chat are saved in the order they ended, and an answer from the store always belongs to the one change that is out. A change that fails is a notice for the window, and the next change still goes.
+- `store` is the one file that names the engine's store types. Everything the library asks of the store is built there, and everything it reads from an answer is read there. The store is gaining a title, a folder and a note for each turn, and this is where they will go in.
+- `actor` is the shell. The `library` actor owns the state and is the only one that asks the store to change anything. It sends each request in an envelope whose return address is its own (`create_envelope(Some(store.reply_address()))`), so the store's answer arrives as a message in its mailbox. No handler waits for an answer: what a handler awaits is handing its requests to the store's mailbox.
+- `hold` is the lock of a chat, below.
+- `Shelf` is what an engine gets: it takes a chat to write to (`OpenChat`), and reads a saved one to go on with. Reading changes nothing, so the shelf asks the store itself, from the engine's start, outside every mailbox.
+
+**A turn is handed over before the session hears that it ended.** The task that runs a turn (`chat::turn::run`) notes how long the engine's history is, runs the turn, and then waits for the conversation to settle (`Conversation::sync`), which matters after a stop: the conversation is still putting the turn away. What the turn added to the history is its question and what came back (`turn::cut`, a pure function). That goes to the library as `TurnEnded`, and only then does the session get `TurnFinished`. The session starts the next turn after that, so every turn finds the history settled and knows which part of it is its own. A turn that was stopped leaves its question. One that was stopped before the engine had taken the question leaves nothing, and nothing is saved for it.
+
+**What is saved is what the engine holds.** The messages go to the store as the conversation has them, with the summaries the engine made of older messages, so a saved chat reads back as the history the engine would go on with. Before they go, every token of the ChatGPT sign-in is taken out of them. The session's drawing of a turn (its tool calls, its receipt) is not saved yet: the engine is getting a note per turn for that.
+
+**A chat stays the chat it is.** An engine holds its chat as an `OpenChat`. When another engine takes the chat over, for a model the first one did not have, `Engine::carried` hands the `OpenChat` on with the history, so the new engine's turns go to the same saved chat.
+
+**One window writes to a chat.** Two windows of the app can run on the same file. `hold::Locks` takes a lock on a file named after the chat, in `chat-locks` beside the chats' file, with the standard library's `File::try_lock`. An `OpenChat` keeps that lock for as long as any engine goes on with the chat. A deletion takes the same lock first, in the task that carries the window's intents, and keeps it until the store has answered: a chat that is open in any window is refused with a notice, and no window can open a chat while it is being deleted. The operating system lets a lock go when the app ends, however it ends. The lock is a resource of the process, like an open file, and is never taken inside a handler: taking it touches the disk, so it runs on the actors' pool for blocking work (`runtime::task::spawn_blocking`).
+
+**Closing loses nothing.** `main` closes in order: the window stops the engine, whose session waits for its turn task, which has handed over what the turn left. Then `Closing::close` puts a closing mark behind what the window sent, and the library and the store handle what is in their mailboxes before they stop. `tests/saved_chats.rs` closes right after a turn and reads the file with a store of its own.
+
+**A store that cannot be opened is said.** The library then publishes why and saves nothing. The window is never left with an empty list and no reason.
 
 ## acton-reactive 12, feature by feature
 
 | Feature | Used | Where, or why not |
 | --- | --- | --- |
-| One actor owns each piece of state | Yes | `Session` owns `ChatState`. `Account` owns `AccountState`, the sign-in for the whole app. |
+| One actor owns each piece of state | Yes | `Session` owns `ChatState`. `Account` owns `AccountState`, the sign-in for the whole app. `Library` owns `LibraryState`, the saved chats, and is the only writer to the store. |
 | Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The same reply hands a pick of model or effort to the conversation, so the question behind it is answered by what was picked. The relay uses `mutate_on` the same way for each piece of text. |
 | Read-only handlers (`act_on`) | No | Nothing asks the session a question. The window reads the published view. |
-| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime. |
-| Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor. |
+| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime, and the saved chats have a `standing` of their own over `library`. |
+| Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor, and `library::actor::configure` every incarnation of the library, which reads the list afresh. |
 | Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). The account actor subscribes to the sign-in service's `SessionEnded`. |
-| Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. An engine on its way asks the account actor for the sign-in service (`ServiceWanted`), also from a task of its own. |
-| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". The account actor keeps the envelope of a `ServiceWanted` that came before the saved sign-in was read. |
+| Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. An engine on its way asks the account actor for the sign-in service (`ServiceWanted`), also from a task of its own. The saved chats ask twice, both outside every mailbox: once while starting, whether the store opened its file, and when a saved chat is read to go on with. A turn task waits for the conversation to settle with the engine's `sync`, which is an `ask` too. |
+| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". The account actor keeps the envelope of a `ServiceWanted` that came before the saved sign-in was read. The library sends every request to the store in an envelope that names itself as the return address, and handles the answer as a message. |
 | Scheduled sends | Yes | The elapsed time of a running turn is a `Tick` from `send_every`, cancelled when the turn ends. |
 | The actor's clock | Yes | Time enters the state machine from `handle.clock()`, so a test can run on a manual clock. |
 | Lifecycle hooks | Yes | `after_start` publishes the restored conversation and subscribes to the broker. `before_stop` hangs up the turn and cancels the clock. The account actor's `after_start` subscribes and sends itself the message that reads the saved sign-in. |
-| Tracked tasks | Yes | Each turn runs in a task tracked by its session, and the intent carrier is tracked by the workspace. Stopping an actor waits for its tasks. Every question the account actor puts to the sign-in service is a tracked task whose result comes back as a message. |
+| Tracked tasks | Yes | Each turn runs in a task tracked by its session, and the intent carrier is tracked by the workspace. Stopping an actor waits for its tasks. Every question the account actor puts to the sign-in service is a tracked task whose result comes back as a message. The turn task also hands the saved chats what the turn left, so stopping a session waits for that. |
 | Runtime channels | Yes | The bridge (`mpsc`, `watch`) and the stop signal of a turn (`oneshot`). Not for approvals: those use the reply envelope. The sign-in has a bridge of the same shape, a `watch` that says where the account actor is, and a `oneshot` per attempt for giving it up. |
 | Child actors | Partly | The session is a supervised child of the workspace. The token relay is a root actor, not a child of the session: a running actor's list of children is never pruned, so one child for every turn would grow for as long as the chat is open. |
-| Test support | Yes | `tests/streamed_turn.rs` and `tests/tool_approval.rs` run whole turns through the real engine and actors and read the result from the bridge, with no sleeps. `tests/chatgpt_sign_in.rs` runs the sign-in through the real account actor, the engine's real service and its stand-in for OpenAI. |
+| The pool for blocking work | Yes | `runtime::task::spawn_blocking` takes and removes a chat's lock file. It works from a task of any runtime, which a task tracked from outside an actor needs: such a task runs on acton's shared runtime, where Tokio's own blocking pool cannot be reached. |
+| Test support | Yes | `tests/streamed_turn.rs` and `tests/tool_approval.rs` run whole turns through the real engine and actors and read the result from the bridge, with no sleeps. `tests/chatgpt_sign_in.rs` runs the sign-in through the real account actor, the engine's real service and its stand-in for OpenAI. `tests/saved_chats.rs` runs the library against the engine's real store on a scratch file, alone and behind a real engine on the scripted model. |
 | IPC, network exports, replicated state, placement, Wasm | No | The app is one process on one machine. The session database belongs to `acton-ai`'s own store actor. |
 
 ## Where the model comes from
@@ -305,8 +355,9 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 
 ## What this slice leaves out
 
-- No conversation is saved: no database is opened. The app's own files are the ChatGPT sign-in, which the engine writes, and the choice of model. The model's tools write only what the person allowed, in the folder shown.
-- One chat. The sidebar lists it and nothing else.
+- Saved chats are written and not yet shown: the sidebar lists the one chat that is open, and no saved chat can be opened, named or deleted in the window. The library already lists them and deletes one when asked.
+- A saved turn is its question and its answer. Its tool calls and its receipt are not saved yet.
+- The app's own files are the ChatGPT sign-in, which the engine writes, the choice of model, and the chats with their lock files. The model's tools write only what the person allowed, in the folder shown.
 - The built-in tools only. MCP servers, skills and sub-agents are not offered to the model yet.
 - A restored conversation shows its text but not its tool calls, because the engine's history does not carry them in a form the window can draw yet.
 - Recorded runs, test cases and running a turn again are not drawn yet.
