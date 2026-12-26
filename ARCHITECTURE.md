@@ -28,7 +28,7 @@ This note covers the rules the code follows, the actor tree, one streamed turn f
 | Untrusted text stays in its box | Everything the model or a tool wrote is drawn as one-line monospace text or inside a bordered block, with the window's own label above it. `trust::shown` replaces control codes, direction marks and characters that take no room with a visible mark, and fences the text so it cannot close its block. Two texts of an edit are compared as they were written and made safe only for showing, so a difference in a hidden character is still a difference. The words "allowed by you" are only ever the window's. |
 | Desktop chat conventions | The input is pinned to the bottom and the transcript scrolls above it and follows its end. `Enter` sends, `Shift Enter` makes a new line, `Esc` stops. The step, its running time and how to stop are always on screen while a turn runs. |
 
-Still to come, on the same patterns: more than one chat in the sidebar, a command palette, and a drawer beside the chat for what belongs to one turn. The window is a row of columns, so the drawer is one more column.
+Still to come, on the same patterns: a command palette, and a drawer beside the chat for what belongs to one turn. The window is a row of columns, so the drawer is one more column.
 
 ## The actor tree
 
@@ -317,6 +317,14 @@ The parts, all in `library`:
 
 **A file from another version of the engine.** Before the store opens a file, the library asks the engine what opening would do (`schema_state`), which changes nothing. A file an older engine wrote would be upgraded in place, so it is copied first: `place::new_copy` makes an empty file beside it for its owner alone, never over an existing copy, and the database writes itself into that file whole (`VACUUM INTO`), journal included. The list then says where the copy is. With no copy there is no store, and the file is left as it was. A file a newer engine wrote is not opened, not changed and not copied, and the store's own message is what the window shows.
 
+**The sidebar is drawn from what the library publishes.** The window holds the library's end of a bridge, as it holds the session's: `LibraryView` arrives on a `watch`, and the window sends `LibraryIntent`s (`Refresh`, `Rename`, `Delete`, `NoticeRead`). `ui::sidebar` draws the list and changes nothing itself. Every press is a call on the window, which sends an intent to the library or emits an event to the shell. What the list says is decided in pure functions in `ui::format`: a chat's name, how long ago it was used, the folder's name, each notice in words, and the title that is made of what was typed.
+
+**Opening a saved chat is starting an engine that has it.** The window emits `ChatPicked`. The shell asks the shelf for the chat on the workers (`Shelf::open`): that takes the chat's lock, reads what was said and the engine's history, and gives back a `Reopened`. Only then does the shell stop the engine that runs and start another with the chat as its `Carried`, the same way a chat moves to a model the first engine did not have. A chat another window holds, or one that was deleted since the list was read, is refused before anything here changes, and the list is read again. A new chat is the same step with nothing carried. Both wait for an answer that is arriving.
+
+**A saved chat is asked about before it can leave this machine.** The model that answers is sent the whole chat with the next message, and where a saved chat was answered is not on record. So a saved chat counts as one that has not left this machine. The rule is three pure functions in `models`: `opens_away` says where the chat would go with the model that answers, `opens_away_between` also counts a model that was picked a moment ago, for the time until the engine says that it answers, and `asks_again` makes a yes count only for the place the question named. The window asks before it emits `ChatPicked`, with the picker's card and words, and nothing is read or changed until the person says yes. While the shell reads a chat that was let through, the model cannot be changed (`fetching`), because the chat was let through for the model that answers now. Once the chat is open, the picker's own question covers any later move.
+
+**A title is the store's, and the list is the only place it is read.** `Rename` goes to the library, which asks the store (`SetSessionTitle`) in its turn among the other changes and reads the list again when the store has answered. The window never keeps a title of its own: the card of the open chat and its row are both drawn from the list. A title the store refuses is a notice.
+
 **A store that cannot be opened is said.** The library then publishes why and saves nothing. The window is never left with an empty list and no reason.
 
 ## acton-reactive 12, feature by feature
@@ -391,7 +399,6 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 
 ## What this slice leaves out
 
-- Saved chats are written and not yet shown: the sidebar lists the one chat that is open, and no saved chat can be opened, named or deleted in the window. The library already lists them and deletes one when asked.
 - A saved turn is its question and its answer. Its tool calls and its receipt are not saved yet.
 - The app's own files are the ChatGPT sign-in, which the engine writes, the choice of model, and the chats with their lock files. The model's tools write only what the person allowed, in the folder shown.
 - The built-in tools only. MCP servers, skills and sub-agents are not offered to the model yet.

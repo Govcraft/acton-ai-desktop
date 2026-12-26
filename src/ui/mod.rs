@@ -12,6 +12,7 @@ mod format;
 mod picker;
 mod setup;
 mod shell;
+mod sidebar;
 mod transcript;
 mod turns;
 mod window;

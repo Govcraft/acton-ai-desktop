@@ -12,12 +12,15 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div, px};
 
 use super::account::Picked;
-use super::window::{Answering, EngineNeeded, FolderChosen, Reasoning};
+use super::window::{
+    Answering, Behind, ChatPicked, Chats, EngineNeeded, FolderChosen, NewChat, Reasoning,
+};
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
+use crate::chat::session;
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
-use crate::library::LibraryBridge;
+use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Folder;
@@ -67,6 +70,9 @@ pub struct Shell {
     /// It is kept until an engine has started, so a start that fails does
     /// not end the chat.
     carried: Option<Carried>,
+    /// Whether a saved chat the person picked is being taken and read.
+    /// Another pick waits for that one.
+    picking: bool,
     screen: Screen,
 }
 
@@ -84,6 +90,7 @@ impl Shell {
             folder: chrome::folder_here(),
             start,
             carried: None,
+            picking: false,
             screen: Self::opening(opening, account.as_ref(), false, window, cx),
         }
     }
@@ -174,6 +181,97 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
+    /// Starts a chat with nothing in it: the engine that runs is stopped
+    /// and another is started, whose chat is a new one. The chat that was
+    /// open stays among the saved ones.
+    fn new_chat(&mut self, chat: &Entity<ChatWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+            return;
+        };
+        let opening = engine::reopen(
+            shutdown,
+            self.start.source.clone(),
+            self.start.folder.clone(),
+            Some(&self.start.library.shelf),
+        );
+        self.show(opening, window, cx);
+    }
+
+    /// Takes the saved chat the person picked and reads it, where the
+    /// saved chats run. The chat that is open stays until that has worked:
+    /// a chat another window has open is refused, and then nothing here
+    /// has changed.
+    fn open_saved(
+        &mut self,
+        chat: &Entity<ChatWindow>,
+        listed: Listed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let shelf = self.start.library.shelf.clone();
+        let taking = self
+            .start
+            .workers
+            .spawn(async move { shelf.open(&listed).await });
+        let chat = chat.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let taken = taking
+                .await
+                .unwrap_or_else(|error| Err(NotOpened::Unread(error.to_string())));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picking = false;
+                // The window that asked has gone: the chat is let go.
+                let Some(chat) = chat.upgrade() else {
+                    return;
+                };
+                match taken {
+                    Ok(reopened) => this.go_on_with(&chat, reopened, window, cx),
+                    Err(why) => chat.update(cx, |chat, cx| chat.not_opened(&why, cx)),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Goes on with a saved chat: the engine that runs is stopped and
+    /// another is started that has the chat, as it does for a model the
+    /// engine was not started with.
+    fn go_on_with(
+        &mut self,
+        chat: &Entity<ChatWindow>,
+        reopened: Reopened,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The engine was taken meanwhile, for another model or folder. The
+        // chat that was picked is let go with `reopened`.
+        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+            return;
+        };
+        let Reopened {
+            chat,
+            said,
+            history,
+        } = reopened;
+        let carried = Carried {
+            messages: history,
+            rows: session::drawn(&said),
+            saved: Some(chat),
+        };
+        self.carried = (!carried.is_empty()).then(|| carried.clone());
+        let opening = engine::reopen_carrying(
+            shutdown,
+            self.start.source.clone(),
+            self.start.folder.clone(),
+            carried,
+        );
+        self.show(opening, window, cx);
+    }
+
     /// Starts an engine on what the person picked where none runs: in the
     /// window that explains why no model could be started. A chat that was
     /// between two engines goes on behind this one.
@@ -234,19 +332,31 @@ impl Shell {
                         // The chat that was between two engines is in
                         // this one now.
                         this.carried = None;
-                        let shutdown = Shutdown::new(engine, workers);
+                        let chats = Chats {
+                            library: this.start.library.clone(),
+                            open: engine.chat().cloned(),
+                        };
+                        let behind = Behind {
+                            bridge,
+                            shutdown: Shutdown::new(engine, workers),
+                            running,
+                            tools,
+                        };
                         let account = this.start.account.clone();
-                        let chat = cx.new(|cx| {
-                            ChatWindow::new(
-                                bridge,
-                                shutdown,
-                                running,
-                                tools,
-                                account.as_ref(),
-                                window,
-                                cx,
-                            )
-                        });
+                        let chat = cx
+                            .new(|cx| ChatWindow::new(behind, account.as_ref(), chats, window, cx));
+                        cx.subscribe_in(
+                            &chat,
+                            window,
+                            |this, chat, ChatPicked(listed), window, cx| {
+                                this.open_saved(chat, listed.clone(), window, cx);
+                            },
+                        )
+                        .detach();
+                        cx.subscribe_in(&chat, window, |this, chat, NewChat, window, cx| {
+                            this.new_chat(chat, window, cx);
+                        })
+                        .detach();
                         cx.subscribe(&chat, |this, _, Answering(choice), _| {
                             this.remember(choice.clone());
                         })

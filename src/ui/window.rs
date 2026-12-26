@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -18,13 +19,16 @@ use super::calls::{CallKey, Tooling};
 use super::picker::{self, Shown};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, transcript};
+use super::{chrome, format, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::chat::state::Answers;
 use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
-use crate::models::{self, Line, Menu, Offer, Origin, Running, Standing};
+use crate::library::{
+    ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened,
+};
+use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
 
@@ -70,6 +74,40 @@ impl EventEmitter<EngineNeeded> for ChatWindow {}
 pub struct Reasoning(pub Effort);
 
 impl EventEmitter<Reasoning> for ChatWindow {}
+
+/// The person picked a saved chat to go on with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatPicked(pub Listed);
+
+impl EventEmitter<ChatPicked> for ChatWindow {}
+
+/// The person asked for a chat with nothing in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewChat;
+
+impl EventEmitter<NewChat> for ChatWindow {}
+
+/// The running engine a chat window is built on.
+#[derive(Debug)]
+pub struct Behind {
+    /// The window's connection to the session.
+    pub bridge: Bridge,
+    /// The engine's stop.
+    pub shutdown: Shutdown,
+    /// What the engine can answer with.
+    pub running: Running,
+    /// The tools the model has.
+    pub tools: Tools,
+}
+
+/// The saved chats, as a chat window is given them.
+#[derive(Clone, Debug)]
+pub struct Chats {
+    /// The window's ends of the saved chats.
+    pub library: LibraryBridge,
+    /// The saved chat the window's engine writes to, if its chat is one.
+    pub open: Option<ChatId>,
+}
 
 /// A model that takes over when the answer that is arriving has finished.
 struct Waiting {
@@ -118,26 +156,97 @@ pub struct ChatWindow {
     /// The model the person picked, while the window asks whether the chat
     /// may be sent where that model runs.
     asking: Option<Offer>,
+    /// Where the window says what the person does about the saved chats.
+    library: LibraryIntents,
+    /// The saved chats, as the library last published them.
+    saved: LibraryView,
+    /// The saved chat this window has open, if its chat is one.
+    open_chat: Option<ChatId>,
+    /// The chat the person asked to delete, until they say yes or no.
+    confirming: Option<ChatId>,
+    /// Why a chat was not opened, until the person has read it.
+    chat_note: Option<SharedString>,
+    /// The chat the person is giving a title, with what they have typed.
+    renaming: Option<Renaming>,
+    /// The saved chat the person picked, while the window asks whether it
+    /// may be sent where the model that answers runs.
+    opening: Option<Opening>,
+    /// Whether a saved chat is being read to go on with.
+    fetching: bool,
+    /// The model the person picked a moment ago, until the engine says
+    /// that it answers. Either may get the next message until then.
+    handed: Option<Offer>,
     turns: Rc<[Turn]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     _feed: Task<()>,
     _signed: Option<Task<()>>,
+    _saved: Task<()>,
     _composer_events: Subscription,
+    _activation: Subscription,
+}
+
+/// A saved chat the person picked and is being asked about.
+struct Opening {
+    chat: Listed,
+    /// Where all of it would be sent and by which model, as the question
+    /// says.
+    leaves: Leaves,
+}
+
+/// A chat that is being given a title.
+struct Renaming {
+    chat: ChatId,
+    input: Entity<InputState>,
+    _events: Subscription,
 }
 
 impl ChatWindow {
     /// Builds the window on its end of the bridge.
     pub fn new(
-        bridge: Bridge,
-        shutdown: Shutdown,
-        running: Running,
-        tools: Tools,
+        behind: Behind,
         account: Option<&AccountBridge>,
+        chats: Chats,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let Bridge { intents, mut feed } = bridge;
+        let Behind {
+            bridge: Bridge { intents, mut feed },
+            shutdown,
+            running,
+            tools,
+        } = behind;
+        let Chats {
+            library:
+                LibraryBridge {
+                    intents: library,
+                    feed: mut saved,
+                    ..
+                },
+            open: open_chat,
+        } = chats;
+        let saved_now = saved.latest();
+        // The list follows the library.
+        let listing = cx.spawn(async move |this, cx| {
+            while saved.changed().await {
+                let view = saved.latest();
+                let shown = this.update(cx, |this, cx| {
+                    this.saved = view;
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
+        // Another window of the app may have saved or deleted a chat
+        // since, and nothing tells this one. Coming back to the window is
+        // when the person looks at the list again.
+        let activation = cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                this.library.send(LibraryIntent::Refresh);
+            }
+        });
         // The window lists every model itself, so the panel only signs in.
         let panel =
             account.map(|account| cx.new(|cx| AccountPanel::new(account, Lists::SignInOnly, cx)));
@@ -223,12 +332,23 @@ impl ChatWindow {
             whole: HashSet::new(),
             account: panel,
             asking: None,
+            library,
+            saved: saved_now,
+            open_chat,
+            confirming: None,
+            chat_note: None,
+            renaming: None,
+            opening: None,
+            fetching: false,
+            handed: None,
             turns: first,
             scroller,
             composer,
             _feed: feed,
             _signed: signing,
+            _saved: listing,
             _composer_events: composer_events,
+            _activation: activation,
         }
     }
 
@@ -237,6 +357,172 @@ impl ChatWindow {
     pub(super) fn take_shutdown(&mut self, cx: &mut Context<Self>) -> Option<Shutdown> {
         cx.notify();
         self.shutdown.take()
+    }
+
+    /// Goes on with a saved chat. The shell takes it from here: it starts
+    /// an engine that has the chat. Not while an answer is arriving, which
+    /// would be cut off.
+    ///
+    /// The model that answers gets the whole chat with the next message.
+    /// So when that model is not on this machine the person is asked
+    /// first, as the picker asks, and the chat stays closed until they
+    /// say yes.
+    pub(super) fn open_saved(&mut self, chat: &Listed, cx: &mut Context<Self>) {
+        if self.is_working() || self.fetching || self.shutdown.is_none() {
+            return;
+        }
+        self.confirming = None;
+        self.renaming = None;
+        self.chat_note = None;
+        self.opening = None;
+        cx.notify();
+        match self.opens_away() {
+            Some(leaves) => {
+                // One question at a time.
+                self.asking = None;
+                self.opening = Some(Opening {
+                    chat: chat.clone(),
+                    leaves,
+                });
+            }
+            None => self.fetch(chat.clone(), cx),
+        }
+    }
+
+    /// Where a saved chat would be sent with the next message: `None`
+    /// when what answers, and what was picked to answer a moment ago, are
+    /// both on this machine.
+    fn opens_away(&self) -> Option<Leaves> {
+        let menu = self.menu();
+        models::opens_away_between(
+            menu.answering().map(|line| &line.offer),
+            self.handed.as_ref(),
+        )
+    }
+
+    /// Has the shell read the chat and start an engine on it. Until that
+    /// has worked or failed, what answers is not changed: the chat was let
+    /// through for the model that answers now.
+    fn fetch(&mut self, chat: Listed, cx: &mut Context<Self>) {
+        self.fetching = true;
+        cx.emit(ChatPicked(chat));
+    }
+
+    /// The person's answer to whether a saved chat may be opened although
+    /// the model that answers would be sent all of it somewhere else.
+    fn settle_opening(&mut self, send: bool, cx: &mut Context<Self>) {
+        let Some(asked) = self.opening.take() else {
+            return;
+        };
+        cx.notify();
+        if !send || self.is_working() || self.shutdown.is_none() {
+            return;
+        }
+        // What answers may have changed while the question stood. A yes
+        // counts for the place that was named and for no other.
+        match models::asks_again(&asked.leaves.place, self.opens_away()) {
+            Some(leaves) => self.opening = Some(Opening { leaves, ..asked }),
+            None => self.fetch(asked.chat, cx),
+        }
+    }
+
+    /// Starts a chat with nothing in it, unless this is one.
+    pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
+        if self.is_working() || self.turns.is_empty() || self.shutdown.is_none() {
+            return;
+        }
+        cx.emit(NewChat);
+    }
+
+    /// Asks before a chat is deleted.
+    pub(super) fn ask_delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.confirming = Some(chat.clone());
+        cx.notify();
+    }
+
+    /// The person said yes: the library deletes the chat, unless a window
+    /// has it open.
+    pub(super) fn delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        self.confirming = None;
+        self.library.send(LibraryIntent::Delete(chat.clone()));
+        cx.notify();
+    }
+
+    /// The person said no.
+    pub(super) fn keep(&mut self, cx: &mut Context<Self>) {
+        self.confirming = None;
+        cx.notify();
+    }
+
+    /// Opens a field for a chat's title, with the title it has.
+    pub(super) fn ask_rename(
+        &mut self,
+        chat: &Listed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has = chat.title.clone().unwrap_or_default();
+        let named = format::chat_name(chat);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(SharedString::from(has))
+                .placeholder(SharedString::from(named))
+        });
+        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.rename(window, cx);
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.confirming = None;
+        self.renaming = Some(Renaming {
+            chat: chat.id.clone(),
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Gives the chat the title that was typed. Nothing typed takes its
+    /// title away, and the chat is named by how it begins again.
+    pub(super) fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming.take() else {
+            return;
+        };
+        let typed = renaming.input.read(cx).value();
+        self.library.send(LibraryIntent::Rename {
+            chat: renaming.chat,
+            title: format::typed_title(&typed).map(Into::into),
+        });
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The person does not want another title after all.
+    pub(super) fn keep_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Says why the chat the person picked was not opened. The list is
+    /// read again: it showed a chat that could not be had.
+    pub(super) fn not_opened(&mut self, why: &NotOpened, cx: &mut Context<Self>) {
+        self.fetching = false;
+        self.chat_note = Some(format::not_opened(why).into());
+        self.library.send(LibraryIntent::Refresh);
+        cx.notify();
+    }
+
+    /// The person has read what the sidebar said about the saved chats.
+    pub(super) fn read_note(&mut self, cx: &mut Context<Self>) {
+        if self.chat_note.take().is_none() {
+            self.library.send(LibraryIntent::NoticeRead);
+        }
+        cx.notify();
     }
 
     /// Asks the person for a folder and tells whoever listens which one
@@ -283,6 +569,16 @@ impl ChatWindow {
     /// it. So a chat with messages in it is only handed to a place it has
     /// not been sent to when the person says so once more.
     pub(super) fn pick(&mut self, provider: &str, cx: &mut Context<Self>) {
+        // A saved chat is on its way here, let through for the model
+        // that answers now. Another model is picked once it is open, and
+        // is then asked about like any other.
+        if self.fetching {
+            return;
+        }
+        // A question about a saved chat named the model that answers. It
+        // is asked again for whatever answers when the chat is picked.
+        self.opening = None;
+        cx.notify();
         self.missed = None;
         let menu = self.menu();
         let Some(line) = menu.line(provider) else {
@@ -339,6 +635,7 @@ impl ChatWindow {
             Standing::Answering | Standing::Blocked(_) => {}
             Standing::Ready => {
                 told();
+                self.handed = Some(line.offer.clone());
                 self.intents.send(Intent::AnswerWith {
                     provider: line.offer.provider.clone(),
                 });
@@ -411,51 +708,56 @@ impl ChatWindow {
     /// two answers. Only its own buttons answer it, as with a question
     /// about a tool call.
     fn leave_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        if let Some(asked) = &self.opening {
+            // A saved chat that was picked: the same question, before the
+            // chat is opened.
+            let said = format::open_question(
+                asked.leaves.model.as_deref(),
+                &asked.leaves.place,
+                &format::chat_name(&asked.chat),
+            );
+            let send = Button::new("open-send")
+                .label("Send the chat there")
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| this.settle_opening(true, cx)));
+            let stay = Button::new("open-stay")
+                .label("Leave it closed")
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| this.settle_opening(false, cx)));
+            return Some(Self::question(said, send, stay, palette));
+        }
         let offer = self.asking.as_ref()?;
-        let stay = format!("Stay with {}", self.answers.model);
-        Some(
-            h_flex()
-                .flex_none()
-                .flex_wrap()
-                .mx(space::S7)
-                .mb(space::S3)
-                .px(space::S4)
-                .py(space::S3)
-                .gap(space::S4)
-                .justify_between()
-                .rounded(size::RADIUS)
-                .bg(palette.surf)
-                .border_1()
-                .border_color(palette.warn)
-                .child(
-                    div()
-                        .min_w_0()
-                        .typeset(Type::UI)
-                        .child(format::leave_question(
-                            &offer.name,
-                            &offer.place,
-                            self.turns.len(),
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap(space::S3)
-                        .child(
-                            Button::new("leave-send")
-                                .label("Send the chat there")
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx))),
-                        )
-                        .child(
-                            Button::new("leave-stay")
-                                .label(stay)
-                                .outline()
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
-                        ),
-                ),
-        )
+        let said = format::leave_question(&offer.name, &offer.place, self.turns.len());
+        let send = Button::new("leave-send")
+            .label("Send the chat there")
+            .small()
+            .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx)));
+        let stay = Button::new("leave-stay")
+            .label(format!("Stay with {}", self.answers.model))
+            .outline()
+            .small()
+            .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx)));
+        Some(Self::question(said, send, stay, palette))
+    }
+
+    /// A question about sending a chat somewhere, with its yes and its no.
+    fn question(said: String, send: Button, stay: Button, palette: Palette) -> Div {
+        h_flex()
+            .flex_none()
+            .flex_wrap()
+            .mx(space::S7)
+            .mb(space::S3)
+            .px(space::S4)
+            .py(space::S3)
+            .gap(space::S4)
+            .justify_between()
+            .rounded(size::RADIUS)
+            .bg(palette.surf)
+            .border_1()
+            .border_color(palette.warn)
+            .child(div().min_w_0().typeset(Type::UI).child(said))
+            .child(h_flex().flex_none().gap(space::S3).child(send).child(stay))
     }
 
     /// The list of models and the effort levels, while it is open.
@@ -510,6 +812,14 @@ impl ChatWindow {
         let change = turns::Change::between(&self.turns, &turns);
         self.turns = turns;
         self.answers = view.answers.clone();
+        // The engine says the model that was picked answers now.
+        if self
+            .handed
+            .as_ref()
+            .is_some_and(|handed| handed.provider == self.answers.provider.as_ref())
+        {
+            self.handed = None;
+        }
         // The answer has finished: the model picked meanwhile takes over.
         if !self.is_working() {
             self.take_over(cx);
@@ -628,7 +938,33 @@ impl ChatWindow {
         })
     }
 
-    fn sidebar(&self, palette: Palette) -> Div {
+    fn sidebar(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        // The open chat as the list has it, once its first turn is saved.
+        let listed = self
+            .open_chat
+            .as_ref()
+            .and_then(|open| self.saved.chats.iter().find(|chat| chat.id == *open));
+        let shown = sidebar::Shown {
+            saved: &self.saved,
+            open: listed,
+            title: listed.map_or_else(|| self.title(), format::chat_name),
+            folder_note: format::folder_note(
+                listed.and_then(|chat| chat.folder.as_deref()),
+                &self.tools,
+                chrome::home().as_deref(),
+            ),
+            turns: self.turns.len(),
+            busy: self.is_working(),
+            confirming: self.confirming.as_ref(),
+            renaming: self
+                .renaming
+                .as_ref()
+                .map(|renaming| (&renaming.chat, &renaming.input)),
+            note: self.chat_note.as_ref(),
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        };
         v_flex()
             .w(size::SIDEBAR)
             .h_full()
@@ -647,28 +983,7 @@ impl ChatWindow {
                     .truncate()
                     .child(self.folder.clone()),
             )
-            .child(
-                v_flex()
-                    .px(space::S4)
-                    .py(space::S3)
-                    .rounded(size::RADIUS)
-                    .bg(palette.surf)
-                    .border_1()
-                    .border_color(palette.line)
-                    .child(
-                        div()
-                            .typeset(Type::UI_STRONG)
-                            .truncate()
-                            .child(self.title()),
-                    )
-                    .child(
-                        div()
-                            .typeset(Type::META)
-                            .text_color(palette.mute)
-                            .child(format::turn_count(self.turns.len())),
-                    ),
-            )
-            .child(div().flex_1().min_h_0())
+            .child(sidebar::panel(&shown, palette, cx))
             .children(self.account.clone().map(|panel| {
                 div()
                     .flex_none()
@@ -932,7 +1247,7 @@ impl Render for ChatWindow {
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(self.sidebar(palette))
+                    .child(self.sidebar(palette, cx))
                     .child(
                         v_flex()
                             .flex_1()

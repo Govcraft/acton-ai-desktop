@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends. The window does not list or reopen saved chats yet. Recorded runs and test cases come next.
+**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: open one to go on with it, start a new one, give one a title, delete one. Recorded runs and test cases come next.
 
 ![Four turns in the chat window: each has a numbered header, the question, the answer and a receipt line. The last turn was stopped and says so.](docs/screenshots/turns.png)
 
@@ -89,7 +89,16 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 - A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`.
 - `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone.
 
-The window does not list saved chats yet, so there is no way in it to open or delete one. That is the next step.
+The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.
+
+- **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved. While an answer is arriving the button waits, so no answer is cut off.
+- **New chat** starts one with nothing in it. It is saved with its first turn.
+- **Rename** gives a chat a title. One that is longer than the store takes, 512 bytes, is refused and the sidebar says so. Saving an empty title takes the title away, and the chat is named by how it begins again.
+- **Delete** asks first, and a deleted chat cannot be brought back. A chat that is open in any window of the app is not deleted.
+- A chat that another window of the app has open is not opened in a second one: the sidebar says so and nothing changes.
+- **A saved chat is not sent anywhere new without a question.** The model that answers gets the whole chat with your next message. The app keeps no record yet of where a saved chat has been sent, so when the model that answers is not on this machine it asks first, in the same words as the model list, each time you open a saved chat. "Leave it closed" changes nothing. With a model on this machine there is no question.
+- Opening a chat does not move the window to the chat's folder. The tools work in the folder the window shows, whichever chat is open. When the chat was started in another folder, its card says so: "Started in ledger. Tools work in acton-ai."
+- A saved chat comes back as its questions and answers. The tool calls and the receipt of a turn are not saved yet, so a reopened chat does not show them.
 
 To try the screens without an account, run the engine's stand-in for OpenAI, which lives on your machine and approves every sign-in as an account it makes up:
 

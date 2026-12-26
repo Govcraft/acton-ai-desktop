@@ -31,7 +31,9 @@ mod store;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{CompactionRecord, InitMemoryStore, LoadConversationHistory, MemoryStore};
+use acton_ai::memory::{
+    CompactionRecord, InitMemoryStore, LoadConversation, LoadConversationHistory, MemoryStore,
+};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::ConversationId;
@@ -180,6 +182,30 @@ impl OpenChat {
     }
 }
 
+/// A saved chat, taken to go on with.
+#[derive(Clone, Debug)]
+pub struct Reopened {
+    /// The chat, open in this app from here on.
+    pub chat: OpenChat,
+    /// Everything that was said in it, for showing. The engine's own
+    /// summaries are among the messages, as the store keeps them.
+    pub said: Vec<Message>,
+    /// The engine's history of it, to go on from: each summary stands
+    /// for the messages it covers.
+    pub history: Vec<Message>,
+}
+
+/// Why a saved chat was not opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotOpened {
+    /// A window has it open: another one of the app on the same chats.
+    Elsewhere,
+    /// The store has nothing of it any more. Another window deleted it.
+    Gone,
+    /// It could not be read, and why.
+    Unread(String),
+}
+
 /// An engine's way to the saved chats: it takes a chat to write to, and
 /// reads a saved one to go on with.
 #[derive(Clone, Debug)]
@@ -225,6 +251,72 @@ impl Shelf {
             shelf: self.clone(),
             _hold: hold,
         }
+    }
+
+    /// Takes a saved chat to go on with. From here on this app is the
+    /// only place the chat is written from, until the last copy of the
+    /// [`OpenChat`] is let go.
+    ///
+    /// The chat is claimed first and read second, so what is read is what
+    /// the chat holds: nobody else can add to it meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Says why not: a window has it open, it has been deleted since it
+    /// was listed, or the store cannot read it. The claim is let go then.
+    pub async fn open(&self, listed: &Listed) -> Result<Reopened, NotOpened> {
+        let hold = match self.locks.claim(&listed.id).await {
+            Claim::Held(hold) => Some(Arc::new(hold)),
+            Claim::Open => return Err(NotOpened::Elsewhere),
+            Claim::Unprotected(why) => {
+                tracing::warn!(%why, chat = %listed.id, "a chat could not be locked");
+                None
+            }
+        };
+        let said = self
+            .said(&listed.conversation)
+            .await
+            .map_err(NotOpened::Unread)?;
+        if said.is_empty() {
+            // A chat is saved with its first turn, so a chat with nothing
+            // in it is one that was deleted after this window listed it.
+            return Err(NotOpened::Gone);
+        }
+        let history = self
+            .saved(&listed.conversation)
+            .await
+            .map_err(NotOpened::Unread)?;
+        Ok(Reopened {
+            chat: OpenChat {
+                id: listed.id.clone(),
+                folder: listed.folder.clone(),
+                shelf: self.clone(),
+                _hold: hold,
+            },
+            said,
+            history,
+        })
+    }
+
+    /// Everything that was said in a saved chat, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Says why when there is no store, it does not answer in time, or it
+    /// cannot read the chat.
+    pub async fn said(&self, conversation: &ConversationId) -> Result<Vec<Message>, String> {
+        let (_, store) = self.found().await?;
+        store
+            .ask_with_timeout(
+                LoadConversation {
+                    conversation_id: conversation.clone(),
+                },
+                STORE_WAIT,
+            )
+            .await
+            .map_err(|error| format!("the saved chats did not answer: {error}"))?
+            .result
+            .map_err(|error| error.to_string())
     }
 
     /// A saved chat as it was left, to go on with: the engine's history of
