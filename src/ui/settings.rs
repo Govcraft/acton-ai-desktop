@@ -30,8 +30,16 @@ pub(super) struct Shown<'a> {
     /// The time on the person's clock, in seconds since 1970.
     pub(super) now: u64,
     /// What the chat behind the pane is doing, while an answer arrives
-    /// there. A question that waits for the person is one of those.
-    pub(super) chat: Option<String>,
+    /// there.
+    pub(super) chat: Option<Behind>,
+}
+
+/// The chat behind the pane, while an answer arrives there.
+pub(super) struct Behind {
+    /// What it is doing and for how long.
+    pub(super) doing: String,
+    /// Whether it waits for the person's yes or no to a tool call.
+    pub(super) asks: bool,
 }
 
 /// The setup file the engine was started from, as the head names it.
@@ -150,13 +158,63 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
                 .text_color(palette.mute)
                 .child(revision_line(view.listing, view.revision)),
         )
-        // The chat goes on behind the pane, and may be waiting for the
-        // person.
-        .children(shown.chat.as_ref().map(|doing| {
+        // The chat goes on behind the pane. A question that waits for
+        // the person stands above the pane instead, where it is seen.
+        .children(shown.chat.as_ref().filter(|chat| !chat.asks).map(|chat| {
             div()
                 .typeset(Type::META)
-                .child(SharedString::from(format!("In the chat: {doing}")))
+                .child(SharedString::from(format!("In the chat: {}", chat.doing)))
         }))
+}
+
+/// What the pane says while the model waits for the person's yes or no.
+pub const WAITS: &str = "The model asks whether a tool may run. Nothing goes on until you answer.";
+
+/// The chat's question, above the pane wherever the pane is scrolled to.
+/// All of it leads back to the chat, where the question is answered.
+fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
+    h_flex()
+        .id("settings-chat-waits")
+        .flex_none()
+        .mx(space::S7)
+        .mt(space::S5)
+        .px(space::S4)
+        .py(space::S3)
+        .gap(space::S4)
+        .justify_between()
+        .rounded(size::RADIUS)
+        .bg(palette.surf)
+        .border_1()
+        .border_color(palette.warn)
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.leave_settings(window, cx);
+        }))
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(space::S1)
+                .child(
+                    div()
+                        .typeset(Type::LABEL)
+                        .text_color(palette.warn)
+                        .child("THE CHAT WAITS ON YOU"),
+                )
+                .child(div().typeset(Type::UI).child(WAITS))
+                .child(note(chat.doing.clone(), palette)),
+        )
+        .child(
+            div().flex_none().child(
+                Button::new("settings-answer")
+                    .label("Answer in the chat")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.leave_settings(window, cx);
+                    })),
+            ),
+        )
+        .into_any_element()
 }
 
 fn entry(entry: &Entry, palette: Palette) -> Div {
@@ -242,9 +300,20 @@ fn record(shown: &Shown<'_>, palette: Palette) -> Div {
 
 /// The pane, as it stands in the place of the chat while it is open.
 pub(super) fn pane(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
+    let asked = shown.chat.as_ref().filter(|chat| chat.asks);
+    v_flex()
+        .track_focus(shown.focus)
+        .flex_1()
+        .min_h_0()
+        .children(asked.map(|chat| waiting(chat, palette, cx)))
+        .child(list(shown, palette, cx))
+        .into_any_element()
+}
+
+/// Everything in the pane that scrolls.
+fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
     div()
         .id("settings-pane")
-        .track_focus(shown.focus)
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()

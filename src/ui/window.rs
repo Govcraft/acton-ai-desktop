@@ -1135,7 +1135,12 @@ impl ChatWindow {
         let shown = settings::Shown {
             view: &self.settings,
             focus: &self.settings_focus,
-            chat: self.turns.last().and_then(Turn::progress),
+            chat: self.turns.last().and_then(|turn| {
+                Some(settings::Behind {
+                    doing: turn.progress()?,
+                    asks: turn.asks(),
+                })
+            }),
             home: home.as_deref(),
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)

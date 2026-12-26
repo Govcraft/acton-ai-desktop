@@ -76,7 +76,7 @@ The app remembers the model and the effort for its next start.
 
 ### See the settings
 
-**Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing, so a question that waits for you is not missed.
+**Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
 
 - The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
 - **What the engine holds** lists every key the engine was started with, by name, written the way a setup file writes it. The list is the engine's own, not a second reading of the file. A key or token is never shown: the engine says only that one is set.
