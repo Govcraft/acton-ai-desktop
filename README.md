@@ -4,6 +4,8 @@ A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust age
 
 **Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: open one to go on with it, start a new one, give one a title, delete one. Recorded runs and test cases come next.
 
+The aim is that what works in `acton-ai chat` works here too. [The command and the app, feature by feature](docs/cli-and-desktop.md) says how far that is, and how to try each feature in both.
+
 ![Four turns in the chat window: each has a numbered header, the question, the answer and a receipt line. The last turn was stopped and says so.](docs/screenshots/turns.png)
 
 ## Run it
