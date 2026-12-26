@@ -155,10 +155,11 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// window always tells the model the date and always counts what is used.
 ///
 /// Everything else is left out on purpose. The `acton-ai` command's own
-/// settings, `[cli]`, are the command's. Three of them are read on their
+/// settings, `[cli]`, are the command's. Four of them are read on their
 /// own: what the window does about a change ([`Changes::in_setup`]), whether
-/// `AGENTS.md` files are used ([`agents_md`]), and whether a chat has
-/// project memory ([`memory`]). Saved sessions, audit
+/// `AGENTS.md` files are used ([`agents_md`]), whether a chat has project
+/// memory ([`memory`]), and the person's own instructions
+/// ([`own_instructions`]). Saved sessions, audit
 /// records and telemetry belong to the `acton-ai` command's own folders,
 /// which the app does not write to.
 #[must_use]
@@ -217,6 +218,20 @@ pub fn memory(whole: &ActonAIConfig) -> bool {
         .as_ref()
         .and_then(|cli| cli.memory)
         .unwrap_or(true)
+}
+
+/// The person's own instructions for the model, which the `acton-ai`
+/// command gives it in place of its usual ones. `None` for a setup that
+/// has none, or only blanks.
+#[must_use]
+pub fn own_instructions(whole: &ActonAIConfig) -> Option<Arc<str>> {
+    whole
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.default_system_prompt.as_deref())
+        .map(str::trim)
+        .filter(|said| !said.is_empty())
+        .map(Arc::from)
 }
 
 /// The `acton-ai` command's own configuration on this machine, for where
@@ -416,6 +431,8 @@ pub struct Setup {
     /// Whether it lets a chat have project memory. It does unless it says
     /// `memory = false`.
     pub memory: bool,
+    /// The person's own instructions for the model.
+    pub own_instructions: Option<Arc<str>>,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
 }
@@ -527,6 +544,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
     let changes = Changes::in_setup(&whole);
     let agents_md = agents_md(&whole);
     let memory = memory(&whole);
+    let own_instructions = own_instructions(&whole);
     let config = chat_only(whole);
     if config.is_empty() {
         return Err(unusable("it names no provider".to_owned()));
@@ -544,6 +562,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
         changes,
         agents_md,
         memory,
+        own_instructions,
         unread,
     })
 }
@@ -699,6 +718,21 @@ approval = "auto"
         );
         assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn instructions_of_only_blanks_are_none() -> Result<(), Box<dyn std::error::Error>> {
+        let said = |line: &str| {
+            acton_ai::config::from_str(&format!("[cli]\n{line}\n"))
+                .map(|whole| own_instructions(&whole))
+        };
+        assert_eq!(said("")?, None);
+        assert_eq!(said("default_system_prompt = \"  \\n\"")?, None);
+        assert_eq!(
+            said("default_system_prompt = \" Be brief.\\n\"")?.as_deref(),
+            Some("Be brief.")
+        );
         Ok(())
     }
 

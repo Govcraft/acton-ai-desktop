@@ -273,6 +273,10 @@ A model with tools has the engine's settings tool (`acton_ai::config::tool`). Re
 
 A setup that lists the tools that may run is left as it is. The engine does not offer the settings tool to a model whose setup lists others and not this one.
 
+### The person's own instructions
+
+`default_system_prompt` of the setup file takes the place of the app's opening words, and what is true of the window whatever anybody writes stays after it (`engine::system_prompt`): how answers are shown, the tools' folder, the skills. It comes from a file of the person's own, since a setup file that came with the folder is not read, so nobody is asked. A project's `AGENTS.md` and the facts stand after it.
+
 ### A project's AGENTS.md
 
 Such a file comes with the folder, and its text goes in front of every question, so the person is asked before it counts. The engine's library finds and reads the files (`acton_ai::instructions`) and keeps what the person answered (`acton_ai::agreements`, an actor, on a file of the app's own). The app adds one actor, `instructions`, which joins the two and says what is in force. `instructions::state` is its pure part.

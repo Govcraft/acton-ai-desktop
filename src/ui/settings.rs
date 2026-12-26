@@ -63,6 +63,8 @@ pub(super) struct Shown<'a> {
     pub(super) memory: &'a MemoryView,
     /// Where the person goes through it, where there is any to go through.
     pub(super) facts: Option<&'a Entity<FactsPanel>>,
+    /// The person's own instructions, as the model has them.
+    pub(super) own_instructions: Option<&'a str>,
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
     pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
@@ -1000,6 +1002,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 .child(held(shown, palette, cx))
                 .child(servers(shown.tools, palette))
                 .child(skills(shown.tools, shown.home, palette))
+                .children(guidance::own(shown.own_instructions, palette))
                 .child(guidance::list(shown.files, shown.home, palette, cx))
                 .child(
                     remembered::section(shown.memory, shown.tools, shown.home, palette)

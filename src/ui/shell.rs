@@ -384,6 +384,7 @@ impl Shell {
                             answers: engine.instruction_intents(),
                             memory: engine.memory(),
                             facts: engine.facts(),
+                            own_instructions: engine.own_instructions(),
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,

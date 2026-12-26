@@ -149,6 +149,8 @@ pub struct Behind {
     pub memory: MemoryView,
     /// The window's ends of the project's facts, where it has any.
     pub facts: Option<FactsBridge>,
+    /// What the person's setup has the model told with every message.
+    pub own_instructions: Option<Arc<str>>,
 }
 
 /// The saved chats, as a chat window is given them.
@@ -212,6 +214,8 @@ pub struct ChatWindow {
     memory: MemoryView,
     /// Where the person goes through what is remembered.
     facts: Option<Entity<FactsPanel>>,
+    /// The person's own instructions, as the model has them.
+    own_instructions: Option<Arc<str>>,
     /// The file the window asks about, and since when. A question that has
     /// only just appeared takes no answer yet.
     file_asked: Option<(FileShown, Instant)>,
@@ -355,6 +359,7 @@ impl ChatWindow {
             answers: file_answers,
             memory,
             facts,
+            own_instructions,
         } = behind;
         let settings_focus = cx.focus_handle();
         let facts = facts
@@ -526,6 +531,7 @@ impl ChatWindow {
             file_answers,
             memory,
             facts,
+            own_instructions,
             file_asked: None,
             editing: None,
             choosing: None,
@@ -1809,6 +1815,7 @@ impl ChatWindow {
             files: &self.files,
             memory: &self.memory,
             facts: self.facts.as_ref(),
+            own_instructions: self.own_instructions.as_deref(),
             editing: self
                 .editing
                 .as_ref()
