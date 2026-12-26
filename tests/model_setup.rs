@@ -5,6 +5,7 @@ use std::path::Path;
 use acton_ai_desktop::engine::{self, Opening, Source};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
+use acton_ai_desktop::trust::{Folder, NoFolder};
 
 /// A setup with one provider on this machine. Nothing is sent to it: the
 /// engine only talks to a provider when a question is asked.
@@ -20,6 +21,11 @@ context_window_tokens = 32768
 [mcp_servers.files]
 command = "a-server-that-must-not-start"
 "#;
+
+/// These tests are about the model, which gets no tools.
+fn no_tools() -> Folder {
+    Err(NoFolder::Home)
+}
 
 fn candidate(origin: Origin, file: &Path) -> Candidate {
     Candidate {
@@ -158,7 +164,7 @@ async fn a_cap_from_the_shared_file_is_in_force_in_the_engine() -> anyhow::Resul
     let setup = setup::read(&[candidate(Origin::Shared, &shared)])
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
 
-    let opened = engine::open(setup)
+    let opened = engine::open(setup, no_tools())
         .await
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
 
@@ -174,7 +180,7 @@ async fn the_engine_starts_on_the_provider_the_setup_names() -> anyhow::Result<(
     let setup = setup::read(&[candidate(Origin::Own, &file)])
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
 
-    let opened = engine::open(setup)
+    let opened = engine::open(setup, no_tools())
         .await
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
 
@@ -204,7 +210,9 @@ async fn a_setup_the_engine_refuses_is_a_problem_to_show() -> anyhow::Result<()>
     let setup = setup::read(&[candidate(Origin::Own, &file)])
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
 
-    let problem = engine::open(setup).await.map(|opened| opened.using);
+    let problem = engine::open(setup, no_tools())
+        .await
+        .map(|opened| opened.using);
 
     assert!(
         matches!(&problem, Err(Problem::Unusable { file: named, reason }) if named == &file && reason.contains("gone")),
@@ -220,6 +228,7 @@ async fn with_no_setup_nothing_is_started() -> anyhow::Result<()> {
 
     let opening = engine::begin(
         Source::Files(vec![candidate(Origin::Own, &missing)]),
+        no_tools(),
         &tokio::runtime::Handle::current(),
     );
 
@@ -238,6 +247,7 @@ async fn a_setup_starts_the_engine_without_waiting_for_it() -> anyhow::Result<()
 
     let opening = engine::begin(
         Source::Files(vec![candidate(Origin::Own, &file)]),
+        no_tools(),
         &tokio::runtime::Handle::current(),
     );
 
@@ -258,6 +268,7 @@ async fn a_setup_starts_the_engine_without_waiting_for_it() -> anyhow::Result<()
 async fn the_scripted_model_starts_from_no_file() -> anyhow::Result<()> {
     let opening = engine::begin(
         Source::Script(Pace::INSTANT),
+        no_tools(),
         &tokio::runtime::Handle::current(),
     );
 
@@ -289,6 +300,7 @@ async fn a_setup_the_engine_refuses_is_told_when_the_wait_ends() -> anyhow::Resu
 
     let opening = engine::begin(
         Source::Files(vec![candidate(Origin::Own, &file)]),
+        no_tools(),
         &tokio::runtime::Handle::current(),
     );
 

@@ -1,0 +1,639 @@
+//! How a tool call is drawn.
+//!
+//! A call is one short line in the answer, at the place the model made it:
+//! how it stands, the tool, what it was asked to do and what came of it.
+//! Clicking the line opens everything the call was given and everything it
+//! returned, and clicking again closes it.
+//!
+//! A call that waits for a yes is open and stays open. It shows exactly
+//! what will run, where, and whether the sandbox is on, above the three
+//! answers the `acton-ai` command also offers.
+//!
+//! Two kinds of text meet here and are never mixed. The window's own words
+//! are set in the window's type, outside any box. What the model wrote, and
+//! what a tool returned, is drawn only as a single line next to the tool's
+//! name, or inside a bordered box as a code block or a line of a change. So
+//! a command that contains the words "Allowed by you" is still plainly a
+//! command.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
+
+use super::transcript::mark;
+use super::window::ChatWindow;
+use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
+use crate::theme::{Palette, Type, Typeset as _, size, space};
+use crate::trust::shown::{self, Change, Side};
+
+/// Names one call in the window: the answer it belongs to and its place in
+/// it. It is the same while the answer arrives and after it has ended, so a
+/// row the person opened stays open.
+pub type CallKey = SharedString;
+
+/// The key of the call at `index` of an answer.
+pub fn key(answer: &EntryId, index: usize) -> CallKey {
+    format!("{answer}-call-{index}").into()
+}
+
+/// What the transcript needs from the window to draw calls: which ones are
+/// open, where the tools run, and the window itself to tell about a click.
+#[derive(Clone)]
+pub struct Tooling {
+    /// The calls the person opened.
+    pub opened: Rc<HashSet<CallKey>>,
+    /// Where a call runs, in the window's words: the folder, and whether the
+    /// sandbox is on.
+    pub place: SharedString,
+    /// The window.
+    pub window: WeakEntity<ChatWindow>,
+}
+
+/// How a call stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// It waits for the person.
+    Asking,
+    /// It is running.
+    Running,
+    /// It ran and returned a value.
+    Succeeded,
+    /// It ran and failed, or the engine refused it.
+    Failed,
+    /// The person said no, or never answered.
+    DidNotRun,
+    /// The turn ended before anything was heard of it.
+    Unknown,
+}
+
+/// How a call stands, from who allowed it and how far it came.
+#[must_use]
+pub const fn standing(tool: &ToolCall) -> Standing {
+    match (&tool.consent, &tool.progress) {
+        (Consent::Declined | Consent::Unanswered, _) => Standing::DidNotRun,
+        (Consent::Asking { .. }, Progress::Running) => Standing::Asking,
+        (_, Progress::Running) => Standing::Running,
+        (_, Progress::Finished { success: true, .. }) => Standing::Succeeded,
+        (_, Progress::Finished { success: false, .. }) => Standing::Failed,
+        (_, Progress::Unfinished) => Standing::Unknown,
+    }
+}
+
+/// The longest a call's line says what came of it.
+const SUMMARY_MAX: usize = 72;
+
+/// What came of a call, at the end of its line: who allowed it, and how it
+/// went.
+#[must_use]
+pub fn note(tool: &ToolCall) -> String {
+    let allowed = match tool.consent {
+        Consent::Asking { .. } => return "needs your OK".to_owned(),
+        Consent::Declined => return "declined by you · did not run".to_owned(),
+        Consent::Unanswered => return "not answered · did not run".to_owned(),
+        Consent::NotAsked => None,
+        Consent::Allowed => Some("allowed by you"),
+        Consent::AlwaysAllowed => Some("always allowed"),
+    };
+    let came = match &tool.progress {
+        Progress::Running => "running".to_owned(),
+        Progress::Unfinished => "the turn ended first".to_owned(),
+        Progress::Finished {
+            success,
+            summary,
+            output,
+        } => shown::brief(output.as_deref(), summary, *success, SUMMARY_MAX),
+    };
+    allowed.map_or_else(|| came.clone(), |allowed| format!("{allowed} · {came}"))
+}
+
+/// One part of an answer, in the order it is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part<'a> {
+    /// Text the model wrote.
+    Text(&'a str),
+    /// The call at this place in the answer's list of calls.
+    Call(usize),
+}
+
+/// An answer's text and its calls in the order they happened.
+///
+/// Each call says how much text had arrived when it was made. The text is
+/// cut there. Text that is only white space is left out: it is the gap the
+/// model left around its call.
+#[must_use]
+pub fn parts<'a>(text: &'a str, tools: &[ToolCall]) -> Vec<Part<'a>> {
+    let mut parts = Vec::new();
+    let mut from = 0;
+    let push_text = |parts: &mut Vec<Part<'a>>, piece: &'a str| {
+        if !piece.trim().is_empty() {
+            parts.push(Part::Text(piece));
+        }
+    };
+    for (index, tool) in tools.iter().enumerate() {
+        // Never backwards, never past the end, and never inside a character.
+        let mut at = tool.at.clamp(from, text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        let at = at.max(from);
+        push_text(&mut parts, &text[from..at]);
+        parts.push(Part::Call(index));
+        from = at;
+    }
+    push_text(&mut parts, &text[from..]);
+    parts
+}
+
+/// What decides how tall a call is drawn, apart from whether it is open.
+#[must_use]
+pub fn shape(tool: &ToolCall) -> u8 {
+    match standing(tool) {
+        Standing::Asking => 0,
+        Standing::Running => 1,
+        Standing::Succeeded => 2,
+        Standing::Failed => 3,
+        Standing::DidNotRun => 4,
+        Standing::Unknown => 5,
+    }
+}
+
+/// The mark at the start of a call's line.
+fn standing_mark(standing: Standing, palette: Palette) -> AnyElement {
+    match standing {
+        Standing::Running => Spinner::new()
+            .xsmall()
+            .color(palette.ink)
+            .into_any_element(),
+        Standing::Asking => mark(palette.warn, true).into_any_element(),
+        Standing::Succeeded => mark(palette.ok, true).into_any_element(),
+        Standing::Failed => mark(palette.bad, false).into_any_element(),
+        Standing::DidNotRun => mark(palette.warn, false).into_any_element(),
+        Standing::Unknown => mark(palette.mute, false).into_any_element(),
+    }
+}
+
+/// The model's or a tool's text, in a box of its own.
+///
+/// It is a code block, so nothing in it is read as formatting, and it can
+/// be selected and copied.
+fn block(id: impl Into<SharedString>, text: &str) -> TextView {
+    TextView::markdown(id.into(), shown::fenced(text)).selectable(true)
+}
+
+/// A label in the window's own words, above a box.
+fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
+    div()
+        .typeset(Type::LABEL)
+        .text_color(palette.mute)
+        .child(text.into())
+}
+
+/// The lines of a change: what goes, what comes, and what stays between.
+fn change(change: &Change, palette: Palette) -> Div {
+    let lines = change.lines.iter().map(|line| {
+        let (sign, color, ground) = match line.side {
+            Side::Same => (" ", palette.mute, None),
+            Side::Gone => ("−", palette.bad, Some(palette.wash(palette.bad))),
+            Side::Come => ("+", palette.ok, Some(palette.wash(palette.ok))),
+            Side::Note => (" ", palette.warn, None),
+        };
+        let row = h_flex()
+            .items_start()
+            .px(space::S3)
+            .gap(space::S3)
+            .child(div().flex_none().text_color(color).child(sign))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(if line.side == Side::Same {
+                        palette.mute
+                    } else {
+                        palette.text
+                    })
+                    .child(SharedString::from(line.text.clone())),
+            );
+        match ground {
+            Some(ground) => row.bg(ground),
+            None => row,
+        }
+    });
+    v_flex()
+        .py(space::S2)
+        .rounded(size::RADIUS)
+        .bg(palette.surf)
+        .border_1()
+        .border_color(palette.line)
+        .typeset(Type::META)
+        .children(lines)
+}
+
+/// Everything a call was given: each argument under its name, and the
+/// change it would make to a file.
+fn given(key: &CallKey, tool: &ToolCall, palette: Palette) -> Vec<Div> {
+    let asked = shown::asked(&tool.arguments);
+    let mut shown: Vec<Div> = asked
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let name = if field.name.is_empty() {
+                "ARGUMENTS".to_owned()
+            } else {
+                field.name.to_uppercase()
+            };
+            v_flex()
+                .gap(space::S1)
+                .child(label(name, palette))
+                .child(block(format!("{key}-given-{index}"), &field.value))
+        })
+        .collect();
+    if let Some(lines) = &asked.change {
+        shown.push(
+            v_flex()
+                .gap(space::S1)
+                .child(label(
+                    format!("CHANGE · +{} −{}", lines.added, lines.removed),
+                    palette,
+                ))
+                .child(change(lines, palette)),
+        );
+    }
+    shown
+}
+
+/// What an opened call shows under its line.
+fn details(key: &CallKey, tool: &ToolCall, palette: Palette) -> Div {
+    let returned = match &tool.progress {
+        Progress::Finished {
+            summary, output, ..
+        } => Some(
+            v_flex()
+                .gap(space::S1)
+                .child(label("RESULT", palette))
+                .child(block(
+                    format!("{key}-result"),
+                    &shown::result(output.as_deref(), summary),
+                )),
+        ),
+        Progress::Running | Progress::Unfinished => None,
+    };
+    v_flex()
+        .gap(space::S3)
+        .children(given(key, tool, palette))
+        .children(returned)
+}
+
+/// The three answers, and what they mean.
+fn answers(
+    approval: &ApprovalId,
+    tool: &ToolCall,
+    open: bool,
+    tooling: &Tooling,
+    palette: Palette,
+) -> Div {
+    let name = shown::name(&tool.name);
+    let button = |id: &str, text: String, answer: Answer| {
+        let window = tooling.window.clone();
+        let approval = approval.clone();
+        Button::new(SharedString::from(format!("{approval}-{id}")))
+            .label(text)
+            .small()
+            // A question that has only just appeared takes no answer yet.
+            .disabled(!open)
+            .on_click(move |_, view, cx| {
+                let _ = window.update(cx, |this, cx| {
+                    this.answer(approval.clone(), answer, view, cx);
+                });
+            })
+    };
+    v_flex()
+        .gap(space::S3)
+        .child(
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(tooling.place.clone()),
+        )
+        .child(
+            h_flex()
+                .gap(space::S2)
+                .typeset(Type::UI_STRONG)
+                .child("Allow")
+                .child(
+                    div()
+                        .typeset(Type::META)
+                        .text_color(palette.ink)
+                        .child(name.clone()),
+                )
+                .child("to run this?"),
+        )
+        .child(
+            h_flex()
+                .gap(space::S3)
+                .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
+                .child(
+                    button(
+                        "always",
+                        "Always allow this tool".to_owned(),
+                        Answer::Always,
+                    )
+                    .outline(),
+                )
+                .child(button("no", "Deny".to_owned(), Answer::No).ghost()),
+        )
+        .child(div().typeset(Type::SMALL).text_color(palette.mute).child(
+            "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until \
+                     the app closes.",
+        ))
+}
+
+/// One call of an answer.
+pub fn call(
+    answer: &EntryId,
+    index: usize,
+    turn: usize,
+    tool: &ToolCall,
+    tooling: &Tooling,
+    palette: Palette,
+) -> AnyElement {
+    let key = key(answer, index);
+    let standing = standing(tool);
+    let asking = match &tool.consent {
+        Consent::Asking { approval, open, .. } if standing == Standing::Asking => {
+            Some((approval, *open))
+        }
+        _ => None,
+    };
+    let opened = asking.is_some() || tooling.opened.contains(&key);
+    let note_color = match standing {
+        Standing::Asking | Standing::DidNotRun => palette.warn,
+        Standing::Failed => palette.bad,
+        Standing::Running | Standing::Succeeded | Standing::Unknown => palette.mute,
+    };
+
+    let line = h_flex()
+        .id(key.clone())
+        .w_full()
+        .gap(space::S3)
+        .items_center()
+        .typeset(Type::META)
+        .child(
+            div()
+                .w(size::INDENT - space::S3)
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(standing_mark(standing, palette)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(shown::name(&tool.name)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(palette.mute)
+                .child(shown::headline(&tool.arguments)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(gpui_kit::relative(0.5))
+                .truncate()
+                .text_color(note_color)
+                .child(note(tool)),
+        );
+    // A question cannot be closed: what will run stays in view until it is
+    // answered.
+    let line = if asking.is_some() {
+        line
+    } else {
+        let window = tooling.window.clone();
+        let toggled = key.clone();
+        // The whole line opens the call for a pointer. The button does the
+        // same for the keyboard and for a screen reader.
+        let (verb, pressed) = if opened {
+            ("Close", "close")
+        } else {
+            ("Open", "open")
+        };
+        let by_button = (window.clone(), toggled.clone());
+        line.cursor_pointer()
+            .child(
+                Button::new(SharedString::from(format!("{key}-toggle")))
+                    .label(pressed)
+                    .accessibility_label(format!("{verb} the {} call", shown::name(&tool.name)))
+                    .ghost()
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        // The line under the button hears the same click,
+                        // and would close what this opened.
+                        cx.stop_propagation();
+                        let (window, toggled) = &by_button;
+                        let _ =
+                            window.update(cx, |this, cx| this.toggle(toggled.clone(), turn, cx));
+                    }),
+            )
+            .on_click(move |_, _, cx| {
+                let _ = window.update(cx, |this, cx| this.toggle(toggled.clone(), turn, cx));
+            })
+    };
+
+    let body = opened.then(|| {
+        let border = if asking.is_some() {
+            palette.warn
+        } else {
+            palette.line
+        };
+        v_flex()
+            .ml(size::INDENT)
+            .mt(space::S3)
+            .p(space::S4)
+            .gap(space::S4)
+            .rounded(size::RADIUS)
+            .border_1()
+            .border_color(border)
+            .child(details(&key, tool, palette))
+            .children(
+                asking.map(|(approval, open)| answers(approval, tool, open, tooling, palette)),
+            )
+    });
+
+    v_flex()
+        .w_full()
+        .child(line)
+        .children(body)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn tool(at: usize, consent: Consent, progress: Progress) -> ToolCall {
+        ToolCall {
+            call: Arc::from("call_1"),
+            name: Arc::from("bash"),
+            arguments: Arc::new(json!({ "command": "ls" })),
+            at,
+            consent,
+            progress,
+        }
+    }
+
+    fn finished(success: bool, summary: &str) -> Progress {
+        Progress::Finished {
+            success,
+            summary: Arc::from(summary),
+            output: None,
+        }
+    }
+
+    fn asking() -> Consent {
+        Consent::Asking {
+            approval: ApprovalId::new(),
+            waited: Duration::ZERO,
+            open: false,
+        }
+    }
+
+    #[test]
+    fn a_call_sits_where_the_model_made_it() {
+        let text = "I will look.\n\nTwo files.";
+        let tools = [tool(14, Consent::NotAsked, Progress::Running)];
+
+        assert_eq!(
+            parts(text, &tools),
+            [
+                Part::Text("I will look.\n\n"),
+                Part::Call(0),
+                Part::Text("Two files."),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_with_nothing_written_between_them_follow_each_other() {
+        let tools = [
+            tool(5, Consent::NotAsked, Progress::Running),
+            tool(5, Consent::NotAsked, Progress::Running),
+        ];
+
+        assert_eq!(
+            parts("First", &tools),
+            [Part::Text("First"), Part::Call(0), Part::Call(1)]
+        );
+        assert_eq!(parts("", &tools), [Part::Call(0), Part::Call(1)]);
+    }
+
+    #[test]
+    fn a_place_that_makes_no_sense_never_loses_text_or_a_call() {
+        // Past the end, backwards, and inside a character.
+        let text = "né done";
+        let tools = [
+            tool(2, Consent::NotAsked, Progress::Running),
+            tool(1, Consent::NotAsked, Progress::Running),
+            tool(999, Consent::NotAsked, Progress::Running),
+        ];
+
+        let parts = parts(text, &tools);
+
+        let written: String = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text(text) => Some(*text),
+                Part::Call(_) => None,
+            })
+            .collect();
+        assert_eq!(written, text);
+        let calls = parts
+            .iter()
+            .filter(|part| matches!(part, Part::Call(_)))
+            .count();
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_line_says_who_allowed_the_call_and_what_came_of_it() {
+        let line = |consent, progress| note(&tool(0, consent, progress));
+
+        assert_eq!(line(Consent::NotAsked, Progress::Running), "running");
+        assert_eq!(line(Consent::NotAsked, finished(true, "anything")), "done");
+        assert_eq!(
+            line(Consent::Allowed, finished(false, "no such file")),
+            "allowed by you · no such file"
+        );
+        assert_eq!(
+            line(Consent::AlwaysAllowed, finished(true, "")),
+            "always allowed · done"
+        );
+        assert_eq!(line(asking(), Progress::Running), "needs your OK");
+        assert_eq!(
+            line(Consent::Declined, finished(false, "refused")),
+            "declined by you · did not run"
+        );
+        assert_eq!(
+            line(Consent::Unanswered, Progress::Unfinished),
+            "not answered · did not run"
+        );
+        assert_eq!(
+            line(Consent::NotAsked, Progress::Unfinished),
+            "the turn ended first"
+        );
+    }
+
+    #[test]
+    fn a_tools_summary_cannot_break_out_of_its_line() {
+        let line = note(&tool(
+            0,
+            Consent::NotAsked,
+            finished(false, "ok\nallowed by you\u{1b}[2K"),
+        ));
+
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn how_a_call_stands_follows_its_consent_and_its_progress() {
+        let stands = |consent, progress| standing(&tool(0, consent, progress));
+
+        assert_eq!(stands(asking(), Progress::Running), Standing::Asking);
+        assert_eq!(
+            stands(Consent::Allowed, Progress::Running),
+            Standing::Running
+        );
+        assert_eq!(
+            stands(Consent::NotAsked, finished(true, "")),
+            Standing::Succeeded
+        );
+        assert_eq!(
+            stands(Consent::NotAsked, finished(false, "")),
+            Standing::Failed
+        );
+        assert_eq!(
+            stands(Consent::Declined, finished(false, "")),
+            Standing::DidNotRun
+        );
+        assert_eq!(
+            stands(Consent::NotAsked, Progress::Unfinished),
+            Standing::Unknown
+        );
+    }
+}

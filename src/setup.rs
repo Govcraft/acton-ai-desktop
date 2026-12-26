@@ -5,13 +5,15 @@
 //! up the command therefore has a working app at once, and someone who wants
 //! the app on a different model writes the app's own file.
 //!
-//! The app only reads these files. It takes the providers and the spend cap
-//! from them and leaves the rest: until the window can ask for approval, the
-//! model is offered no tools, and nothing is saved.
+//! The app only reads these files. It takes the providers, the spend cap and
+//! the rules for the built-in tools from them and leaves the rest: the model
+//! gets no MCP servers and no skills yet, and nothing is saved.
 
 use std::path::{Path, PathBuf};
 
 use acton_ai::config::ActonAIConfig;
+
+use crate::trust::{Changes, Sandbox};
 
 /// The app's name, for its own files and for the engine.
 pub const APP: &str = "acton-ai-desktop";
@@ -81,13 +83,18 @@ pub fn first_existing(
 }
 
 /// Keeps what a chat needs from a setup: the providers, which one is the
-/// default, how a long history is cut to fit the model, and the spend cap.
+/// default, how a long history is cut to fit the model, the spend cap, and
+/// the person's own rules for the built-in tools.
 ///
 /// The cap is kept because leaving it out would let someone spend past a
-/// limit they set and never know. Everything else is left out on purpose.
-/// Tools, the sandbox and MCP servers wait until the window can ask for
-/// approval. Saved sessions, audit records and telemetry belong to the
-/// `acton-ai` command's own folders, which the app does not write to.
+/// limit they set and never know. The sandbox and the tool rules are kept
+/// for the same reason: a tool the person denied in writing, or a sandbox
+/// they made stricter, must not come back looser in the window.
+///
+/// Everything else is left out on purpose. MCP servers and skills wait for
+/// their own place in the window. Saved sessions, audit records and
+/// telemetry belong to the `acton-ai` command's own folders, which the app
+/// does not write to.
 #[must_use]
 pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
     ActonAIConfig {
@@ -95,6 +102,8 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         default_provider: config.default_provider,
         context: config.context,
         budget: config.budget,
+        sandbox: config.sandbox,
+        tool_policy: config.tool_policy,
         ..ActonAIConfig::default()
     }
 }
@@ -128,6 +137,16 @@ pub struct Setup {
     pub source: Candidate,
     /// What the chat needs of it.
     pub config: ActonAIConfig,
+    /// What it says happens to a tool call that can change something.
+    pub changes: Changes,
+}
+
+impl Setup {
+    /// The sandbox the setup asks for.
+    #[must_use]
+    pub const fn sandbox(&self) -> Sandbox {
+        Sandbox::in_setup(&self.config)
+    }
 }
 
 /// Why no model could be started.
@@ -196,9 +215,12 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
         file: source.file.clone(),
         reason,
     };
-    let config = acton_ai::config::from_path(&source.file)
-        .map(chat_only)
-        .map_err(|error| unusable(error.to_string()))?;
+    let whole =
+        acton_ai::config::from_path(&source.file).map_err(|error| unusable(error.to_string()))?;
+    // Read from the whole file: the section that says so is not one a chat
+    // keeps.
+    let changes = Changes::in_setup(&whole);
+    let config = chat_only(whole);
     if config.is_empty() {
         return Err(unusable("it names no provider".to_owned()));
     }
@@ -212,7 +234,11 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
                 .map(|candidate| candidate.file.clone()),
         });
     }
-    Ok(Setup { source, config })
+    Ok(Setup {
+        source,
+        config,
+        changes,
+    })
 }
 
 /// What answers in a window, for showing.
@@ -292,7 +318,8 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_takes_the_providers_and_leaves_the_tools() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_chat_takes_the_providers_and_leaves_the_servers() -> Result<(), Box<dyn std::error::Error>>
+    {
         let full = acton_ai::config::from_str(
             r#"
 default_provider = "local"
@@ -304,8 +331,8 @@ model = "qwen3:8b"
 [mcp_servers.files]
 command = "some-server"
 
-[sandbox]
-hypervisor = "kvm"
+[cli]
+approval = "auto"
 "#,
         )?;
         assert!(!full.mcp_servers.is_empty());
@@ -315,8 +342,33 @@ hypervisor = "kvm"
         assert_eq!(chat.default_provider.as_deref(), Some("local"));
         assert!(chat.providers.contains_key("local"));
         assert!(chat.mcp_servers.is_empty());
-        assert!(chat.sandbox.is_none());
+        assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_persons_own_tool_rules_are_never_dropped() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[sandbox]
+enabled = true
+
+[tool_policy]
+deny = ["bash"]
+"#,
+        )?;
+        let rules = full.tool_policy.clone();
+        assert!(rules.is_some());
+
+        let chat = chat_only(full);
+
+        assert_eq!(chat.sandbox.and_then(|sandbox| sandbox.enabled), Some(true));
+        assert_eq!(chat.tool_policy, rules);
         Ok(())
     }
 

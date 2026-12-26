@@ -243,6 +243,8 @@ dependencies = [
  "futures",
  "gpui-kit",
  "mti",
+ "serde_json",
+ "similar 3.3.0",
  "tempfile",
  "tokio",
  "tracing",

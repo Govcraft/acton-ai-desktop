@@ -6,8 +6,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::chat::Receipt;
+use crate::chat::tools::approved_by_person;
+use crate::chat::{Receipt, ToolCall};
 use crate::setup::{Using, Via};
+use crate::trust::Tools;
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
@@ -58,6 +60,38 @@ pub fn receipt(receipt: &Receipt) -> String {
         count(receipt.input_tokens),
         count(receipt.output_tokens),
     )
+}
+
+/// How many tools a turn called and how many of those the person approved:
+/// `3 tool calls, 1 you approved`. Nothing for a turn that called none.
+#[must_use]
+pub fn tool_count(tools: &[ToolCall]) -> Option<String> {
+    let calls = match tools.len() {
+        0 => return None,
+        1 => "1 tool call".to_owned(),
+        many => format!("{many} tool calls"),
+    };
+    Some(match approved_by_person(tools) {
+        0 => calls,
+        approved => format!("{calls}, {approved} you approved"),
+    })
+}
+
+/// Where a call runs, in a sentence for the question about it.
+#[must_use]
+pub fn place(tools: &Tools, home: Option<&Path>) -> String {
+    match tools {
+        Tools::Off(why) => why.label(),
+        Tools::On {
+            folder: place,
+            sandboxed,
+            ..
+        } => format!(
+            "Runs in {} · {}",
+            folder(place, home),
+            crate::trust::sandbox_label(*sandboxed)
+        ),
+    }
 }
 
 /// The end of a long id, enough to tell two apart: `…9edd1r`.

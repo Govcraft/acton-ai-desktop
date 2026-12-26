@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: a first working slice.** One chat with a live model, streamed answers, a receipt under each finished turn, stop, and a clean close. The model is offered no tools yet and turns are not saved. Tool calls, approvals, recorded runs and test cases come next.
+**Status: an early working slice.** One chat with a live model, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Turns are not saved yet. Recorded runs and test cases come next.
 
 ![Four turns in the chat window: each has a numbered header, the question, the answer and a receipt line. The last turn was stopped and says so.](docs/screenshots/turns.png)
 
@@ -42,6 +42,26 @@ To look around with no model at all, use the scripted one. It has four answers a
 ```bash
 cargo run -- --scripted
 ```
+
+### Tools
+
+The model gets the same built-in tools as the `acton-ai` command, with the same defaults: they work in one folder, inside the sandbox, and a tool that can change something asks first.
+
+The folder is the one the app was started in. Name another like this:
+
+```bash
+cargo run -- --workspace ~/some/project
+```
+
+Started in your home folder or in `/`, the model gets no tools. The header says so and has a "Choose a folder" button, which starts a new chat with tools in the folder you pick.
+
+Each call is one line in the answer: the tool, what it was given, and how it went. Click the line to open the full arguments and result, and again to close it.
+
+Before a tool writes a file, edits one or runs a command, the window shows exactly what will run, where, and whether the sandbox is on, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny". No key answers the question. `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
+
+`[cli] approval = "deny"` in the file the app reads turns every such call down without asking, and the row under the input box says "refuses changes". The file's own sandbox and tool rules stay in force.
+
+With the scripted model you can try this without a server: ask it to `list`, `write notes.txt` or `run ls`.
 
 On Linux the engine writes its log to the journal under the app's name.
 

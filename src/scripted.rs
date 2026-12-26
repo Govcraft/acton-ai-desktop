@@ -7,14 +7,24 @@
 //!
 //! The reply depends only on the request, so the same conversation always
 //! gets the same answers.
+//!
+//! When the engine offers it tools, a question that starts with one of a few
+//! words makes it call one, so tool calls and the questions they raise can
+//! be shown and tested the same way:
+//!
+//! - `list` lists the folder, which only reads and never asks.
+//! - `write notes.txt` writes a small file, which asks first. More names
+//!   write more files in the same round, so several calls wait at once.
+//! - `run ls -la` runs a command, which asks first.
 
 use std::time::Duration;
 
 use acton_ai::llm::{ClientRequest, LLMClientResponse, LLMEventStream};
-use acton_ai::messages::{MessageRole, Usage};
+use acton_ai::messages::{MessageRole, ToolCall, Usage};
 use acton_ai::prelude::{LLMClient, LLMError, LLMStreamEvent, StopReason};
 use async_trait::async_trait;
 use futures::stream;
+use serde_json::json;
 
 /// The name the scripted provider is registered under.
 pub const PROVIDER: &str = "scripted";
@@ -118,6 +128,88 @@ pub fn pieces(reply: &str) -> Vec<String> {
         })
 }
 
+/// What the scripted model writes into every file it is asked to write.
+pub const WRITTEN: &str = "Written by the scripted model.\n";
+
+/// What the scripted model says before it calls a tool.
+pub const BEFORE_TOOLS: &str = "I will use a tool for that.\n\n";
+
+/// What the scripted model says when its tools have answered.
+pub const AFTER_TOOLS: &str =
+    "That is what the tools returned. Each call is in the record above, with its result.";
+
+/// The tool calls a question asks the scripted model for, as tool names
+/// and arguments.
+///
+/// Only the last line counts. A question whose turn was stopped stays in
+/// the conversation, and the engine sends it along with the next one.
+#[must_use]
+pub fn calls_for(question: &str) -> Vec<(&'static str, serde_json::Value)> {
+    let newest = question
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let mut words = newest.split_whitespace();
+    match words.next() {
+        Some("list") => vec![("list_directory", json!({ "path": "." }))],
+        Some("write") => words
+            .map(|file| ("write_file", json!({ "path": file, "content": WRITTEN })))
+            .collect(),
+        Some("run") => {
+            let command = words.collect::<Vec<_>>().join(" ");
+            if command.is_empty() {
+                Vec::new()
+            } else {
+                vec![("bash", json!({ "command": command }))]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What the scripted model does with one request.
+#[derive(Clone, Debug, PartialEq)]
+enum Move {
+    /// Say something and call tools.
+    Call(Vec<ToolCall>),
+    /// Answer in words.
+    Say(&'static str),
+}
+
+/// Decides the scripted model's move from the conversation so far.
+fn next_move(request: &ClientRequest<'_>) -> Move {
+    let offered = request.tools.is_some_and(|tools| !tools.is_empty());
+    let asked = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User);
+    let Some(asked) = asked.filter(|_| offered) else {
+        return Move::Say(reply_for(questions_in(request)));
+    };
+    // Tool results after the question mean the calls have been made.
+    let answered = request.messages[asked..]
+        .iter()
+        .any(|message| message.role == MessageRole::Tool);
+    if answered {
+        return Move::Say(AFTER_TOOLS);
+    }
+    let calls: Vec<ToolCall> = calls_for(&request.messages[asked].text())
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| ToolCall {
+            id: format!("scripted_{}_{index}", request.messages.len()),
+            name: name.to_owned(),
+            arguments,
+        })
+        .collect();
+    if calls.is_empty() {
+        Move::Say(reply_for(questions_in(request)))
+    } else {
+        Move::Call(calls)
+    }
+}
+
 fn questions_in(request: &ClientRequest<'_>) -> usize {
     request
         .messages
@@ -148,16 +240,35 @@ impl LLMClient for ScriptedModel {
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMClientResponse, LLMError> {
-        let reply = reply_for(questions_in(&request));
+        let (reply, calls) = match next_move(&request) {
+            Move::Say(reply) => (reply, Vec::new()),
+            Move::Call(calls) => (BEFORE_TOOLS, calls),
+        };
         let usage = usage_for(&request, pieces(reply).len());
-        Ok(LLMClientResponse::new(reply.to_owned(), StopReason::EndTurn).with_usage(usage))
+        let stop = if calls.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        };
+        Ok(LLMClientResponse::new(reply.to_owned(), stop)
+            .with_tool_calls(calls)
+            .with_usage(usage))
     }
 
     async fn send_streaming_request(
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
-        let pieces = pieces(reply_for(questions_in(&request)));
+        let (reply, calls) = match next_move(&request) {
+            Move::Say(reply) => (reply, Vec::new()),
+            Move::Call(calls) => (BEFORE_TOOLS, calls),
+        };
+        let stop_reason = if calls.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        };
+        let pieces = pieces(reply);
         let usage = usage_for(&request, pieces.len());
         let pace = self.pace;
 
@@ -172,14 +283,14 @@ impl LLMClient for ScriptedModel {
                 Some((Ok(LLMStreamEvent::Token { text }), (rest, pace.between)))
             },
         );
-        let end = stream::once(async move {
-            Ok(LLMStreamEvent::End {
-                stop_reason: StopReason::EndTurn,
-                usage,
-            })
-        });
+        let calls = stream::iter(
+            calls
+                .into_iter()
+                .map(|tool_call| Ok(LLMStreamEvent::ToolCall { tool_call })),
+        );
+        let end = stream::once(async move { Ok(LLMStreamEvent::End { stop_reason, usage }) });
         Ok(Box::pin(futures::StreamExt::chain(
-            futures::StreamExt::chain(start, tokens),
+            futures::StreamExt::chain(futures::StreamExt::chain(start, tokens), calls),
             end,
         )))
     }
@@ -192,6 +303,47 @@ impl LLMClient for ScriptedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(question: &str) -> Vec<&'static str> {
+        calls_for(question)
+            .into_iter()
+            .map(|(tool, _)| tool)
+            .collect()
+    }
+
+    #[test]
+    fn a_question_names_the_tools_it_wants() {
+        assert_eq!(
+            calls_for("list"),
+            [("list_directory", json!({ "path": "." }))]
+        );
+        assert_eq!(
+            calls_for("run ls -la"),
+            [("bash", json!({ "command": "ls -la" }))]
+        );
+        assert_eq!(
+            calls_for("write a.txt b.txt"),
+            [
+                ("write_file", json!({ "path": "a.txt", "content": WRITTEN })),
+                ("write_file", json!({ "path": "b.txt", "content": WRITTEN })),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_question_wants_no_tools() {
+        assert!(names("What is an actor?").is_empty());
+        assert!(names("").is_empty());
+        assert!(names("run").is_empty());
+        assert!(names("write").is_empty());
+    }
+
+    #[test]
+    fn only_the_newest_line_of_a_question_counts() {
+        // A stopped turn's question is sent along with the next one.
+        assert_eq!(names("write notes.txt\n\nlist\n"), ["list_directory"]);
+        assert!(names("write notes.txt\nthanks").is_empty());
+    }
 
     #[test]
     fn the_pieces_join_back_into_the_reply() {

@@ -122,6 +122,15 @@ pub struct Palette {
     pub warn: Hsla,
 }
 
+impl Palette {
+    /// A faint ground in `color`, for a line that is marked by it and still
+    /// has to be read.
+    #[must_use]
+    pub fn wash(self, color: Hsla) -> Hsla {
+        color.opacity(0.14)
+    }
+}
+
 impl From<Swatch> for Palette {
     fn from(swatch: Swatch) -> Self {
         let color = |hex: u32| Hsla::from(rgb(hex));

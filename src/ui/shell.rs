@@ -11,9 +11,10 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div, px};
 
+use super::window::FolderChosen;
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
-use crate::engine::{Opened, Opening, Shutdown, Starting};
+use crate::engine::{self, Opened, Opening, Shutdown, Source, Starting};
 use crate::setup::Problem;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
@@ -39,21 +40,55 @@ enum Screen {
 /// The root view of the app's window.
 pub struct Shell {
     folder: SharedString,
+    /// Where the model comes from, for starting the engine again.
+    source: Source,
     screen: Screen,
 }
 
 impl Shell {
     /// Builds the window for an engine on its way, or for the reason there
     /// is none.
-    pub fn new(opening: Opening, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let screen = match opening {
-            Opening::Refused(problem) => Self::setup(&problem, window, cx),
-            Opening::Starting(starting) => Self::starting(starting, window, cx),
-        };
+    pub fn new(
+        opening: Opening,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             folder: chrome::folder_here(),
-            screen,
+            source,
+            screen: Self::opening(opening, window, cx),
         }
+    }
+
+    fn opening(opening: Opening, window: &mut Window, cx: &mut Context<Self>) -> Screen {
+        match opening {
+            Opening::Refused(problem) => Self::setup(&problem, window, cx),
+            Opening::Starting(starting) => Self::starting(starting, window, cx),
+        }
+    }
+
+    /// Starts over in the folder the person picked: the engine that runs is
+    /// stopped and another is started with its tools in that folder. The
+    /// window says it is loading in between, as it did the first time.
+    fn start_in(
+        &mut self,
+        chat: &Entity<ChatWindow>,
+        folder: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+            return;
+        };
+        let opening = engine::reopen(
+            shutdown,
+            self.source.clone(),
+            engine::folder_here(Some(folder)),
+        );
+        self.folder = format::folder(folder, chrome::home().as_deref()).into();
+        self.screen = Self::opening(opening, window, cx);
+        cx.notify();
     }
 
     fn setup(problem: &Problem, window: &mut Window, cx: &mut Context<Self>) -> Screen {
@@ -81,11 +116,20 @@ impl Shell {
                         engine,
                         bridge,
                         using,
+                        tools,
                     }) => {
                         let shutdown = Shutdown::new(engine, workers);
-                        Screen::Chat(
-                            cx.new(|cx| ChatWindow::new(bridge, shutdown, &using, window, cx)),
+                        let chat = cx
+                            .new(|cx| ChatWindow::new(bridge, shutdown, &using, tools, window, cx));
+                        cx.subscribe_in(
+                            &chat,
+                            window,
+                            |this, chat, FolderChosen(folder), window, cx| {
+                                this.start_in(chat, folder, window, cx);
+                            },
                         )
+                        .detach();
+                        Screen::Chat(chat)
                     }
                     Err(problem) => Self::setup(&problem, window, cx),
                 };

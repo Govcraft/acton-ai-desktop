@@ -9,11 +9,23 @@
 //! [`ChatState`], feeds it every message it receives, carries out the
 //! effects and publishes [`ChatState::view`] to the window.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mti::prelude::*;
+use serde_json::Value;
+
+use super::tools::{Answer, ApprovalId, Consent, Progress, ToolCall};
+use crate::trust::Refusal;
+
+/// How long a question has to be on screen before an answer to it counts.
+///
+/// A question appears when the model decides, not when the person looks. A
+/// click that was already on its way to whatever stood there before must
+/// not approve a call nobody has read.
+pub const OPENS_AFTER: Duration = Duration::from_millis(500);
 
 /// Names one row of the conversation.
 ///
@@ -33,6 +45,7 @@ impl Row {
             id: EntryId::new(),
             role: Role::Assistant,
             text: Arc::from(""),
+            tools: Arc::default(),
             ending: Ending::Unanswered,
             receipt: None,
         }
@@ -45,6 +58,7 @@ impl Row {
             id: EntryId::new(),
             role,
             text: Arc::from(text),
+            tools: Arc::default(),
             ending: Ending::Complete,
             receipt: None,
         }
@@ -112,7 +126,7 @@ pub struct Receipt {
 }
 
 /// One finished row of the conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     /// Stable for as long as the row exists.
     pub id: EntryId,
@@ -120,6 +134,9 @@ pub struct Row {
     pub role: Role,
     /// The text, as Markdown for an answer.
     pub text: Arc<str>,
+    /// The tools an answer called, in the order it called them. Each one
+    /// says where in the text it was called.
+    pub tools: Arc<[ToolCall]>,
     /// How it ended.
     pub ending: Ending,
     /// What it took, for an answer that ran to its end.
@@ -135,6 +152,10 @@ pub enum Step {
     Thinking,
     /// The answer is arriving.
     Answering,
+    /// A tool the model called is running.
+    Working,
+    /// A call waits for the person's yes or no.
+    Asking,
     /// The person asked to stop and the engine has not confirmed yet.
     Stopping,
 }
@@ -147,18 +168,22 @@ impl Step {
             Self::Sending => "Sending",
             Self::Thinking => "Waiting for the model",
             Self::Answering => "Writing the answer",
+            Self::Working => "Running a tool",
+            Self::Asking => "Waiting on you",
             Self::Stopping => "Stopping",
         }
     }
 }
 
 /// The turn in flight, as the window shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiveView {
     /// The answer row being filled.
     pub id: EntryId,
     /// What has arrived so far.
     pub text: Arc<str>,
+    /// The tools called so far, in order.
+    pub tools: Arc<[ToolCall]>,
     /// What the turn is doing.
     pub step: Step,
     /// Since the question was sent.
@@ -169,7 +194,7 @@ pub struct LiveView {
 ///
 /// Cheap to clone: the finished rows are shared, and only the turn in flight
 /// is copied.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatView {
     /// The finished rows, oldest first.
     pub settled: Arc<[Row]>,
@@ -201,7 +226,7 @@ pub enum Outcome {
 }
 
 /// Something that happened.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The person sent a question.
     Submitted {
@@ -224,6 +249,58 @@ pub enum Event {
         answer: EntryId,
         /// The piece.
         text: String,
+    },
+    /// The engine started a turn of its own for the question, and named it.
+    /// Every tool call says which of the engine's turns it belongs to.
+    EngineTurnStarted {
+        /// The engine's name for the turn.
+        turn: Arc<str>,
+    },
+    /// The model called a tool. Nothing has decided yet whether it may run.
+    ToolStarted {
+        /// The engine's turn the call belongs to.
+        turn: Arc<str>,
+        /// The engine's name for the call.
+        call: Arc<str>,
+        /// The tool.
+        name: Arc<str>,
+        /// The arguments the model gave.
+        arguments: Arc<Value>,
+    },
+    /// A tool call ended: it ran, it failed, or it was refused.
+    ToolFinished {
+        /// The engine's turn the call belongs to.
+        turn: Arc<str>,
+        /// The engine's name for the call.
+        call: Arc<str>,
+        /// Whether the tool ran and returned a value.
+        success: bool,
+        /// One line on what came of it.
+        summary: Arc<str>,
+        /// Everything the tool returned, when the engine kept it.
+        output: Option<Arc<Value>>,
+    },
+    /// The engine will not run a call until someone says it may.
+    Asked {
+        /// The name this question goes by from now on.
+        approval: ApprovalId,
+        /// The engine's name for the call.
+        call: Arc<str>,
+        /// The tool.
+        tool: Arc<str>,
+        /// The arguments that will run.
+        arguments: Arc<Value>,
+        /// When.
+        at: Instant,
+    },
+    /// The person answered a question.
+    Answered {
+        /// The question they answered.
+        approval: ApprovalId,
+        /// What they said.
+        answer: Answer,
+        /// When.
+        at: Instant,
     },
     /// Time passed.
     Ticked {
@@ -260,6 +337,59 @@ pub enum Effect {
     StartClock,
     /// Stop sending [`Event::Ticked`].
     StopClock,
+    /// Tell the engine whether a call may run.
+    Decide {
+        /// The question this settles.
+        approval: ApprovalId,
+        /// The tool, for the words a refusal gives the model.
+        tool: Arc<str>,
+        /// What was decided.
+        ruling: Ruling,
+    },
+}
+
+/// Whether a call may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ruling {
+    /// It may.
+    Approve,
+    /// It may not, and why.
+    Refuse(Refusal),
+}
+
+/// A call of the turn in flight.
+#[derive(Clone, Debug)]
+struct LiveTool {
+    /// The engine's turn that announced the call. A call first heard of
+    /// through its question has none yet.
+    turn: Option<Arc<str>>,
+    /// When the person was asked about it, while they are.
+    asked: Option<Instant>,
+    call: ToolCall,
+}
+
+impl LiveTool {
+    /// The call as the window shows it at `now`.
+    fn shown(&self, now: Instant) -> ToolCall {
+        let mut call = self.call.clone();
+        if let (Consent::Asking { waited, open, .. }, Some(asked)) = (&mut call.consent, self.asked)
+        {
+            *waited = now.saturating_duration_since(asked);
+            *open = *waited >= OPENS_AFTER;
+        }
+        call
+    }
+
+    /// The call as it stands when its turn ends.
+    fn settled(mut self) -> ToolCall {
+        if self.call.is_asking() {
+            self.call.consent = Consent::Unanswered;
+        }
+        if self.call.is_running() {
+            self.call.progress = Progress::Unfinished;
+        }
+        self.call
+    }
 }
 
 /// The turn in flight.
@@ -270,6 +400,62 @@ struct Live {
     step: Step,
     started: Instant,
     now: Instant,
+    /// The engine's own turn for this question, once it has said so.
+    engine: Option<Arc<str>>,
+    tools: Vec<LiveTool>,
+}
+
+impl Live {
+    /// The call the engine knows as `call` that has not ended. A model
+    /// server may give the same name to calls of different rounds, so only
+    /// one that is still on its way is ever matched, newest first.
+    fn running(&mut self, call: &str) -> Option<&mut LiveTool> {
+        self.tools
+            .iter_mut()
+            .rev()
+            .find(|tool| tool.call.call.as_ref() == call && tool.call.is_running())
+    }
+
+    /// The call a question is about.
+    fn asking(&mut self, approval: &ApprovalId) -> Option<&mut LiveTool> {
+        self.tools.iter_mut().find(|tool| {
+            matches!(&tool.call.consent, Consent::Asking { approval: asked, .. } if asked == approval)
+        })
+    }
+
+    /// What the turn is doing, as the window names it. A waiting question
+    /// comes first: nothing else moves until it is answered.
+    fn step(&self) -> Step {
+        if self.step == Step::Stopping {
+            Step::Stopping
+        } else if self.tools.iter().any(|tool| tool.call.is_asking()) {
+            Step::Asking
+        } else if self.tools.iter().any(|tool| tool.call.is_running()) {
+            Step::Working
+        } else {
+            self.step
+        }
+    }
+
+    /// Takes every open question down, with the refusals to send.
+    fn withdraw_questions(&mut self) -> Vec<Effect> {
+        self.tools
+            .iter_mut()
+            .filter_map(|tool| {
+                let Consent::Asking { approval, .. } = &tool.call.consent else {
+                    return None;
+                };
+                let effect = Effect::Decide {
+                    approval: approval.clone(),
+                    tool: tool.call.name.clone(),
+                    ruling: Ruling::Refuse(Refusal::Unanswered),
+                };
+                tool.call.consent = Consent::Unanswered;
+                tool.asked = None;
+                Some(effect)
+            })
+            .collect()
+    }
 }
 
 /// The conversation.
@@ -277,6 +463,9 @@ struct Live {
 pub struct ChatState {
     settled: Arc<[Row]>,
     live: Option<Live>,
+    /// The tools the person answered "always" for. It lasts as long as this
+    /// state does: until the app closes, or its session is started again.
+    always: BTreeSet<Arc<str>>,
 }
 
 impl ChatState {
@@ -296,11 +485,18 @@ impl ChatState {
     pub fn restored(rows: impl IntoIterator<Item = Row>) -> Self {
         let mut settled: Vec<Row> = Vec::new();
         for row in rows {
-            if row.role == Role::User && settled.last().is_some_and(|last| last.role == Role::User)
-            {
-                settled.push(Row::unanswered());
+            match (row.role, settled.last_mut()) {
+                (Role::User, Some(last)) if last.role == Role::User => {
+                    settled.push(Row::unanswered());
+                    settled.push(row);
+                }
+                // A turn that called tools has an answer in several pieces,
+                // one for each round. They are one answer.
+                (Role::Assistant, Some(last)) if last.role == Role::Assistant => {
+                    last.text = Arc::from(format!("{}\n\n{}", last.text, row.text));
+                }
+                _ => settled.push(row),
             }
-            settled.push(row);
         }
         if settled.last().is_some_and(|last| last.role == Role::User) {
             settled.push(Row::unanswered());
@@ -308,6 +504,7 @@ impl ChatState {
         Self {
             settled: settled.into(),
             live: None,
+            always: BTreeSet::new(),
         }
     }
 
@@ -329,6 +526,38 @@ impl ChatState {
                 self.token(&answer, &text);
                 Vec::new()
             }
+            Event::EngineTurnStarted { turn } => {
+                self.engine_turn_started(turn);
+                Vec::new()
+            }
+            Event::ToolStarted {
+                turn,
+                call,
+                name,
+                arguments,
+            } => {
+                self.tool_started(turn, call, name, arguments);
+                Vec::new()
+            }
+            Event::ToolFinished {
+                turn,
+                call,
+                success,
+                summary,
+                output,
+            } => self.tool_finished(&turn, &call, success, summary, output),
+            Event::Asked {
+                approval,
+                call,
+                tool,
+                arguments,
+                at,
+            } => self.asked(approval, call, tool, arguments, at),
+            Event::Answered {
+                approval,
+                answer,
+                at,
+            } => self.answered(&approval, answer, at),
             Event::Ticked { at } => {
                 if let Some(live) = self.live.as_mut() {
                     live.now = live.now.max(at);
@@ -351,7 +580,8 @@ impl ChatState {
             live: self.live.as_ref().map(|live| LiveView {
                 id: live.answer.clone(),
                 text: Arc::from(live.text.as_str()),
-                step: live.step,
+                tools: live.tools.iter().map(|tool| tool.shown(live.now)).collect(),
+                step: live.step(),
                 elapsed: live.now.saturating_duration_since(live.started),
             }),
         }
@@ -374,6 +604,7 @@ impl ChatState {
             id: question,
             role: Role::User,
             text: Arc::from(text),
+            tools: Arc::default(),
             ending: Ending::Complete,
             receipt: None,
         });
@@ -383,6 +614,8 @@ impl ChatState {
             step: Step::Sending,
             started: at,
             now: at,
+            engine: None,
+            tools: Vec::new(),
         });
         vec![
             Effect::StartTurn {
@@ -397,20 +630,221 @@ impl ChatState {
         match self.live.as_mut() {
             Some(live) if live.step != Step::Stopping => {
                 live.step = Step::Stopping;
-                vec![Effect::CancelTurn {
+                // Stopping is a no to every call that waits: each one is
+                // refused before the turn is hung up.
+                let mut effects = live.withdraw_questions();
+                effects.push(Effect::CancelTurn {
                     answer: live.answer.clone(),
-                }]
+                });
+                effects
             }
             _ => Vec::new(),
         }
     }
 
+    /// The model has the conversation again: at the start of the turn, and
+    /// after each round of tool calls.
     fn round_started(&mut self) {
         if let Some(live) = self.live.as_mut()
-            && live.step == Step::Sending
+            && live.step != Step::Stopping
         {
             live.step = Step::Thinking;
         }
+    }
+
+    /// The newest turn the engine names is the one in flight. Calls that a
+    /// turn before it announced are not part of this answer.
+    fn engine_turn_started(&mut self, turn: Arc<str>) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        live.tools
+            .retain(|tool| tool.turn.as_ref().is_none_or(|other| *other == turn));
+        live.engine = Some(turn);
+    }
+
+    fn tool_started(
+        &mut self,
+        turn: Arc<str>,
+        call: Arc<str>,
+        name: Arc<str>,
+        arguments: Arc<Value>,
+    ) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.engine.as_ref() != Some(&turn) {
+            return;
+        }
+        // Its question may have arrived first, and then holds the arguments
+        // that will run.
+        if let Some(known) = live.running(&call) {
+            known.turn = Some(turn);
+            return;
+        }
+        live.tools.push(LiveTool {
+            turn: Some(turn),
+            asked: None,
+            call: ToolCall {
+                call,
+                name,
+                arguments,
+                at: live.text.len(),
+                consent: Consent::NotAsked,
+                progress: Progress::Running,
+            },
+        });
+    }
+
+    fn tool_finished(
+        &mut self,
+        turn: &Arc<str>,
+        call: &str,
+        success: bool,
+        summary: Arc<str>,
+        output: Option<Arc<Value>>,
+    ) -> Vec<Effect> {
+        let Some(live) = self.live.as_mut() else {
+            return Vec::new();
+        };
+        if live.engine.as_ref() != Some(turn) {
+            return Vec::new();
+        }
+        let Some(tool) = live.running(call) else {
+            return Vec::new();
+        };
+        tool.call.progress = Progress::Finished {
+            success,
+            summary,
+            output,
+        };
+        // A call that ended while its question was still up was settled
+        // without the person. The question comes down.
+        let Consent::Asking { approval, .. } = &tool.call.consent else {
+            return Vec::new();
+        };
+        let effect = Effect::Decide {
+            approval: approval.clone(),
+            tool: tool.call.name.clone(),
+            ruling: Ruling::Refuse(Refusal::Unanswered),
+        };
+        tool.call.consent = Consent::Unanswered;
+        tool.asked = None;
+        vec![effect]
+    }
+
+    fn asked(
+        &mut self,
+        approval: ApprovalId,
+        call: Arc<str>,
+        tool: Arc<str>,
+        arguments: Arc<Value>,
+        at: Instant,
+    ) -> Vec<Effect> {
+        let decide = |tool: &Arc<str>, ruling| {
+            vec![Effect::Decide {
+                approval: approval.clone(),
+                tool: tool.clone(),
+                ruling,
+            }]
+        };
+        // No turn to ask in, or one that is being stopped: nobody is asked
+        // and nothing runs.
+        let Some(live) = self
+            .live
+            .as_mut()
+            .filter(|live| live.step != Step::Stopping)
+        else {
+            return decide(&tool, Ruling::Refuse(Refusal::Unanswered));
+        };
+        let always = self.always.contains(&tool);
+        let consent = if always {
+            Consent::AlwaysAllowed
+        } else {
+            Consent::Asking {
+                approval: approval.clone(),
+                waited: Duration::ZERO,
+                open: false,
+            }
+        };
+        let asked = (!always).then_some(at);
+        let at_text = live.text.len();
+        match live.running(&call) {
+            Some(known) => {
+                known.call.arguments = arguments;
+                known.call.consent = consent;
+                known.asked = asked;
+            }
+            None => live.tools.push(LiveTool {
+                turn: None,
+                asked,
+                call: ToolCall {
+                    call,
+                    name: tool.clone(),
+                    arguments,
+                    at: at_text,
+                    consent,
+                    progress: Progress::Running,
+                },
+            }),
+        }
+        // Time moves with the question, so it is never shown as older than
+        // it is.
+        live.now = live.now.max(at);
+        if always {
+            decide(&tool, Ruling::Approve)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn answered(&mut self, approval: &ApprovalId, answer: Answer, at: Instant) -> Vec<Effect> {
+        let Some(live) = self.live.as_mut() else {
+            return Vec::new();
+        };
+        // An answer to a question that is no longer up answers nothing.
+        let Some(tool) = live.asking(approval) else {
+            return Vec::new();
+        };
+        let too_soon = tool
+            .asked
+            .is_none_or(|asked| at.saturating_duration_since(asked) < OPENS_AFTER);
+        if too_soon {
+            return Vec::new();
+        }
+        let name = tool.call.name.clone();
+        let (consent, ruling) = match answer {
+            Answer::Yes => (Consent::Allowed, Ruling::Approve),
+            Answer::Always => (Consent::AlwaysAllowed, Ruling::Approve),
+            Answer::No => (Consent::Declined, Ruling::Refuse(Refusal::Declined)),
+        };
+        tool.call.consent = consent;
+        tool.asked = None;
+        let mut effects = vec![Effect::Decide {
+            approval: approval.clone(),
+            tool: name.clone(),
+            ruling,
+        }];
+        if answer == Answer::Always {
+            // The other calls of this tool that wait are answered too.
+            for other in &mut live.tools {
+                let Consent::Asking { approval, .. } = &other.call.consent else {
+                    continue;
+                };
+                if other.call.name != name {
+                    continue;
+                }
+                effects.push(Effect::Decide {
+                    approval: approval.clone(),
+                    tool: name.clone(),
+                    ruling: Ruling::Approve,
+                });
+                other.call.consent = Consent::AlwaysAllowed;
+                other.asked = None;
+            }
+            self.always.insert(name);
+        }
+        effects
     }
 
     fn token(&mut self, answer: &EntryId, text: &str) {
@@ -427,10 +861,14 @@ impl ChatState {
     }
 
     fn finished(&mut self, answer: &EntryId, outcome: Outcome, at: Instant) -> Vec<Effect> {
-        let Some(live) = self.live.take_if(|live| &live.answer == answer) else {
+        let Some(mut live) = self.live.take_if(|live| &live.answer == answer) else {
             return Vec::new();
         };
         let elapsed = at.saturating_duration_since(live.started);
+        // Whatever still waits for an answer will never get one.
+        let mut effects = live.withdraw_questions();
+        effects.push(Effect::StopClock);
+        let tools: Arc<[ToolCall]> = live.tools.into_iter().map(LiveTool::settled).collect();
         let row = match outcome {
             Outcome::Answered {
                 text,
@@ -440,7 +878,14 @@ impl ChatState {
             } => Row {
                 id: live.answer,
                 role: Role::Assistant,
-                text: Arc::from(text),
+                // Each tool says where in the streamed text it was called,
+                // so an answer with tools keeps the text as it arrived.
+                text: if tools.is_empty() || live.text.is_empty() {
+                    Arc::from(text)
+                } else {
+                    Arc::from(live.text)
+                },
+                tools,
                 ending: Ending::Complete,
                 receipt: Some(Receipt {
                     elapsed,
@@ -453,6 +898,7 @@ impl ChatState {
                 id: live.answer,
                 role: Role::Assistant,
                 text: Arc::from(live.text),
+                tools,
                 ending: Ending::Stopped,
                 receipt: None,
             },
@@ -460,12 +906,13 @@ impl ChatState {
                 id: live.answer,
                 role: Role::Assistant,
                 text: Arc::from(live.text),
+                tools,
                 ending: Ending::Failed(Arc::from(reason)),
                 receipt: None,
             },
         };
         self.settle(row);
-        vec![Effect::StopClock]
+        effects
     }
 
     fn settle(&mut self, row: Row) {
@@ -563,9 +1010,12 @@ mod tests {
         assert_eq!(live.step, Step::Answering);
         assert_eq!(&*live.text, "Hello");
 
-        // A later round of the same turn does not take the answer off screen.
+        // A later round of the same turn: the model has the conversation
+        // again, and what it wrote so far stays on screen.
         state.apply(Event::RoundStarted);
-        assert_eq!(state.view().live.unwrap().step, Step::Answering);
+        let live = state.view().live.unwrap();
+        assert_eq!(live.step, Step::Thinking);
+        assert_eq!(&*live.text, "Hello");
     }
 
     #[test]
@@ -809,5 +1259,570 @@ mod tests {
         let view = ChatState::restored(rows.clone()).view();
 
         assert_eq!(view.settled.as_ref(), rows);
+    }
+
+    const TURN: &str = "turn_engine_1";
+
+    /// A turn the engine has named, with some of the answer written.
+    fn running(state: &mut ChatState, at: Instant) -> EntryId {
+        let (answer, _) = submit(state, "do it", at);
+        state.apply(Event::RoundStarted);
+        state.apply(Event::EngineTurnStarted {
+            turn: Arc::from(TURN),
+        });
+        state.apply(Event::Token {
+            answer: answer.clone(),
+            text: "On it.".to_owned(),
+        });
+        answer
+    }
+
+    fn started(state: &mut ChatState, call: &str, name: &str, arguments: Value) {
+        state.apply(Event::ToolStarted {
+            turn: Arc::from(TURN),
+            call: Arc::from(call),
+            name: Arc::from(name),
+            arguments: Arc::new(arguments),
+        });
+    }
+
+    fn ended(state: &mut ChatState, call: &str, success: bool) -> Vec<Effect> {
+        state.apply(Event::ToolFinished {
+            turn: Arc::from(TURN),
+            call: Arc::from(call),
+            success,
+            summary: Arc::from("done"),
+            output: Some(Arc::new(serde_json::json!({ "ok": success }))),
+        })
+    }
+
+    fn ask(
+        state: &mut ChatState,
+        call: &str,
+        tool: &str,
+        arguments: Value,
+        at: Instant,
+    ) -> (ApprovalId, Vec<Effect>) {
+        let approval = ApprovalId::new();
+        let effects = state.apply(Event::Asked {
+            approval: approval.clone(),
+            call: Arc::from(call),
+            tool: Arc::from(tool),
+            arguments: Arc::new(arguments),
+            at,
+        });
+        (approval, effects)
+    }
+
+    fn answer(
+        state: &mut ChatState,
+        approval: &ApprovalId,
+        answer: Answer,
+        at: Instant,
+    ) -> Vec<Effect> {
+        state.apply(Event::Answered {
+            approval: approval.clone(),
+            answer,
+            at,
+        })
+    }
+
+    fn decide(approval: &ApprovalId, tool: &str, ruling: Ruling) -> Effect {
+        Effect::Decide {
+            approval: approval.clone(),
+            tool: Arc::from(tool),
+            ruling,
+        }
+    }
+
+    fn tools(state: &ChatState) -> Arc<[ToolCall]> {
+        state.view().live.expect("a turn is running").tools
+    }
+
+    fn step(state: &ChatState) -> Step {
+        state.view().live.expect("a turn is running").step
+    }
+
+    /// Long enough after a question for an answer to count.
+    const LATER: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn a_call_is_shown_where_the_answer_had_got_to() {
+        let mut state = ChatState::new();
+        running(&mut state, Instant::now());
+
+        started(
+            &mut state,
+            "call_1",
+            "read_file",
+            serde_json::json!({ "path": "a.txt" }),
+        );
+
+        let shown = tools(&state);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(&*shown[0].name, "read_file");
+        assert_eq!(shown[0].at, "On it.".len());
+        assert_eq!(shown[0].consent, Consent::NotAsked);
+        assert!(shown[0].is_running());
+        assert_eq!(step(&state), Step::Working);
+
+        assert!(ended(&mut state, "call_1", true).is_empty());
+
+        let shown = tools(&state);
+        assert!(matches!(
+            &shown[0].progress,
+            Progress::Finished { success: true, summary, output: Some(_) } if &**summary == "done"
+        ));
+        assert_eq!(step(&state), Step::Answering);
+    }
+
+    #[test]
+    fn calls_of_another_turn_are_not_part_of_this_answer() {
+        let mut state = ChatState::new();
+        running(&mut state, Instant::now());
+
+        state.apply(Event::ToolStarted {
+            turn: Arc::from("turn_of_something_else"),
+            call: Arc::from("call_9"),
+            name: Arc::from("bash"),
+            arguments: Arc::new(Value::Null),
+        });
+        assert!(tools(&state).is_empty());
+
+        // And when the engine names a newer turn, what an older one
+        // announced goes.
+        started(&mut state, "call_1", "read_file", Value::Null);
+        state.apply(Event::EngineTurnStarted {
+            turn: Arc::from("turn_engine_2"),
+        });
+        assert!(tools(&state).is_empty());
+    }
+
+    #[test]
+    fn a_call_with_no_turn_running_is_nobodys() {
+        let mut state = ChatState::new();
+
+        started(&mut state, "call_1", "read_file", Value::Null);
+        assert!(ended(&mut state, "call_1", true).is_empty());
+
+        assert!(state.view().live.is_none());
+    }
+
+    #[test]
+    fn a_question_waits_and_decides_nothing() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        started(
+            &mut state,
+            "call_1",
+            "bash",
+            serde_json::json!({ "command": "ls" }),
+        );
+
+        let (approval, effects) = ask(
+            &mut state,
+            "call_1",
+            "bash",
+            serde_json::json!({ "command": "ls -la" }),
+            start,
+        );
+
+        assert!(
+            effects.is_empty(),
+            "nothing is decided until the person answers"
+        );
+        let shown = tools(&state);
+        assert_eq!(
+            shown.len(),
+            1,
+            "the question is about the call already shown"
+        );
+        assert_eq!(
+            shown[0].consent,
+            Consent::Asking {
+                approval,
+                waited: Duration::ZERO,
+                open: false,
+            }
+        );
+        // What is shown is what will run.
+        assert_eq!(
+            *shown[0].arguments,
+            serde_json::json!({ "command": "ls -la" })
+        );
+        assert_eq!(step(&state), Step::Asking);
+    }
+
+    #[test]
+    fn a_question_can_arrive_before_its_call_is_announced() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+
+        let (_, effects) = ask(&mut state, "call_1", "bash", Value::Null, start);
+        started(&mut state, "call_1", "bash", Value::Null);
+
+        assert!(effects.is_empty());
+        let shown = tools(&state);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].is_asking());
+    }
+
+    #[test]
+    fn how_long_a_question_has_waited_comes_from_the_ticks() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        state.apply(Event::Ticked {
+            at: start + OPENS_AFTER / 2,
+        });
+        assert_eq!(
+            tools(&state)[0].consent,
+            Consent::Asking {
+                approval: approval.clone(),
+                waited: OPENS_AFTER / 2,
+                open: false,
+            }
+        );
+
+        state.apply(Event::Ticked { at: start + LATER });
+        assert_eq!(
+            tools(&state)[0].consent,
+            Consent::Asking {
+                approval,
+                waited: LATER,
+                open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_that_was_already_on_its_way_approves_nothing() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        let effects = answer(&mut state, &approval, Answer::Yes, start + OPENS_AFTER / 2);
+
+        assert!(effects.is_empty());
+        assert!(tools(&state)[0].is_asking(), "the question is still up");
+    }
+
+    #[test]
+    fn yes_runs_the_call_once() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        let effects = answer(&mut state, &approval, Answer::Yes, start + LATER);
+
+        assert_eq!(effects, [decide(&approval, "bash", Ruling::Approve)]);
+        assert_eq!(tools(&state)[0].consent, Consent::Allowed);
+        assert_eq!(step(&state), Step::Working);
+
+        // The same click again finds no question.
+        assert!(answer(&mut state, &approval, Answer::Yes, start + LATER).is_empty());
+    }
+
+    #[test]
+    fn no_refuses_the_call_and_says_the_person_declined() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        let effects = answer(&mut state, &approval, Answer::No, start + LATER);
+
+        assert_eq!(
+            effects,
+            [decide(&approval, "bash", Ruling::Refuse(Refusal::Declined))]
+        );
+        assert_eq!(tools(&state)[0].consent, Consent::Declined);
+    }
+
+    #[test]
+    fn an_answer_reaches_only_the_question_it_names() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (first, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+        answer(&mut state, &first, Answer::No, start + LATER);
+        ended(&mut state, "call_1", false);
+
+        // The next question appears where the first one was. A late click
+        // on the first one's "yes" must not approve it.
+        let (second, _) = ask(&mut state, "call_2", "bash", Value::Null, start + LATER);
+        let late = answer(&mut state, &first, Answer::Yes, start + LATER * 2);
+        let unknown = answer(
+            &mut state,
+            &ApprovalId::new(),
+            Answer::Yes,
+            start + LATER * 2,
+        );
+
+        assert!(late.is_empty());
+        assert!(unknown.is_empty());
+        assert!(matches!(
+            &tools(&state)[1].consent,
+            Consent::Asking { approval, .. } if approval == &second
+        ));
+    }
+
+    #[test]
+    fn several_calls_wait_at_once_and_each_is_answered_by_name() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (first, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        let (second, _) = ask(&mut state, "call_2", "bash", Value::Null, start);
+
+        let effects = answer(&mut state, &second, Answer::Yes, start + LATER);
+
+        assert_eq!(effects, [decide(&second, "bash", Ruling::Approve)]);
+        let shown = tools(&state);
+        assert!(shown[0].is_asking(), "the other call still waits");
+        assert_eq!(shown[1].consent, Consent::Allowed);
+        assert_eq!(step(&state), Step::Asking);
+
+        let effects = answer(&mut state, &first, Answer::No, start + LATER);
+        assert_eq!(
+            effects,
+            [decide(
+                &first,
+                "write_file",
+                Ruling::Refuse(Refusal::Declined)
+            )]
+        );
+    }
+
+    #[test]
+    fn always_answers_the_waiting_calls_of_that_tool_and_no_other() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (first, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        let (second, _) = ask(&mut state, "call_2", "write_file", Value::Null, start);
+        let (other, _) = ask(&mut state, "call_3", "bash", Value::Null, start);
+
+        let effects = answer(&mut state, &first, Answer::Always, start + LATER);
+
+        assert_eq!(
+            effects,
+            [
+                decide(&first, "write_file", Ruling::Approve),
+                decide(&second, "write_file", Ruling::Approve),
+            ]
+        );
+        let shown = tools(&state);
+        assert_eq!(shown[0].consent, Consent::AlwaysAllowed);
+        assert_eq!(shown[1].consent, Consent::AlwaysAllowed);
+        assert!(
+            matches!(&shown[2].consent, Consent::Asking { approval, .. } if approval == &other),
+            "always is for one tool"
+        );
+    }
+
+    #[test]
+    fn always_lasts_into_later_turns_and_is_for_one_tool() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        let first_turn = running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        answer(&mut state, &approval, Answer::Always, start + LATER);
+        ended(&mut state, "call_1", true);
+        state.apply(Event::Finished {
+            answer: first_turn,
+            outcome: answered("done"),
+            at: start + LATER,
+        });
+
+        running(&mut state, start + LATER);
+        let (again, effects) = ask(
+            &mut state,
+            "call_2",
+            "write_file",
+            Value::Null,
+            start + LATER,
+        );
+        assert_eq!(effects, [decide(&again, "write_file", Ruling::Approve)]);
+        assert_eq!(tools(&state)[0].consent, Consent::AlwaysAllowed);
+
+        let (_, effects) = ask(&mut state, "call_3", "bash", Value::Null, start + LATER);
+        assert!(effects.is_empty(), "another tool still asks");
+    }
+
+    #[test]
+    fn stopping_refuses_every_waiting_call_before_it_hangs_up() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        let turn = running(&mut state, start);
+        let (first, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        let (second, _) = ask(&mut state, "call_2", "bash", Value::Null, start);
+
+        let effects = state.apply(Event::StopRequested);
+
+        assert_eq!(
+            effects,
+            [
+                decide(&first, "write_file", Ruling::Refuse(Refusal::Unanswered)),
+                decide(&second, "bash", Ruling::Refuse(Refusal::Unanswered)),
+                Effect::CancelTurn { answer: turn },
+            ]
+        );
+        let shown = tools(&state);
+        assert_eq!(shown[0].consent, Consent::Unanswered);
+        assert_eq!(shown[1].consent, Consent::Unanswered);
+        assert_eq!(step(&state), Step::Stopping);
+
+        // A click on a question that stopping took down answers nothing.
+        assert!(answer(&mut state, &first, Answer::Yes, start + LATER).is_empty());
+    }
+
+    #[test]
+    fn a_question_that_arrives_while_stopping_is_refused_unasked() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        state.apply(Event::StopRequested);
+
+        let (approval, effects) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        assert_eq!(
+            effects,
+            [decide(
+                &approval,
+                "bash",
+                Ruling::Refuse(Refusal::Unanswered)
+            )]
+        );
+        assert!(tools(&state).is_empty());
+    }
+
+    #[test]
+    fn a_question_with_no_turn_running_is_refused_unasked() {
+        let mut state = ChatState::new();
+
+        let (approval, effects) = ask(&mut state, "call_1", "bash", Value::Null, Instant::now());
+
+        assert_eq!(
+            effects,
+            [decide(
+                &approval,
+                "bash",
+                Ruling::Refuse(Refusal::Unanswered)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ends_refuses_what_still_waits_and_says_so_in_the_record() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        let turn = running(&mut state, start);
+        started(&mut state, "call_0", "read_file", Value::Null);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        let effects = state.apply(Event::Finished {
+            answer: turn,
+            outcome: Outcome::Failed {
+                reason: "the model went away".to_owned(),
+            },
+            at: start + LATER,
+        });
+
+        assert_eq!(
+            effects,
+            [
+                decide(&approval, "bash", Ruling::Refuse(Refusal::Unanswered)),
+                Effect::StopClock,
+            ]
+        );
+        let view = state.view();
+        let row = view.settled.last().expect("the answer row");
+        assert_eq!(row.tools.len(), 2);
+        assert_eq!(row.tools[0].progress, Progress::Unfinished);
+        assert_eq!(row.tools[1].consent, Consent::Unanswered);
+        assert_eq!(row.tools[1].progress, Progress::Unfinished);
+    }
+
+    #[test]
+    fn a_call_that_ended_without_the_person_takes_its_question_down() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        started(&mut state, "call_1", "bash", Value::Null);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        let effects = ended(&mut state, "call_1", false);
+
+        assert_eq!(
+            effects,
+            [decide(
+                &approval,
+                "bash",
+                Ruling::Refuse(Refusal::Unanswered)
+            )]
+        );
+        assert_eq!(tools(&state)[0].consent, Consent::Unanswered);
+        assert!(answer(&mut state, &approval, Answer::Yes, start + LATER).is_empty());
+    }
+
+    #[test]
+    fn an_answer_with_tools_keeps_its_text_as_it_arrived() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        let turn = running(&mut state, start);
+        started(&mut state, "call_1", "read_file", Value::Null);
+        ended(&mut state, "call_1", true);
+        state.apply(Event::RoundStarted);
+        state.apply(Event::Token {
+            answer: turn.clone(),
+            text: " Done.".to_owned(),
+        });
+
+        state.apply(Event::Finished {
+            answer: turn,
+            outcome: answered("Done."),
+            at: start + LATER,
+        });
+
+        let view = state.view();
+        let row = view.settled.last().expect("the answer row");
+        assert_eq!(&*row.text, "On it. Done.");
+        assert_eq!(row.tools.len(), 1);
+        assert_eq!(row.tools[0].at, "On it.".len());
+        assert!(row.receipt.is_some());
+    }
+
+    #[test]
+    fn a_restored_answer_in_several_pieces_is_one_answer() {
+        let rows = [
+            Row::complete(Role::User, "list the folder"),
+            Row::complete(Role::Assistant, "I will look."),
+            Row::complete(Role::Assistant, "There are two files."),
+            Row::complete(Role::User, "thanks"),
+        ];
+
+        let view = ChatState::restored(rows).view();
+
+        let shown: Vec<_> = view
+            .settled
+            .iter()
+            .map(|row| (row.role, row.text.as_ref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::User, "list the folder"),
+                (Role::Assistant, "I will look.\n\nThere are two files."),
+                (Role::User, "thanks"),
+                (Role::Assistant, ""),
+            ]
+        );
     }
 }

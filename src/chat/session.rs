@@ -5,17 +5,27 @@
 //! and the outcome of a turn. The actor feeds each one to its
 //! [`ChatState`], carries out the effects and publishes the new
 //! [`ChatView`]. It never waits for anything inside a handler.
+//!
+//! It also answers the engine's question "may this call run?". The engine
+//! asks with a request, and the session keeps the request's reply address
+//! until the person has answered in the window. A reply address that is
+//! dropped instead, because the turn was stopped or the session ended, is a
+//! no: the engine hears that no answer is coming and refuses the call.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::conversation::Conversation;
-use acton_ai::messages::LLMStreamStart;
-use acton_ai::messages::MessageRole;
+use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, MessageRole, TurnLifecycle};
+use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
-use super::state::{ChatState, ChatView, Effect, EntryId, Event, Role, Row};
+use super::state::{ChatState, ChatView, Effect, EntryId, Event, Role, Row, Ruling};
+use super::tools::{Answer, ApprovalId};
 use super::turn::{self, TurnFinished, TurnToken};
+use crate::trust;
 
 /// How often the elapsed time of a running turn is refreshed.
 const TICK: Duration = Duration::from_millis(100);
@@ -30,7 +40,29 @@ pub enum Intent {
     },
     /// Stop the turn in flight.
     Stop,
+    /// Answer the question of whether a call may run.
+    Answer {
+        /// The question being answered. An answer reaches only the question
+        /// it names.
+        approval: ApprovalId,
+        /// What they said.
+        answer: Answer,
+    },
 }
+
+/// The engine asks whether a tool call may run. The reply is the decision.
+#[acton_message]
+pub(crate) struct MayRun {
+    /// The call.
+    pub(crate) invocation: ToolInvocation,
+}
+
+impl Request for MayRun {
+    type Response = ApprovalDecision;
+}
+
+/// A decision on its way back to the engine.
+type Decided = (OutboundEnvelope, ApprovalDecision);
 
 /// The clock, while a turn runs.
 #[acton_message]
@@ -48,6 +80,9 @@ pub struct Session {
     stop: Option<oneshot::Sender<()>>,
     /// The repeating tick, while a turn runs.
     clock: Option<ScheduledSend>,
+    /// Where the engine waits for each open question's answer. Dropping an
+    /// entry tells the engine that no answer is coming.
+    waiting: HashMap<ApprovalId, OutboundEnvelope>,
 }
 
 impl Default for Session {
@@ -58,6 +93,7 @@ impl Default for Session {
             conversation: None,
             stop: None,
             clock: None,
+            waiting: HashMap::new(),
         }
     }
 }
@@ -80,50 +116,109 @@ pub fn configure(
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
 
+    // The handlers that can settle a question hand the decision back to the
+    // engine before they take the next message. The rest never wait.
     session
-        .mutate_on_sync::<Intent>(|actor, ctx| {
+        .mutate_on::<Intent>(|actor, ctx| {
+            let at = now(actor);
             let event = match ctx.message() {
                 Intent::Submit { text } => Event::Submitted {
                     question: EntryId::new(),
                     answer: EntryId::new(),
                     text: text.clone(),
-                    at: now(actor),
+                    at,
                 },
                 Intent::Stop => Event::StopRequested,
+                Intent::Answer { approval, answer } => Event::Answered {
+                    approval: approval.clone(),
+                    answer: *answer,
+                    at,
+                },
             };
-            advance(actor, event);
+            Reply::pending(deliver(advance(actor, event)))
         })
-        .mutate_on_sync::<LLMStreamStart>(|actor, _| advance(actor, Event::RoundStarted))
-        .mutate_on_sync::<TurnToken>(|actor, ctx| {
-            let TurnToken { answer, text } = ctx.message().clone();
-            advance(actor, Event::Token { answer, text });
-        })
-        .mutate_on_sync::<Tick>(|actor, _| {
+        .mutate_on::<MayRun>(|actor, ctx| {
+            let ToolInvocation {
+                tool_name,
+                arguments,
+                tool_call_id,
+                ..
+            } = ctx.message().invocation.clone();
+            // The question gets a name of its own, and the engine's reply
+            // address waits under that name for the person's answer.
+            let approval = ApprovalId::new();
+            actor
+                .model
+                .waiting
+                .insert(approval.clone(), ctx.reply_envelope());
             let at = now(actor);
-            advance(actor, Event::Ticked { at });
+            Reply::pending(deliver(advance(
+                actor,
+                Event::Asked {
+                    approval,
+                    call: Arc::from(tool_call_id),
+                    tool: Arc::from(tool_name),
+                    arguments: Arc::new(arguments),
+                    at,
+                },
+            )))
         })
-        .mutate_on_sync::<TurnFinished>(|actor, ctx| {
+        .mutate_on::<LLMStreamToolResult>(|actor, ctx| {
+            let result = ctx.message().clone();
+            Reply::pending(deliver(advance(
+                actor,
+                Event::ToolFinished {
+                    turn: Arc::from(result.turn_id.to_string()),
+                    call: Arc::from(result.tool_call_id),
+                    success: result.success,
+                    summary: Arc::from(result.summary),
+                    output: result.output.map(Arc::new),
+                },
+            )))
+        })
+        .mutate_on::<TurnFinished>(|actor, ctx| {
             let TurnFinished { answer, outcome } = ctx.message().clone();
             let at = now(actor);
-            advance(
+            Reply::pending(deliver(advance(
                 actor,
                 Event::Finished {
                     answer,
                     outcome,
                     at,
                 },
-            );
+            )))
+        })
+        .mutate_on_sync::<LLMStreamStart>(|actor, _| note(actor, Event::RoundStarted))
+        .mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
+            if let Some(event) = lifecycle_event(ctx.message()) {
+                note(actor, event);
+            }
+        })
+        .mutate_on_sync::<TurnToken>(|actor, ctx| {
+            let TurnToken { answer, text } = ctx.message().clone();
+            note(actor, Event::Token { answer, text });
+        })
+        .mutate_on_sync::<Tick>(|actor, _| {
+            let at = now(actor);
+            note(actor, Event::Ticked { at });
         });
 
     // The window may already be open, so show what was restored.
     session.after_start(|actor| {
         actor.model.feed.send_replace(actor.model.state.view());
         let handle = actor.handle().clone();
-        Reply::pending(async move { handle.subscribe::<LLMStreamStart>().await })
+        Reply::pending(async move {
+            handle.subscribe::<LLMStreamStart>().await;
+            handle.subscribe::<TurnLifecycle>().await;
+            handle.subscribe::<LLMStreamToolResult>().await;
+        })
     });
 
     // A session that stops hangs up its turn, so the task that waits on the
-    // engine ends and the stop does not wait for the model.
+    // engine ends and the stop does not wait for the model. Every question
+    // still open goes with it, twice over: the engine lets go of a call
+    // whose turn was hung up, and the reply addresses kept here are dropped
+    // with the session, which tells the engine that no answer is coming.
     session.before_stop(|actor| {
         hang_up(actor.model.stop.as_ref());
         if let Some(clock) = actor.model.clock.as_ref() {
@@ -155,21 +250,79 @@ fn hang_up(stop: Option<&oneshot::Sender<()>>) {
     }
 }
 
-/// Feeds one event to the state machine, carries out what it asks for and
-/// publishes the result.
-fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) {
-    for effect in actor.model.state.apply(event) {
-        perform(actor, effect);
+/// What the engine's own account of a turn means for the conversation: the
+/// name of the turn it started, and each tool call it announces.
+fn lifecycle_event(lifecycle: &TurnLifecycle) -> Option<Event> {
+    match lifecycle {
+        TurnLifecycle::TurnStarted { turn_id, .. } => Some(Event::EngineTurnStarted {
+            turn: Arc::from(turn_id.to_string()),
+        }),
+        TurnLifecycle::ToolStarted {
+            turn_id,
+            tool_call_id,
+            tool_name,
+            arguments,
+            ..
+        } => Some(Event::ToolStarted {
+            turn: Arc::from(turn_id.to_string()),
+            call: Arc::from(tool_call_id.as_str()),
+            name: Arc::from(tool_name.as_str()),
+            arguments: Arc::new(arguments.clone()),
+        }),
+        // How a call ended arrives with its output, as a tool result.
+        _ => None,
     }
-    actor.model.feed.send_replace(actor.model.state.view());
 }
 
-fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) {
+/// Feeds one event to the state machine, carries out what it asks for and
+/// publishes the result. Returns the decisions to hand back to the engine.
+fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Decided> {
+    let decided = actor
+        .model
+        .state
+        .apply(event)
+        .into_iter()
+        .filter_map(|effect| perform(actor, effect))
+        .collect();
+    actor.model.feed.send_replace(actor.model.state.view());
+    decided
+}
+
+/// [`advance`] for an event that settles no question.
+///
+/// If one ever did, its decision would be dropped here, and a dropped
+/// decision is a refusal.
+fn note(actor: &mut ManagedActor<Started, Session>, event: Event) {
+    drop(advance(actor, event));
+}
+
+/// Hands decisions back to the engine, each to the request that asked.
+///
+/// The one thing a handler of the session waits for. Each send goes into a
+/// channel whose other end is a request that is waiting for exactly this,
+/// so it never waits on another actor's mailbox.
+async fn deliver(decided: Vec<Decided>) {
+    for (reply, decision) in decided {
+        reply.send(decision).await;
+    }
+}
+
+fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option<Decided> {
     match effect {
-        Effect::StartTurn { answer, text } => {
-            let Some(conversation) = actor.model.conversation.clone() else {
-                return;
+        Effect::Decide {
+            approval,
+            tool,
+            ruling,
+        } => {
+            let reply = actor.model.waiting.remove(&approval)?;
+            let decision = match ruling {
+                Ruling::Approve => ApprovalDecision::Approve,
+                Ruling::Refuse(why) => trust::refuse(&tool, why),
             };
+            return Some((reply, decision));
+        }
+        Effect::StartTurn { answer, text } => {
+            let conversation = actor.model.conversation.clone()?;
             let (stop, stopped) = oneshot::channel();
             actor.model.stop = Some(stop);
             let session = actor.handle().clone();
@@ -196,4 +349,5 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) {
             }
         }
     }
+    None
 }

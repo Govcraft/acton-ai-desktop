@@ -4,23 +4,38 @@
 //! here and nothing is decided here.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::config::ActonAIConfig;
-use acton_ai::prelude::{ActonAI, ProviderConfig};
+use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
+use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
+use crate::trust::{self, Changes, Folder, NoFolder, Sandbox, Tools};
 
 /// What the model is told about where its answers appear.
 const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
 shown as formatted Markdown: headings, lists, tables and code blocks.";
+
+/// What the model is told when it has tools.
+fn system_prompt(tools: &ToolSetup) -> String {
+    match tools {
+        ToolSetup::Off(_) => SYSTEM_PROMPT.to_owned(),
+        ToolSetup::In { folder, .. } => format!(
+            "{SYSTEM_PROMPT} You have tools that read and change files and run commands in the \
+             folder {}. Use paths inside that folder. The person sees every call, and approves \
+             each one that changes something before it runs.",
+            folder.display()
+        ),
+    }
+}
 
 /// The root of the app's own actors. It starts each conversation's session
 /// and starts it again if it ever ends by accident.
@@ -35,6 +50,13 @@ pub struct Engine {
     intents: Intents,
     /// The session, across its restarts.
     session: SupervisedChild,
+    /// What every call that can change something has to pass, when the
+    /// window is the one that decides.
+    gate: Option<Gate>,
+    /// What the setup said about changes.
+    changes: Option<Changes>,
+    /// Why the model has no tools, when it has none.
+    no_tools: Option<NoFolder>,
 }
 
 /// Which model the engine answers with.
@@ -47,31 +69,138 @@ pub enum Model {
     Configured(Box<ActonAIConfig>),
 }
 
+/// The tools the model is to have.
+#[derive(Clone, Debug)]
+pub enum ToolSetup {
+    /// None, and why.
+    Off(NoFolder),
+    /// The built-in tools, confined to a folder.
+    In {
+        /// The folder.
+        folder: PathBuf,
+        /// What happens to a call that can change something.
+        changes: Changes,
+        /// How commands and file writes are kept in.
+        sandbox: Sandbox,
+    },
+}
+
+impl ToolSetup {
+    /// The built-in tools in `folder`, held back the way a setup with
+    /// nothing to say about it holds them back.
+    #[must_use]
+    pub fn in_folder(folder: Folder) -> Self {
+        Self::of(folder, Changes::Ask, Sandbox::Default)
+    }
+
+    /// The built-in tools in `folder`, or none when there is no folder.
+    #[must_use]
+    pub fn of(folder: Folder, changes: Changes, sandbox: Sandbox) -> Self {
+        match folder {
+            Ok(folder) => Self::In {
+                folder,
+                changes,
+                sandbox,
+            },
+            Err(why) => Self::Off(why),
+        }
+    }
+}
+
+/// What to start the engine with.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// The model that answers.
+    pub model: Model,
+    /// The tools it has.
+    pub tools: ToolSetup,
+}
+
+impl From<Model> for Launch {
+    /// A model with no tools.
+    fn from(model: Model) -> Self {
+        Self {
+            model,
+            tools: ToolSetup::Off(NoFolder::Unusable("no folder was given".to_owned())),
+        }
+    }
+}
+
+/// Gives the builder its model.
+fn with_model(
+    builder: ActonAIBuilder,
+    model: Model,
+    tools: &ToolSetup,
+) -> anyhow::Result<ActonAIBuilder> {
+    match model {
+        Model::Scripted(pace) => Ok(builder.provider_client(
+            scripted::PROVIDER,
+            ProviderConfig::custom(scripted::MODEL),
+            Arc::new(ScriptedModel::new(pace)),
+        )),
+        Model::Configured(mut config) => {
+            // The setup's rules for tools mean nothing to a model that has
+            // none, and a sandbox nobody uses must not stop the app starting.
+            if matches!(tools, ToolSetup::Off(_)) {
+                config.sandbox = None;
+                config.tool_policy = None;
+            }
+            builder
+                .apply_config(*config)
+                .context("the setup could not be applied")
+        }
+    }
+}
+
+/// Gives the builder its tools, and the gate every call that can change
+/// something has to pass.
+fn with_tools(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Option<Gate>) {
+    let ToolSetup::In {
+        folder,
+        changes,
+        sandbox,
+    } = tools
+    else {
+        return (builder, None);
+    };
+    let builder = trust::confine(builder, folder, *sandbox);
+    // A setup that lists the tools that may run has approved them in
+    // writing. The engine's own rules refuse every other call, and nobody
+    // is asked.
+    if *changes == Changes::AsListed {
+        return (builder, None);
+    }
+    let gate = Gate::new(*changes);
+    let asked = gate.clone();
+    let builder = builder.on_tool_approval(move |invocation| {
+        let gate = asked.clone();
+        async move { gate.decide(invocation).await }
+    });
+    (builder, Some(gate))
+}
+
 impl Engine {
     /// Starts the engine with one conversation.
     ///
-    /// The engine is given providers and their spend cap and nothing else:
-    /// no tools, no MCP servers and no database, so it leaves the `acton-ai`
-    /// command's own sessions alone.
+    /// The engine is given a model, its spend cap and, when there is a
+    /// folder for them, the built-in tools. It gets no MCP servers and no
+    /// database, so it leaves the `acton-ai` command's own sessions alone.
     ///
     /// # Errors
     ///
     /// Fails if the engine or one of the actors cannot start.
-    pub async fn launch(model: Model) -> anyhow::Result<(Self, Bridge)> {
+    pub async fn launch(launch: impl Into<Launch>) -> anyhow::Result<(Self, Bridge)> {
+        let Launch { model, tools } = launch.into();
         let builder = ActonAI::builder().app_name(setup::APP);
-        let builder = match model {
-            Model::Scripted(pace) => builder.provider_client(
-                scripted::PROVIDER,
-                ProviderConfig::custom(scripted::MODEL),
-                Arc::new(ScriptedModel::new(pace)),
-            ),
-            Model::Configured(config) => builder
-                .apply_config(*config)
-                .context("the setup could not be applied")?,
-        };
+        let builder = with_model(builder, model, &tools)?;
+        let (builder, gate) = with_tools(builder, &tools);
         let ai = builder.launch().await.context("the engine did not start")?;
 
-        let conversation = ai.conversation().system(SYSTEM_PROMPT).build().await;
+        let conversation = ai
+            .conversation()
+            .system(system_prompt(&tools))
+            .build()
+            .await;
         let (bridge, inlet, publish) = bridge::open();
 
         let mut runtime = ai.runtime().clone();
@@ -94,6 +223,10 @@ impl Engine {
             })
             .await
             .context("the session did not start")?;
+        // From here on a call that can change something has someone to ask.
+        if let Some(gate) = &gate {
+            gate.staff(session.clone());
+        }
 
         // Tracked by the workspace, so it is part of its shutdown.
         drop(
@@ -103,14 +236,46 @@ impl Engine {
         );
 
         let intents = bridge.intents.clone();
+        let (changes, no_tools) = match tools {
+            ToolSetup::In { changes, .. } => (Some(changes), None),
+            ToolSetup::Off(why) => (None, Some(why)),
+        };
         Ok((
             Self {
                 ai,
                 intents,
                 session,
+                gate,
+                changes,
+                no_tools,
             },
             bridge,
         ))
+    }
+
+    /// What the engine asks before a call that can change something runs.
+    /// `None` when the model has no tools, or the setup lists the ones that
+    /// may run.
+    #[must_use]
+    pub fn gate(&self) -> Option<Gate> {
+        self.gate.clone()
+    }
+
+    /// The tools the model has, as the engine itself reports them: the
+    /// folder it confines them to and whether its sandbox is in force.
+    #[must_use]
+    pub fn tools(&self) -> Tools {
+        match (self.ai.workspace(), self.changes, &self.no_tools) {
+            (Some(folder), Some(changes), _) => Tools::On {
+                folder: folder.to_owned(),
+                sandboxed: self.ai.sandbox_config().is_some(),
+                changes,
+            },
+            (_, _, Some(why)) => Tools::Off(why.clone()),
+            _ => Tools::Off(NoFolder::Unusable(
+                "the engine confined them to no folder".to_owned(),
+            )),
+        }
     }
 
     /// The provider that answers and the model it serves.
@@ -159,6 +324,8 @@ pub struct Opened {
     pub bridge: Bridge,
     /// What answers, for showing.
     pub using: Using,
+    /// The tools it has, for showing.
+    pub tools: Tools,
 }
 
 /// Starts the engine on the scripted model.
@@ -167,12 +334,17 @@ pub struct Opened {
 ///
 /// Returns the [`Problem`] to show when the engine or one of the actors
 /// cannot start.
-pub async fn open_scripted(pace: Pace) -> Result<Opened, Problem> {
-    let (engine, bridge) = Engine::launch(Model::Scripted(pace))
+pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem> {
+    let launch = Launch {
+        model: Model::Scripted(pace),
+        tools: ToolSetup::in_folder(folder),
+    };
+    let (engine, bridge) = Engine::launch(launch)
         .await
         .map_err(|error| Problem::Engine {
             reason: format!("{error:#}"),
         })?;
+    let tools = engine.tools();
     Ok(Opened {
         engine,
         bridge,
@@ -180,6 +352,7 @@ pub async fn open_scripted(pace: Pace) -> Result<Opened, Problem> {
             model: scripted::MODEL.to_owned(),
             via: Via::Script,
         },
+        tools,
     })
 }
 
@@ -188,15 +361,21 @@ pub async fn open_scripted(pace: Pace) -> Result<Opened, Problem> {
 /// # Errors
 ///
 /// Returns the [`Problem`] to show when the engine does not accept the setup.
-pub async fn open(setup: Setup) -> Result<Opened, Problem> {
-    let Setup { source, config } = setup;
-    let (engine, bridge) = Engine::launch(Model::Configured(Box::new(config)))
+pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
+    let tools = ToolSetup::of(folder, setup.changes, setup.sandbox());
+    let Setup { source, config, .. } = setup;
+    let launch = Launch {
+        model: Model::Configured(Box::new(config)),
+        tools,
+    };
+    let (engine, bridge) = Engine::launch(launch)
         .await
         .map_err(|error| Problem::Unusable {
             file: source.file.clone(),
             reason: format!("{error:#}"),
         })?;
     let (name, model) = engine.answering();
+    let tools = engine.tools();
     Ok(Opened {
         engine,
         bridge,
@@ -207,6 +386,7 @@ pub async fn open(setup: Setup) -> Result<Opened, Problem> {
                 file: source.file,
             },
         },
+        tools,
     })
 }
 
@@ -217,6 +397,16 @@ pub enum Source {
     Script(Pace),
     /// The first setup file of these that exists.
     Files(Vec<Candidate>),
+}
+
+/// The folder the tools of this run work in: the one named, or the one the
+/// app was started in unless that is the home folder or the root.
+pub fn folder_here(named: Option<&Path>) -> Folder {
+    trust::folder(
+        named,
+        std::env::current_dir().ok().as_deref(),
+        dirs::home_dir().as_deref(),
+    )
 }
 
 /// What a window opens with: an engine on its way, or the reason there is
@@ -263,11 +453,47 @@ impl Pending {
 /// minute when a server loads its model first, so nothing waits for it: the
 /// window opens with [`Opening::Starting`] and says what it is waiting for.
 #[must_use]
-pub fn begin(source: Source, workers: &tokio::runtime::Handle) -> Opening {
+pub fn begin(source: Source, folder: Folder, workers: &tokio::runtime::Handle) -> Opening {
+    start(source, folder, workers, std::future::ready(()))
+}
+
+/// Stops an engine and starts another in its place, with its tools in
+/// `folder`. The conversation of the first one ends with it.
+///
+/// This is how the person gives the model tools after the app was started
+/// where it gets none: the folder is fixed when an engine starts, so a new
+/// folder is a new engine.
+#[must_use]
+pub fn reopen(previous: Shutdown, source: Source, folder: Folder) -> Opening {
+    let workers = previous.workers.clone();
+    // The stop is under way from here on, whatever becomes of the start.
+    let stopped = previous.begin();
+    start(source, folder, &workers, stopped)
+}
+
+/// Starts the engine on the workers once `first` has ended.
+fn start(
+    source: Source,
+    folder: Folder,
+    workers: &tokio::runtime::Handle,
+    first: impl Future<Output = ()> + Send + 'static,
+) -> Opening {
     let (source, engine) = match source {
-        Source::Script(pace) => (None, workers.spawn(open_scripted(pace))),
+        Source::Script(pace) => (
+            None,
+            workers.spawn(async move {
+                first.await;
+                open_scripted(pace, folder).await
+            }),
+        ),
         Source::Files(candidates) => match setup::read(&candidates) {
-            Ok(setup) => (Some(setup.source.file.clone()), workers.spawn(open(setup))),
+            Ok(setup) => (
+                Some(setup.source.file.clone()),
+                workers.spawn(async move {
+                    first.await;
+                    open(setup, folder).await
+                }),
+            ),
             Err(problem) => return Opening::Refused(problem),
         },
     };
@@ -301,7 +527,7 @@ impl Shutdown {
 
     /// Starts stopping the engine. The returned future ends when the actors
     /// have stopped, or after a few seconds if they have not.
-    pub fn begin(self) -> impl Future<Output = ()> + 'static {
+    pub fn begin(self) -> impl Future<Output = ()> + Send + 'static {
         let Self { engine, workers } = self;
         let stopping = workers
             .spawn(async move { tokio::time::timeout(STOP_DEADLINE, engine.shutdown()).await });
