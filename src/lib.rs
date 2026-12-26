@@ -27,6 +27,7 @@ pub mod library;
 pub mod models;
 pub mod number;
 pub mod scripted;
+pub mod servers;
 pub mod settings;
 pub mod setup;
 pub mod spent;

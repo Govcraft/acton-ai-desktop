@@ -256,6 +256,7 @@ mod tests {
             confinement,
             changes,
             safeguards: Safeguards::default(),
+            servers: Arc::default(),
         }
     }
 

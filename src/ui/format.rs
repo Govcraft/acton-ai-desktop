@@ -15,7 +15,8 @@ use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{
     Blocked, Capped, Line, Missed, Offer, Origin, Place, PlanCap, PlanNote, Running,
 };
-use crate::trust::Tools;
+use crate::servers::{Server, Whereabouts};
+use crate::trust::{Changes, Tools, shown};
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
@@ -290,6 +291,83 @@ pub fn place(tools: &Tools, home: Option<&Path>) -> String {
             folder(place, home),
             confinement.meaning()
         ),
+    }
+}
+
+/// Who a call to a server's tool is given to, for the question about it.
+///
+/// The folder and the sandbox hold the built-in tools and no server, so
+/// this says so where the question about a built-in tool names them.
+#[must_use]
+pub fn given_to(server: &Server) -> String {
+    let name = shown::name(&server.name);
+    match &server.whereabouts {
+        Whereabouts::Program(_) => format!(
+            "Runs in {name}, an MCP server from your setup. It is a program of its own: the \
+             folder and the sandbox do not hold it."
+        ),
+        Whereabouts::Host(host) => format!(
+            "Sent to {name} at {}, an MCP server from your setup. The folder and the sandbox \
+             do not hold what it does.",
+            shown::name(host)
+        ),
+    }
+}
+
+/// Where a server is, for the settings page.
+#[must_use]
+pub fn server_place(server: &Server) -> String {
+    match &server.whereabouts {
+        Whereabouts::Program(command) => {
+            format!("A program on this computer: {}", shown::name(command))
+        }
+        Whereabouts::Host(host) => format!("Reached at {}", shown::name(host)),
+    }
+}
+
+/// The tools a server offers, for the settings page.
+#[must_use]
+pub fn server_tools(server: &Server) -> String {
+    let names: Vec<String> = server.own_names().map(shown::name).collect();
+    match names.as_slice() {
+        [] => "It offers no tools.".to_owned(),
+        [one] => format!("1 tool: {one}"),
+        many => format!("{} tools: {}", many.len(), many.join(", ")),
+    }
+}
+
+/// What stands under the servers on the settings page.
+#[must_use]
+pub fn servers_note(tools: &Tools) -> &'static str {
+    match tools {
+        Tools::Off(_) => {
+            "The model has no tools in this chat, so no MCP server of the setup file is started."
+        }
+        Tools::On { servers, .. } if servers.is_empty() => {
+            "The setup file names none. A [mcp_servers.NAME] section adds one, and the app \
+             starts it with the next chat."
+        }
+        Tools::On {
+            changes: Changes::Ask,
+            ..
+        } => {
+            "They were started with this chat. You are asked before a call, because the \
+             sandbox does not hold a server."
+        }
+        Tools::On {
+            changes: Changes::Refuse,
+            ..
+        } => {
+            "They were started with this chat. Every call to one is refused, because it could \
+             change something."
+        }
+        Tools::On {
+            changes: Changes::AsListed,
+            ..
+        } => {
+            "They were started with this chat. The tools the setup file lists run without a \
+             question, and every other call is refused. The sandbox does not hold a server."
+        }
     }
 }
 
@@ -1274,6 +1352,77 @@ mod tests {
         );
     }
 
+    fn server(whereabouts: Whereabouts, tools: &[&str]) -> Server {
+        Server {
+            name: Arc::from("notes"),
+            whereabouts,
+            tools: tools.iter().map(|tool| Arc::from(*tool)).collect(),
+            notices: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn a_call_to_a_server_is_never_said_to_be_held_by_the_folder_or_the_sandbox() {
+        let program = server(Whereabouts::Program(Arc::from("note-server")), &[]);
+        let away = server(Whereabouts::Host(Arc::from("mcp.example.com")), &[]);
+
+        for (server, how) in [
+            (&program, "Runs in notes"),
+            (&away, "Sent to notes at mcp.example.com"),
+        ] {
+            let said = given_to(server);
+            assert!(said.starts_with(how), "{said}");
+            assert!(said.contains("the sandbox do not hold"), "{said}");
+        }
+        assert_eq!(
+            server_place(&program),
+            "A program on this computer: note-server"
+        );
+        assert_eq!(server_place(&away), "Reached at mcp.example.com");
+    }
+
+    #[test]
+    fn a_servers_tools_are_named_as_the_server_names_them() {
+        let with = |tools: &[&str]| {
+            server_tools(&server(
+                Whereabouts::Program(Arc::from("note-server")),
+                tools,
+            ))
+        };
+
+        assert_eq!(with(&[]), "It offers no tools.");
+        assert_eq!(with(&["mcp__notes__add"]), "1 tool: add");
+        assert_eq!(
+            with(&["mcp__notes__add", "mcp__notes__find"]),
+            "2 tools: add, find"
+        );
+    }
+
+    #[test]
+    fn the_page_says_what_happens_to_a_servers_calls() {
+        use crate::trust::{Confinement, NoFolder, Safeguards};
+
+        let tools = |changes, servers: Arc<[Server]>| Tools::On {
+            folder: PathBuf::from("/home/dana"),
+            confinement: Confinement::Kernel,
+            changes,
+            safeguards: Safeguards::default(),
+            servers,
+        };
+        let one = || {
+            Arc::from([server(
+                Whereabouts::Program(Arc::from("note-server")),
+                &["mcp__notes__add"],
+            )])
+        };
+
+        assert!(servers_note(&Tools::Off(NoFolder::Home)).contains("no MCP server"));
+        assert!(servers_note(&tools(Changes::Ask, Arc::default())).contains("names none"));
+        assert!(servers_note(&tools(Changes::Ask, one())).contains("asked before a call"));
+        assert!(servers_note(&tools(Changes::Refuse, one())).contains("is refused"));
+        assert!(servers_note(&tools(Changes::AsListed, one())).contains("without a question"));
+    }
+
     #[test]
     fn what_keeps_a_command_from_a_sign_in_is_said_in_the_engines_words() {
         use crate::trust::{Changes, Confinement, NoFolder, Safeguards};
@@ -1286,6 +1435,7 @@ mod tests {
                 shell_each_time,
                 notices: notices.iter().map(|notice| Arc::from(*notice)).collect(),
             },
+            servers: Arc::default(),
         };
 
         // Nothing to say in a folder with no sign-in in it.
@@ -1325,6 +1475,7 @@ mod tests {
             confinement: crate::trust::Confinement::Kernel,
             changes: crate::trust::Changes::Ask,
             safeguards: crate::trust::Safeguards::default(),
+            servers: Arc::default(),
         };
         let home = Path::new("/home/dana");
         let here = tools("/home/dana/code/acton-ai");
