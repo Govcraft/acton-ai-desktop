@@ -10,10 +10,13 @@ use std::time::Duration;
 
 use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use acton_ai_desktop::account::Remembered;
+use acton_ai_desktop::chat::state::Answers;
 use acton_ai_desktop::engine::{self, Opened};
-use acton_ai_desktop::settings::{By, Feed, Kept, Listing, SettingsView, Was};
+use acton_ai_desktop::settings::{
+    By, Entry, Feed, Kept, Listing, SettingsView, Was, grouped, here,
+};
 use acton_ai_desktop::setup::{self, Candidate, Origin};
-use acton_ai_desktop::trust::NoFolder;
+use acton_ai_desktop::trust::{Changes, Confinement, NoFolder, Safeguards, Tools};
 use acton_ai_testkit::{MockServer, Round};
 use acton_reactive::prelude::ActorHandleInterface as _;
 
@@ -77,8 +80,17 @@ impl Rig {
 
     /// The engine on that setup file, as the file of `origin`.
     async fn open(&self, origin: Origin) -> Result<Opened, Box<dyn std::error::Error>> {
+        self.open_on(origin, &self.text()).await
+    }
+
+    /// The engine on a setup file that says `text`.
+    async fn open_on(
+        &self,
+        origin: Origin,
+        text: &str,
+    ) -> Result<Opened, Box<dyn std::error::Error>> {
         let file = self.file();
-        std::fs::write(&file, self.text())?;
+        std::fs::write(&file, text)?;
         let setup =
             setup::read(&[Candidate { origin, file }]).map_err(|problem| format!("{problem:?}"))?;
         engine::open_signed(
@@ -93,11 +105,18 @@ impl Rig {
     }
 }
 
+fn setting<'a>(view: &'a SettingsView, key: &str) -> Option<&'a Entry> {
+    view.entries.iter().find(|entry| &*entry.key == key)
+}
+
+/// What `key` holds, as a setup file writes it.
 fn value<'a>(view: &'a SettingsView, key: &str) -> Option<&'a str> {
-    view.entries
-        .iter()
-        .find(|entry| &*entry.key == key)
-        .map(|entry| &*entry.value)
+    setting(view, key).and_then(|entry| entry.value.as_deref())
+}
+
+/// What `key` holds, as the engine's list shows it.
+fn reads<'a>(view: &'a SettingsView, key: &str) -> Option<&'a str> {
+    setting(view, key).map(|entry| &*entry.shown)
 }
 
 fn read(file: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -115,22 +134,39 @@ async fn the_window_is_shown_what_the_engine_holds_and_no_credential() -> Outcom
     })
     .await?;
 
-    // The keeper's own list, by name, as a setup file writes each value.
+    // The keeper's own list. Each value is held as a setup file writes
+    // it, and read as the engine shows it.
     assert_eq!(value(&view, "default_provider"), Some("\"local\""));
+    assert_eq!(reads(&view, "default_provider"), Some("local"));
     assert_eq!(value(&view, "providers.local.model"), Some("\"model-a\""));
     assert_eq!(value(&view, "providers.local.temperature"), Some("0.7"));
-    let keys: Vec<&str> = view.entries.iter().map(|entry| &*entry.key).collect();
-    let mut sorted = keys.clone();
-    sorted.sort_unstable();
-    assert_eq!(keys, sorted);
-    // That a key is set is said. The key is not.
-    assert!(value(&view, "providers.local.api_key").is_some());
+    // The engine's words for a setting, as they are.
+    let temperature = setting(&view, "providers.local.temperature").ok_or("no temperature")?;
+    assert_eq!(&*temperature.name, "temperature");
+    assert_eq!(&*temperature.group, "Model");
+    assert_eq!(&*temperature.source, "config file");
+    assert_eq!(temperature.provider.as_deref(), Some("local"));
+    assert_eq!(temperature.next, None);
+    assert!(!temperature.about.is_empty());
+    // A setting nothing sets is listed too, with what applies.
+    let sandbox = setting(&view, "sandbox.enabled").ok_or("no sandbox")?;
+    assert_eq!(sandbox.value.as_deref(), Some("true"));
+    assert_eq!(&*sandbox.source, "default");
+    assert_eq!(sandbox.provider, None);
+    // Under the engine's headings, in its order.
+    let headings: Vec<&str> = grouped(&view.entries)
+        .iter()
+        .map(|group| group.heading)
+        .collect();
+    assert_eq!(headings, ["Model", "Safety", "Context", "Chat"]);
+    // That a key is set is said. The key is not, anywhere.
+    let key = setting(&view, "providers.local.api_key").ok_or("no key line")?;
+    assert_eq!(key.value, None);
+    assert_eq!(&*key.shown, "set");
+    let all = format!("{:?}", view.entries);
     assert!(
-        view.entries
-            .iter()
-            .all(|entry| !entry.value.contains(CREDENTIAL)),
-        "a credential reached the window: {:?}",
-        view.entries
+        !all.contains(CREDENTIAL),
+        "a credential reached the window: {all}"
     );
     // The file is the app's own, so the engine may write to it.
     assert_eq!(
@@ -176,11 +212,22 @@ async fn a_change_made_while_the_engine_runs_is_listed_and_recorded() -> Outcome
         "{outcome:?}"
     );
 
-    let view = shown(&mut feed, "the change", |view| {
-        view.revision == 1 && !view.record.is_empty()
+    // The keeper's list follows the change, and says how the setting
+    // reads now, that it holds for this run, and what the next start has.
+    let view = shown(&mut feed, "the change, as the keeper lists it", |view| {
+        view.revision == 1
+            && !view.record.is_empty()
+            && setting(view, "providers.local.temperature")
+                .is_some_and(|entry| &*entry.source == "this run")
     })
     .await?;
     assert_eq!(value(&view, "providers.local.temperature"), Some("0.2"));
+    assert_eq!(reads(&view, "providers.local.temperature"), Some("0.2"));
+    let next = setting(&view, "providers.local.temperature")
+        .and_then(|entry| entry.next.as_ref())
+        .ok_or("the next start has what the file says")?;
+    assert_eq!(&*next.shown, "0.7");
+    assert_eq!(&*next.source, "config file");
     assert_eq!(view.record.len(), 1);
     let change = &view.record[0];
     assert_eq!(&*change.key, "providers.local.temperature");
@@ -280,6 +327,65 @@ async fn the_engine_is_never_told_of_the_commands_file_so_it_cannot_write_it() -
     let view = feed.latest();
     assert!(view.record.is_empty());
     assert_eq!(value(&view, "providers.local.temperature"), Some("0.7"));
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Outcome {
+    // The app starts the engine with the parts of a setup file a chat
+    // uses. The command's own settings are not among them, so the engine
+    // lists its defaults for them whatever the file says, and the window
+    // says on each of those lines that it does not go by it.
+    let rig = Rig::start().await?;
+    let text = format!(
+        "{}\n[cli]\napproval = \"deny\"\nagents_md = false\n\n[defaults]\nmax_tool_rounds = 3\n",
+        rig.text()
+    );
+    let opened = rig.open_on(Origin::Own, &text).await?;
+    let mut feed = opened.engine.settings();
+
+    let view = shown(&mut feed, "the keeper's list", |view| {
+        view.listing == Listing::Listed
+    })
+    .await?;
+
+    // How many times a turn may call tools is handed on, so it counts
+    // and reads as the file says.
+    let rounds = setting(&view, "defaults.max_tool_rounds").ok_or("no tool rounds")?;
+    assert_eq!(rounds.value.as_deref(), Some("3"));
+    assert_eq!(&*rounds.source, "config file");
+    assert_eq!(
+        here(rounds, &Answers::default(), &opened.engine.tools()),
+        None
+    );
+    for key in ["cli.approval", "cli.agents_md"] {
+        let entry = setting(&view, key).ok_or_else(|| format!("{key} is not listed"))?;
+        assert_eq!(&*entry.source, "default", "{key}: {entry:?}");
+        assert!(
+            here(entry, &Answers::default(), &opened.engine.tools()).is_some(),
+            "{key} is listed as if the window went by it"
+        );
+    }
+    // What the window does about a change is its own rule, which it
+    // takes from the file itself.
+    let approval = setting(&view, "cli.approval").ok_or("no approval")?;
+    let changes = setup::read(&[Candidate {
+        origin: Origin::Own,
+        file: rig.file(),
+    }])
+    .map_err(|problem| format!("{problem:?}"))?
+    .changes;
+    assert_eq!(changes, Changes::Refuse);
+    let tools = Tools::On {
+        folder: rig.folder.path().to_owned(),
+        confinement: Confinement::Kernel,
+        changes,
+        safeguards: Safeguards::default(),
+    };
+    let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
+    assert!(said.contains("every change is refused"), "{said}");
 
     opened.engine.shutdown().await?;
     Ok(())

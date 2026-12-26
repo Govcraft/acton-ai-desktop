@@ -1,7 +1,10 @@
 //! What the engine holds, and what changed in it during this run.
 //!
 //! The state is a pure function of two things the keeper says: its list
-//! of keys, and each change it announces. The actor feeds them in as
+//! of settings, and each change it announces. The list is the engine's
+//! own, in the engine's order and words: what each setting is called,
+//! which heading it stands under, how its value reads and where the value
+//! came from. The app adds no setting and names none itself. The actor feeds them in as
 //! [`Event`]s and carries out the one [`Effect`] there is, which is to ask
 //! for the list again.
 
@@ -15,14 +18,67 @@ use crate::setup::Candidate;
 /// not fill memory with them, and the window shows the newest.
 pub const RECORD_MAX: usize = 200;
 
-/// One key the engine's configuration set, and its value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One setting of the engine, as its keeper lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The key as a path through the setup file's tables.
     pub key: Arc<str>,
-    /// The value as a setup file writes it. A credential is written as
-    /// the keeper writes it, which says only that one is set.
-    pub value: Arc<str>,
+    /// What the engine calls the setting.
+    pub name: Arc<str>,
+    /// The heading the engine lists it under.
+    pub group: Arc<str>,
+    /// The engine's sentence on what it does.
+    pub about: Arc<str>,
+    /// The value in force as a setup file writes it, which is how a
+    /// change is announced too. `None` when nothing sets it, and always
+    /// for a credential.
+    pub value: Option<Arc<str>>,
+    /// The value in force, in the engine's words for a list.
+    pub shown: Arc<str>,
+    /// Where the value came from, in the engine's words.
+    pub source: Arc<str>,
+    /// What the next start will have, when that is not what is in force.
+    pub next: Option<Next>,
+    /// The provider it belongs to, for a setting kept under a provider.
+    pub provider: Option<Arc<str>>,
+}
+
+/// What the next start of the engine will have for a setting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Next {
+    /// The value, in the engine's words for a list.
+    pub shown: Arc<str>,
+    /// Where it will come from, in the engine's words.
+    pub source: Arc<str>,
+}
+
+/// The settings under one heading, in the engine's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group<'a> {
+    /// The heading.
+    pub heading: &'a str,
+    /// Its settings.
+    pub entries: Vec<&'a Entry>,
+}
+
+/// `entries` under their headings. The headings come in the order the
+/// engine first names each, and the settings of one stay in its order.
+#[must_use]
+pub fn grouped(entries: &[Entry]) -> Vec<Group<'_>> {
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for entry in entries {
+        match groups
+            .iter_mut()
+            .find(|group| group.heading == &*entry.group)
+        {
+            Some(group) => group.entries.push(entry),
+            None => groups.push(Group {
+                heading: &entry.group,
+                entries: vec![entry],
+            }),
+        }
+    }
+    groups
 }
 
 /// Whether the keeper has said what it holds.
@@ -102,7 +158,7 @@ pub struct SettingsView {
     /// The file the keeper writes a saved change to, if it has one. The
     /// app names one to the engine only when the file is the app's own.
     pub saves_to: Option<PathBuf>,
-    /// Every key the engine's configuration set, by name.
+    /// The engine's settings, in the order its keeper lists them.
     pub entries: Arc<[Entry]>,
     /// The changes announced in this run, oldest first.
     pub record: Arc<[Change]>,
@@ -111,13 +167,13 @@ pub struct SettingsView {
 /// Something the keeper said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Its list of keys.
+    /// Its list of settings.
     Listed {
         /// The keeper's revision of the list.
         revision: u64,
         /// The file it writes a saved change to.
         file: Option<PathBuf>,
-        /// The keys.
+        /// The settings, in the keeper's order.
         entries: Vec<Entry>,
     },
     /// A change it made.
@@ -150,7 +206,7 @@ pub struct SettingsState {
     revision: u64,
     source: Option<Candidate>,
     saves_to: Option<PathBuf>,
-    /// By key, as the keeper sorts them.
+    /// In the keeper's order.
     entries: Vec<Entry>,
     record: VecDeque<Change>,
 }
@@ -218,14 +274,20 @@ impl SettingsState {
         // that follows the list in hand.
         let next = listed && revision == self.revision.saturating_add(1);
         for (key, now) in changes {
-            let was = if next {
-                self.value(&key).map_or(Was::Unset, Was::Value)
-            } else {
-                Was::Unknown
+            // A key the keeper does not list is not patched in: what it
+            // held is not known, and the keeper's next list says whether
+            // it is a setting at all.
+            let was = match self.entries.iter_mut().find(|entry| entry.key == key) {
+                Some(entry) if next => {
+                    let was = entry.value.take().map_or(Was::Unset, Was::Value);
+                    // Kept so that a change right behind this one says
+                    // what it replaced. How the value reads in the list
+                    // is the keeper's to say, and its list is on its way.
+                    entry.value.clone_from(&now);
+                    was
+                }
+                _ => Was::Unknown,
             };
-            if next {
-                self.put(&key, now.clone());
-            }
             if self.record.len() == RECORD_MAX {
                 self.record.pop_front();
             }
@@ -242,45 +304,13 @@ impl SettingsState {
             self.revision = revision;
         }
         // A list is on its way to an actor that is still waiting. Any
-        // other gets the keeper's own list after a change: a change can
-        // take a whole table out, and only the keeper knows what is left.
+        // other gets the keeper's own list after a change: only the
+        // keeper knows how each setting reads now, where its value comes
+        // from and what else the change touched.
         if ahead {
             vec![Effect::Read]
         } else {
             Vec::new()
-        }
-    }
-
-    fn value(&self, key: &str) -> Option<Arc<str>> {
-        self.at(key)
-            .ok()
-            .and_then(|at| self.entries.get(at))
-            .map(|entry| Arc::clone(&entry.value))
-    }
-
-    fn at(&self, key: &str) -> Result<usize, usize> {
-        self.entries
-            .binary_search_by(|entry| entry.key.as_ref().cmp(key))
-    }
-
-    fn put(&mut self, key: &Arc<str>, value: Option<Arc<str>>) {
-        match (self.at(key), value) {
-            (Ok(at), Some(value)) => {
-                if let Some(entry) = self.entries.get_mut(at) {
-                    entry.value = value;
-                }
-            }
-            (Ok(at), None) => {
-                self.entries.remove(at);
-            }
-            (Err(at), Some(value)) => self.entries.insert(
-                at,
-                Entry {
-                    key: Arc::clone(key),
-                    value,
-                },
-            ),
-            (Err(_), None) => {}
         }
     }
 
@@ -306,7 +336,23 @@ mod tests {
     fn entry(key: &str, value: &str) -> Entry {
         Entry {
             key: Arc::from(key),
-            value: Arc::from(value),
+            value: Some(Arc::from(value)),
+            ..Entry::default()
+        }
+    }
+
+    /// A setting nothing sets: the keeper lists it all the same.
+    fn unset(key: &str) -> Entry {
+        Entry {
+            key: Arc::from(key),
+            ..Entry::default()
+        }
+    }
+
+    fn under(group: &str, key: &str) -> Entry {
+        Entry {
+            group: Arc::from(group),
+            ..unset(key)
         }
     }
 
@@ -373,7 +419,8 @@ mod tests {
         assert_eq!(effects, [Effect::Read]);
         let view = state.view();
         assert_eq!(view.revision, 5);
-        // The window is right at once, before the list is back.
+        // What the key holds is kept at once, for the change that may
+        // follow before the list is back.
         assert_eq!(view.entries[1], entry("providers.local.temperature", "0.2"));
         assert_eq!(
             view.record.as_ref(),
@@ -389,9 +436,17 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_is_new_or_taken_out_says_so() {
+    fn a_setting_that_is_set_for_the_first_time_or_taken_out_says_so() {
         let mut state = SettingsState::default();
-        state.apply(listed(0, TWO));
+        state.apply(Event::Listed {
+            revision: 0,
+            file: None,
+            entries: vec![
+                entry("default_provider", "\"local\""),
+                entry("providers.local.temperature", "0.7"),
+                unset("providers.local.max_tokens"),
+            ],
+        });
 
         state.apply(changed(
             1,
@@ -403,12 +458,86 @@ mod tests {
 
         let view = state.view();
         let keys: Vec<&str> = view.entries.iter().map(|entry| &*entry.key).collect();
-        // Still by name, as the keeper sorts them.
-        assert_eq!(keys, ["default_provider", "providers.local.max_tokens"]);
+        // The list stays the keeper's: nothing is added to it or taken
+        // from it, and it stays in the keeper's order.
+        assert_eq!(
+            keys,
+            [
+                "default_provider",
+                "providers.local.temperature",
+                "providers.local.max_tokens"
+            ]
+        );
         assert_eq!(view.record[0].was, Was::Unset);
         assert_eq!(view.record[0].now.as_deref(), Some("4096"));
         assert_eq!(view.record[1].was, Was::Value(Arc::from("0.7")));
         assert_eq!(view.record[1].now, None);
+        assert_eq!(view.entries[1].value, None);
+    }
+
+    #[test]
+    fn a_key_the_keeper_does_not_list_is_recorded_without_a_guess() {
+        let mut state = SettingsState::default();
+        state.apply(listed(0, TWO));
+
+        let effects = state.apply(changed(1, &[("providers.local.top_p", Some("0.9"))]));
+
+        // The keeper's list says whether it is a setting. Nothing is
+        // made up for it here.
+        assert_eq!(effects, [Effect::Read]);
+        let view = state.view();
+        assert_eq!(view.entries.len(), 2);
+        assert_eq!(view.record[0].was, Was::Unknown);
+        assert_eq!(view.record[0].now.as_deref(), Some("0.9"));
+    }
+
+    #[test]
+    fn two_changes_before_the_list_is_back_each_say_what_they_replaced() {
+        let mut state = SettingsState::default();
+        state.apply(listed(0, TWO));
+
+        state.apply(changed(1, &[("providers.local.temperature", Some("0.2"))]));
+        state.apply(changed(2, &[("providers.local.temperature", Some("0.4"))]));
+
+        let view = state.view();
+        assert_eq!(view.record[0].was, Was::Value(Arc::from("0.7")));
+        assert_eq!(view.record[1].was, Was::Value(Arc::from("0.2")));
+    }
+
+    #[test]
+    fn the_settings_stand_under_the_engines_headings_in_its_order() {
+        let entries = [
+            under("Model", "default_provider"),
+            under("Model", "providers.local.temperature"),
+            under("Safety", "sandbox.enabled"),
+            under("Context", "context.auto_compact"),
+            // A heading the engine comes back to keeps its place.
+            under("Safety", "budget.total_usd"),
+        ];
+
+        let groups = grouped(&entries);
+
+        let seen: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|group| {
+                (
+                    group.heading,
+                    group.entries.iter().map(|entry| &*entry.key).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "Model",
+                    vec!["default_provider", "providers.local.temperature"]
+                ),
+                ("Safety", vec!["sandbox.enabled", "budget.total_usd"]),
+                ("Context", vec!["context.auto_compact"]),
+            ]
+        );
+        assert!(grouped(&[]).is_empty());
     }
 
     #[test]

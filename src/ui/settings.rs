@@ -1,10 +1,17 @@
 //! What the engine runs on, in the chat window.
 //!
 //! The pane takes the place of the chat while it is open. It draws what
-//! the settings actor last published and nothing else: the file the
-//! engine was started from and whose it is, every key the engine holds,
-//! and the changes made since it started. Nothing is changed here in this
-//! version, so the pane has no field and keeps no state of its own.
+//! the settings actor last published: the file the engine was started
+//! from and whose it is, the engine's settings under the engine's own
+//! headings, and the changes made since it started. Nothing is changed
+//! here in this version, so the pane has no field and keeps no state of
+//! its own.
+//!
+//! Every word about a setting is the engine's. The app adds one line of
+//! its own to a setting the window does not go by: the model picked under
+//! the message box, the rule the window asks by, the sandbox the tools
+//! really have ([`here`]). The list would otherwise say something the
+//! window does not do.
 
 use std::path::Path;
 
@@ -15,9 +22,11 @@ use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
 
 use super::format;
 use super::window::ChatWindow;
-use crate::settings::{By, Change, Entry, Kept, Listing, SettingsView, Was};
+use crate::chat::state::Answers;
+use crate::settings::{By, Change, Entry, Group, Kept, Listing, SettingsView, Was, grouped, here};
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
+use crate::trust::Tools;
 
 /// Everything the pane shows.
 pub(super) struct Shown<'a> {
@@ -32,6 +41,10 @@ pub(super) struct Shown<'a> {
     /// What the chat behind the pane is doing, while an answer arrives
     /// there.
     pub(super) chat: Option<Behind>,
+    /// What answers the chat's next message.
+    pub(super) answers: &'a Answers,
+    /// The tools the model has in this chat.
+    pub(super) tools: &'a Tools,
 }
 
 /// The chat behind the pane, while an answer arrives there.
@@ -112,11 +125,36 @@ pub fn change_meta(change: &Change, now_seconds: u64) -> String {
     format!("{kept} · {by} · {}", format::since(change.at, now_seconds))
 }
 
-fn label(text: &'static str, palette: Palette) -> Div {
+/// Where a setting's value came from, and what the next start will have
+/// when that is something else: the engine's words for both.
+#[must_use]
+pub fn came_from(entry: &Entry) -> String {
+    entry.next.as_ref().map_or_else(
+        || entry.source.to_string(),
+        |next| {
+            format!(
+                "{} · at the next start: {}, {}",
+                entry.source, next.shown, next.source
+            )
+        },
+    )
+}
+
+/// What a setting is called: the engine's name for it, and the provider it
+/// belongs to when it is one of a provider's.
+#[must_use]
+pub fn called(entry: &Entry) -> String {
+    entry.provider.as_ref().map_or_else(
+        || entry.name.to_string(),
+        |provider| format!("{} · {provider}", entry.name),
+    )
+}
+
+fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .typeset(Type::LABEL)
         .text_color(palette.mute)
-        .child(text)
+        .child(text.into())
 }
 
 fn note(text: impl Into<SharedString>, palette: Palette) -> Div {
@@ -217,42 +255,78 @@ fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElem
         .into_any_element()
 }
 
-fn entry(entry: &Entry, palette: Palette) -> Div {
-    h_flex()
+/// One setting: what it is called and its value, what it does, where
+/// the value came from, and what the window does when that is something
+/// else.
+fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette) -> Div {
+    v_flex()
         .min_w_0()
-        .gap(space::S3)
-        .items_start()
-        .typeset(Type::META)
+        .gap(space::S1)
         .child(
-            div()
-                .flex_none()
-                .text_color(palette.mute)
-                .child(SharedString::from(format!("{} =", entry.key))),
-        )
-        .child(
-            div()
+            h_flex()
                 .min_w_0()
-                .child(SharedString::from(entry.value.to_string())),
+                .gap(space::S4)
+                .items_start()
+                .justify_between()
+                .child(
+                    div()
+                        .min_w_0()
+                        .typeset(Type::UI_STRONG)
+                        .child(SharedString::from(called(entry))),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .typeset(Type::META)
+                        .child(SharedString::from(entry.shown.to_string())),
+                ),
+        )
+        .child(note(entry.about.to_string(), palette))
+        .child(
+            div()
+                .typeset(Type::META)
+                .text_color(palette.mute)
+                .child(SharedString::from(came_from(entry))),
+        )
+        .children(
+            here(entry, shown.answers, shown.tools)
+                .map(|here| div().typeset(Type::SMALL).child(SharedString::from(here))),
         )
 }
 
-/// Every key the engine holds, by name.
-fn held(view: &SettingsView, palette: Palette) -> Div {
+/// The settings under one of the engine's headings.
+fn group(group: &Group<'_>, shown: &Shown<'_>, palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S4)
+        .child(label(group.heading.to_uppercase(), palette))
+        .children(
+            group
+                .entries
+                .iter()
+                .map(|each| setting(each, shown, palette)),
+        )
+}
+
+/// The engine's settings, under its headings.
+fn held(shown: &Shown<'_>, palette: Palette) -> Div {
+    let view = shown.view;
     let listed = view.listing == Listing::Listed;
     v_flex()
-        .gap(space::S2)
-        .child(label("WHAT THE ENGINE HOLDS", palette))
-        .children(view.entries.iter().map(|each| entry(each, palette)))
+        .gap(space::S6)
+        .children(
+            grouped(&view.entries)
+                .iter()
+                .map(|each| group(each, shown, palette)),
+        )
         .children(
             (listed && view.entries.is_empty())
-                .then(|| note("The engine was started with nothing set.", palette)),
+                .then(|| note("The engine lists no settings.", palette)),
         )
         .children(listed.then(|| {
             note(
-                "Each key is written as a setup file writes it. A key or token is never \
-                 shown. The app starts the engine with the parts of the file a chat uses, \
-                 so the rest of the file is not listed, and neither are the models of a \
-                 ChatGPT plan.",
+                "The settings, their names and their values are the engine's own list. A key \
+                 or token is never shown. The models of a ChatGPT plan are not listed: the \
+                 app adds them when it starts the engine.",
                 palette,
             )
         }))
@@ -337,7 +411,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                             palette,
                         )),
                 )
-                .child(held(shown.view, palette))
+                .child(held(shown, palette))
                 .child(record(shown, palette)),
         )
         .into_any_element()
@@ -388,6 +462,38 @@ mod tests {
         let own = candidate(Origin::Own, "/home/dana/own.toml");
         assert_eq!(whose(Some(&own)), "The app's own file.");
         assert!(whose(None).contains("without a setup file"));
+    }
+
+    fn listed(name: &str, source: &str) -> Entry {
+        Entry {
+            key: Arc::from("providers.local.temperature"),
+            name: Arc::from(name),
+            shown: Arc::from("0.2"),
+            source: Arc::from(source),
+            ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn a_setting_of_a_provider_is_called_by_its_name_and_the_providers() {
+        let mut entry = listed("temperature", "config file");
+        assert_eq!(called(&entry), "temperature");
+        entry.provider = Some(Arc::from("local"));
+        assert_eq!(called(&entry), "temperature · local");
+    }
+
+    #[test]
+    fn where_a_value_came_from_is_said_and_what_the_next_start_has() {
+        let mut entry = listed("temperature", "this run");
+        assert_eq!(came_from(&entry), "this run");
+        entry.next = Some(crate::settings::Next {
+            shown: Arc::from("0.7"),
+            source: Arc::from("config file"),
+        });
+        assert_eq!(
+            came_from(&entry),
+            "this run · at the next start: 0.7, config file"
+        );
     }
 
     #[test]

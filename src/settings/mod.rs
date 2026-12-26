@@ -14,7 +14,11 @@
 //!   the view.
 
 pub mod actor;
+pub mod here;
 pub mod state;
 
 pub use actor::{Feed, Start, configure};
-pub use state::{By, Change, Entry, Kept, Listing, SettingsState, SettingsView, Was};
+pub use here::here;
+pub use state::{
+    By, Change, Entry, Group, Kept, Listing, Next, SettingsState, SettingsView, Was, grouped,
+};

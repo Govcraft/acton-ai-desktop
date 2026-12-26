@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use acton_ai::config::ActonAIConfig;
+use acton_ai::config::{ActonAIConfig, ActonAIDefaults};
 use acton_ai::prelude::ProviderConfig;
 
 use crate::account::Choice;
@@ -148,8 +148,15 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// for the same reason: a tool the person denied in writing, or a sandbox
 /// they made stricter, must not come back looser in the window.
 ///
-/// Everything else is left out on purpose. MCP servers and skills wait for
-/// their own place in the window. Saved sessions, audit records and
+/// How many times a turn may call tools is kept too: someone who set it
+/// expects it to count, and the engine lists it among its settings. The
+/// rest of `[defaults]` is left out until each key has been looked at for
+/// a window.
+///
+/// Everything else is left out on purpose. The `acton-ai` command's own
+/// settings, `[cli]`, are the command's: what the window does about a
+/// change is the window's rule ([`Changes::in_setup`]). MCP servers and
+/// skills wait for their own place in the window. Saved sessions, audit records and
 /// telemetry belong to the `acton-ai` command's own folders, which the app
 /// does not write to.
 #[must_use]
@@ -161,6 +168,13 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         budget: config.budget,
         sandbox: config.sandbox,
         tool_policy: config.tool_policy,
+        defaults: config
+            .defaults
+            .and_then(|defaults| defaults.max_tool_rounds)
+            .map(|rounds| ActonAIDefaults {
+                max_tool_rounds: Some(rounds),
+                ..ActonAIDefaults::default()
+            }),
         ..ActonAIConfig::default()
     }
 }
@@ -557,6 +571,37 @@ approval = "auto"
         assert!(chat.mcp_servers.is_empty());
         assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn of_the_defaults_only_the_tool_rounds_are_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[defaults]
+max_tool_rounds = 3
+max_repeated_rounds = 0
+date_in_prompt = true
+"#,
+        )?;
+
+        let kept = chat_only(full)
+            .defaults
+            .ok_or("the tool rounds were dropped")?;
+
+        assert_eq!(kept.max_tool_rounds, Some(3));
+        assert_eq!(kept.max_repeated_rounds, None);
+        assert_eq!(kept.date_in_prompt, None);
+
+        // A file that says nothing about them hands the engine no section.
+        let plain = acton_ai::config::from_str(
+            "[providers.local]\ntype = \"ollama\"\nmodel = \"qwen3:8b\"\n\n[defaults]\ndate_in_prompt = true\n",
+        )?;
+        assert!(chat_only(plain).defaults.is_none());
         Ok(())
     }
 

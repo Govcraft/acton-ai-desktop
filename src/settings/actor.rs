@@ -9,11 +9,13 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use acton_ai::config::{Caller, ConfigChanged, KeepSetting, ReadSettings, Settings as Listed};
+use acton_ai::config::{
+    Caller, ConfigChanged, KeepSetting, ListSettings, SettingEntry, SettingsList as Listed,
+};
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 
-use super::state::{By, Effect, Entry, Event, Kept, SettingsState, SettingsView};
+use super::state::{By, Effect, Entry, Event, Kept, Next, SettingsState, SettingsView};
 use crate::setup::Candidate;
 
 /// The window's end for reading the settings.
@@ -86,14 +88,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             let event = Event::Listed {
                 revision: listed.revision,
                 file: listed.file.clone(),
-                entries: listed
-                    .entries
-                    .iter()
-                    .map(|setting| Entry {
-                        key: Arc::from(setting.key.as_str()),
-                        value: Arc::from(setting.value.as_str()),
-                    })
-                    .collect(),
+                entries: listed.entries.iter().map(entry).collect(),
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -148,7 +143,32 @@ fn advance(actor: &mut ManagedActor<Started, Settings>, event: Event) -> Asked {
 
 async fn deliver(asked: Asked) {
     if let Some(envelope) = asked {
-        envelope.send(ReadSettings).await;
+        envelope.send(ListSettings).await;
+    }
+}
+
+/// One setting, in the engine's own words. A value is written as a setup
+/// file writes it, which is how the keeper announces a change to it.
+fn entry(setting: &SettingEntry) -> Entry {
+    Entry {
+        key: Arc::from(setting.key.join(".")),
+        name: Arc::from(setting.name),
+        group: Arc::from(setting.group.name()),
+        about: Arc::from(setting.about),
+        value: setting
+            .value
+            .as_ref()
+            .map(|value| Arc::from(value.to_string())),
+        shown: Arc::from(setting.shown.as_str()),
+        source: Arc::from(setting.source.shown()),
+        next: setting.next.as_ref().map(|next| Next {
+            shown: Arc::from(next.shown.as_str()),
+            source: Arc::from(next.source.shown()),
+        }),
+        provider: setting
+            .provider
+            .as_ref()
+            .map(|provider| Arc::from(provider.name.as_str())),
     }
 }
 
