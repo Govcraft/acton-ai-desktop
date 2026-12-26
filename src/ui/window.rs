@@ -18,6 +18,7 @@ use gpui_kit::{
 use super::account::{AccountPanel, Lists};
 use super::calls::{CallKey, Tooling};
 use super::picker::{self, Shown};
+use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{chrome, format, settings, sidebar, transcript};
@@ -171,6 +172,9 @@ pub struct ChatWindow {
     /// The field for the word of a change the engine holds, while it
     /// holds one.
     wording: Option<Wording>,
+    /// Where the settings page is scrolled to. What opens on it is brought
+    /// into view.
+    reveal: Reveal,
     /// Whether the settings are open in the place of the chat.
     settings_open: bool,
     /// What has the keyboard while the settings are open, so that the
@@ -288,6 +292,13 @@ impl ChatWindow {
             while held.changed().await {
                 let view = held.latest();
                 let shown = this.update_in(cx, |this, window, cx| {
+                    // What the engine answers stands under the line it is
+                    // about: the box for a word, or a sentence.
+                    if let Some(asked) = view.asked.as_ref()
+                        && this.settings.asked.as_ref() != Some(asked)
+                    {
+                        this.reveal.show(&asked.key);
+                    }
                     this.settings = view;
                     this.close_a_change_that_was_made();
                     this.field_for_a_held_change(window, cx);
@@ -413,6 +424,7 @@ impl ChatWindow {
             editing: None,
             choosing: None,
             wording: None,
+            reveal: Reveal::default(),
             settings_open: false,
             settings_focus: cx.focus_handle(),
             queued: None,
@@ -702,6 +714,16 @@ impl ChatWindow {
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
+            self.reveal.rewind();
+            // A change that waits for a word is what the page is open for.
+            if let Some(asked) = self
+                .settings
+                .asked
+                .as_ref()
+                .filter(|_| self.wording.is_some())
+            {
+                self.reveal.show(&asked.key);
+            }
             window.focus(&self.settings_focus, cx);
         } else {
             // A value that was typed and not sent is let go with the page,
@@ -741,6 +763,7 @@ impl ChatWindow {
         if matches!(entry.takes, SettingTakes::OneOf(_)) {
             self.editing = None;
             self.choosing = Some(Arc::clone(key));
+            self.reveal.show(key);
             cx.notify();
             return;
         }
@@ -767,6 +790,7 @@ impl ChatWindow {
             input,
             _events: events,
         });
+        self.reveal.show(key);
         cx.notify();
     }
 
@@ -1390,6 +1414,7 @@ impl ChatWindow {
                 .map(|editing| (&*editing.key, &editing.input)),
             choosing: self.choosing.as_deref(),
             wording: self.wording.as_ref().map(|wording| &wording.input),
+            reveal: &self.reveal,
             caps: &self.caps,
             spend: self.spend,
             unpriced: &self.running.unpriced,
