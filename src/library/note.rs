@@ -469,7 +469,7 @@ fn clean_text(text: &mut String, clean: &impl Fn(&str) -> Option<String>) {
 
 /// Applies `clean` to every text in a value: each text, and each name of
 /// a field.
-fn clean_value(value: &mut Value, clean: &impl Fn(&str) -> Option<String>) {
+pub fn clean_value(value: &mut Value, clean: &impl Fn(&str) -> Option<String>) {
     match value {
         Value::String(text) => clean_text(text, clean),
         Value::Array(items) => {

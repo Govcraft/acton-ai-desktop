@@ -22,7 +22,7 @@ use std::time::Duration;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::conversation::{Conversation, StreamToken};
 use acton_ai::memory::CompactionRecord;
-use acton_ai::messages::{Message, MessageRole, Usage};
+use acton_ai::messages::{Content, ContentPart, Message, Usage};
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
@@ -30,7 +30,7 @@ use runtime::sync::{oneshot, watch};
 
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
-use crate::library::note::AnsweredBy;
+use crate::library::note::{self, AnsweredBy};
 use crate::library::{Noted, OpenChat};
 
 /// How long the session and the broker each get to answer the task that
@@ -73,23 +73,38 @@ fn without(text: &str, tokens: &[String]) -> Option<String> {
 
 /// A message as it is saved: with every token of the sign-in taken out.
 ///
-/// The engine's history holds a question and an answer as text, and that
-/// is what comes back. A message with none of the tokens in it is saved
-/// as it is.
+/// The engine's history holds more than what was said: the calls the
+/// model asked for, with their arguments, and what each call returned.
+/// All of it is saved, so all of it is gone through: the text of every
+/// part, the arguments of every call down to the names of their fields,
+/// and the reasoning a provider wants handed back. Everything else about
+/// the message stays as it is, so the model gets its tool work back when
+/// the chat is opened again. A message with none of the tokens in it is
+/// saved as it is.
 #[must_use]
-pub fn scrubbed(message: Message, tokens: &[String]) -> Message {
-    let Some(clean) = without(&message.text(), tokens) else {
-        return message;
-    };
-    match message.role {
-        MessageRole::User => Message::user(clean),
-        MessageRole::Assistant => Message::assistant(clean),
-        MessageRole::System => Message::system(clean),
-        MessageRole::Tool => Message {
-            content: clean.into(),
-            ..message
-        },
+pub fn scrubbed(mut message: Message, tokens: &[String]) -> Message {
+    let clean = |text: &str| without(text, tokens);
+    let mut content = Content::new();
+    for part in std::mem::take(&mut message.content).into_parts() {
+        match part {
+            ContentPart::Text(text) => {
+                let text = clean(&text).unwrap_or(text);
+                content.push_text(text);
+            }
+            // Not text, so nothing a token is written in.
+            other => content.push(other),
+        }
     }
+    message.content = content;
+    for call in message.tool_calls.iter_mut().flatten() {
+        note::clean_value(&mut call.arguments, &clean);
+    }
+    if let Some(reasoning) = &mut message.reasoning_state {
+        for item in &mut reasoning.items {
+            note::clean_value(item, &clean);
+        }
+    }
+    message
 }
 
 /// A summary as it is saved: with every token of the sign-in taken out.
@@ -218,12 +233,16 @@ fn outcome_of(
 }
 
 /// What a turn left in the history: the question, and what came back.
+/// That is the answer, and before it the tool work of the turn where the
+/// engine keeps it: the calls the model asked for and what each returned.
 ///
 /// `before` is how long the history was when the turn started, and
 /// `summaries` how many summaries the turn made. A turn with no summary
 /// added to the end of the history. A turn with one left the history
-/// shorter than it found it, ending with the question and its answer
-/// after the summary and what the summary kept.
+/// shorter than it found it, so `before` says nothing any more. Its
+/// question is then the newest thing the person said: nothing a turn
+/// leaves after its question is said by the person, and a summary stands
+/// before it.
 ///
 /// `None` for a turn that left nothing: one that was stopped before the
 /// engine had taken the question.
@@ -236,7 +255,7 @@ pub fn cut(
     let from = if summaries == 0 {
         before
     } else {
-        history.len().saturating_sub(2)
+        history.iter().rposition(note::is_question)?
     };
     let (asked, answered) = history.get(from..)?.split_first()?;
     Some((vec![asked.clone()], answered.to_vec()))
@@ -418,6 +437,8 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::messages::MessageRole;
+
     use super::*;
 
     fn texts(messages: &[Message]) -> Vec<String> {
@@ -452,6 +473,64 @@ mod tests {
         let plain = Message::user("a plain question");
         assert_eq!(scrubbed(plain.clone(), &tokens), plain);
         assert_eq!(scrubbed(plain.clone(), &[]), plain);
+    }
+
+    #[test]
+    fn a_token_is_taken_out_of_a_turns_tool_work_and_the_tool_work_stays() {
+        use acton_ai::messages::ToolCall;
+
+        let token = "rt_made_up_refresh_token_0123456789".to_owned();
+        let tokens = vec![token.clone()];
+        let call = ToolCall {
+            id: "call_01h455vb4pex5vsknk084sn02q".to_owned(),
+            name: "bash".to_owned(),
+            arguments: serde_json::json!({
+                "command": format!("curl -H 'Authorization: Bearer {token}' example.com"),
+                "env": [{ token.clone(): "set" }],
+            }),
+        };
+        let asked_for = Message::assistant_with_tools(format!("Using {token}."), vec![call]);
+        let returned = Message::tool(
+            "call_01h455vb4pex5vsknk084sn02q",
+            format!("token={token}\nok"),
+        );
+
+        let asked_for = scrubbed(asked_for, &tokens);
+        let returned = scrubbed(returned, &tokens);
+
+        // Nothing of the token is left anywhere in what is saved.
+        for message in [&asked_for, &returned] {
+            let written = serde_json::to_string(message).expect("a message is JSON");
+            assert!(!written.contains(&token), "{written}");
+        }
+        // The call is still the call it was, and its result still answers it.
+        assert_eq!(asked_for.role, MessageRole::Assistant);
+        let calls = asked_for.tool_calls.as_deref().expect("the call is kept");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_01h455vb4pex5vsknk084sn02q");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(
+            calls[0].arguments["command"],
+            format!("curl -H 'Authorization: Bearer {REMOVED}' example.com")
+        );
+        assert_eq!(calls[0].arguments["env"][0][REMOVED], "set");
+        assert_eq!(returned.role, MessageRole::Tool);
+        assert_eq!(
+            returned.tool_call_id.as_deref(),
+            Some("call_01h455vb4pex5vsknk084sn02q")
+        );
+        assert_eq!(returned.text(), format!("token={REMOVED}\nok"));
+
+        // A message with tool work and no token is saved as it is.
+        let clean = Message::assistant_with_tools(
+            "Reading.",
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({ "path": "a.txt" }),
+            }],
+        );
+        assert_eq!(scrubbed(clean.clone(), &tokens), clean);
     }
 
     fn finishing(output: &str, receipt_turn: Option<&str>) -> Finishing {
@@ -603,10 +682,10 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_made_a_summary_is_the_last_two_of_a_shorter_history() {
+    fn a_turn_that_made_a_summary_is_the_end_of_a_shorter_history() {
         // Six messages went in. The summary stands for the first four.
         let history = [
-            Message::user("what was said before, in short"),
+            acton_ai::memory::summary_message("what was said before, in short"),
             Message::user("three"),
             Message::assistant("3"),
             Message::user("four"),
@@ -616,6 +695,75 @@ mod tests {
         let (asked, answered) = cut(&history, 6, 1).expect("the turn left something");
         assert_eq!(texts(&asked), ["four"]);
         assert_eq!(texts(&answered), ["4"]);
+    }
+
+    fn read_a_file() -> [Message; 2] {
+        let call = acton_ai::messages::ToolCall {
+            id: "call_01h455vb4pex5vsknk084sn02q".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "a.txt" }),
+        };
+        [
+            Message::assistant_with_tools("Reading.", vec![call.clone()]),
+            Message::tool(&call.id, "contents"),
+        ]
+    }
+
+    #[test]
+    fn a_turn_keeps_its_tool_work_between_its_question_and_its_answer() {
+        let [asked_for, returned] = read_a_file();
+        let history = [
+            Message::user("one"),
+            Message::assistant("1"),
+            Message::user("read it"),
+            asked_for.clone(),
+            returned.clone(),
+            Message::assistant("It says hello."),
+        ];
+
+        let (asked, answered) = cut(&history, 2, 0).expect("the turn left something");
+        assert_eq!(texts(&asked), ["read it"]);
+        assert_eq!(
+            answered,
+            [
+                asked_for.clone(),
+                returned.clone(),
+                Message::assistant("It says hello.")
+            ]
+        );
+
+        // Stopped after the call returned: the tool work is what it left.
+        let (asked, answered) = cut(&history[..5], 2, 0).expect("the turn left something");
+        assert_eq!(texts(&asked), ["read it"]);
+        assert_eq!(answered, [asked_for, returned]);
+    }
+
+    #[test]
+    fn a_turn_with_a_summary_and_tool_work_starts_at_its_question() {
+        let [asked_for, returned] = read_a_file();
+        // The summary took the place of what came before the last turn
+        // but one. The history is shorter than it was, and the turn left
+        // four messages, not two.
+        let history = [
+            acton_ai::memory::summary_message("what was said before, in short"),
+            Message::user("three"),
+            Message::assistant("3"),
+            Message::user("read it"),
+            asked_for.clone(),
+            returned.clone(),
+            Message::assistant("It says hello."),
+        ];
+
+        let (asked, answered) = cut(&history, 9, 1).expect("the turn left something");
+        assert_eq!(texts(&asked), ["read it"]);
+        assert_eq!(
+            answered,
+            [asked_for, returned, Message::assistant("It says hello.")]
+        );
+
+        // Nothing the person said is left: nothing is this turn's.
+        let only_a_summary = [acton_ai::memory::summary_message("in short")];
+        assert_eq!(cut(&only_a_summary, 3, 1), None);
     }
 
     #[test]
