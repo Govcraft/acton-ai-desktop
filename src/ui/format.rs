@@ -6,8 +6,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::chat::Receipt;
+use crate::chat::tools::approved_by_person;
+use crate::chat::{Receipt, ToolCall};
 use crate::setup::{Using, Via};
+use crate::trust::Tools;
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
@@ -50,14 +52,53 @@ pub fn count(number: u64) -> String {
 }
 
 /// The measured part of a receipt: `38s · 14,210 in, 1,932 out`.
+///
+/// The count going in is the whole prompt. When a prompt cache served part
+/// of it, that part is named beside it: `23,480 in (21,172 from cache)`.
 #[must_use]
 pub fn receipt(receipt: &Receipt) -> String {
+    let cached = match receipt.cached_tokens {
+        0 => String::new(),
+        cached => format!(" ({} from cache)", count(cached)),
+    };
     format!(
-        "{} · {} in, {} out",
+        "{} · {} in{cached}, {} out",
         took(receipt.elapsed),
         count(receipt.input_tokens),
         count(receipt.output_tokens),
     )
+}
+
+/// How many tools a turn called and how many of those the person approved:
+/// `3 tool calls, 1 you approved`. Nothing for a turn that called none.
+#[must_use]
+pub fn tool_count(tools: &[ToolCall]) -> Option<String> {
+    let calls = match tools.len() {
+        0 => return None,
+        1 => "1 tool call".to_owned(),
+        many => format!("{many} tool calls"),
+    };
+    Some(match approved_by_person(tools) {
+        0 => calls,
+        approved => format!("{calls}, {approved} you approved"),
+    })
+}
+
+/// Where a call runs, in a sentence for the question about it.
+#[must_use]
+pub fn place(tools: &Tools, home: Option<&Path>) -> String {
+    match tools {
+        Tools::Off(why) => why.label(),
+        Tools::On {
+            folder: place,
+            confinement,
+            ..
+        } => format!(
+            "Runs in {} · {}",
+            folder(place, home),
+            confinement.meaning()
+        ),
+    }
 }
 
 /// The end of a long id, enough to tell two apart: `…9edd1r`.
@@ -110,10 +151,21 @@ pub fn folder(path: &Path, home: Option<&Path>) -> String {
 pub fn using(using: &Using, home: Option<&Path>) -> String {
     match &using.via {
         Via::Script => format!("{} · scripted model, no network", using.model),
-        Via::Provider { name, file } => {
-            format!("{} · {name} · {}", using.model, folder(file, home))
+        Via::Provider { name, file, unread } => {
+            let unread = unread.as_deref().map_or_else(String::new, |unread| {
+                format!(" · {} in this folder is not read", file_name(unread))
+            });
+            format!("{} · {name} · {}{unread}", using.model, folder(file, home))
         }
     }
+}
+
+/// A file's own name, without its folder.
+fn file_name(file: &Path) -> String {
+    file.file_name().map_or_else(
+        || file.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// What is starting, in one line: the setup file, or the scripted model.
@@ -199,11 +251,25 @@ mod tests {
         let receipt = receipt(&Receipt {
             elapsed: Duration::from_secs(38),
             input_tokens: 14_210,
+            cached_tokens: 0,
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
+    }
+
+    #[test]
+    fn a_receipt_names_the_part_of_the_prompt_a_cache_served() {
+        let receipt = receipt(&Receipt {
+            elapsed: Duration::from_secs(13),
+            input_tokens: 23_480,
+            cached_tokens: 21_172,
+            output_tokens: 602,
+            turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+        });
+
+        assert_eq!(receipt, "13s · 23,480 in (21,172 from cache), 602 out");
     }
 
     #[test]
@@ -263,6 +329,7 @@ mod tests {
             via: Via::Provider {
                 name: "local".to_owned(),
                 file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+                unread: None,
             },
         };
 
@@ -275,6 +342,24 @@ mod tests {
             "qwen3:8b · local · ~/.config/acton-ai/config.toml"
         );
         assert_ne!(start_note(&scripted), start_note(&configured));
+    }
+
+    #[test]
+    fn a_setup_left_unread_in_the_folder_is_named_beside_the_one_in_use() {
+        let configured = Using {
+            model: "qwen3:8b".to_owned(),
+            via: Via::Provider {
+                name: "local".to_owned(),
+                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+                unread: Some(PathBuf::from("/home/dana/code/cloned/acton-ai.toml")),
+            },
+        };
+
+        assert_eq!(
+            using(&configured, Some(Path::new("/home/dana"))),
+            "qwen3:8b · local · ~/.config/acton-ai/config.toml · acton-ai.toml in this \
+             folder is not read"
+        );
     }
 
     #[test]

@@ -19,4 +19,5 @@ pub mod engine;
 pub mod scripted;
 pub mod setup;
 pub mod theme;
+pub mod trust;
 pub mod ui;

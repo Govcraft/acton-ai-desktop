@@ -5,6 +5,7 @@
 //! intent. The window keeps no copy of the conversation to edit and decides
 //! nothing about it.
 
+mod calls;
 mod chrome;
 mod format;
 mod setup;

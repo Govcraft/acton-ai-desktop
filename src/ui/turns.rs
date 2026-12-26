@@ -4,10 +4,10 @@
 //! answer are one numbered turn. This grouping is a pure function of the
 //! published view, so the window holds no conversation state of its own.
 
-use crate::chat::{ChatView, LiveView, Role, Row};
+use crate::chat::{ChatView, LiveView, Role, Row, ToolCall};
 
 /// The answer half of a turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     /// Arriving now.
     Live(LiveView),
@@ -18,7 +18,7 @@ pub enum Answer {
 }
 
 /// One question and what came of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     /// Counted from 1, in the order asked.
     pub number: usize,
@@ -67,13 +67,14 @@ impl Turn {
         }
     }
 
-    /// What decides how tall the turn is drawn: how its answer stands and
-    /// how much text it has.
-    fn shape(&self) -> (u8, usize) {
+    /// What decides how tall the turn is drawn: how its answer stands, how
+    /// much text it has, and how each of its tool calls stands.
+    fn shape(&self) -> (u8, usize, Vec<u8>) {
+        let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
         match &self.answer {
-            Answer::Missing => (0, 0),
-            Answer::Live(live) => (1, live.text.len()),
-            Answer::Settled(row) => (2, row.text.len()),
+            Answer::Missing => (0, 0, Vec::new()),
+            Answer::Live(live) => (1, live.text.len(), calls(&live.tools)),
+            Answer::Settled(row) => (2, row.text.len(), calls(&row.tools)),
         }
     }
 }
@@ -169,6 +170,7 @@ mod tests {
             live: live.map(|text| LiveView {
                 id: EntryId::new(),
                 text: Arc::from(text),
+                tools: Arc::default(),
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),
             }),

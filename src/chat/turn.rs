@@ -5,6 +5,7 @@
 //! mailbox stays free for the pieces of the answer, the clock and a stop.
 
 use acton_ai::conversation::{Conversation, StreamToken};
+use acton_ai::messages::Usage;
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
@@ -65,11 +66,22 @@ async fn start_relay(
     relay.start().await
 }
 
+/// The whole prompt in tokens. The engine counts what a prompt cache
+/// served, and what was written into one, apart from the rest of the input,
+/// so the three together are what was sent.
+const fn sent(usage: &Usage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_creation_tokens)
+}
+
 fn outcome_of(result: Result<CollectedResponse, acton_ai::error::ActonAIError>) -> Outcome {
     match result {
         Ok(response) => Outcome::Answered {
             text: response.text,
-            input_tokens: response.usage.input_tokens,
+            input_tokens: sent(&response.usage),
+            cached_tokens: response.usage.cache_read_tokens,
             output_tokens: response.usage.output_tokens,
             turn: response.turn_id.to_string(),
         },
@@ -106,4 +118,32 @@ pub async fn run(
         tracing::warn!(%error, %answer, "the token relay did not stop cleanly");
     }
     session.send(TurnFinished { answer, outcome }).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_sent_counts_the_cached_part_of_the_prompt() {
+        let usage = Usage {
+            input_tokens: 451,
+            cache_read_tokens: 21_172,
+            cache_creation_tokens: 1_857,
+            output_tokens: 602,
+            ..Usage::default()
+        };
+
+        assert_eq!(sent(&usage), 23_480);
+    }
+
+    #[test]
+    fn a_provider_that_reports_no_cache_sends_what_it_says() {
+        let usage = Usage {
+            input_tokens: 14_210,
+            ..Usage::default()
+        };
+
+        assert_eq!(sent(&usage), 14_210);
+    }
 }

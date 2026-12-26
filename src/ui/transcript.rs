@@ -13,9 +13,10 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div, px};
 
+use super::calls::{self, Part, Tooling};
 use super::format;
 use super::turns::{Answer, Turn};
-use crate::chat::{Ending, EntryId, LiveView, Row, Step};
+use crate::chat::{Ending, EntryId, LiveView, Row, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Whether a window this wide has room for the margin column. In a narrow
@@ -27,7 +28,7 @@ pub fn has_margin(window: Pixels) -> bool {
 
 /// One turn of the conversation, with the margin column beside it when
 /// `with_margin` is set.
-pub fn turn(turn: &Turn, with_margin: bool, palette: Palette) -> AnyElement {
+pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette) -> AnyElement {
     h_flex()
         .w_full()
         .items_start()
@@ -38,7 +39,7 @@ pub fn turn(turn: &Turn, with_margin: bool, palette: Palette) -> AnyElement {
                 .gap(space::S4)
                 .child(header(turn.number, palette))
                 .children(turn.question.as_ref().map(|row| question(row, palette)))
-                .children(answer(&turn.answer, palette))
+                .children(answer(turn, tooling, palette))
                 .children(receipt(&turn.answer, palette)),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
@@ -79,32 +80,83 @@ fn question(row: &Row, palette: Palette) -> Div {
         )
 }
 
-/// The answer as formatted text, or what is known while there is none yet.
-fn answer(answer: &Answer, palette: Palette) -> Option<Div> {
-    let body = match answer {
+/// The answer: what the model wrote as formatted text, with each tool call
+/// at the place it was made. While nothing has arrived it says what is
+/// known.
+fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
+    let (id, text, tools, live) = match &turn.answer {
         Answer::Missing => return None,
-        Answer::Live(live) if live.text.is_empty() => div()
-            .text_color(palette.mute)
-            .child(format!("{}…", live.step.label())),
-        Answer::Live(live) => div().child(markdown(&live.id, &live.text, true, palette)),
-        Answer::Settled(row) if row.text.is_empty() => return None,
-        Answer::Settled(row) => div().child(markdown(&row.id, &row.text, false, palette)),
+        Answer::Live(live) => (&live.id, &live.text, &live.tools, Some(live)),
+        Answer::Settled(row) => (&row.id, &row.text, &row.tools, None),
     };
-    Some(body.pl(size::INDENT).typeset(Type::BODY))
+    let parts = calls::parts(text, tools);
+    if parts.is_empty() {
+        return live.map(|live| {
+            div()
+                .pl(size::INDENT)
+                .typeset(Type::BODY)
+                .text_color(palette.mute)
+                .child(format!("{}…", live.step.label()))
+        });
+    }
+    let drawn = written(
+        id,
+        turn.number,
+        &parts,
+        tools,
+        live.is_some(),
+        tooling,
+        palette,
+    );
+    Some(v_flex().gap(space::S4).children(drawn))
 }
 
-/// An answer as formatted text.
+/// The parts of an answer, drawn in order.
 ///
-/// The row's id names the text view, so the view an answer streamed into is
-/// the one that shows it once it has finished: nothing is drawn twice and
-/// nothing that was shown changes.
-fn markdown(
+/// The row's id names the first text view, so the view an answer streamed
+/// into is the one that shows it once it has finished: nothing is drawn
+/// twice and nothing that was shown changes. Only the last piece of text of
+/// an answer that is still arriving fades in.
+fn written(
     id: &EntryId,
-    text: &std::sync::Arc<str>,
+    turn: usize,
+    parts: &[Part<'_>],
+    tools: &[ToolCall],
     streaming: bool,
+    tooling: &Tooling,
     palette: Palette,
-) -> TextView {
-    self::text(id.to_string(), text.clone(), streaming, palette)
+) -> Vec<AnyElement> {
+    let last = parts.len().saturating_sub(1);
+    let mut pieces = 0_usize;
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(place, part)| match part {
+            Part::Text(piece) => {
+                let name = if pieces == 0 {
+                    id.to_string()
+                } else {
+                    format!("{id}-text-{pieces}")
+                };
+                pieces += 1;
+                Some(
+                    div()
+                        .pl(size::INDENT)
+                        .typeset(Type::BODY)
+                        .child(text(
+                            name,
+                            (*piece).to_owned(),
+                            streaming && place == last,
+                            palette,
+                        ))
+                        .into_any_element(),
+                )
+            }
+            Part::Call(index) => tools
+                .get(*index)
+                .map(|tool| calls::call(id, *index, turn, tool, tooling, palette)),
+        })
+        .collect()
 }
 
 /// Formatted text that can be selected and copied.
@@ -128,7 +180,7 @@ fn text(
 /// A square that says how something ended: filled when it ran to its end,
 /// outlined when it did not. The shape carries the meaning, not only the
 /// color.
-fn mark(color: Hsla, filled: bool) -> Div {
+pub(super) fn mark(color: Hsla, filled: bool) -> Div {
     let mark = div().size(size::MARK).flex_none();
     if filled {
         mark.bg(color)
@@ -141,11 +193,16 @@ fn mark(color: Hsla, filled: bool) -> Div {
 /// in the ink color, which is how the record's id stands out.
 fn receipt_line(row: &Row) -> Option<String> {
     match (&row.ending, &row.receipt) {
-        (Ending::Complete, Some(receipt)) => Some(format!(
-            "{} · turn `{}`",
-            format::receipt(receipt),
-            format::id_tail(&receipt.turn)
-        )),
+        (Ending::Complete, Some(receipt)) => Some(
+            format::tool_count(&row.tools)
+                .into_iter()
+                .chain([
+                    format::receipt(receipt),
+                    format!("turn `{}`", format::id_tail(&receipt.turn)),
+                ])
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
         (Ending::Complete, None) => None,
         (Ending::Stopped, _) => Some("stopped by you · what had arrived is kept".to_owned()),
         (Ending::Failed(reason), _) => Some(format!("failed · {}", format::plain(reason))),
@@ -205,7 +262,10 @@ fn margin(answer: &Answer, palette: Palette) -> Div {
 fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
     let (color, advice) = match live.step {
         Step::Stopping => (palette.warn, "Waiting for the engine to confirm."),
-        Step::Sending | Step::Thinking | Step::Answering => (palette.ink, "Esc stops the turn."),
+        Step::Asking => (palette.warn, "Nothing runs until you answer."),
+        Step::Sending | Step::Thinking | Step::Answering | Step::Working => {
+            (palette.ink, "Esc stops the turn.")
+        }
     };
     [
         div().typeset(Type::LABEL).text_color(color).child(format!(
@@ -240,6 +300,7 @@ mod tests {
             Some(Receipt {
                 elapsed: Duration::from_secs(38),
                 input_tokens: 14_210,
+                cached_tokens: 0,
                 output_tokens: 1_932,
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             }),
@@ -248,6 +309,42 @@ mod tests {
         assert_eq!(
             receipt_line(&row).as_deref(),
             Some("38s · 14,210 in, 1,932 out · turn `…4sn02q`")
+        );
+    }
+
+    #[test]
+    fn a_turn_that_used_tools_counts_them_first() {
+        use crate::chat::{Consent, Progress, ToolCall};
+        let call = |consent| ToolCall {
+            call: Arc::from("call"),
+            name: Arc::from("bash"),
+            arguments: Arc::new(serde_json::Value::Null),
+            at: 0,
+            consent,
+            progress: Progress::Unfinished,
+        };
+        let row = Row {
+            tools: [
+                call(Consent::NotAsked),
+                call(Consent::Allowed),
+                call(Consent::Declined),
+            ]
+            .into(),
+            ..answer(
+                Ending::Complete,
+                Some(Receipt {
+                    elapsed: Duration::from_secs(38),
+                    input_tokens: 14_210,
+                    cached_tokens: 0,
+                    output_tokens: 1_932,
+                    turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+                }),
+            )
+        };
+
+        assert_eq!(
+            receipt_line(&row).as_deref(),
+            Some("3 tool calls, 1 you approved · 38s · 14,210 in, 1,932 out · turn `…4sn02q`")
         );
     }
 

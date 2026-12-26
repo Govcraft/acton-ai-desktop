@@ -1,5 +1,6 @@
 //! The chat window.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::button::Button;
@@ -8,18 +9,20 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, KeyBinding, SharedString, StyleRefinement, Subscription, Task,
-    Window, actions, div, px,
+    App, Context, Div, Entity, EventEmitter, KeyBinding, PathPromptOptions, SharedString,
+    StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
+use super::calls::{CallKey, Tooling};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{chrome, format, transcript};
 use crate::bridge::{Bridge, Intents};
-use crate::chat::{ChatView, Intent};
+use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
 use crate::setup::Using;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
+use crate::trust::Tools;
 
 actions!(
     chat,
@@ -37,6 +40,12 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT))]);
 }
 
+/// The person picked a folder for the model's tools to work in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderChosen(pub std::path::PathBuf);
+
+impl EventEmitter<FolderChosen> for ChatWindow {}
+
 /// The chat window.
 ///
 /// It holds what the session last published, grouped into turns, and the
@@ -50,6 +59,14 @@ pub struct ChatWindow {
     using: SharedString,
     /// What an empty chat says about that model.
     start_note: &'static str,
+    /// The tools the model has.
+    tools: Tools,
+    /// Where a tool call runs, as the question about one says it.
+    place: SharedString,
+    /// The tool calls the person opened.
+    opened: HashSet<CallKey>,
+    /// The tool calls the person asked to see all of, however long.
+    whole: HashSet<CallKey>,
     turns: Rc<[Turn]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -63,6 +80,7 @@ impl ChatWindow {
         bridge: Bridge,
         shutdown: Shutdown,
         using: &Using,
+        tools: Tools,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -111,15 +129,53 @@ impl ChatWindow {
         Self {
             intents,
             shutdown: Some(shutdown),
-            folder: chrome::folder_here(),
+            // The folder the window names is the one the tools work in.
+            folder: match &tools {
+                Tools::On { folder, .. } => {
+                    format::folder(folder, chrome::home().as_deref()).into()
+                }
+                Tools::Off(_) => chrome::folder_here(),
+            },
             using: format::using(using, chrome::home().as_deref()).into(),
             start_note: format::start_note(using),
+            place: format::place(&tools, chrome::home().as_deref()).into(),
+            tools,
+            opened: HashSet::new(),
+            whole: HashSet::new(),
             turns: first,
             scroller,
             composer,
             _feed: feed,
             _composer_events: composer_events,
         }
+    }
+
+    /// Hands over the engine's stop, for whoever replaces this chat with
+    /// another. The window says it is closing from then on.
+    pub(super) fn take_shutdown(&mut self, cx: &mut Context<Self>) -> Option<Shutdown> {
+        cx.notify();
+        self.shutdown.take()
+    }
+
+    /// Asks the person for a folder and tells whoever listens which one
+    /// they picked. Nothing changes if they pick none.
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use this folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(folders))) = picked.await else {
+                return;
+            };
+            let Some(folder) = folders.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |_, cx| cx.emit(FolderChosen(folder)));
+        })
+        .detach();
     }
 
     fn is_working(&self) -> bool {
@@ -160,6 +216,49 @@ impl ChatWindow {
         });
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
+    }
+
+    /// Opens a tool call, or closes it again.
+    pub(super) fn toggle(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+        if !self.opened.remove(&call) {
+            self.opened.insert(call);
+        }
+        self.resized(turn, cx);
+    }
+
+    /// Shows all of a tool call's long parts, or shortens them again.
+    pub(super) fn unfold(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+        if !self.whole.remove(&call) {
+            self.whole.insert(call);
+        }
+        self.resized(turn, cx);
+    }
+
+    /// A turn is drawn taller or shorter than it was.
+    fn resized(&mut self, turn: usize, cx: &mut Context<Self>) {
+        let index = turn.saturating_sub(1);
+        self.scroller.update(cx, |scroller, cx| {
+            let _ = scroller.remeasure_items(index..index + 1, cx);
+        });
+        cx.notify();
+    }
+
+    /// Sends the person's answer to the question it was given for. Only
+    /// pressing one of the question's own buttons gets here. Nothing typed
+    /// in the message box answers a question: Enter there sends a message
+    /// or does nothing. The buttons can be reached with Tab and pressed
+    /// from the keyboard, which is as deliberate as a click, and no button
+    /// has the focus when a question appears.
+    pub(super) fn answer(
+        &mut self,
+        approval: ApprovalId,
+        answer: Answer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.intents.send(Intent::Answer { approval, answer });
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -243,7 +342,7 @@ impl ChatWindow {
             )
     }
 
-    fn header(&self, palette: Palette) -> Div {
+    fn header(&self, palette: Palette, cx: &Context<Self>) -> Div {
         h_flex()
             .h(px(48.0))
             .flex_none()
@@ -259,13 +358,42 @@ impl ChatWindow {
                     .typeset(Type::HEADING)
                     .child(self.title()),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .typeset(Type::META)
-                    .text_color(palette.mute)
-                    .child("turns are not recorded yet"),
-            )
+            .child(self.tools_note(palette, cx))
+    }
+
+    /// Where the model's tools work, or why it has none and how to give it
+    /// some.
+    fn tools_note(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let note = h_flex().gap(space::S4).items_center().typeset(Type::META);
+        match &self.tools {
+            // How the tools are held back is never cut short. The folder
+            // may be: the title bar and every question name it too.
+            Tools::On { .. } => note
+                .min_w_0()
+                .text_color(palette.mute)
+                .child(
+                    div()
+                        .flex_none()
+                        .child(format!("tools: {}", self.tools.label())),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("· in {}", self.folder)),
+                ),
+            Tools::Off(why) => note
+                .flex_none()
+                .child(div().text_color(palette.warn).child(why.label()))
+                .child(
+                    Button::new("choose-folder")
+                        .label("Choose a folder")
+                        .tooltip("Starts a new chat with tools in the folder you pick")
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+                ),
+        }
     }
 
     /// What an empty chat shows: the name, where the app is and what answers.
@@ -315,12 +443,18 @@ impl ChatWindow {
             )
     }
 
-    fn transcript(&self, palette: Palette) -> Div {
+    fn transcript(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let body = div().flex_1().min_h_0();
         if self.turns.is_empty() {
             return body.child(self.start(palette));
         }
         let turns = Rc::clone(&self.turns);
+        let tooling = Tooling {
+            opened: Rc::new(self.opened.clone()),
+            whole: Rc::new(self.whole.clone()),
+            place: self.place.clone(),
+            window: cx.weak_entity(),
+        };
         body.child(
             MessageScroller::new(
                 "transcript",
@@ -329,7 +463,7 @@ impl ChatWindow {
                     let margin = transcript::has_margin(window.viewport_size().width);
                     turns.get(index).map_or_else(
                         || div().into_any_element(),
-                        |turn| transcript::turn(turn, margin, theme::palette(cx)),
+                        |turn| transcript::turn(turn, margin, &tooling, theme::palette(cx)),
                     )
                 },
             )
@@ -434,8 +568,8 @@ impl Render for ChatWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.header(palette))
-                            .child(self.transcript(palette))
+                            .child(self.header(palette, cx))
+                            .child(self.transcript(palette, cx))
                             .child(self.composer(palette, cx)),
                     ),
             )

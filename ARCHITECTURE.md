@@ -2,15 +2,16 @@
 
 Acton AI for the desktop is the `acton-ai` engine behind a GPUI window. The engine is the same one the `acton-ai` command uses. Nothing of it is reimplemented here and no command is run as a subprocess.
 
-This note covers the rules the code follows, the actor tree, one streamed turn from the key press to the receipt, and where each feature of acton-reactive 12 is used or why it is not.
+This note covers the rules the code follows, the actor tree, one streamed turn from the key press to the receipt, how a tool call waits for the person's answer, and where each feature of acton-reactive 12 is used or why it is not.
 
 ## The rules
 
-1. **Every piece of changing state has one owner.** A conversation is owned by one session actor. The window owns only what is the window's: where the transcript is scrolled to and what is typed in the input box.
+1. **Every piece of changing state has one owner.** A conversation is owned by one session actor. The window owns only what is the window's: where the transcript is scrolled to, which tool calls are opened and what is typed in the input box.
 2. **Work and results are messages.** A question, a piece of the answer, a tick of the clock and the outcome of a turn all reach the session as messages.
-3. **Nothing waits inside a handler.** Every handler of the session is synchronous. Waiting on the model happens in a task the session tracks.
-4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate.
+3. **Nothing waits inside a handler.** A handler of the session decides and returns. The only thing one of them awaits is the delivery of an answer it has already decided, to a caller that is waiting for it. Waiting on the model happens in a task the session tracks, and waiting on the person happens nowhere: the question is state, and the answer is a later message.
+4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate. One value is shared and written once: the approval gate's reference to the session's supervisor, in a `OnceLock`, because the engine needs its hook before a session exists.
 5. **GPUI owns the main thread.** The actors run on their own workers. One bridge joins the two, and neither side ever blocks the other.
+6. **No answer means no.** A tool call that can change something runs only on an answer the person gave to that very question. Every way of not getting one refuses the call.
 
 ## Patterns in the window
 
@@ -22,6 +23,9 @@ This note covers the rules the code follows, the actor tree, one streamed turn f
 | GPUI entities | `Shell` is the window's root view and holds what is shown: the start, the chat, or the explanation of a missing setup. `ChatWindow` is the chat's view entity. The component library's `MessageScrollerState` and `TextareaState` are entities it holds. |
 | GPUI actions, key contexts and focus | Shortcuts are actions bound in the `Chat` key context (`Esc` is `StopTurn`). The input box has the focus when the window opens. |
 | One theme module | `theme` holds every color, type size and distance, from the shared brand tokens. Nothing else names a color. |
+| Progressive disclosure | Each tool call is one line: its name, what it was given, who allowed it and how it went. The line opens to the full arguments and result and closes again. Which lines are open is the window's own state, like the scroll position. |
+| A confirmation that cannot be answered by accident | A waiting question is a card in the transcript with three buttons. No button has the focus when it appears, `Enter` still belongs to the message box and never answers, and the buttons stay off for the first half second so a click aimed at something else cannot land on them. The buttons can be reached with `Tab` and pressed from the keyboard, which takes two deliberate keys and keeps the question usable without a pointer. `Esc` stops the turn, which is a no. |
+| Untrusted text stays in its box | Everything the model or a tool wrote is drawn as one-line monospace text or inside a bordered block, with the window's own label above it. `trust::shown` replaces control codes, direction marks and characters that take no room with a visible mark, and fences the text so it cannot close its block. Two texts of an edit are compared as they were written and made safe only for showing, so a difference in a hidden character is still a difference. The words "allowed by you" are only ever the window's. |
 | Desktop chat conventions | The input is pinned to the bottom and the transcript scrolls above it and follows its end. `Enter` sends, `Shift Enter` makes a new line, `Esc` stops. The step, its running time and how to stop are always on screen while a turn runs. |
 
 Still to come, on the same patterns: more than one chat in the sidebar, a command palette, and a drawer beside the chat for what belongs to one turn. The window is a row of columns, so the drawer is one more column.
@@ -49,12 +53,14 @@ flowchart TD
     S -. "starts a tracked task for each turn" .-> R
     P -- "StreamToken" --> R
     R -- "TurnToken" --> S
-    B -- "LLMStreamStart" --> S
+    B -- "LLMStreamStart, TurnLifecycle,<br/>LLMStreamToolResult" --> S
+    K -- "MayRun (ask, through the gate)" --> S
+    S -. "ApprovalDecision (reply, later)" .-> K
     K --- P
 ```
 
 - **workspace** is the root of the app's own actors. It supervises each session and starts it again if it ends by accident. It holds no state.
-- **session** owns one conversation. It is built from a blueprint (`chat::session::configure`), so a session that is started again rebuilds what it shows from the history the engine still holds. The engine keeps a question from the moment it sends it, and an answer only when it is whole. A turn that was cut off therefore comes back as its question and a line that says no answer is on record. Receipts are not part of the engine's history yet, so restored turns have none. `tests/session_restart.rs` ends a session after a turn, and in the middle of one, and reads what the next incarnation shows.
+- **session** owns one conversation, its tool calls and the questions that wait for the person. It is built from a blueprint (`chat::session::configure`), so a session that is started again rebuilds what it shows from the history the engine still holds. The engine keeps a question from the moment it sends it, and an answer only when it is whole. A turn that was cut off therefore comes back as its question and a line that says no answer is on record. Receipts are not part of the engine's history yet, so restored turns have none. `tests/session_restart.rs` ends a session after a turn, and in the middle of one, and reads what the next incarnation shows.
 - **token relay** lives for one turn. The engine's `StreamToken` does not say which turn it belongs to, so each turn has its own relay that marks every piece with the turn's id. A piece still on its way when a turn is stopped arrives at a relay that has gone, and never at the next turn.
 - The **engine's** actors (kernel, provider and the rest) are `acton-ai`'s own. The session shares their runtime and their broker.
 
@@ -110,31 +116,93 @@ sequenceDiagram
 
 **Closing.** The window does not close at once. It starts the engine's shutdown on the workers and quits when that has finished, or after three seconds if it has not. The shutdown first closes the intent queue, which ends the carrier task, and then stops every actor. A session that stops hangs up its turn in `before_stop`, so closing never waits for the model.
 
+## Tools and approvals
+
+`trust` is the one module that knows the safety rules, and it takes them from the `acton-ai` command: which tools can change something (`cli::trust::needs_approval`), the default sandbox, and the folder rule. When `acton-ai` offers these as one call, this module is where the app switches to it.
+
+**Where tools work.** The tools are confined to one folder, the one the app was started in or the one named with `--workspace`. Started in the home folder or in `/`, the model gets no tools at all, and the header says why and offers "Choose a folder". The header names the folder, what the sandbox keeps in and what happens before a change.
+
+**What the sandbox really does.** The engine's sandbox runs a call in a process of its own with a cleaned environment, and asks the kernel to keep that process's writes inside the folder. By default it goes on without the kernel's part where there is none. So "a sandbox is configured" is an intention and not a fact. `trust::system_confines` asks the kernel itself (it makes an empty Landlock rule set, which limits nothing), and `trust::Confinement::in_force` puts that together with the sandbox the engine reports. The header says "sandbox on" only when the kernel confines, "sandbox partial" when the call only runs apart, and "sandbox off" when there is none. Every question repeats it as a sentence.
+
+**Whose setup counts.** Only a file in the person's own configuration folder is read: the app's, then the `acton-ai` command's. The command also reads `acton-ai.toml` in the folder it is started in, and the app does not. Such a file comes with the folder, and a setup can name the server the conversation is sent to, switch the sandbox off and list tools that run unasked. A cloned repository could otherwise have a command run on the first message with no click. `setup::candidates` marks that file `Origin::Folder`, `setup::first_existing` passes it over, and the window names it as left unread: in the row under the input box, or on the "no model is set up" screen with how to adopt it.
+
+**What the person's setup decides.** `[cli] approval = "deny"` refuses every call that can change something, and the header says "refuses changes". A `[tool_policy]` with an `allow` list is the person's standing yes in writing: the engine's own rules run the listed tools and refuse the rest, nobody is asked, and the header says "runs the tools your setup lists without asking". Everything else asks, including "auto": the app may be stricter than the file, never looser. The file's sandbox and tool rules are passed to the engine as they are.
+
+**What the person is shown.** `trust::shown::asked` turns a call's arguments into what the card draws. Every argument is there by name. An edit is the lines that go and come. A write is every line it writes, marked as replacing the whole file, because the lines alone would read as an addition. What is long keeps its start and its end with a count between, and "Show all" draws it whole (`Extent::Whole`). Past 200,000 bytes a call cannot be drawn whole, and then the two allowing buttons are off: what cannot be read in full cannot be allowed.
+
+**How a question travels.**
+
+```mermaid
+sequenceDiagram
+    actor Person
+    participant W as ChatWindow
+    participant S as session
+    participant G as gate (engine's hook)
+    participant E as acton-ai engine
+
+    E->>G: may write_file run?
+    G->>S: MayRun (ask)
+    Note over S: apply(Asked)<br/>keeps the reply envelope under a new approval id
+    S-->>W: ChatView (the call, waiting on you)
+    Person->>W: Allow once
+    W->>S: Intent::Answer (approval id, yes)
+    Note over S: apply(Answered)<br/>effect: Decide
+    S-->>G: ApprovalDecision (reply through the kept envelope)
+    G-->>E: approve
+    E-->>S: LLMStreamToolResult (broker)
+    S-->>W: ChatView (the call with its result)
+```
+
+The engine's hook is an async function that returns the decision. The gate turns it into `ask`: it sends `MayRun` to the session and waits for the reply. The session's handler does not answer. It keeps `ctx.reply_envelope()` in a map under an approval id of its own (made with `mti`), records the question in the state machine and returns. The answer is sent through that envelope later, when the person's `Intent::Answer` names the id.
+
+This is the reply path acton-reactive already has, used across two messages instead of one. A `oneshot` channel would do the same job with a second mechanism beside it, and with a dropped sender to reason about separately. With the envelope, the two cases are one: an envelope that is dropped wakes the caller with `AskError::NoReply`, and the gate reads every error as a refusal. The request's timeout does not get in the way, because the gate asks with a wait of a year, and a question never lasts that long: it ends with its turn.
+
+**No answer means no.** Each of these refuses the call, and `tests/tool_approval.rs` checks each against the real engine:
+
+- `Esc` or Stop while a question waits. The state machine refuses every open question of the turn before it cancels the turn.
+- The session ends or is started again. Its envelopes are dropped with it.
+- The window closes. Shutdown stops the session.
+- A question arrives with no turn running, or while one is stopping.
+- Nobody can be asked: no session is running when the hook is called.
+
+**An answer names its question.** The window sends back the approval id it was shown. An id the session does not know (a click that arrived after the question was gone) changes nothing, so a late yes can never approve the next call. Several calls can wait at once and each has its own id. The engine asks for the calls of one round one after another, so on screen there is usually one question at a time.
+
+**"Always allow this tool"** lasts as long as the session's state: until the app closes or the session is started again. It is not written anywhere.
+
+**The refusal the model reads** is written in `trust::refusal_text`: the tool did not run, why, and not to try again. It never claims the person said something they did not.
+
+One limit of the tests: the engine's process sandbox starts the app's own binary again as the sandboxed child, which a test binary cannot stand in for. The approval tests therefore run with the sandbox off, and the sandbox is tried by hand with the real app.
+
+## Choosing a folder
+
+The folder is fixed when an engine starts. Picking one in the window therefore stops the engine and starts another: `engine::reopen` takes the first engine's shutdown, waits for it on the workers and then begins as `engine::begin` does. `Shell` shows "Loading the model" in between, and the new chat starts empty. Nothing is carried over, because nothing is saved yet.
+
 ## acton-reactive 12, feature by feature
 
 | Feature | Used | Where, or why not |
 | --- | --- | --- |
 | One actor owns each piece of state | Yes | `Session` owns `ChatState`. |
-| Ordered handlers (`mutate_on`) | Yes | All five handlers of the session, as `mutate_on_sync`, because none of them waits. The relay uses `mutate_on` with a pending reply, so each piece is handed over before the next is taken. |
+| Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The relay uses `mutate_on` the same way for each piece of text. |
 | Read-only handlers (`act_on`) | No | Nothing asks the session a question. The window reads the published view. |
-| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. |
+| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. |
 | Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. |
-| Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart`, which is how it knows the model has the question. Tool calls and plan updates will arrive the same way. |
-| Request and reply (`ask`) | No | Nothing outside the actors needs one answer now: the window needs the newest state continuously, which is what the watch channel is for. Inside the actors `ask` is avoided on purpose, because a handler that waits for a reply holds its mailbox. |
+| Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). |
+| Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. |
+| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". |
 | Scheduled sends | Yes | The elapsed time of a running turn is a `Tick` from `send_every`, cancelled when the turn ends. |
 | The actor's clock | Yes | Time enters the state machine from `handle.clock()`, so a test can run on a manual clock. |
 | Lifecycle hooks | Yes | `after_start` publishes the restored conversation and subscribes to the broker. `before_stop` hangs up the turn and cancels the clock. |
 | Tracked tasks | Yes | Each turn runs in a task tracked by its session, and the intent carrier is tracked by the workspace. Stopping an actor waits for its tasks. |
-| Runtime channels | Yes | The bridge (`mpsc`, `watch`) and the stop signal (`oneshot`). |
+| Runtime channels | Yes | The bridge (`mpsc`, `watch`) and the stop signal of a turn (`oneshot`). Not for approvals: those use the reply envelope. |
 | Child actors | Partly | The session is a supervised child of the workspace. The token relay is a root actor, not a child of the session: a running actor's list of children is never pruned, so one child for every turn would grow for as long as the chat is open. |
-| Test support | Yes | `tests/streamed_turn.rs` runs whole turns through the real engine and actors and reads the result from the bridge, with no sleeps. |
+| Test support | Yes | `tests/streamed_turn.rs` and `tests/tool_approval.rs` run whole turns through the real engine and actors and read the result from the bridge, with no sleeps. |
 | IPC, network exports, replicated state, placement, Wasm | No | The app is one process on one machine. The session database belongs to `acton-ai`'s own store actor. |
 
 ## Where the model comes from
 
-`setup` finds the model before anything starts. It looks for the app's own file first and then for the files the `acton-ai` command reads, and it only reads them. From the file it keeps the providers, the default provider, the rules for cutting a long history and the spend cap, and drops every other section: tools, the sandbox and MCP servers wait until the window can ask for approval, and saved sessions, audit records and telemetry belong to the command's own folders.
+`setup` finds the model before anything starts. It looks for the app's own file first and then for the `acton-ai` command's file in the person's configuration folder, and it only reads them. It does not read the `acton-ai.toml` that the command reads from the folder it is started in ("Whose setup counts" above says why). From the file it keeps the providers, the default provider, the rules for cutting a long history, the spend cap, the sandbox and the rules for the built-in tools, and reads how the file wants changes approved. It drops every other section: MCP servers and skills wait for their own place in the window, and saved sessions, audit records and telemetry belong to the command's own folders.
 
-A spend cap is never dropped. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
+A spend cap is never dropped, and neither is a tool the person denied in writing or a sandbox they made stricter. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
 The result is a value, decided once: a setup to start the engine from, or a problem to show. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
 
@@ -150,7 +218,9 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 
 ## What this slice leaves out
 
-- The model is offered no tools, and nothing is saved: no database is opened and no file is written.
+- Nothing is saved: no database is opened, and the app writes no file of its own. The model's tools write only what the person allowed, in the folder shown.
 - One chat. The sidebar lists it and nothing else.
-- Tool calls, approvals, recorded runs, test cases and running a turn again are not drawn yet.
+- The built-in tools only. MCP servers, skills and sub-agents are not offered to the model yet.
+- A restored conversation shows its text but not its tool calls, because the engine's history does not carry them in a form the window can draw yet.
+- Recorded runs, test cases and running a turn again are not drawn yet.
 - Changing the model's setup needs a restart. There is no settings screen yet.

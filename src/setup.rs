@@ -1,17 +1,28 @@
 //! Where the model comes from.
 //!
 //! The app reads the same kind of file as the `acton-ai` command, and looks
-//! in two places: its own file first, then the command's. Someone who has set
-//! up the command therefore has a working app at once, and someone who wants
-//! the app on a different model writes the app's own file.
+//! in two places: its own file first, then the command's file in the
+//! person's own configuration folder. Someone who has set up the command
+//! therefore has a working app at once, and someone who wants the app on a
+//! different model writes the app's own file.
 //!
-//! The app only reads these files. It takes the providers and the spend cap
-//! from them and leaves the rest: until the window can ask for approval, the
-//! model is offered no tools, and nothing is saved.
+//! The command also reads an `acton-ai.toml` in the folder it is started in.
+//! The app does not. A setup names the server the conversation is sent to,
+//! switches the sandbox, and lists tools that run without a question, and a
+//! folder is something a person opens: a cloned repository, an unpacked
+//! archive. What comes with a folder must not decide any of that. The app
+//! says when it found such a file and left it unread, and the person who
+//! wants it copies it into a file of their own.
+//!
+//! The app only reads these files. It takes the providers, the spend cap and
+//! the rules for the built-in tools from them and leaves the rest: the model
+//! gets no MCP servers and no skills yet, and nothing is saved.
 
 use std::path::{Path, PathBuf};
 
 use acton_ai::config::ActonAIConfig;
+
+use crate::trust::{Changes, Sandbox};
 
 /// The app's name, for its own files and for the engine.
 pub const APP: &str = "acton-ai-desktop";
@@ -29,13 +40,28 @@ model = "qwen3:8b"
 base_url = "http://127.0.0.1:11434"
 "#;
 
-/// Whose file a setup was read from.
+/// Whose file a setup is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     /// The app's own file.
     Own,
-    /// The file of the `acton-ai` command.
+    /// The file of the `acton-ai` command, in the person's own
+    /// configuration folder.
     Shared,
+    /// A file in the folder the app was started in. It came with the
+    /// folder, so it is never read.
+    Folder,
+}
+
+impl Origin {
+    /// Whether a file of this origin is the person's own, and so read.
+    #[must_use]
+    pub const fn is_read(self) -> bool {
+        match self {
+            Self::Own | Self::Shared => true,
+            Self::Folder => false,
+        }
+    }
 }
 
 /// A file the app looks in.
@@ -47,47 +73,82 @@ pub struct Candidate {
     pub file: PathBuf,
 }
 
-/// The files the app looks in, in order: its own under `config_dir`, then
+/// The files the app knows of, in order: its own under `config_dir`, then
 /// the ones the `acton-ai` command reads.
+///
+/// The command names its files the way it finds them: the one in the
+/// person's configuration folder by its full path, and the one in the
+/// folder it is started in by its bare name. A bare name is therefore a file
+/// that comes with the folder. It is listed, so the window can say it was
+/// found, and marked as one the app does not read.
 #[must_use]
-pub fn candidates(config_dir: Option<&Path>, shared: &[PathBuf]) -> Vec<Candidate> {
+pub fn candidates(
+    config_dir: Option<&Path>,
+    commands: &[PathBuf],
+    started_in: Option<&Path>,
+) -> Vec<Candidate> {
     let own = config_dir.map(|dir| Candidate {
         origin: Origin::Own,
         file: dir.join(APP).join(OWN_FILE),
     });
-    let shared = shared.iter().map(|file| Candidate {
-        origin: Origin::Shared,
-        file: file.clone(),
+    let commands = commands.iter().map(|file| {
+        if file.is_absolute() {
+            Candidate {
+                origin: Origin::Shared,
+                file: file.clone(),
+            }
+        } else {
+            Candidate {
+                origin: Origin::Folder,
+                file: started_in.map_or_else(|| file.clone(), |folder| folder.join(file)),
+            }
+        }
     });
-    own.into_iter().chain(shared).collect()
+    own.into_iter().chain(commands).collect()
 }
 
-/// The files the app looks in on this machine, as full paths.
+/// The files the app knows of on this machine.
 #[must_use]
 pub fn candidates_here() -> Vec<Candidate> {
-    let shared: Vec<PathBuf> = acton_ai::config::search_paths()
-        .into_iter()
-        .map(|file| std::path::absolute(&file).unwrap_or(file))
-        .collect();
-    candidates(dirs::config_dir().as_deref(), &shared)
+    candidates(
+        dirs::config_dir().as_deref(),
+        &acton_ai::config::search_paths(),
+        std::env::current_dir().ok().as_deref(),
+    )
 }
 
-/// The first candidate that exists.
+/// The first of the person's own files that exists. A file that came with
+/// the folder is passed over, wherever it stands in the list.
 pub fn first_existing(
     candidates: &[Candidate],
     exists: impl Fn(&Path) -> bool,
 ) -> Option<&Candidate> {
-    candidates.iter().find(|candidate| exists(&candidate.file))
+    candidates
+        .iter()
+        .find(|candidate| candidate.origin.is_read() && exists(&candidate.file))
+}
+
+/// The setup file that came with the folder, when there is one. The app
+/// does not read it, and says so.
+pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> Option<&Candidate> {
+    candidates
+        .iter()
+        .find(|candidate| !candidate.origin.is_read() && exists(&candidate.file))
 }
 
 /// Keeps what a chat needs from a setup: the providers, which one is the
-/// default, how a long history is cut to fit the model, and the spend cap.
+/// default, how a long history is cut to fit the model, the spend cap, and
+/// the person's own rules for the built-in tools.
 ///
 /// The cap is kept because leaving it out would let someone spend past a
-/// limit they set and never know. Everything else is left out on purpose.
-/// Tools, the sandbox and MCP servers wait until the window can ask for
-/// approval. Saved sessions, audit records and telemetry belong to the
-/// `acton-ai` command's own folders, which the app does not write to.
+/// limit they set and never know. The sandbox and the tool rules are kept
+/// for the same reason: a tool the person denied in writing, or a sandbox
+/// they made stricter, must not come back looser in the window.
+///
+/// Everything else is left out on purpose. MCP servers and skills wait for
+/// their own place in the window. Saved sessions, audit records and
+/// telemetry belong to the `acton-ai` command's own folders, which the app
+/// does not write to.
 #[must_use]
 pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
     ActonAIConfig {
@@ -95,6 +156,8 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         default_provider: config.default_provider,
         context: config.context,
         budget: config.budget,
+        sandbox: config.sandbox,
+        tool_policy: config.tool_policy,
         ..ActonAIConfig::default()
     }
 }
@@ -117,7 +180,7 @@ fn ledger(config: &ActonAIConfig) -> Option<&Path> {
 pub fn foreign_ledger(origin: Origin, config: &ActonAIConfig) -> Option<&Path> {
     match origin {
         Origin::Own => None,
-        Origin::Shared => ledger(config),
+        Origin::Shared | Origin::Folder => ledger(config),
     }
 }
 
@@ -128,6 +191,18 @@ pub struct Setup {
     pub source: Candidate,
     /// What the chat needs of it.
     pub config: ActonAIConfig,
+    /// What it says happens to a tool call that can change something.
+    pub changes: Changes,
+    /// A setup file that came with the folder and was not read.
+    pub unread: Option<PathBuf>,
+}
+
+impl Setup {
+    /// The sandbox the setup asks for.
+    #[must_use]
+    pub const fn sandbox(&self) -> Sandbox {
+        Sandbox::in_setup(&self.config)
+    }
 }
 
 /// Why no model could be started.
@@ -137,6 +212,9 @@ pub enum Problem {
     NoFile {
         /// Where the app looked, in order.
         looked_in: Vec<PathBuf>,
+        /// A setup file that came with the folder, which the app does not
+        /// read.
+        unread: Option<PathBuf>,
     },
     /// A file exists but the app cannot start a model from it.
     Unusable {
@@ -184,21 +262,27 @@ impl Problem {
 /// read, it names no provider, or its spend cap needs a ledger the app may
 /// not write to.
 pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
+    let unread = left_unread(candidates, Path::exists).map(|candidate| candidate.file.clone());
     let source = first_existing(candidates, Path::exists)
         .cloned()
         .ok_or_else(|| Problem::NoFile {
             looked_in: candidates
                 .iter()
+                .filter(|candidate| candidate.origin.is_read())
                 .map(|candidate| candidate.file.clone())
                 .collect(),
+            unread: unread.clone(),
         })?;
     let unusable = |reason: String| Problem::Unusable {
         file: source.file.clone(),
         reason,
     };
-    let config = acton_ai::config::from_path(&source.file)
-        .map(chat_only)
-        .map_err(|error| unusable(error.to_string()))?;
+    let whole =
+        acton_ai::config::from_path(&source.file).map_err(|error| unusable(error.to_string()))?;
+    // Read from the whole file: the section that says so is not one a chat
+    // keeps.
+    let changes = Changes::in_setup(&whole);
+    let config = chat_only(whole);
     if config.is_empty() {
         return Err(unusable("it names no provider".to_owned()));
     }
@@ -212,7 +296,12 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
                 .map(|candidate| candidate.file.clone()),
         });
     }
-    Ok(Setup { source, config })
+    Ok(Setup {
+        source,
+        config,
+        changes,
+        unread,
+    })
 }
 
 /// What answers in a window, for showing.
@@ -235,6 +324,8 @@ pub enum Via {
         name: String,
         /// The file.
         file: PathBuf,
+        /// A setup file that came with the folder and was not read.
+        unread: Option<PathBuf>,
     },
 }
 
@@ -242,16 +333,25 @@ pub enum Via {
 mod tests {
     use super::*;
 
-    fn shared() -> Vec<PathBuf> {
+    /// The files the `acton-ai` command reads, named the way it names them.
+    fn commands() -> Vec<PathBuf> {
         vec![
-            PathBuf::from("/work/acton-ai.toml"),
+            PathBuf::from("acton-ai.toml"),
             PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
         ]
     }
 
+    fn known() -> Vec<Candidate> {
+        candidates(
+            Some(Path::new("/home/dana/.config")),
+            &commands(),
+            Some(Path::new("/work/cloned")),
+        )
+    }
+
     #[test]
     fn the_apps_own_file_comes_first() {
-        let candidates = candidates(Some(Path::new("/home/dana/.config")), &shared());
+        let candidates = known();
 
         assert_eq!(
             candidates[0],
@@ -261,24 +361,39 @@ mod tests {
             }
         );
         assert_eq!(candidates.len(), 3);
-        assert!(
-            candidates[1..]
-                .iter()
-                .all(|candidate| candidate.origin == Origin::Shared)
+        assert_eq!(
+            candidates[2],
+            Candidate {
+                origin: Origin::Shared,
+                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+            }
         );
     }
 
     #[test]
-    fn without_a_config_folder_only_the_shared_files_are_tried() {
-        let candidates = candidates(None, &shared());
-
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].origin, Origin::Shared);
+    fn a_file_in_the_folder_the_app_was_started_in_came_with_the_folder() {
+        assert_eq!(
+            known()[1],
+            Candidate {
+                origin: Origin::Folder,
+                file: PathBuf::from("/work/cloned/acton-ai.toml"),
+            }
+        );
+        assert!(!Origin::Folder.is_read());
     }
 
     #[test]
-    fn the_first_file_that_exists_is_used() {
-        let candidates = candidates(Some(Path::new("/home/dana/.config")), &shared());
+    fn without_a_config_folder_only_the_commands_files_are_known() {
+        let candidates = candidates(None, &commands(), None);
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].origin, Origin::Folder);
+        assert_eq!(candidates[1].origin, Origin::Shared);
+    }
+
+    #[test]
+    fn the_first_of_the_persons_own_files_that_exists_is_used() {
+        let candidates = known();
 
         let found = first_existing(&candidates, |file| {
             file == Path::new("/home/dana/.config/acton-ai/config.toml")
@@ -292,7 +407,28 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_takes_the_providers_and_leaves_the_tools() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_file_that_came_with_the_folder_is_never_the_one_used() {
+        let candidates = known();
+        let only_in_folder = |file: &Path| file == Path::new("/work/cloned/acton-ai.toml");
+
+        assert_eq!(first_existing(&candidates, only_in_folder), None);
+        assert_eq!(
+            left_unread(&candidates, only_in_folder),
+            candidates.get(1),
+            "it is found, so the window can say it was left unread"
+        );
+        // With every file there, the person's own are used and the folder's
+        // is still only reported.
+        assert_eq!(
+            first_existing(&candidates, |_| true).map(|found| found.origin),
+            Some(Origin::Own)
+        );
+        assert_eq!(left_unread(&candidates, |_| false), None);
+    }
+
+    #[test]
+    fn a_chat_takes_the_providers_and_leaves_the_servers() -> Result<(), Box<dyn std::error::Error>>
+    {
         let full = acton_ai::config::from_str(
             r#"
 default_provider = "local"
@@ -304,8 +440,8 @@ model = "qwen3:8b"
 [mcp_servers.files]
 command = "some-server"
 
-[sandbox]
-hypervisor = "kvm"
+[cli]
+approval = "auto"
 "#,
         )?;
         assert!(!full.mcp_servers.is_empty());
@@ -315,8 +451,33 @@ hypervisor = "kvm"
         assert_eq!(chat.default_provider.as_deref(), Some("local"));
         assert!(chat.providers.contains_key("local"));
         assert!(chat.mcp_servers.is_empty());
-        assert!(chat.sandbox.is_none());
+        assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_persons_own_tool_rules_are_never_dropped() -> Result<(), Box<dyn std::error::Error>> {
+        let full = acton_ai::config::from_str(
+            r#"
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[sandbox]
+enabled = true
+
+[tool_policy]
+deny = ["bash"]
+"#,
+        )?;
+        let rules = full.tool_policy.clone();
+        assert!(rules.is_some());
+
+        let chat = chat_only(full);
+
+        assert_eq!(chat.sandbox.and_then(|sandbox| sandbox.enabled), Some(true));
+        assert_eq!(chat.tool_policy, rules);
         Ok(())
     }
 
@@ -371,12 +532,20 @@ total_usd = 5.0
 
     #[test]
     fn no_file_anywhere_says_where_the_app_looked() {
-        let candidates = candidates(None, &[PathBuf::from("/nowhere/acton-ai.toml")]);
+        let candidates = candidates(
+            None,
+            &[
+                PathBuf::from("acton-ai.toml"),
+                PathBuf::from("/nowhere/config.toml"),
+            ],
+            Some(Path::new("/nowhere/started-here")),
+        );
 
         assert_eq!(
             read(&candidates).map(|setup| setup.source).unwrap_err(),
             Problem::NoFile {
-                looked_in: vec![PathBuf::from("/nowhere/acton-ai.toml")],
+                looked_in: vec![PathBuf::from("/nowhere/config.toml")],
+                unread: None,
             }
         );
     }

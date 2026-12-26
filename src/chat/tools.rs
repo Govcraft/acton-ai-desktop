@@ -1,0 +1,144 @@
+//! The tool calls of a turn, as the conversation holds them.
+//!
+//! Plain data: the session's state machine decides what happens to a call,
+//! and the window draws it.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mti::prelude::*;
+use serde_json::Value;
+
+/// Names one question put to the person: may this call run?
+///
+/// Each question gets its own, so an answer can only ever reach the question
+/// it was given for. A click that arrives after its question has gone finds
+/// nothing to answer.
+///
+/// Example: `approval_01h455vb4pex5vsknk084sn02q`
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ApprovalId(MagicTypeId);
+
+impl ApprovalId {
+    /// The TypeID prefix for questions.
+    pub const PREFIX: &'static str = "approval";
+
+    /// A fresh, time-sortable identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Self::PREFIX.create_type_id::<V7>())
+    }
+}
+
+impl Default for ApprovalId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for ApprovalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// What the person answered. The choices and their meaning are the
+/// `acton-ai` command's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Run this call.
+    Yes,
+    /// Run this call, and stop asking about this tool until the app closes.
+    Always,
+    /// Do not run this call.
+    No,
+}
+
+/// Who let a call run, or did not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Consent {
+    /// Nobody was asked: the tool only reads, or the setup settled it.
+    NotAsked,
+    /// The person is being asked now.
+    Asking {
+        /// The question's own name, which its answer carries.
+        approval: ApprovalId,
+        /// How long it has waited.
+        waited: Duration,
+        /// Whether an answer is taken yet. A question that has only just
+        /// appeared is not answered by a click that was aimed at whatever
+        /// was there before it.
+        open: bool,
+    },
+    /// The person said yes to this call.
+    Allowed,
+    /// The person said "always" for this tool, now or earlier.
+    AlwaysAllowed,
+    /// The person said no.
+    Declined,
+    /// The turn ended before the person answered.
+    Unanswered,
+}
+
+/// How far a call has come.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Progress {
+    /// It is waiting for a yes or it is running.
+    Running,
+    /// It ended.
+    Finished {
+        /// Whether the tool ran and returned a value.
+        success: bool,
+        /// One line on what came of it.
+        summary: Arc<str>,
+        /// Everything the tool returned, when the engine kept it.
+        output: Option<Arc<Value>>,
+    },
+    /// The turn ended first, so what came of it is not known.
+    Unfinished,
+}
+
+/// One call the model made to a tool.
+///
+/// Cheap to clone: the texts are shared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    /// The engine's name for the call.
+    pub call: Arc<str>,
+    /// The tool.
+    pub name: Arc<str>,
+    /// The arguments the model gave. For a call the person is asked about,
+    /// these are the ones that will run.
+    pub arguments: Arc<Value>,
+    /// How much of the answer's text had arrived when the call was made, in
+    /// bytes. The window draws the call at that place in the answer.
+    pub at: usize,
+    /// Who let it run.
+    pub consent: Consent,
+    /// How far it has come.
+    pub progress: Progress,
+}
+
+impl ToolCall {
+    /// Whether the person is being asked about this call now.
+    #[must_use]
+    pub const fn is_asking(&self) -> bool {
+        matches!(self.consent, Consent::Asking { .. })
+    }
+
+    /// Whether the call is still on its way.
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        matches!(self.progress, Progress::Running)
+    }
+}
+
+/// How many calls of a turn the person approved themself.
+#[must_use]
+pub fn approved_by_person(tools: &[ToolCall]) -> usize {
+    tools
+        .iter()
+        .filter(|tool| matches!(tool.consent, Consent::Allowed | Consent::AlwaysAllowed))
+        .count()
+}

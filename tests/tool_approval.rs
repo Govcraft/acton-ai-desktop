@@ -1,0 +1,683 @@
+//! Tool calls and the question "may this run?", through the real engine and
+//! the real actors, with no window.
+//!
+//! The test stands where the window stands: it sends intents into the bridge
+//! and reads the conversation from the feed. The model is scripted, and its
+//! tools are the engine's own, working in a folder made for the test. They
+//! run in this process: the sandbox runs each call in a copy of the program
+//! that started it, and a test program cannot be one.
+//!
+//! The rule under test is that no answer means no. A file that must not be
+//! written is the witness in every case.
+
+use std::path::Path;
+use std::time::Duration;
+
+use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+use acton_ai::types::{CorrelationId, TurnId};
+use acton_ai_desktop::bridge::{Bridge, Feed};
+use acton_ai_desktop::chat::gate::Gate;
+use acton_ai_desktop::chat::{
+    Answer, ApprovalId, ChatView, Consent, Ending, Intent, Progress, Step, ToolCall,
+};
+use acton_ai_desktop::engine::{self, Engine, Launch, Model, Opening, Shutdown, Source, ToolSetup};
+use acton_ai_desktop::scripted::{self, Pace};
+use acton_ai_desktop::trust::{self, Changes, Confinement, NoFolder, Refusal, Sandbox, Tools};
+use acton_reactive::prelude::*;
+use serde_json::json;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A model that takes a long time before its first word.
+const SLOW: Pace = Pace {
+    first: Duration::from_secs(600),
+    between: Duration::ZERO,
+};
+
+/// Waits until the published conversation satisfies `wanted`.
+async fn until(feed: &mut Feed, what: &str, wanted: impl Fn(&ChatView) -> bool) -> ChatView {
+    let waiting = async {
+        loop {
+            let view = feed.latest();
+            if wanted(&view) {
+                return view;
+            }
+            assert!(feed.changed().await, "the feed closed before {what}");
+        }
+    };
+    match tokio::time::timeout(PATIENCE, waiting).await {
+        Ok(view) => view,
+        Err(_) => panic!(
+            "timed out waiting until {what}; it shows {}",
+            summary(&feed.latest())
+        ),
+    }
+}
+
+/// The conversation in a few lines, for a test that gave up waiting.
+fn summary(view: &ChatView) -> String {
+    let tools = |tools: &[ToolCall]| {
+        tools
+            .iter()
+            .map(|tool| {
+                format!(
+                    "{}({}) {:?} {:?}",
+                    tool.name, tool.arguments, tool.consent, tool.progress
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut lines: Vec<String> = view
+        .settled
+        .iter()
+        .map(|row| {
+            format!(
+                "{:?} {:?} {:?} [{}]",
+                row.role,
+                row.text,
+                row.ending,
+                tools(&row.tools)
+            )
+        })
+        .collect();
+    if let Some(live) = &view.live {
+        lines.push(format!(
+            "live {:?} {:?} [{}]",
+            live.step,
+            live.text,
+            tools(&live.tools)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn settled_turns(view: &ChatView, turns: usize) -> bool {
+    view.live.is_none() && view.settled.len() == turns * 2
+}
+
+/// The engine on the scripted model, with the built-in tools in `folder`.
+async fn launch(pace: Pace, folder: &Path, changes: Changes) -> anyhow::Result<(Engine, Bridge)> {
+    Engine::launch(Launch {
+        model: Model::Scripted(pace),
+        tools: ToolSetup::In {
+            folder: folder.canonicalize()?,
+            changes,
+            sandbox: Sandbox::Off,
+        },
+    })
+    .await
+}
+
+fn ask(bridge: &Bridge, text: &str) {
+    bridge.intents.send(Intent::Submit {
+        text: text.to_owned(),
+    });
+}
+
+fn reply(bridge: &Bridge, approval: &ApprovalId, answer: Answer) {
+    bridge.intents.send(Intent::Answer {
+        approval: approval.clone(),
+        answer,
+    });
+}
+
+/// The questions that are up and take an answer, in the order asked.
+fn open_questions(view: &ChatView) -> Vec<(String, ApprovalId)> {
+    view.live
+        .iter()
+        .flat_map(|live| live.tools.iter())
+        .filter_map(|tool| match &tool.consent {
+            Consent::Asking {
+                approval,
+                open: true,
+                ..
+            } => Some((path_of(tool), approval.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn path_of(tool: &ToolCall) -> String {
+    tool.arguments["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Waits until `count` questions are up and take an answer.
+async fn questions(feed: &mut Feed, count: usize) -> Vec<(String, ApprovalId)> {
+    let view = until(feed, "the questions were up", |view| {
+        open_questions(view).len() == count
+    })
+    .await;
+    open_questions(&view)
+}
+
+fn succeeded(tool: &ToolCall) -> bool {
+    matches!(tool.progress, Progress::Finished { success: true, .. })
+}
+
+fn refused(tool: &ToolCall) -> bool {
+    matches!(tool.progress, Progress::Finished { success: false, .. })
+}
+
+/// A call as the engine's hook is shown it.
+fn invocation(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
+    ToolInvocation {
+        tool_name: tool.to_owned(),
+        arguments,
+        tool_call_id: "call_from_the_test".to_owned(),
+        correlation_id: CorrelationId::new(),
+        turn_id: TurnId::new(),
+        agent: None,
+        delegated_by: None,
+    }
+}
+
+fn a_write() -> ToolInvocation {
+    invocation(
+        "write_file",
+        json!({ "path": "never.txt", "content": "no" }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_reports_the_folder_and_the_rule() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, _bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    assert_eq!(
+        engine.tools(),
+        Tools::On {
+            folder: folder.path().canonicalize()?,
+            confinement: Confinement::None,
+            changes: Changes::Ask,
+        }
+    );
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_no_folder_has_no_tools() -> anyhow::Result<()> {
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
+    assert!(matches!(engine.tools(), Tools::Off(_)));
+    assert!(engine.gate().is_none());
+
+    // The scripted model calls a tool only when it is offered one.
+    ask(&bridge, "write notes.txt");
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    assert!(view.settled[1].tools.is_empty());
+    assert_eq!(view.settled[1].text.as_ref(), scripted::reply_for(1));
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_only_reads_runs_without_a_question() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("here.txt"), "x")?;
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    ask(&bridge, "list");
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    let answer = &view.settled[1];
+    assert_eq!(answer.ending, Ending::Complete);
+    let [call] = answer.tools.as_ref() else {
+        panic!("expected one call, got {:?}", answer.tools);
+    };
+    assert_eq!(call.name.as_ref(), "list_directory");
+    assert_eq!(call.consent, Consent::NotAsked);
+    assert!(succeeded(call), "got {:?}", call.progress);
+    // The call sits in the answer where the model made it.
+    assert_eq!(call.at, scripted::BEFORE_TOOLS.len());
+    assert_eq!(
+        answer.text.as_ref(),
+        format!("{}{}", scripted::BEFORE_TOOLS, scripted::AFTER_TOOLS)
+    );
+    let Progress::Finished {
+        output: Some(output),
+        ..
+    } = &call.progress
+    else {
+        panic!("the output was not kept: {:?}", call.progress);
+    };
+    assert!(output.to_string().contains("here.txt"));
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_waits_for_a_yes_and_then_runs() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("notes.txt");
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    ask(&bridge, "write notes.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(
+        bridge.feed.latest().live.map(|live| live.step),
+        Some(Step::Asking)
+    );
+    assert!(
+        !file.exists(),
+        "the file was written before anyone said yes"
+    );
+
+    reply(&bridge, &asked[0].1, Answer::Yes);
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    assert_eq!(std::fs::read_to_string(&file)?, scripted::WRITTEN);
+    let [call] = view.settled[1].tools.as_ref() else {
+        panic!("expected one call, got {:?}", view.settled[1].tools);
+    };
+    assert_eq!(call.name.as_ref(), "write_file");
+    assert_eq!(call.consent, Consent::Allowed);
+    assert!(succeeded(call), "got {:?}", call.progress);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_keeps_the_call_from_running_and_the_turn_goes_on() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("notes.txt");
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    ask(&bridge, "write notes.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    reply(&bridge, &asked[0].1, Answer::No);
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    assert!(!file.exists());
+    let answer = &view.settled[1];
+    // The model was told, and answered.
+    assert_eq!(answer.ending, Ending::Complete);
+    assert!(answer.text.ends_with(scripted::AFTER_TOOLS));
+    assert_eq!(answer.tools[0].consent, Consent::Declined);
+    assert!(
+        refused(&answer.tools[0]),
+        "got {:?}",
+        answer.tools[0].progress
+    );
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_meant_for_another_question_approves_nothing() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("notes.txt");
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    ask(&bridge, "write notes.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    // A yes that names a question which is not up, and then the real no.
+    // The session takes them in this order, so a yes that leaked onto the
+    // open question would have written the file before the no arrived.
+    reply(&bridge, &ApprovalId::new(), Answer::Yes);
+    reply(&bridge, &asked[0].1, Answer::No);
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    assert!(!file.exists());
+    assert_eq!(view.settled[1].tools[0].consent, Consent::Declined);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_call_of_a_round_gets_its_own_question_and_its_own_answer() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    // The engine takes the calls of one round one after the other.
+    ask(&bridge, "write first.txt second.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked[0].0, "first.txt");
+    reply(&bridge, &asked[0].1, Answer::No);
+
+    let next = until(&mut bridge.feed, "the second question was up", |view| {
+        open_questions(view)
+            .iter()
+            .any(|(path, _)| path == "second.txt")
+    })
+    .await;
+    let next = open_questions(&next);
+    assert!(!folder.path().join("first.txt").exists());
+    assert!(!folder.path().join("second.txt").exists());
+    // The first question's yes, late: it names a question that is gone.
+    reply(&bridge, &asked[0].1, Answer::Yes);
+    reply(&bridge, &next[0].1, Answer::Yes);
+
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+    assert!(!folder.path().join("first.txt").exists());
+    assert!(folder.path().join("second.txt").exists());
+    let consent = |file: &str| {
+        view.settled[1]
+            .tools
+            .iter()
+            .find(|tool| path_of(tool) == file)
+            .map(|tool| tool.consent.clone())
+    };
+    assert_eq!(consent("first.txt"), Some(Consent::Declined));
+    assert_eq!(consent("second.txt"), Some(Consent::Allowed));
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn always_answers_for_that_tool_until_the_app_closes() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    ask(&bridge, "write first.txt second.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    reply(&bridge, &asked[0].1, Answer::Always);
+    // The second call of the round is not asked about.
+    let view = until(&mut bridge.feed, "the first turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+    assert!(folder.path().join("first.txt").exists());
+    assert!(folder.path().join("second.txt").exists());
+    assert_eq!(view.settled[1].tools.len(), 2);
+    assert!(
+        view.settled[1]
+            .tools
+            .iter()
+            .all(|tool| tool.consent == Consent::AlwaysAllowed)
+    );
+
+    // Nor is the next turn's.
+    ask(&bridge, "write third.txt");
+    let view = until(&mut bridge.feed, "the second turn ended", |view| {
+        settled_turns(view, 2)
+    })
+    .await;
+    assert!(folder.path().join("third.txt").exists());
+    assert_eq!(view.settled[3].tools[0].consent, Consent::AlwaysAllowed);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_turn_is_a_no() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("notes.txt");
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+
+    ask(&bridge, "write notes.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    bridge.intents.send(Intent::Stop);
+    // A yes that comes after the stop is too late.
+    reply(&bridge, &asked[0].1, Answer::Yes);
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+    assert_eq!(view.settled[1].ending, Ending::Stopped);
+    assert_eq!(view.settled[1].tools[0].consent, Consent::Unanswered);
+
+    // The engine has let go of the stopped turn when it takes the next one,
+    // and that one looks into the folder.
+    ask(&bridge, "list");
+    let view = until(&mut bridge.feed, "the next turn ended", |view| {
+        settled_turns(view, 2)
+    })
+    .await;
+    let Progress::Finished {
+        output: Some(listing),
+        ..
+    } = &view.settled[3].tools[0].progress
+    else {
+        panic!("the folder was not listed: {:?}", view.settled[3].tools);
+    };
+    assert!(!listing.to_string().contains("notes.txt"));
+    assert!(!file.exists());
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_refuses_changes_never_asks_and_never_runs_them() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("notes.txt");
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Refuse).await?;
+
+    ask(&bridge, "write notes.txt");
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    assert!(!file.exists());
+    let call = &view.settled[1].tools[0];
+    assert_eq!(call.consent, Consent::NotAsked);
+    assert!(refused(call), "got {:?}", call.progress);
+    engine.shutdown().await
+}
+
+/// Puts a question to the engine's own gate while a turn runs, as the engine
+/// does, and gives back the wait for its decision.
+async fn asked_at_the_gate(
+    engine: &Engine,
+    bridge: &mut Bridge,
+) -> anyhow::Result<tokio::task::JoinHandle<ApprovalDecision>> {
+    let gate = engine.gate().expect("the window decides in this setup");
+    ask(bridge, "never answered");
+    until(&mut bridge.feed, "the model had the question", |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.step == Step::Thinking)
+    })
+    .await;
+    let decision = tokio::spawn(async move { gate.decide(a_write()).await });
+    until(&mut bridge.feed, "the question was up", |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.tools.iter().any(ToolCall::is_asking))
+    })
+    .await;
+    Ok(decision)
+}
+
+fn declined() -> ApprovalDecision {
+    trust::refuse("write_file", Refusal::Declined)
+}
+
+fn no_answer() -> ApprovalDecision {
+    trust::refuse("write_file", Refusal::Unanswered)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_wait_at_once_are_each_answered_by_name() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
+    let first = asked_at_the_gate(&engine, &mut bridge).await?;
+    // A second call asks while the first still waits.
+    let gate = engine.gate().expect("the window decides in this setup");
+    let second = tokio::spawn(async move {
+        let mut call = a_write();
+        call.tool_call_id = "another_call_from_the_test".to_owned();
+        call.arguments = json!({ "path": "other.txt", "content": "no" });
+        gate.decide(call).await
+    });
+    let asked = questions(&mut bridge.feed, 2).await;
+    let approval = |file: &str| {
+        asked
+            .iter()
+            .find(|(path, _)| path == file)
+            .map(|(_, approval)| approval.clone())
+            .unwrap_or_else(|| panic!("no question about {file}: {asked:?}"))
+    };
+
+    // The second one first, so an answer that went to "the question that is
+    // up" and not to the one it names would be told apart.
+    reply(&bridge, &approval("other.txt"), Answer::Yes);
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, second).await??,
+        ApprovalDecision::Approve
+    );
+    assert!(!first.is_finished(), "the other call still waits");
+
+    reply(&bridge, &approval("never.txt"), Answer::No);
+    assert_eq!(tokio::time::timeout(PATIENCE, first).await??, declined());
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_tells_the_engine_no() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
+    let decision = asked_at_the_gate(&engine, &mut bridge).await?;
+
+    bridge.intents.send(Intent::Stop);
+
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, decision).await??,
+        no_answer()
+    );
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_tells_the_engine_no() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
+    let decision = asked_at_the_gate(&engine, &mut bridge).await?;
+
+    // The session ends with the question open, and its supervisor starts
+    // another. Nothing answered, so the reply the engine waits for is
+    // dropped, and a dropped reply is a no.
+    let mut session = engine.session();
+    let previous = session.wait_running().await?;
+    let next = session.status().generation().next();
+    previous.stop().await?;
+    tokio::time::timeout(PATIENCE, session.wait_generation(next)).await??;
+
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, decision).await??,
+        no_answer()
+    );
+    // The new session knows of no question, and asks nobody about it.
+    let view = until(
+        &mut bridge.feed,
+        "the new session showed the history",
+        |view| view.live.is_none(),
+    )
+    .await;
+    assert!(view.settled.iter().all(|row| row.tools.is_empty()));
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_app_tells_the_engine_no() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
+    let decision = asked_at_the_gate(&engine, &mut bridge).await?;
+
+    engine.shutdown().await?;
+
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, decision).await??,
+        no_answer()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_with_no_turn_running_is_a_no() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, _bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+    let gate = engine.gate().expect("the window decides in this setup");
+
+    let decision = tokio::time::timeout(PATIENCE, gate.decide(a_write())).await?;
+
+    assert_eq!(decision, no_answer());
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn a_gate_with_nobody_to_ask_refuses_changes_and_lets_reading_through() {
+    let gate = Gate::new(Changes::Ask);
+
+    assert_eq!(gate.decide(a_write()).await, no_answer());
+    assert_eq!(
+        gate.decide(invocation("read_file", json!({ "path": "a.txt" })))
+            .await,
+        ApprovalDecision::Approve
+    );
+}
+
+#[tokio::test]
+async fn a_gate_that_refuses_changes_says_the_setup_does_not_allow_them() {
+    let gate = Gate::new(Changes::Refuse);
+
+    assert_eq!(
+        gate.decide(a_write()).await,
+        trust::refuse("write_file", Refusal::NotAllowed)
+    );
+    assert_eq!(
+        gate.decide(invocation("grep", json!({ "pattern": "x" })))
+            .await,
+        ApprovalDecision::Approve
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picking_a_folder_starts_the_engine_again_with_tools_in_it() -> anyhow::Result<()> {
+    let workers = tokio::runtime::Handle::current();
+    // Started where the model gets no tools, as from a launcher.
+    let Opening::Starting(starting) =
+        engine::begin(Source::Script(Pace::INSTANT), Err(NoFolder::Home), &workers)
+    else {
+        anyhow::bail!("the scripted model was refused");
+    };
+    let first = starting
+        .engine
+        .opened()
+        .await
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    assert_eq!(first.tools, Tools::Off(NoFolder::Home));
+
+    let folder = tempfile::tempdir()?;
+    let picked = folder.path().canonicalize()?;
+    let Opening::Starting(starting) = engine::reopen(
+        Shutdown::new(first.engine, workers),
+        Source::Script(Pace::INSTANT),
+        Ok(picked.clone()),
+    ) else {
+        anyhow::bail!("the scripted model was refused the second time");
+    };
+    let mut second = starting
+        .engine
+        .opened()
+        .await
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+
+    assert!(
+        matches!(&second.tools, Tools::On { folder, changes: Changes::Ask, .. } if folder == &picked),
+        "got {:?}",
+        second.tools
+    );
+    // A new chat: nothing of the first engine's conversation is in it.
+    let view = until(&mut second.bridge.feed, "the new chat was shown", |view| {
+        view.live.is_none()
+    })
+    .await;
+    assert!(view.settled.is_empty());
+    second.engine.shutdown().await
+}
