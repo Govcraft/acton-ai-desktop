@@ -12,11 +12,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div, px};
 
 use super::account::Picked;
-use super::window::{FolderChosen, ModelChosen};
+use super::window::{Answering, EngineNeeded, FolderChosen, Reasoning};
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
-use crate::account::{AccountBridge, AccountIntent, Choice};
-use crate::engine::{self, Opened, Opening, Shutdown, Source, Starting};
+use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
+use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
 use crate::setup::Problem;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Folder;
@@ -59,6 +59,11 @@ pub struct Shell {
     folder: SharedString,
     /// What the next engine is started with.
     start: Start,
+    /// The chat that is between two engines: the one it was in was stopped
+    /// for a model it did not have, and the next one takes the chat over.
+    /// It is kept until an engine has started, so a start that fails does
+    /// not end the chat.
+    carried: Option<Carried>,
     screen: Screen,
 }
 
@@ -75,26 +80,71 @@ impl Shell {
         Self {
             folder: chrome::folder_here(),
             start,
-            screen: Self::opening(opening, account.as_ref(), window, cx),
+            carried: None,
+            screen: Self::opening(opening, account.as_ref(), false, window, cx),
         }
     }
 
     fn opening(
         opening: Opening,
         account: Option<&AccountBridge>,
+        keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
         match opening {
-            Opening::Refused(problem) => Self::setup(&problem, account, window, cx),
+            Opening::Refused(problem) => Self::setup(&problem, account, keeps_chat, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
         }
     }
 
     fn show(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
         let account = self.start.account.clone();
-        self.screen = Self::opening(opening, account.as_ref(), window, cx);
+        let keeps_chat = self.carried.is_some();
+        self.screen = Self::opening(opening, account.as_ref(), keeps_chat, window, cx);
         cx.notify();
+    }
+
+    /// Remembers what the person picked to answer with: for the next
+    /// engine this window starts, and for the next start of the app.
+    fn remember(&mut self, choice: Choice) {
+        if let Some(account) = &self.start.account {
+            account.intents.send(AccountIntent::Choose(choice.clone()));
+        }
+        self.start.source = self.start.source.clone().answering_with(choice);
+    }
+
+    /// Remembers how much the person picked for the model to reason.
+    fn remember_effort(&mut self, effort: Effort) {
+        if let Some(account) = &self.start.account {
+            account.intents.send(AccountIntent::Reason(effort));
+        }
+        self.start.source = self.start.source.clone().reasoning(effort);
+    }
+
+    /// Goes on with the chat behind an engine that has the model the
+    /// person picked: the engine that runs is stopped and another is
+    /// started with it. The window says it is loading in between.
+    fn take_over(
+        &mut self,
+        chat: &Entity<ChatWindow>,
+        choice: Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+            return;
+        };
+        self.remember(choice);
+        let carried = shutdown.carried();
+        self.carried = (!carried.is_empty()).then(|| carried.clone());
+        let opening = engine::reopen_carrying(
+            shutdown,
+            self.start.source.clone(),
+            self.start.folder.clone(),
+            carried,
+        );
+        self.show(opening, window, cx);
     }
 
     /// Starts over in the folder the person picked: the engine that runs is
@@ -120,41 +170,31 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
-    /// Starts over with what the person picked to answer: the engine that
-    /// runs, if one does, is stopped and another is started on that model.
-    /// The account actor remembers the pick for the next start of the app.
+    /// Starts an engine on what the person picked where none runs: in the
+    /// window that explains why no model could be started. A chat that was
+    /// between two engines goes on behind this one.
     fn answer_with(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
-        let opening = match &self.screen {
-            // Nothing to pick from is on screen while an engine starts.
-            Screen::Starting { .. } => return,
-            Screen::Chat(chat) => {
-                let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
-                    return;
-                };
-                Some(shutdown)
-            }
-            Screen::Setup(_) => None,
-        };
-        if let Some(account) = &self.start.account {
-            account.intents.send(AccountIntent::Choose(choice.clone()));
+        if !matches!(self.screen, Screen::Setup(_)) {
+            return;
         }
-        self.start.source = self.start.source.clone().answering_with(choice);
-        let source = self.start.source.clone();
-        let folder = self.start.folder.clone();
-        let opening = match opening {
-            Some(shutdown) => engine::reopen(shutdown, source, folder),
-            None => engine::begin(source, folder, &self.start.workers),
-        };
+        self.remember(choice);
+        let opening = engine::begin_carrying(
+            self.start.source.clone(),
+            self.start.folder.clone(),
+            &self.start.workers,
+            self.carried.clone(),
+        );
         self.show(opening, window, cx);
     }
 
     fn setup(
         problem: &Problem,
         account: Option<&AccountBridge>,
+        keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
-        let setup = cx.new(|cx| SetupNeeded::new(problem, account, window, cx));
+        let setup = cx.new(|cx| SetupNeeded::new(problem, account, keeps_chat, window, cx));
         cx.subscribe_in(&setup, window, |this, _, Picked(choice), window, cx| {
             this.answer_with(choice.clone(), window, cx);
         })
@@ -182,27 +222,39 @@ impl Shell {
                     Ok(Opened {
                         engine,
                         bridge,
-                        using,
                         tools,
+                        running,
+                        ..
                     }) => {
+                        // The chat that was between two engines is in
+                        // this one now.
+                        this.carried = None;
                         let shutdown = Shutdown::new(engine, workers);
                         let account = this.start.account.clone();
                         let chat = cx.new(|cx| {
                             ChatWindow::new(
                                 bridge,
                                 shutdown,
-                                &using,
+                                running,
                                 tools,
                                 account.as_ref(),
                                 window,
                                 cx,
                             )
                         });
+                        cx.subscribe(&chat, |this, _, Answering(choice), _| {
+                            this.remember(choice.clone());
+                        })
+                        .detach();
+                        cx.subscribe(&chat, |this, _, Reasoning(effort), _| {
+                            this.remember_effort(*effort);
+                        })
+                        .detach();
                         cx.subscribe_in(
                             &chat,
                             window,
-                            |this, _, ModelChosen(choice), window, cx| {
-                                this.answer_with(choice.clone(), window, cx);
+                            |this, chat, EngineNeeded(choice), window, cx| {
+                                this.take_over(chat, choice.clone(), window, cx);
                             },
                         )
                         .detach();
@@ -218,7 +270,8 @@ impl Shell {
                     }
                     Err(problem) => {
                         let account = this.start.account.clone();
-                        Self::setup(&problem, account.as_ref(), window, cx)
+                        let keeps_chat = this.carried.is_some();
+                        Self::setup(&problem, account.as_ref(), keeps_chat, window, cx)
                     }
                 };
                 cx.notify();

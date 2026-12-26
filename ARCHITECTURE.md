@@ -177,6 +177,29 @@ One limit of the tests: the engine's process sandbox starts the app's own binary
 
 The folder is fixed when an engine starts. Picking one in the window therefore stops the engine and starts another: `engine::reopen` takes the first engine's shutdown, waits for it on the workers and then begins as `engine::begin` does. `Shell` shows "Loading the model" in between, and the new chat starts empty. Nothing is carried over, because nothing is saved yet.
 
+## Changing the model and the effort
+
+One engine holds every model it can: each provider of the setup, and one provider for each model of the person's plan, named `chatgpt plan: <slug>` (`models::plan_provider`). The plan's models are registered when somebody is signed in on a plan, their models had been listed by the time the engine started, and no spend cap keeps them out (`setup::cap_keeps_plan_out`).
+
+```mermaid
+flowchart LR
+    W["ChatWindow<br/>list of models"] -- "Intent::AnswerWith / Reason" --> S["session<br/>owns ChatState"]
+    S -- "set_provider / set_sampling<br/>(awaited in the handler)" --> C["Conversation<br/>(acton-ai)"]
+    S -- "ChatView.answers" --> W
+    W -- "Answering / Reasoning" --> SH["Shell"]
+    W -- "EngineNeeded" --> SH
+    SH -- "AccountIntent::Choose / Reason" --> A["account<br/>writes answering.json"]
+    SH -- "reopen_carrying(Carried)" --> E["next engine"]
+```
+
+- **The session owns what answers.** `ChatState.answers` holds the provider, its model and the effort. `Event::Picked` and `Event::EffortPicked` change it and emit `Effect::AnswerWith` and `Effect::Reason` once. The window draws `ChatView.answers` and keeps no copy of its own to edit.
+- **A pick is in the engine before the next question.** The session's `Intent` handler is `mutate_on` and returns a pending reply that awaits `Conversation::set_provider` and `set_sampling`. Both only put the change in the conversation's own queue, so nothing waits for a turn. Because the session takes its next message after that future, a question sent right behind a pick is queued behind it and is answered by what was picked. A turn that runs finishes where it started.
+- **The list is a pure function.** `models::menu(running, account, answering, busy)` turns what the engine was started with (`models::Running`), the published sign-in and the provider that answers into lines: answers now, ready, needs a new engine, or blocked for a reason the window can say (sign in first, the cap and its file, a turn is running). `models::leaves_for` says whether handing a chat over sends it to a place it has not been sent to.
+- **A model the engine lacks takes a new engine, and the chat goes with it.** The window emits `EngineNeeded`. `Shell` takes the chat from the engine between turns (`Shutdown::carried`: the engine's history and the rows as they were drawn), stops the engine and starts the next with `engine::reopen_carrying`. The new conversation is built with `restore`, and the new session starts from the carried rows, receipts and all. `Shell` keeps the carried chat until an engine has started, so a start that fails does not lose it: the window that explains the problem says the chat is kept, and the model picked there goes on with it.
+- **Remembering is the account actor's.** `Shell` forwards a pick as `AccountIntent::Choose` or `AccountIntent::Reason`, and the account actor writes `answering.json`. It also keeps `Start.source` in step, so an engine started later in this run, for a new folder for example, answers with the same model and effort.
+
+**The facts about a model come from one place.** `models::of_setup`, `of_plan` and `scripted` work out, from the engine's public provider configuration, where a provider's requests go and whether they carry an effort. The engine is getting an interface of its own for this (`providers()` on the runtime), and those three functions are what it replaces. The app does not know which effort levels a model takes and does not claim to: it offers the engine's five, and a refusal fails the turn with the provider's words.
+
 ## The ChatGPT sign-in
 
 A sign-in outlives every engine. Choosing another model, or another folder for the tools, stops one engine and starts the next, and the person must stay signed in across that. So the sign-in is not part of an engine: it has a runtime of its own for the life of the app, started in `main` beside the first engine and stopped after the window has closed.
@@ -216,14 +239,14 @@ The parts:
 - `account::state::AccountState` is the functional core: `apply(Event) -> Vec<Effect>`, with no actor, clock, file or network in it. Signed out, opening the page, waiting in the browser, signed in with or without the plan's models, signing out, and every way an attempt ends are states and events there, tested by replaying events.
 - `account::actor` is the shell. The `account` actor owns that state, the handle to the engine's sign-in service, and the reply addresses of engines that asked too early. It is a supervised child of `standing`, built by a blueprint, so an incarnation that fails is replaced and reads the saved sign-in again.
 - `account::service` is the only module that names the engine's sign-in types. It turns them into the app's own plain values, chooses the app's name and folder, and holds the one rule about a stand-in: it must be a port of this machine, and a stand-in that is refused is never replaced by OpenAI.
-- `account::choice` reads and writes which model the person picked. The actor is its only writer.
-- `ui::account::AccountPanel` draws the published `AccountView` and sends back `AccountIntent`s. It is the same one-way flow as the chat, over a second bridge of the same shape.
+- `account::choice` reads and writes which model and which effort the person picked. The actor is its only writer.
+- `ui::account::AccountPanel` draws the published `AccountView` and sends back `AccountIntent`s. It is the same one-way flow as the chat, over a second bridge of the same shape. In the chat window it only signs in and out: the plan's models are in the window's one list of models (`ui::picker`).
 
 **Nothing waits in a handler.** Every question to the sign-in service (read who is signed in, begin an attempt, wait for the browser, list the models, sign out) runs in a task the actor tracks and comes back as a `Report` message carrying the next event. Waiting for the person in the browser can take minutes, and the actor answers everything else meanwhile.
 
 **Cancel is a message and a handle.** When an attempt begins, the actor keeps the sending half of a one-shot channel for it. Cancel fires it. The task that waits for the browser then uses the engine's `SignInCanceller`, which closes the local address the browser returns to, and still waits for the attempt's own end: a person who approves in the same moment is signed in, and the state machine takes a late success for what it is. The state goes back to signed out at once, without waiting for any of that.
 
-**An engine asks for the service.** `engine::open_signed` sends `ServiceWanted` with `ask` from its own task, outside every mailbox. The actor answers with a clone of the service handle and whether somebody is on a plan. If the saved sign-in has not been read yet it keeps the reply envelope and answers when it has, which is the same pattern as a tool call's question. The engine is then built with `chatgpt_service`, so its plan providers send each request with the token the one `session` actor holds, and stopping the engine leaves the sign-in alone.
+**An engine asks for the service.** `engine::open_signed` sends `ServiceWanted` with `ask` from its own task, outside every mailbox. The actor answers with a clone of the service handle, whether somebody is on a plan, and the plan's models if they have been listed. If the saved sign-in has not been read yet it keeps the reply envelope and answers when it has, which is the same pattern as a tool call's question. The engine is then built with `chatgpt_service`, so its plan providers send each request with the token the one `session` actor holds, and stopping the engine leaves the sign-in alone.
 
 **The end of a session is a broadcast.** The engine's service broadcasts `SessionEnded` on the broker of the runtime it was started on, which is the sign-in's own. The account actor subscribes in `after_start`.
 
@@ -242,7 +265,7 @@ The parts:
 | Feature | Used | Where, or why not |
 | --- | --- | --- |
 | One actor owns each piece of state | Yes | `Session` owns `ChatState`. `Account` owns `AccountState`, the sign-in for the whole app. |
-| Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The relay uses `mutate_on` the same way for each piece of text. |
+| Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The same reply hands a pick of model or effort to the conversation, so the question behind it is answered by what was picked. The relay uses `mutate_on` the same way for each piece of text. |
 | Read-only handlers (`act_on`) | No | Nothing asks the session a question. The window reads the published view. |
 | Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime. |
 | Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor. |
@@ -264,9 +287,9 @@ The parts:
 
 A spend cap is never dropped, and neither is a tool the person denied in writing or a sandbox they made stricter. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
-The result is a value, decided once: a setup to start the engine from, or a problem to show. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
+The result is a value, decided once: a setup to start the engine from, or a problem to show. What the engine can answer with never changes while it runs, so it is passed to the window as plain data (`models::Running`). Which of those models answers the next message can change, and the chat's session owns that ("Changing the model and the effort" above).
 
-The person can also pick one of the models of their ChatGPT plan in the window. That choice wins over the file's default provider, and the file still gives every rule: its spend cap, its sandbox and its tool rules. With no file at all the plan answers under the app's defaults. A new choice is a new engine: the shell stops the one that runs and starts the next, exactly as it does for a new folder.
+The person can pick any provider of the setup or one of the models of their ChatGPT plan in the window. That choice wins over the file's default provider, and the file still gives every rule: its spend cap, its sandbox and its tool rules. With no file at all the plan answers under the app's defaults.
 
 ## Opening the window
 
@@ -285,4 +308,5 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 - The built-in tools only. MCP servers, skills and sub-agents are not offered to the model yet.
 - A restored conversation shows its text but not its tool calls, because the engine's history does not carry them in a form the window can draw yet.
 - Recorded runs, test cases and running a turn again are not drawn yet.
-- Changing the setup file needs a restart. There is no settings screen yet. Picking a model of a ChatGPT plan does not.
+- Changing the setup file needs a restart. There is no settings screen yet. Picking a model or an effort in the window does not.
+- A turn does not say which model answered it. After a chat has moved between models, only the row under the message box says which one answers next.

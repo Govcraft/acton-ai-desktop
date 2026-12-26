@@ -41,13 +41,29 @@ The window opens at once and says "Loading the model" until the engine has start
 
 The engine tells the model today's date, so a question about dates is answered from the day you ask it.
 
+### Change the model and the effort
+
+The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. That first part is a button. It opens one list of every model you can use: each provider of your setup file, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
+
+![The chat window with the list of models open above the message box. It lists two models of the setup, both on this machine, and one model of the ChatGPT plan, then the effort levels with "low" picked. Below it the window asks whether a chat with one turn may be sent to OpenAI, with the buttons "Send the chat there" and "Stay with local-stand-in".](docs/screenshots/models.png)
+
+"Use" hands the chat to another model. The chat stays, and all of it goes to that model with your next message. A pick made while an answer is arriving takes effect after that answer. A model the engine was not started with, such as a plan model right after you signed in, needs the engine to start again: the chat is carried over, and such a model can be picked once the answer has finished.
+
+The whole chat is sent to whichever model answers next. So before a chat with messages in it goes to a service it has not been sent to, the window asks: from a model on this machine to a hosted one, and from one service to another. Only a model at an address of this machine itself counts as "this machine". A machine on your network is named by its address.
+
+The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the setup file and the model. A provider that has no place for an effort in its requests, such as Anthropic's, is sent none, and the list says so. The app cannot tell which levels a model takes. If a model refuses one, the answer fails with the provider's own reason, which the list shows beside the levels so you can pick another.
+
+A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under a cap the plan's models are listed and cannot be picked, and the list names the file. The app never changes the cap.
+
+The app remembers the model and the effort for its next start.
+
 ### Sign in with ChatGPT
 
 If you have a ChatGPT Plus or Pro plan, the app can answer with your plan's models, and needs no key and no setup file. OpenAI offers this to open-source apps that run on your own machine.
 
 The panel "ChatGPT plan" is on the first screen when no model is set up, and at the bottom of the sidebar in the chat. "Sign in with ChatGPT" asks your system to open OpenAI's sign-in page in your browser, and the window says "Finish in your browser" with a running time until you have approved there. The app cannot see whether a browser really showed the page, so "Copy the address" is always there to open it yourself. "Cancel" gives the attempt up at once.
 
-Once you are signed in, the panel lists the models your plan offers this app. "Use" starts a new chat with one, and the app remembers the choice for its next start. What you ask counts against your plan's limits, which "See your usage" opens. "Use the setup's model" goes back to the model of your setup file, and stays in the panel after you sign out or your session ends, so a chat on a plan model always has a way on. Turns are not saved yet, so before a chat with messages in it ends for another model, the window asks.
+Once you are signed in, the models your plan offers this app join the list of models under the message box, described above. On the first screen, when no model is set up, the panel lists them itself. What you ask counts against your plan's limits, which "See your usage" opens. The models of your setup stay in the list after you sign out or your session ends, so a chat on a plan model always has a way on.
 
 "Sign out" ends the session at OpenAI as well as on this machine, and the app goes back to your setup's model at its next start. If you sign in again before closing the app, it remembers your plan model again.
 
@@ -58,7 +74,7 @@ A few things to know:
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No model gets tools in a folder that a ChatGPT sign-in is kept in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder, the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder) and every folder above or inside them, so your home folder and your configuration folder cannot be the tools' folder. The header then says "tools off: ChatGPT sign-ins are kept in this folder", and "Choose a folder" picks another.
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your ID token as a hint of who you are. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
-- The choice of model is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
+- The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
 
 To try the screens without an account, run the engine's stand-in for OpenAI, which lives on your machine and approves every sign-in as an account it makes up:
 
@@ -66,7 +82,7 @@ To try the screens without an account, run the engine's stand-in for OpenAI, whi
 cargo run --example chatgpt_stand_in
 ```
 
-It prints the line to start the app against it. The app accepts a stand-in only at a port of your own machine, and with one named it never talks to OpenAI. A run against a stand-in keeps its sign-in in `acton-ai-desktop/chatgpt-stand-in` and its choice of model in `acton-ai-desktop/answering-stand-in.json`, so it never touches your real sign-in or your real choice.
+It prints the line to start the app against it. It also runs a stand-in for a model on your machine and prints the lines that name it in the app's own setup file, so you can move a chat between that model and the plan's and see the window ask first. The app accepts a stand-in only at a port of your own machine, and with one named it never talks to OpenAI. A run against a stand-in keeps its sign-in in `acton-ai-desktop/chatgpt-stand-in` and its choice of model in `acton-ai-desktop/answering-stand-in.json`, so it never touches your real sign-in or your real choice.
 
 To look around with no model at all, use the scripted one. It has four answers and repeats them:
 

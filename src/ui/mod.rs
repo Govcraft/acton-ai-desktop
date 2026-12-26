@@ -9,6 +9,7 @@ mod account;
 mod calls;
 mod chrome;
 mod format;
+mod picker;
 mod setup;
 mod shell;
 mod transcript;

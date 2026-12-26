@@ -20,9 +20,11 @@ use acton_ai_desktop::account::{
 use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine;
+use acton_ai_desktop::models::{self, Blocked, Place, PlanNote, Standing};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 use acton_ai_desktop::trust::{NoFolder, Tools};
 use acton_ai_testkit::chatgpt::{Person, StandIn, browse};
+use acton_ai_testkit::{MockServer, Round};
 use tokio::sync::mpsc;
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
@@ -226,9 +228,10 @@ async fn a_model_of_the_plan_answers_through_the_engine() -> Outcome {
     // No setup file at all, and no folder for tools: the plan alone.
     let opened = engine::open_signed(
         None,
-        &plan("gpt-stand-in"),
+        &plan("gpt-stand-in").into(),
         Some(&rig.account.plan),
         Err(NoFolder::Home),
+        None,
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
@@ -288,9 +291,10 @@ model = "gpt-stand-in"
     // Nothing was picked in the window: the file names the plan itself.
     let opened = engine::open_signed(
         Some(setup),
-        &Choice::Setup,
+        &Choice::Setup.into(),
         Some(&rig.account.plan),
         Err(NoFolder::Home),
+        None,
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
@@ -338,9 +342,10 @@ async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
     for folder in [home.clone(), home.join("chatgpt")] {
         let opened = engine::open_signed(
             Some(setup_file(&project, LOCAL)?),
-            &Choice::Setup,
+            &Choice::Setup.into(),
             Some(&rig.account.plan),
             Ok(folder),
+            None,
         )
         .await
         .map_err(|problem| format!("{problem:?}"))?;
@@ -352,9 +357,10 @@ async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
     // engine's own check.
     let opened = engine::open_signed(
         None,
-        &plan("gpt-stand-in"),
+        &plan("gpt-stand-in").into(),
         Some(&rig.account.plan),
         Ok(home),
+        None,
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
@@ -367,9 +373,10 @@ async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
     let unsandboxed = format!("{LOCAL}\n[sandbox]\nenabled = false\n");
     let opened = engine::open_signed(
         Some(setup_file(&project, &unsandboxed)?),
-        &Choice::Setup,
+        &Choice::Setup.into(),
         Some(&rig.account.plan),
         Ok(project.clone()),
+        None,
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
@@ -411,9 +418,10 @@ total_usd = 5.0
 
     let problem = engine::open_signed(
         Some(setup),
-        &plan("gpt-stand-in"),
+        &plan("gpt-stand-in").into(),
         Some(&rig.account.plan),
         Err(NoFolder::Home),
+        None,
     )
     .await
     .map(|opened| opened.using)
@@ -441,9 +449,10 @@ async fn an_engine_started_before_the_sign_in_is_refused_until_there_is_one() ->
 
     let nobody = engine::open_signed(
         None,
-        &plan("gpt-stand-in"),
+        &plan("gpt-stand-in").into(),
         Some(&rig.account.plan),
         Err(NoFolder::Home),
+        None,
     )
     .await
     .map(|opened| opened.using)
@@ -459,9 +468,10 @@ async fn an_engine_started_before_the_sign_in_is_refused_until_there_is_one() ->
     rig.until("signed in", signed_in).await?;
     let opened = engine::open_signed(
         None,
-        &plan("gpt-stand-in"),
+        &plan("gpt-stand-in").into(),
         Some(&rig.account.plan),
         Err(NoFolder::Home),
+        None,
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;
@@ -502,9 +512,10 @@ async fn an_account_without_plan_usage_is_signed_in_and_cannot_answer() -> Outco
     assert!(matches!(&view.phase, Phase::SignedIn { who, .. } if !who.plan));
     let problem = engine::open_signed(
         None,
-        &plan("gpt-stand-in"),
+        &plan("gpt-stand-in").into(),
         Some(&rig.account.plan),
         Err(NoFolder::Home),
+        None,
     )
     .await
     .map(|opened| opened.using)
@@ -575,7 +586,7 @@ async fn signing_out_revokes_the_sign_in_and_forgets_the_plan_model() -> Outcome
     // Closing waits for what the account actor still writes.
     let file = remembered(rig.folder.path());
     rig.closing.close().await;
-    assert_eq!(choice::read(&file), Choice::Setup);
+    assert_eq!(choice::read(&file), Choice::Setup.into());
     Ok(())
 }
 
@@ -670,10 +681,16 @@ async fn the_plan_does_not_answer_while_nobody_is_signed_in() -> Outcome {
     let rig = Rig::start()?;
     let picked = plan("gpt-stand-in");
 
-    let problem = engine::open_signed(None, &picked, Some(&rig.account.plan), Err(NoFolder::Home))
-        .await
-        .map(|opened| opened.using)
-        .expect_err("nobody is signed in");
+    let problem = engine::open_signed(
+        None,
+        &picked.into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map(|opened| opened.using)
+    .expect_err("nobody is signed in");
 
     assert_eq!(
         problem,
@@ -689,7 +706,7 @@ async fn the_plan_does_not_answer_while_nobody_is_signed_in() -> Outcome {
 async fn a_run_without_the_sign_in_cannot_answer_with_the_plan() -> Outcome {
     let picked = plan("gpt-stand-in");
 
-    let problem = engine::open_signed(None, &picked, None, Err(NoFolder::Home))
+    let problem = engine::open_signed(None, &picked.into(), None, Err(NoFolder::Home), None)
         .await
         .map(|opened| opened.using)
         .expect_err("there is no sign-in to use");
@@ -714,6 +731,181 @@ async fn what_the_person_picks_is_remembered_for_the_next_start() -> Outcome {
 
     // Closing waits for the write the account actor tracks.
     rig.closing.close().await;
-    assert_eq!(choice::read(&file), picked);
+    assert_eq!(choice::read(&file), picked.into());
+    Ok(())
+}
+
+/// A setup with one model on this machine that answers: a server of the
+/// test's own.
+fn with_local(server: &MockServer) -> String {
+    format!(
+        "default_provider = \"local\"\n\n{}",
+        server.provider_toml("local", "a-local-model")
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn before_signing_in_the_setups_models_are_listed_and_the_plans_are_promised() -> Outcome {
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    let nobody = rig.until("read", signed_out).await?;
+    let local = MockServer::start_looping(vec![Round::text("From this machine.")]).await;
+
+    let opened = engine::open_signed(
+        Some(setup_file(rig.folder.path(), &with_local(&local))?),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+
+    // Nobody is signed in: the setup's model is there to see and answers,
+    // and the list says what signing in would add.
+    let menu = models::menu(&opened.running, Some(&nobody), "local", false);
+    assert_eq!(menu.plan, PlanNote::SignedOut);
+    assert_eq!(menu.lines.len(), 1);
+    assert_eq!(menu.lines[0].offer.model, "a-local-model");
+    assert_eq!(menu.lines[0].offer.place, Place::Here);
+    assert_eq!(menu.lines[0].standing, Standing::Answering);
+
+    // Signing in lists the plan's models. This engine was started without
+    // them, so picking one starts an engine that has it.
+    rig.sign_in().await?;
+    let somebody = rig.until("signed in with models", listed).await?;
+    let menu = models::menu(&opened.running, Some(&somebody), "local", false);
+    assert_eq!(menu.plan, PlanNote::Listed);
+    let line = menu
+        .line(&models::plan_provider("gpt-stand-in"))
+        .ok_or("the plan's model is not in the list")?;
+    assert_eq!(line.standing, Standing::Restart);
+    // And not while an answer is arriving.
+    let busy = models::menu(&opened.running, Some(&somebody), "local", true);
+    assert_eq!(
+        busy.line(&models::plan_provider("gpt-stand-in"))
+            .map(|line| &line.standing),
+        Some(&Standing::Blocked(Blocked::Busy))
+    );
+
+    opened.engine.shutdown().await?;
+    rig.closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_on_this_machine_moves_to_a_model_of_the_plan_and_keeps_its_turns() -> Outcome {
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    rig.sign_in().await?;
+    let somebody = rig.until("signed in with models", listed).await?;
+    let local = MockServer::start_looping(vec![Round::text("From this machine.")]).await;
+    let on_plan = models::plan_provider("gpt-stand-in");
+
+    // The plan's models were listed before the engine started, so they are
+    // in it beside the setup's.
+    let opened = engine::open_signed(
+        Some(setup_file(rig.folder.path(), &with_local(&local))?),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert!(opened.running.providers.contains(&on_plan));
+    let menu = models::menu(&opened.running, Some(&somebody), "local", false);
+    let from = menu.answering().ok_or("nothing answers")?;
+    let to = menu
+        .line(&on_plan)
+        .ok_or("the plan's model is not listed")?;
+    assert_eq!(to.standing, Standing::Ready);
+    // The window asks before the chat leaves this machine.
+    assert!(models::leaves_for(&from.offer, &to.offer).is_some());
+    assert_eq!(models::leaves_for(&to.offer, &from.offer), None);
+
+    let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
+    intents.send(Intent::Submit {
+        text: "Hello?".to_owned(),
+    });
+    let view = said(&mut feed, "an answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    assert_eq!(&*view.settled[1].text, "From this machine.");
+    // Nothing went to the plan while the model on this machine answered.
+    assert!(stand_in.with(|service| service.bearers.is_empty()));
+
+    intents.send(Intent::AnswerWith {
+        provider: on_plan.clone(),
+    });
+    intents.send(Intent::Submit {
+        text: "And you?".to_owned(),
+    });
+    let view = said(&mut feed, "the plan's answer", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    assert_eq!(&*view.settled[3].text, "Hello from the plan.");
+    assert_eq!(&*view.settled[1].text, "From this machine.");
+    assert_eq!(&*view.answers.provider, &*on_plan);
+    assert_eq!(&*view.answers.model, "gpt-stand-in");
+    assert_eq!(local.request_count(), 1);
+
+    opened.engine.shutdown().await?;
+    rig.closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_cap_keeps_the_plans_models_out_and_the_setups_model_still_starts() -> Outcome {
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    rig.sign_in().await?;
+    let somebody = rig.until("signed in with models", listed).await?;
+    let local = MockServer::start_looping(vec![Round::text("From this machine.")]).await;
+    let capped = format!(
+        "{}\n[providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\n\
+         [budget]\ntotal_usd = 5.0\n",
+        with_local(&local)
+    );
+    let setup = setup_file(rig.folder.path(), &capped)?;
+    let file = setup.source.file.clone();
+
+    let opened = engine::open_signed(
+        Some(setup),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+
+    // The cap is kept: the plan's models are shown, and cannot be picked.
+    let on_plan = models::plan_provider("gpt-stand-in");
+    assert!(!opened.running.providers.contains(&on_plan));
+    assert_eq!(opened.running.capped_in.as_ref(), Some(&file));
+    let menu = models::menu(&opened.running, Some(&somebody), "local", false);
+    assert_eq!(
+        menu.line(&on_plan).map(|line| &line.standing),
+        Some(&Standing::Blocked(Blocked::Capped(file)))
+    );
+
+    // A pick that got past the window all the same changes nothing.
+    let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
+    intents.send(Intent::AnswerWith { provider: on_plan });
+    intents.send(Intent::Submit {
+        text: "Hello?".to_owned(),
+    });
+    let view = said(&mut feed, "an answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    assert_eq!(&*view.settled[1].text, "From this machine.");
+    assert!(stand_in.with(|service| service.bearers.is_empty()));
+
+    opened.engine.shutdown().await?;
+    rig.closing.close().await;
     Ok(())
 }

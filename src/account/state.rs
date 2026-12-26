@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use mti::prelude::*;
 
-use super::choice::Choice;
+use super::choice::{Choice, Effort, Remembered};
 
 /// Names one attempt to sign in.
 ///
@@ -273,6 +273,8 @@ pub enum Event {
     SessionOver(Arc<str>),
     /// The person picked what answers.
     Chose(Choice),
+    /// The person picked how much the model reasons.
+    Reasons(Effort),
 }
 
 /// Something the outside world has to do.
@@ -305,8 +307,9 @@ pub enum Effect {
     RecordTold,
     /// Sign out.
     SignOut,
-    /// Remember what the person picked to answer with.
-    Remember(Choice),
+    /// Remember what the person picked: what answers, and how much it
+    /// reasons.
+    Remember(Remembered),
 }
 
 /// Whether the sign-in service can be handed to an engine.
@@ -321,6 +324,8 @@ pub enum Grant {
     Ready {
         /// Whether somebody is.
         on_plan: bool,
+        /// The models of their plan, as far as they are known by now.
+        models: Arc<[PlanModel]>,
     },
 }
 
@@ -334,6 +339,8 @@ pub struct AccountState {
     record: Option<Saved>,
     /// What the person picked to answer with.
     choice: Choice,
+    /// How much they picked for it to reason.
+    effort: Effort,
     /// The plan model that signing out made the app forget. Signing in
     /// again in the same run brings it back: the chat that answers with it
     /// is still open, and the next start should find it too.
@@ -352,18 +359,29 @@ impl Default for AccountState {
 impl AccountState {
     /// A sign-in nobody has read yet.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_choice(Choice::Setup)
     }
 
     /// A sign-in nobody has read yet, in an app that remembers `choice`.
     #[must_use]
-    pub const fn with_choice(choice: Choice) -> Self {
+    pub fn with_choice(choice: Choice) -> Self {
+        Self::remembering(Remembered {
+            choice,
+            effort: None,
+        })
+    }
+
+    /// A sign-in nobody has read yet, in an app that remembers this much
+    /// of what the person picked.
+    #[must_use]
+    pub fn remembering(remembered: Remembered) -> Self {
         Self {
             phase: Phase::Reading,
             notice: None,
             record: None,
-            choice,
+            choice: remembered.choice,
+            effort: remembered.effort,
             forgotten: None,
             rechecking: false,
         }
@@ -375,11 +393,18 @@ impl AccountState {
         match &self.phase {
             Phase::Reading => Grant::NotYet,
             Phase::Unavailable(why) => Grant::Unavailable(Arc::clone(why)),
-            _ => Grant::Ready {
+            phase => Grant::Ready {
                 on_plan: self
                     .record
                     .as_ref()
                     .is_some_and(|saved| saved.signed_in && saved.plan),
+                models: match phase {
+                    Phase::SignedIn {
+                        models: Models::Listed(models),
+                        ..
+                    } => Arc::clone(models),
+                    _ => Arc::from([]),
+                },
             },
         }
     }
@@ -505,6 +530,13 @@ impl AccountState {
                 self.forgotten = None;
                 self.remember(choice)
             }
+            Event::Reasons(effort) => {
+                if self.effort == effort {
+                    return Vec::new();
+                }
+                self.effort = effort;
+                vec![Effect::Remember(self.remembered())]
+            }
         }
     }
 
@@ -526,8 +558,16 @@ impl AccountState {
         if self.choice == choice {
             return Vec::new();
         }
-        self.choice = choice.clone();
-        vec![Effect::Remember(choice)]
+        self.choice = choice;
+        vec![Effect::Remember(self.remembered())]
+    }
+
+    /// What the app remembers of what the person picked.
+    fn remembered(&self) -> Remembered {
+        Remembered {
+            choice: self.choice.clone(),
+            effort: self.effort,
+        }
     }
 
     fn read(&mut self, read: Result<Option<Saved>, Arc<str>>) -> Vec<Effect> {
@@ -1068,7 +1108,7 @@ mod tests {
 
         assert_eq!(effects, vec![Effect::ListModels]);
         assert!(state.view().on_plan().is_some());
-        assert_eq!(state.grant(), Grant::Ready { on_plan: true });
+        assert_eq!(state.grant(), ready(true));
     }
 
     #[test]
@@ -1164,7 +1204,10 @@ mod tests {
             outcome: Ok(who(true)),
         });
 
-        assert_eq!(effects, vec![Effect::Remember(plan), Effect::ListModels]);
+        assert_eq!(
+            effects,
+            vec![Effect::Remember(plan.into()), Effect::ListModels]
+        );
     }
 
     #[test]
@@ -1226,7 +1269,10 @@ mod tests {
             attempt,
             outcome: Ok(who(true)),
         });
-        assert_eq!(effects, vec![Effect::Remember(plan), Effect::ListModels]);
+        assert_eq!(
+            effects,
+            vec![Effect::Remember(plan.into()), Effect::ListModels]
+        );
     }
 
     #[test]
@@ -1267,7 +1313,7 @@ mod tests {
         });
         assert_eq!(effects, vec![Effect::ListModels]);
         assert_eq!(state.view().on_plan(), Some(&who(true)));
-        assert_eq!(state.grant(), Grant::Ready { on_plan: true });
+        assert_eq!(state.grant(), ready(true));
     }
 
     #[test]
@@ -1456,8 +1502,11 @@ mod tests {
         let mut state = AccountState::new();
         assert_eq!(state.grant(), Grant::NotYet);
         state.apply(Event::Read(Ok(None)));
-        assert_eq!(state.grant(), Grant::Ready { on_plan: false });
-        assert_eq!(signed_in().grant(), Grant::Ready { on_plan: true });
+        assert_eq!(state.grant(), ready(false));
+        assert!(matches!(
+            signed_in().grant(),
+            Grant::Ready { on_plan: true, .. }
+        ));
 
         let mut state = AccountState::new();
         state.apply(Event::Read(Err(Arc::from("no folder"))));
@@ -1471,7 +1520,66 @@ mod tests {
             attempt,
             outcome: Ok(who(false)),
         });
-        assert_eq!(state.grant(), Grant::Ready { on_plan: false });
+        assert_eq!(state.grant(), ready(false));
+    }
+
+    /// The grant of a sign-in whose plan has listed no models yet.
+    fn ready(on_plan: bool) -> Grant {
+        Grant::Ready {
+            on_plan,
+            models: Arc::from([]),
+        }
+    }
+
+    #[test]
+    fn the_models_of_the_plan_go_to_an_engine_once_they_are_listed() {
+        let slugs = |state: &AccountState| match state.grant() {
+            Grant::Ready { models, .. } => models
+                .iter()
+                .map(|model| model.slug.to_string())
+                .collect::<Vec<_>>(),
+            other => panic!("the sign-in was read, and the grant is {other:?}"),
+        };
+        let mut state = signed_in();
+        assert_eq!(slugs(&state), ["gpt-stand-in"]);
+
+        // While they are being asked for again, none are known.
+        state.apply(Event::ModelsRequested);
+        assert!(slugs(&state).is_empty());
+    }
+
+    #[test]
+    fn the_effort_is_remembered_with_what_answers() {
+        use acton_ai::llm::ReasoningEffort;
+
+        let plan = Choice::Plan {
+            model: "gpt-stand-in".to_owned(),
+        };
+        let mut state = signed_in();
+        state.apply(Event::Chose(plan.clone()));
+        let high = Some(ReasoningEffort::High);
+        assert_eq!(
+            state.apply(Event::Reasons(high)),
+            vec![Effect::Remember(Remembered {
+                choice: plan.clone(),
+                effort: high,
+            })]
+        );
+        // Asking for the same again writes nothing.
+        assert!(state.apply(Event::Reasons(high)).is_empty());
+        // What answers changes, and the effort stays.
+        assert_eq!(
+            state.apply(Event::Chose(Choice::Setup)),
+            vec![Effect::Remember(Remembered {
+                choice: Choice::Setup,
+                effort: high,
+            })]
+        );
+        // Back to the model's own.
+        assert_eq!(
+            state.apply(Event::Reasons(None)),
+            vec![Effect::Remember(Choice::Setup.into())]
+        );
     }
 
     #[test]
@@ -1482,7 +1590,7 @@ mod tests {
         let mut state = signed_in();
         assert_eq!(
             state.apply(Event::Chose(plan.clone())),
-            vec![Effect::Remember(plan.clone())]
+            vec![Effect::Remember(plan.clone().into())]
         );
         assert!(state.apply(Event::Chose(plan)).is_empty());
     }
@@ -1497,7 +1605,7 @@ mod tests {
         state.apply(Event::SignOutRequested);
         assert_eq!(
             state.apply(Event::SignedOut(Ok(true))),
-            vec![Effect::Remember(Choice::Setup)]
+            vec![Effect::Remember(Choice::Setup.into())]
         );
 
         // With nothing picked there is nothing to forget.

@@ -1,0 +1,756 @@
+//! Every model the person can have answer, and what the window says about
+//! each: where its requests go and whether it is sent a reasoning effort.
+//!
+//! Everything here is a pure function of the setup, the sign-in and the
+//! engine that runs. The window draws the result and decides nothing.
+//!
+//! [`of_setup`], [`of_plan`] and [`scripted`] are the one place that works
+//! out a model's facts from the engine's own types. The engine is getting a
+//! public list of its providers with the same facts, and these three are
+//! what that list replaces.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use acton_ai::config::ActonAIConfig;
+use acton_ai::llm::{ProviderConfig, ProviderType, ReasoningEffort};
+
+use crate::account::{AccountView, Choice, EFFORTS, Models, Phase, PlanModel};
+use crate::scripted;
+
+/// The type a setup gives a provider that uses the person's ChatGPT plan.
+const SIGNED_TYPE: &str = "chatgpt";
+
+/// What the names of the plan's providers start with.
+const PLAN_PREFIX: &str = "chatgpt plan: ";
+
+/// The name one of the plan's models goes by among the engine's providers.
+///
+/// A provider serves one model, so each of the plan's models is a provider
+/// of its own. A provider of that name in the setup gives way to it.
+#[must_use]
+pub fn plan_provider(model: &str) -> String {
+    format!("{PLAN_PREFIX}{model}")
+}
+
+/// Where a model's requests go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// To this machine and nowhere else.
+    Here,
+    /// To another machine or a service, and its name.
+    Away(String),
+    /// The model is part of the app. It sends nothing anywhere.
+    BuiltIn,
+}
+
+impl Place {
+    /// The place of a provider that sends its requests to `base_url`.
+    ///
+    /// Only an address that names this machine itself counts as here. A
+    /// machine on the same network is another machine: what is sent to it
+    /// has left this one. An address the app cannot read is somewhere
+    /// else too, by its own words.
+    #[must_use]
+    pub fn of(base_url: &str) -> Self {
+        match host(base_url) {
+            Some(host) if is_this_machine(host) => Self::Here,
+            Some(host) => Self::Away(host.to_owned()),
+            None => Self::Away("an address the app cannot read".to_owned()),
+        }
+    }
+
+    /// Whether a request stays on this machine.
+    #[must_use]
+    pub const fn is_here(&self) -> bool {
+        matches!(self, Self::Here | Self::BuiltIn)
+    }
+}
+
+/// The host of an address, without the sign-in, the port or the path that
+/// may come with it. `None` when the address names none.
+fn host(base_url: &str) -> Option<&str> {
+    let rest = base_url.trim();
+    let rest = rest.split_once("://").map_or(rest, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // Whatever stands before an `@` is a name or a password, never a host.
+    let host = authority.rsplit('@').next()?;
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next()?,
+        None => host.split(':').next()?,
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_this_machine(host: &str) -> bool {
+    host.parse::<IpAddr>().map_or_else(
+        |_| {
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        },
+        |address| address.is_loopback(),
+    )
+}
+
+/// Where a model is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A provider of the setup files.
+    Setup,
+    /// The person's ChatGPT plan, through the app's sign-in.
+    Plan,
+    /// The model built into the app.
+    Script,
+}
+
+/// One model the person can have answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    /// The name the engine knows its provider by.
+    pub provider: String,
+    /// The model, as a request names it.
+    pub model: String,
+    /// The name to show for it.
+    pub name: String,
+    /// Where it is from.
+    pub origin: Origin,
+    /// Where its requests go.
+    pub place: Place,
+    /// The reasoning efforts a request to it can carry, least first. Empty
+    /// when its provider is sent none.
+    pub efforts: Vec<ReasoningEffort>,
+    /// Whether its requests need the ChatGPT sign-in.
+    pub signed: bool,
+}
+
+impl Offer {
+    /// What picking it makes the app remember.
+    #[must_use]
+    pub fn choice(&self) -> Choice {
+        match self.origin {
+            Origin::Plan => Choice::Plan {
+                model: self.model.clone(),
+            },
+            Origin::Setup => Choice::Provider {
+                name: self.provider.clone(),
+            },
+            Origin::Script => Choice::Setup,
+        }
+    }
+}
+
+/// The efforts a request to a provider of this kind can carry.
+///
+/// The engine sends the setting to every kind but two: an Anthropic
+/// provider's requests have no place for it, and a client the app supplies
+/// itself is not the engine's to speak for. Which of the levels a given
+/// model accepts is not known to the engine: the provider refuses the ones
+/// it does not take, and the window shows that refusal.
+fn efforts(kind: &ProviderType) -> Vec<ReasoningEffort> {
+    match kind {
+        ProviderType::Anthropic | ProviderType::Custom => Vec::new(),
+        _ => EFFORTS.to_vec(),
+    }
+}
+
+fn of_provider(name: &str, provider: &ProviderConfig, signed: bool) -> Offer {
+    Offer {
+        provider: name.to_owned(),
+        model: provider.model.clone(),
+        name: provider.model.clone(),
+        origin: Origin::Setup,
+        place: if signed {
+            Place::Away(PLAN_PLACE.to_owned())
+        } else {
+            Place::of(&provider.base_url)
+        },
+        efforts: efforts(&provider.provider_type),
+        signed,
+    }
+}
+
+/// Where a request on the person's plan goes, as the window names it.
+const PLAN_PLACE: &str = "OpenAI, on your ChatGPT plan";
+
+/// The models of a setup: one for each of its providers. The setup's
+/// default comes first and the others follow by name.
+#[must_use]
+pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
+    let mut offers: Vec<Offer> = config
+        .providers
+        .iter()
+        .map(|(name, provider)| {
+            let signed = provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE);
+            of_provider(name, &provider.to_provider_config(), signed)
+        })
+        .collect();
+    let default = config.default_provider.as_deref();
+    offers.sort_by_key(|offer| {
+        (
+            Some(offer.provider.as_str()) != default,
+            offer.provider.clone(),
+        )
+    });
+    offers
+}
+
+/// The models of the person's plan, in the order OpenAI lists them.
+#[must_use]
+pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
+    models
+        .iter()
+        .map(|model| Offer {
+            provider: plan_provider(&model.slug),
+            model: model.slug.to_string(),
+            name: model.name.to_string(),
+            origin: Origin::Plan,
+            place: Place::Away(PLAN_PLACE.to_owned()),
+            efforts: EFFORTS.to_vec(),
+            signed: true,
+        })
+        .collect()
+}
+
+/// The model built into the app.
+#[must_use]
+pub fn scripted() -> Offer {
+    Offer {
+        provider: scripted::PROVIDER.to_owned(),
+        model: scripted::MODEL.to_owned(),
+        name: scripted::MODEL.to_owned(),
+        origin: Origin::Script,
+        place: Place::BuiltIn,
+        efforts: Vec::new(),
+        signed: false,
+    }
+}
+
+/// What the engine that runs can answer with, and what the setup offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Running {
+    /// The models that need no sign-in list: the setup's, or the app's own.
+    pub offers: Vec<Offer>,
+    /// The names of the providers the engine was started with. Only these
+    /// can take over a chat without a new engine.
+    pub providers: BTreeSet<String>,
+    /// The setup file whose spend cap keeps the plan's models out, if it
+    /// has one.
+    pub capped_in: Option<PathBuf>,
+    /// Whether the app can sign in with ChatGPT in this run at all.
+    pub signs_in: bool,
+    /// The setup file the offers are from, if there is one.
+    pub file: Option<PathBuf>,
+    /// A setup file that came with the folder and was not read.
+    pub unread: Option<PathBuf>,
+}
+
+/// Why a model cannot be picked right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// Its requests need the ChatGPT sign-in, and nobody is signed in with
+    /// a plan.
+    SignIn,
+    /// The setup has a spend cap, which the plan's requests cannot be
+    /// counted against.
+    Capped(PathBuf),
+    /// It needs a new engine, which has to wait for the answer in flight.
+    Busy,
+}
+
+/// What picking a model does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// It answers now.
+    Answering,
+    /// It takes over with the next message.
+    Ready,
+    /// It takes over with the next message, after the engine was started
+    /// again with it. The chat is carried across.
+    Restart,
+    /// It cannot be picked, and why.
+    Blocked(Blocked),
+}
+
+/// One line of the picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// The model.
+    pub offer: Offer,
+    /// What picking it does.
+    pub standing: Standing,
+}
+
+/// What the picker says about the person's ChatGPT plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanNote {
+    /// The app does not sign in in this run, so there is nothing to say.
+    Absent,
+    /// The saved sign-in is still being read.
+    Reading,
+    /// Signing in cannot be used on this machine, and why.
+    Unavailable(String),
+    /// Nobody is signed in: signing in would add the plan's models.
+    SignedOut,
+    /// A sign-in or a sign-out is under way.
+    Underway,
+    /// Somebody is signed in whose sign-in may not use a plan.
+    NoPlan,
+    /// OpenAI is being asked for the models.
+    Asking,
+    /// The models could not be listed, and why.
+    Unlisted(String),
+    /// The plan offers the app no models.
+    Empty,
+    /// The models are in the list.
+    Listed,
+}
+
+/// Everything the picker shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    /// The models, the setup's first.
+    pub lines: Vec<Line>,
+    /// What there is to say about the plan.
+    pub plan: PlanNote,
+}
+
+impl Menu {
+    /// The line of the model that answers.
+    #[must_use]
+    pub fn answering(&self) -> Option<&Line> {
+        self.lines
+            .iter()
+            .find(|line| line.standing == Standing::Answering)
+    }
+
+    /// The line of a provider, by the engine's name for it.
+    #[must_use]
+    pub fn line(&self, provider: &str) -> Option<&Line> {
+        self.lines
+            .iter()
+            .find(|line| line.offer.provider == provider)
+    }
+}
+
+/// The picker's lines and its note about the plan.
+///
+/// `answering` is the engine's name for the provider that answers, and
+/// `busy` says whether an answer is in flight.
+#[must_use]
+pub fn menu(running: &Running, account: Option<&AccountView>, answering: &str, busy: bool) -> Menu {
+    let (plan, listed) = plan(running, account);
+    let on_plan = account.is_some_and(|account| account.on_plan().is_some());
+    let lines = running
+        .offers
+        .iter()
+        .cloned()
+        .chain(listed)
+        .map(|offer| {
+            let standing = standing(&offer, running, answering, on_plan, busy);
+            Line { offer, standing }
+        })
+        .collect();
+    Menu { lines, plan }
+}
+
+fn plan(running: &Running, account: Option<&AccountView>) -> (PlanNote, Vec<Offer>) {
+    let Some(account) = account.filter(|_| running.signs_in) else {
+        return (PlanNote::Absent, Vec::new());
+    };
+    let note = match &account.phase {
+        Phase::Reading => PlanNote::Reading,
+        Phase::Unavailable(why) => PlanNote::Unavailable(why.to_string()),
+        Phase::SignedOut { .. } => PlanNote::SignedOut,
+        Phase::Preparing { .. } | Phase::InBrowser { .. } | Phase::SigningOut { .. } => {
+            PlanNote::Underway
+        }
+        Phase::SignedIn { models, .. } => match models {
+            Models::NotAsked => PlanNote::NoPlan,
+            Models::Asking => PlanNote::Asking,
+            Models::Unlisted(why) => PlanNote::Unlisted(why.to_string()),
+            Models::Listed(models) if models.is_empty() => PlanNote::Empty,
+            Models::Listed(models) => return (PlanNote::Listed, of_plan(models)),
+        },
+    };
+    (note, Vec::new())
+}
+
+fn standing(
+    offer: &Offer,
+    running: &Running,
+    answering: &str,
+    on_plan: bool,
+    busy: bool,
+) -> Standing {
+    if offer.provider == answering {
+        return Standing::Answering;
+    }
+    if offer.signed && !on_plan {
+        return Standing::Blocked(Blocked::SignIn);
+    }
+    if running.providers.contains(&offer.provider) {
+        return Standing::Ready;
+    }
+    match &running.capped_in {
+        Some(file) if offer.signed => Standing::Blocked(Blocked::Capped(file.clone())),
+        _ if busy => Standing::Blocked(Blocked::Busy),
+        _ => Standing::Restart,
+    }
+}
+
+/// The place a chat would be sent to that it has not been sent to by the
+/// model that answers now, if `to` takes over from `from`.
+///
+/// The whole chat goes to the model that answers next. A chat that moves
+/// to this machine, or between two models of one place, reaches nobody
+/// new. One that moves from this machine to a service does, and so does
+/// one that moves from one service to another.
+#[must_use]
+pub fn leaves_for<'a>(from: &Offer, to: &'a Offer) -> Option<&'a str> {
+    match &to.place {
+        Place::Away(place) if from.place != to.place => Some(place),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::account::Who;
+
+    fn setup(toml: &str) -> ActonAIConfig {
+        acton_ai::config::from_str(toml).expect("the setup parses")
+    }
+
+    const TWO: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "gemma3"
+base_url = "http://127.0.0.1:11434"
+
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet"
+api_key = "not-a-key"
+
+[providers.box]
+type = "openai"
+model = "qwen"
+base_url = "http://gpu-box.lan:8000/v1"
+"#;
+
+    fn signed_in(models: Models) -> AccountView {
+        AccountView {
+            phase: Phase::SignedIn {
+                who: Who {
+                    email: Some(Arc::from("dana@example.com")),
+                    plan: true,
+                    untold: false,
+                },
+                models,
+            },
+            notice: None,
+        }
+    }
+
+    fn listed() -> Models {
+        Models::Listed(Arc::from([
+            PlanModel {
+                slug: Arc::from("gpt-stand-in"),
+                name: Arc::from("GPT stand-in"),
+            },
+            PlanModel {
+                slug: Arc::from("gpt-other"),
+                name: Arc::from("GPT other"),
+            },
+        ]))
+    }
+
+    fn running(providers: &[&str]) -> Running {
+        Running {
+            offers: of_setup(&setup(TWO)),
+            providers: providers.iter().map(|name| (*name).to_owned()).collect(),
+            capped_in: None,
+            signs_in: true,
+            ..Running::default()
+        }
+    }
+
+    fn standing_of(menu: &Menu, provider: &str) -> Standing {
+        menu.line(provider)
+            .unwrap_or_else(|| panic!("{provider} is in the list"))
+            .standing
+            .clone()
+    }
+
+    #[test]
+    fn only_this_machine_itself_is_here() {
+        for here in [
+            "http://127.0.0.1:11434",
+            "http://localhost:8080/v1",
+            "http://LOCALHOST./v1",
+            "http://[::1]:8080/v1",
+            "http://models.localhost/v1",
+            "127.0.0.1:18892",
+        ] {
+            assert_eq!(Place::of(here), Place::Here, "{here}");
+        }
+        for (away, host) in [
+            ("https://api.openai.com/v1", "api.openai.com"),
+            ("http://192.168.1.20:8000/v1", "192.168.1.20"),
+            ("http://gpu-box.lan:8000", "gpu-box.lan"),
+            ("http://gpu-box", "gpu-box"),
+            ("http://0.0.0.0:8000", "0.0.0.0"),
+            ("https://localhost.example.com/v1", "localhost.example.com"),
+            ("https://[2001:db8::1]/v1", "2001:db8::1"),
+        ] {
+            assert_eq!(Place::of(away), Place::Away(host.to_owned()), "{away}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_in_an_address_is_never_taken_for_the_host_or_shown() {
+        assert_eq!(
+            Place::of("https://dana:secret@api.example.com/v1"),
+            Place::Away("api.example.com".to_owned())
+        );
+        // What stands before the `@` does not make an address local.
+        assert_eq!(
+            Place::of("https://localhost@api.example.com/v1"),
+            Place::Away("api.example.com".to_owned())
+        );
+        assert_eq!(
+            Place::of(""),
+            Place::Away("an address the app cannot read".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_setup_offers_each_of_its_providers_with_its_facts() {
+        let offers = of_setup(&setup(TWO));
+        let names: Vec<&str> = offers.iter().map(|offer| offer.provider.as_str()).collect();
+        // The setup's default first, then by name.
+        assert_eq!(names, ["local", "box", "claude"]);
+
+        let local = &offers[0];
+        assert_eq!(local.model, "gemma3");
+        assert_eq!(local.place, Place::Here);
+        assert_eq!(local.efforts, EFFORTS);
+        assert_eq!(
+            local.choice(),
+            Choice::Provider {
+                name: "local".to_owned()
+            }
+        );
+
+        // An Anthropic provider is sent no effort, and its service is not
+        // this machine.
+        let claude = &offers[2];
+        assert!(claude.efforts.is_empty());
+        assert_eq!(claude.place, Place::Away("api.anthropic.com".to_owned()));
+
+        // A machine on the same network is another machine.
+        assert_eq!(offers[1].place, Place::Away("gpu-box.lan".to_owned()));
+    }
+
+    #[test]
+    fn a_provider_of_the_setup_that_uses_the_plan_needs_the_sign_in() {
+        let config = setup(
+            r#"
+[providers.plan]
+type = "chatgpt"
+model = "gpt-stand-in"
+"#,
+        );
+        let offers = of_setup(&config);
+        assert!(offers[0].signed);
+        assert_eq!(offers[0].place, Place::Away(PLAN_PLACE.to_owned()));
+
+        let running = Running {
+            offers,
+            providers: BTreeSet::from(["plan".to_owned()]),
+            capped_in: None,
+            signs_in: true,
+            ..Running::default()
+        };
+        let signed_out = AccountView {
+            phase: Phase::SignedOut { last: None },
+            notice: None,
+        };
+        let menu = menu(&running, Some(&signed_out), "other", false);
+        assert_eq!(
+            standing_of(&menu, "plan"),
+            Standing::Blocked(Blocked::SignIn)
+        );
+    }
+
+    #[test]
+    fn before_signing_in_the_setups_models_are_there_and_the_plan_is_named() {
+        let signed_out = AccountView {
+            phase: Phase::SignedOut { last: None },
+            notice: None,
+        };
+        let menu = menu(
+            &running(&["box", "claude", "local"]),
+            Some(&signed_out),
+            "local",
+            false,
+        );
+        assert_eq!(menu.plan, PlanNote::SignedOut);
+        assert_eq!(menu.lines.len(), 3);
+        assert_eq!(standing_of(&menu, "local"), Standing::Answering);
+        assert_eq!(standing_of(&menu, "claude"), Standing::Ready);
+        assert_eq!(
+            menu.answering().map(|line| line.offer.model.as_str()),
+            Some("gemma3")
+        );
+    }
+
+    #[test]
+    fn the_plans_models_join_the_list_once_they_are_listed() {
+        let account = signed_in(listed());
+        // The engine was started with one of the two.
+        let menu = menu(
+            &running(&["box", "claude", "local", &plan_provider("gpt-stand-in")]),
+            Some(&account),
+            "local",
+            false,
+        );
+        assert_eq!(menu.plan, PlanNote::Listed);
+        assert_eq!(menu.lines.len(), 5);
+        assert_eq!(
+            standing_of(&menu, &plan_provider("gpt-stand-in")),
+            Standing::Ready
+        );
+        // The other needs an engine that knows it.
+        assert_eq!(
+            standing_of(&menu, &plan_provider("gpt-other")),
+            Standing::Restart
+        );
+        let other = &menu
+            .line(&plan_provider("gpt-other"))
+            .expect("it is listed")
+            .offer;
+        assert_eq!(other.name, "GPT other");
+        assert_eq!(
+            other.choice(),
+            Choice::Plan {
+                model: "gpt-other".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_engine_waits_for_the_answer_in_flight() {
+        let account = signed_in(listed());
+        let menu = menu(&running(&["local"]), Some(&account), "local", true);
+        assert_eq!(
+            standing_of(&menu, &plan_provider("gpt-other")),
+            Standing::Blocked(Blocked::Busy)
+        );
+        // A model the engine has takes over without one, answer or not.
+        let menu = menu_of(&["local", "claude"], &account, true);
+        assert_eq!(standing_of(&menu, "claude"), Standing::Ready);
+    }
+
+    fn menu_of(providers: &[&str], account: &AccountView, busy: bool) -> Menu {
+        menu(&running(providers), Some(account), "local", busy)
+    }
+
+    #[test]
+    fn a_spend_cap_keeps_the_plans_models_out_and_says_where_it_is() {
+        let account = signed_in(listed());
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
+        let capped = Running {
+            capped_in: Some(file.clone()),
+            ..running(&["box", "claude", "local"])
+        };
+        let menu = menu(&capped, Some(&account), "local", false);
+        assert_eq!(
+            standing_of(&menu, &plan_provider("gpt-stand-in")),
+            Standing::Blocked(Blocked::Capped(file))
+        );
+        // The setup's own models are not held back by its cap.
+        assert_eq!(standing_of(&menu, "claude"), Standing::Ready);
+    }
+
+    #[test]
+    fn every_state_of_the_sign_in_has_something_to_say() {
+        let note = |phase: Phase| {
+            menu(
+                &running(&["local"]),
+                Some(&AccountView {
+                    phase,
+                    notice: None,
+                }),
+                "local",
+                false,
+            )
+            .plan
+        };
+        assert_eq!(note(Phase::Reading), PlanNote::Reading);
+        assert_eq!(
+            note(Phase::Unavailable(Arc::from("no folder"))),
+            PlanNote::Unavailable("no folder".to_owned())
+        );
+        assert_eq!(
+            menu_of(&["local"], &signed_in(Models::Asking), false).plan,
+            PlanNote::Asking
+        );
+        assert_eq!(
+            menu_of(&["local"], &signed_in(Models::NotAsked), false).plan,
+            PlanNote::NoPlan
+        );
+        assert_eq!(
+            menu_of(
+                &["local"],
+                &signed_in(Models::Unlisted(Arc::from("offline"))),
+                false
+            )
+            .plan,
+            PlanNote::Unlisted("offline".to_owned())
+        );
+        assert_eq!(
+            menu_of(&["local"], &signed_in(Models::Listed(Arc::from([]))), false).plan,
+            PlanNote::Empty
+        );
+        // The scripted model signs in nowhere.
+        let scripted = Running {
+            offers: vec![scripted()],
+            providers: BTreeSet::from([scripted::PROVIDER.to_owned()]),
+            capped_in: None,
+            signs_in: false,
+            ..Running::default()
+        };
+        let menu = menu(&scripted, None, scripted::PROVIDER, false);
+        assert_eq!(menu.plan, PlanNote::Absent);
+        assert_eq!(standing_of(&menu, scripted::PROVIDER), Standing::Answering);
+    }
+
+    #[test]
+    fn a_chat_leaves_when_it_goes_somewhere_it_has_not_been_sent() {
+        let offers = of_setup(&setup(TWO));
+        let (local, remote, claude) = (&offers[0], &offers[1], &offers[2]);
+        let plan = &of_plan(&[PlanModel {
+            slug: Arc::from("gpt-stand-in"),
+            name: Arc::from("GPT stand-in"),
+        }])[0];
+
+        assert_eq!(leaves_for(local, claude), Some("api.anthropic.com"));
+        assert_eq!(leaves_for(local, remote), Some("gpu-box.lan"));
+        assert_eq!(leaves_for(local, plan), Some(PLAN_PLACE));
+        assert_eq!(leaves_for(&scripted(), plan), Some(PLAN_PLACE));
+        // From one service to another is somewhere new too.
+        assert_eq!(leaves_for(claude, plan), Some(PLAN_PLACE));
+        // Coming home, staying, or another model of the same place is not.
+        assert_eq!(leaves_for(claude, local), None);
+        assert_eq!(leaves_for(local, local), None);
+        assert_eq!(leaves_for(plan, plan), None);
+        assert_eq!(leaves_for(local, &scripted()), None);
+    }
+}

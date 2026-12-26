@@ -1,0 +1,228 @@
+//! The list of models and the effort levels, in the chat window.
+//!
+//! One place lists everything that can answer: the providers of the setup
+//! and the models of the person's ChatGPT plan, with where each one runs.
+//! The effort is picked in the same place. The list is drawn from a
+//! [`Menu`], which is a pure function of the setup, the sign-in and the
+//! engine that runs, and every press goes back to the window as a call.
+
+use std::path::Path;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, Div, SharedString, div, px};
+
+use super::account::plan_notice;
+use super::format;
+use super::window::ChatWindow;
+use crate::account::{EFFORTS, Effort};
+use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing};
+use crate::theme::{Palette, Type, Typeset as _, size, space};
+
+/// How tall the list gets before it scrolls.
+const TALLEST: f32 = 340.0;
+
+/// Everything the list shows.
+pub(super) struct Shown<'a> {
+    /// The models and the note about the plan.
+    pub(super) menu: &'a Menu,
+    /// The effort asked for from the next message on.
+    pub(super) effort: Effort,
+    /// Whether the person has yet to be told that the app uses their plan.
+    pub(super) untold: bool,
+    /// Why the last answer failed, if it did. A provider that refuses an
+    /// effort says so there.
+    pub(super) failed: Option<&'a str>,
+    /// The person's home folder, for writing paths the way they do.
+    pub(super) home: Option<&'a Path>,
+}
+
+fn label(text: &'static str, palette: Palette) -> Div {
+    div()
+        .typeset(Type::LABEL)
+        .text_color(palette.mute)
+        .child(text)
+}
+
+fn note(text: impl Into<SharedString>, palette: Palette) -> Div {
+    div()
+        .typeset(Type::SMALL)
+        .text_color(palette.mute)
+        .child(text.into())
+}
+
+/// What stands at the end of a model's line: that it answers, the button
+/// that picks it, or why it cannot be picked.
+fn action(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let said = |text: &'static str, color| {
+        div()
+            .flex_none()
+            .typeset(Type::META)
+            .text_color(color)
+            .child(text)
+    };
+    let Offer { provider, name, .. } = &line.offer;
+    let tooltip = match &line.standing {
+        Standing::Answering => return said("answers", palette.ok),
+        Standing::Blocked(why @ Blocked::Busy) => return said(format::blocked(why), palette.mute),
+        Standing::Blocked(why) => return said(format::blocked(why), palette.warn),
+        Standing::Ready => "Answers from your next message. The chat stays.",
+        Standing::Restart => {
+            "Answers from your next message. The chat stays, and the engine starts again \
+             with this model."
+        }
+    };
+    let picked = provider.clone();
+    div().flex_none().child(
+        Button::new(SharedString::from(format!("use-{provider}")))
+            .label("Use")
+            .accessibility_label(format!("Use {name}"))
+            .tooltip(tooltip)
+            .outline()
+            .xsmall()
+            .on_click(cx.listener(move |this, _, _, cx| this.pick(&picked, cx))),
+    )
+}
+
+fn line(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let answers = line.standing == Standing::Answering;
+    h_flex()
+        .min_w_0()
+        .gap(space::S4)
+        .justify_between()
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap(space::S3)
+                .items_baseline()
+                .child(
+                    div()
+                        .flex_none()
+                        .typeset(if answers { Type::UI_STRONG } else { Type::UI })
+                        .child(SharedString::from(line.offer.name.clone())),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typeset(Type::META)
+                        .text_color(palette.mute)
+                        .child(format::offer_note(&line.offer)),
+                ),
+        )
+        .child(action(line, palette, cx))
+}
+
+/// The part of the list about the person's ChatGPT plan: its models when
+/// somebody is signed in, and otherwise what signing in would add.
+fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option<Div> {
+    let menu = shown.menu;
+    if menu.plan == PlanNote::Absent {
+        return None;
+    }
+    let listed = menu
+        .lines
+        .iter()
+        .filter(|line| line.offer.origin == Origin::Plan);
+    // The file is named once, however many models its cap keeps out.
+    let capped = menu.lines.iter().find_map(|line| match &line.standing {
+        Standing::Blocked(Blocked::Capped(file)) => Some(file.as_path()),
+        _ => None,
+    });
+    // OpenAI asks an app to say this before the first request on a plan.
+    let told = (shown.untold && menu.plan == PlanNote::Listed).then(plan_notice);
+    Some(
+        v_flex()
+            .gap(space::S2)
+            .child(label("YOUR CHATGPT PLAN", palette))
+            .children(told.map(|told| note(told, palette)))
+            .children(listed.map(|each| line(each, palette, cx)))
+            .children(format::plan_note(&menu.plan).map(|said| note(said, palette)))
+            .children(capped.map(|file| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.warn)
+                    .child(format::capped_note(file, shown.home))
+            })),
+    )
+}
+
+fn level(effort: Effort, chosen: Effort, cx: &Context<ChatWindow>) -> Button {
+    let named = format::effort(effort);
+    let id = effort.map_or_else(|| "own".to_owned(), |effort| effort.to_string());
+    let button = Button::new(SharedString::from(format!("effort-{id}")))
+        .label(named.clone())
+        .accessibility_label(format!("Effort: {named}"))
+        .xsmall()
+        .on_click(cx.listener(move |this, _, _, cx| this.reason(effort, cx)));
+    if effort == chosen {
+        button.primary()
+    } else {
+        button.outline()
+    }
+}
+
+fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let levels = std::iter::once(None).chain(EFFORTS.into_iter().map(Some));
+    let answering = shown.menu.answering().map(|line| &line.offer);
+    v_flex()
+        .gap(space::S3)
+        .child(label("REASONING EFFORT", palette))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap(space::S3)
+                .children(levels.map(|effort| level(effort, shown.effort, cx))),
+        )
+        .child(note(format::effort_note(answering), palette))
+        .children(shown.failed.map(|why| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(format!("The last answer failed: {why}"))
+        }))
+}
+
+/// The list, as it stands above the message box while it is open.
+pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
+    let own = shown
+        .menu
+        .lines
+        .iter()
+        .filter(|line| line.offer.origin != Origin::Plan);
+    v_flex()
+        .id("models")
+        .flex_none()
+        .max_h(px(TALLEST))
+        .overflow_y_scroll()
+        .mx(space::S7)
+        .mb(space::S3)
+        .px(space::S4)
+        .py(space::S4)
+        .gap(space::S5)
+        .rounded(size::RADIUS)
+        .bg(palette.surf)
+        .border_1()
+        .border_color(palette.line)
+        .child(
+            v_flex()
+                .gap(space::S2)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(label("ANSWER WITH", palette))
+                        .child(
+                            Button::new("models-done")
+                                .label("Done")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
+                        ),
+                )
+                .children(own.map(|each| line(each, palette, cx))),
+        )
+        .children(plan(shown, palette, cx))
+        .child(efforts(shown, palette, cx))
+        .into_any_element()
+}

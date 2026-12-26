@@ -31,7 +31,7 @@ use acton_reactive::prelude::runtime::sync::{oneshot, watch};
 use acton_reactive::prelude::*;
 
 pub use actor::{AccountIntent, PlanService};
-pub use choice::Choice;
+pub use choice::{Choice, EFFORTS, Effort, Remembered};
 pub use service::Browser;
 pub use state::{AccountView, Ended, Models, Notice, Phase, PlanModel, Who};
 

@@ -18,6 +18,7 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::tools::{Answer, ApprovalId, Consent, Progress, ToolCall};
+use crate::account::Effort;
 use crate::trust::Refusal;
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -193,6 +194,21 @@ pub struct LiveView {
     pub elapsed: Duration,
 }
 
+/// What answers the next message, and how much it reasons first.
+///
+/// A turn in flight finishes with what it started with. This is what the
+/// one after it gets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Answers {
+    /// The engine's name for the provider.
+    pub provider: Arc<str>,
+    /// The model it serves.
+    pub model: Arc<str>,
+    /// The reasoning effort asked for. `None` leaves it to the model and
+    /// to what the setup says for its provider.
+    pub effort: Effort,
+}
+
 /// Everything the window needs to draw the conversation.
 ///
 /// Cheap to clone: the finished rows are shared, and only the turn in flight
@@ -203,6 +219,8 @@ pub struct ChatView {
     pub settled: Arc<[Row]>,
     /// The turn in flight, if there is one.
     pub live: Option<LiveView>,
+    /// What answers the next message.
+    pub answers: Answers,
 }
 
 /// How a turn ended, as the engine reports it.
@@ -321,11 +339,35 @@ pub enum Event {
         /// When.
         at: Instant,
     },
+    /// The person picked what answers from the next message on. Only a
+    /// provider the engine has gets here.
+    Picked {
+        /// The engine's name for the provider.
+        provider: Arc<str>,
+        /// The model it serves.
+        model: Arc<str>,
+    },
+    /// The person picked how much the model reasons from the next message
+    /// on.
+    EffortPicked {
+        /// How much. `None` is the model's own.
+        effort: Effort,
+    },
 }
 
 /// Something the outside world has to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
+    /// Send the turns from here on to this provider of the engine.
+    AnswerWith {
+        /// The engine's name for it.
+        provider: Arc<str>,
+    },
+    /// Ask for this much reasoning in the turns from here on.
+    Reason {
+        /// How much. `None` asks for nothing, and the model decides.
+        effort: Effort,
+    },
     /// Send the question to the engine.
     StartTurn {
         /// The row the answer will fill, which also names the turn.
@@ -471,6 +513,8 @@ pub struct ChatState {
     /// The tools the person answered "always" for. It lasts as long as this
     /// state does: until the app closes, or its session is started again.
     always: BTreeSet<Arc<str>>,
+    /// What answers the next message.
+    answers: Answers,
 }
 
 impl ChatState {
@@ -510,7 +554,27 @@ impl ChatState {
             settled: settled.into(),
             live: None,
             always: BTreeSet::new(),
+            answers: Answers::default(),
         }
+    }
+
+    /// A conversation whose finished rows are these, as they were drawn: a
+    /// chat that goes on behind a new engine keeps its receipts and its
+    /// tool calls on screen.
+    #[must_use]
+    pub fn carried(settled: Arc<[Row]>) -> Self {
+        Self {
+            settled,
+            ..Self::default()
+        }
+    }
+
+    /// The same conversation, answered by this from the next message on.
+    /// For the start: what the engine was started with needs no telling.
+    #[must_use]
+    pub fn answered_by(mut self, answers: Answers) -> Self {
+        self.answers = answers;
+        self
     }
 
     /// Takes one event and says what has to happen because of it.
@@ -574,6 +638,21 @@ impl ChatState {
                 outcome,
                 at,
             } => self.finished(&answer, outcome, at),
+            Event::Picked { provider, model } => {
+                if self.answers.provider == provider {
+                    return Vec::new();
+                }
+                self.answers.provider = Arc::clone(&provider);
+                self.answers.model = model;
+                vec![Effect::AnswerWith { provider }]
+            }
+            Event::EffortPicked { effort } => {
+                if self.answers.effort == effort {
+                    return Vec::new();
+                }
+                self.answers.effort = effort;
+                vec![Effect::Reason { effort }]
+            }
         }
     }
 
@@ -589,6 +668,7 @@ impl ChatState {
                 step: live.step(),
                 elapsed: live.now.saturating_duration_since(live.started),
             }),
+            answers: self.answers.clone(),
         }
     }
 
@@ -1908,5 +1988,115 @@ mod tests {
                 (Role::Assistant, ""),
             ]
         );
+    }
+
+    fn answers(provider: &str, model: &str) -> Answers {
+        Answers {
+            provider: Arc::from(provider),
+            model: Arc::from(model),
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn picking_a_model_tells_the_engine_once_and_shows_at_once() {
+        let mut state = ChatState::new().answered_by(answers("local", "gemma3"));
+        // What the engine was started with needs no telling.
+        assert_eq!(state.view().answers, answers("local", "gemma3"));
+
+        let picked = Event::Picked {
+            provider: Arc::from("claude"),
+            model: Arc::from("claude-sonnet"),
+        };
+        assert_eq!(
+            state.apply(picked.clone()),
+            vec![Effect::AnswerWith {
+                provider: Arc::from("claude")
+            }]
+        );
+        assert_eq!(state.view().answers, answers("claude", "claude-sonnet"));
+        assert!(state.apply(picked).is_empty());
+    }
+
+    #[test]
+    fn picking_an_effort_tells_the_engine_once_and_stays_with_the_next_model() {
+        use acton_ai::llm::ReasoningEffort;
+
+        let mut state = ChatState::new().answered_by(answers("local", "gemma3"));
+        let high = Some(ReasoningEffort::High);
+        assert_eq!(
+            state.apply(Event::EffortPicked { effort: high }),
+            vec![Effect::Reason { effort: high }]
+        );
+        assert!(state.apply(Event::EffortPicked { effort: high }).is_empty());
+
+        state.apply(Event::Picked {
+            provider: Arc::from("claude"),
+            model: Arc::from("claude-sonnet"),
+        });
+        assert_eq!(state.view().answers.effort, high);
+
+        // Back to the model's own is a change the engine has to hear of.
+        assert_eq!(
+            state.apply(Event::EffortPicked { effort: None }),
+            vec![Effect::Reason { effort: None }]
+        );
+    }
+
+    #[test]
+    fn a_pick_while_a_turn_runs_leaves_the_turn_alone() {
+        let start = Instant::now();
+        let mut state = ChatState::new().answered_by(answers("local", "gemma3"));
+        let answer = EntryId::new();
+        state.apply(Event::Submitted {
+            question: EntryId::new(),
+            answer: answer.clone(),
+            text: "hello".to_owned(),
+            at: start,
+        });
+
+        let effects = state.apply(Event::Picked {
+            provider: Arc::from("claude"),
+            model: Arc::from("claude-sonnet"),
+        });
+
+        // The engine is told, and finishes the turn where it started.
+        assert_eq!(
+            effects,
+            vec![Effect::AnswerWith {
+                provider: Arc::from("claude")
+            }]
+        );
+        let view = state.view();
+        assert_eq!(view.live.map(|live| live.id), Some(answer));
+        assert_eq!(&*view.answers.provider, "claude");
+    }
+
+    #[test]
+    fn a_carried_conversation_keeps_its_rows_as_they_were_drawn() {
+        let start = Instant::now();
+        let mut state = ChatState::new();
+        let answer = EntryId::new();
+        state.apply(Event::Submitted {
+            question: EntryId::new(),
+            answer: answer.clone(),
+            text: "hello".to_owned(),
+            at: start,
+        });
+        state.apply(Event::Finished {
+            answer,
+            outcome: answered("Hi."),
+            at: start + LATER,
+        });
+        let before = state.view();
+
+        let after = ChatState::carried(Arc::clone(&before.settled))
+            .answered_by(answers("claude", "claude-sonnet"))
+            .view();
+
+        assert!(Arc::ptr_eq(&before.settled, &after.settled));
+        assert!(after.settled[1].receipt.is_some());
+        assert_eq!(after.live, None);
+        assert_eq!(&*after.answers.model, "claude-sonnet");
     }
 }

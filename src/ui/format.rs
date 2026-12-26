@@ -6,11 +6,11 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::account::Choice;
+use crate::account::Effort;
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
-use crate::setup::{Using, Via};
+use crate::models::{Blocked, Offer, Origin, Place, PlanNote, Running};
 use crate::trust::Tools;
 
 /// How many characters of a chat's first question make its name.
@@ -150,17 +150,136 @@ pub fn folder(path: &Path, home: Option<&Path>) -> String {
 }
 
 /// What answers, in one line: the model, then where it is from.
-pub fn using(using: &Using, home: Option<&Path>) -> String {
-    match &using.via {
-        Via::Script => format!("{} · scripted model, no network", using.model),
-        Via::Plan => format!("{} · your ChatGPT plan", using.model),
-        Via::Provider { name, file, unread } => {
-            let unread = unread.as_deref().map_or_else(String::new, |unread| {
-                format!(" · {} in this folder is not read", file_name(unread))
-            });
-            format!("{} · {name} · {}{unread}", using.model, folder(file, home))
+pub fn answering(offer: &Offer, running: &Running, home: Option<&Path>) -> String {
+    match offer.origin {
+        Origin::Script => format!("{} · scripted model, no network", offer.model),
+        Origin::Plan => format!("{} · your ChatGPT plan", offer.name),
+        Origin::Setup => {
+            let file = running
+                .file
+                .as_deref()
+                .map_or_else(String::new, |file| format!(" · {}", folder(file, home)));
+            let unread = running
+                .unread
+                .as_deref()
+                .map_or_else(String::new, |unread| {
+                    format!(" · {} in this folder is not read", file_name(unread))
+                });
+            format!("{} · {}{file}{unread}", offer.model, offer.provider)
         }
     }
+}
+
+/// An effort, as the window names it. No effort asked for is the model's
+/// own, which is also what a setup file says for its provider.
+pub fn effort(effort: Effort) -> String {
+    effort.map_or_else(|| "the model's own".to_owned(), |effort| effort.to_string())
+}
+
+/// What the status row says answers the next message: the model, and the
+/// effort it is asked for or that it is sent none.
+pub fn answers_next(model: &str, asked: Effort, takes_effort: bool) -> String {
+    if takes_effort {
+        format!("{model} · effort: {}", effort(asked))
+    } else {
+        format!("{model} · no effort setting")
+    }
+}
+
+/// Where a model's requests go, after the word "to" or on its own.
+pub fn whereabouts(place: &Place) -> String {
+    match place {
+        Place::Here => "this machine".to_owned(),
+        Place::Away(place) => place.clone(),
+        Place::BuiltIn => "nowhere: it is built into the app".to_owned(),
+    }
+}
+
+/// One line of the picker under a model's name: what it is called in the
+/// setup, and where it runs.
+pub fn offer_note(offer: &Offer) -> String {
+    match (offer.origin, &offer.place) {
+        (Origin::Script, _) => "built into the app, no network".to_owned(),
+        (Origin::Plan, place) => whereabouts(place),
+        (Origin::Setup, Place::Here) => format!("{} · on this machine", offer.provider),
+        (Origin::Setup, place) => format!("{} · {}", offer.provider, whereabouts(place)),
+    }
+}
+
+/// Why a model of the picker cannot be picked right now.
+pub fn blocked(why: &Blocked) -> &'static str {
+    match why {
+        Blocked::SignIn => "needs the sign-in",
+        Blocked::Capped(_) => "kept out by the spend cap",
+        Blocked::Busy => "after this answer",
+    }
+}
+
+/// What the picker says about the person's ChatGPT plan, where there is
+/// something to say. This is what is on screen before anybody signs in.
+pub fn plan_note(note: &PlanNote) -> Option<String> {
+    Some(match note {
+        PlanNote::Absent | PlanNote::Listed => return None,
+        PlanNote::Reading => "Reading the saved sign-in.".to_owned(),
+        PlanNote::Unavailable(why) => {
+            format!("Signing in with ChatGPT cannot be used here: {why}")
+        }
+        PlanNote::SignedOut => "Nobody is signed in. Signing in with ChatGPT, in the sidebar, \
+             adds the models of your plan to this list. OpenAI lists them for each account, \
+             so they cannot be shown before you sign in."
+            .to_owned(),
+        PlanNote::Underway => "The sign-in is changing. See the sidebar.".to_owned(),
+        PlanNote::NoPlan => "This sign-in may not use your plan, so it adds no models. Sign \
+             in again in the sidebar and allow plan usage."
+            .to_owned(),
+        PlanNote::Asking => "Asking OpenAI for your plan's models.".to_owned(),
+        PlanNote::Unlisted(why) => format!("Your plan's models could not be listed: {why}"),
+        PlanNote::Empty => "Your plan offers this app no models.".to_owned(),
+    })
+}
+
+/// What the picker says when the setup's spend cap keeps the plan's models
+/// out, with the file that says so.
+pub fn capped_note(file: &Path, home: Option<&Path>) -> String {
+    format!(
+        "{} sets a spend cap. A cap counts dollars and the plan has no prices, so the engine \
+         does not start with both. That file is where to say that requests without a price \
+         are all right, or to remove the cap. The app leaves it as it is.",
+        folder(file, home)
+    )
+}
+
+/// What the picker says under the effort levels.
+///
+/// The engine does not know which levels a model takes, and the app does
+/// not guess: the provider refuses a level it does not take, and the
+/// answer then fails with the provider's own reason.
+pub fn effort_note(answering: Option<&Offer>) -> String {
+    match answering {
+        Some(offer) if offer.efforts.is_empty() => format!(
+            "{} is not sent an effort: requests to its provider have no place for one. What \
+             you pick here is kept for a model that is.",
+            offer.name
+        ),
+        _ => "Sent from your next message. Which levels a model takes is not known here: if \
+              it refuses one, the answer fails with the provider's reason, and you can pick \
+              another."
+            .to_owned(),
+    }
+}
+
+/// What the window asks before a chat is sent somewhere it has not been
+/// sent by the model that answers now.
+pub fn leave_question(name: &str, place: &Place, turns: usize) -> String {
+    let all = match turns {
+        1 => "its one turn".to_owned(),
+        turns => format!("all {turns} of its turns"),
+    };
+    format!(
+        "{name} answers from {}. This chat has not been sent there: {all} would go with your \
+         next message.",
+        whereabouts(place)
+    )
 }
 
 /// A file's own name, without its folder.
@@ -181,16 +300,6 @@ pub fn starting(source: &StartsFrom, home: Option<&Path>) -> String {
     }
 }
 
-/// What the window asks before it ends a chat that has messages in it:
-/// turns are not saved, so a new model's new chat is the end of this one.
-pub fn new_chat_question(choice: &Choice) -> String {
-    let with = match choice {
-        Choice::Plan { model } => model.as_str(),
-        Choice::Setup => "the setup's model",
-    };
-    format!("Start a new chat with {with}? This chat is not saved, and it ends here.")
-}
-
 /// How long a start may take before the window explains the wait.
 const SLOW_START: Duration = Duration::from_secs(8);
 
@@ -204,18 +313,18 @@ pub fn slow_start_note(elapsed: Duration) -> Option<&'static str> {
 }
 
 /// What an empty chat says about the model that will answer.
-pub const fn start_note(using: &Using) -> &'static str {
-    match using.via {
-        Via::Script => {
+pub const fn start_note(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Script => {
             "This window answers from a script, so it needs no server and no key. Every \
              answer still travels through the engine and its actors, a few words at a time."
         }
-        Via::Plan => {
+        Origin::Plan => {
             "Answers come from the model named above, on your ChatGPT plan. What you ask \
              here counts against your plan's limits. Turns are not saved when the window \
              closes."
         }
-        Via::Provider { .. } => {
+        Origin::Setup => {
             "Answers come from the model named above. Turns are not saved when the window \
              closes."
         }
@@ -337,66 +446,176 @@ mod tests {
         assert_eq!(plain("plain words"), "plain words");
     }
 
+    fn offer(origin: Origin, provider: &str, model: &str, place: Place) -> Offer {
+        Offer {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            name: model.to_owned(),
+            origin,
+            place,
+            efforts: crate::account::EFFORTS.to_vec(),
+            signed: origin == Origin::Plan,
+        }
+    }
+
     #[test]
     fn the_model_in_use_is_named_with_where_it_is_from() {
         let home = Path::new("/home/dana");
-        let scripted = Using {
-            model: "scripted-demo".to_owned(),
-            via: Via::Script,
+        let running = Running {
+            file: Some(PathBuf::from("/home/dana/.config/acton-ai/config.toml")),
+            ..Running::default()
         };
-        let configured = Using {
-            model: "qwen3:8b".to_owned(),
-            via: Via::Provider {
-                name: "local".to_owned(),
-                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
-                unread: None,
-            },
-        };
+        let scripted = offer(Origin::Script, "scripted", "scripted-demo", Place::BuiltIn);
+        let configured = offer(Origin::Setup, "local", "qwen3:8b", Place::Here);
+        let plan = offer(
+            Origin::Plan,
+            "chatgpt plan: gpt-stand-in",
+            "gpt-stand-in",
+            Place::Away("OpenAI, on your ChatGPT plan".to_owned()),
+        );
 
         assert_eq!(
-            using(&scripted, Some(home)),
+            answering(&scripted, &running, Some(home)),
             "scripted-demo · scripted model, no network"
         );
         assert_eq!(
-            using(&configured, Some(home)),
+            answering(&configured, &running, Some(home)),
             "qwen3:8b · local · ~/.config/acton-ai/config.toml"
         );
-        assert_ne!(start_note(&scripted), start_note(&configured));
-
-        let plan = Using {
-            model: "gpt-stand-in".to_owned(),
-            via: Via::Plan,
-        };
-        assert_eq!(using(&plan, Some(home)), "gpt-stand-in · your ChatGPT plan");
-        assert!(start_note(&plan).contains("plan's limits"));
-    }
-
-    #[test]
-    fn ending_a_chat_for_another_model_is_asked_in_words() {
         assert_eq!(
-            new_chat_question(&Choice::Plan {
-                model: "gpt-stand-in".to_owned()
-            }),
-            "Start a new chat with gpt-stand-in? This chat is not saved, and it ends here."
+            answering(&plan, &running, Some(home)),
+            "gpt-stand-in · your ChatGPT plan"
         );
-        assert!(new_chat_question(&Choice::Setup).contains("the setup's model"));
+        let unread = Running {
+            unread: Some(PathBuf::from("/work/cloned/acton-ai.toml")),
+            ..running
+        };
+        assert!(
+            answering(&configured, &unread, Some(home))
+                .ends_with("· acton-ai.toml in this folder is not read")
+        );
+        assert_ne!(start_note(Origin::Script), start_note(Origin::Setup));
+        assert!(start_note(Origin::Plan).contains("plan's limits"));
     }
 
     #[test]
-    fn a_setup_left_unread_in_the_folder_is_named_beside_the_one_in_use() {
-        let configured = Using {
-            model: "qwen3:8b".to_owned(),
-            via: Via::Provider {
-                name: "local".to_owned(),
-                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
-                unread: Some(PathBuf::from("/home/dana/code/cloned/acton-ai.toml")),
-            },
-        };
+    fn the_status_row_says_what_answers_next_and_with_what_effort() {
+        use acton_ai::llm::ReasoningEffort;
 
         assert_eq!(
-            using(&configured, Some(Path::new("/home/dana"))),
-            "qwen3:8b · local · ~/.config/acton-ai/config.toml · acton-ai.toml in this \
-             folder is not read"
+            answers_next("gemma3", None, true),
+            "gemma3 · effort: the model's own"
+        );
+        assert_eq!(
+            answers_next("gpt-stand-in", Some(ReasoningEffort::High), true),
+            "gpt-stand-in · effort: high"
+        );
+        // A provider that is sent none says so, whatever was picked.
+        assert_eq!(
+            answers_next("claude-sonnet", Some(ReasoningEffort::High), false),
+            "claude-sonnet · no effort setting"
+        );
+        let named: Vec<String> = crate::account::EFFORTS
+            .iter()
+            .map(|level| effort(Some(*level)))
+            .collect();
+        assert_eq!(named, ["none", "minimal", "low", "medium", "high"]);
+    }
+
+    #[test]
+    fn every_model_of_the_picker_says_where_it_runs() {
+        let away = |host: &str| Place::Away(host.to_owned());
+        assert_eq!(
+            offer_note(&offer(Origin::Setup, "local", "gemma3", Place::Here)),
+            "local · on this machine"
+        );
+        assert_eq!(
+            offer_note(&offer(
+                Origin::Setup,
+                "claude",
+                "claude-sonnet",
+                away("api.anthropic.com")
+            )),
+            "claude · api.anthropic.com"
+        );
+        assert_eq!(
+            offer_note(&offer(
+                Origin::Plan,
+                "chatgpt plan: gpt-stand-in",
+                "gpt-stand-in",
+                away("OpenAI, on your ChatGPT plan")
+            )),
+            "OpenAI, on your ChatGPT plan"
+        );
+        assert_eq!(
+            offer_note(&offer(
+                Origin::Script,
+                "scripted",
+                "scripted-demo",
+                Place::BuiltIn
+            )),
+            "built into the app, no network"
+        );
+    }
+
+    #[test]
+    fn before_signing_in_the_picker_says_what_signing_in_adds() {
+        let signed_out = plan_note(&PlanNote::SignedOut).expect("something to say");
+        assert!(signed_out.contains("adds the models of your plan"));
+        assert!(signed_out.contains("cannot be shown before you sign in"));
+        assert_eq!(plan_note(&PlanNote::Listed), None);
+        assert_eq!(plan_note(&PlanNote::Absent), None);
+        assert_eq!(
+            plan_note(&PlanNote::Unlisted("offline".to_owned())).as_deref(),
+            Some("Your plan's models could not be listed: offline")
+        );
+    }
+
+    #[test]
+    fn a_cap_that_keeps_the_plan_out_names_its_file_and_is_left_alone() {
+        let note = capped_note(
+            Path::new("/home/dana/.config/acton-ai-desktop/config.toml"),
+            Some(Path::new("/home/dana")),
+        );
+        assert!(note.starts_with("~/.config/acton-ai-desktop/config.toml sets a spend cap."));
+        assert!(note.ends_with("The app leaves it as it is."));
+        assert_eq!(
+            blocked(&Blocked::Capped(PathBuf::from("/x"))),
+            "kept out by the spend cap"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_is_sent_no_effort_is_said_to_be() {
+        let mut claude = offer(
+            Origin::Setup,
+            "claude",
+            "claude-sonnet",
+            Place::Away("api.anthropic.com".to_owned()),
+        );
+        claude.efforts.clear();
+        assert!(effort_note(Some(&claude)).starts_with("claude-sonnet is not sent an effort"));
+
+        // No model is claimed to take a level.
+        let local = offer(Origin::Setup, "local", "gemma3", Place::Here);
+        let note = effort_note(Some(&local));
+        assert!(note.contains("Which levels a model takes is not known here"));
+        assert!(note.contains("the provider's reason"));
+    }
+
+    #[test]
+    fn sending_a_chat_somewhere_new_is_asked_in_words() {
+        assert_eq!(
+            leave_question(
+                "claude-sonnet",
+                &Place::Away("api.anthropic.com".to_owned()),
+                3
+            ),
+            "claude-sonnet answers from api.anthropic.com. This chat has not been sent there: \
+             all 3 of its turns would go with your next message."
+        );
+        assert!(
+            leave_question("m", &Place::Away("x".to_owned()), 1).contains("its one turn would go")
         );
     }
 

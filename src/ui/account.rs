@@ -1,10 +1,12 @@
-//! The sign-in panel: where the person signs in with ChatGPT, picks one of
-//! their plan's models, and signs out.
+//! The sign-in panel: where the person signs in with ChatGPT and signs
+//! out.
 //!
 //! The panel draws what the account actor publishes and sends back what
-//! the person does. It decides nothing about the sign-in itself. Picking a
-//! model is the one thing it hands to whoever holds it, because a new
-//! model means a new engine, and the panel does not start engines.
+//! the person does. It decides nothing about the sign-in itself. In the
+//! chat window the models of the plan are in the window's own list of
+//! models. Where no chat is running the panel lists them itself, and
+//! hands a pick to whoever holds it, because a model needs an engine and
+//! the panel does not start engines.
 
 use std::time::{Duration, Instant};
 
@@ -32,16 +34,14 @@ pub struct Picked(pub Choice);
 
 impl EventEmitter<Picked> for AccountPanel {}
 
-/// What answers in the window the panel is in, as far as the panel shows it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum InUse {
-    /// Nothing answers yet: no model could be started.
+/// What the panel lists besides the sign-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lists {
+    /// The models of the plan, to start a chat with: no chat is running.
     #[default]
-    Nothing,
-    /// A model that is not on the plan.
-    Other,
-    /// This model of the plan.
-    Plan(String),
+    Models,
+    /// Nothing more: the chat window lists every model in one place.
+    SignInOnly,
 }
 
 /// What the panel says about how the sign-in got where it is.
@@ -91,7 +91,7 @@ pub fn plan_notice() -> String {
 pub struct AccountPanel {
     intents: AccountIntents,
     view: AccountView,
-    in_use: InUse,
+    lists: Lists,
     _feed: Task<()>,
     /// Draws the waiting time again every second, while there is one.
     clock: Option<Task<()>>,
@@ -99,7 +99,7 @@ pub struct AccountPanel {
 
 impl AccountPanel {
     /// Builds the panel on the window's ends of the sign-in.
-    pub fn new(account: &AccountBridge, in_use: InUse, cx: &mut Context<Self>) -> Self {
+    pub fn new(account: &AccountBridge, lists: Lists, cx: &mut Context<Self>) -> Self {
         let mut feed = account.feed.clone();
         let view = feed.latest();
         let listening = cx.spawn(async move |this, cx| {
@@ -113,7 +113,7 @@ impl AccountPanel {
         let mut panel = Self {
             intents: account.intents.clone(),
             view: AccountView::default(),
-            in_use,
+            lists,
             _feed: listening,
             clock: None,
         };
@@ -316,30 +316,21 @@ impl AccountPanel {
             }
             Models::Listed(models) => v_flex()
                 .gap(space::S2)
-                .children(models.iter().map(|model| self.model(model, palette, cx))),
+                .children(models.iter().map(|model| Self::model(model, cx))),
         }
     }
 
-    fn model(&self, model: &PlanModel, palette: Palette, cx: &Context<Self>) -> Div {
-        let answers = matches!(&self.in_use, InUse::Plan(slug) if **slug == *model.slug);
+    fn model(model: &PlanModel, cx: &Context<Self>) -> Div {
         let picked = model.clone();
-        let action = if answers {
-            div()
-                .flex_none()
-                .typeset(Type::META)
-                .text_color(palette.ok)
-                .child("answers here")
-        } else {
-            div().flex_none().child(
-                Button::new(SharedString::from(format!("account-use-{}", model.slug)))
-                    .label("Use")
-                    .accessibility_label(format!("Use {}", model.name))
-                    .tooltip("Starts a new chat with this model")
-                    .outline()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(&picked, cx))),
-            )
-        };
+        let action = div().flex_none().child(
+            Button::new(SharedString::from(format!("account-use-{}", model.slug)))
+                .label("Use")
+                .accessibility_label(format!("Use {}", model.name))
+                .tooltip("Starts a chat with this model")
+                .outline()
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| this.pick(&picked, cx))),
+        );
         h_flex()
             .min_w_0()
             .gap(space::S3)
@@ -401,9 +392,23 @@ impl AccountPanel {
         // OpenAI asks an app to say this before the first request on a
         // plan. It stays until the person has picked a model under it.
         let notice = who.untold.then(|| Self::line(plan_notice(), palette));
-        let pick = (!matches!(self.in_use, InUse::Plan(_))
-            && matches!(models, Models::Listed(listed) if !listed.is_empty()))
-        .then(|| Self::line("Pick a model to answer with:", palette));
+        let listed = matches!(models, Models::Listed(listed) if !listed.is_empty());
+        let (pick, models) = match self.lists {
+            Lists::Models => (
+                listed.then(|| Self::line("Pick a model to answer with:", palette)),
+                Some(self.models(models, palette, cx)),
+            ),
+            // The chat window lists them with every other model.
+            Lists::SignInOnly => (
+                listed.then(|| {
+                    Self::line(
+                        "Your plan's models are in the list of models under the message box.",
+                        palette,
+                    )
+                }),
+                None,
+            ),
+        };
         v_flex()
             .gap(space::S3)
             .child(account)
@@ -419,24 +424,7 @@ impl AccountPanel {
                 ),
             )
             .children(pick)
-            .child(self.models(models, palette, cx))
-    }
-
-    /// The way back to the setup's model, in a window that answers with a
-    /// model of the plan. It is there whatever the sign-in is doing: a
-    /// chat whose plan model cannot answer, because the person signed out
-    /// or the session ended, must still have a way on.
-    fn back(&self, cx: &Context<Self>) -> Option<Div> {
-        matches!(self.in_use, InUse::Plan(_)).then(|| {
-            h_flex().child(
-                Button::new("account-use-setup")
-                    .label("Use the setup's model")
-                    .tooltip("Starts a new chat with the model your setup file names")
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Picked(Choice::Setup)))),
-            )
-        })
+            .children(models)
     }
 
     fn body(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -484,7 +472,6 @@ impl Render for AccountPanel {
                     .child(notice(said))
             }))
             .child(self.body(palette, cx))
-            .children(self.back(cx))
     }
 }
 
