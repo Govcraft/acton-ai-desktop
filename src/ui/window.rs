@@ -2239,7 +2239,8 @@ impl ChatWindow {
                         )
                     })),
             )
-            .child(div().flex_none().child(now))
+            // In a narrow window that line itself goes over two.
+            .child(div().min_w_0().max_w_full().child(now))
     }
 }
 
