@@ -120,6 +120,9 @@ pub struct Offer {
     /// The reasoning efforts a request to it can carry, least first. Empty
     /// when its provider is sent none.
     pub efforts: Vec<ReasoningEffort>,
+    /// The effort the setup file sets for it, which goes out when the
+    /// person picks none.
+    pub own_effort: Option<ReasoningEffort>,
     /// Whether its requests need the ChatGPT sign-in.
     pub signed: bool,
 }
@@ -154,7 +157,12 @@ fn efforts(kind: &ProviderType) -> Vec<ReasoningEffort> {
     }
 }
 
-fn of_provider(name: &str, provider: &ProviderConfig, signed: bool) -> Offer {
+fn of_provider(
+    name: &str,
+    provider: &ProviderConfig,
+    own_effort: Option<ReasoningEffort>,
+    signed: bool,
+) -> Offer {
     Offer {
         provider: name.to_owned(),
         model: provider.model.clone(),
@@ -166,6 +174,7 @@ fn of_provider(name: &str, provider: &ProviderConfig, signed: bool) -> Offer {
             Place::of(&provider.base_url)
         },
         efforts: efforts(&provider.provider_type),
+        own_effort,
         signed,
     }
 }
@@ -182,7 +191,12 @@ pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
         .iter()
         .map(|(name, provider)| {
             let signed = provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE);
-            of_provider(name, &provider.to_provider_config(), signed)
+            of_provider(
+                name,
+                &provider.to_provider_config(),
+                provider.reasoning_effort,
+                signed,
+            )
         })
         .collect();
     let default = config.default_provider.as_deref();
@@ -207,6 +221,7 @@ pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
             origin: Origin::Plan,
             place: Place::Away(PLAN_PLACE.to_owned()),
             efforts: EFFORTS.to_vec(),
+            own_effort: None,
             signed: true,
         })
         .collect()
@@ -222,6 +237,7 @@ pub fn scripted() -> Offer {
         origin: Origin::Script,
         place: Place::BuiltIn,
         efforts: Vec::new(),
+        own_effort: None,
         signed: false,
     }
 }
@@ -528,6 +544,28 @@ base_url = "http://gpu-box.lan:8000/v1"
             Place::of(""),
             Place::Away("an address the app cannot read".to_owned())
         );
+    }
+
+    #[test]
+    fn an_effort_the_setup_sets_for_a_provider_is_known() {
+        let config = setup(
+            r#"
+[providers.local]
+type = "ollama"
+model = "gemma3"
+base_url = "http://127.0.0.1:11434"
+reasoning_effort = "medium"
+
+[providers.plain]
+type = "ollama"
+model = "qwen"
+base_url = "http://127.0.0.1:11434"
+"#,
+        );
+        let offers = of_setup(&config);
+
+        assert_eq!(offers[0].own_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(offers[1].own_effort, None);
     }
 
     #[test]

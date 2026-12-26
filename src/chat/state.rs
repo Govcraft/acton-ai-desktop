@@ -127,6 +127,8 @@ pub struct Receipt {
     pub output_tokens: u64,
     /// The engine's own name for the turn, for finding its record later.
     pub turn: Arc<str>,
+    /// The model that answered. One chat can have several.
+    pub model: Arc<str>,
 }
 
 /// One finished row of the conversation.
@@ -449,6 +451,9 @@ struct Live {
     now: Instant,
     /// The engine's own turn for this question, once it has said so.
     engine: Option<Arc<str>>,
+    /// The model the question went to. A pick made while the turn runs
+    /// is for the next one, so this is fixed when the turn starts.
+    model: Arc<str>,
     tools: Vec<LiveTool>,
 }
 
@@ -700,6 +705,7 @@ impl ChatState {
             started: at,
             now: at,
             engine: None,
+            model: self.answers.model.clone(),
             tools: Vec::new(),
         });
         vec![
@@ -993,6 +999,7 @@ impl ChatState {
                     cached_tokens,
                     output_tokens,
                     turn: Arc::from(turn),
+                    model: live.model,
                 }),
             },
             Outcome::Stopped => Row {
@@ -2068,8 +2075,27 @@ mod tests {
             }]
         );
         let view = state.view();
-        assert_eq!(view.live.map(|live| live.id), Some(answer));
+        assert_eq!(view.live.map(|live| live.id), Some(answer.clone()));
         assert_eq!(&*view.answers.provider, "claude");
+
+        // The receipt names the model the question went to, not the one
+        // that was picked meanwhile.
+        state.apply(Event::Finished {
+            answer,
+            outcome: Outcome::Answered {
+                text: "hi".to_owned(),
+                input_tokens: 1,
+                cached_tokens: 0,
+                output_tokens: 1,
+                turn: "turn_1".to_owned(),
+            },
+            at: start,
+        });
+        let receipt = state.view().settled[1].receipt.clone();
+        assert_eq!(
+            receipt.map(|receipt| receipt.model),
+            Some(Arc::from("gemma3"))
+        );
     }
 
     #[test]

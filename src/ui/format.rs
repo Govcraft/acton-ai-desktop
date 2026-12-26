@@ -176,13 +176,23 @@ pub fn effort(effort: Effort) -> String {
     effort.map_or_else(|| "the model's own".to_owned(), |effort| effort.to_string())
 }
 
+/// What stands for no pick of an effort: the effort the setup file sets for
+/// the model, named, or that it is the model's own.
+pub fn own_effort(own: Effort) -> String {
+    own.map_or_else(|| effort(None), |own| format!("the setup file's: {own}"))
+}
+
 /// What the status row says answers the next message: the model, and the
-/// effort it is asked for or that it is sent none.
-pub fn answers_next(model: &str, asked: Effort, takes_effort: bool) -> String {
-    if takes_effort {
-        format!("{model} · effort: {}", effort(asked))
-    } else {
-        format!("{model} · no effort setting")
+/// effort it is asked for or that it is sent none. `own` is the effort the
+/// setup file sets for the model, which goes out when none is picked.
+pub fn answers_next(model: &str, asked: Effort, own: Effort, takes_effort: bool) -> String {
+    match (takes_effort, asked) {
+        (false, _) => format!("{model} · no effort setting"),
+        (true, Some(asked)) => format!("{model} · effort: {asked}"),
+        (true, None) => match own {
+            Some(own) => format!("{model} · effort: {own}, from the setup file"),
+            None => format!("{model} · effort: {}", effort(None)),
+        },
     }
 }
 
@@ -211,7 +221,7 @@ pub fn blocked(why: &Blocked) -> &'static str {
     match why {
         Blocked::SignIn => "needs the sign-in",
         Blocked::Capped(_) => "kept out by the spend cap",
-        Blocked::Busy => "after this answer",
+        Blocked::Busy => "takes over after this answer",
     }
 }
 
@@ -383,6 +393,7 @@ mod tests {
             cached_tokens: 0,
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+            model: Arc::from("qwen3:8b"),
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
@@ -396,6 +407,7 @@ mod tests {
             cached_tokens: 21_172,
             output_tokens: 602,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+            model: Arc::from("qwen3:8b"),
         });
 
         assert_eq!(receipt, "13s · 23,480 in (21,172 from cache), 602 out");
@@ -454,6 +466,7 @@ mod tests {
             origin,
             place,
             efforts: crate::account::EFFORTS.to_vec(),
+            own_effort: None,
             signed: origin == Origin::Plan,
         }
     }
@@ -503,16 +516,29 @@ mod tests {
         use acton_ai::llm::ReasoningEffort;
 
         assert_eq!(
-            answers_next("gemma3", None, true),
+            answers_next("gemma3", None, None, true),
             "gemma3 · effort: the model's own"
         );
         assert_eq!(
-            answers_next("gpt-stand-in", Some(ReasoningEffort::High), true),
+            answers_next("gpt-stand-in", Some(ReasoningEffort::High), None, true),
             "gpt-stand-in · effort: high"
         );
+        // An effort the setup file sets goes out when none is picked, so
+        // it is named. A pick in the window wins over it.
+        let files = Some(ReasoningEffort::Medium);
+        assert_eq!(
+            answers_next("gemma3", None, files, true),
+            "gemma3 · effort: medium, from the setup file"
+        );
+        assert_eq!(
+            answers_next("gemma3", Some(ReasoningEffort::Low), files, true),
+            "gemma3 · effort: low"
+        );
+        assert_eq!(own_effort(files), "the setup file's: medium");
+        assert_eq!(own_effort(None), "the model's own");
         // A provider that is sent none says so, whatever was picked.
         assert_eq!(
-            answers_next("claude-sonnet", Some(ReasoningEffort::High), false),
+            answers_next("claude-sonnet", Some(ReasoningEffort::High), files, false),
             "claude-sonnet · no effort setting"
         );
         let named: Vec<String> = crate::account::EFFORTS
