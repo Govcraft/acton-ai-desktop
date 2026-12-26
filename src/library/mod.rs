@@ -31,7 +31,9 @@ mod store;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{CompactionRecord, InitMemoryStore, LoadConversationHistory, MemoryStore};
+use acton_ai::memory::{
+    CompactionRecord, InitMemoryStore, LoadConversation, LoadConversationHistory, MemoryStore,
+};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::ConversationId;
@@ -139,6 +141,12 @@ impl OpenChat {
         &self.id
     }
 
+    /// The folder its tools worked in when it was started, if it had one.
+    #[must_use]
+    pub fn folder(&self) -> Option<&str> {
+        self.folder.as_deref()
+    }
+
     /// Tells the library that a turn of the chat ended, however it ended.
     /// The library saves it.
     ///
@@ -172,6 +180,30 @@ impl OpenChat {
             Err(why) => tracing::warn!(%why, chat = %turn.chat, "a turn was not saved"),
         }
     }
+}
+
+/// A saved chat, taken to go on with.
+#[derive(Clone, Debug)]
+pub struct Reopened {
+    /// The chat, open in this app from here on.
+    pub chat: OpenChat,
+    /// Everything that was said in it, for showing. The engine's own
+    /// summaries are among the messages, as the store keeps them.
+    pub said: Vec<Message>,
+    /// The engine's history of it, to go on from: each summary stands
+    /// for the messages it covers.
+    pub history: Vec<Message>,
+}
+
+/// Why a saved chat was not opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotOpened {
+    /// A window has it open: another one of the app on the same chats.
+    Elsewhere,
+    /// The store has nothing of it any more. Another window deleted it.
+    Gone,
+    /// It could not be read, and why.
+    Unread(String),
 }
 
 /// An engine's way to the saved chats: it takes a chat to write to, and
@@ -219,6 +251,72 @@ impl Shelf {
             shelf: self.clone(),
             _hold: hold,
         }
+    }
+
+    /// Takes a saved chat to go on with. From here on this app is the
+    /// only place the chat is written from, until the last copy of the
+    /// [`OpenChat`] is let go.
+    ///
+    /// The chat is claimed first and read second, so what is read is what
+    /// the chat holds: nobody else can add to it meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Says why not: a window has it open, it has been deleted since it
+    /// was listed, or the store cannot read it. The claim is let go then.
+    pub async fn open(&self, listed: &Listed) -> Result<Reopened, NotOpened> {
+        let hold = match self.locks.claim(&listed.id).await {
+            Claim::Held(hold) => Some(Arc::new(hold)),
+            Claim::Open => return Err(NotOpened::Elsewhere),
+            Claim::Unprotected(why) => {
+                tracing::warn!(%why, chat = %listed.id, "a chat could not be locked");
+                None
+            }
+        };
+        let said = self
+            .said(&listed.conversation)
+            .await
+            .map_err(NotOpened::Unread)?;
+        if said.is_empty() {
+            // A chat is saved with its first turn, so a chat with nothing
+            // in it is one that was deleted after this window listed it.
+            return Err(NotOpened::Gone);
+        }
+        let history = self
+            .saved(&listed.conversation)
+            .await
+            .map_err(NotOpened::Unread)?;
+        Ok(Reopened {
+            chat: OpenChat {
+                id: listed.id.clone(),
+                folder: listed.folder.clone(),
+                shelf: self.clone(),
+                _hold: hold,
+            },
+            said,
+            history,
+        })
+    }
+
+    /// Everything that was said in a saved chat, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Says why when there is no store, it does not answer in time, or it
+    /// cannot read the chat.
+    pub async fn said(&self, conversation: &ConversationId) -> Result<Vec<Message>, String> {
+        let (_, store) = self.found().await?;
+        store
+            .ask_with_timeout(
+                LoadConversation {
+                    conversation_id: conversation.clone(),
+                },
+                STORE_WAIT,
+            )
+            .await
+            .map_err(|error| format!("the saved chats did not answer: {error}"))?
+            .result
+            .map_err(|error| error.to_string())
     }
 
     /// A saved chat as it was left, to go on with: the engine's history of
@@ -326,6 +424,7 @@ async fn run(
         }
     };
     let left = watch::Sender::new(Left::default());
+    let locks = inlet.1.clone();
     // With no store there is nothing to own: the reason is all there is
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
@@ -347,8 +446,9 @@ async fn run(
         Ok((library, store, carried)) => {
             found.send_replace(Whereabouts::Running {
                 library: library.clone(),
-                store,
+                store: store.clone(),
             });
+            tidy(&store, &locks).await;
             let _ = carried.await;
             settle(&library, left.subscribe()).await;
         }
@@ -361,6 +461,36 @@ async fn run(
         tracing::warn!(%error, "the saved chats did not stop cleanly");
     }
     drop(host);
+}
+
+/// Clears away the lock files of chats that were never saved, once as
+/// the library starts.
+///
+/// A new chat has a lock file from the moment it is opened, and is saved
+/// only with its first turn. So every chat in which nothing was said
+/// would leave a file behind. The store is asked which chats it has, here
+/// and not in a handler, and the files of the others that nobody holds
+/// are removed on the pool for work that blocks.
+async fn tidy(store: &ActorHandle, locks: &Locks) {
+    let kept = match store.ask_with_timeout(store::list(), STORE_WAIT).await {
+        Ok(answer) => store::chats(&answer),
+        Err(error) => {
+            tracing::debug!(%error, "the store did not list the chats for tidying");
+            None
+        }
+    };
+    // With no list every lock file stays: a chat must not lose its lock
+    // because the store was slow.
+    let Some(kept) = kept else {
+        return;
+    };
+    let cleared = locks.clear(kept).await;
+    if cleared > 0 {
+        tracing::debug!(
+            cleared,
+            "lock files of chats that were never saved are gone"
+        );
+    }
 }
 
 /// Waits, as the app closes, until the store has answered every change

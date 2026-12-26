@@ -16,9 +16,14 @@ use acton_ai::memory::{
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::AgentId;
+use acton_ai_desktop::bridge::Feed;
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Role, Step, session};
+use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
 use acton_ai_desktop::library::{
-    self, Keeps, LibraryFeed, LibraryIntent, LibraryView, Notice, OpenChat, Place, Unsaved,
+    self, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
+    Reopened, Unsaved,
 };
+use acton_ai_desktop::scripted::{self, Pace};
 use acton_reactive::prelude::*;
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
@@ -546,5 +551,383 @@ async fn turns_that_ended_just_before_the_app_closed_are_all_saved() -> Outcome 
     let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
     assert_eq!(view.chats[0].title.as_deref(), Some("Counting"));
     closing.close().await;
+    Ok(())
+}
+
+/// Waits until the conversation an engine publishes looks the way `seen`
+/// says.
+async fn shown(
+    feed: &mut Feed,
+    what: &str,
+    seen: impl Fn(&ChatView) -> bool,
+) -> Result<ChatView, Box<dyn std::error::Error>> {
+    let waited = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if seen(&view) {
+                return Some(view);
+            }
+            if !feed.changed().await {
+                return None;
+            }
+        }
+    })
+    .await;
+    match waited {
+        Ok(Some(view)) => Ok(view),
+        Ok(None) => Err(format!("the session stopped before {what}").into()),
+        Err(_) => Err(format!("the chat never showed {what}").into()),
+    }
+}
+
+/// An engine on the scripted model whose chat is `chat`, going on with
+/// what `carried` holds.
+fn saving(pace: Pace, chat: &OpenChat, carried: Option<Carried>) -> Launch {
+    let carried = Carried {
+        saved: Some(chat.clone()),
+        ..carried.unwrap_or_default()
+    };
+    Launch {
+        carried: Some(carried),
+        ..Launch::from(Model::Scripted(pace))
+    }
+}
+
+fn ask(text: &str) -> Intent {
+    Intent::Submit {
+        text: text.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+
+    // Nothing is saved for a chat in which nothing was said.
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    assert!(chats.latest().chats.is_empty());
+
+    bridge.intents.send(ask("one"));
+    shown(&mut bridge.feed, "the first answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    // The turn was handed over before the window heard that it ended.
+    let view = listed(&mut chats, "the chat", |view| view.chats.len() == 1).await?;
+    assert_eq!(&view.chats[0].id, chat.id());
+    assert_eq!(view.chats[0].messages, 2);
+    let conversation = view.chats[0].conversation.clone();
+
+    // The chat goes on behind another engine, as when a model takes over
+    // that the first engine did not have. It stays the chat it is.
+    let carried = engine.carried();
+    engine.shutdown().await?;
+    let slow = Pace {
+        first: Duration::from_secs(600),
+        between: Duration::ZERO,
+    };
+    let (engine, mut bridge) = Engine::launch(saving(slow, &chat, Some(carried))).await?;
+
+    // A turn that is stopped leaves its question.
+    bridge.intents.send(ask("two"));
+    shown(&mut bridge.feed, "the model had the question", |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.step == Step::Thinking)
+    })
+    .await?;
+    bridge.intents.send(Intent::Stop);
+    let view = shown(&mut bridge.feed, "the stop", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    assert_eq!(view.settled[3].ending, Ending::Stopped);
+    let view = listed(&mut chats, "the stopped turn", |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 3)
+    })
+    .await?;
+    assert_eq!(view.chats.len(), 1);
+    assert_eq!(view.notice, None);
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+
+    // The app starts again, and the chat reads back as the engine held it.
+    let (library, closing) = library::begin(Place::File(file), &workers);
+    let saved = library.shelf.saved(&conversation).await?;
+    assert_eq!(texts(&saved), ["one", scripted::reply_for(1), "two"]);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_ends_as_the_app_closes_is_still_saved() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let chat = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+
+    bridge.intents.send(ask("one"));
+    shown(&mut bridge.feed, "the answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    // Closed at once, in the order the app closes: the engine, then the
+    // saved chats. Nothing waited for the list to show the turn.
+    engine.shutdown().await?;
+    let name = chat.id().to_string();
+    drop(chat);
+    closing.close().await;
+
+    // The turn itself is in the file, not only the chat's name.
+    assert_eq!(messages_in(&file).await?, [(name, 2)]);
+    Ok(())
+}
+
+/// The names of the lock files beside the chats, in order.
+fn lock_files(folder: &Path) -> std::io::Result<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(folder.join("chat-locks"))?
+        .filter_map(Result::ok)
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_in_which_nothing_was_said_leaves_no_lock_file_behind() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+
+    // A run in which one chat is saved, and another is opened and left.
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut list = library.feed.clone();
+    let said = library.shelf.new_chat(None).await;
+    let unsaid = library.shelf.new_chat(None).await;
+    turn(&said, "one", Some("uno")).await;
+    listed(&mut list, "the chat", |view| view.chats.len() == 1).await?;
+    let (kept, left) = (
+        format!("{}.lock", said.id()),
+        format!("{}.lock", unsaid.id()),
+    );
+    drop((said, unsaid));
+    closing.close().await;
+    let mut both = vec![kept.clone(), left];
+    both.sort();
+    assert_eq!(lock_files(folder.path())?, both);
+
+    // The next run clears the file of the chat that was never saved, as
+    // it starts. Closing waits for the start to be over.
+    let (_library, closing) = library::begin(Place::File(file), &workers);
+    closing.close().await;
+    assert_eq!(lock_files(folder.path())?, [kept]);
+    Ok(())
+}
+
+/// What the window does with a saved chat the person picked: the rows it
+/// draws, the history the engine goes on from, and the chat to write to.
+fn carried(reopened: Reopened) -> Carried {
+    let Reopened {
+        chat,
+        said,
+        history,
+    } = reopened;
+    Carried {
+        messages: history,
+        rows: session::drawn(&said),
+        saved: Some(chat),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_chat_is_opened_again_and_goes_on_as_the_chat_it_is() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut chats = library.feed.clone();
+
+    // Two chats, each with a turn, and the app closes.
+    for question in ["one", "another"] {
+        let chat = library.shelf.new_chat(None).await;
+        let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+        bridge.intents.send(ask(question));
+        shown(&mut bridge.feed, "the answer", |view| {
+            view.live.is_none() && view.settled.len() == 2
+        })
+        .await?;
+        engine.shutdown().await?;
+    }
+    listed(&mut chats, "both chats", |view| view.chats.len() == 2).await?;
+    closing.close().await;
+
+    // The next start lists them, and the person picks the first one.
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut chats = library.feed.clone();
+    let view = listed(&mut chats, "both chats again", |view| view.chats.len() == 2).await?;
+    let mut picked = None;
+    for chat in view.chats.iter() {
+        let said = library.shelf.said(&chat.conversation).await?;
+        if said.first().is_some_and(|first| first.text() == "one") {
+            picked = Some(chat.clone());
+        }
+    }
+    let picked = picked.ok_or("the first chat is not in the list")?;
+    let reopened = library
+        .shelf
+        .open(&picked)
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    assert_eq!(reopened.chat.id(), &picked.id);
+
+    // It is drawn as it was said, before anything is asked.
+    let (engine, mut bridge) = Engine::launch(Launch {
+        carried: Some(carried(reopened)),
+        ..Launch::from(Model::Scripted(Pace::INSTANT))
+    })
+    .await?;
+    assert_eq!(engine.chat(), Some(&picked.id));
+    let view = bridge.feed.latest();
+    let drawn: Vec<(Role, &str)> = view
+        .settled
+        .iter()
+        .map(|row| (row.role, &*row.text))
+        .collect();
+    assert_eq!(
+        drawn,
+        [
+            (Role::User, "one"),
+            (Role::Assistant, scripted::reply_for(1))
+        ]
+    );
+
+    // The model has the chat too: this is its second question. The turn
+    // goes into the same saved chat, and no third one is made.
+    bridge.intents.send(ask("two"));
+    let view = shown(&mut bridge.feed, "the second answer", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    assert_eq!(&*view.settled[3].text, scripted::reply_for(2));
+    let view = listed(&mut chats, "the second turn", |view| {
+        view.chats
+            .iter()
+            .any(|chat| chat.id == picked.id && chat.messages == 4)
+    })
+    .await?;
+    assert_eq!(view.chats.len(), 2);
+    // The chat that was used last is first in the list.
+    assert_eq!(view.chats[0].id, picked.id);
+
+    engine.shutdown().await?;
+    let saved = library.shelf.said(&picked.conversation).await?;
+    assert_eq!(
+        texts(&saved),
+        ["one", scripted::reply_for(1), "two", scripted::reply_for(2)]
+    );
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    // Two windows of the app on the same chats.
+    let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
+    let (there, there_closing) = library::begin(Place::File(file), &workers);
+
+    let chat = here.shelf.new_chat(None).await;
+    turn(&chat, "hello", Some("Hi.")).await;
+    // The other window reads the list when it is asked to, so it is asked
+    // once the turn is in the file.
+    let mut seen_here = here.feed.clone();
+    listed(&mut seen_here, "the chat", |view| view.chats.len() == 1).await?;
+    let mut seen_there = there.feed.clone();
+    there.intents.send(LibraryIntent::Refresh);
+    let view = listed(&mut seen_there, "the other window's chat", |view| {
+        view.chats.len() == 1
+    })
+    .await?;
+    let listed_there = view.chats[0].clone();
+
+    // The first window has it open, so the second one is refused, and
+    // may ask as often as it likes.
+    for _ in 0..2 {
+        assert_eq!(
+            there.shelf.open(&listed_there).await.map(|_| ()),
+            Err(NotOpened::Elsewhere)
+        );
+    }
+
+    // The first window lets it go, and the second one has it.
+    drop(chat);
+    let reopened = there
+        .shelf
+        .open(&listed_there)
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    assert_eq!(texts(&reopened.said), ["hello", "Hi."]);
+    assert_eq!(texts(&reopened.history), ["hello", "Hi."]);
+    // Now the first one is refused.
+    assert_eq!(
+        here.shelf.open(&listed_there).await.map(|_| ()),
+        Err(NotOpened::Elsewhere)
+    );
+
+    drop(reopened);
+    here_closing.close().await;
+    there_closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_was_deleted_since_it_was_listed_is_said_to_be_gone() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
+    let (there, there_closing) = library::begin(Place::File(file), &workers);
+
+    let chat = here.shelf.new_chat(None).await;
+    turn(&chat, "hello", Some("Hi.")).await;
+    let mut seen_here = here.feed.clone();
+    let view = listed(&mut seen_here, "the chat", |view| view.chats.len() == 1).await?;
+    let stale = view.chats[0].clone();
+    drop(chat);
+
+    // The other window deletes it. This one still lists it.
+    let mut seen_there = there.feed.clone();
+    there.intents.send(LibraryIntent::Refresh);
+    listed(&mut seen_there, "the chat", |view| view.chats.len() == 1).await?;
+    there.intents.send(LibraryIntent::Delete(stale.id.clone()));
+    listed(&mut seen_there, "no chat", |view| view.chats.is_empty()).await?;
+    assert_eq!(seen_here.latest().chats.len(), 1);
+
+    assert_eq!(
+        here.shelf.open(&stale).await.map(|_| ()),
+        Err(NotOpened::Gone)
+    );
+    // Nothing of it is held: it can be asked for again, with the same
+    // answer, and the list says so once it is read again.
+    assert_eq!(
+        here.shelf.open(&stale).await.map(|_| ()),
+        Err(NotOpened::Gone)
+    );
+    here.intents.send(LibraryIntent::Refresh);
+    listed(&mut seen_here, "no chat", |view| view.chats.is_empty()).await?;
+
+    here_closing.close().await;
+    there_closing.close().await;
     Ok(())
 }

@@ -35,6 +35,14 @@ mod system {
             .mode(0o600)
             .open(file)
     }
+
+    pub(in crate::library) fn is_at(opened: &File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        match (opened.metadata(), fs::metadata(path)) {
+            (Ok(opened), Ok(named)) => opened.dev() == named.dev() && opened.ino() == named.ino(),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -54,6 +62,11 @@ mod system {
     pub(in crate::library) fn new_file(file: &Path) -> io::Result<File> {
         OpenOptions::new().create_new(true).append(true).open(file)
     }
+
+    pub(in crate::library) fn is_at(_opened: &File, path: &Path) -> bool {
+        // A file that is open cannot be replaced under its name here.
+        fs::metadata(path).is_ok()
+    }
 }
 
 /// Makes the folder and whatever is missing above it. Only a folder this
@@ -68,3 +81,7 @@ pub(super) use system::file;
 /// Makes a file that is not there yet, for its owner alone. Fails when
 /// one with that name is.
 pub(super) use system::new_file;
+
+/// Whether the name still leads to the file that was opened by it. It
+/// does not once the file was removed, or removed and made again.
+pub(super) use system::is_at;

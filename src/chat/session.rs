@@ -18,14 +18,18 @@ use std::time::{Duration, Instant};
 
 use acton_ai::conversation::Conversation;
 use acton_ai::llm::SamplingParams;
-use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, MessageRole, TurnLifecycle};
+use acton_ai::memory::COMPACTION_NOTICE;
+use acton_ai::messages::{
+    LLMStreamStart, LLMStreamToolResult, Message, MessageRole, TurnLifecycle,
+};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Role, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
-use super::turn::{self, TurnFinished, TurnToken};
+pub use super::turn::Saving;
+use super::turn::{self, Asked, TurnFinished, TurnToken};
 use crate::account::Effort;
 use crate::trust;
 
@@ -85,6 +89,9 @@ pub struct Start {
     /// The rows of a chat that goes on from another engine, as they were
     /// drawn there, and how many messages of history they stand for.
     pub carried: Option<(Arc<[Row]>, usize)>,
+    /// Where each turn is saved when it ends. `None` for a session that
+    /// is not saved.
+    pub saving: Option<Saving>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -133,6 +140,8 @@ pub struct Session {
     waiting: HashMap<ApprovalId, OutboundEnvelope>,
     /// The providers the engine has, each with the model it serves.
     providers: Arc<BTreeMap<String, String>>,
+    /// Where each turn is saved when it ends.
+    saving: Option<Saving>,
 }
 
 impl Default for Session {
@@ -145,6 +154,7 @@ impl Default for Session {
             clock: None,
             waiting: HashMap::new(),
             providers: Arc::default(),
+            saving: None,
         }
     }
 }
@@ -166,11 +176,7 @@ pub fn configure(
         Some((rows, messages)) if *messages == history.len() => {
             ChatState::carried(Arc::clone(rows))
         }
-        _ => ChatState::restored(
-            history
-                .iter()
-                .filter_map(|message| restored_row(message.role, &message.text())),
-        ),
+        _ => ChatState::restored(history.iter().filter_map(restored_row)),
     };
     // What the last incarnation published is newer than what the engine
     // was started with: the engine's conversation outlives a session, and
@@ -185,6 +191,7 @@ pub fn configure(
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
+    session.model.saving.clone_from(&start.saving);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -313,14 +320,29 @@ pub fn configure(
 }
 
 /// The row a message of the engine's history shows as, if it shows at all.
-/// System and tool messages are the engine's own business.
-fn restored_row(role: MessageRole, text: &str) -> Option<Row> {
-    let role = match role {
+/// System and tool messages are the engine's own business, and so is a
+/// summary the engine wrote of older messages: it is a note to the model,
+/// worded as one, and nothing the person said.
+fn restored_row(message: &Message) -> Option<Row> {
+    let role = match message.role {
         MessageRole::User => Role::User,
         MessageRole::Assistant => Role::Assistant,
         MessageRole::System | MessageRole::Tool => return None,
     };
-    (!text.trim().is_empty()).then(|| Row::complete(role, text))
+    let text = message.text();
+    let summary = role == Role::User && text.starts_with(COMPACTION_NOTICE);
+    (!summary && !text.trim().is_empty()).then(|| Row::complete(role, &text))
+}
+
+/// The rows a saved chat is drawn as when it is opened again: what was
+/// said in it, as questions and answers.
+///
+/// A question with no answer on record gets a row that says so. What a
+/// turn's tools did and what it took are not in the messages, so a chat
+/// that is opened again shows neither.
+#[must_use]
+pub fn drawn(said: &[Message]) -> Arc<[Row]> {
+    ChatState::restored(said.iter().filter_map(restored_row)).rows()
 }
 
 fn now(actor: &ManagedActor<Started, Session>) -> Instant {
@@ -432,14 +454,19 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             actor.model.stop = Some(stop);
             let session = actor.handle().clone();
             let runtime = actor.runtime().clone();
-            // Tracked, so stopping the session waits for the turn to let go.
+            let asked = Asked {
+                answer,
+                question: text,
+                stop: stopped,
+            };
+            // Tracked, so stopping the session waits for the turn to let
+            // go, and for what it left to be handed to the saved chats.
             drop(actor.handle().tracker().spawn(turn::run(
                 runtime,
                 conversation,
                 session,
-                answer,
-                text,
-                stopped,
+                asked,
+                actor.model.saving.clone(),
             )));
         }
         Effect::CancelTurn { .. } => hang_up(actor.model.stop.take().as_ref()),
@@ -455,4 +482,51 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_ai::memory::summary_message;
+
+    use super::*;
+    use crate::chat::Ending;
+
+    #[test]
+    fn a_saved_chat_is_drawn_as_what_was_said_in_it() {
+        let said = [
+            Message::system("Be brief."),
+            Message::user("one"),
+            Message::assistant("First."),
+            // What the engine wrote for the model when the chat grew long.
+            summary_message("They asked for one."),
+            Message::user("two"),
+            // Stopped before an answer came.
+            Message::user("three"),
+            Message::assistant("Third."),
+        ];
+
+        let rows = drawn(&said);
+        let shown: Vec<(Role, &str)> = rows.iter().map(|row| (row.role, &*row.text)).collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::User, "one"),
+                (Role::Assistant, "First."),
+                (Role::User, "two"),
+                (Role::Assistant, ""),
+                (Role::User, "three"),
+                (Role::Assistant, "Third."),
+            ]
+        );
+        assert_eq!(rows[3].ending, Ending::Unanswered);
+        // What a turn took is not in the messages.
+        assert!(rows.iter().all(|row| row.receipt.is_none()));
+    }
+
+    #[test]
+    fn a_question_that_only_quotes_the_engines_notice_is_still_shown() {
+        let quoted = format!("what does \"{COMPACTION_NOTICE}\" mean?");
+        let rows = drawn(&[Message::user(&quoted)]);
+        assert_eq!(&*rows[0].text, quoted);
+    }
 }

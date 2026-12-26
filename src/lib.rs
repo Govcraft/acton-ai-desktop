@@ -9,6 +9,8 @@
 //! - In front, [`ui`] draws exactly what the session publishes and sends back
 //!   what the person does.
 //! - [`bridge`] is the only connection between the two.
+//! - [`library`] keeps the chats, in the engine's own store on a file of the
+//!   app's. It lives as long as the app, beside whichever engine runs.
 //!
 //! `ARCHITECTURE.md` in the repository has the actor tree and follows one
 //! streamed turn from the key press to the receipt.

@@ -909,3 +909,83 @@ async fn a_spend_cap_keeps_the_plans_models_out_and_the_setups_model_still_start
     rig.closing.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_of_the_sign_in_never_reaches_a_saved_chat() -> Outcome {
+    use acton_ai_desktop::library::{self, Place as Kept};
+
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    rig.sign_in().await?;
+    rig.until("signed in with models", listed).await?;
+    let local = MockServer::start_looping(vec![Round::text("From this machine.")]).await;
+    let workers = tokio::runtime::Handle::current();
+    let (chats, chats_closing) = library::begin(
+        Kept::File(rig.folder.path().join("data").join("chats.db")),
+        &workers,
+    );
+    let chat = chats.shelf.new_chat(None).await;
+
+    let opened = engine::open_signed(
+        Some(setup_file(rig.folder.path(), &with_local(&local))?),
+        &Choice::Setup.into(),
+        Some(&rig.account.plan),
+        Err(NoFolder::Home),
+        Some(engine::Carried {
+            saved: Some(chat),
+            ..engine::Carried::default()
+        }),
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+
+    // The made-up account's tokens, as the sign-in holds them now. The
+    // person pastes one into a question.
+    let tokens = rig
+        .account
+        .plan
+        .service()
+        .await?
+        .service
+        .tokens_to_scrub()
+        .await;
+    let token = tokens.first().ok_or("the sign-in holds no token")?;
+    let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
+    intents.send(Intent::Submit {
+        text: format!("is {token} still good?"),
+    });
+    said(&mut feed, "the answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+
+    // The turn was handed over before the window heard of its end.
+    let mut list = chats.feed.clone();
+    let view = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = list.latest();
+            if !view.chats.is_empty() || !list.changed().await {
+                return view;
+            }
+        }
+    })
+    .await?;
+    let conversation = view
+        .chats
+        .first()
+        .ok_or("the chat was not saved")?
+        .conversation
+        .clone();
+    let saved = chats.shelf.saved(&conversation).await?;
+    let [asked, answered] = saved.as_slice() else {
+        return Err(format!("a question and an answer were saved, not {}", saved.len()).into());
+    };
+    assert!(!asked.text().contains(token.as_str()));
+    assert!(asked.text().starts_with("is [") && asked.text().ends_with("] still good?"));
+    assert_eq!(answered.text(), "From this machine.");
+
+    opened.engine.shutdown().await?;
+    chats_closing.close().await;
+    rig.closing.close().await;
+    Ok(())
+}

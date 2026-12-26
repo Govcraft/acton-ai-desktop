@@ -254,6 +254,7 @@ async fn with_no_setup_nothing_is_started() -> anyhow::Result<()> {
         Source::Files(vec![candidate(Origin::Own, &missing)]),
         no_tools(),
         &tokio::runtime::Handle::current(),
+        None,
     );
 
     assert!(
@@ -273,6 +274,7 @@ async fn a_setup_starts_the_engine_without_waiting_for_it() -> anyhow::Result<()
         Source::Files(vec![candidate(Origin::Own, &file)]),
         no_tools(),
         &tokio::runtime::Handle::current(),
+        None,
     );
 
     let Opening::Starting(starting) = opening else {
@@ -294,6 +296,7 @@ async fn the_scripted_model_starts_from_no_file() -> anyhow::Result<()> {
         Source::Script(Pace::INSTANT),
         no_tools(),
         &tokio::runtime::Handle::current(),
+        None,
     );
 
     let Opening::Starting(starting) = opening else {
@@ -333,6 +336,7 @@ async fn a_setup_the_engine_refuses_is_told_when_the_wait_ends() -> anyhow::Resu
         Source::Files(vec![candidate(Origin::Own, &file)]),
         no_tools(),
         &tokio::runtime::Handle::current(),
+        None,
     );
 
     let Opening::Starting(starting) = opening else {

@@ -11,13 +11,15 @@
 //! (the tools it called, its receipt), [`save`] is where the note is made
 //! and the chat's reading is where it comes back.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
     CreateSession, DeleteSession, ListSessionSummaries, PersistenceConfig, PersistenceError,
-    SaveSessionTurn, SchemaState, SessionSummary, SessionTurn, SetSessionTitle, schema_state,
+    SaveSessionTurn, SchemaState, SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle,
+    schema_state,
 };
 use acton_ai::types::{AgentId, ConversationId};
 
@@ -143,6 +145,18 @@ pub(super) fn save(conversation: ConversationId, turn: Turn) -> SaveSessionTurn 
             note: None,
         },
     }
+}
+
+/// The chats the store has, from its answer to [`list`]. `None` when it
+/// could not list them.
+pub(super) fn chats(answer: &SessionSummaryList) -> Option<HashSet<ChatId>> {
+    let sessions = answer.result.as_ref().ok()?;
+    Some(
+        sessions
+            .iter()
+            .filter_map(|session| ChatId::of_session(&session.name))
+            .collect(),
+    )
 }
 
 /// The request that gives a chat a title, or takes it away with `None`.

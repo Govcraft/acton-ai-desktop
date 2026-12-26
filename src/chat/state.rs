@@ -563,6 +563,12 @@ impl ChatState {
         }
     }
 
+    /// The finished rows.
+    #[must_use]
+    pub fn rows(&self) -> Arc<[Row]> {
+        Arc::clone(&self.settled)
+    }
+
     /// A conversation whose finished rows are these, as they were drawn: a
     /// chat that goes on behind a new engine keeps its receipts and its
     /// tool calls on screen.
