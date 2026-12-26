@@ -86,6 +86,9 @@ pub enum Notice {
     /// An older version of the app wrote the chats. They were copied to
     /// this file before this version changed how they are kept.
     CopiedFirst(Arc<str>),
+    /// The library failed and was started again while this many changes
+    /// were on their way to the store. Some of them may not be saved.
+    Interrupted(usize),
 }
 
 /// Whether what the person says here outlives the window.
@@ -244,6 +247,13 @@ impl LibraryState {
             notice: Some(Notice::Closed(why)),
             ..Self::default()
         }
+    }
+
+    /// How many changes the store has not answered or has not been asked
+    /// for yet. The app waits for this to reach nothing before it closes.
+    #[must_use]
+    pub fn unfinished(&self) -> usize {
+        usize::from(self.out.is_some()) + self.wanted.len()
     }
 
     fn is_closed(&self) -> bool {
@@ -674,6 +684,34 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn what_is_still_on_its_way_to_the_store_is_counted() {
+        let mut state = started();
+        let chat = ChatId::new();
+        assert_eq!(state.unfinished(), 0);
+
+        // A session being made, with its turn; a second turn and a title
+        // behind it.
+        state.apply(Event::TurnEnded(turn(&chat, "one", Some("1"))));
+        state.apply(Event::TurnEnded(turn(&chat, "two", Some("2"))));
+        state.apply(Event::RenameAsked {
+            chat,
+            title: Some(Arc::from("Counting")),
+        });
+        assert_eq!(state.unfinished(), 3);
+
+        state.apply(Event::Created(Ok(ConversationId::new())));
+        assert_eq!(state.unfinished(), 3);
+        state.apply(Event::Done(Ok(())));
+        assert_eq!(state.unfinished(), 2);
+        state.apply(Event::Done(Ok(())));
+        state.apply(Event::Done(Ok(())));
+        assert_eq!(state.unfinished(), 0);
+        // Reading the list is not a change.
+        state.apply(Event::Refresh);
+        assert_eq!(state.unfinished(), 0);
     }
 
     #[test]

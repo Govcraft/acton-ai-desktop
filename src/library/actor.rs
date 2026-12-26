@@ -67,6 +67,22 @@ pub(super) struct NoticeRead;
 #[acton_message]
 pub struct TurnEnded(pub Turn);
 
+/// The app is closing. Everything the window and the sessions sent is
+/// ahead of this in the mailbox.
+#[acton_message]
+pub(super) struct Closing;
+
+/// How much is still on its way to the store, for whoever waits to close
+/// the app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Left {
+    /// The changes the store has not answered or not been asked for.
+    pub(super) unfinished: usize,
+    /// Whether the library has heard that the app is closing. Until then
+    /// more may still be in its mailbox.
+    pub(super) closing: bool,
+}
+
 /// The library's first message to each of its incarnations.
 #[acton_message]
 struct Up;
@@ -82,6 +98,8 @@ pub(super) struct Parts {
     pub(super) told: Option<Notice>,
     /// Where the window reads the list from.
     pub(super) feed: watch::Sender<LibraryView>,
+    /// Where the library says how much is still on its way to the store.
+    pub(super) left: watch::Sender<Left>,
 }
 
 /// The saved chats and what is on its way to the store.
@@ -89,6 +107,9 @@ pub(super) struct Parts {
 pub(super) struct Library {
     state: LibraryState,
     feed: watch::Sender<LibraryView>,
+    left: watch::Sender<Left>,
+    /// Whether the app is closing.
+    closing: bool,
     store: Option<ActorHandle>,
     /// The chats being deleted, each held so that no window opens one
     /// before the store has answered.
@@ -100,6 +121,8 @@ impl Default for Library {
         Self {
             state: LibraryState::default(),
             feed: watch::Sender::new(LibraryView::default()),
+            left: watch::Sender::new(Left::default()),
+            closing: false,
             store: None,
             deleting: HashMap::new(),
         }
@@ -115,10 +138,15 @@ type Asked = (OutboundEnvelope, Effect);
 /// The supervisor calls this for every incarnation. One that had to be
 /// started again reads the list afresh. A change the last one was waiting
 /// for is not asked for twice: the store has it or said why not, and the
-/// list shows which.
+/// list shows which. Changes that had not gone out yet went with the last
+/// incarnation, and the person is told how many.
 pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts) {
+    // What the incarnation before this one last said was on its way.
+    let interrupted = parts.left.borrow().unfinished;
+    let told = told_at_start(interrupted, parts.told.clone());
     library.model.feed = parts.feed.clone();
-    library.model.state = LibraryState::new(parts.keeps).telling(parts.told.clone());
+    library.model.left = parts.left.clone();
+    library.model.state = LibraryState::new(parts.keeps).telling(told);
     library.model.store = Some(parts.store.clone());
 
     // Every handler changes the state, so every one takes its turn. What
@@ -145,6 +173,11 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
             Reply::pending(deliver(advance(actor, Event::RenameAsked { chat, title })))
         })
         .mutate_on::<Refresh>(|actor, _| Reply::pending(deliver(advance(actor, Event::Refresh))))
+        .mutate_on::<Closing>(|actor, _| {
+            actor.model.closing = true;
+            tell_left(actor);
+            Reply::ready()
+        })
         .mutate_on::<NoticeRead>(|actor, _| {
             Reply::pending(deliver(advance(actor, Event::NoticeRead)))
         })
@@ -189,8 +222,28 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
     // then read the list.
     library.after_start(|actor| {
         actor.model.feed.send_replace(actor.model.state.view());
+        tell_left(actor);
         let handle = actor.handle().clone();
         Reply::pending(async move { handle.send(Up).await })
+    });
+}
+
+/// What a library says first. One that takes over from an incarnation
+/// that failed with changes on their way says how many: that matters more
+/// than how the store was opened.
+fn told_at_start(interrupted: usize, opened: Option<Notice>) -> Option<Notice> {
+    if interrupted > 0 {
+        Some(Notice::Interrupted(interrupted))
+    } else {
+        opened
+    }
+}
+
+/// Says how much is still on its way to the store.
+fn tell_left(actor: &ManagedActor<Started, Library>) {
+    actor.model.left.send_replace(Left {
+        unfinished: actor.model.state.unfinished(),
+        closing: actor.model.closing,
     });
 }
 
@@ -199,6 +252,7 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
 fn advance(actor: &mut ManagedActor<Started, Library>, event: Event) -> Vec<Asked> {
     let effects = actor.model.state.apply(event);
     actor.model.feed.send_replace(actor.model.state.view());
+    tell_left(actor);
     let Some(store) = actor.model.store.clone() else {
         return Vec::new();
     };
@@ -266,5 +320,20 @@ async fn deliver(asked: Vec<Asked>) {
             // Carried out before anything was handed over.
             Effect::LetGo { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_library_that_takes_over_says_what_the_last_one_left_unfinished() {
+        let copied = Some(Notice::CopiedFirst(Arc::from("/home/dana/chats.copy.db")));
+        // The first library has nothing behind it.
+        assert_eq!(told_at_start(0, None), None);
+        assert_eq!(told_at_start(0, copied.clone()), copied);
+        // One started again after a failure does.
+        assert_eq!(told_at_start(2, copied), Some(Notice::Interrupted(2)));
     }
 }

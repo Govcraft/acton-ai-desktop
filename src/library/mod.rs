@@ -45,7 +45,7 @@ pub use id::ChatId;
 pub use place::{Place, Unsaved};
 pub use state::{Keeps, LibraryView, Listed, Notice, Turn};
 
-use actor::{Library, Parts, TurnEnded};
+use actor::{Left, Library, Parts, TurnEnded};
 use hold::{Claim, Locks};
 use store::Opening;
 
@@ -57,7 +57,13 @@ struct Standing;
 /// How long the store gets to open its file or to read a chat.
 const STORE_WAIT: Duration = Duration::from_secs(20);
 
-/// How long the actors get to stop before the app quits without them.
+/// How long the store gets, when the app closes, to write what is still
+/// on its way to it. A change is one local transaction, so this is only
+/// reached when something else keeps the file busy.
+const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long the actors get to stop after that, before the app quits
+/// without them.
 const STOP_DEADLINE: Duration = Duration::from_secs(3);
 
 /// What the window sends, and the word that the app is closing.
@@ -260,15 +266,14 @@ pub struct Closing {
 
 impl Closing {
     /// Tells the actors to stop, after whatever the window still sent and
-    /// whatever is still on its way to the store, and waits for them a
-    /// moment.
+    /// whatever is still on its way to the store, and waits for them: as
+    /// long as the store may take to write the rest, and then as long as
+    /// the actors may take to stop.
     pub async fn close(self) {
         self.intents.close();
-        if tokio::time::timeout(STOP_DEADLINE, self.closed)
-            .await
-            .is_err()
-        {
-            tracing::warn!(?STOP_DEADLINE, "the saved chats were still stopping");
+        let patience = SETTLE_DEADLINE + STOP_DEADLINE;
+        if tokio::time::timeout(patience, self.closed).await.is_err() {
+            tracing::warn!(?patience, "the saved chats were still stopping");
         }
     }
 }
@@ -320,6 +325,7 @@ async fn run(
             return;
         }
     };
+    let left = watch::Sender::new(Left::default());
     // With no store there is nothing to own: the reason is all there is
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
@@ -329,6 +335,7 @@ async fn run(
                 keeps,
                 told,
                 feed: publish.clone(),
+                left: left.clone(),
             };
             start(parts, (&mut runtime, &host), inlet)
                 .await
@@ -338,20 +345,52 @@ async fn run(
     };
     match started {
         Ok((library, store, carried)) => {
-            found.send_replace(Whereabouts::Running { library, store });
+            found.send_replace(Whereabouts::Running {
+                library: library.clone(),
+                store,
+            });
             let _ = carried.await;
+            settle(&library, left.subscribe()).await;
         }
         Err(why) => {
             publish.send_replace(state::LibraryState::closed(Arc::clone(&why)).view());
             found.send_replace(Whereabouts::Failed(why));
         }
     }
-    // Stopping drains the mailboxes, so a turn that was handed over is
-    // saved before the store closes its file.
     if let Err(error) = runtime.shutdown_all().await {
         tracing::warn!(%error, "the saved chats did not stop cleanly");
     }
     drop(host);
+}
+
+/// Waits, as the app closes, until the store has answered every change
+/// the library has for it.
+///
+/// A change can take several steps: the first turn of a chat needs its
+/// session made, the store's answer, and then the turn. Stopping the
+/// actors in the middle would leave the rest unsaved, so the library is
+/// told that the app is closing, behind everything already in its
+/// mailbox, and says when nothing is left. What is not written by the
+/// deadline is given up, and counted in the log.
+async fn settle(library: &SupervisedChild, mut left: watch::Receiver<Left>) {
+    let Some(current) = library.current() else {
+        tracing::warn!("no library was running to finish saving as the app closed");
+        return;
+    };
+    current.send(actor::Closing).await;
+    let settled = tokio::time::timeout(
+        SETTLE_DEADLINE,
+        left.wait_for(|left| left.closing && left.unfinished == 0),
+    )
+    .await;
+    if !matches!(settled, Ok(Ok(_))) {
+        let given_up = left.borrow().unfinished;
+        tracing::warn!(
+            given_up,
+            ?SETTLE_DEADLINE,
+            "the app closed before every change to the saved chats was written"
+        );
+    }
 }
 
 /// Opens the store on the app's own file, and says what the person should

@@ -504,3 +504,47 @@ async fn chats_a_newer_version_wrote_are_not_opened_and_the_window_is_told() -> 
     assert!(beside.is_empty(), "{beside:?}");
     Ok(())
 }
+
+/// How many messages the engine's store itself says each session in a
+/// file holds. The library must be closed.
+async fn messages_in(file: &Path) -> Result<Vec<(String, usize)>, Box<dyn std::error::Error>> {
+    with_store(file, |store| async move {
+        let listed = store.ask(ListSessions).await?.result?;
+        Ok(listed
+            .into_iter()
+            .map(|session| (session.name, session.message_count))
+            .collect())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_that_ended_just_before_the_app_closed_are_all_saved() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+
+    let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
+    // A chat the store has never heard of: its first turn needs a session
+    // made, the store's answer, and only then the turn itself. The second
+    // turn and the title wait behind that.
+    let chat = bridge.shelf.new_chat(None).await;
+    turn(&chat, "one", Some("1")).await;
+    turn(&chat, "two", Some("2")).await;
+    bridge.intents.send(LibraryIntent::Rename {
+        chat: chat.id().clone(),
+        title: Some("Counting".into()),
+    });
+    // Closed at once. Nothing waited for the list to show anything.
+    let name = chat.id().to_string();
+    drop(chat);
+    closing.close().await;
+
+    assert_eq!(messages_in(&file).await?, [(name, 4)]);
+    let (bridge, closing) = library::begin(Place::File(file), &workers);
+    let mut feed = bridge.feed.clone();
+    let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
+    assert_eq!(view.chats[0].title.as_deref(), Some("Counting"));
+    closing.close().await;
+    Ok(())
+}
