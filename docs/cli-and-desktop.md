@@ -57,6 +57,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Delete an earlier chat | `acton-ai session delete NAME` | **Delete** on the chat's card |
 | Read back what was said | `/history` | Scroll up |
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
+| See what you can do, and the keys | `/help` | **Help** in the side column, or F1 |
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
@@ -64,11 +65,10 @@ These sections of the setup file count in both: `providers` and `default_provide
 
 ## In the command, and only a screen away here
 
-The engine's library has what these need. They are to be built in this order.
+The engine's library has what this needs.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| A list of what the app can do | `/help` | A page or a panel for it |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 
 ## In the command's own code

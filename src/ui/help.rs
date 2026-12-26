@@ -1,0 +1,311 @@
+//! What a person can do in the app, on one page.
+//!
+//! The page is made for the chat that is open: what cannot be asked for in
+//! it, because its model has no tools or no memory of the project, is not
+//! suggested. What it says is plain data, so another front end's own list
+//! can be told from this one by reading it.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
+
+use super::settings::{self, Behind};
+use super::window::ChatWindow;
+use crate::memory::MemoryView;
+use crate::theme::{Palette, Type, Typeset as _, size, space};
+use crate::trust::{Changes, Tools};
+
+/// One thing a person can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The key, the button or the words to use.
+    pub with: &'static str,
+    /// What it does.
+    pub does: &'static str,
+}
+
+/// Things that belong together, under a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    /// What they have in common.
+    pub name: &'static str,
+    /// The things.
+    pub entries: Vec<Entry>,
+}
+
+const fn entry(with: &'static str, does: &'static str) -> Entry {
+    Entry { with, does }
+}
+
+/// The page for a chat with these tools and this memory.
+#[must_use]
+pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
+    let asking = asking(tools, memory);
+    [
+        Some(Section {
+            name: "IN THE MESSAGE BOX",
+            entries: vec![
+                entry("Enter", "Sends the message."),
+                entry("Shift Enter", "Starts a new line."),
+                entry(
+                    "Up, Down",
+                    "Bring back what you sent earlier in this chat, and go the other way.",
+                ),
+                entry(
+                    "!git status",
+                    "Runs a command of your own, as you. The model reads it and its output with \
+                     your next message.",
+                ),
+            ],
+        }),
+        Some(Section {
+            name: "WHILE THE MODEL WORKS",
+            entries: vec![
+                entry(
+                    "Enter",
+                    "Queues the next message. It goes when the answer has ended.",
+                ),
+                entry(
+                    "Up in the empty box",
+                    "Takes back the last message that waits.",
+                ),
+                entry("Esc, or Stop", "Stops the answer, or your command."),
+            ],
+        }),
+        (!asking.is_empty()).then_some(Section {
+            name: "THINGS TO ASK FOR",
+            entries: asking,
+        }),
+        Some(Section {
+            name: "IN THE CHAT",
+            entries: vec![
+                entry(
+                    "A line that names a tool",
+                    "Click it to see what the model asked for and what came back.",
+                ),
+                entry(
+                    "Try again, Ask again",
+                    "Under the last question: goes on after a stop or a failure, or asks once \
+                     more. You can pick another model first.",
+                ),
+                entry(
+                    "Sources",
+                    "Under an answer that searched the web: the pages it drew on.",
+                ),
+            ],
+        }),
+        Some(Section {
+            name: "AROUND THE CHAT",
+            entries: vec![
+                entry(
+                    "The model's name",
+                    "Under the message box: another model, or how much it reasons.",
+                ),
+                entry(
+                    "The side column",
+                    "Starts a new chat and opens, renames or deletes an earlier one.",
+                ),
+                entry(
+                    "Settings",
+                    "What the setup decides: when you are asked, the servers, the skills, the \
+                     instructions and what is remembered.",
+                ),
+                entry("F1", "Opens this page, and closes it."),
+            ],
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What to ask the model for in a chat with these tools and this memory.
+fn asking(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
+    let Tools::On { changes, .. } = tools else {
+        return Vec::new();
+    };
+    let write = match changes {
+        Changes::Ask => "You are asked before a file is written or a command is run.",
+        Changes::Refuse => {
+            "Refused in this chat, like every change. Settings, approval changes that."
+        }
+        Changes::AsListed => {
+            "Done without a question where your setup lists the tool, and refused where it does \
+             not."
+        }
+    };
+    let remembers = matches!(memory, MemoryView::On(_)) && *changes == Changes::Ask;
+    [
+        Some(entry(
+            "What is in this folder?",
+            "The model may read the folder without asking.",
+        )),
+        Some(entry("Write that to notes.txt", write)),
+        remembers.then_some(entry(
+            "Remember that the next release is called Grey Wagtail",
+            "After your yes, every later chat about this project knows it.",
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The page, in the place of the chat. A chat that waits for the person
+/// says so above it, as it does above the settings.
+pub(super) fn pane(
+    sections: &[Section],
+    chat: Option<&Behind>,
+    focus: &FocusHandle,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> AnyElement {
+    v_flex()
+        .track_focus(focus)
+        .flex_1()
+        .min_h_0()
+        .children(
+            chat.filter(|chat| chat.asks)
+                .map(|chat| settings::waiting(chat, palette, cx)),
+        )
+        .child(
+            div()
+                .id("help-pane")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(space::S7)
+                .py(space::S6)
+                .child(
+                    v_flex()
+                        .gap(space::S6)
+                        .child(head(cx))
+                        .children(sections.iter().map(|section| drawn(section, palette))),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The page's name and the way back.
+fn head(cx: &Context<ChatWindow>) -> Div {
+    h_flex()
+        .justify_between()
+        .child(div().typeset(Type::HEADING).child("What you can do here"))
+        .child(
+            Button::new("help-done")
+                .label("Done")
+                .accessibility_label("Back to the chat")
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.back_to_the_chat(window, cx);
+                })),
+        )
+}
+
+/// One section: its name, and a row for each thing.
+fn drawn(section: &Section, palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S3)
+        .child(
+            div()
+                .typeset(Type::LABEL)
+                .text_color(palette.mute)
+                .child(section.name),
+        )
+        .children(section.entries.iter().map(|entry| {
+            h_flex()
+                .items_start()
+                .gap(space::S5)
+                .child(
+                    div()
+                        .w(size::HELP_WITH)
+                        .flex_none()
+                        .typeset(Type::META)
+                        .child(SharedString::from(entry.with)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .typeset(Type::UI)
+                        .text_color(palette.mute)
+                        .child(SharedString::from(entry.does)),
+                )
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::memory::{Given, Off};
+    use crate::trust::{Confinement, NoFolder, Safeguards};
+
+    fn on(changes: Changes) -> Tools {
+        Tools::On {
+            folder: PathBuf::from("/home/dana/work"),
+            confinement: Confinement::Kernel,
+            changes,
+            safeguards: Safeguards::default(),
+            servers: [].into(),
+            skills: None,
+        }
+    }
+
+    fn remembering() -> MemoryView {
+        MemoryView::On(Given {
+            project: PathBuf::from("/home/dana/work"),
+            saved: 0,
+            left_out: 0,
+        })
+    }
+
+    /// What the page suggests to ask for.
+    fn suggested(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
+        sections(tools, memory)
+            .into_iter()
+            .find(|section| section.name == "THINGS TO ASK FOR")
+            .map(|section| section.entries)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_model_without_tools_is_not_said_to_have_them() {
+        assert!(suggested(&Tools::Off(NoFolder::Home), &remembering()).is_empty());
+        // The keys and the buttons are there all the same.
+        assert_eq!(
+            sections(&Tools::Off(NoFolder::Home), &remembering()).len(),
+            sections(&on(Changes::Ask), &remembering()).len() - 1
+        );
+    }
+
+    #[test]
+    fn a_fact_is_suggested_only_where_it_can_be_saved() {
+        let fact = |tools, memory| {
+            suggested(&tools, &memory)
+                .iter()
+                .any(|entry| entry.with.starts_with("Remember"))
+        };
+
+        assert!(fact(on(Changes::Ask), remembering()));
+        assert!(!fact(on(Changes::Ask), MemoryView::Off(Off::ThisRun)));
+        assert!(!fact(on(Changes::Refuse), remembering()));
+    }
+
+    #[test]
+    fn the_page_says_what_happens_to_a_change() {
+        let write = |changes| {
+            suggested(&on(changes), &remembering())
+                .into_iter()
+                .find(|entry| entry.with.contains("notes.txt"))
+                .map(|entry| entry.does)
+        };
+
+        assert!(write(Changes::Ask).is_some_and(|does| does.contains("You are asked")));
+        assert!(write(Changes::Refuse).is_some_and(|does| does.contains("Refused")));
+        assert!(write(Changes::AsListed).is_some_and(|does| does.contains("without a question")));
+    }
+}

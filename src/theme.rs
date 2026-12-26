@@ -344,6 +344,8 @@ pub mod size {
     /// The most height a text gets that is read before a question about it
     /// is answered. A longer one scrolls.
     pub const READING: Pixels = px(200.0);
+    /// The width of the keys and names on the help page.
+    pub const HELP_WITH: Pixels = px(210.0);
     /// The least of it that a low window leaves.
     pub const READING_LEAST: Pixels = px(72.0);
 }

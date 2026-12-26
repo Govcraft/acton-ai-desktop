@@ -14,7 +14,7 @@ The aim is that what works in `acton-ai chat` works here too. [The command and t
 cargo run
 ```
 
-Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight.
+Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
