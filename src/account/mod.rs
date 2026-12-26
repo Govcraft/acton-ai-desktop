@@ -110,6 +110,7 @@ enum Whereabouts {
 pub struct Plan {
     whereabouts: watch::Receiver<Whereabouts>,
     apart: Option<PathBuf>,
+    credentials: Option<PathBuf>,
 }
 
 impl Plan {
@@ -157,6 +158,13 @@ impl Plan {
     pub fn apart(&self) -> Option<&std::path::Path> {
         self.apart.as_deref()
     }
+
+    /// The folder this app's sign-in is kept in, which no model's tools
+    /// may reach. `None` when the sign-in cannot be used at all.
+    #[must_use]
+    pub fn credentials(&self) -> Option<&std::path::Path> {
+        self.credentials.as_deref()
+    }
 }
 
 /// The window's ends of the sign-in, and the engine's.
@@ -174,17 +182,18 @@ pub struct AccountBridge {
 #[derive(Debug)]
 pub struct Closing {
     intents: AccountIntents,
-    close: oneshot::Sender<()>,
     closed: tokio::task::JoinHandle<()>,
 }
 
 impl Closing {
     /// Stops the actors and waits until they have stopped, or a few
     /// seconds if they have not.
+    ///
+    /// What the person did before closing is not lost: the actors stop
+    /// only after everything sent before this call has reached the account
+    /// actor, which handles it before it stops.
     pub async fn close(self) {
         self.intents.close();
-        // An error means the actors never started or have already gone.
-        let _ = self.close.send(());
         if tokio::time::timeout(STOP_DEADLINE, self.closed)
             .await
             .is_err()
@@ -233,21 +242,25 @@ pub fn begin(setup: Setup, workers: &tokio::runtime::Handle) -> (AccountBridge, 
     let (intents, inlet) = mpsc::unbounded_channel();
     let (publish, feed) = watch::channel(AccountView::default());
     let (found, whereabouts) = watch::channel(Whereabouts::Starting);
-    let (close, closing) = oneshot::channel();
     let intents = AccountIntents(intents);
     let apart = setup.apart.clone();
-    let closed = workers.spawn(run(setup, publish, found, inlet, closing));
+    let credentials = setup
+        .app
+        .as_ref()
+        .ok()
+        .map(|app| app.credential_dir().to_path_buf());
+    let closed = workers.spawn(run(setup, publish, found, inlet));
     (
         AccountBridge {
             intents: intents.clone(),
             feed: AccountFeed(feed),
-            plan: Plan { whereabouts, apart },
+            plan: Plan {
+                whereabouts,
+                apart,
+                credentials,
+            },
         },
-        Closing {
-            intents,
-            close,
-            closed,
-        },
+        Closing { intents, closed },
     )
 }
 
@@ -257,7 +270,6 @@ async fn run(
     publish: watch::Sender<AccountView>,
     found: watch::Sender<Whereabouts>,
     inlet: mpsc::UnboundedReceiver<Inbound>,
-    closing: oneshot::Receiver<()>,
 ) {
     let failed = |why: String| {
         let why: Arc<str> = Arc::from(why);
@@ -273,11 +285,14 @@ async fn run(
         Err(error) => return failed(format!("its actors did not start: {error}")),
     };
     match start(setup, &publish, &mut runtime, inlet).await {
-        Ok(account) => {
+        Ok((account, carried)) => {
             found.send_replace(Whereabouts::Running(account));
-            // Nothing more to do until the app closes. A sender that is
-            // dropped means the same as one that fires.
-            let _ = closing.await;
+            // Nothing more to do until the app closes, and then not before
+            // everything the person did has been handed to the account
+            // actor: it handles what is in its mailbox before it stops. An
+            // error means the carrying ended some other way, which is as
+            // good a moment to stop.
+            let _ = carried.await;
         }
         Err(why) => failed(why),
     }
@@ -293,7 +308,7 @@ async fn start(
     publish: &watch::Sender<AccountView>,
     runtime: &mut ActorRuntime,
     inlet: mpsc::UnboundedReceiver<Inbound>,
-) -> Result<SupervisedChild, String> {
+) -> Result<(SupervisedChild, oneshot::Receiver<()>), String> {
     let Setup {
         app,
         browser,
@@ -333,18 +348,30 @@ async fn start(
         .map_err(|error| format!("the account actor did not start: {error}"))?;
 
     // Tracked by the root, so it is part of the shutdown.
-    drop(standing.tracker().spawn(carry(inlet, account.clone())));
-    Ok(account)
+    let (carried, all_carried) = oneshot::channel();
+    drop(
+        standing
+            .tracker()
+            .spawn(carry(inlet, account.clone(), carried)),
+    );
+    Ok((account, all_carried))
 }
 
 /// Carries what the person did from the window to the account actor, in
 /// order. It follows the actor across a restart, because a handle names
-/// only one incarnation.
-async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, account: SupervisedChild) {
+/// only one incarnation. It says so when the app is closing and all of it
+/// has been handed over.
+async fn carry(
+    mut inlet: mpsc::UnboundedReceiver<Inbound>,
+    account: SupervisedChild,
+    carried: oneshot::Sender<()>,
+) {
     while let Some(Inbound::Intent(intent)) = inlet.recv().await {
         match account.current() {
             Some(account) => account.send(intent).await,
             None => tracing::warn!("no account actor is running to take an intent"),
         }
     }
+    // Nobody waiting means the actors are already stopping.
+    let _ = carried.send(());
 }

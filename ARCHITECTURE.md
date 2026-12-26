@@ -227,7 +227,13 @@ The parts:
 
 **The end of a session is a broadcast.** The engine's service broadcasts `SessionEnded` on the broker of the runtime it was started on, which is the sign-in's own. The account actor subscribes in `after_start`.
 
-**What the model can read.** The engine refuses to start when its tools could read the folder the sign-in is kept in. With tools, the workspace is the project folder. Without tools the app names an empty folder of its own as the workspace, because an engine that is told none goes by the folder the app was started in.
+**What the model can read.** A tool reads files in its folder without a question, and the tokens of a sign-in are files. So `trust::apart_from` takes the tools away from any folder that contains a sign-in folder or lies inside one, with links followed on both sides and whether or not the sign-in folder exists yet. `Engine::launch` applies it to every engine, whatever model answers, against the three places a sign-in is kept on a machine (the app's, the app's for a stand-in, and the `acton-ai` command's), and `engine::open_signed` adds the folder this run's sign-in really uses. The engine has a check of its own, but only when it is handed the sign-in service, which happens only for a plan model. The app's check does not depend on that. Without tools the app names an empty folder of its own as the workspace, because an engine that is told none goes by the folder the app was started in.
+
+**A stand-in is kept apart.** A run with the stand-in variable set keeps its sign-in in `chatgpt-stand-in` and its choice of model in `answering-stand-in.json`. A made-up account can then never replace the person's real one as the active account, and a stand-in's model can never become the model their next real start answers with.
+
+**The window shows what the service will act on.** The engine can still save a sign-in whose attempt reports itself cancelled, when the person approves in the browser in the moment they cancel in the window. So an attempt that ends cancelled makes the actor read the service's status once more, and the state machine takes that one reading, and only if nothing newer has happened since, as the truth.
+
+**Closing loses nothing.** `Closing::close` puts a closing mark behind everything the window has sent. The carrier hands each intent to the account actor in order and reports when it reaches the mark, and only then are the actors told to stop. An actor handles what is in its mailbox before it stops and waits for its tracked tasks, so a model picked just before the app closes is still written down.
 
 **Tokens stay in the engine.** The app never holds a token: it has the service handle, and the address of the sign-in page for as long as the attempt lasts. That address goes to the browser and to the clipboard when asked, and is never logged. The app writes no record of a conversation yet. When it does, each record must be cleaned with the service's `tokens_to_scrub` first.
 

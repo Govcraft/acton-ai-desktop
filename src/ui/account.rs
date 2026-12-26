@@ -235,14 +235,18 @@ impl AccountPanel {
         cx: &Context<Self>,
     ) -> Div {
         let address = SharedString::from(url.to_owned());
+        // Whether a browser really showed the page is not known here: the
+        // system's opener only says that it started. So the window never
+        // says the page is open, and the way without it stays in view.
         let told = match opened {
             Some(false) => {
                 "No browser could be started. Copy the address and open it in your browser. \
                  This window goes on when you have approved the sign-in there."
             }
             _ => {
-                "The sign-in page is open in your browser. This window goes on when you have \
-                 approved the sign-in there."
+                "The sign-in page should open in your browser. If it does not, copy the \
+                 address and open it there. This window goes on when you have approved the \
+                 sign-in."
             }
         };
         v_flex()
@@ -265,6 +269,10 @@ impl AccountPanel {
                         })
                         .outline(),
                     )
+                    // The address names the attempt, and when somebody
+                    // signs in again while a sign-in is still saved it
+                    // also carries their ID token as a hint of who they
+                    // are. It goes to the clipboard only when asked for.
                     .child(
                         Button::new("account-copy-address")
                             .label("Copy the address")
@@ -390,16 +398,6 @@ impl AccountPanel {
                     ),
                 );
         }
-        let back = matches!(self.in_use, InUse::Plan(_)).then(|| {
-            h_flex().child(
-                Button::new("account-use-setup")
-                    .label("Use the setup's model")
-                    .tooltip("Starts a new chat with the model your setup file names")
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Picked(Choice::Setup)))),
-            )
-        });
         // OpenAI asks an app to say this before the first request on a
         // plan. It stays until the person has picked a model under it.
         let notice = who.untold.then(|| Self::line(plan_notice(), palette));
@@ -422,7 +420,23 @@ impl AccountPanel {
             )
             .children(pick)
             .child(self.models(models, palette, cx))
-            .children(back)
+    }
+
+    /// The way back to the setup's model, in a window that answers with a
+    /// model of the plan. It is there whatever the sign-in is doing: a
+    /// chat whose plan model cannot answer, because the person signed out
+    /// or the session ended, must still have a way on.
+    fn back(&self, cx: &Context<Self>) -> Option<Div> {
+        matches!(self.in_use, InUse::Plan(_)).then(|| {
+            h_flex().child(
+                Button::new("account-use-setup")
+                    .label("Use the setup's model")
+                    .tooltip("Starts a new chat with the model your setup file names")
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Picked(Choice::Setup)))),
+            )
+        })
     }
 
     fn body(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -470,6 +484,7 @@ impl Render for AccountPanel {
                     .child(notice(said))
             }))
             .child(self.body(palette, cx))
+            .children(self.back(cx))
     }
 }
 

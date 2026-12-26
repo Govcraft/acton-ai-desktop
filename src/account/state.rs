@@ -334,6 +334,13 @@ pub struct AccountState {
     record: Option<Saved>,
     /// What the person picked to answer with.
     choice: Choice,
+    /// The plan model that signing out made the app forget. Signing in
+    /// again in the same run brings it back: the chat that answers with it
+    /// is still open, and the next start should find it too.
+    forgotten: Option<Choice>,
+    /// Whether a reading was asked for after an attempt was given up, and
+    /// nothing has happened since that is newer than what it will find.
+    rechecking: bool,
 }
 
 impl Default for AccountState {
@@ -357,6 +364,8 @@ impl AccountState {
             notice: None,
             record: None,
             choice,
+            forgotten: None,
+            rechecking: false,
         }
     }
 
@@ -442,6 +451,14 @@ impl AccountState {
 
     /// Takes one event and says what has to happen because of it.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
+        // A new attempt, or a sign-out, is newer than any reading that was
+        // asked for before it.
+        if matches!(
+            event,
+            Event::SignInRequested { .. } | Event::SignOutRequested
+        ) {
+            self.rechecking = false;
+        }
         match event {
             Event::Read(read) => self.read(read),
             Event::SignInRequested { attempt, another } => self.sign_in(attempt, another),
@@ -483,7 +500,25 @@ impl AccountState {
             Event::SignOutRequested => self.sign_out(),
             Event::SignedOut(result) => self.signed_out(result),
             Event::SessionOver(why) => self.session_over(why),
-            Event::Chose(choice) => self.remember(choice),
+            Event::Chose(choice) => {
+                // What the person picks now is newer than what was forgotten.
+                self.forgotten = None;
+                self.remember(choice)
+            }
+        }
+    }
+
+    /// Somebody signed in. A plan model that signing out made the app
+    /// forget is remembered again, if this sign-in may use a plan.
+    fn signed_in_as(&mut self, who: Who) -> Vec<Effect> {
+        let plan = who.plan;
+        self.record = Some(Saved::signed_in(who));
+        match self.forgotten.take() {
+            Some(choice) if plan => self.remember(choice),
+            other => {
+                self.forgotten = other;
+                Vec::new()
+            }
         }
     }
 
@@ -496,11 +531,24 @@ impl AccountState {
     }
 
     fn read(&mut self, read: Result<Option<Saved>, Arc<str>>) -> Vec<Effect> {
-        // Only the first reading, or one after the service was unusable,
-        // decides anything. Whatever happened since is newer than it.
-        if !matches!(self.phase, Phase::Reading | Phase::Unavailable(_)) {
-            return Vec::new();
+        match (&self.phase, &read) {
+            // The first reading, or one after the service was unusable,
+            // decides.
+            (Phase::Reading | Phase::Unavailable(_), _) => {}
+            // A reading after an attempt was given up: the service can
+            // have saved a sign-in that the attempt itself reported as
+            // cancelled. What the window shows must be what the service
+            // will act on, so a reading that finds somebody signed in
+            // counts. Any other reading is older than what is shown.
+            (Phase::SignedOut { .. }, Ok(Some(saved))) if self.rechecking && saved.signed_in => {
+                self.notice = None;
+            }
+            _ => {
+                self.rechecking = false;
+                return Vec::new();
+            }
         }
+        self.rechecking = false;
         match read {
             Ok(saved) => {
                 self.record = saved;
@@ -559,15 +607,25 @@ impl AccountState {
         if !self.is_current(attempt) {
             return self.concluded_late(outcome);
         }
-        match outcome {
+        let mut effects = match outcome {
             Ok(who) => {
-                self.record = Some(Saved::signed_in(who));
                 self.notice = None;
+                self.signed_in_as(who)
             }
-            Err(Ended::Cancelled) => {}
-            Err(ended) => self.notice = Some(Notice::NotSignedIn(ended)),
-        }
-        self.settle()
+            Err(Ended::Cancelled) => self.recheck(),
+            Err(ended) => {
+                self.notice = Some(Notice::NotSignedIn(ended));
+                Vec::new()
+            }
+        };
+        effects.extend(self.settle());
+        effects
+    }
+
+    /// Asks the service who is signed in, after an attempt was cancelled.
+    fn recheck(&mut self) -> Vec<Effect> {
+        self.rechecking = true;
+        vec![Effect::Read]
     }
 
     /// An attempt that was given up ended.
@@ -576,23 +634,27 @@ impl AccountState {
     /// But the person can finish in the browser in the same moment they
     /// cancel in the window, and then the service has their sign-in. What
     /// the window shows must be what the service will act on, so that
-    /// sign-in counts.
+    /// sign-in counts. An attempt that reports itself cancelled can have
+    /// saved one all the same, so the service is read again to be sure.
     fn concluded_late(&mut self, outcome: Result<Who, Ended>) -> Vec<Effect> {
-        let Ok(who) = outcome else {
-            return Vec::new();
+        let who = match outcome {
+            Ok(who) => who,
+            Err(Ended::Cancelled) => return self.recheck(),
+            Err(_) => return Vec::new(),
         };
-        self.record = Some(Saved::signed_in(who));
+        let mut effects = self.signed_in_as(who);
         match self.phase {
             // A newer attempt is in flight. It goes back to this account
             // if it ends with nobody new signed in.
-            Phase::Preparing { .. } | Phase::InBrowser { .. } => Vec::new(),
+            Phase::Preparing { .. } | Phase::InBrowser { .. } => {}
             // The sign-out covers every account, this one too.
-            Phase::SigningOut { .. } => Vec::new(),
+            Phase::SigningOut { .. } => {}
             _ => {
                 self.notice = None;
-                self.settle()
+                effects.extend(self.settle());
             }
         }
+        effects
     }
 
     fn ask_models(&mut self) -> Vec<Effect> {
@@ -640,6 +702,7 @@ impl AccountState {
                 self.notice = (!confirmed).then_some(Notice::SignedOutHereOnly);
                 // The plan cannot answer for somebody who signed out, so
                 // the next start goes back to the setup files' model.
+                self.forgotten = self.choice.plan().is_some().then(|| self.choice.clone());
                 let mut effects = self.remember(Choice::Setup);
                 effects.extend(self.settle());
                 effects
@@ -977,16 +1040,193 @@ mod tests {
         assert_eq!(state.view().phase, Phase::SignedOut { last: None });
         assert_eq!(state.view().notice, None);
 
-        // The attempt's own end arrives later and changes nothing.
+        // The attempt's own end arrives later and changes nothing on
+        // screen. The service is read again, because an attempt that says
+        // it was cancelled can have saved a sign-in all the same.
+        assert_eq!(
+            state.apply(Event::Concluded {
+                attempt,
+                outcome: Err(Ended::Cancelled),
+            }),
+            vec![Effect::Read]
+        );
+        assert_eq!(state.view().phase, Phase::SignedOut { last: None });
+        assert_eq!(state.view().notice, None);
+    }
+
+    #[test]
+    fn a_sign_in_the_service_saved_despite_a_cancel_is_shown() {
+        let (mut state, attempt) = in_browser();
+        state.apply(Event::CancelRequested);
+        state.apply(Event::Concluded {
+            attempt,
+            outcome: Err(Ended::Cancelled),
+        });
+
+        // The reading after the cancel finds somebody signed in.
+        let effects = state.apply(Event::Read(Ok(Some(saved(true, true)))));
+
+        assert_eq!(effects, vec![Effect::ListModels]);
+        assert!(state.view().on_plan().is_some());
+        assert_eq!(state.grant(), Grant::Ready { on_plan: true });
+    }
+
+    #[test]
+    fn a_reading_asked_for_before_a_sign_out_does_not_undo_it() {
+        let (mut state, attempt) = in_browser();
+        state.apply(Event::CancelRequested);
+        state.apply(Event::Concluded {
+            attempt,
+            outcome: Err(Ended::Cancelled),
+        });
+        // Before that reading is back, the person signs in and out again.
+        let attempt = AttemptId::new();
+        state.apply(Event::SignInRequested {
+            attempt: attempt.clone(),
+            another: false,
+        });
+        state.apply(Event::Concluded {
+            attempt,
+            outcome: Ok(who(true)),
+        });
+        state.apply(Event::SignOutRequested);
+        state.apply(Event::SignedOut(Ok(true)));
+        let before = state.view();
+
+        // The old reading still saw them signed in.
+        assert!(
+            state
+                .apply(Event::Read(Ok(Some(saved(true, true)))))
+                .is_empty()
+        );
+        assert_eq!(state.view(), before);
+        assert_eq!(state.view().on_plan(), None);
+    }
+
+    #[test]
+    fn a_reading_nobody_asked_for_never_signs_anybody_in() {
+        let mut state = signed_out();
+        assert!(
+            state
+                .apply(Event::Read(Ok(Some(saved(true, true)))))
+                .is_empty()
+        );
+        assert_eq!(state.view().phase, Phase::SignedOut { last: None });
+    }
+
+    #[test]
+    fn a_reading_after_a_cancel_that_finds_nobody_changes_nothing() {
+        let (mut state, attempt) = in_browser();
+        state.apply(Event::CancelRequested);
+        state.apply(Event::Concluded {
+            attempt,
+            outcome: Err(Ended::Cancelled),
+        });
+        let before = state.view();
+
+        assert!(state.apply(Event::Read(Ok(None))).is_empty());
+        assert!(
+            state
+                .apply(Event::Read(Ok(Some(saved(false, true)))))
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply(Event::Read(Err(Arc::from("unreadable"))))
+                .is_empty()
+        );
+        assert_eq!(state.view(), before);
+    }
+
+    #[test]
+    fn signing_in_again_brings_back_the_plan_model_signing_out_forgot() {
+        let plan = Choice::Plan {
+            model: "gpt-stand-in".to_owned(),
+        };
+        let mut state = AccountState::with_choice(plan.clone());
+        state.apply(Event::Read(Ok(Some(saved(true, true)))));
+        state.apply(Event::SignOutRequested);
+        state.apply(Event::SignedOut(Ok(true)));
+
+        // The same run, the chat on that model still open.
+        let attempt = AttemptId::new();
+        state.apply(Event::SignInRequested {
+            attempt: attempt.clone(),
+            another: false,
+        });
+        state.apply(Event::Prepared {
+            attempt: attempt.clone(),
+            url: Arc::from(PAGE),
+            at: Instant::now(),
+        });
+        let effects = state.apply(Event::Concluded {
+            attempt,
+            outcome: Ok(who(true)),
+        });
+
+        assert_eq!(effects, vec![Effect::Remember(plan), Effect::ListModels]);
+    }
+
+    #[test]
+    fn a_forgotten_plan_model_stays_forgotten_once_something_else_is_picked() {
+        let plan = Choice::Plan {
+            model: "gpt-stand-in".to_owned(),
+        };
+        let mut state = AccountState::with_choice(plan);
+        state.apply(Event::Read(Ok(Some(saved(true, true)))));
+        state.apply(Event::SignOutRequested);
+        state.apply(Event::SignedOut(Ok(true)));
+        // The person goes back to the setup's model themself.
+        assert!(state.apply(Event::Chose(Choice::Setup)).is_empty());
+
+        let attempt = AttemptId::new();
+        state.apply(Event::SignInRequested {
+            attempt: attempt.clone(),
+            another: false,
+        });
+        let effects = state.apply(Event::Concluded {
+            attempt,
+            outcome: Ok(who(true)),
+        });
+
+        assert_eq!(effects, vec![Effect::ListModels]);
+    }
+
+    #[test]
+    fn a_sign_in_without_the_plan_brings_no_plan_model_back() {
+        let plan = Choice::Plan {
+            model: "gpt-stand-in".to_owned(),
+        };
+        let mut state = AccountState::with_choice(plan.clone());
+        state.apply(Event::Read(Ok(Some(saved(true, true)))));
+        state.apply(Event::SignOutRequested);
+        state.apply(Event::SignedOut(Ok(true)));
+
+        let attempt = AttemptId::new();
+        state.apply(Event::SignInRequested {
+            attempt: attempt.clone(),
+            another: false,
+        });
         assert!(
             state
                 .apply(Event::Concluded {
                     attempt,
-                    outcome: Err(Ended::Cancelled),
+                    outcome: Ok(who(false)),
                 })
                 .is_empty()
         );
-        assert_eq!(state.view().notice, None);
+
+        // Allowing plan usage afterwards does.
+        let attempt = AttemptId::new();
+        state.apply(Event::SignInRequested {
+            attempt: attempt.clone(),
+            another: false,
+        });
+        let effects = state.apply(Event::Concluded {
+            attempt,
+            outcome: Ok(who(true)),
+        });
+        assert_eq!(effects, vec![Effect::Remember(plan), Effect::ListModels]);
     }
 
     #[test]

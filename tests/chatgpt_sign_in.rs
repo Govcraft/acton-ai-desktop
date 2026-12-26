@@ -21,7 +21,7 @@ use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine;
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
-use acton_ai_desktop::trust::NoFolder;
+use acton_ai_desktop::trust::{NoFolder, Tools};
 use acton_ai_testkit::chatgpt::{Person, StandIn, browse};
 use tokio::sync::mpsc;
 
@@ -305,6 +305,79 @@ model = "gpt-stand-in"
     })
     .await?;
     assert_eq!(&*view.settled[1].text, "Hello from the plan.");
+    opened.engine.shutdown().await?;
+    rig.closing.close().await;
+    Ok(())
+}
+
+/// A setup with one model on this machine. Nothing is sent to it: the
+/// engine only talks to a provider when a question is asked.
+const LOCAL: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+base_url = "http://127.0.0.1:9"
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_model_gets_tools_in_a_folder_that_holds_the_sign_in() -> Outcome {
+    let stand_in = StandIn::start(service::NAME).await;
+    let mut rig = Rig::at(&stand_in)?;
+    rig.sign_in().await?;
+    rig.until("signed in", signed_in).await?;
+    // The tokens are on disk now, under the folder the test will name.
+    let home = rig.folder.path().canonicalize()?;
+    assert!(home.join("chatgpt").join("accounts").is_dir());
+    let project = home.join("project");
+    std::fs::create_dir_all(&project)?;
+
+    // A model that is not on the plan, so the engine is given no sign-in
+    // service and has nothing to check the folder against itself.
+    for folder in [home.clone(), home.join("chatgpt")] {
+        let opened = engine::open_signed(
+            Some(setup_file(&project, LOCAL)?),
+            &Choice::Setup,
+            Some(&rig.account.plan),
+            Ok(folder),
+        )
+        .await
+        .map_err(|problem| format!("{problem:?}"))?;
+        assert_eq!(opened.tools, Tools::Off(NoFolder::HoldsSignIn));
+        opened.engine.shutdown().await?;
+    }
+
+    // A model of the plan is held to the same rule by the app, before the
+    // engine's own check.
+    let opened = engine::open_signed(
+        None,
+        &plan("gpt-stand-in"),
+        Some(&rig.account.plan),
+        Ok(home),
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert_eq!(opened.tools, Tools::Off(NoFolder::HoldsSignIn));
+    opened.engine.shutdown().await?;
+
+    // Beside the sign-in the tools are on. The sandbox is off for this
+    // one: it runs each call in a copy of the program that started it, and
+    // a test program cannot be one.
+    let unsandboxed = format!("{LOCAL}\n[sandbox]\nenabled = false\n");
+    let opened = engine::open_signed(
+        Some(setup_file(&project, &unsandboxed)?),
+        &Choice::Setup,
+        Some(&rig.account.plan),
+        Ok(project.clone()),
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert!(
+        matches!(&opened.tools, Tools::On { folder, .. } if *folder == project),
+        "{:?}",
+        opened.tools
+    );
     opened.engine.shutdown().await?;
     rig.closing.close().await;
     Ok(())

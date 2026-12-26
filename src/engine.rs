@@ -126,6 +126,20 @@ impl ToolSetup {
             Err(why) => Self::Off(why),
         }
     }
+
+    /// The same tools, unless their folder would let them read a saved
+    /// sign-in in one of `kept`: then none, with that reason.
+    #[must_use]
+    pub fn kept_from(self, kept: &[PathBuf]) -> Self {
+        match self {
+            Self::In {
+                folder,
+                changes,
+                sandbox,
+            } => Self::of(trust::apart_from(Ok(folder), kept), changes, sandbox),
+            off @ Self::Off(_) => off,
+        }
+    }
 }
 
 /// What to start the engine with.
@@ -238,6 +252,9 @@ impl Engine {
     /// Fails if the engine or one of the actors cannot start.
     pub async fn launch(launch: impl Into<Launch>) -> anyhow::Result<(Self, Bridge)> {
         let Launch { model, tools } = launch.into();
+        // No engine's tools work where a ChatGPT sign-in is saved, whatever
+        // model answers: its tokens are files a tool could read.
+        let tools = tools.kept_from(&crate::account::service::sign_ins_here());
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
@@ -455,7 +472,13 @@ pub async fn open_signed(
             None,
         ),
     };
-    let tools = ToolSetup::of(folder, changes, sandbox);
+    // The sign-in this run uses is kept from the tools too, wherever it is.
+    let kept: Vec<PathBuf> = account
+        .and_then(Plan::credentials)
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    let tools = ToolSetup::of(trust::apart_from(folder, &kept), changes, sandbox);
     let answering = setup::answering(&config, answer_with);
     let file = source.map(|source| source.file);
 

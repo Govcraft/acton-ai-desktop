@@ -34,11 +34,44 @@ const FOLDER: &str = "chatgpt";
 /// on this machine is taken.
 pub const STAND_IN: &str = "ACTON_AI_DESKTOP_CHATGPT_STAND_IN";
 
+/// The folder a sign-in with a stand-in is kept in, inside the app's
+/// folder. A stand-in must never write over the person's real sign-in.
+const STAND_IN_FOLDER: &str = "chatgpt-stand-in";
+
+/// The `acton-ai` command's name for its own configuration folder, where
+/// it keeps its own sign-in.
+const COMMAND: &str = "acton-ai";
+
 /// Where the sign-in is kept, if the system has a place for the app's
-/// configuration.
+/// configuration. A sign-in with a stand-in has a folder of its own.
 #[must_use]
-pub fn credentials(config_dir: Option<&Path>) -> Option<PathBuf> {
-    config_dir.map(|dir| dir.join(APP).join(FOLDER))
+pub fn credentials(config_dir: Option<&Path>, stand_in: bool) -> Option<PathBuf> {
+    let folder = if stand_in { STAND_IN_FOLDER } else { FOLDER };
+    config_dir.map(|dir| dir.join(APP).join(folder))
+}
+
+/// Every folder a ChatGPT sign-in can be kept in on a machine with this
+/// configuration folder: the app's, the app's for a stand-in, and the
+/// `acton-ai` command's. A model's tools get none of them.
+#[must_use]
+pub fn sign_ins(config_dir: Option<&Path>) -> Vec<PathBuf> {
+    credentials(config_dir, false)
+        .into_iter()
+        .chain(credentials(config_dir, true))
+        .chain(config_dir.map(|dir| dir.join(COMMAND).join(FOLDER)))
+        .collect()
+}
+
+/// Every folder a ChatGPT sign-in can be kept in on this machine.
+#[must_use]
+pub fn sign_ins_here() -> Vec<PathBuf> {
+    sign_ins(dirs::config_dir().as_deref())
+}
+
+/// The stand-in this run of the app was told to use in OpenAI's place.
+#[must_use]
+pub fn stand_in_here() -> Option<String> {
+    std::env::var(STAND_IN).ok()
 }
 
 /// Why a stand-in address was not taken.
@@ -106,9 +139,10 @@ pub fn app(
 ///
 /// As [`app`].
 pub fn app_here() -> Result<ChatGptApp, String> {
+    let stand_in = stand_in_here();
     app(
-        credentials(dirs::config_dir().as_deref()),
-        std::env::var(STAND_IN).ok().as_deref(),
+        credentials(dirs::config_dir().as_deref(), stand_in.is_some()),
+        stand_in.as_deref(),
     )
 }
 
@@ -221,8 +255,17 @@ impl Browser {
 
     /// The system's own way of opening a page.
     ///
-    /// The address goes to the program as an argument and nowhere else: it
-    /// can carry a hint of who is signing in, so it is never logged.
+    /// The address is never logged. It names the attempt, and when
+    /// somebody signs in again while a sign-in is still saved (to allow
+    /// plan usage, say) the engine adds their ID token to it as a hint of
+    /// who they are. That token says who the person is and is no key to
+    /// their plan, but it is theirs. The address goes to the opener as an
+    /// argument, where other programs of the same user can see it while
+    /// the opener runs, and to the clipboard when the person asks for it.
+    /// Whether the hint can be left out is the engine's to decide.
+    ///
+    /// The answer says only that the opener started, not that a browser
+    /// showed the page.
     #[must_use]
     pub fn system() -> Self {
         Self::new(|url| {
@@ -280,11 +323,38 @@ mod tests {
 
     #[test]
     fn the_sign_in_is_kept_in_the_apps_own_folder() {
+        let config = Some(Path::new("/home/dana/.config"));
         assert_eq!(
-            credentials(Some(Path::new("/home/dana/.config"))),
+            credentials(config, false),
             Some(PathBuf::from("/home/dana/.config/acton-ai-desktop/chatgpt"))
         );
-        assert_eq!(credentials(None), None);
+        assert_eq!(credentials(None, false), None);
+    }
+
+    #[test]
+    fn a_stand_in_never_shares_the_real_sign_ins_folder() {
+        let config = Some(Path::new("/home/dana/.config"));
+        assert_eq!(
+            credentials(config, true),
+            Some(PathBuf::from(
+                "/home/dana/.config/acton-ai-desktop/chatgpt-stand-in"
+            ))
+        );
+        assert_ne!(credentials(config, true), credentials(config, false));
+    }
+
+    #[test]
+    fn every_sign_in_on_the_machine_is_kept_from_the_tools() {
+        assert_eq!(
+            sign_ins(Some(Path::new("/home/dana/.config"))),
+            [
+                "/home/dana/.config/acton-ai-desktop/chatgpt",
+                "/home/dana/.config/acton-ai-desktop/chatgpt-stand-in",
+                "/home/dana/.config/acton-ai/chatgpt",
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(sign_ins(None).is_empty());
     }
 
     #[test]
