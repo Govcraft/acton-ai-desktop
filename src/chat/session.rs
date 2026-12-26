@@ -51,11 +51,32 @@ const TICK: Duration = Duration::from_millis(100);
 pub enum Intent {
     /// Send a question. A line that starts with `!` is a command of the
     /// person's own instead: it is run on their computer, as them, and the
-    /// model reads what came of it with the next question.
+    /// model reads what came of it with the next question. While something
+    /// runs, either waits its turn.
     Submit {
         /// What they wrote.
         text: String,
     },
+    /// Take a message back that waits. The view then has it as the one
+    /// that was taken, unless it had gone already.
+    TakeBack {
+        /// The message.
+        id: EntryId,
+    },
+    /// Send the next message that waits, although the answer before it
+    /// failed. The rest follow when it is answered.
+    SendNext,
+    /// Keep what waits: a model is about to take over that needs another
+    /// engine.
+    Pause,
+    /// Get ready to move to another engine: keep what waits, and say so in
+    /// the view. Everything sent before this is in that view.
+    HandOver,
+    /// Let what waits go again.
+    GoOn,
+    /// The model that was to answer what waits does not take over. Keep it
+    /// until the person sends it.
+    Hold,
     /// Put the last question to the model again. One with no answer is
     /// tried again where it stands; one that was answered is asked once
     /// more. Does nothing while a turn runs.
@@ -421,7 +442,17 @@ pub fn configure(
     // And for the rule about changes: the person may have changed it on
     // the settings page since the engine started.
     let changes = feed.borrow().changes.or(start.changes);
+    // What waited is still what the person wrote. A session that was
+    // started again does not know what became of the turn before, so it
+    // leaves the sending to them.
+    let queue = {
+        let view = feed.borrow();
+        let interrupted = view.live.is_some() || view.running.is_some();
+        let queue = view.queue.clone();
+        if interrupted { queue.held() } else { queue }
+    };
     session.model.state = rows
+        .queueing(queue)
         .answered_by(answers)
         .asking_each_time(Arc::clone(&start.each_time))
         .counting(caps)
@@ -465,6 +496,12 @@ pub fn configure(
                     text: text.clone(),
                     at,
                 },
+                Intent::TakeBack { id } => Event::TakenBack { id: id.clone() },
+                Intent::SendNext => Event::NextSent { at },
+                Intent::Pause => Event::Paused,
+                Intent::HandOver => Event::HandedOver,
+                Intent::GoOn => Event::Resumed { at },
+                Intent::Hold => Event::Held,
                 Intent::Retry => Event::RetryRequested {
                     question: EntryId::new(),
                     answer: EntryId::new(),

@@ -18,6 +18,15 @@ Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stop
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
+You can type the next message while the model works. `Enter` puts it in line above the message box, and it goes when the answer has ended or you have stopped it. Several go one after another, in the order you wrote them, and a command with `!` can be one of them.
+
+- **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one.
+- After an answer that failed, the messages stay where they are, since the next one would likely fail too. **Send**, or `Enter` in the empty box, sends the first, and the rest follow once it is answered.
+- If you pick another model meanwhile, they go to that model, after it has taken over.
+- Messages that wait are not saved. Open another chat, and their text is in the message box there. Close the app, and they are gone.
+
+`Up` in the first line of the box brings back what you sent earlier in this chat, one message at a time, and `Down` goes the other way, back to what you were writing.
+
 A message that starts with `!` is a command of your own, such as `!git status`. See "Your own commands" below.
 
 ### Which model answers
@@ -177,7 +186,8 @@ A few things to know:
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No built-in tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder). An MCP server of your setup is a program of its own, and nothing here keeps it from a file you can read yourself.
   - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.
-  - In a sign-in's own folder, or inside it, the model gets no tools. The header says "tools off: ChatGPT sign-ins are kept in this folder", and "Choose a folder" picks another.
+  - The app's own folder, `acton-ai-desktop` in your data folder (`~/.local/share` on Linux), is closed to the tools in the same way. Your chats are there, and your answers about the `AGENTS.md` files of projects, which nobody but you may give.
+  - In a sign-in's own folder or the app's, or inside one, the model gets no tools. The header says "tools off: ChatGPT sign-ins or the app's own files are kept in this folder", and "Choose a folder" picks another.
   - A setup that lists tools to run without a question gets no tools in a folder with a sign-in inside it, because nobody would read a command before it runs.
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
 - The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
@@ -322,7 +332,7 @@ Type `!` and a command to run it yourself, without leaving the chat: `!cargo tes
 
 - The command runs as you, in the folder the header names. It is not asked about and it is not in the sandbox: those hold back the model, and this is you. A line under the message box says so as soon as the `!` is typed.
 - Only what you type in the message box and send is looked at for a `!`. An answer, a tool's result, a saved chat or a question asked again never runs anything.
-- One thing goes on at a time: a command waits for no answer, and no answer for a command. `Esc` or **Stop** stops the command.
+- One thing goes on at a time: a command you send while the model works waits for the answer to end, and a question waits for a command. `Esc` or **Stop** stops the command.
 - Every command starts in the same folder with a new shell. A `cd` on a line of its own changes nothing for the next command: write `!cd docs && ls`.
 - A long output shows its last 24 lines, and **Show all** the rest. The window keeps the last 2,000 lines. The model is given no more of it than a small part of its context, and the line under the command says how many lines it was not given.
 - A program that needs a whole terminal, such as an editor, is stopped, and the window says so.

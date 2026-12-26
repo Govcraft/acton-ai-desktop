@@ -4,9 +4,10 @@
 //! answer are one numbered turn. This grouping is a pure function of the
 //! published view, so the window holds no conversation state of its own.
 
-use acton_ai::types::ProposalId;
+use std::sync::Arc;
 
 use acton_ai::shell::MARK;
+use acton_ai::types::ProposalId;
 
 use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall};
 
@@ -185,6 +186,17 @@ pub fn opening(turns: &[Turn]) -> Option<String> {
     })
 }
 
+/// What the person sent in these turns, oldest first, the way they would
+/// type it: a command has its mark in front.
+pub fn sent(turns: &[Turn]) -> impl Iterator<Item = Arc<str>> + '_ {
+    turns.iter().filter_map(|turn| {
+        turn.question
+            .as_ref()
+            .map(|row| Arc::clone(&row.text))
+            .or_else(|| Some(Arc::from(format!("{MARK}{}", turn.command()?))))
+    })
+}
+
 /// What a command that has not ended is doing.
 #[must_use]
 pub const fn running_label(running: &RunningView) -> &'static str {
@@ -216,7 +228,8 @@ pub fn last_failure(turns: &[Turn]) -> Option<&str> {
 /// What the status row says when nothing is running.
 #[must_use]
 pub fn idle_hint() -> String {
-    "Enter sends · Shift Enter for a new line · ! runs a command".to_owned()
+    "Enter sends · Shift Enter for a new line · Up for earlier messages · ! runs a command"
+        .to_owned()
 }
 
 /// How the list of turns changed between two published views, in the terms
@@ -321,6 +334,7 @@ mod tests {
                 elapsed: Duration::from_secs(1),
             }),
             running: None,
+            queue: crate::chat::Queue::default(),
             answers: crate::chat::state::Answers::default(),
         }
     }

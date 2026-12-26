@@ -14,6 +14,7 @@ mod guidance;
 mod own_command;
 mod picker;
 mod proposal;
+mod queued;
 mod reveal;
 mod settings;
 mod setup;

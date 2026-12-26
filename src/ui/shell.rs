@@ -19,7 +19,7 @@ use super::window::{
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
-use crate::chat::noted;
+use crate::chat::{Queue, noted};
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
@@ -75,6 +75,9 @@ pub struct Shell {
     /// It is kept until an engine has started, so a start that fails does
     /// not end the chat.
     carried: Option<Carried>,
+    /// What the person had written and not sent when the last chat window
+    /// was replaced. The next one has it in its message box.
+    unsent: String,
     /// Whether a saved chat the person picked is being taken and read.
     /// Another pick waits for that one.
     picking: bool,
@@ -102,6 +105,7 @@ impl Shell {
             folder: chrome::folder_here(),
             start,
             carried: None,
+            unsent: String::new(),
             picking: false,
             screen,
         }
@@ -166,6 +170,8 @@ impl Shell {
             return;
         };
         self.remember(choice);
+        // The messages that wait go with the chat.
+        self.unsent = chat.read(cx).draft(cx);
         let carried = shutdown.carried();
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         // The chat goes on with the effort it has. That is not always the
@@ -194,6 +200,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
+        self.unsent = chat.read(cx).unsent(cx);
         self.start.folder = engine::folder_here(Some(folder));
         let opening = engine::reopen(
             shutdown,
@@ -212,6 +219,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
+        self.unsent = chat.read(cx).unsent(cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
@@ -285,6 +293,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
+        self.unsent = chat.read(cx).unsent(cx);
         let Reopened {
             chat,
             said,
@@ -294,6 +303,7 @@ impl Shell {
         let carried = Carried {
             messages: history,
             rows: noted::drawn(&said, &notes),
+            queue: Queue::default(),
             saved: Some(chat),
         };
         self.carried = (!carried.is_empty()).then(|| carried.clone());
@@ -384,8 +394,10 @@ impl Shell {
                             tools,
                         };
                         let account = this.start.account.clone();
-                        let chat = cx
-                            .new(|cx| ChatWindow::new(behind, account.as_ref(), chats, window, cx));
+                        let unsent = std::mem::take(&mut this.unsent);
+                        let chat = cx.new(|cx| {
+                            ChatWindow::new(behind, account.as_ref(), chats, unsent, window, cx)
+                        });
                         cx.subscribe_in(
                             &chat,
                             window,

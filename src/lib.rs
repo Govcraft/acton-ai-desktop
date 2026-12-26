@@ -37,6 +37,7 @@ pub mod library;
 pub mod models;
 pub mod number;
 pub mod own_command;
+pub mod recall;
 pub mod scripted;
 pub mod servers;
 pub mod settings;

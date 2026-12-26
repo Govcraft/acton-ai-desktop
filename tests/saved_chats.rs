@@ -18,7 +18,7 @@ use acton_ai::prelude::ActorHost;
 use acton_ai::types::AgentId;
 use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{
-    ChatView, Consent, Ending, Intent, Progress, Retry, Role, Row, Step, noted,
+    ChatView, Consent, Ending, Intent, Progress, Queue, Retry, Role, Row, Step, noted,
 };
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::note::{self, Sent};
@@ -1092,6 +1092,7 @@ fn carried(reopened: Reopened) -> Carried {
     Carried {
         messages: history,
         rows: noted::drawn(&said, &notes),
+        queue: Queue::default(),
         saved: Some(chat),
     }
 }

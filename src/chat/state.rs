@@ -21,6 +21,7 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::proposal::{About, Proposal, Verdict};
+use super::queue::{Queue, Waiting};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
 use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
@@ -314,6 +315,8 @@ pub struct ChatView {
     /// The person's own command that runs now, if there is one. Never at
     /// the same time as a turn.
     pub running: Option<RunningView>,
+    /// What the person sent meanwhile, which waits for its turn.
+    pub queue: Queue,
     /// What answers the next message.
     pub answers: Answers,
     /// The providers the setup caps in tokens, and where each stands as
@@ -453,6 +456,30 @@ pub enum Event {
         /// When.
         at: Instant,
     },
+    /// The person wants a message back that waits, to change or drop it.
+    TakenBack {
+        /// The message.
+        id: EntryId,
+    },
+    /// The person sends the next message that waits, although the answer
+    /// before it failed.
+    NextSent {
+        /// When.
+        at: Instant,
+    },
+    /// Another model is about to take over: what waits stays until then.
+    Paused,
+    /// The chat is about to move to another engine: what waits stays, and
+    /// nothing that was sent before this is missing from it.
+    HandedOver,
+    /// What waits may go again, once nothing runs.
+    Resumed {
+        /// When.
+        at: Instant,
+    },
+    /// The model that was to answer what waits does not take over. What
+    /// waits stays until the person sends it.
+    Held,
     /// The person asked for another try at the last question.
     RetryRequested {
         /// The row for the question, should it be asked once more as a
@@ -989,6 +1016,8 @@ pub struct ChatState {
     /// The command that runs. One thing runs at a time, so never while a
     /// turn does.
     running: Option<Running>,
+    /// What the person sent while something ran.
+    queue: Queue,
     /// The tools the person answered "always" for. It lasts as long as this
     /// state does: until the app closes, or its session is started again.
     always: BTreeSet<Arc<str>>,
@@ -1083,6 +1112,14 @@ impl ChatState {
         self
     }
 
+    /// The same conversation, with these messages waiting. They go once
+    /// they are let go, with [`Event::Resumed`].
+    #[must_use]
+    pub fn queueing(mut self, queue: Queue) -> Self {
+        self.queue = queue;
+        self
+    }
+
     /// The same conversation, in which the person is asked about every
     /// call of these tools.
     #[must_use]
@@ -1123,6 +1160,34 @@ impl ChatState {
                 text,
                 at,
             } => self.submitted(question, answer, &text, at),
+            Event::TakenBack { id } => {
+                self.queue.take_back(&id);
+                Vec::new()
+            }
+            Event::NextSent { at } => {
+                if self.is_busy() {
+                    return Vec::new();
+                }
+                let next = self.queue.send_next();
+                self.go(next, at)
+            }
+            Event::Paused => {
+                self.queue.pause();
+                Vec::new()
+            }
+            Event::HandedOver => {
+                self.queue.hand_over();
+                Vec::new()
+            }
+            Event::Resumed { at } => {
+                self.queue.resume();
+                self.go_on(at)
+            }
+            Event::Held => {
+                self.queue.resume();
+                self.queue.hold();
+                Vec::new()
+            }
             Event::RetryRequested {
                 question,
                 answer,
@@ -1146,7 +1211,9 @@ impl ChatState {
                     return Vec::new();
                 };
                 self.settle(running.ended(ending, left_out, at));
-                vec![Effect::StopClock]
+                let mut effects = vec![Effect::StopClock];
+                effects.extend(self.go_on(at));
+                effects
             }
             Event::RoundStarted => {
                 self.round_started();
@@ -1265,6 +1332,7 @@ impl ChatState {
                 elapsed: live.now.saturating_duration_since(live.started),
             }),
             running: self.running.as_ref().map(Running::view),
+            queue: self.queue.clone(),
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
             spend: self.spend,
@@ -1280,19 +1348,48 @@ impl ChatState {
         at: Instant,
     ) -> Vec<Effect> {
         let text = text.trim();
-        // One thing at a time, and never an empty question or command. The
-        // window also disables its send button, but the decision is made
-        // here.
-        if self.is_busy() || text.is_empty() {
+        // Never an empty question or command. The window does not send
+        // one either, but the decision is made here.
+        if text.is_empty() || command_in(text) == Some("") {
             return Vec::new();
         }
-        // This is the one place a command is looked for: what the person
-        // just wrote. Nothing that is read back from a chat ever gets here.
+        // One thing at a time: what is sent meanwhile waits its turn. So
+        // does what is sent while another model is about to take over.
+        if self.is_busy() || self.queue.is_paused() {
+            self.queue.push(Waiting {
+                id: question,
+                text: Arc::from(text),
+            });
+            return Vec::new();
+        }
+        self.send(question, answer, text, at)
+    }
+
+    /// Sends what the person wrote.
+    ///
+    /// This is the one place a command is looked for: what the person
+    /// wrote just now, or while something else ran. Nothing that is read
+    /// back from a chat gets here by itself.
+    fn send(&mut self, question: EntryId, answer: EntryId, text: &str, at: Instant) -> Vec<Effect> {
         match command_in(text) {
-            Some("") => Vec::new(),
             Some(command) => self.run(question, command, at),
             None => self.ask(question, answer, text, at),
         }
+    }
+
+    /// Sends the next message that waits, if nothing runs and it may go.
+    fn go_on(&mut self, at: Instant) -> Vec<Effect> {
+        if self.is_busy() {
+            return Vec::new();
+        }
+        let next = self.queue.pop();
+        self.go(next, at)
+    }
+
+    fn go(&mut self, next: Option<Waiting>, at: Instant) -> Vec<Effect> {
+        next.map_or_else(Vec::new, |next| {
+            self.send(next.id, EntryId::new(), &next.text, at)
+        })
     }
 
     /// Whether something runs that has to end before the next thing starts.
@@ -1722,6 +1819,7 @@ impl ChatState {
             return Vec::new();
         };
         let elapsed = at.saturating_duration_since(live.started);
+        let failed = matches!(outcome, Outcome::Failed { .. });
         let outcome = self.once(outcome);
         // Whatever still waits for an answer will never get one.
         let mut effects = live.withdraw_questions();
@@ -1735,6 +1833,8 @@ impl ChatState {
             model: live.model,
         };
         self.settle(arrived.ended(outcome));
+        self.queue.answered(failed);
+        effects.extend(self.go_on(at));
         effects
     }
 
@@ -1771,6 +1871,7 @@ impl ChatState {
             settled: Arc::default(),
             live: Some(live.clone()),
             running: None,
+            queue: Queue::default(),
             always: BTreeSet::new(),
             each_time: Arc::clone(&self.each_time),
             answers: self.answers.clone(),
@@ -1954,15 +2055,144 @@ mod tests {
         let at = Instant::now();
         let (answer, _) = submit(&mut state, "one", at);
         assert_eq!(submit(&mut state, "!ls", at).1, []);
+        assert_eq!(submit(&mut state, "two", at).1, []);
         finish(&mut state, &answer, answered("first"));
 
-        submit(&mut state, "!ls", at);
-        assert_eq!(submit(&mut state, "two", at).1, []);
-        assert_eq!(submit(&mut state, "!pwd", at).1, []);
+        // The command that waited runs now, and the question behind it
+        // goes on waiting.
+        assert!(state.view().running.is_some());
         assert_eq!(state.view().retry(), None);
         assert_eq!(retry(&mut state, at).1, []);
+        assert_eq!(waiting(&state), ["two"]);
+        let effects = command_ended(&mut state, shell::Ending::Exited(Some(0)), at);
+        assert_eq!(effects.first(), Some(&Effect::StopClock));
+        assert!(matches!(effects.get(1), Some(Effect::StartTurn { text, .. }) if text == "two"));
+        assert_eq!(waiting(&state), Vec::<String>::new());
+    }
+
+    fn waiting(state: &ChatState) -> Vec<String> {
+        let queue = state.view().queue;
+        queue
+            .waiting()
+            .iter()
+            .map(|message| message.text.to_string())
+            .collect()
+    }
+
+    fn live(state: &ChatState) -> EntryId {
+        state.view().live.expect("a turn runs").id
+    }
+
+    fn failed() -> Outcome {
+        Outcome::Failed {
+            reason: "refused".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_failed_answer_holds_what_waits_until_one_works() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        submit(&mut state, "two", at);
+        submit(&mut state, "three", at);
+        finish(&mut state, &answer, failed());
+
+        assert!(state.view().live.is_none());
+        assert!(state.view().queue.is_held());
+        assert_eq!(waiting(&state), ["two", "three"]);
+
+        // Something new goes at once, before what waits.
+        submit(&mut state, "!ls", at);
         command_ended(&mut state, shell::Ending::Exited(Some(0)), at);
-        assert_eq!(submit(&mut state, "two", at).1.len(), 2);
+        assert_eq!(waiting(&state), ["two", "three"]);
+        let (answer, _) = submit(&mut state, "instead", at);
+        assert_eq!(live(&state), answer);
+        finish(&mut state, &answer, answered("yes"));
+
+        // That one worked, so the next goes.
+        assert_eq!(waiting(&state), ["three"]);
+        assert!(state.view().live.is_some());
+    }
+
+    #[test]
+    fn the_person_sends_the_next_one_that_was_held() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        submit(&mut state, "two", at);
+        submit(&mut state, "three", at);
+        // Not while something runs.
+        assert_eq!(state.apply(Event::NextSent { at }), []);
+        finish(&mut state, &answer, failed());
+
+        let effects = state.apply(Event::NextSent { at });
+        assert!(matches!(effects.first(), Some(Effect::StartTurn { text, .. }) if text == "two"));
+        let answer = live(&state);
+        finish(&mut state, &answer, answered("yes"));
+        assert_eq!(waiting(&state), Vec::<String>::new());
+        assert!(state.view().live.is_some());
+    }
+
+    #[test]
+    fn stopping_an_answer_sends_the_next_message() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        submit(&mut state, "two", at);
+        state.apply(Event::StopRequested);
+        finish(&mut state, &answer, Outcome::Stopped);
+
+        assert!(state.view().live.is_some());
+        assert_eq!(waiting(&state), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_waits_goes_to_the_model_that_takes_over() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        submit(&mut state, "two", at);
+        state.apply(Event::Paused);
+        finish(&mut state, &answer, answered("yes"));
+        assert!(state.view().live.is_none());
+
+        // What is sent before the other model is there waits behind it.
+        submit(&mut state, "three", at);
+        state.apply(Event::HandedOver);
+        let view = state.view();
+        assert!(view.queue.is_handed_over());
+        assert_eq!(waiting(&state), ["two", "three"]);
+
+        let mut next = ChatState::new().queueing(view.queue.carried());
+        assert_eq!(next.apply(Event::NextSent { at }), []);
+        let effects = next.apply(Event::Resumed { at });
+        assert!(matches!(effects.first(), Some(Effect::StartTurn { text, .. }) if text == "two"));
+        assert_eq!(waiting(&next), ["three"]);
+    }
+
+    #[test]
+    fn a_model_that_does_not_take_over_leaves_the_sending_to_the_person() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        submit(&mut state, "two", at);
+        state.apply(Event::Paused);
+        finish(&mut state, &answer, answered("yes"));
+        state.apply(Event::Held);
+
+        assert_eq!(state.apply(Event::Resumed { at }), []);
+        assert_eq!(state.apply(Event::NextSent { at }).len(), 2);
+    }
+
+    #[test]
+    fn nothing_empty_waits() {
+        let mut state = ChatState::new();
+        submit(&mut state, "one", Instant::now());
+        submit(&mut state, "  ", Instant::now());
+        submit(&mut state, "!  ", Instant::now());
+
+        assert!(state.view().queue.is_empty());
     }
 
     #[test]
@@ -2165,6 +2395,20 @@ mod tests {
         let view = state.view();
         assert_eq!(view.settled.len(), 1);
         assert_eq!(view.live.expect("first turn still running").id, first);
+        assert_eq!(waiting(&state), ["two"]);
+    }
+
+    #[test]
+    fn a_message_that_waits_can_be_taken_back() {
+        let mut state = ChatState::new();
+        submit(&mut state, "one", Instant::now());
+        submit(&mut state, "two", Instant::now());
+        let two = state.view().queue.waiting()[0].clone();
+        state.apply(Event::TakenBack { id: two.id.clone() });
+
+        let queue = state.view().queue;
+        assert!(queue.is_empty());
+        assert_eq!(queue.taken(), Some(&two));
     }
 
     #[test]
