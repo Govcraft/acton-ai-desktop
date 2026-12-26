@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
+use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
 use acton_ai::conversation::Conversation;
 use acton_ai::launch::LaunchEvent;
 use acton_ai::messages::Message;
@@ -24,6 +25,7 @@ use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::caps::{Books, Counted};
 use crate::chat::gate::Gate;
+use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
@@ -54,6 +56,47 @@ fn system_prompt(tools: &ToolSetup) -> String {
     }
 }
 
+/// What the model is told about a setting that only the person can change:
+/// where in the window they do it. The engine has said before this that
+/// nothing changed and that the person was not asked.
+///
+/// `key` is the setting's place in a setup file, and empty for a name the
+/// engine does not know.
+fn where_to_change(key: &[&str]) -> String {
+    let place = match key {
+        // Which model answers, and how much it reasons, is picked where
+        // the next message is written.
+        ["default_provider"] | ["providers", _, "model" | "reasoning_effort"] => {
+            "They pick the model and its effort under the message box."
+        }
+        _ => {
+            "The Settings page, at the foot of the sidebar, lists every setting and says how each \
+             one is changed."
+        }
+    };
+    format!("Tell them where it is done. {place}")
+}
+
+/// Starts the tool a model looks up its settings with and proposes changes
+/// to them.
+///
+/// The provider is left out of what it may propose: which one answers
+/// decides where the chat is sent, and the window asks about that itself.
+async fn settings_tool(ai: &ActonAI, asker: &SupervisedChild) -> Option<StartedSettingsTool> {
+    let asker = asker.current()?;
+    Some(
+        SettingsTool::for_runtime(ai)
+            .asker(asker)
+            .may_propose([Proposable::Effort, Proposable::Temperature])
+            .for_the_person(|unasked: &Unasked| {
+                let key: Vec<&str> = unasked.key.iter().flatten().map(String::as_str).collect();
+                where_to_change(&key)
+            })
+            .start()
+            .await,
+    )
+}
+
 /// The root of the app's own actors. It starts each conversation's session
 /// and starts it again if it ever ends by accident.
 #[acton_actor]
@@ -77,6 +120,8 @@ pub struct Engine {
     session: SupervisedChild,
     /// The settings actor, across its restarts.
     listing: SupervisedChild,
+    /// The tool the model looks up its settings with, where it has tools.
+    settings_tool: Option<StartedSettingsTool>,
     /// The root of the app's own actors, which stops before the engine.
     workspace: ActorHandle,
     /// What every call that can change something has to pass, when the
@@ -551,15 +596,52 @@ impl Engine {
             prompt: Arc::from(prompt.as_str()),
             sign_in,
         });
+
+        let mut runtime = ai.runtime().clone();
+        let workspace = runtime
+            .new_supervisor_with_name::<Workspace>(
+                "workspace".to_string(),
+                SupervisionStrategy::OneForOne,
+            )
+            .start()
+            .await;
+        // The one the engine puts a model's proposals to. It is there
+        // before the conversation, whose tool sends to it, and is told of
+        // the session when there is one.
+        let config = ActorConfig::for_supervised_child(
+            "asker",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("the asker could not be named")?
+        // The engine holds the address of this one incarnation, so a
+        // second would never be sent anything.
+        .with_restart_policy(RestartPolicy::Temporary);
+        let asker = workspace
+            .supervise_with::<Asker, _>(&runtime, config, proposal::configure_asker)
+            .await
+            .context("the asker did not start")?;
+        let settings_tool = match &tools {
+            ToolSetup::In { .. } => settings_tool(&ai, &asker).await,
+            ToolSetup::Off(_) => None,
+        };
+
         let conversation = ai
             .conversation()
             .system(prompt)
-            // The temperature a setup gives a provider is the provider's
-            // own from the start. Only a change made later is sent along.
-            .sampling(session::sampling(effort, None))
-            .restore(messages)
-            .build()
-            .await;
+            // Only a picked effort. The temperature is the provider's own,
+            // from the start and after every change.
+            .sampling(session::sampling(effort))
+            .restore(messages);
+        // A setup that lists the tools that may run is left as it is: the
+        // engine does not offer this one to the model unless it is listed.
+        let conversation = match &settings_tool {
+            Some(tool) => tool
+                .install(conversation)
+                .context("the model could not be given its settings")?,
+            None => conversation,
+        };
+        let conversation = conversation.build().await;
         let (bridge, inlet, publish) = bridge::open();
         let published = publish.clone();
 
@@ -591,6 +673,7 @@ impl Engine {
             spend,
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
+            proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -608,14 +691,6 @@ impl Engine {
             changes: start.changes,
         });
 
-        let mut runtime = ai.runtime().clone();
-        let workspace = runtime
-            .new_supervisor_with_name::<Workspace>(
-                "workspace".to_string(),
-                SupervisionStrategy::OneForOne,
-            )
-            .start()
-            .await;
         let config = ActorConfig::for_supervised_child(
             "session",
             (*workspace).clone(),
@@ -632,6 +707,14 @@ impl Engine {
         // From here on a call that can change something has someone to ask.
         if let Some(gate) = &gate {
             gate.staff(session.clone());
+        }
+        // And a proposal has someone to be put to.
+        if let Some(asker) = asker.current() {
+            asker
+                .send(proposal::Staffed {
+                    session: session.clone(),
+                })
+                .await;
         }
 
         // What the engine holds, for the window to list: asked of the
@@ -684,6 +767,7 @@ impl Engine {
                 intents,
                 session,
                 listing: listed,
+                settings_tool,
                 workspace: (*workspace).clone(),
                 gate,
                 changes,
@@ -837,6 +921,9 @@ impl Engine {
         // away gave it, and be saved as a failure.
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
+        }
+        if let Some(tool) = &self.settings_tool {
+            tool.stop().await;
         }
         let Some(keeper) = self.spent else {
             return self
@@ -1544,6 +1631,26 @@ async fn carry_intents(mut inlet: Inlet, session: SupervisedChild) {
 mod tests {
     use super::*;
     use crate::library::{self, Place, Unsaved};
+
+    #[test]
+    fn the_model_can_say_where_the_person_changes_a_setting() {
+        for picked in [
+            &["default_provider"][..],
+            &["providers", "local", "model"],
+            &["providers", "local", "reasoning_effort"],
+        ] {
+            assert!(
+                where_to_change(picked).contains("under the message box"),
+                "{picked:?}"
+            );
+        }
+        for listed in [&["cli", "approval"][..], &["sandbox", "enabled"], &[]] {
+            assert!(
+                where_to_change(listed).contains("Settings page"),
+                "{listed:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_same_folder_is_kept_as_the_same_text() -> std::io::Result<()> {

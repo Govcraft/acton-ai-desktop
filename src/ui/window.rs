@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -26,7 +27,7 @@ use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, 
 use crate::bridge::{Bridge, Intents};
 use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
-use crate::chat::{Answer, ApprovalId, ChatView, Intent};
+use crate::chat::{Answer, ApprovalId, ChatView, Intent, Verdict};
 use crate::engine::Shutdown;
 use crate::library::note::{self, Sent};
 use crate::library::{
@@ -1269,6 +1270,26 @@ impl ChatWindow {
         self.intents.send(Intent::Answer { approval, answer });
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// Sends the person's answer to the change of a setting the model
+    /// proposed. Like [`Self::answer`], only the card's own buttons get
+    /// here.
+    pub(super) fn judge(
+        &mut self,
+        proposal: ProposalId,
+        verdict: Verdict,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.intents.send(Intent::Judge { proposal, verdict });
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// How much the chat asks the model to reason.
+    pub(super) const fn effort(&self) -> Effort {
+        self.answers.effort
     }
 
     fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {

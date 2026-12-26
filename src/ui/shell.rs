@@ -153,9 +153,13 @@ impl Shell {
         self.remember(choice);
         let carried = shutdown.carried();
         self.carried = (!carried.is_empty()).then(|| carried.clone());
+        // The chat goes on with the effort it has. That is not always the
+        // one that is remembered for new chats: the person may have said
+        // yes to another that the model proposed.
+        let effort = chat.read(cx).effort();
         let opening = engine::reopen_carrying(
             shutdown,
-            self.start.source.clone(),
+            self.start.source.clone().reasoning(effort),
             self.start.folder.clone(),
             carried,
         );

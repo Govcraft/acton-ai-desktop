@@ -333,10 +333,6 @@ pub const fn pick_label(picked: Picked) -> &'static str {
     }
 }
 
-/// What the page says of a temperature that belongs to another model
-/// than the one that answers.
-pub const WHEN_IT_ANSWERS: &str = "Changed here in a chat that this model answers.";
-
 fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .typeset(Type::LABEL)
@@ -393,11 +389,10 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
 }
 
 /// What can be changed on the page, said at its top.
-pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: the \
-    temperature of the model that answers this chat, a cap the setup has, in tokens or in \
-    dollars, and whether you are asked before a change or every change is refused. The model \
-    and the effort are picked under the message box. The other settings are shown and cannot \
-    be changed here yet.";
+pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: a \
+    model's temperature, a cap the setup has, in tokens or in dollars, and whether you are asked \
+    before a change or every change is refused. The model and the effort are picked under the \
+    message box. The other settings are shown and cannot be changed here yet.";
 
 /// What the field for a cap says about lowering and raising it.
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
@@ -414,7 +409,8 @@ pub const fn raising(takes: &Takes) -> Option<&'static str> {
 }
 
 /// What the pane says while the model waits for the person's yes or no.
-pub const WAITS: &str = "The model asks whether a tool may run. Nothing goes on until you answer.";
+pub const WAITS: &str =
+    "The model asks you something in the chat. Nothing goes on until you answer.";
 
 /// The chat's question, above the pane wherever the pane is scrolled to.
 /// All of it leads back to the chat, where the question is answered.
@@ -677,7 +673,6 @@ fn offered(
     let key = &entry.key;
     match offer(entry, shown.answers, shown.tools) {
         Offer::Nothing => None,
-        Offer::WhenItAnswers => Some(note(WHEN_IT_ANSWERS, palette)),
         Offer::Pick(picked) => Some(
             h_flex().child(
                 Button::new(SharedString::from(format!("setting-pick-{key}")))

@@ -91,6 +91,18 @@ output_per_mtok = 15.0
 
 The app remembers the model and the effort for its next start.
 
+### When the model proposes a setting
+
+A model that has tools can look up its settings, which changes nothing and asks nothing. It can also propose another **effort** or another **temperature** for itself. The proposal is a box in the answer that shows the value now, the value proposed and, apart from the app's own words, the reason the model gave. The model's turn waits until you answer:
+
+- **Use in this chat** makes the change from your next message on. An effort becomes the chat's own pick, as if you had picked it in the list under the message box.
+- **Save to the app's file** is there for a temperature, when the engine was started from the app's own file. An effort is never saved from here.
+- **Leave it as it is** changes nothing. The same value is not proposed again until you have sent another message.
+
+Only a click answers. `Enter` in the message box never does, and the buttons take no click in the first moment, so that a box that appears under your pointer is not answered by accident. `Esc` or **Stop** takes the proposal away with the turn, and nothing is changed.
+
+The model can propose nothing else. For any other setting it is told where in the window you change it yourself. If your setup file lists the tools that may run (`[tool_policy] allow`), that list decides: the model has this tool only if the list names `acton_settings`.
+
 ### See and change the settings
 
 **Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
@@ -100,13 +112,13 @@ The app remembers the model and the effort for its next start.
 - A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Three kinds of setting can be changed on the page so far: the temperature of the model that answers the chat, a cap the setup has, in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
+Three kinds of setting can be changed on the page so far: a model's temperature, a cap the setup has, in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
 - **Use in this chat** keeps it until a new chat or another start of the engine, and writes nothing. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
 - A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
-- The temperature of another model is changed in a chat that this model answers.
+- The temperature of a model that does not answer now can be changed too. It counts once you pick that model.
 
 A cap in your setup file can be changed here too, in tokens or in dollars. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. The spend cap takes an amount in dollars above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
 

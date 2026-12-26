@@ -21,12 +21,14 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use acton_ai::approval::SETTINGS_TOOL;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
+use serde_json::Value;
 
 use super::format;
 use super::transcript::mark;
@@ -112,9 +114,35 @@ pub fn note(tool: &ToolCall) -> String {
             success,
             summary,
             output,
-        } => shown::brief(output.as_deref(), summary, *success, SUMMARY_MAX),
+        } => settings_note(tool, output.as_deref()).map_or_else(
+            || shown::brief(output.as_deref(), summary, *success, SUMMARY_MAX),
+            str::to_owned,
+        ),
     };
     allowed.map_or_else(|| came.clone(), |allowed| format!("{allowed} · {came}"))
+}
+
+/// What came of a proposal to change a setting, in the window's words.
+/// `None` for every other call, and for one that only read the settings.
+fn settings_note(tool: &ToolCall, output: Option<&Value>) -> Option<&'static str> {
+    let asked = &*tool.name == SETTINGS_TOOL && tool.arguments.get("propose").is_some();
+    let changed = output?.get("changed")?.as_bool()?;
+    asked.then_some(if changed { "changed" } else { "not changed" })
+}
+
+/// What a call was asked to do, for its line. A proposal to change a
+/// setting names the setting and the value.
+#[must_use]
+pub fn headline(tool: &ToolCall) -> String {
+    let proposed = (&*tool.name == SETTINGS_TOOL)
+        .then(|| tool.arguments.get("propose"))
+        .flatten()
+        .and_then(|proposed| {
+            let setting = proposed.get("setting")?.as_str()?;
+            let value = shown::headline(proposed.get("value")?);
+            Some(format!("{} to {value}", shown::name(setting)))
+        });
+    proposed.unwrap_or_else(|| shown::headline(&tool.arguments))
 }
 
 /// One part of an answer, in the order it is drawn.
@@ -187,12 +215,12 @@ fn standing_mark(standing: Standing, palette: Palette) -> AnyElement {
 ///
 /// It is a code block, so nothing in it is read as formatting, and it can
 /// be selected and copied.
-fn block(id: impl Into<SharedString>, text: &str) -> TextView {
+pub(super) fn block(id: impl Into<SharedString>, text: &str) -> TextView {
     TextView::markdown(id.into(), shown::fenced(text)).selectable(true)
 }
 
 /// A label in the window's own words, above a box.
-fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
+pub(super) fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .typeset(Type::LABEL)
         .text_color(palette.mute)
@@ -557,7 +585,7 @@ pub fn call(
                 .min_w_0()
                 .truncate()
                 .text_color(palette.mute)
-                .child(shown::headline(&tool.arguments)),
+                .child(headline(tool)),
         )
         .child(
             div()
@@ -666,6 +694,44 @@ mod tests {
             open: false,
             each_time: false,
         }
+    }
+
+    fn settings_call(arguments: Value) -> ToolCall {
+        ToolCall {
+            name: Arc::from(SETTINGS_TOOL),
+            arguments: Arc::new(arguments),
+            ..tool(0, Consent::NotAsked, Progress::Running)
+        }
+    }
+
+    #[test]
+    fn a_proposal_is_named_by_its_setting_and_its_value() {
+        let proposal = json!({ "propose": {
+            "setting": "temperature", "value": "0.4", "reason": "Say yes."
+        } });
+        assert_eq!(headline(&settings_call(proposal)), "temperature to 0.4");
+        // Another tool's call is not read as a proposal.
+        let other = ToolCall {
+            arguments: Arc::new(json!({ "propose": { "setting": "a", "value": "b" } })),
+            ..tool(0, Consent::NotAsked, Progress::Running)
+        };
+        assert_ne!(headline(&other), "a to b");
+    }
+
+    #[test]
+    fn only_a_proposal_is_noted_as_changed_or_not() {
+        let proposal = settings_call(json!({ "propose": { "setting": "effort" } }));
+        let note = |call: &ToolCall, output: Value| settings_note(call, Some(&output));
+
+        assert_eq!(note(&proposal, json!({ "changed": true })), Some("changed"));
+        assert_eq!(
+            note(&proposal, json!({ "changed": false })),
+            Some("not changed")
+        );
+        assert_eq!(note(&proposal, json!({})), None);
+        assert_eq!(settings_note(&proposal, None), None);
+        let read = settings_call(json!({}));
+        assert_eq!(note(&read, json!({ "changed": true })), None);
     }
 
     #[test]

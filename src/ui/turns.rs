@@ -4,6 +4,8 @@
 //! answer are one numbered turn. This grouping is a pure function of the
 //! published view, so the window holds no conversation state of its own.
 
+use acton_ai::types::ProposalId;
+
 use crate::chat::{ChatView, Ending, LiveView, Role, Row, Step, ToolCall};
 
 /// The answer half of a turn.
@@ -61,7 +63,8 @@ impl Turn {
             .map_or_else(idle_hint, |progress| format!("{progress} · Esc stops"))
     }
 
-    /// Whether this turn waits for the person's yes or no to a call. The
+    /// Whether this turn waits for the person's yes or no, to a call or to
+    /// a change of a setting. The
     /// work stands still until they answer.
     #[must_use]
     pub fn asks(&self) -> bool {
@@ -83,13 +86,19 @@ impl Turn {
     }
 
     /// What decides how tall the turn is drawn: how its answer stands, how
-    /// much text it has, and how each of its tool calls stands.
-    fn shape(&self) -> (u8, usize, Vec<u8>) {
+    /// much text it has, how each of its tool calls stands, and which
+    /// proposal is in front of the person.
+    fn shape(&self) -> (u8, usize, Vec<u8>, Option<&ProposalId>) {
         let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
         match &self.answer {
-            Answer::Missing => (0, 0, Vec::new()),
-            Answer::Live(live) => (1, live.text.len(), calls(&live.tools)),
-            Answer::Settled(row) => (2, row.text.len(), calls(&row.tools)),
+            Answer::Missing => (0, 0, Vec::new(), None),
+            Answer::Live(live) => (
+                1,
+                live.text.len(),
+                calls(&live.tools),
+                live.proposal.as_ref().map(|proposal| &proposal.id),
+            ),
+            Answer::Settled(row) => (2, row.text.len(), calls(&row.tools), None),
         }
     }
 }
@@ -205,6 +214,7 @@ mod tests {
                 id: EntryId::new(),
                 text: Arc::from(text),
                 tools: Arc::default(),
+                proposal: None,
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),
             }),
@@ -295,6 +305,45 @@ mod tests {
 
         assert_eq!(
             Change::between(&shown, &turns(&later)),
+            Change::Grew {
+                added: 0,
+                resized: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_proposal_that_comes_or_goes_resizes_its_turn() {
+        use crate::chat::{About, Proposal};
+        let shown = turns(&view(&[(Role::User, "one")], Some("first")));
+        let mut asking = view(&[(Role::User, "one")], Some("first"));
+        if let Some(live) = asking.live.as_mut() {
+            live.proposal = Some(Proposal {
+                id: ProposalId::new(),
+                about: About::Temperature,
+                provider: None,
+                now: Arc::from("0.7"),
+                to: Arc::from("0.2"),
+                reason: Arc::default(),
+                can_save: false,
+                open: false,
+            });
+        }
+        let asked = turns(&asking);
+        let resized = Change::Grew {
+            added: 0,
+            resized: Some(0),
+        };
+
+        assert_eq!(Change::between(&shown, &asked), resized);
+        assert_eq!(Change::between(&asked, &shown), resized);
+
+        // Its buttons begin to take an answer: nothing changes height.
+        if let Some(proposal) = asking.live.as_mut().and_then(|live| live.proposal.as_mut()) {
+            proposal.open = true;
+        }
+        assert_eq!(
+            Change::between(&asked, &turns(&asking)),
             Change::Grew {
                 added: 0,
                 resized: None
