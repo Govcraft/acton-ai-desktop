@@ -61,6 +61,12 @@ struct Standing;
 /// How long the store gets to open its file or to read a chat.
 const STORE_WAIT: Duration = Duration::from_secs(20);
 
+/// How long the store gets to list the chats for the clearing of lock
+/// files as the library starts. The saved chats wait for that clearing,
+/// so a store that is busy for longer keeps its lock files until the
+/// next start and holds nobody up.
+const TIDY_WAIT: Duration = Duration::from_secs(3);
+
 /// How long the store gets, when the app closes, to write what is still
 /// on its way to it. A change is one local transaction, so this is only
 /// reached when something else keeps the file busy.
@@ -514,7 +520,7 @@ async fn run(
 /// and not in a handler, and the files of the others that nobody holds
 /// are removed on the pool for work that blocks.
 async fn tidy(store: &ActorHandle, locks: &Locks) {
-    let kept = match store.ask_with_timeout(store::list(), STORE_WAIT).await {
+    let kept = match store.ask_with_timeout(store::list(), TIDY_WAIT).await {
         Ok(answer) => store::chats(&answer),
         Err(error) => {
             tracing::debug!(%error, "the store did not list the chats for tidying");
