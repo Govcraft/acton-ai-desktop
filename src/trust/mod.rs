@@ -24,6 +24,7 @@ pub mod shown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use acton_ai::approval::refusal;
 use acton_ai::cli::trust::{SANDBOX_BY_DEFAULT, default_sandbox, needs_approval};
 use acton_ai::config::{ActonAIConfig, ApprovalMode};
 use acton_ai::policy::ApprovalDecision;
@@ -135,14 +136,20 @@ pub enum Refusal {
 }
 
 /// What the model is told about a call that did not run.
+///
+/// A person's no is said in the engine's own words
+/// ([`acton_ai::approval::refusal::declined`]). The engine knows that
+/// sentence: it sends it to the model as it is, and it remembers the
+/// call for the rest of the turn, so a model that sends the very same
+/// call again is told no without the person being asked twice. The other
+/// two are the window's own. The engine's sentence for a run with nobody
+/// to ask says that the call will not run later in the run either, and
+/// here the person can change the rule on the settings page.
 #[must_use]
 pub fn refusal_text(tool: &str, why: Refusal) -> String {
     let tool = shown::name(tool);
     match why {
-        Refusal::Declined => format!(
-            "The person declined this `{tool}` call, so it did not run. Do not try it again \
-             unless they ask. Go on another way, or ask them what they want instead."
-        ),
+        Refusal::Declined => refusal::declined(&tool),
         Refusal::Unanswered => format!(
             "`{tool}` could not be approved, so it did not run. Do not try it again. Go on \
              without it, or say what you could not do."
@@ -633,12 +640,29 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_tells_the_model_not_to_try_again() {
+    fn a_refusal_names_the_tool_and_says_that_it_did_not_run() {
         for why in [Refusal::Declined, Refusal::Unanswered, Refusal::NotAllowed] {
             let text = refusal_text("bash", why);
-            assert!(text.contains("`bash`"));
-            assert!(text.contains("did not run"));
-            assert!(text.contains("Do not try it again"));
+            assert!(text.contains("`bash`"), "{text}");
+            assert!(text.contains("did not run"), "{text}");
+        }
+        for why in [Refusal::Unanswered, Refusal::NotAllowed] {
+            assert!(refusal_text("bash", why).contains("Do not try it again"));
+        }
+    }
+
+    #[test]
+    fn a_persons_no_is_the_one_refusal_the_engine_takes_for_a_persons_no() {
+        // The engine remembers a call for the rest of its turn only when
+        // the refusal is the one it knows as a person's no.
+        assert!(refusal::is_declined(&refusal_text(
+            "bash",
+            Refusal::Declined
+        )));
+        // Nobody said no to these two, and the rule that refused the
+        // second can change while the turn runs.
+        for why in [Refusal::Unanswered, Refusal::NotAllowed] {
+            assert!(!refusal::is_declined(&refusal_text("bash", why)));
         }
     }
 

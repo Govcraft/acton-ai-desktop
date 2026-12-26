@@ -545,6 +545,25 @@ impl Live {
             .find(|tool| tool.call.call.as_ref() == call && tool.call.is_running())
     }
 
+    /// Whether the running call `call` was never put to the person and
+    /// is, tool and arguments, a call they declined earlier in this turn.
+    fn declined_before(&self, call: &str) -> bool {
+        let Some(this) = self
+            .tools
+            .iter()
+            .rev()
+            .find(|tool| tool.call.call.as_ref() == call && tool.call.is_running())
+        else {
+            return false;
+        };
+        this.call.consent == Consent::NotAsked
+            && self.tools.iter().any(|other| {
+                other.call.consent == Consent::Declined
+                    && other.call.name == this.call.name
+                    && other.call.arguments == this.call.arguments
+            })
+    }
+
     /// The call a question is about.
     fn asking(&mut self, approval: &ApprovalId) -> Option<&mut LiveTool> {
         self.tools.iter_mut().find(|tool| {
@@ -1089,6 +1108,10 @@ impl ChatState {
         if live.engine.as_ref() != Some(turn) {
             return Vec::new();
         }
+        // The engine does not ask twice in one turn about a call the
+        // person declined: it refuses the same call itself. Their no is
+        // what refused it, and the call says so.
+        let declined = !success && live.declined_before(call);
         let Some(tool) = live.running(call) else {
             return Vec::new();
         };
@@ -1097,6 +1120,9 @@ impl ChatState {
             summary,
             output,
         };
+        if declined {
+            tool.call.consent = Consent::Declined;
+        }
         // A call that ended while its question was still up was settled
         // without the person. The question comes down.
         let Consent::Asking { approval, .. } = &tool.call.consent else {
@@ -2037,6 +2063,51 @@ mod tests {
             [decide(&approval, "bash", Ruling::Refuse(Refusal::Declined))]
         );
         assert_eq!(tools(&state)[0].consent, Consent::Declined);
+    }
+
+    #[test]
+    fn a_declined_call_sent_again_and_refused_unasked_is_declined_too() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let note = || serde_json::json!({ "path": "note.txt" });
+        started(&mut state, "call_1", "write_file", note());
+        let (approval, _) = ask(&mut state, "call_1", "write_file", note(), start);
+        answer(&mut state, &approval, Answer::No, start + LATER);
+        ended(&mut state, "call_1", false);
+
+        // The very same call again: the engine refuses it and asks nobody.
+        started(&mut state, "call_2", "write_file", note());
+        ended(&mut state, "call_2", false);
+        // The same tool with other arguments fails for a reason of its own.
+        started(
+            &mut state,
+            "call_3",
+            "write_file",
+            serde_json::json!({ "path": "other.txt" }),
+        );
+        ended(&mut state, "call_3", false);
+        // Another tool with the same arguments does too.
+        started(&mut state, "call_4", "edit_file", note());
+        ended(&mut state, "call_4", false);
+        // And the same call, had it run, was not declined.
+        started(&mut state, "call_5", "write_file", note());
+        ended(&mut state, "call_5", true);
+
+        let consents: Vec<Consent> = tools(&state)
+            .iter()
+            .map(|tool| tool.consent.clone())
+            .collect();
+        assert_eq!(
+            consents,
+            [
+                Consent::Declined,
+                Consent::Declined,
+                Consent::NotAsked,
+                Consent::NotAsked,
+                Consent::NotAsked,
+            ]
+        );
     }
 
     #[test]
