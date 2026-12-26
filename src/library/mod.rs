@@ -282,7 +282,16 @@ impl Shelf {
     pub async fn open(&self, listed: &Listed) -> Result<Reopened, NotOpened> {
         let hold = match self.locks.claim(&listed.id).await {
             Claim::Held(hold) => Some(Arc::new(hold)),
-            Claim::Open => return Err(NotOpened::Elsewhere),
+            Claim::Open => {
+                // The window that holds it may be deleting it, and lets
+                // go a moment after the store has. What is left of the
+                // chat says which: nothing was ever saved of a chat that
+                // is only open.
+                return Err(match self.said(&listed.conversation).await {
+                    Ok(said) if said.is_empty() => NotOpened::Gone,
+                    Ok(_) | Err(_) => NotOpened::Elsewhere,
+                });
+            }
             Claim::Unprotected(why) => {
                 tracing::warn!(%why, chat = %listed.id, "a chat could not be locked");
                 None
