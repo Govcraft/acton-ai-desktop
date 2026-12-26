@@ -29,6 +29,9 @@ pub(super) struct Shown<'a> {
     pub(super) menu: &'a Menu,
     /// The effort asked for from the next message on.
     pub(super) effort: Effort,
+    /// The model that takes over when the answer that is arriving has
+    /// finished, by its provider, if the person picked one meanwhile.
+    pub(super) queued: Option<&'a str>,
     /// Whether the person has yet to be told that the app uses their plan.
     pub(super) untold: bool,
     /// Why the last answer failed, if it did. A provider that refuses an
@@ -54,7 +57,7 @@ fn note(text: impl Into<SharedString>, palette: Palette) -> Div {
 
 /// What stands at the end of a model's line: that it answers, the button
 /// that picks it, or why it cannot be picked.
-fn action(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let said = |text: &'static str, color| {
         div()
             .flex_none()
@@ -65,7 +68,15 @@ fn action(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let Offer { provider, name, .. } = &line.offer;
     let tooltip = match &line.standing {
         Standing::Answering => return said("answers", palette.ok),
-        Standing::Blocked(why @ Blocked::Busy) => return said(format::blocked(why), palette.mute),
+        // A model that needs a new engine can be picked while an answer is
+        // arriving: the window keeps the pick until the answer has finished.
+        Standing::Blocked(why @ Blocked::Busy) if queued == Some(provider.as_str()) => {
+            return said(format::blocked(why), palette.ok);
+        }
+        Standing::Blocked(Blocked::Busy) => {
+            "Answers after the answer that is arriving. The chat stays, and the engine starts \
+             again with this model."
+        }
         Standing::Blocked(why) => return said(format::blocked(why), palette.warn),
         Standing::Ready => "Answers from your next message. The chat stays.",
         Standing::Restart => {
@@ -85,7 +96,7 @@ fn action(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     )
 }
 
-fn line(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+fn line(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let answers = line.standing == Standing::Answering;
     h_flex()
         .min_w_0()
@@ -111,7 +122,7 @@ fn line(line: &Line, palette: Palette, cx: &Context<ChatWindow>) -> Div {
                         .child(format::offer_note(&line.offer)),
                 ),
         )
-        .child(action(line, palette, cx))
+        .child(action(line, queued, palette, cx))
 }
 
 /// The part of the list about the person's ChatGPT plan: its models when
@@ -137,7 +148,7 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
             .gap(space::S2)
             .child(label("YOUR CHATGPT PLAN", palette))
             .children(told.map(|told| note(told, palette)))
-            .children(listed.map(|each| line(each, palette, cx)))
+            .children(listed.map(|each| line(each, shown.queued, palette, cx)))
             .children(format::plan_note(&menu.plan).map(|said| note(said, palette)))
             .children(capped.map(|file| {
                 div()
@@ -148,8 +159,9 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
     )
 }
 
-fn level(effort: Effort, chosen: Effort, cx: &Context<ChatWindow>) -> Button {
-    let named = format::effort(effort);
+fn level(effort: Effort, chosen: Effort, own: Effort, cx: &Context<ChatWindow>) -> Button {
+    // No pick leaves the effort to the setup file, if it sets one.
+    let named = effort.map_or_else(|| format::own_effort(own), |_| format::effort(effort));
     let id = effort.map_or_else(|| "own".to_owned(), |effort| effort.to_string());
     let button = Button::new(SharedString::from(format!("effort-{id}")))
         .label(named.clone())
@@ -166,6 +178,7 @@ fn level(effort: Effort, chosen: Effort, cx: &Context<ChatWindow>) -> Button {
 fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let levels = std::iter::once(None).chain(EFFORTS.into_iter().map(Some));
     let answering = shown.menu.answering().map(|line| &line.offer);
+    let own = answering.and_then(|offer| offer.own_effort);
     v_flex()
         .gap(space::S3)
         .child(label("REASONING EFFORT", palette))
@@ -173,7 +186,7 @@ fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div
             h_flex()
                 .flex_wrap()
                 .gap(space::S3)
-                .children(levels.map(|effort| level(effort, shown.effort, cx))),
+                .children(levels.map(|effort| level(effort, shown.effort, own, cx))),
         )
         .child(note(format::effort_note(answering), palette))
         .children(shown.failed.map(|why| {
@@ -220,7 +233,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
                         ),
                 )
-                .children(own.map(|each| line(each, palette, cx))),
+                .children(own.map(|each| line(each, shown.queued, palette, cx))),
         )
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx))

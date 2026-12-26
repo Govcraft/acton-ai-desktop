@@ -196,6 +196,8 @@ fn receipt_line(row: &Row) -> Option<String> {
         (Ending::Complete, Some(receipt)) => Some(
             format::tool_count(&row.tools)
                 .into_iter()
+                // A chat can move between models, so each turn names its own.
+                .chain((!receipt.model.is_empty()).then(|| receipt.model.to_string()))
                 .chain([
                     format::receipt(receipt),
                     format!("turn `{}`", format::id_tail(&receipt.turn)),
@@ -303,12 +305,13 @@ mod tests {
                 cached_tokens: 0,
                 output_tokens: 1_932,
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+                model: Arc::from("qwen3:8b"),
             }),
         );
 
         assert_eq!(
             receipt_line(&row).as_deref(),
-            Some("38s · 14,210 in, 1,932 out · turn `…4sn02q`")
+            Some("qwen3:8b · 38s · 14,210 in, 1,932 out · turn `…4sn02q`")
         );
     }
 
@@ -338,6 +341,7 @@ mod tests {
                     cached_tokens: 0,
                     output_tokens: 1_932,
                     turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+                    model: Arc::default(),
                 }),
             )
         };

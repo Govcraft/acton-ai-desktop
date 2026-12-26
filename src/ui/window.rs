@@ -90,6 +90,10 @@ pub struct ChatWindow {
     account_intents: Option<AccountIntents>,
     /// Whether the list of models is open.
     listing: bool,
+    /// The model the person picked while an answer was arriving and the
+    /// engine could not take it yet, by its provider. It takes over when
+    /// the answer has finished.
+    queued: Option<String>,
     /// The tools the model has.
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
@@ -200,6 +204,7 @@ impl ChatWindow {
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
+            queued: None,
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
@@ -309,7 +314,12 @@ impl ChatWindow {
                 account.send(AccountIntent::Told);
             }
         };
+        // A newer pick takes the place of one that was waiting.
+        self.queued = None;
         match line.standing {
+            Standing::Blocked(models::Blocked::Busy) => {
+                self.queued = Some(line.offer.provider.clone());
+            }
             Standing::Answering | Standing::Blocked(_) => {}
             Standing::Ready => {
                 told();
@@ -393,6 +403,7 @@ impl ChatWindow {
         let shown = Shown {
             menu: &menu,
             effort: self.answers.effort,
+            queued: self.queued.as_deref(),
             untold: self
                 .signed
                 .as_ref()
@@ -431,6 +442,13 @@ impl ChatWindow {
         let change = turns::Change::between(&self.turns, &turns);
         self.turns = turns;
         self.answers = view.answers.clone();
+        // The answer has finished: the model picked meanwhile takes over.
+        if !self.is_working()
+            && let Some(provider) = self.queued.take()
+            && let Some(line) = self.menu().line(&provider)
+        {
+            self.hand_to(line, cx);
+        }
         self.scroller.update(cx, |scroller, cx| match change {
             turns::Change::Replaced { count } => scroller.reset(count, cx),
             turns::Change::Grew { added, resized } => {
@@ -790,6 +808,7 @@ impl ChatWindow {
         let next = format::answers_next(
             answering.map_or(&*self.answers.model, |offer| offer.name.as_str()),
             self.answers.effort,
+            answering.and_then(|offer| offer.own_effort),
             answering.is_none_or(|offer| !offer.efforts.is_empty()),
         );
         let place = answering.map(|offer| format::whereabouts(&offer.place));
