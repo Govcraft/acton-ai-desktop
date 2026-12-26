@@ -18,19 +18,18 @@ use std::time::{Duration, Instant};
 
 use acton_ai::conversation::Conversation;
 use acton_ai::llm::SamplingParams;
-use acton_ai::memory::COMPACTION_NOTICE;
-use acton_ai::messages::{
-    LLMStreamStart, LLMStreamToolResult, Message, MessageRole, TurnLifecycle,
-};
+use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
-use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Role, Row, Ruling};
+use super::noted::restored_row;
+use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
 pub use super::turn::Saving;
-use super::turn::{self, Asked, TurnFinished, TurnToken};
+use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
 use crate::account::Effort;
+use crate::library::note::{AnsweredBy, Sent};
 use crate::trust;
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -92,6 +91,9 @@ pub struct Start {
     /// Where each turn is saved when it ends. `None` for a session that
     /// is not saved.
     pub saving: Option<Saving>,
+    /// Where each provider's turns are sent, by the provider's name, for
+    /// what is kept with a saved turn.
+    pub places: Arc<BTreeMap<String, Sent>>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -142,6 +144,12 @@ pub struct Session {
     providers: Arc<BTreeMap<String, String>>,
     /// Where each turn is saved when it ends.
     saving: Option<Saving>,
+    /// Where each provider's turns are sent.
+    places: Arc<BTreeMap<String, Sent>>,
+    /// The turn the session was last asked about by the task that saves
+    /// it, and when. That is when the turn ended: what is saved of it and
+    /// what the window shows then say the same time.
+    ended: Option<(EntryId, Instant)>,
 }
 
 impl Default for Session {
@@ -155,6 +163,8 @@ impl Default for Session {
             waiting: HashMap::new(),
             providers: Arc::default(),
             saving: None,
+            places: Arc::default(),
+            ended: None,
         }
     }
 }
@@ -192,6 +202,7 @@ pub fn configure(
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
     session.model.saving.clone_from(&start.saving);
+    session.model.places = Arc::clone(&start.places);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -269,7 +280,14 @@ pub fn configure(
         })
         .mutate_on::<TurnFinished>(|actor, ctx| {
             let TurnFinished { answer, outcome } = ctx.message().clone();
-            let at = now(actor);
+            // A turn that was saved ended when the task that saved it
+            // asked what it leaves, not when the saving was done.
+            let at = actor
+                .model
+                .ended
+                .take()
+                .filter(|(ended, _)| *ended == answer)
+                .map_or_else(|| now(actor), |(_, at)| at);
             Reply::pending(deliver(advance(
                 actor,
                 Event::Finished {
@@ -278,6 +296,21 @@ pub fn configure(
                     at,
                 },
             )))
+        })
+        // What the turn in flight leaves on screen, ending now, for the
+        // task that saves it. Everything that arrived before the question
+        // has had its turn. The conversation is not changed: the turn
+        // ends when the task says so, after the saving. Only the time is
+        // kept, so that the end is shown with the time that was saved.
+        .mutate_on::<Ends>(|actor, ctx| {
+            let Ends { answer, outcome } = ctx.message().clone();
+            let at = now(actor);
+            let finishing = actor.model.state.ending_in(&answer, outcome, at);
+            if finishing.is_some() {
+                actor.model.ended = Some((answer, at));
+            }
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(Ended { finishing }).await })
         })
         .mutate_on_sync::<LLMStreamStart>(|actor, _| note(actor, Event::RoundStarted))
         .mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
@@ -317,32 +350,6 @@ pub fn configure(
         }
         Reply::ready()
     });
-}
-
-/// The row a message of the engine's history shows as, if it shows at all.
-/// System and tool messages are the engine's own business, and so is a
-/// summary the engine wrote of older messages: it is a note to the model,
-/// worded as one, and nothing the person said.
-fn restored_row(message: &Message) -> Option<Row> {
-    let role = match message.role {
-        MessageRole::User => Role::User,
-        MessageRole::Assistant => Role::Assistant,
-        MessageRole::System | MessageRole::Tool => return None,
-    };
-    let text = message.text();
-    let summary = role == Role::User && text.starts_with(COMPACTION_NOTICE);
-    (!summary && !text.trim().is_empty()).then(|| Row::complete(role, &text))
-}
-
-/// The rows a saved chat is drawn as when it is opened again: what was
-/// said in it, as questions and answers.
-///
-/// A question with no answer on record gets a row that says so. What a
-/// turn's tools did and what it took are not in the messages, so a chat
-/// that is opened again shows neither.
-#[must_use]
-pub fn drawn(said: &[Message]) -> Arc<[Row]> {
-    ChatState::restored(said.iter().filter_map(restored_row)).rows()
 }
 
 fn now(actor: &ManagedActor<Started, Session>) -> Instant {
@@ -454,10 +461,25 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             actor.model.stop = Some(stop);
             let session = actor.handle().clone();
             let runtime = actor.runtime().clone();
+            // What answers this turn is what answers now: a pick that
+            // comes while it runs is for the next one.
+            let answers = actor.model.state.answers();
+            let by = AnsweredBy {
+                provider: answers.provider.to_string(),
+                model: answers.model.to_string(),
+                place: actor
+                    .model
+                    .places
+                    .get(&*answers.provider)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
             let asked = Asked {
                 answer,
                 question: text,
                 stop: stopped,
+                by,
+                shown: actor.model.feed.subscribe(),
             };
             // Tracked, so stopping the session waits for the turn to let
             // go, and for what it left to be handed to the saved chats.
@@ -482,51 +504,4 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use acton_ai::memory::summary_message;
-
-    use super::*;
-    use crate::chat::Ending;
-
-    #[test]
-    fn a_saved_chat_is_drawn_as_what_was_said_in_it() {
-        let said = [
-            Message::system("Be brief."),
-            Message::user("one"),
-            Message::assistant("First."),
-            // What the engine wrote for the model when the chat grew long.
-            summary_message("They asked for one."),
-            Message::user("two"),
-            // Stopped before an answer came.
-            Message::user("three"),
-            Message::assistant("Third."),
-        ];
-
-        let rows = drawn(&said);
-        let shown: Vec<(Role, &str)> = rows.iter().map(|row| (row.role, &*row.text)).collect();
-        assert_eq!(
-            shown,
-            [
-                (Role::User, "one"),
-                (Role::Assistant, "First."),
-                (Role::User, "two"),
-                (Role::Assistant, ""),
-                (Role::User, "three"),
-                (Role::Assistant, "Third."),
-            ]
-        );
-        assert_eq!(rows[3].ending, Ending::Unanswered);
-        // What a turn took is not in the messages.
-        assert!(rows.iter().all(|row| row.receipt.is_none()));
-    }
-
-    #[test]
-    fn a_question_that_only_quotes_the_engines_notice_is_still_shown() {
-        let quoted = format!("what does \"{COMPACTION_NOTICE}\" mean?");
-        let rows = drawn(&[Message::user(&quoted)]);
-        assert_eq!(&*rows[0].text, quoted);
-    }
 }

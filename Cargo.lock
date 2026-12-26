@@ -248,6 +248,7 @@ dependencies = [
  "gpui-kit",
  "landlock",
  "mti",
+ "serde",
  "serde_json",
  "similar 3.3.0",
  "tempfile",

@@ -348,6 +348,13 @@ impl Engine {
             Model::Signed(signed) => Some(signed.service.clone()),
             Model::Configured(_) | Model::Scripted(_) => None,
         };
+        // The models of the setup, for saying where each provider's turns
+        // are sent.
+        let offers = match &model {
+            Model::Scripted(_) => vec![models::scripted()],
+            Model::Configured(config) => models::of_setup(config),
+            Model::Signed(signed) => models::of_setup(&signed.config),
+        };
         let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
         let (builder, gate) = with_tools(builder, &tools);
         let ai = builder.launch().await.context("the engine did not start")?;
@@ -391,6 +398,7 @@ impl Engine {
             providers: Arc::new(providers),
             carried,
             saving,
+            places: Arc::new(models::places(offers, &ai.providers())),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and

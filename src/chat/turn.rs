@@ -8,8 +8,16 @@
 //! here too, before the session hears that the turn ended. The session
 //! starts the next turn only after that, so each turn finds the history
 //! settled and knows which part of it is its own.
+//!
+//! With it goes what the window showed of the turn besides: its calls,
+//! how it ended, what it took and where it was answered. The session owns
+//! that, so the task asks it what the turn leaves on screen, and the
+//! session answers with the row it will settle. A session that is closing
+//! takes no more questions. Then the last view it published is what there
+//! is, and the row is made from that.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::conversation::{Conversation, StreamToken};
@@ -18,10 +26,17 @@ use acton_ai::messages::{Message, MessageRole, Usage};
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
-use runtime::sync::oneshot;
+use runtime::sync::{oneshot, watch};
 
-use super::state::{EntryId, Outcome};
-use crate::library::OpenChat;
+use super::noted;
+use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
+use crate::library::note::AnsweredBy;
+use crate::library::{Noted, OpenChat};
+
+/// How long the session and the broker each get to answer the task that
+/// saves a turn. Neither waits for anything, so this is only ever used up
+/// by one that has gone.
+const WAIT: Duration = Duration::from_secs(2);
 
 /// Where each turn of a session is saved when it ends.
 #[derive(Clone, Debug)]
@@ -94,6 +109,28 @@ pub struct TurnToken {
     pub text: String,
 }
 
+/// What would the turn that fills `answer` leave on screen, ending in
+/// `outcome`? Asked by the task that saves the turn.
+#[acton_message]
+pub struct Ends {
+    /// The answer row the turn is filling.
+    pub answer: EntryId,
+    /// How it ended.
+    pub outcome: Outcome,
+}
+
+/// The session's answer to [`Ends`].
+#[acton_message]
+pub struct Ended {
+    /// The row, and the engine's name for the turn. `None` when no turn
+    /// is filling that row.
+    pub finishing: Option<Finishing>,
+}
+
+impl Request for Ends {
+    type Response = Ended;
+}
+
 /// A turn ended.
 #[acton_message]
 pub struct TurnFinished {
@@ -150,6 +187,10 @@ const fn sent(usage: &Usage) -> u64 {
 
 /// How a turn ended, and the summaries the engine made of older messages
 /// during it. Only a turn that answered keeps its summaries.
+///
+/// A turn the engine let go of because it was cancelled, or because the
+/// app is closing, did not fail: by the engine's own account nothing
+/// went wrong. It was stopped, and is shown and saved as that.
 fn outcome_of(
     result: Result<CollectedResponse, acton_ai::error::ActonAIError>,
 ) -> (Outcome, Vec<CompactionRecord>) {
@@ -164,6 +205,9 @@ fn outcome_of(
             },
             response.compactions,
         ),
+        Err(error) if error.is_runtime_shutdown() || error.is_turn_cancelled() => {
+            (Outcome::Stopped, Vec::new())
+        }
         Err(error) => (
             Outcome::Failed {
                 reason: error.to_string(),
@@ -198,12 +242,78 @@ pub fn cut(
     Some((vec![asked.clone()], answered.to_vec()))
 }
 
-/// Hands the saved chats what a turn left in the history.
+/// What the window showed of a turn, as it is kept with the turn.
+///
+/// `answered` are the messages the turn left after its question, as the
+/// engine holds them. Every token in `tokens` is taken out of the note
+/// before anything in it is cut short: cut first, a token could end in the
+/// middle and nothing would know the half that is left.
+#[must_use]
+pub fn kept(
+    finishing: &Finishing,
+    by: AnsweredBy,
+    answered: &[Message],
+    tokens: &[String],
+) -> Noted {
+    let Finishing { row, engine_turn } = finishing;
+    Noted {
+        // A turn that answered names itself in its receipt too.
+        engine_turn: engine_turn
+            .clone()
+            .or_else(|| {
+                row.receipt
+                    .as_ref()
+                    .map(|receipt| Arc::clone(&receipt.turn))
+            })
+            .filter(|turn| !turn.is_empty()),
+        note: noted::of(row, Some(by), answered)
+            .cleaned(&|text| without(text, tokens))
+            .clipped(),
+    }
+}
+
+/// What the turn leaves on screen, from the session that owns it, or from
+/// the last view it published when it takes no more questions.
+async fn finishing(
+    runtime: &ActorRuntime,
+    session: &ActorHandle,
+    shown: &watch::Receiver<ChatView>,
+    ends: Ends,
+    model: &str,
+) -> Option<Finishing> {
+    // The engine tells of each call through the broker. Once the broker
+    // has answered, all it was told is in the session's mailbox, ahead of
+    // the question that follows.
+    if let Err(error) = runtime
+        .broker()
+        .ask_with_timeout(FlushBroadcasts, WAIT)
+        .await
+    {
+        tracing::debug!(%error, "the broker did not say that the turn's calls were handed on");
+    }
+    let Ends { answer, outcome } = ends.clone();
+    match session.ask_with_timeout(ends, WAIT).await {
+        Ok(Ended { finishing }) => finishing,
+        // The session is closing, which is also what stopped the turn.
+        Err(error) => {
+            tracing::debug!(%error, %answer, "the session did not say what the turn leaves");
+            let live = shown.borrow().live.clone()?;
+            (live.id == answer).then(|| Finishing {
+                row: cut_off(&live, outcome, Arc::from(model)),
+                engine_turn: None,
+            })
+        }
+    }
+}
+
+/// Hands the saved chats what a turn left in the history, and what the
+/// window showed of it.
 async fn report(
     conversation: &Conversation,
     saving: &Saving,
     before: usize,
     compactions: Vec<CompactionRecord>,
+    shown: Option<(Finishing, AnsweredBy)>,
 ) {
     // A turn that was stopped is still being put away by the conversation.
     // This is behind that in its line, so the history read next says what
@@ -231,6 +341,7 @@ async fn report(
         .into_iter()
         .map(|record| scrubbed_summary(record, &tokens))
         .collect();
+    let note = shown.map(|(finishing, by)| kept(&finishing, by, &answered, &tokens));
     saving
         .chat
         .turn_ended(
@@ -238,6 +349,7 @@ async fn report(
             clean(asked),
             compactions,
             clean(answered),
+            note,
         )
         .await;
 }
@@ -251,6 +363,10 @@ pub struct Asked {
     pub question: String,
     /// Fires when the person stops the turn.
     pub stop: oneshot::Receiver<()>,
+    /// What answers it, and where it is sent for that.
+    pub by: AnsweredBy,
+    /// The conversation as the session last published it.
+    pub shown: watch::Receiver<ChatView>,
 }
 
 /// Runs one turn, hands what it left to the saved chats if the session is
@@ -270,6 +386,8 @@ pub async fn run(
         answer,
         question,
         stop,
+        by,
+        shown,
     } = asked;
     let relay = start_relay(&mut runtime, &session, &answer).await;
     let before = conversation.len();
@@ -286,7 +404,14 @@ pub async fn run(
         tracing::warn!(%error, %answer, "the token relay did not stop cleanly");
     }
     if let Some(saving) = &saving {
-        report(&conversation, saving, before, compactions).await;
+        let ends = Ends {
+            answer: answer.clone(),
+            outcome: outcome.clone(),
+        };
+        let left = finishing(&runtime, &session, &shown, ends, &by.model)
+            .await
+            .map(|finishing| (finishing, by));
+        report(&conversation, saving, before, compactions, left).await;
     }
     session.send(TurnFinished { answer, outcome }).await;
 }
@@ -327,6 +452,119 @@ mod tests {
         let plain = Message::user("a plain question");
         assert_eq!(scrubbed(plain.clone(), &tokens), plain);
         assert_eq!(scrubbed(plain.clone(), &[]), plain);
+    }
+
+    fn finishing(output: &str, receipt_turn: Option<&str>) -> Finishing {
+        use crate::chat::{Consent, Progress, Receipt, Role, Row, Shortened, ToolCall};
+        Finishing {
+            row: Row {
+                tools: [ToolCall {
+                    call: Arc::from("call_1"),
+                    name: Arc::from("bash"),
+                    arguments: Arc::new(serde_json::json!({ "command": "env" })),
+                    at: 0,
+                    consent: Consent::Allowed,
+                    progress: Progress::Finished {
+                        success: true,
+                        summary: Arc::from("ran"),
+                        output: Some(Arc::new(serde_json::Value::String(output.to_owned()))),
+                    },
+                    shortened: Shortened::default(),
+                }]
+                .into(),
+                receipt: receipt_turn.map(|turn| Receipt {
+                    elapsed: Duration::from_secs(1),
+                    input_tokens: 1,
+                    cached_tokens: 0,
+                    output_tokens: 1,
+                    turn: Arc::from(turn),
+                    model: Arc::from("gemma3:27b"),
+                }),
+                ..Row::complete(Role::Assistant, "Done.")
+            },
+            engine_turn: None,
+        }
+    }
+
+    #[test]
+    fn a_token_is_taken_out_of_a_turns_note_before_the_note_is_cut() {
+        use crate::library::note::{HEAD_MAX, VALUE_MAX};
+        let token = "rt_made_up_refresh_token_0123456789";
+        // The token lies across the place where a long output is cut.
+        let output = format!(
+            "{}{token}{}",
+            "x".repeat(HEAD_MAX - 6),
+            "y".repeat(VALUE_MAX)
+        );
+
+        let noted = kept(
+            &finishing(&output, None),
+            AnsweredBy::default(),
+            &[Message::assistant("Done.")],
+            &[token.to_owned()],
+        );
+        let cut = noted.note.tools[0]
+            .result
+            .as_ref()
+            .and_then(|result| result.output_clipped.as_ref())
+            .expect("an output this long is kept as its start");
+        assert!(!cut.head.contains(&token[..6]), "half a token was kept");
+        assert!(cut.head.ends_with("[a sig"));
+        let text = noted
+            .note
+            .text(0, crate::library::note::NOTE_MAX)
+            .expect("the note is written");
+        assert!(!text.contains(token));
+    }
+
+    #[test]
+    fn a_turns_note_goes_under_the_engines_name_for_the_turn_when_there_is_one() {
+        let by = AnsweredBy::default;
+        let said = [Message::assistant("Done.")];
+        // The session heard the name from the engine.
+        let named = Finishing {
+            engine_turn: Some(Arc::from("turn_a")),
+            ..finishing("ok", Some("turn_b"))
+        };
+        assert_eq!(
+            kept(&named, by(), &said, &[]).engine_turn.as_deref(),
+            Some("turn_a")
+        );
+        // Or the turn's own receipt has it.
+        assert_eq!(
+            kept(&finishing("ok", Some("turn_b")), by(), &said, &[])
+                .engine_turn
+                .as_deref(),
+            Some("turn_b")
+        );
+        // A turn that was stopped before the engine named it has none.
+        assert_eq!(
+            kept(&finishing("ok", None), by(), &said, &[]).engine_turn,
+            None
+        );
+        assert_eq!(
+            kept(&finishing("ok", Some("")), by(), &said, &[]).engine_turn,
+            None
+        );
+    }
+
+    #[test]
+    fn a_turn_the_engine_let_go_of_was_stopped_and_one_that_broke_failed() {
+        use acton_ai::error::ActonAIError;
+
+        // The app closed, or the turn was cancelled: nothing went wrong.
+        for let_go in [
+            ActonAIError::runtime_shutdown(),
+            ActonAIError::turn_cancelled(),
+        ] {
+            assert_eq!(outcome_of(Err(let_go)).0, Outcome::Stopped);
+        }
+        let (outcome, summaries) = outcome_of(Err(ActonAIError::prompt_failed("no route")));
+        assert!(
+            matches!(&outcome, Outcome::Failed { reason } if reason.contains("no route")),
+            "{outcome:?}"
+        );
+        assert!(summaries.is_empty());
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! engine fills that list with ([`of_setup`], [`of_plan`]). The app works
 //! out none of it from an address itself.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use acton_ai::config::ActonAIConfig;
@@ -21,6 +21,7 @@ use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{ProviderInfo, ProviderLocation, reasoning_efforts};
 
 use crate::account::{AccountView, Choice, Models, Phase, PlanModel};
+use crate::library::note::Sent;
 use crate::scripted;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
@@ -481,6 +482,87 @@ pub fn leaves_for<'a>(from: &Offer, to: &'a Offer) -> Option<&'a str> {
 /// the ones it lists.
 const UNLISTED: &str = "a place the app cannot name";
 
+/// Where a turn that `offer` answers is sent, as a saved chat keeps it.
+///
+/// A place is kept by what it is, apart from the words the window has
+/// for it: this machine, the app itself, the person's plan, or a host by
+/// its name as the engine reads it from the address. A place the app
+/// only has words for, because the engine could not name it, is kept as
+/// not known, and nothing is ever taken to have been sent there before.
+#[must_use]
+pub fn sent(offer: &Offer) -> Sent {
+    match &offer.place {
+        Place::Here => Sent::Here,
+        Place::BuiltIn => Sent::BuiltIn,
+        Place::Away(_) if offer.signed || offer.origin == Origin::Plan => Sent::ChatGptPlan,
+        Place::Away(place) if [UNREADABLE, UNKNOWN, UNLISTED, PLAN_PLACE].contains(&&**place) => {
+            Sent::Unknown
+        }
+        Place::Away(host) => Sent::Host(host.clone()),
+    }
+}
+
+/// Where each provider of the engine that runs sends its turns, by the
+/// provider's name, for the notes a session keeps with its turns.
+///
+/// `offers` are the models of the setup the engine was started from and
+/// `listed` is the engine's own list. A provider of the setup is kept as
+/// the window lists it ([`as_running`], [`sent`]), so that a chat's note
+/// and the window agree on what the same place is. One of the plan's
+/// models is the plan. Any other provider the engine has is where the
+/// engine says it is.
+#[must_use]
+pub fn places(offers: Vec<Offer>, listed: &[ProviderInfo]) -> BTreeMap<String, Sent> {
+    placed(
+        &as_running(offers, listed),
+        listed
+            .iter()
+            .map(|info| (info.name.as_str(), &info.location)),
+    )
+}
+
+/// [`places`], from the models as the engine that runs lists them and
+/// from each of its providers' names and places.
+fn placed<'a>(
+    running: &[Offer],
+    listed: impl IntoIterator<Item = (&'a str, &'a ProviderLocation)>,
+) -> BTreeMap<String, Sent> {
+    let mut places: BTreeMap<String, Sent> = running
+        .iter()
+        .map(|offer| (offer.provider.clone(), sent(offer)))
+        .collect();
+    for (name, location) in listed {
+        if places.contains_key(name) {
+            continue;
+        }
+        let place = if name.starts_with(PLAN_PREFIX) {
+            Sent::ChatGptPlan
+        } else {
+            match Place::of(location) {
+                Place::Here => Sent::Here,
+                Place::BuiltIn => Sent::BuiltIn,
+                Place::Away(place) if [UNREADABLE, UNKNOWN].contains(&&*place) => Sent::Unknown,
+                Place::Away(host) => Sent::Host(host),
+            }
+        };
+        places.insert(name.to_owned(), place);
+    }
+    places
+}
+
+/// The place a saved chat says it was sent to, as the window names
+/// places. `None` when the chat does not say.
+#[must_use]
+pub fn place_of(sent: &Sent) -> Option<Place> {
+    match sent {
+        Sent::Here => Some(Place::Here),
+        Sent::BuiltIn => Some(Place::BuiltIn),
+        Sent::Host(host) => Some(Place::Away(host.clone())),
+        Sent::ChatGptPlan => Some(Place::Away(PLAN_PLACE.to_owned())),
+        Sent::Unknown => None,
+    }
+}
+
 /// Where a saved chat would be sent, and by which model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaves {
@@ -493,20 +575,25 @@ pub struct Leaves {
 }
 
 /// The place a saved chat would be sent to with the next message, if the
-/// model that answers now goes on with it.
+/// model that answers now goes on with it. `None` when the chat reaches
+/// nobody new.
 ///
-/// Where a saved chat was answered is not on record. So it counts as a
-/// chat that has not left this machine: with a model on this machine
-/// nothing leaves, and with any other the whole chat would. A model that
-/// is not among the listed ones is not known to be here.
+/// `last` is where the chat's latest question was sent, as the chat's
+/// own record says, and `None` when it does not say. With a model on
+/// this machine nothing leaves. With any other the whole chat goes to
+/// that model's place, and that is new unless the latest question went
+/// to the same place. An earlier question's place does not count: what
+/// was said after it may never have been there. A model that is not
+/// among the listed ones is not known to be here.
 #[must_use]
-pub fn opens_away(answering: Option<&Offer>) -> Option<Leaves> {
+pub fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Leaves> {
     match answering {
         None => Some(Leaves {
             model: None,
             place: Place::Away(UNLISTED.to_owned()),
         }),
         Some(offer) if offer.place.is_here() => None,
+        Some(offer) if last.is_some_and(|last| last.is(&sent(offer))) => None,
         Some(offer) => Some(Leaves {
             model: Some(offer.name.clone()),
             place: offer.place.clone(),
@@ -521,10 +608,14 @@ pub fn opens_away(answering: Option<&Offer>) -> Option<Leaves> {
 /// next message. So the chat is let through without a question only when
 /// both are on this machine, and the one that was picked is named first.
 #[must_use]
-pub fn opens_away_between(answering: Option<&Offer>, picked: Option<&Offer>) -> Option<Leaves> {
+pub fn opens_away_between(
+    answering: Option<&Offer>,
+    picked: Option<&Offer>,
+    last: Option<&Sent>,
+) -> Option<Leaves> {
     picked
-        .and_then(|picked| opens_away(Some(picked)))
-        .or_else(|| opens_away(answering))
+        .and_then(|picked| opens_away(Some(picked), last))
+        .or_else(|| opens_away(answering, last))
 }
 
 /// What a yes to "send the chat there" is worth once it is given: `None`
@@ -562,29 +653,222 @@ mod tests {
     #[test]
     fn a_saved_chat_is_asked_about_before_it_goes_to_a_model_somewhere_else() {
         // On this machine, or built into the app, nothing leaves.
-        assert_eq!(opens_away(Some(&offered("gemma", Place::Here))), None);
-        assert_eq!(opens_away(Some(&scripted())), None);
+        assert_eq!(opens_away(Some(&offered("gemma", Place::Here)), None), None);
+        assert_eq!(opens_away(Some(&scripted()), None), None);
         // Anywhere else the whole chat would go, so the place is asked
         // about: another machine on the network as much as a service.
         let service = Place::Away(PLAN_PLACE.to_owned());
         assert_eq!(
-            opens_away(Some(&offered("gpt", service.clone()))),
+            opens_away(Some(&offered("gpt", service.clone())), None),
             leaves("gpt", &service)
         );
         let network = Place::at("http://192.168.1.20:11434");
         assert!(!network.is_here());
         assert_eq!(
-            opens_away(Some(&offered("llama", network.clone()))),
+            opens_away(Some(&offered("llama", network.clone())), None),
             leaves("llama", &network)
         );
         // A model the app cannot find is not known to be here.
+        let unlisted = Some(Leaves {
+            model: None,
+            place: Place::Away(UNLISTED.to_owned()),
+        });
+        assert_eq!(opens_away(None, None), unlisted);
+        // Wherever the chat says it was.
+        assert_eq!(opens_away(None, Some(&Sent::Here)), unlisted);
+    }
+
+    fn host(name: &str) -> Sent {
+        Sent::Host(name.to_owned())
+    }
+
+    #[test]
+    fn a_chat_is_not_asked_about_where_its_latest_question_already_went() {
+        let far = offered("far", Place::Away("api.example.com".to_owned()));
+
+        // Its latest question was answered from there: nobody new.
+        assert_eq!(opens_away(Some(&far), Some(&host("api.example.com"))), None);
+        // From anywhere else, or from nowhere the chat can name, the
+        // whole chat would be new there.
+        for last in [
+            host("api.example.org"),
+            Sent::Here,
+            Sent::BuiltIn,
+            Sent::ChatGptPlan,
+            Sent::Unknown,
+        ] {
+            assert_eq!(
+                opens_away(Some(&far), Some(&last)),
+                leaves("far", &far.place),
+                "{last:?}"
+            );
+        }
+        assert_eq!(opens_away(Some(&far), None), leaves("far", &far.place));
+        // A model on this machine is never asked about, wherever the
+        // chat has been: nothing leaves.
+        let here = offered("gemma", Place::Here);
         assert_eq!(
-            opens_away(None),
-            Some(Leaves {
-                model: None,
-                place: Place::Away(UNLISTED.to_owned())
-            })
+            opens_away(Some(&here), Some(&host("api.example.com"))),
+            None
         );
+    }
+
+    #[test]
+    fn a_chat_sent_away_and_then_answered_here_is_asked_about_when_opened_with_away() {
+        use crate::library::note::{self, AnsweredBy, Kept, Note};
+        use acton_ai::messages::Message;
+
+        let kept = |turn: usize, place: Sent| Kept {
+            turn,
+            engine_turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+            note: Note {
+                answered_by: Some(AnsweredBy {
+                    place,
+                    ..AnsweredBy::default()
+                }),
+                ..Note::default()
+            },
+        };
+        let far = offered("far", Place::Away("api.example.com".to_owned()));
+        let said = [
+            Message::user("one"),
+            Message::assistant("1"),
+            Message::user("two"),
+            Message::assistant("2"),
+            Message::user("three"),
+            Message::assistant("3"),
+        ];
+        // Turn one went to api.example.com. Turns two and three stayed on
+        // this machine.
+        let notes = [
+            kept(0, sent(&far)),
+            kept(1, Sent::Here),
+            kept(2, Sent::Here),
+        ];
+
+        // Opened with the model at api.example.com: turns two and three
+        // have never been there, so it is asked about.
+        let last = note::latest(&said, &notes);
+        assert_eq!(last, Some(Sent::Here));
+        assert_eq!(
+            opens_away(Some(&far), last.as_ref()),
+            leaves("far", &far.place)
+        );
+
+        // Had the latest turn gone there too, the chat is there already.
+        let notes = [
+            kept(0, Sent::Here),
+            kept(1, Sent::Here),
+            kept(2, sent(&far)),
+        ];
+        let last = note::latest(&said, &notes);
+        assert_eq!(opens_away(Some(&far), last.as_ref()), None);
+
+        // And a chat whose latest turn has no note is asked about,
+        // whatever the turns before it say.
+        let notes = [kept(0, sent(&far)), kept(1, sent(&far))];
+        let last = note::latest(&said, &notes);
+        assert_eq!(last, None);
+        assert_eq!(
+            opens_away(Some(&far), last.as_ref()),
+            leaves("far", &far.place)
+        );
+    }
+
+    #[test]
+    fn a_place_is_kept_by_what_it_is_and_not_by_what_the_window_calls_it() {
+        assert_eq!(sent(&offered("gemma", Place::Here)), Sent::Here);
+        assert_eq!(sent(&scripted()), Sent::BuiltIn);
+        assert_eq!(
+            sent(&offered("far", Place::at("https://api.example.com/v1"))),
+            host("api.example.com")
+        );
+        // The plan, however its provider came to be listed.
+        let plan = of_plan(&[PlanModel {
+            slug: Arc::from("gpt-5.5"),
+            name: Arc::from("GPT-5.5"),
+        }]);
+        assert_eq!(sent(&plan[0]), Sent::ChatGptPlan);
+        let signed = Offer {
+            signed: true,
+            ..offered("gpt", Place::Away(PLAN_PLACE.to_owned()))
+        };
+        assert_eq!(sent(&signed), Sent::ChatGptPlan);
+        // What the app only has words for is no place a chat was sent to.
+        for words in [UNREADABLE, UNKNOWN, UNLISTED] {
+            assert_eq!(
+                sent(&offered("odd", Place::Away(words.to_owned()))),
+                Sent::Unknown
+            );
+        }
+
+        // And back, for saying where a chat was.
+        assert_eq!(place_of(&Sent::Here), Some(Place::Here));
+        assert_eq!(place_of(&Sent::BuiltIn), Some(Place::BuiltIn));
+        assert_eq!(
+            place_of(&host("api.example.com")),
+            Some(Place::Away("api.example.com".to_owned()))
+        );
+        assert_eq!(
+            place_of(&Sent::ChatGptPlan),
+            Some(Place::Away(PLAN_PLACE.to_owned()))
+        );
+        assert_eq!(place_of(&Sent::Unknown), None);
+    }
+
+    #[test]
+    fn each_provider_of_the_engine_has_the_place_its_turns_are_noted_with() {
+        let host = |name: &str| ProviderLocation::Hosted {
+            host: name.to_owned(),
+        };
+        let config = setup(
+            r#"
+            default_provider = "local"
+            [providers.local]
+            type = "ollama"
+            model = "gemma3:27b"
+            base_url = "http://127.0.0.1:11434"
+            [providers.far]
+            type = "openai"
+            model = "far-model"
+            base_url = "https://api.example.com/v1"
+            api_key_env = "FAR_KEY"
+            "#,
+        );
+        let plan = plan_provider("gpt-5.5");
+        let here = ProviderLocation::ThisMachine;
+        let (far, at_plan, extra) = (
+            host("api.example.com"),
+            host("chatgpt.com"),
+            host("extra.example.com"),
+        );
+        let running = [
+            ("local", &here),
+            ("far", &far),
+            (plan.as_str(), &at_plan),
+            // One the setup did not name.
+            ("extra", &extra),
+            ("odd", &ProviderLocation::Unknown),
+        ];
+
+        let offers = of_setup(&config);
+        let by_name = placed(&offers, running);
+        assert_eq!(by_name.get("local"), Some(&Sent::Here));
+        assert_eq!(by_name.get("far"), Some(&host_sent("api.example.com")));
+        assert_eq!(by_name.get(&plan), Some(&Sent::ChatGptPlan));
+        assert_eq!(by_name.get("extra"), Some(&host_sent("extra.example.com")));
+        assert_eq!(by_name.get("odd"), Some(&Sent::Unknown));
+
+        // The window's word for the same model is the same place.
+        let far = offers.iter().find(|offer| offer.provider == "far");
+        assert_eq!(far.map(sent).as_ref(), by_name.get("far"));
+
+        let built_in = places(vec![scripted()], &[]);
+        assert_eq!(built_in.get(scripted::PROVIDER), Some(&Sent::BuiltIn));
+    }
+
+    fn host_sent(name: &str) -> Sent {
+        Sent::Host(name.to_owned())
     }
 
     #[test]
@@ -593,29 +877,44 @@ mod tests {
         let away = offered("far", Place::Away("api.example.com".to_owned()));
         let plan = offered("gpt", Place::Away(PLAN_PLACE.to_owned()));
         // Nothing was picked: what answers decides.
-        assert_eq!(opens_away_between(Some(&here), None), None);
+        assert_eq!(opens_away_between(Some(&here), None, None), None);
         assert_eq!(
-            opens_away_between(Some(&away), None),
+            opens_away_between(Some(&away), None, None),
             leaves("far", &away.place)
         );
         // Picked a model somewhere else while one on this machine still
         // answers: the next message may be the picked one's.
         assert_eq!(
-            opens_away_between(Some(&here), Some(&away)),
+            opens_away_between(Some(&here), Some(&away), None),
             leaves("far", &away.place)
         );
         // Picked one on this machine while one somewhere else still
         // answers: the pick may not have arrived yet.
         assert_eq!(
-            opens_away_between(Some(&away), Some(&here)),
+            opens_away_between(Some(&away), Some(&here), None),
             leaves("far", &away.place)
         );
         // Both somewhere else: the one that was picked is named.
         assert_eq!(
-            opens_away_between(Some(&plan), Some(&away)),
+            opens_away_between(Some(&plan), Some(&away), None),
             leaves("far", &away.place)
         );
-        assert_eq!(opens_away_between(Some(&here), Some(&here)), None);
+        assert_eq!(opens_away_between(Some(&here), Some(&here), None), None);
+        // The chat's latest question went where the picked model is, and
+        // the pick may not have arrived: the other one still counts.
+        let last = sent(&away);
+        assert_eq!(
+            opens_away_between(Some(&plan), Some(&away), Some(&last)),
+            leaves("gpt", &plan.place)
+        );
+        assert_eq!(
+            opens_away_between(Some(&away), Some(&away), Some(&last)),
+            None
+        );
+        assert_eq!(
+            opens_away_between(Some(&here), Some(&away), Some(&last)),
+            None
+        );
     }
 
     #[test]

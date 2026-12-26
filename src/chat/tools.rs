@@ -99,6 +99,22 @@ pub enum Progress {
     Unfinished,
 }
 
+/// How much of a call a saved chat holds, when that is not all of it.
+///
+/// A chat keeps the arguments of a call and what it returned up to a
+/// length, and the start of anything longer. A call of a turn that ran in
+/// this window is whole, and so are most calls of a chat that was opened
+/// again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shortened {
+    /// How long the arguments were, in bytes, when only their start was
+    /// kept. The call's arguments are then that start, as text.
+    pub arguments: Option<usize>,
+    /// How long what the call returned was, in bytes, when only its start
+    /// was kept. Its output is then that start, as text.
+    pub output: Option<usize>,
+}
+
 /// One call the model made to a tool.
 ///
 /// Cheap to clone: the texts are shared.
@@ -118,9 +134,26 @@ pub struct ToolCall {
     pub consent: Consent,
     /// How far it has come.
     pub progress: Progress,
+    /// What a saved chat left out of it, for a call of a chat that was
+    /// opened again.
+    pub shortened: Shortened,
 }
 
 impl ToolCall {
+    /// The call as it stands when its turn ends: a question nobody
+    /// answered stays unanswered, and a call that had not returned never
+    /// did.
+    #[must_use]
+    pub fn settled(mut self) -> Self {
+        if self.is_asking() {
+            self.consent = Consent::Unanswered;
+        }
+        if self.is_running() {
+            self.progress = Progress::Unfinished;
+        }
+        self
+    }
+
     /// Whether the person is being asked about this call now.
     #[must_use]
     pub const fn is_asking(&self) -> bool {

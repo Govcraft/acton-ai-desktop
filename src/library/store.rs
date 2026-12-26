@@ -6,10 +6,10 @@
 //! does to the file itself, which is the copy it takes before a newer
 //! engine changes how the chats are kept.
 //!
-//! The store can keep a note of the app's own with each turn. Nothing is
-//! written into it yet. When the app saves what the person saw of a turn
-//! (the tools it called, its receipt), [`save`] is where the note is made
-//! and the chat's reading is where it comes back.
+//! The store keeps a note of the app's own with each turn: what the
+//! window showed of the turn besides what was said. [`save`] is where a
+//! note is written into a turn and [`notes`] is where the notes of a chat
+//! are read. What a note says is [`super::note`]'s business.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,15 +17,17 @@ use std::sync::Arc;
 
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
-    CreateSession, DeleteSession, ListSessionSummaries, PersistenceConfig, PersistenceError,
-    SaveSessionTurn, SchemaState, SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle,
+    ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries, LoadConversation,
+    LoadTurnNotes, MAX_TURN_NOTE_BYTES, PersistenceConfig, PersistenceError, SaveSessionTurn,
+    SchemaState, SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote,
     schema_state,
 };
-use acton_ai::types::{AgentId, ConversationId};
+use acton_ai::types::{AgentId, ConversationId, TurnId};
 
 use super::id::ChatId;
+use super::note::{self, Kept};
 use super::place::Place;
-use super::state::{Listed, Turn};
+use super::state::{Listed, Noted, Turn};
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -125,8 +127,74 @@ pub(super) fn create(chat: &ChatId, prompt: &str, folder: Option<&str>) -> Creat
     }
 }
 
+/// The request for everything the store holds of a conversation, for
+/// counting its questions.
+pub(super) const fn said(conversation: ConversationId) -> LoadConversation {
+    LoadConversation {
+        conversation_id: conversation,
+    }
+}
+
+/// How many questions the store holds of a conversation, from its answer
+/// to [`said`].
+pub(super) fn questions(answer: &ConversationLoaded) -> Result<usize, Arc<str>> {
+    answer
+        .result
+        .as_ref()
+        .map(|said| note::questions(said))
+        .map_err(why)
+}
+
+/// The request for the notes of a conversation's turns.
+pub(super) const fn noted(conversation: ConversationId) -> LoadTurnNotes {
+    LoadTurnNotes {
+        conversation_id: conversation,
+    }
+}
+
+/// The notes the store gave that this version of the app can read. One
+/// it cannot read is left out, and its turn is drawn from its messages.
+pub(super) fn notes(stored: Vec<TurnNote>) -> Vec<Kept> {
+    stored
+        .into_iter()
+        .filter_map(|stored| {
+            let (turn, note) = note::read(&stored.text)?;
+            Some(Kept {
+                turn,
+                engine_turn: Arc::from(stored.turn_id.to_string()),
+                note,
+            })
+        })
+        .collect()
+}
+
+/// A turn's note as the store keeps it, for the question numbered
+/// `question`.
+///
+/// The store keeps a note under the name of its turn. That is the
+/// engine's own name where the engine gave one, and a new one for a turn
+/// that ended before it did. `None` for a note the store would refuse
+/// for its length: it would take the whole turn with it.
+fn written(noted: &Noted, question: usize) -> Option<TurnNote> {
+    let text = noted.note.text(question, MAX_TURN_NOTE_BYTES)?;
+    let turn = noted
+        .engine_turn
+        .as_deref()
+        .and_then(|turn| TurnId::parse(turn).ok())
+        .unwrap_or_default();
+    Some(TurnNote::new(turn, text))
+}
+
 /// The request that saves one turn, whole or not at all.
-pub(super) fn save(conversation: ConversationId, turn: Turn) -> SaveSessionTurn {
+///
+/// `question` is which question of its chat the turn is, counted from 0.
+/// With `None` the turn is saved without its note, because a note has to
+/// say which question it belongs to.
+pub(super) fn save(
+    conversation: ConversationId,
+    turn: Turn,
+    question: Option<usize>,
+) -> SaveSessionTurn {
     let Turn {
         chat,
         prompt: _,
@@ -134,7 +202,11 @@ pub(super) fn save(conversation: ConversationId, turn: Turn) -> SaveSessionTurn 
         asked,
         compactions,
         answered,
+        note,
     } = turn;
+    let note = note
+        .zip(question)
+        .and_then(|(noted, question)| written(&noted, question));
     SaveSessionTurn {
         turn: SessionTurn {
             session: chat.to_string(),
@@ -142,7 +214,7 @@ pub(super) fn save(conversation: ConversationId, turn: Turn) -> SaveSessionTurn 
             asked,
             compactions,
             answered,
-            note: None,
+            note,
         },
     }
 }
@@ -226,15 +298,115 @@ mod tests {
             asked: vec![Message::user("hello")],
             compactions: Vec::new(),
             answered: Vec::new(),
+            note: None,
         };
 
-        let request = save(conversation.clone(), turn);
+        let request = save(conversation.clone(), turn, Some(0));
         assert_eq!(request.turn.session, chat.to_string());
         assert_eq!(request.turn.conversation_id, conversation);
         assert_eq!(request.turn.rows(), 1);
         assert_eq!(request.turn.note, None);
 
         assert_eq!(delete(&chat).name, chat.to_string());
+    }
+
+    fn noted_turn(engine_turn: Option<&str>, note: note::Note) -> Turn {
+        Turn {
+            chat: ChatId::new(),
+            prompt: Arc::from("Be brief."),
+            folder: None,
+            asked: vec![Message::user("hello")],
+            compactions: Vec::new(),
+            answered: Vec::new(),
+            note: Some(Box::new(Noted {
+                engine_turn: engine_turn.map(Arc::from),
+                note,
+            })),
+        }
+    }
+
+    fn stopped() -> note::Note {
+        note::Note {
+            ending: note::Ending::Stopped,
+            ..note::Note::default()
+        }
+    }
+
+    #[test]
+    fn a_turns_note_is_saved_under_the_engines_name_for_the_turn_and_read_back() {
+        let engine_turn = TurnId::new().to_string();
+        let turn = noted_turn(Some(&engine_turn), stopped());
+
+        let request = save(ConversationId::new(), turn, Some(4));
+        let stored = request.turn.note.expect("the turn has its note");
+        assert_eq!(stored.turn_id.to_string(), engine_turn);
+
+        // As the store gives them back, with one that is not the app's
+        // among them.
+        let other = TurnNote::new(TurnId::new(), "the tools ran fine");
+        let read = notes(vec![other, stored]);
+        assert_eq!(
+            read,
+            [Kept {
+                turn: 4,
+                engine_turn: Arc::from(engine_turn),
+                note: stopped(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_turn_the_engine_never_named_still_keeps_its_note() {
+        // Stopped before the engine said which turn it was, or named in a
+        // way that is no turn's name.
+        for engine_turn in [None, Some("not a turn")] {
+            let request = save(
+                ConversationId::new(),
+                noted_turn(engine_turn, stopped()),
+                Some(0),
+            );
+            let stored = request.turn.note.expect("the turn has its note");
+            assert!(stored.turn_id.to_string().starts_with("turn_"));
+        }
+    }
+
+    #[test]
+    fn a_turn_whose_question_is_not_numbered_is_saved_without_its_note() {
+        let request = save(ConversationId::new(), noted_turn(None, stopped()), None);
+        assert_eq!(request.turn.note, None);
+        assert_eq!(request.turn.rows(), 1);
+    }
+
+    #[test]
+    fn a_note_the_store_would_refuse_is_left_out_and_the_turn_is_saved() {
+        // A note is cut to size before it gets here. One that was not
+        // must not take the turn with it.
+        let long = note::Note {
+            shown: Some("a".repeat(MAX_TURN_NOTE_BYTES + 1)),
+            ..stopped()
+        };
+
+        let request = save(ConversationId::new(), noted_turn(None, long), Some(0));
+        assert_eq!(request.turn.note, None);
+        assert_eq!(request.turn.rows(), 1);
+    }
+
+    #[test]
+    fn the_questions_of_a_chat_are_counted_over_what_the_store_holds() {
+        let conversation = ConversationId::new();
+        let loaded = ConversationLoaded {
+            conversation_id: conversation.clone(),
+            result: Ok(vec![
+                Message::system("Be brief."),
+                Message::user("one"),
+                Message::assistant("First."),
+                acton_ai::memory::summary_message("They asked for one."),
+                Message::user("two"),
+            ]),
+        };
+        assert_eq!(questions(&loaded), Ok(2));
+        assert_eq!(said(conversation.clone()).conversation_id, conversation);
+        assert_eq!(noted(conversation.clone()).conversation_id, conversation);
     }
 
     #[test]
