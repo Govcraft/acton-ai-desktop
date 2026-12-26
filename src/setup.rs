@@ -14,9 +14,8 @@
 //! says when it found such a file and left it unread, and the person who
 //! wants it copies it into a file of their own.
 //!
-//! The app only reads these files. It takes the providers, the spend cap and
-//! the rules for the built-in tools from them and leaves the rest: the model
-//! gets no MCP servers and no skills yet, and nothing is saved.
+//! The app only reads these files. It takes the providers, the spend cap, the
+//! rules for the tools and the MCP servers from them and leaves the rest.
 
 use std::path::{Path, PathBuf};
 
@@ -140,8 +139,8 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 }
 
 /// Keeps what a chat needs from a setup: the providers, which one is the
-/// default, how a long history is cut to fit the model, the spend cap, and
-/// the person's own rules for the built-in tools.
+/// default, how a long history is cut to fit the model, the spend cap, the
+/// person's own rules for the tools, and the MCP servers.
 ///
 /// The cap is kept because leaving it out would let someone spend past a
 /// limit they set and never know. The sandbox and the tool rules are kept
@@ -155,10 +154,10 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 ///
 /// Everything else is left out on purpose. The `acton-ai` command's own
 /// settings, `[cli]`, are the command's: what the window does about a
-/// change is the window's rule ([`Changes::in_setup`]). MCP servers and
-/// skills wait for their own place in the window. Saved sessions, audit records and
-/// telemetry belong to the `acton-ai` command's own folders, which the app
-/// does not write to.
+/// change is the window's rule ([`Changes::in_setup`]). Web search and
+/// skills wait for their own place in the window. Saved sessions, audit
+/// records and telemetry belong to the `acton-ai` command's own folders,
+/// which the app does not write to.
 #[must_use]
 pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
     ActonAIConfig {
@@ -168,6 +167,7 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         budget: config.budget,
         sandbox: config.sandbox,
         tool_policy: config.tool_policy,
+        mcp_servers: config.mcp_servers,
         defaults: config
             .defaults
             .and_then(|defaults| defaults.max_tool_rounds)
@@ -200,13 +200,14 @@ pub fn with_approval(config: ActonAIConfig, changes: Changes) -> ActonAIConfig {
 }
 
 /// The tables and top keys of a setup file that [`chat_only`] keeps whole.
-const KEPT_WHOLE: [&str; 6] = [
+const KEPT_WHOLE: [&str; 7] = [
     "providers",
     "default_provider",
     "context",
     "budget",
     "sandbox",
     "tool_policy",
+    "mcp_servers",
 ];
 
 /// Whether the engine is given what a setup file says for `key`, the key
@@ -583,8 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_takes_the_providers_and_leaves_the_servers() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn a_chat_takes_the_providers_and_the_servers() -> Result<(), Box<dyn std::error::Error>> {
         let full = acton_ai::config::from_str(
             r#"
 default_provider = "local"
@@ -600,13 +600,14 @@ command = "some-server"
 approval = "auto"
 "#,
         )?;
-        assert!(!full.mcp_servers.is_empty());
-
         let chat = chat_only(full);
 
         assert_eq!(chat.default_provider.as_deref(), Some("local"));
         assert!(chat.providers.contains_key("local"));
-        assert!(chat.mcp_servers.is_empty());
+        assert_eq!(
+            chat.mcp_servers["files"].command.as_deref(),
+            Some("some-server")
+        );
         assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
         Ok(())
@@ -705,7 +706,7 @@ command = "some-server"
         assert!(!handed_on(&["defaults", "date_in_prompt"]));
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
-        assert!(!handed_on(&["mcp_servers", "files", "command"]));
+        assert!(handed_on(&["mcp_servers", "files", "command"]));
         assert!(!handed_on::<&str>(&[]));
         Ok(())
     }

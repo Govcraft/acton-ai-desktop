@@ -143,7 +143,7 @@ A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers have a section of the app's own: see "MCP servers" below.
 
 ### Sign in with ChatGPT
 
@@ -160,7 +160,7 @@ A few things to know:
 - The app signs in under its own name, "Acton AI Desktop", and keeps its sign-in in `acton-ai-desktop/chatgpt` in your configuration folder, in files only you can read. Signing in here does not sign the `acton-ai` command in, or out.
 - Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change. A cap in tokens on a ChatGPT provider of the file is the cap for a plan: see "Change the model and the effort" above.
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
-- No tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder).
+- No built-in tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder). An MCP server of your setup is a program of its own, and nothing here keeps it from a file you can read yourself.
   - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.
   - In a sign-in's own folder, or inside it, the model gets no tools. The header says "tools off: ChatGPT sign-ins are kept in this folder", and "Choose a folder" picks another.
   - A setup that lists tools to run without a question gets no tools in a folder with a sign-in inside it, because nobody would read a command before it runs.
@@ -239,7 +239,23 @@ Your setup can change this in two ways, and the header says so when it does:
 
 `approval = "auto"` does not switch the question off here: the app may be stricter than your setup, never looser. The setup's own sandbox and tool rules stay in force.
 
-With the scripted model you can try this without a server: ask it to `list`, `write notes.txt` or `run ls`.
+#### MCP servers
+
+A server your setup names gives the model tools of its own:
+
+```toml
+[mcp_servers.notes]
+command = "note-server"
+```
+
+The app starts the servers with each chat and stops them with it, as the `acton-ai` command does. A server that is a program starts in the folder the tools work in, unless its section has a `cwd`. **Settings** has a section that names each server, where it is and the tools it offers. A server added to the file is there from the next chat you open.
+
+- **The folder and the sandbox do not hold a server.** They hold the built-in tools. A server is a program with your own rights, or a machine somewhere else, so name only servers you trust. The question about a call to one says so, and names the server where the question about a built-in tool names the folder.
+- You are asked before a call to a server, whatever the tool says it does. "Always allow this tool" is for that one tool until the app closes. `approval = "deny"` refuses the calls, and an `allow` list decides about them by name, such as `mcp__notes__add_note`.
+- Where the model has no tools, no server is started.
+- A server that does not start keeps the model from starting, and the window says which one it was and why.
+
+With the scripted model you can try the built-in tools without a model of your own: ask it to `list`, `write notes.txt` or `run ls`.
 
 On Linux the engine writes its log to the journal under the app's name.
 

@@ -33,7 +33,7 @@ use crate::settings::{
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
-use crate::trust::Tools;
+use crate::trust::{Tools, shown};
 
 /// Everything the pane shows.
 pub(super) struct Shown<'a> {
@@ -890,6 +890,31 @@ fn change(change: &Change, now_seconds: u64, palette: Palette) -> Div {
         .child(note(change_meta(change, now_seconds), palette))
 }
 
+/// The setup's MCP servers and the tools each offers.
+fn servers(tools: &Tools, palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S4)
+        .child(label("MCP SERVERS", palette))
+        .children(tools.servers().iter().map(|server| {
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .typeset(Type::META)
+                        .child(SharedString::from(shown::name(&server.name))),
+                )
+                .child(note(format::server_place(server), palette))
+                .child(note(format::server_tools(server), palette))
+                .children(
+                    server
+                        .notices
+                        .iter()
+                        .map(|said| note(said.to_string(), palette)),
+                )
+        }))
+        .child(note(format::servers_note(tools), palette))
+}
+
 /// The changes made since the engine started, the newest first.
 fn record(shown: &Shown<'_>, palette: Palette) -> Div {
     let changes = shown.view.record.iter().rev();
@@ -943,6 +968,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                         .child(note(CAN_BE_CHANGED, palette)),
                 )
                 .child(held(shown, palette, cx))
+                .child(servers(shown.tools, palette))
                 .child(record(shown, palette)),
         )
         .into_any_element()

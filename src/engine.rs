@@ -32,6 +32,7 @@ use crate::chat::{ChatView, Row};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
+use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::spent::{self, Keeper, Spent};
@@ -133,6 +134,8 @@ pub struct Engine {
     no_tools: Option<NoFolder>,
     /// What keeps a command from a sign-in saved inside the tools' folder.
     safeguards: Safeguards,
+    /// The MCP servers this engine is connected to.
+    servers: Arc<[Server]>,
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
@@ -457,11 +460,15 @@ fn configured(
             // change it while the engine runs. It is never told what the
             // file says.
             let config = setup::with_approval(config, *changes);
+            let config = servers::started_in(config, folder);
             trust::confine(builder, config, folder, *sandbox)
         }
         // The setup's rules for tools mean nothing to a model that has
         // none, and a sandbox nobody uses must not stop the app starting.
+        // The servers are left out too: their tools are tools, and nobody
+        // is asked about a call here.
         ToolSetup::Off(_) => {
+            config.mcp_servers.clear();
             config.sandbox = None;
             config.tool_policy = None;
             builder.apply_config(config)
@@ -500,8 +507,9 @@ impl Engine {
     /// Starts the engine with one conversation.
     ///
     /// The engine is given a model, its spend cap and, when there is a
-    /// folder for them, the built-in tools. It gets no MCP servers and no
-    /// database, so it leaves the `acton-ai` command's own sessions alone.
+    /// folder for them, the built-in tools and the setup's MCP servers. It
+    /// gets no database, so it leaves the `acton-ai` command's own sessions
+    /// alone.
     ///
     /// # Errors
     ///
@@ -543,6 +551,13 @@ impl Engine {
             Model::Configured(config) => models::of_setup(config),
             Model::Signed(signed) => models::of_setup(&signed.config),
         };
+        // Where the setup says its MCP servers are, for saying who a call
+        // is given to.
+        let named = match &model {
+            Model::Scripted(_) => Vec::new(),
+            Model::Configured(config) => servers::named(config),
+            Model::Signed(signed) => servers::named(&signed.config),
+        };
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -577,6 +592,8 @@ impl Engine {
             // The engine has started, so it has said all it will.
             notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
         };
+
+        let servers = servers::connected(&ai, &named);
 
         // Where the count stands as the engine starts: where the engines
         // before it in this run left it. One that keeps its count in a
@@ -773,6 +790,7 @@ impl Engine {
                 changes,
                 no_tools,
                 safeguards,
+                servers,
                 saved,
                 spent,
             },
@@ -801,6 +819,7 @@ impl Engine {
                 ),
                 changes,
                 safeguards: self.safeguards.clone(),
+                servers: Arc::clone(&self.servers),
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
             _ => Tools::Off(NoFolder::Unusable(

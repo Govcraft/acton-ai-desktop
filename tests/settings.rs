@@ -6,6 +6,7 @@
 //! configuration keeper, the way anything that changes a setting asks.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
@@ -392,6 +393,7 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
         confinement: Confinement::Kernel,
         changes,
         safeguards: Safeguards::default(),
+        servers: Arc::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
     assert!(said.contains("every change is refused"), "{said}");
@@ -433,6 +435,7 @@ async fn a_file_that_says_auto_is_not_said_to_count_at_the_next_start() -> Outco
         confinement: Confinement::Kernel,
         changes: Changes::Ask,
         safeguards: Safeguards::default(),
+        servers: Arc::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
     assert!(said.contains("auto is not followed here"), "{said}");

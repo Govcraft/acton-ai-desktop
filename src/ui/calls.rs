@@ -20,6 +20,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use acton_ai::approval::SETTINGS_TOOL;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -34,6 +35,7 @@ use super::format;
 use super::transcript::mark;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
+use crate::servers::{self, Server};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown::{self, Change, Extent, Kind, Showing, Side};
 
@@ -55,9 +57,12 @@ pub struct Tooling {
     pub opened: Rc<HashSet<CallKey>>,
     /// The calls the person asked to see all of, however long.
     pub whole: Rc<HashSet<CallKey>>,
-    /// Where a call runs, in the window's words: the folder, and what the
-    /// sandbox keeps in.
+    /// Where a call to a built-in tool runs, in the window's words: the
+    /// folder, and what the sandbox keeps in.
     pub place: SharedString,
+    /// The MCP servers whose tools the model has. Neither the folder nor
+    /// the sandbox holds a call to one of those.
+    pub servers: Arc<[Server]>,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
 }
@@ -469,6 +474,10 @@ fn answers(
         each_time,
     } = question;
     let name = shown::name(&tool.name);
+    let place = servers::behind(&tooling.servers, &tool.name).map_or_else(
+        || tooling.place.clone(),
+        |server| format::given_to(server).into(),
+    );
     let button = |id: &str, text: String, answer: Answer| {
         let window = tooling.window.clone();
         let approval = approval.clone();
@@ -491,7 +500,7 @@ fn answers(
             div()
                 .typeset(Type::SMALL)
                 .text_color(palette.mute)
-                .child(tooling.place.clone()),
+                .child(place),
         )
         .child(
             h_flex()

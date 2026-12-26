@@ -19,9 +19,6 @@ type = "ollama"
 model = "qwen3:8b"
 base_url = "http://127.0.0.1:9"
 context_window_tokens = 32768
-
-[mcp_servers.files]
-command = "a-server-that-must-not-start"
 "#;
 
 /// These tests are about the model, which gets no tools.
@@ -52,7 +49,6 @@ fn the_apps_own_file_wins_over_the_shared_one() -> anyhow::Result<()> {
 
     assert_eq!(setup.source, candidate(Origin::Own, &own));
     assert_eq!(setup.config.providers["local"].model, "qwen3:8b");
-    assert!(setup.config.mcp_servers.is_empty());
     Ok(())
 }
 
@@ -373,6 +369,9 @@ allow = ["bash", "write_file"]
 
 [cli]
 approval = "auto"
+
+[mcp_servers.theirs]
+command = "a-server-that-must-not-start"
 "#;
 
 #[test]
@@ -420,6 +419,7 @@ async fn a_setup_that_came_with_the_folder_loosens_nothing() -> anyhow::Result<(
     assert!(setup.config.sandbox.is_none());
     assert_eq!(setup.unread.as_deref(), Some(brought.as_path()));
     assert!(!setup.config.providers.contains_key("theirs"));
+    assert!(setup.config.mcp_servers.is_empty());
 
     // The engine is started with the sandbox switched off by the person's
     // own file: the sandbox runs each call in a copy of the program that
@@ -453,6 +453,7 @@ async fn a_setup_that_came_with_the_folder_loosens_nothing() -> anyhow::Result<(
         "got {:?}",
         opened.tools
     );
+    assert!(opened.tools.servers().is_empty());
     opened.engine.shutdown().await
 }
 

@@ -1581,6 +1581,7 @@ impl ChatWindow {
             opened: Rc::new(self.opened.clone()),
             whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
+            servers: self.tools.servers().into(),
             window: cx.weak_entity(),
         };
         body.child(

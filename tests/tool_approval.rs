@@ -212,6 +212,7 @@ async fn the_engine_reports_the_folder_and_the_rule() -> anyhow::Result<()> {
         confinement,
         changes,
         safeguards,
+        ..
     } = engine.tools()
     else {
         panic!("the model has no tools: {:?}", engine.tools());

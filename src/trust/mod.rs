@@ -33,6 +33,8 @@ use acton_ai::prelude::ActonAIBuilder;
 use acton_ai::safe_defaults::SafeDefaults;
 use acton_ai::tools::sandbox::HardeningMode;
 
+use crate::servers::Server;
+
 /// What happens to a call that can change something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Changes {
@@ -473,16 +475,19 @@ pub struct Safeguards {
 pub enum Tools {
     /// None, and why.
     Off(NoFolder),
-    /// The built-in tools.
+    /// The built-in tools, and those of the setup's MCP servers.
     On {
-        /// The folder they work in.
+        /// The folder the built-in tools work in.
         folder: PathBuf,
-        /// What really keeps commands and file writes in.
+        /// What really keeps the built-in tools' commands and file writes
+        /// in. It holds no server.
         confinement: Confinement,
         /// What happens to a call that can change something.
         changes: Changes,
         /// What keeps a command from a sign-in saved inside the folder.
         safeguards: Safeguards,
+        /// The MCP servers that offer the model tools of their own.
+        servers: Arc<[Server]>,
     },
 }
 
@@ -523,6 +528,15 @@ impl Tools {
     #[must_use]
     pub fn shell_each_time(&self) -> bool {
         matches!(self, Self::On { safeguards, .. } if safeguards.shell_each_time)
+    }
+
+    /// The MCP servers that offer the model tools.
+    #[must_use]
+    pub fn servers(&self) -> &[Server] {
+        match self {
+            Self::On { servers, .. } => servers,
+            Self::Off(_) => &[],
+        }
     }
 
     /// What the engine said about a sign-in inside the tools' folder.
@@ -599,6 +613,7 @@ mod tests {
             confinement: Confinement::Kernel,
             changes: Changes::Ask,
             safeguards: Safeguards::default(),
+            servers: Arc::default(),
         };
         tools.rule(Changes::Refuse);
         assert!(
@@ -877,6 +892,7 @@ mod tests {
                 shell_each_time,
                 notices: Arc::default(),
             },
+            servers: Arc::default(),
         };
 
         assert_eq!(

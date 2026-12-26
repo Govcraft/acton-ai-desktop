@@ -150,6 +150,15 @@ sequenceDiagram
 
 **What the sandbox really does.** The engine's sandbox runs a call in a process of its own with a cleaned environment, and asks the kernel to keep that process's writes inside the folder. By default it goes on without the kernel's part where there is none. So "a sandbox is configured" is an intention and not a fact. `trust::system_confines` asks the kernel itself (it makes an empty Landlock rule set, which limits nothing), and `trust::Confinement::in_force` puts that together with the sandbox the engine reports. The header says "sandbox on" only when the kernel confines, "sandbox partial" when the call only runs apart, and "sandbox off" when there is none. Every question repeats it as a sentence.
 
+**MCP servers are the engine's.** The engine starts each server of the setup as a supervised actor, restarts one that dies, gives the model their tools and stops them in order when it shuts down. The app keeps no actor and no process of its own for them. It does four things around that:
+
+- *It starts none where the model has no tools.* There is no gate then, so a call would run without a question. `engine::configured` takes the servers out of the setup in that case.
+- *It says where a program starts.* `servers::started_in` fills in the tools' folder for a server with no `cwd`, which is the folder the command starts it in. A window is often started somewhere else.
+- *It says whose tool a call is.* `servers::connected` lists the servers the engine is connected to, with the tools each offers, and `Tools::On` carries the list to the front end. The question about a call is worded from it (`ui::format::given_to`), because the folder and the sandbox named for a built-in tool hold no server.
+- *It shows no key.* A server's arguments, its environment and all of its address but the host stay out of the list, since a setup may have a key in any of them.
+
+Whether a call is asked about is the engine's own rule (`needs_approval`), which asks for every tool of a server. `tests/mcp_servers.rs` checks it with a small server that notes each call it gets in a file.
+
 **Whose setup counts.** Only a file in the person's own configuration folder is read: the app's, then the `acton-ai` command's. The command also reads `acton-ai.toml` in the folder it is started in, and the app does not. Such a file comes with the folder, and a setup can name the server the conversation is sent to, switch the sandbox off and list tools that run unasked. A cloned repository could otherwise have a command run on the first message with no click. `setup::candidates` marks that file `Origin::Folder`, `setup::first_existing` passes it over, and the window names it as left unread: in the row under the input box, or on the "no model is set up" screen with how to adopt it.
 
 **What the person's setup decides.** `[cli] approval = "deny"` refuses every call that can change something, and the header says "refuses changes". A `[tool_policy]` with an `allow` list is the person's standing yes in writing: the engine's own rules run the listed tools and refuse the rest, nobody is asked, and the header says "runs the tools your setup lists without asking". Everything else asks, including "auto": the app may be stricter than the file, never looser. The file's sandbox and tool rules are passed to the engine as they are.
@@ -493,7 +502,7 @@ Two ways around it, and the saved chats use both. `TaskTracker::spawn_on(task, h
 
 ## Where the model comes from
 
-`setup` finds the model before anything starts. It looks for the app's own file first and then for the `acton-ai` command's file in the person's configuration folder, and it only reads them. It does not read the `acton-ai.toml` that the command reads from the folder it is started in ("Whose setup counts" above says why). From the file it keeps the providers, the default provider, the rules for cutting a long history, the spend cap, the sandbox and the rules for the built-in tools, and reads how the file wants changes approved. It drops every other section: MCP servers and skills wait for their own place in the window, and saved sessions, audit records and telemetry belong to the command's own folders.
+`setup` finds the model before anything starts. It looks for the app's own file first and then for the `acton-ai` command's file in the person's configuration folder, and it only reads them. It does not read the `acton-ai.toml` that the command reads from the folder it is started in ("Whose setup counts" above says why). From the file it keeps the providers, the default provider, the rules for cutting a long history, the spend cap, the sandbox, the rules for the tools and the MCP servers, and reads how the file wants changes approved. It drops every other section: web search and skills wait for their own place in the window, and saved sessions, audit records and telemetry belong to the command's own folders.
 
 A spend cap is never dropped, in dollars or in tokens, and neither is a tool the person denied in writing or a sandbox they made stricter. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
@@ -514,7 +523,7 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 ## What this slice leaves out
 
 - The app's own files are the ChatGPT sign-in, which the engine writes, the choice of model, and the chats with their lock files. The model's tools write only what the person allowed, in the folder shown.
-- The built-in tools only. MCP servers, skills and sub-agents are not offered to the model yet.
+- The built-in tools and those of MCP servers only. Web search, skills and sub-agents are not offered to the model yet. A server's prompts, resources and events have no place in the window.
 - A session that is started again after a failure shows its text but not its tool calls or receipts: it rebuilds from the engine's history and draws only what was said. A saved chat that is opened again shows them, from its notes.
 - A reopened chat is asked about by where its latest question was answered. There is no list yet of every place a chat has been sent.
 - Recorded runs, test cases and running a turn again are not drawn yet.
