@@ -242,6 +242,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures",
  "gpui-kit",
+ "landlock",
  "mti",
  "serde_json",
  "similar 3.3.0",

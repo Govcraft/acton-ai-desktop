@@ -18,7 +18,7 @@ use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
-use crate::trust::{self, Changes, Folder, NoFolder, Sandbox, Tools};
+use crate::trust::{self, Changes, Confinement, Folder, NoFolder, Sandbox, Tools};
 
 /// What the model is told about where its answers appear.
 const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
@@ -268,7 +268,10 @@ impl Engine {
         match (self.ai.workspace(), self.changes, &self.no_tools) {
             (Some(folder), Some(changes), _) => Tools::On {
                 folder: folder.to_owned(),
-                sandboxed: self.ai.sandbox_config().is_some(),
+                confinement: Confinement::in_force(
+                    self.ai.sandbox_config().map(|sandbox| sandbox.hardening),
+                    trust::system_confines(),
+                ),
                 changes,
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
@@ -363,7 +366,12 @@ pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem
 /// Returns the [`Problem`] to show when the engine does not accept the setup.
 pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
     let tools = ToolSetup::of(folder, setup.changes, setup.sandbox());
-    let Setup { source, config, .. } = setup;
+    let Setup {
+        source,
+        config,
+        unread,
+        ..
+    } = setup;
     let launch = Launch {
         model: Model::Configured(Box::new(config)),
         tools,
@@ -384,6 +392,7 @@ pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
             via: Via::Provider {
                 name,
                 file: source.file,
+                unread,
             },
         },
         tools,

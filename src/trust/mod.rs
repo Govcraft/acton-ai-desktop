@@ -27,6 +27,7 @@ use acton_ai::cli::trust::{SANDBOX_BY_DEFAULT, default_sandbox, needs_approval};
 use acton_ai::config::{ActonAIConfig, ApprovalMode};
 use acton_ai::policy::ApprovalDecision;
 use acton_ai::prelude::ActonAIBuilder;
+use acton_ai::tools::sandbox::HardeningMode;
 
 /// What happens to a call that can change something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +66,7 @@ impl Changes {
         match self {
             Self::Ask => "asks before changes",
             Self::Refuse => "refuses changes",
-            Self::AsListed => "runs only the tools the setup lists",
+            Self::AsListed => "runs the tools your setup lists without asking",
         }
     }
 }
@@ -136,6 +137,93 @@ impl Sandbox {
             Self::Default
         }
     }
+}
+
+/// What really keeps a tool's commands and file writes in. It is what the
+/// window says, so it is what is in force and not what was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confinement {
+    /// Nothing. A command runs as the app does and can write wherever the
+    /// person can.
+    None,
+    /// A process of its own with a cleaned environment and a time limit,
+    /// and no more. The system does not keep its writes inside the folder:
+    /// this is not Linux, the kernel has no Landlock, or the setup turned
+    /// the system's part off.
+    Apart,
+    /// A process of its own that the system itself keeps from writing
+    /// outside the folder and its temporary files.
+    Kernel,
+}
+
+impl Confinement {
+    /// What is in force, from the sandbox the engine runs with and whether
+    /// this system can keep a process inside a folder.
+    ///
+    /// The engine's sandbox asks the system for its part and goes on without
+    /// it when the system has none, unless the setup says otherwise. So a
+    /// sandbox that is switched on says nothing yet about a command's
+    /// writes. The second argument does.
+    #[must_use]
+    pub const fn in_force(sandbox: Option<HardeningMode>, system_confines: bool) -> Self {
+        match (sandbox, system_confines) {
+            (None, _) => Self::None,
+            (Some(HardeningMode::Off), _) | (Some(_), false) => Self::Apart,
+            (Some(HardeningMode::BestEffort | HardeningMode::Enforce), true) => Self::Kernel,
+        }
+    }
+
+    /// In two words, for the header.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "sandbox off",
+            Self::Apart => "sandbox partial",
+            Self::Kernel => "sandbox on",
+        }
+    }
+
+    /// In a sentence, for the question about a call: what it means for the
+    /// call the person is about to allow.
+    #[must_use]
+    pub const fn meaning(self) -> &'static str {
+        match self {
+            Self::None => "sandbox off: a command can change anything you can",
+            Self::Apart => {
+                "sandbox partial: a command runs apart from the app, and this system does \
+                 not keep it inside the folder"
+            }
+            Self::Kernel => "sandbox on: the system keeps a command's writes inside the folder",
+        }
+    }
+}
+
+/// Whether this system can keep a process from writing outside a folder,
+/// asked of the kernel itself.
+///
+/// The engine's sandbox does it with Landlock. Making an empty set of rules
+/// asks the kernel whether it has Landlock and limits nothing: only a set of
+/// rules that a process takes on for itself does that.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn system_confines() -> bool {
+    use landlock::{
+        ABI, Access as _, AccessFs, CompatLevel, Compatible as _, Ruleset, RulesetAttr as _,
+    };
+
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .and_then(Ruleset::create)
+        .is_ok()
+}
+
+/// Whether this system can keep a process from writing outside a folder.
+/// Only Linux can, for the engine's sandbox.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn system_confines() -> bool {
+    false
 }
 
 /// Gives the model the built-in tools, confined the way the command
@@ -225,8 +313,8 @@ pub enum Tools {
     On {
         /// The folder they work in.
         folder: PathBuf,
-        /// Whether commands and file writes run in the sandbox.
-        sandboxed: bool,
+        /// What really keeps commands and file writes in.
+        confinement: Confinement,
         /// What happens to a call that can change something.
         changes: Changes,
     },
@@ -240,19 +328,11 @@ impl Tools {
         match self {
             Self::Off(why) => why.label(),
             Self::On {
-                sandboxed, changes, ..
-            } => format!("{} · {}", sandbox_label(*sandboxed), changes.label()),
+                confinement,
+                changes,
+                ..
+            } => format!("{} · {}", confinement.label(), changes.label()),
         }
-    }
-}
-
-/// Whether the sandbox is on, in two words.
-#[must_use]
-pub const fn sandbox_label(sandboxed: bool) -> &'static str {
-    if sandboxed {
-        "sandbox on"
-    } else {
-        "sandbox off"
     }
 }
 
@@ -384,7 +464,7 @@ mod tests {
     fn the_status_row_says_how_the_tools_are_held_back() {
         let on = Tools::On {
             folder: PathBuf::from("/work"),
-            sandboxed: true,
+            confinement: Confinement::Kernel,
             changes: Changes::Ask,
         };
 
@@ -392,6 +472,43 @@ mod tests {
         assert_eq!(
             Tools::Off(NoFolder::Home).label(),
             "tools off: started in the home folder"
+        );
+    }
+
+    #[test]
+    fn the_sandbox_is_called_on_only_when_the_system_keeps_writes_in() {
+        use HardeningMode::{BestEffort, Enforce, Off};
+
+        // Switched on, on a system that confines.
+        assert_eq!(
+            Confinement::in_force(Some(BestEffort), true),
+            Confinement::Kernel
+        );
+        assert_eq!(
+            Confinement::in_force(Some(Enforce), true),
+            Confinement::Kernel
+        );
+        // Switched on where the system has nothing to confine with: the
+        // sandbox goes on without that part, so it is not called on.
+        assert_eq!(
+            Confinement::in_force(Some(BestEffort), false),
+            Confinement::Apart
+        );
+        // The setup turned the system's part off.
+        assert_eq!(Confinement::in_force(Some(Off), true), Confinement::Apart);
+        // No sandbox at all.
+        assert_eq!(Confinement::in_force(None, true), Confinement::None);
+
+        assert_eq!(Confinement::Kernel.label(), "sandbox on");
+        assert_eq!(Confinement::Apart.label(), "sandbox partial");
+        assert_eq!(Confinement::None.label(), "sandbox off");
+    }
+
+    #[test]
+    fn a_setup_that_lists_its_tools_says_they_run_unasked() {
+        assert_eq!(
+            Changes::AsListed.label(),
+            "runs the tools your setup lists without asking"
         );
     }
 }

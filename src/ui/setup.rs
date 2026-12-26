@@ -19,16 +19,31 @@ use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
     let file = |file: &std::path::Path| format!("`{}`", format::folder(file, home));
     match problem {
-        Problem::NoFile { looked_in } => {
+        Problem::NoFile { looked_in, unread } => {
             let files: String = looked_in
                 .iter()
                 .map(|path| format!("- {}\n", file(path)))
                 .collect();
+            let own = looked_in.first().map_or_else(
+                || "a file of your own".to_owned(),
+                |own| format!("the first file above, {}", file(own)),
+            );
+            let unread = unread.as_deref().map_or_else(String::new, |unread| {
+                format!(
+                    "This folder has a setup of its own, {}. The app did not read it. A \
+                     setup names the server your conversation is sent to and what tools may \
+                     do, and a file that comes with a folder must not decide that for you. \
+                     If it is yours and you want it, copy it to {own}.\n\n",
+                    file(unread)
+                )
+            });
             format!(
                 "The app looked for a setup in these files, in this order, and found none:\n\n\
                  {files}\n\
-                 The first one is the app's own. The others belong to the `acton-ai` command, \
-                 so a model set up there works here too. A file like this one is enough:\n\n\
+                 The first one is the app's own. The other belongs to the `acton-ai` command, \
+                 so a model set up there works here too.\n\n\
+                 {unread}\
+                 A file like this one is enough:\n\n\
                  ```toml\n{}```\n\n\
                  Save it, then start the app again. To look around without a model, start \
                  the app with `--scripted`.",
@@ -144,6 +159,7 @@ mod tests {
                 PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
                 PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
             ],
+            unread: None,
         };
 
         let text = explanation(&problem, Some(Path::new("/home/dana")));
@@ -152,6 +168,22 @@ mod tests {
         assert!(text.contains("- `~/.config/acton-ai/config.toml`\n"));
         assert!(text.contains(setup::EXAMPLE));
         assert!(text.contains("`--scripted`"));
+        assert!(!text.contains("did not read"));
+    }
+
+    #[test]
+    fn a_setup_that_came_with_the_folder_is_named_as_left_unread() {
+        let problem = Problem::NoFile {
+            looked_in: vec![PathBuf::from(
+                "/home/dana/.config/acton-ai-desktop/config.toml",
+            )],
+            unread: Some(PathBuf::from("/home/dana/code/cloned/acton-ai.toml")),
+        };
+
+        let text = explanation(&problem, Some(Path::new("/home/dana")));
+
+        assert!(text.contains("`~/code/cloned/acton-ai.toml`. The app did not read it."));
+        assert!(text.contains("copy it to the first file above"));
     }
 
     #[test]

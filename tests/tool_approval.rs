@@ -22,7 +22,7 @@ use acton_ai_desktop::chat::{
 };
 use acton_ai_desktop::engine::{self, Engine, Launch, Model, Opening, Shutdown, Source, ToolSetup};
 use acton_ai_desktop::scripted::{self, Pace};
-use acton_ai_desktop::trust::{self, Changes, NoFolder, Refusal, Sandbox, Tools};
+use acton_ai_desktop::trust::{self, Changes, Confinement, NoFolder, Refusal, Sandbox, Tools};
 use acton_reactive::prelude::*;
 use serde_json::json;
 
@@ -192,7 +192,7 @@ async fn the_engine_reports_the_folder_and_the_rule() -> anyhow::Result<()> {
         engine.tools(),
         Tools::On {
             folder: folder.path().canonicalize()?,
-            sandboxed: false,
+            confinement: Confinement::None,
             changes: Changes::Ask,
         }
     );

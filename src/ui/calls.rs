@@ -5,9 +5,11 @@
 //! Clicking the line opens everything the call was given and everything it
 //! returned, and clicking again closes it.
 //!
-//! A call that waits for a yes is open and stays open. It shows exactly
-//! what will run, where, and whether the sandbox is on, above the three
-//! answers the `acton-ai` command also offers.
+//! A call that waits for a yes is open and stays open. It shows what will
+//! run, where, and what the sandbox really keeps in, above the three answers
+//! the `acton-ai` command also offers. A long command or change shows its
+//! start and its end with a count of what is between, and all of it on a
+//! click. A call too long to show in full cannot be allowed from here.
 //!
 //! Two kinds of text meet here and are never mixed. The window's own words
 //! are set in the window's type, outside any box. What the model wrote, and
@@ -26,11 +28,12 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
 
+use super::format;
 use super::transcript::mark;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
-use crate::trust::shown::{self, Change, Side};
+use crate::trust::shown::{self, Change, Extent, Kind, Showing, Side};
 
 /// Names one call in the window: the answer it belongs to and its place in
 /// it. It is the same while the answer arrives and after it has ended, so a
@@ -48,8 +51,10 @@ pub fn key(answer: &EntryId, index: usize) -> CallKey {
 pub struct Tooling {
     /// The calls the person opened.
     pub opened: Rc<HashSet<CallKey>>,
-    /// Where a call runs, in the window's words: the folder, and whether the
-    /// sandbox is on.
+    /// The calls the person asked to see all of, however long.
+    pub whole: Rc<HashSet<CallKey>>,
+    /// Where a call runs, in the window's words: the folder, and what the
+    /// sandbox keeps in.
     pub place: SharedString,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
@@ -234,10 +239,51 @@ fn change(change: &Change, palette: Palette) -> Div {
         .children(lines)
 }
 
+/// A sentence in the window's own words that the person should not miss.
+fn caution(text: impl Into<SharedString>, palette: Palette) -> Div {
+    div()
+        .typeset(Type::SMALL)
+        .text_color(palette.warn)
+        .child(text.into())
+}
+
+/// What stands above the lines of a change: what the call does to the
+/// file, and anything about it the lines alone do not say.
+fn change_heading(lines: &Change, palette: Palette) -> Div {
+    let heading = v_flex().gap(space::S1);
+    match lines.kind {
+        Kind::Edit => heading
+            .child(label(
+                format!("CHANGE · +{} −{}", lines.added, lines.removed),
+                palette,
+            ))
+            .children(lines.unseen.then(|| {
+                caution(
+                    "Some lines that go and come look the same here. They differ in what \
+                     does not show, such as a tab for a space, or a space at the end.",
+                    palette,
+                )
+            })),
+        Kind::Write => heading
+            .child(label(
+                format!(
+                    "WRITES THE WHOLE FILE · {} {}",
+                    lines.added,
+                    if lines.added == 1 { "line" } else { "lines" }
+                ),
+                palette,
+            ))
+            .child(caution(
+                "If the file is already there, everything in it is replaced by these lines.",
+                palette,
+            )),
+    }
+}
+
 /// Everything a call was given: each argument under its name, and the
-/// change it would make to a file.
-fn given(key: &CallKey, tool: &ToolCall, palette: Palette) -> Vec<Div> {
-    let asked = shown::asked(&tool.arguments);
+/// change it would make to a file. With it, how much of the call that is.
+fn given(key: &CallKey, tool: &ToolCall, extent: Extent, palette: Palette) -> (Vec<Div>, Showing) {
+    let asked = shown::asked(&tool.arguments, extent);
     let mut shown: Vec<Div> = asked
         .fields
         .iter()
@@ -258,18 +304,82 @@ fn given(key: &CallKey, tool: &ToolCall, palette: Palette) -> Vec<Div> {
         shown.push(
             v_flex()
                 .gap(space::S1)
-                .child(label(
-                    format!("CHANGE · +{} −{}", lines.added, lines.removed),
-                    palette,
-                ))
+                .child(change_heading(lines, palette))
                 .child(change(lines, palette)),
         );
     }
-    shown
+    (shown, asked.showing)
 }
 
-/// What an opened call shows under its line.
-fn details(key: &CallKey, tool: &ToolCall, palette: Palette) -> Div {
+/// A count of bytes with a comma between thousands.
+fn bytes_of(bytes: usize) -> String {
+    format::count(u64::try_from(bytes).unwrap_or(u64::MAX))
+}
+
+/// Says how much of a call is on screen when that is not simply all of it,
+/// with the button that shows the rest.
+fn extent_note(
+    key: &CallKey,
+    tool: &ToolCall,
+    turn: usize,
+    showing: Showing,
+    tooling: &Tooling,
+    palette: Palette,
+) -> Option<Div> {
+    let (says, button) = match showing {
+        Showing::All => return None,
+        Showing::Shortened => (
+            "Long parts show their start and their end.".to_owned(),
+            Some(("Show all", "Show all of")),
+        ),
+        Showing::Unfolded => (
+            "This is all of it.".to_owned(),
+            Some(("Show less", "Show less of")),
+        ),
+        Showing::TooLong(bytes) => (
+            format!(
+                "This call is too long to show in full here: {} bytes, where {} is the most.",
+                bytes_of(bytes),
+                bytes_of(shown::WHOLE_MAX),
+            ),
+            None,
+        ),
+    };
+    let note = h_flex().gap(space::S3).items_center().child(
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.warn)
+            .child(says),
+    );
+    Some(note.children(button.map(|(text, verb)| {
+        let window = tooling.window.clone();
+        let call = key.clone();
+        Button::new(SharedString::from(format!("{key}-extent")))
+            .label(text)
+            .accessibility_label(format!("{verb} the {} call", shown::name(&tool.name)))
+            .outline()
+            .xsmall()
+            .on_click(move |_, _, cx| {
+                let _ = window.update(cx, |this, cx| this.unfold(call.clone(), turn, cx));
+            })
+    })))
+}
+
+/// What an opened call shows under its line, and how much of the call
+/// that is.
+fn details(
+    key: &CallKey,
+    tool: &ToolCall,
+    turn: usize,
+    tooling: &Tooling,
+    palette: Palette,
+) -> (Div, Showing) {
+    let extent = if tooling.whole.contains(key) {
+        Extent::Whole
+    } else {
+        Extent::Short
+    };
+    let (given, showing) = given(key, tool, extent, palette);
     let returned = match &tool.progress {
         Progress::Finished {
             summary, output, ..
@@ -284,17 +394,23 @@ fn details(key: &CallKey, tool: &ToolCall, palette: Palette) -> Div {
         ),
         Progress::Running | Progress::Unfinished => None,
     };
-    v_flex()
+    let details = v_flex()
         .gap(space::S3)
-        .children(given(key, tool, palette))
-        .children(returned)
+        .children(given)
+        .children(extent_note(key, tool, turn, showing, tooling, palette))
+        .children(returned);
+    (details, showing)
 }
 
 /// The three answers, and what they mean.
+///
+/// `readable` says whether all of the call can be shown. One that cannot be
+/// read in full cannot be allowed: only "Deny" answers it.
 fn answers(
     approval: &ApprovalId,
     tool: &ToolCall,
     open: bool,
+    readable: bool,
     tooling: &Tooling,
     palette: Palette,
 ) -> Div {
@@ -302,11 +418,13 @@ fn answers(
     let button = |id: &str, text: String, answer: Answer| {
         let window = tooling.window.clone();
         let approval = approval.clone();
+        let allows = !matches!(answer, Answer::No);
         Button::new(SharedString::from(format!("{approval}-{id}")))
             .label(text)
             .small()
-            // A question that has only just appeared takes no answer yet.
-            .disabled(!open)
+            // A question that has only just appeared takes no answer yet,
+            // and a call that cannot be read in full is never allowed.
+            .disabled(!open || (allows && !readable))
             .on_click(move |_, view, cx| {
                 let _ = window.update(cx, |this, cx| {
                     this.answer(approval.clone(), answer, view, cx);
@@ -348,10 +466,18 @@ fn answers(
                 )
                 .child(button("no", "Deny".to_owned(), Answer::No).ghost()),
         )
-        .child(div().typeset(Type::SMALL).text_color(palette.mute).child(
-            "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until \
-                     the app closes.",
-        ))
+        .child(
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(if readable {
+                    "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until \
+                     the app closes."
+                } else {
+                    "It cannot be allowed here, because you cannot read all of it. Deny it, \
+                     and ask the model for something shorter."
+                }),
+        )
 }
 
 /// One call of an answer.
@@ -450,25 +576,28 @@ pub fn call(
             })
     };
 
-    let body = opened.then(|| {
-        let border = if asking.is_some() {
-            palette.warn
-        } else {
-            palette.line
-        };
-        v_flex()
-            .ml(size::INDENT)
-            .mt(space::S3)
-            .p(space::S4)
-            .gap(space::S4)
-            .rounded(size::RADIUS)
-            .border_1()
-            .border_color(border)
-            .child(details(&key, tool, palette))
-            .children(
-                asking.map(|(approval, open)| answers(approval, tool, open, tooling, palette)),
-            )
-    });
+    let body =
+        opened.then(|| {
+            let border = if asking.is_some() {
+                palette.warn
+            } else {
+                palette.line
+            };
+            let (details, showing) = details(&key, tool, turn, tooling, palette);
+            let readable = !matches!(showing, Showing::TooLong(_));
+            v_flex()
+                .ml(size::INDENT)
+                .mt(space::S3)
+                .p(space::S4)
+                .gap(space::S4)
+                .rounded(size::RADIUS)
+                .border_1()
+                .border_color(border)
+                .child(details)
+                .children(asking.map(|(approval, open)| {
+                    answers(approval, tool, open, readable, tooling, palette)
+                }))
+        });
 
     v_flex()
         .w_full()
