@@ -32,7 +32,7 @@ use super::tools::{Answer, ApprovalId};
 pub use super::turn::Saving;
 use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
 use crate::account::Effort;
-use crate::caps::{Books, TokenCaps};
+use crate::caps::{Books, Counted, Dollars, TokenCaps};
 use crate::library::note::{AnsweredBy, Sent};
 use crate::trust::{self, Changes};
 
@@ -192,8 +192,8 @@ fn count_again(actor: &ManagedActor<Started, Session>) {
     };
     let session = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        if let Some(caps) = books.caps().await {
-            session.send(Recounted { caps }).await;
+        if let Some(counted) = books.count().await {
+            session.send(Recounted { counted }).await;
         }
     }));
 }
@@ -218,11 +218,13 @@ pub struct Start {
     /// The tools the person is asked about every time, by name: the
     /// shell, where nothing else keeps a command from a saved sign-in.
     pub each_time: Arc<[Arc<str>]>,
-    /// The engine's books, where the setup caps a provider in tokens:
-    /// each turn's task asks them where the count stands.
+    /// The engine's books, where it keeps a count: each turn's task asks
+    /// them what the answer cost and where the count stands.
     pub books: Option<Books>,
-    /// Where those caps stand as the engine starts.
+    /// Where the setup's caps in tokens stand as the engine starts.
     pub caps: TokenCaps,
+    /// What was spent as the engine starts, where the engine can say.
+    pub spend: Option<Dollars>,
     /// The engine's configuration keeper. The session asks it what it
     /// holds when it starts, so that a session its supervisor starts
     /// again goes on sending what was changed while the engine ran.
@@ -262,10 +264,10 @@ enum Handed {
 #[acton_message]
 struct Tick;
 
-/// Where the caps in tokens stand, read again after one was changed.
+/// Where the count stands, read again after a cap was changed.
 #[acton_message]
 struct Recounted {
-    caps: TokenCaps,
+    counted: Counted,
 }
 
 /// One conversation and the turn it may have in flight.
@@ -359,6 +361,7 @@ pub fn configure(
     } else {
         published
     };
+    let spend = feed.borrow().spend.or(start.spend);
     // And for the rule about changes: the person may have changed it on
     // the settings page since the engine started.
     let changes = feed.borrow().changes.or(start.changes);
@@ -366,6 +369,7 @@ pub fn configure(
         .answered_by(answers)
         .asking_each_time(Arc::clone(&start.each_time))
         .counting(caps)
+        .spending(spend)
         .ruled(changes);
     session.model.books.clone_from(&start.books);
     session.model.conversation = Some(conversation.clone());
@@ -429,8 +433,8 @@ pub fn configure(
         })
         // Where the caps stand since one of them was changed.
         .mutate_on_sync::<Recounted>(|actor, ctx| {
-            let caps = Arc::clone(&ctx.message().caps);
-            note(actor, Event::Counted { caps });
+            let Counted { caps, spend } = ctx.message().counted.clone();
+            note(actor, Event::Counted { caps, spend });
         })
         // What the keeper held when the session started. A session its
         // supervisor starts again learns here what was changed while the
@@ -490,11 +494,11 @@ pub fn configure(
             let TurnFinished {
                 answer,
                 outcome,
-                caps,
+                counted,
             } = ctx.message().clone();
             // Published with the end of the turn, in one view.
-            if let Some(caps) = caps {
-                drop(actor.model.state.apply(Event::Counted { caps }));
+            if let Some(Counted { caps, spend }) = counted {
+                drop(actor.model.state.apply(Event::Counted { caps, spend }));
             }
             // A turn that was saved ended when the task that saved it
             // asked what it leaves, not when the saving was done.

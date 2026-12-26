@@ -24,7 +24,7 @@ use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div,
 
 use super::format;
 use super::window::ChatWindow;
-use crate::caps::TokenCaps;
+use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
 use crate::settings::{
     APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
@@ -61,6 +61,10 @@ pub(super) struct Shown<'a> {
     pub(super) wording: Option<&'a Entity<InputState>>,
     /// Where the setup's caps in tokens stand in this run.
     pub(super) caps: &'a TokenCaps,
+    /// What was spent so far, where the engine can say.
+    pub(super) spend: Option<Dollars>,
+    /// The providers that cost money and have no price in the setup.
+    pub(super) unpriced: &'a [String],
 }
 
 /// The chat behind the pane, while an answer arrives there.
@@ -291,6 +295,29 @@ pub fn reached_line(entry: &Entry, caps: &TokenCaps) -> Option<String> {
             format::token_cap(*cap)
         )
     })
+}
+
+/// Whether `entry` is the setup's spend cap, which is where the page
+/// says what was spent.
+fn is_spend_cap(entry: &Entry) -> bool {
+    matches!(&*entry.path, [table, key] if table == "budget" && key == "total_usd")
+}
+
+/// What the line of the spend cap says about dollars: what was spent so
+/// far, and which providers the setup gives no price for. Nothing for
+/// any other setting, and nothing where there is nothing to say.
+///
+/// The figures are the engine's. The app prices nothing.
+#[must_use]
+pub fn spent_lines(entry: &Entry, spend: Option<Dollars>, unpriced: &[String]) -> Vec<String> {
+    if !is_spend_cap(entry) {
+        return Vec::new();
+    }
+    spend
+        .map(format::spend_line)
+        .into_iter()
+        .chain(format::no_price_line(unpriced))
+        .collect()
 }
 
 /// The button that leads to what is picked under the message box.
@@ -757,6 +784,22 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
                 said
             }
         }))
+        .children(
+            spent_lines(entry, shown.spend, shown.unpriced)
+                .into_iter()
+                .map(|line| {
+                    div()
+                        .typeset(Type::SMALL)
+                        .text_color(
+                            if is_spend_cap(entry) && shown.spend.is_some_and(Dollars::reached) {
+                                palette.warn
+                            } else {
+                                palette.ink
+                            },
+                        )
+                        .child(SharedString::from(line))
+                }),
+        )
         .children(offered(entry, shown, palette, cx))
 }
 
@@ -1147,6 +1190,47 @@ mod tests {
             ..cap
         };
         assert_eq!(reached_line(&temperature, &stands(40, 30)), None);
+    }
+
+    #[test]
+    fn the_spend_caps_line_says_what_was_spent_and_which_prices_are_missing() {
+        let spend_cap = Entry {
+            key: Arc::from("budget.total_usd"),
+            path: ["budget", "total_usd"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        let spent = Dollars::exact(420_000, Some(5_000_000));
+        let far = ["far".to_owned()];
+
+        let lines = spent_lines(&spend_cap, Some(spent), &far);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], "$0.42 of the $5.00 spend cap used.");
+        assert!(lines[1].starts_with("The setup gives no price for `far`"));
+        // Without a cap the figure is said to be the run's.
+        assert_eq!(
+            spent_lines(&spend_cap, Some(Dollars { cap: None, ..spent }), &[]),
+            ["$0.42 spent in this run, at the setup's prices."]
+        );
+        // Nothing to say: nothing said, and never a zero.
+        assert!(spent_lines(&spend_cap, None, &[]).is_empty());
+        // A missing price is said without a figure beside it.
+        let only = spent_lines(&spend_cap, None, &far);
+        assert_eq!(only.len(), 1, "{only:?}");
+        assert!(!only[0].contains('$'), "{only:?}");
+
+        // No other setting speaks of dollars.
+        let token_cap = Entry {
+            key: Arc::from("budget.provider_tokens.far"),
+            path: ["budget", "provider_tokens", "far"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        assert!(spent_lines(&token_cap, Some(spent), &far).is_empty());
     }
 
     #[test]

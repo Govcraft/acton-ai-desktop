@@ -478,8 +478,8 @@ mod tests {
             ..cap("local")
         };
         assert_eq!(offered(&absent, &answers), Offer::Nothing);
-        // The spend cap in dollars is not offered: the app shows no
-        // dollars to hold it against.
+        // The spend cap in dollars is not offered yet. The page shows
+        // what was spent on its line.
         let dollars = Entry {
             path: ["budget", "total_usd"]
                 .into_iter()

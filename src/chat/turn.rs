@@ -30,7 +30,7 @@ use runtime::sync::{oneshot, watch};
 
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
-use crate::caps::{Books, TokenCaps};
+use crate::caps::{Bill, Books, Cost, Counted};
 use crate::library::note::{self, AnsweredBy};
 use crate::library::{Noted, OpenChat};
 
@@ -154,9 +154,9 @@ pub struct TurnFinished {
     pub answer: EntryId,
     /// How it ended.
     pub outcome: Outcome,
-    /// Where the setup's caps in tokens stand after it. `None` when no
-    /// provider is capped that way, or the engine did not say.
-    pub caps: Option<TokenCaps>,
+    /// Where the engine's count stands after it. `None` when the engine
+    /// keeps none, or did not say.
+    pub counted: Option<Counted>,
 }
 
 /// Receives the engine's tokens for one turn and passes them on, marked with
@@ -212,6 +212,7 @@ const fn sent(usage: &Usage) -> u64 {
 /// went wrong. It was stopped, and is shown and saved as that.
 fn outcome_of(
     result: Result<CollectedResponse, acton_ai::error::ActonAIError>,
+    cost: impl FnOnce(&Usage) -> Cost,
 ) -> (Outcome, Vec<CompactionRecord>) {
     match result {
         Ok(response) => (
@@ -222,6 +223,7 @@ fn outcome_of(
                 output_tokens: response.usage.output_tokens,
                 turn: response.turn_id.to_string(),
                 cap: None,
+                bill: Bill::of(cost(&response.usage), None),
             },
             response.compactions,
         ),
@@ -396,10 +398,12 @@ pub struct Asked {
 /// Runs one turn, hands what it left to the saved chats if the session is
 /// saved, and reports its outcome to the session.
 ///
-/// Where the setup caps a provider in tokens, the engine is asked where
-/// the count stands once the turn has ended, whichever way it ended: a
-/// turn that failed or was stopped used tokens too. This task asks, so
-/// the session never waits for the engine's accountant.
+/// The engine is asked where its count stands once the turn has ended,
+/// whichever way it ended: a turn that failed or was stopped used tokens
+/// too. This task asks, so the session never waits for the engine's
+/// accountant. What the answer cost is the engine's prices for the
+/// provider the turn was sent to, applied by the engine to the tokens it
+/// says the turn took (`Books::cost`).
 ///
 /// Stopping is hanging up: when `stop` fires, or the session that held its
 /// other end is gone, the engine's future is dropped and the engine cancels
@@ -424,7 +428,11 @@ pub async fn run(
     let (outcome, compactions) = {
         let turn = std::pin::pin!(conversation.send_streaming(question, &relay));
         match future::select(turn, stop).await {
-            Either::Left((result, _)) => outcome_of(result),
+            Either::Left((result, _)) => outcome_of(result, |usage| {
+                books.as_ref().map_or(Cost::NotShown, |books| {
+                    books.cost(&by.provider, usage, &by.place)
+                })
+            }),
             Either::Right(_) => (Outcome::Stopped, Vec::new()),
         }
     };
@@ -433,15 +441,16 @@ pub async fn run(
     if let Err(error) = relay.stop().await {
         tracing::warn!(%error, %answer, "the token relay did not stop cleanly");
     }
-    let caps = match &books {
-        Some(books) => books.caps().await,
+    let counted = match &books {
+        Some(books) => books.count().await,
         None => None,
     };
-    let standing = caps
-        .as_deref()
-        .and_then(|caps| caps.get(by.provider.as_str()))
+    let standing = counted
+        .as_ref()
+        .and_then(|counted| counted.caps.get(by.provider.as_str()))
         .copied();
-    let outcome = outcome.against(standing);
+    let spend = counted.as_ref().and_then(|counted| counted.spend);
+    let outcome = outcome.against(standing, spend);
     if let Some(saving) = &saving {
         let ends = Ends {
             answer: answer.clone(),
@@ -456,7 +465,7 @@ pub async fn run(
         .send(TurnFinished {
             answer,
             outcome,
-            caps,
+            counted,
         })
         .await;
 }
@@ -585,6 +594,7 @@ mod tests {
                     turn: Arc::from(turn),
                     model: Arc::from("gemma3:27b"),
                     cap: None,
+                    bill: Bill::default(),
                 }),
                 ..Row::complete(Role::Assistant, "Done.")
             },
@@ -658,14 +668,16 @@ mod tests {
     fn a_turn_the_engine_let_go_of_was_stopped_and_one_that_broke_failed() {
         use acton_ai::error::ActonAIError;
 
+        let unpriced = |_: &Usage| Cost::NotShown;
         // The app closed, or the turn was cancelled: nothing went wrong.
         for let_go in [
             ActonAIError::runtime_shutdown(),
             ActonAIError::turn_cancelled(),
         ] {
-            assert_eq!(outcome_of(Err(let_go)).0, Outcome::Stopped);
+            assert_eq!(outcome_of(Err(let_go), unpriced).0, Outcome::Stopped);
         }
-        let (outcome, summaries) = outcome_of(Err(ActonAIError::prompt_failed("no route")));
+        let (outcome, summaries) =
+            outcome_of(Err(ActonAIError::prompt_failed("no route")), unpriced);
         assert!(
             matches!(&outcome, Outcome::Failed { reason } if reason.contains("no route")),
             "{outcome:?}"

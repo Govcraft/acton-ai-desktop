@@ -195,6 +195,7 @@ mod tests {
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
             caps: Arc::default(),
+            spend: None,
             changes: None,
             settled: rows
                 .iter()

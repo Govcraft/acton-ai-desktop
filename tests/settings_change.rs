@@ -758,6 +758,11 @@ async fn a_held_change_the_person_leaves_is_given_back_to_the_keeper() -> Outcom
         view.asked.is_none()
     })
     .await?;
+    // The page is told before the change is on its way back. The actor
+    // takes the next thing it is asked only once that is sent, so its
+    // answer to one says that the keeper has the change back.
+    page.change(CAP, "no number", Keep::ThisRun);
+    page.answered().await?;
     // The keeper no longer holds it, whoever has the word.
     assert_eq!(page.keeper_on(&held).await?, NOT_WAITING);
 

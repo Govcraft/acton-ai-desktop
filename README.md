@@ -72,6 +72,23 @@ The engine counts what the provider is sent and what it writes, and refuses its 
 - The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 
+**What a chat costs.** Where your setup file gives a provider a price, the app shows dollars. The prices are yours and the arithmetic is the engine's: the app works out no price itself.
+
+```toml
+[providers.claude.pricing]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+```
+
+- Each receipt says what its answer cost, after its tokens: "38s · 14,210 in, 1,932 out · $0.0421". That is the answer's own cost, not the chat's. Less than a dollar is given to a hundredth of a cent, and less than that reads "under $0.0001".
+- What this run has spent stands once under the models in the list, and on the line of the spend cap on the settings page: "$0.42 spent in this run, at the setup's prices." It goes on across chats, models and folders, and closing the app starts it again.
+- With a spend cap in the file, the figure is what the cap counts: "$0.42 of the $5.00 spend cap used." Each receipt then ends with where the cap stood after its turn, and says when the cap is reached. A total is put on a receipt only against a cap, where it says that it is one.
+- A model on this machine, the models of a ChatGPT plan and the model built into the app show no dollars. They have no price and miss none. When one of them has answered in a run that also spent money, the run's figure says that such a model adds nothing to it.
+- A service that the file gives no price for never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it.
+- Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
+- Where the file names other providers to try when the first cannot answer (`failover`), receipts show no dollars, because the app is not told which of them answered. The run's figure counts each request at the prices of the one that did.
+- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
+
 The app remembers the model and the effort for its next start.
 
 ### See and change the settings

@@ -3,7 +3,7 @@
 //! This is wiring only: the engine, the actors and the bridge are connected
 //! here and nothing is decided here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
-use crate::caps::Books;
+use crate::caps::{Books, Counted};
 use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
@@ -532,11 +532,11 @@ impl Engine {
             notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
         };
 
-        // Where the setup's caps in tokens stand as the engine starts: where
-        // the engines before it in this run left them. One that keeps its
-        // count in a file goes on from what the file says.
-        let (books, caps) = Books::open(&ai).await.unzip();
-        let caps = caps.unwrap_or_default();
+        // Where the count stands as the engine starts: where the engines
+        // before it in this run left it. One that keeps its count in a
+        // file goes on from what the file says.
+        let (books, counted) = Books::open(&ai).await.unzip();
+        let Counted { caps, spend } = counted.unwrap_or_default();
 
         let Carried {
             messages,
@@ -587,6 +587,7 @@ impl Engine {
             },
             books,
             caps: Arc::clone(&caps),
+            spend,
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
         };
@@ -602,6 +603,7 @@ impl Engine {
             live: None,
             answers: start.answers.clone(),
             caps,
+            spend,
             changes: start.changes,
         });
 
@@ -803,6 +805,13 @@ impl Engine {
         self.ai.default_date_in_prompt()
     }
 
+    /// Whether the setup gives `provider` a price, so that the engine can
+    /// say what its answers cost.
+    #[must_use]
+    pub fn is_priced(&self, provider: &str) -> bool {
+        self.ai.is_priced(provider)
+    }
+
     /// Whether a spend cap is in force for every request this engine sends.
     #[must_use]
     pub fn enforces_spend_cap(&self) -> bool {
@@ -901,6 +910,8 @@ pub async fn open_scripted(
         signs_in: false,
         file: None,
         unread: None,
+        // The app's own model costs nothing.
+        unpriced: Vec::new(),
     };
     Ok(Opened {
         engine,
@@ -1120,10 +1131,13 @@ pub async fn open_counting(
     })?;
     let (name, model) = engine.answering();
     let tools = engine.tools();
+    // The engine that runs has the last word on its own providers.
+    let offers = models::as_running(offers, &engine.listed());
+    let providers: BTreeSet<String> = engine.providers().map(str::to_owned).collect();
     let running = Running {
-        // The engine that runs has the last word on its own providers.
-        offers: models::as_running(offers, &engine.listed()),
-        providers: engine.providers().map(str::to_owned).collect(),
+        unpriced: models::unpriced(&offers, &providers, |name| engine.is_priced(name)),
+        offers,
+        providers,
         capped_in,
         ledger,
         signs_in: account.is_some(),
