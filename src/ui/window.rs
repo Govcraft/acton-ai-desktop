@@ -34,7 +34,7 @@ use crate::library::{
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
-    SettingsView, Standing as ChangeStanding,
+    SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
 };
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
@@ -163,6 +163,9 @@ pub struct ChatWindow {
     changes: SettingsIntents,
     /// The setting the person is changing, with what they have typed.
     editing: Option<Editing>,
+    /// The setting whose choices are open, by its key, where a setting
+    /// takes one of a few words.
+    choosing: Option<Arc<str>>,
     /// The field for the word of a change the engine holds, while it
     /// holds one.
     wording: Option<Wording>,
@@ -405,6 +408,7 @@ impl ChatWindow {
             settings: settings_now,
             changes,
             editing: None,
+            choosing: None,
             wording: None,
             settings_open: false,
             settings_focus: cx.focus_handle(),
@@ -701,6 +705,7 @@ impl ChatWindow {
             // and a change that waits for the person's word is given back:
             // nobody types a word for a change they no longer see.
             self.editing = None;
+            self.choosing = None;
             self.wording = None;
             self.changes.send(SettingsIntent::Leave);
             self.composer
@@ -729,6 +734,14 @@ impl ChatWindow {
         let Some(entry) = self.settings.entries.iter().find(|entry| entry.key == *key) else {
             return;
         };
+        // One of a few words is picked from its choices, with no field.
+        if matches!(entry.takes, SettingTakes::OneOf(_)) {
+            self.editing = None;
+            self.choosing = Some(Arc::clone(key));
+            cx.notify();
+            return;
+        }
+        self.choosing = None;
         let has = entry.value.as_deref().unwrap_or_default().to_owned();
         let takes = settings::takes_line(&entry.takes);
         let input = cx.new(|cx| {
@@ -770,9 +783,25 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Asks the engine for the choice the person picked for the setting
+    /// whose choices are open. The choices stay until the engine has made
+    /// the change.
+    pub(super) fn choose_setting(&mut self, word: &Arc<str>, keep: Keep, cx: &mut Context<Self>) {
+        let Some(key) = &self.choosing else {
+            return;
+        };
+        self.changes.send(SettingsIntent::Change {
+            key: Arc::clone(key),
+            written: Arc::clone(word),
+            keep,
+        });
+        cx.notify();
+    }
+
     /// The person leaves the setting as it is after all.
     pub(super) fn keep_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
+        self.choosing = None;
         window.focus(&self.settings_focus, cx);
         cx.notify();
     }
@@ -796,6 +825,7 @@ impl ChatWindow {
     pub(super) fn leave_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wording = None;
         self.editing = None;
+        self.choosing = None;
         self.changes.send(SettingsIntent::Leave);
         window.focus(&self.settings_focus, cx);
         cx.notify();
@@ -843,15 +873,23 @@ impl ChatWindow {
     /// Closes the field of a change the engine has made. One it refused
     /// keeps its field.
     fn close_a_change_that_was_made(&mut self) {
-        let made = self.settings.asked.as_ref().is_some_and(|asked| {
-            matches!(asked.standing, ChangeStanding::Made { .. })
-                && self
-                    .editing
-                    .as_ref()
-                    .is_some_and(|editing| editing.key == asked.key)
-        });
-        if made {
+        let Some(made) = self
+            .settings
+            .asked
+            .as_ref()
+            .filter(|asked| matches!(asked.standing, ChangeStanding::Made { .. }))
+        else {
+            return;
+        };
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.key == made.key)
+        {
             self.editing = None;
+        }
+        if self.choosing.as_ref() == Some(&made.key) {
+            self.choosing = None;
         }
     }
 
@@ -1108,6 +1146,11 @@ impl ChatWindow {
         self.turns = turns;
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
+        // The rule about changes is the session's: the settings page can
+        // change it while the engine runs.
+        if let Some(changes) = view.changes {
+            self.tools.rule(changes);
+        }
         // The engine says the model that was picked answers now.
         if self
             .handed
@@ -1340,6 +1383,7 @@ impl ChatWindow {
                 .editing
                 .as_ref()
                 .map(|editing| (&*editing.key, &editing.input)),
+            choosing: self.choosing.as_deref(),
             wording: self.wording.as_ref().map(|wording| &wording.input),
             caps: &self.caps,
         };

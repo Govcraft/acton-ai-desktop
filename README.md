@@ -80,10 +80,10 @@ The app remembers the model and the effort for its next start.
 
 - The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
 - The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the config file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
-- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does: it asks before each change, and a file that says `auto` is not followed. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
+- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The settings of the `acton-ai` command, such as reading `AGENTS.md`, are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Two kinds of setting can be changed on the page so far: the temperature of the model that answers the chat, and a cap in tokens that the setup has. **Change** on its line opens a field, and the change counts from your next message.
+Three kinds of setting can be changed on the page so far: the temperature of the model that answers the chat, a cap in tokens that the setup has, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
 - **Use in this chat** keeps it until a new chat or another start of the engine, and writes nothing. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
@@ -98,6 +98,15 @@ A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
 - What the engine asks you to type is shown on the page and nowhere else. It is not in the chat, in a saved chat or in a log, so a model cannot read it.
+
+**approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use in this chat** and **Save to the app's file**:
+
+- `deny` refuses every such call without asking you. It counts at once, from the next call. A question that is already on screen stays yours to answer, and your yes to it still counts. The header then says "refuses changes".
+- `ask` shows you each change and waits. Going from `deny` back to `ask` loosens what holds the model back, so the engine holds it until you have typed what it asks for, as it does for a higher cap.
+- `auto` is not offered. The window never changes anything without asking. If something else sets `auto` in the engine, the window still asks, and the line says so.
+- A changed rule ends every "Always allow this tool" you gave before, so `ask` asks again.
+- Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. For this chat only, the line says what the next start will have.
+- The choice is not offered where the window puts no question: when the model has no tools in this chat, and when your setup lists the tools that may run under `[tool_policy]`.
 - The spend cap in dollars is shown and not changed here yet, and a cap is not added or taken away here.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
@@ -192,7 +201,7 @@ Before a tool writes a file, edits one or runs a command, the window shows what 
 
 Your setup can change this in two ways, and the header says so when it does:
 
-- `[cli] approval = "deny"` turns every such call down without asking. The header says "refuses changes".
+- `[cli] approval = "deny"` turns every such call down without asking. The header says "refuses changes". The settings page can change this while the app runs.
 - A `[tool_policy]` section with an `allow` list is your standing yes. The tools it lists run without a question and every other tool is refused. The header says "runs the tools your setup lists without asking".
 
 `approval = "auto"` does not switch the question off here: the app may be stricter than your setup, never looser. The setup's own sandbox and tool rules stay in force.

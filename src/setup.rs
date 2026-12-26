@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use acton_ai::config::{ActonAIConfig, ActonAIDefaults};
+use acton_ai::config::{ActonAIConfig, ActonAIDefaults, CliFileConfig};
 use acton_ai::prelude::ProviderConfig;
 
 use crate::account::Choice;
@@ -176,6 +176,26 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
                 ..ActonAIDefaults::default()
             }),
         ..ActonAIConfig::default()
+    }
+}
+
+/// Tells the engine the window's own rule for a call that can change
+/// something, as the one setting of the `acton-ai` command that the
+/// engine is given.
+///
+/// The engine lists that setting and its keeper takes a change to it, so
+/// the settings page can change the rule while the engine runs. What the
+/// engine is told is the window's rule ([`Changes::mode`]) and never the
+/// file's own word: a file that says `auto` reads `ask` here, because the
+/// window asks.
+#[must_use]
+pub fn with_approval(config: ActonAIConfig, changes: Changes) -> ActonAIConfig {
+    ActonAIConfig {
+        cli: Some(CliFileConfig {
+            approval: Some(changes.mode()),
+            ..CliFileConfig::default()
+        }),
+        ..config
     }
 }
 
@@ -597,6 +617,39 @@ approval = "auto"
         assert!(chat.mcp_servers.is_empty());
         assert!(chat.cli.is_none());
         assert!(chat.persistence.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_engine_is_told_the_windows_rule_and_nothing_else_of_the_commands()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use acton_ai::config::ApprovalMode;
+
+        let whole = acton_ai::config::from_str(
+            "default_provider = \"local\"\n\n[providers.local]\ntype = \"ollama\"\n\
+             model = \"a-model\"\n\n[cli]\napproval = \"auto\"\nagents_md = false\n\
+             default_session = \"main\"\n",
+        )?;
+        // The file says auto. The window asks, and that is what is told.
+        let changes = Changes::in_setup(&whole);
+        assert_eq!(changes, Changes::Ask);
+
+        let told = with_approval(chat_only(whole), changes);
+
+        let cli = told.cli.ok_or("the engine is told no rule")?;
+        assert_eq!(cli.approval, Some(ApprovalMode::Ask));
+        assert_eq!(cli.agents_md, None);
+        assert_eq!(cli.default_session, None);
+        assert_eq!(cli.default_system_prompt, None);
+        // What a chat needs is as it was.
+        assert_eq!(told.default_provider.as_deref(), Some("local"));
+        assert!(told.providers.contains_key("local"));
+
+        let refused = with_approval(ActonAIConfig::default(), Changes::Refuse);
+        assert_eq!(
+            refused.cli.and_then(|cli| cli.approval),
+            Some(ApprovalMode::Deny)
+        );
         Ok(())
     }
 

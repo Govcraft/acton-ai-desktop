@@ -35,8 +35,10 @@ use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
 use acton_reactive::prelude::*;
 
 use super::held::{ForEyes, Held};
+use super::here;
 use super::state::{
-    By, Effect, Entry, Event, Keep, Kept, Next, Outcome, SettingsState, SettingsView, Takes, Value,
+    By, Choice, Effect, Entry, Event, Keep, Kept, Next, Outcome, SettingsState, SettingsView,
+    Takes, Value,
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
@@ -216,7 +218,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             let event = Event::Listed {
                 revision: listed.revision,
                 file: listed.file.clone(),
-                entries: listed.entries.iter().map(entry).collect(),
+                entries: entries(listed),
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -296,6 +298,7 @@ pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
         Value::Number(number) => SettingChange::set(key, number.get()),
         // A count the page took is one a setup file can hold.
         Value::Whole(whole) => SettingChange::set(key, i64::try_from(whole).unwrap_or(i64::MAX)),
+        Value::Word(word) => SettingChange::set(key, word.to_string()),
     }];
     match keep {
         Keep::ThisRun => ChangeSettings::for_this_run(change, Caller::Person),
@@ -478,8 +481,8 @@ async fn deliver(outbound: Vec<Outbound>) {
 /// its file, and the app starts every engine without that part of the
 /// file, so it would not be true here.
 fn entry(setting: &SettingEntry) -> Entry {
+    let key = setting.key.join(".");
     Entry {
-        key: Arc::from(setting.key.join(".")),
         name: Arc::from(setting.name),
         group: Arc::from(setting.group.name()),
         about: Arc::from(setting.about),
@@ -502,9 +505,45 @@ fn entry(setting: &SettingEntry) -> Entry {
             .as_ref()
             .map(|provider| Arc::from(provider.name.as_str())),
         path: setting.key.iter().cloned().collect(),
-        takes: takes(&setting.kind),
+        takes: here::taken_here(&key, takes(&setting.kind)),
         at_once: setting.when == SettingWhen::AtOnce,
+        key: Arc::from(key),
     }
+}
+
+/// The keeper's list as the page's entries.
+///
+/// What the next start has for the rule about changes is the window's
+/// own reading of the file, and it is said only where the keeper has the
+/// file the app starts from: the app's own. Of any other file the keeper
+/// knows nothing, so what it concludes about a next start would not be
+/// true here.
+fn entries(listed: &Listed) -> Vec<Entry> {
+    listed
+        .entries
+        .iter()
+        .map(|setting| {
+            let listed_as = entry(setting);
+            if &*listed_as.key != here::APPROVAL {
+                return listed_as;
+            }
+            let next = setting
+                .next
+                .as_ref()
+                .filter(|_| listed.file.is_some())
+                .and_then(|next| {
+                    let rule = here::next_rule(
+                        setting.value.as_ref().map(ToString::to_string).as_deref(),
+                        next.value.as_ref().map(ToString::to_string).as_deref(),
+                    )?;
+                    Some(Next {
+                        shown: Arc::from(rule.label()),
+                        source: Arc::from(next.source.shown()),
+                    })
+                });
+            Entry { next, ..listed_as }
+        })
+        .collect()
 }
 
 /// What a change to a setting of this kind takes, as far as the page has
@@ -520,6 +559,17 @@ pub fn takes(kind: &SettingKind) -> Takes {
             }
         }
         SettingKind::Tokens => Takes::Tokens,
+        SettingKind::Choice(choices) => choices
+            .iter()
+            .map(|choice| {
+                Some(Choice {
+                    word: Arc::from(choice.value.as_str()?),
+                    means: Arc::from(choice.note.as_str()),
+                })
+            })
+            .collect::<Option<Arc<[Choice]>>>()
+            // A choice that is not between words has no control here.
+            .map_or(Takes::Other, Takes::OneOf),
         _ => Takes::Other,
     }
 }
@@ -561,7 +611,7 @@ mod tests {
         let path = ["providers", "gpt-5.2", "temperature"].map(str::to_owned);
         let value = Value::Number(Finite::written("0.2").expect("a number"));
 
-        let for_now = change(&path, value, Keep::ThisRun);
+        let for_now = change(&path, value.clone(), Keep::ThisRun);
         assert_eq!(for_now.by, Caller::Person);
         assert_eq!(for_now.keep, KeepSetting::ThisRun);
         assert_eq!(

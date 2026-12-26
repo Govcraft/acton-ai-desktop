@@ -27,8 +27,8 @@ use super::window::ChatWindow;
 use crate::caps::TokenCaps;
 use crate::chat::state::Answers;
 use crate::settings::{
-    Asked, By, Change, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer, Picked,
-    SettingsView, Standing, Takes, Was, grouped, here, offer,
+    APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
+    Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -54,6 +54,9 @@ pub(super) struct Shown<'a> {
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
     pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
+    /// The setting whose choices are open, by its key, where a setting
+    /// takes one of a few words.
+    pub(super) choosing: Option<&'a str>,
     /// The field for the word of a change the engine holds.
     pub(super) wording: Option<&'a Entity<InputState>>,
     /// Where the setup's caps in tokens stand in this run.
@@ -169,7 +172,8 @@ pub fn takes_line(takes: &Takes) -> String {
     match takes {
         Takes::Number { least, most } => format!("{least} to {most}"),
         Takes::Tokens => "tokens, above zero".to_owned(),
-        Takes::Other => String::new(),
+        // One of a few words is picked, not typed.
+        Takes::OneOf(_) | Takes::Other => String::new(),
     }
 }
 
@@ -189,6 +193,52 @@ pub const fn keeps_note(saves: bool) -> &'static str {
     }
 }
 
+/// One choice of a setting that takes one of a few words: the word, and
+/// what the engine says it means.
+#[must_use]
+pub fn choice_line(choice: &Choice) -> String {
+    if choice.means.is_empty() {
+        choice.word.to_string()
+    } else {
+        format!("{}: {}", choice.word, choice.means)
+    }
+}
+
+/// What the choices for the rule about changes say underneath.
+///
+/// What a saved choice does at the next start is what the app does: it
+/// reads its own file when it starts, where `deny` refuses and anything
+/// else asks.
+#[must_use]
+pub const fn rule_note(saves: bool) -> &'static str {
+    if saves {
+        "It counts at once, from the next call that can change something. A question that is \
+         already on screen stays yours to answer. For this chat only, it lasts until a new \
+         chat or another start of the engine, and the file stays as it is. Saved, it is \
+         written to the app's own file, and the window starts with it from then on: saved as \
+         deny, every change is refused at each start until you change it back."
+    } else {
+        "It counts at once, from the next call that can change something. A question that is \
+         already on screen stays yours to answer. It lasts until a new chat or another start \
+         of the engine. It cannot be saved: the app writes only to a file of its own."
+    }
+}
+
+/// What the choices for the rule about changes leave out, and what going
+/// back to asking takes.
+pub const RULE_HELD: &str = "To go from deny back to ask, the engine has you type something \
+    first, so that nothing but you can do it. Auto is not offered: this window never changes \
+    anything without asking.";
+
+/// From when a change to the setting under `key` counts.
+const fn counts_from(approval: bool) -> &'static str {
+    if approval {
+        "It counts from the next call that can change something."
+    } else {
+        "It counts from your next message."
+    }
+}
+
 /// What became of the change the person asked for, in a sentence.
 #[must_use]
 pub fn standing_line(asked: &Asked) -> String {
@@ -196,11 +246,14 @@ pub fn standing_line(asked: &Asked) -> String {
         (Standing::Asking, _) => "Asking the engine".to_owned(),
         (Standing::Made { note }, keep) => {
             let kept = match keep {
-                Keep::ThisRun => "Changed for this chat. It counts from your next message.",
-                Keep::Saved => "Changed and saved. It counts from your next message.",
+                Keep::ThisRun => "Changed for this chat.",
+                Keep::Saved => "Changed and saved.",
             };
-            note.as_ref()
-                .map_or_else(|| kept.to_owned(), |note| format!("{kept} {note}"))
+            let counts = counts_from(&*asked.key == APPROVAL);
+            note.as_ref().map_or_else(
+                || format!("{kept} {counts}"),
+                |note| format!("{kept} {counts} {note}"),
+            )
         }
         (Standing::Refused(why), _) => why.to_string(),
         (Standing::Unknown, _) => NOT_KNOWN.to_owned(),
@@ -309,10 +362,11 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
 }
 
 /// What can be changed on the page, said at its top.
-pub const CAN_BE_CHANGED: &str = "Two kinds of setting can be changed here so far: the \
-    temperature of the model that answers this chat, and a cap in tokens the setup has. The \
-    model and the effort are picked under the message box. The other settings are shown and \
-    cannot be changed here yet.";
+pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: the \
+    temperature of the model that answers this chat, a cap in tokens the setup has, and \
+    whether you are asked before a change or every change is refused. The model and the \
+    effort are picked under the message box. The other settings are shown and cannot be \
+    changed here yet.";
 
 /// What the field for a cap says about lowering and raising it.
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
@@ -434,6 +488,78 @@ fn editor(
         .children((entry.takes == Takes::Tokens).then(|| note(CAP_NOTE, palette)))
 }
 
+/// The choices of a setting that takes one of a few words, each with the
+/// ways to keep it.
+fn chooser(
+    entry: &Entry,
+    choices: &[Choice],
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
+    let name = called(entry);
+    let saves = shown.view.saves_to.is_some();
+    let asking = shown
+        .view
+        .asked
+        .as_ref()
+        .is_some_and(|asked| asked.standing == Standing::Asking);
+    let key = &entry.key;
+    v_flex()
+        .gap(space::S2)
+        .children(choices.iter().map(|choice| {
+            let word = &choice.word;
+            let (for_now, to_save) = (Arc::clone(word), Arc::clone(word));
+            h_flex()
+                .gap(space::S3)
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .typeset(Type::SMALL)
+                        .child(SharedString::from(choice_line(choice))),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("setting-use-{key}-{word}")))
+                        .label("Use in this chat")
+                        .accessibility_label(format!("Use {word} for {name} in this chat"))
+                        .primary()
+                        .xsmall()
+                        .disabled(asking)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_setting(&for_now, Keep::ThisRun, cx);
+                        })),
+                )
+                .children(saves.then(|| {
+                    Button::new(SharedString::from(format!("setting-save-{key}-{word}")))
+                        .label("Save to the app's file")
+                        .accessibility_label(format!(
+                            "Save {word} for {name} to the app's own file"
+                        ))
+                        .outline()
+                        .xsmall()
+                        .disabled(asking)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_setting(&to_save, Keep::Saved, cx);
+                        }))
+                }))
+        }))
+        .child(
+            div().child(
+                Button::new(SharedString::from(format!("setting-keep-{key}")))
+                    .label("Cancel")
+                    .accessibility_label(format!("Leave {name} as it is"))
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.keep_setting(window, cx);
+                    })),
+            ),
+        )
+        .child(note(rule_note(saves), palette))
+        .children((&*entry.key == APPROVAL).then(|| note(RULE_HELD, palette)))
+}
+
 /// The box for a change the engine holds: what the change means in the
 /// engine's sentences, the engine's word, a field to type it in, and the
 /// way out.
@@ -508,7 +634,7 @@ fn offered(
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let key = &entry.key;
-    match offer(entry, shown.answers) {
+    match offer(entry, shown.answers, shown.tools) {
         Offer::Nothing => None,
         Offer::WhenItAnswers => Some(note(WHEN_IT_ANSWERS, palette)),
         Offer::Pick(picked) => Some(
@@ -522,8 +648,7 @@ fn offered(
                     })),
             ),
         ),
-        Offer::Change => {
-            let editing = shown.editing.filter(|(editing, _)| *editing == &**key);
+        Offer::Change | Offer::Choose => {
             let asked = shown.view.asked.as_ref().filter(|asked| asked.key == *key);
             // A change the engine holds has the word's box in the place
             // of the field for the value.
@@ -534,22 +659,29 @@ fn offered(
             if let Some((held, input)) = held {
                 return Some(word_box(entry, held, input, palette, cx));
             }
-            let control = editing.map_or_else(
-                || {
-                    let entry_key = Arc::clone(key);
-                    div().child(
-                        Button::new(SharedString::from(format!("setting-change-{key}")))
-                            .label("Change")
-                            .accessibility_label(format!("Change {}", called(entry)))
-                            .outline()
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_setting(&entry_key, window, cx);
-                            })),
-                    )
-                },
-                |(_, input)| editor(entry, input, shown, palette, cx),
-            );
+            // Open: the choices of a setting that takes one of a few
+            // words, or the field for any other.
+            let open = match &entry.takes {
+                Takes::OneOf(choices) => (shown.choosing == Some(&**key))
+                    .then(|| chooser(entry, choices, shown, palette, cx)),
+                _ => shown
+                    .editing
+                    .filter(|(editing, _)| *editing == &**key)
+                    .map(|(_, input)| editor(entry, input, shown, palette, cx)),
+            };
+            let control = open.unwrap_or_else(|| {
+                let entry_key = Arc::clone(key);
+                div().child(
+                    Button::new(SharedString::from(format!("setting-change-{key}")))
+                        .label("Change")
+                        .accessibility_label(format!("Change {}", called(entry)))
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_setting(&entry_key, window, cx);
+                        })),
+                )
+            });
             Some(
                 v_flex()
                     .gap(space::S2)
@@ -578,7 +710,7 @@ fn offered(
 /// else, and what the page offers to do about it.
 fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A sentence about what is picked under the message box leads there.
-    let leads = matches!(offer(entry, shown.answers), Offer::Pick(_));
+    let leads = matches!(offer(entry, shown.answers, shown.tools), Offer::Pick(_));
     let key = &entry.key;
     v_flex()
         .min_w_0()
@@ -770,6 +902,54 @@ mod tests {
             kept: Kept::ThisRun,
             by: By::Person,
         }
+    }
+
+    #[test]
+    fn a_choice_is_its_word_and_what_the_engine_says_it_means() {
+        let choice = |word: &str, means: &str| Choice {
+            word: Arc::from(word),
+            means: Arc::from(means),
+        };
+        assert_eq!(
+            choice_line(&choice(
+                "deny",
+                "refuses every tool that can change something"
+            )),
+            "deny: refuses every tool that can change something"
+        );
+        assert_eq!(choice_line(&choice("on", "")), "on");
+        assert_eq!(takes_line(&Takes::OneOf(Arc::from([choice("on", "")]))), "");
+    }
+
+    #[test]
+    fn a_changed_rule_is_said_to_count_from_the_next_call() {
+        let rule = |keep| Asked {
+            key: Arc::from(APPROVAL),
+            keep,
+            standing: Standing::Made { note: None },
+        };
+        assert_eq!(
+            standing_line(&rule(Keep::ThisRun)),
+            "Changed for this chat. It counts from the next call that can change something."
+        );
+        assert_eq!(
+            standing_line(&rule(Keep::Saved)),
+            "Changed and saved. It counts from the next call that can change something."
+        );
+    }
+
+    #[test]
+    fn the_note_on_the_rule_says_what_a_saved_deny_does_at_the_next_start() {
+        let saved = rule_note(true);
+        assert!(saved.contains("the window starts with it from then on"));
+        assert!(saved.contains("saved as deny, every change is refused at each start"));
+        assert!(saved.contains("already on screen stays yours to answer"));
+        // Where nothing can be saved, nothing is said about a next start.
+        let for_now = rule_note(false);
+        assert!(for_now.contains("It cannot be saved"));
+        assert!(!for_now.contains("from then on"));
+        assert!(RULE_HELD.contains("Auto is not offered"));
+        assert!(RULE_HELD.contains("type something"));
     }
 
     #[test]
@@ -973,6 +1153,7 @@ mod tests {
     fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
         assert!(CAN_BE_CHANGED.contains("temperature"));
         assert!(CAN_BE_CHANGED.contains("a cap in tokens"));
+        assert!(CAN_BE_CHANGED.contains("asked before a change"));
         assert!(CAN_BE_CHANGED.contains("under the message box"));
         assert_eq!(
             pick_label(Picked::Model),
