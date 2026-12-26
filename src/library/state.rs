@@ -98,7 +98,7 @@ pub struct LibraryView {
 /// Something that happened.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The library started, or started again. The store is ready.
+    /// The library started. The store is ready.
     Started,
     /// A turn of a chat ended, however it ended.
     TurnEnded(Turn),
@@ -216,9 +216,6 @@ impl LibraryState {
         match event {
             Event::Started => {
                 self.started = true;
-                // An answer the last incarnation waited for will not come
-                // to this one.
-                self.out = None;
                 let mut effects = vec![Effect::List];
                 effects.extend(self.next());
                 effects
@@ -552,22 +549,6 @@ mod tests {
         assert_eq!(
             state.apply(Event::Started),
             vec![Effect::List, create(&chat)]
-        );
-    }
-
-    #[test]
-    fn a_library_that_starts_again_goes_on_with_what_waited() {
-        let chat = ChatId::new();
-        let (mut state, save) = holding(&chat);
-        let first = turn(&chat, "one", Some("1"));
-        let second = turn(&chat, "two", Some("2"));
-        state.apply(Event::TurnEnded(first));
-        state.apply(Event::TurnEnded(second.clone()));
-
-        // The answer to the first went to an incarnation that is gone.
-        assert_eq!(
-            state.apply(Event::Started),
-            vec![Effect::List, save(second)]
         );
     }
 
