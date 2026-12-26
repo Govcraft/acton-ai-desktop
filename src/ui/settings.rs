@@ -23,6 +23,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
 use super::format;
+use super::reveal::Reveal;
 use super::window::ChatWindow;
 use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
@@ -59,6 +60,8 @@ pub(super) struct Shown<'a> {
     pub(super) choosing: Option<&'a str>,
     /// The field for the word of a change the engine holds.
     pub(super) wording: Option<&'a Entity<InputState>>,
+    /// Where the page is scrolled to, and what is to be brought into view.
+    pub(super) reveal: &'a Reveal,
     /// Where the setup's caps in tokens stand in this run.
     pub(super) caps: &'a TokenCaps,
     /// What was spent so far, where the engine can say.
@@ -695,7 +698,11 @@ fn offered(
                 _ => None,
             });
             if let Some((held, input)) = held {
-                return Some(word_box(entry, held, input, palette, cx));
+                return Some(
+                    shown
+                        .reveal
+                        .part(key, word_box(entry, held, input, palette, cx)),
+                );
             }
             // Open: the choices of a setting that takes one of a few
             // words, or the field for any other.
@@ -721,23 +728,26 @@ fn offered(
                 )
             });
             Some(
-                v_flex()
-                    .gap(space::S2)
-                    .child(control)
-                    .children(asked.map(|asked| {
-                        let amiss =
-                            matches!(asked.standing, Standing::Refused(_) | Standing::Unknown);
-                        div()
-                            .typeset(Type::SMALL)
-                            .text_color(if amiss { palette.warn } else { palette.mute })
-                            .child(SharedString::from(standing_line(asked)))
-                    }))
-                    .children(reached_line(entry, shown.caps).map(|reached| {
-                        div()
-                            .typeset(Type::SMALL)
-                            .text_color(palette.warn)
-                            .child(SharedString::from(reached))
-                    })),
+                shown.reveal.part(
+                    key,
+                    v_flex()
+                        .gap(space::S2)
+                        .child(control)
+                        .children(asked.map(|asked| {
+                            let amiss =
+                                matches!(asked.standing, Standing::Refused(_) | Standing::Unknown);
+                            div()
+                                .typeset(Type::SMALL)
+                                .text_color(if amiss { palette.warn } else { palette.mute })
+                                .child(SharedString::from(standing_line(asked)))
+                        }))
+                        .children(reached_line(entry, shown.caps).map(|reached| {
+                            div()
+                                .typeset(Type::SMALL)
+                                .text_color(palette.warn)
+                                .child(SharedString::from(reached))
+                        })),
+                ),
             )
         }
     }
@@ -911,6 +921,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(shown.reveal.scrolled())
         .px(space::S7)
         .py(space::S6)
         .child(

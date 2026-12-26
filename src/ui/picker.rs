@@ -113,6 +113,9 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
     )
 }
 
+/// One model of the list. This is where a long name is read in full: it
+/// goes on over as many lines as it takes, and the note stands under it
+/// where both do not fit side by side.
 fn line(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let answers = line.standing == Standing::Answering;
     h_flex()
@@ -121,18 +124,22 @@ fn line(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWi
         .justify_between()
         .child(
             h_flex()
+                .flex_1()
                 .min_w_0()
-                .gap(space::S3)
+                .flex_wrap()
+                .gap_x(space::S3)
                 .items_baseline()
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .max_w_full()
                         .typeset(if answers { Type::UI_STRONG } else { Type::UI })
                         .child(SharedString::from(line.offer.name.clone())),
                 )
                 .child(
                     div()
                         .min_w_0()
+                        .max_w_full()
                         .truncate()
                         .typeset(Type::META)
                         .text_color(palette.mute)
@@ -224,7 +231,9 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
     let counted = shown.menu.lines.iter().any(|line| line.cap.is_some());
     v_flex()
         .id("models")
-        .flex_none()
+        // In a low window the list gives way and scrolls, so that the
+        // message box under it stays whole.
+        .min_h_0()
         .max_h(px(TALLEST))
         .overflow_y_scroll()
         .mx(space::S7)

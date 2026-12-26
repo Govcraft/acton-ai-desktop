@@ -10,6 +10,7 @@ mod calls;
 mod chrome;
 mod format;
 mod picker;
+mod reveal;
 mod settings;
 mod setup;
 mod shell;

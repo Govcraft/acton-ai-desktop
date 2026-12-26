@@ -576,17 +576,18 @@ pub fn own_effort(own: Effort) -> String {
     own.map_or_else(|| effort(None), |own| format!("the setup file's: {own}"))
 }
 
-/// What the status row says answers the next message: the model, and the
-/// effort it is asked for or that it is sent none. `own` is the effort the
-/// setup file sets for the model, which goes out when none is picked.
-pub fn answers_next(model: &str, asked: Effort, own: Effort, takes_effort: bool) -> String {
-    match (takes_effort, asked) {
-        (false, _) => format!("{model} · no effort setting"),
-        (true, Some(asked)) => format!("{model} · effort: {asked}"),
-        (true, None) => match own {
-            Some(own) => format!("{model} · effort: {own}, from the setup file"),
-            None => format!("{model} · effort: {}", effort(None)),
-        },
+/// What the status row says after the model that answers the next message:
+/// the effort it is asked for, or that it is sent none. `own` is the effort
+/// the setup file sets for the model, which goes out when none is picked.
+///
+/// It stands apart from the model's name, because a long name is cut short
+/// in a narrow window and the effort is not.
+pub fn effort_next(asked: Effort, own: Effort, takes_effort: bool) -> String {
+    match (takes_effort, asked, own) {
+        (false, ..) => "no effort setting".to_owned(),
+        (true, Some(asked), _) => format!("effort: {asked}"),
+        (true, None, Some(own)) => format!("effort: {own}, from the setup file"),
+        (true, None, None) => format!("effort: {}", effort(None)),
     }
 }
 
@@ -1491,34 +1492,31 @@ mod tests {
     }
 
     #[test]
-    fn the_status_row_says_what_answers_next_and_with_what_effort() {
+    fn the_status_row_says_with_what_effort_the_next_message_is_answered() {
         use acton_ai::llm::ReasoningEffort;
 
+        assert_eq!(effort_next(None, None, true), "effort: the model's own");
         assert_eq!(
-            answers_next("gemma3", None, None, true),
-            "gemma3 · effort: the model's own"
-        );
-        assert_eq!(
-            answers_next("gpt-stand-in", Some(ReasoningEffort::High), None, true),
-            "gpt-stand-in · effort: high"
+            effort_next(Some(ReasoningEffort::High), None, true),
+            "effort: high"
         );
         // An effort the setup file sets goes out when none is picked, so
         // it is named. A pick in the window wins over it.
         let files = Some(ReasoningEffort::Medium);
         assert_eq!(
-            answers_next("gemma3", None, files, true),
-            "gemma3 · effort: medium, from the setup file"
+            effort_next(None, files, true),
+            "effort: medium, from the setup file"
         );
         assert_eq!(
-            answers_next("gemma3", Some(ReasoningEffort::Low), files, true),
-            "gemma3 · effort: low"
+            effort_next(Some(ReasoningEffort::Low), files, true),
+            "effort: low"
         );
         assert_eq!(own_effort(files), "the setup file's: medium");
         assert_eq!(own_effort(None), "the model's own");
         // A provider that is sent none says so, whatever was picked.
         assert_eq!(
-            answers_next("claude-sonnet", Some(ReasoningEffort::High), files, false),
-            "claude-sonnet · no effort setting"
+            effort_next(Some(ReasoningEffort::High), files, false),
+            "no effort setting"
         );
         let named: Vec<String> = crate::account::EFFORTS
             .iter()

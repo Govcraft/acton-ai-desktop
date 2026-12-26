@@ -18,6 +18,7 @@ use gpui_kit::{
 use super::account::{AccountPanel, Lists};
 use super::calls::{CallKey, Tooling};
 use super::picker::{self, Shown};
+use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{chrome, format, settings, sidebar, transcript};
@@ -46,6 +47,10 @@ actions!(
         StopTurn
     ]
 );
+
+/// How much sooner a model's long name is cut short under the message box
+/// than the place its requests go to, which stands beside it.
+const NAME_GIVES_WAY: f32 = 100.0;
 
 /// The key context of the chat window, for its shortcuts.
 const KEY_CONTEXT: &str = "Chat";
@@ -171,6 +176,9 @@ pub struct ChatWindow {
     /// The field for the word of a change the engine holds, while it
     /// holds one.
     wording: Option<Wording>,
+    /// Where the settings page is scrolled to. What opens on it is brought
+    /// into view.
+    reveal: Reveal,
     /// Whether the settings are open in the place of the chat.
     settings_open: bool,
     /// What has the keyboard while the settings are open, so that the
@@ -288,6 +296,13 @@ impl ChatWindow {
             while held.changed().await {
                 let view = held.latest();
                 let shown = this.update_in(cx, |this, window, cx| {
+                    // What the engine answers stands under the line it is
+                    // about: the box for a word, or a sentence.
+                    if let Some(asked) = view.asked.as_ref()
+                        && this.settings.asked.as_ref() != Some(asked)
+                    {
+                        this.reveal.show(&asked.key);
+                    }
                     this.settings = view;
                     this.close_a_change_that_was_made();
                     this.field_for_a_held_change(window, cx);
@@ -413,6 +428,7 @@ impl ChatWindow {
             editing: None,
             choosing: None,
             wording: None,
+            reveal: Reveal::default(),
             settings_open: false,
             settings_focus: cx.focus_handle(),
             queued: None,
@@ -702,6 +718,16 @@ impl ChatWindow {
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
+            self.reveal.rewind();
+            // A change that waits for a word is what the page is open for.
+            if let Some(asked) = self
+                .settings
+                .asked
+                .as_ref()
+                .filter(|_| self.wording.is_some())
+            {
+                self.reveal.show(&asked.key);
+            }
             window.focus(&self.settings_focus, cx);
         } else {
             // A value that was typed and not sent is let go with the page,
@@ -741,6 +767,7 @@ impl ChatWindow {
         if matches!(entry.takes, SettingTakes::OneOf(_)) {
             self.editing = None;
             self.choosing = Some(Arc::clone(key));
+            self.reveal.show(key);
             cx.notify();
             return;
         }
@@ -767,6 +794,7 @@ impl ChatWindow {
             input,
             _events: events,
         });
+        self.reveal.show(key);
         cx.notify();
     }
 
@@ -1390,6 +1418,7 @@ impl ChatWindow {
                 .map(|editing| (&*editing.key, &editing.input)),
             choosing: self.choosing.as_deref(),
             wording: self.wording.as_ref().map(|wording| &wording.input),
+            reveal: &self.reveal,
             caps: &self.caps,
             spend: self.spend,
             unpriced: &self.running.unpriced,
@@ -1610,8 +1639,11 @@ impl ChatWindow {
     fn status(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let menu = self.menu();
         let answering = menu.answering().map(|line| &line.offer);
-        let next = format::answers_next(
-            answering.map_or(&*self.answers.model, |offer| offer.name.as_str()),
+        let model = answering.map_or_else(
+            || self.answers.model.to_string(),
+            |offer| offer.name.clone(),
+        );
+        let effort = format::effort_next(
             self.answers.effort,
             answering.and_then(|offer| offer.own_effort),
             answering.is_none_or(|offer| !offer.efforts.is_empty()),
@@ -1624,24 +1656,36 @@ impl ChatWindow {
                 .last()
                 .map_or_else(turns::idle_hint, turns::Turn::status)
         };
+        // What is happening now takes a line of its own where both do not
+        // fit on one. A model's name that is too long even then is cut short,
+        // and what stands after it is not.
         h_flex()
+            .flex_wrap()
             .justify_between()
-            .gap(space::S5)
+            .gap_x(space::S5)
+            .gap_y(space::S2)
             .typeset(Type::META)
             .text_color(palette.mute)
             .child(
                 h_flex()
                     .min_w_0()
+                    .max_w_full()
                     .gap(space::S3)
                     .child(
-                        div().flex_none().child(
-                            Button::new("answers")
-                                .label(next)
-                                .tooltip("Change the model or the effort")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
-                        ),
+                        Button::new("answers")
+                            .accessibility_label(format!("{model} · {effort}"))
+                            .tooltip("Change the model or the effort")
+                            .ghost()
+                            .xsmall()
+                            .min_w_0()
+                            .flex_shrink(NAME_GIVES_WAY)
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .child(div().min_w_0().truncate().child(model))
+                                    .child(div().flex_none().child(format!(" · {effort}"))),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
                     )
                     .children(place.map(|place| div().min_w_0().truncate().child(place)))
                     .children(self.queued.as_ref().map(|waiting| {
