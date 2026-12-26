@@ -257,7 +257,7 @@ Each call is one line in the answer: the tool, what it was given, and how it wen
 Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny". Where every command is asked about, a command's question has only the first and the last.
 
 - A file edit is shown as the lines that go and the lines that come. A file write is shown as every line it writes, under a notice that it replaces the whole file.
-- A long command or change shows its start and its end and says how much is between them. "Show all" shows the rest. A call of more than 200,000 bytes cannot be shown in full, so it cannot be allowed: only "Deny" answers it.
+- A long command or change shows its start and its end and says how much is between them. "Show all" shows the rest. A call of more than 200,000 bytes cannot be shown in full, so it is refused without a question, and its line says so. The result of a call is shortened in the same way, with its own "Show all".
 - Characters that do not show, or that change the direction text reads in, are replaced by a visible mark.
 - Nothing you type in the message box answers the question, and `Enter` there never allows a call. The three buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
 - `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.

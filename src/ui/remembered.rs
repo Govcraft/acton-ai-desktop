@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use acton_ai::approval::make_safe;
 use acton_ai::memory::MEMORY_WRITE_TOOLS;
 use acton_ai::memory::facts::MIN_MEMORY_WINDOW_TOKENS;
 use gpui_kit::component::v_flex;
@@ -216,16 +217,18 @@ pub(super) fn section(
         .child(label("PROJECT MEMORY", palette));
     match view {
         MemoryView::Off(why) => section.child(note(off(why))),
-        MemoryView::On(told) => section
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .child(div().typeset(Type::META).child(
-                        shown::safe(&format::folder(&told.project, home)).replace('\n', " "),
-                    ))
-                    .child(note(given(told))),
-            )
-            .children(who_decides(tools).map(|says| note(says.to_owned()))),
+        MemoryView::On(told) => {
+            section
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .child(div().typeset(Type::META).child(
+                            make_safe(&format::folder(&told.project, home)).replace('\n', " "),
+                        ))
+                        .child(note(given(told))),
+                )
+                .children(who_decides(tools).map(|says| note(says.to_owned())))
+        }
     }
 }
 
