@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::account::Effort;
-use crate::caps::{TokenCap, TokenCaps};
+use crate::caps::{Bill, Cost, Dollars, TokenCap, TokenCaps};
 use crate::number::Finite;
 use crate::trust::{Changes, Refusal};
 
@@ -135,6 +135,9 @@ pub struct Receipt {
     /// setup's cap on them when the turn had ended. `None` for a provider
     /// with no cap in tokens.
     pub cap: Option<TokenCap>,
+    /// What the answer cost, and where the dollars stood against the
+    /// setup's spend cap when the turn had ended.
+    pub bill: Bill,
 }
 
 /// One finished row of the conversation.
@@ -248,6 +251,9 @@ pub struct ChatView {
     /// The providers the setup caps in tokens, and where each stands as
     /// the engine last counted.
     pub caps: TokenCaps,
+    /// What was spent so far, as the engine last counted, where it can
+    /// say: against the setup's spend cap, or at the setup's prices.
+    pub spend: Option<Dollars>,
     /// What happens now to a call that can change something. `None`
     /// where the engine asks the window about no call, and before a
     /// session has said.
@@ -272,6 +278,9 @@ pub enum Outcome {
         /// Where the tokens of the provider that answered stand against
         /// the setup's cap on them, the turn included.
         cap: Option<TokenCap>,
+        /// What the answer cost, and where the dollars stand against the
+        /// setup's spend cap, the turn included.
+        bill: Bill,
     },
     /// The turn was stopped before it finished.
     Stopped,
@@ -284,10 +293,11 @@ pub enum Outcome {
 
 impl Outcome {
     /// The same outcome, saying where the provider that answered stands
-    /// against its cap in tokens. Only a turn that answered has a receipt
-    /// to say it on.
+    /// against its cap in tokens, and where the dollars stand against the
+    /// setup's spend cap. Only a turn that answered has a receipt to say
+    /// it on. What the answer cost stays as it was priced.
     #[must_use]
-    pub fn against(self, standing: Option<TokenCap>) -> Self {
+    pub fn against(self, standing: Option<TokenCap>, spend: Option<Dollars>) -> Self {
         match self {
             Self::Answered {
                 text,
@@ -296,6 +306,7 @@ impl Outcome {
                 output_tokens,
                 turn,
                 cap: _,
+                bill,
             } => Self::Answered {
                 text,
                 input_tokens,
@@ -303,9 +314,47 @@ impl Outcome {
                 output_tokens,
                 turn,
                 cap: standing,
+                bill: Bill::of(bill.cost, spend),
             },
             other @ (Self::Stopped | Self::Failed { .. }) => other,
         }
+    }
+
+    /// The same outcome with this bill. A turn that did not answer has no
+    /// receipt to put one on.
+    #[cfg(test)]
+    fn with(mut self, now: Bill) -> Self {
+        if let Self::Answered { bill, .. } = &mut self {
+            *bill = now;
+        }
+        self
+    }
+
+    /// Whether this is an answer from a service the setup gives no price
+    /// for, which its receipt says.
+    #[must_use]
+    pub const fn says_no_price(&self) -> bool {
+        matches!(
+            self,
+            Self::Answered {
+                bill: Bill {
+                    cost: Cost::NoPrice,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    /// The same outcome with nothing said about a price that is missing.
+    #[must_use]
+    pub fn saying_no_more_of_it(mut self) -> Self {
+        if let Self::Answered { bill, .. } = &mut self
+            && bill.cost == Cost::NoPrice
+        {
+            bill.cost = Cost::NotShown;
+        }
+        self
     }
 }
 
@@ -400,10 +449,13 @@ pub enum Event {
         /// When.
         at: Instant,
     },
-    /// The engine said where the setup's caps in tokens stand.
+    /// The engine said where the setup's caps in tokens stand, and what
+    /// was spent.
     Counted {
         /// Each capped provider, and where it stands.
         caps: TokenCaps,
+        /// What was spent so far, where the engine can say.
+        spend: Option<Dollars>,
     },
     /// The person picked what answers from the next message on. Only a
     /// provider the engine has gets here.
@@ -648,6 +700,7 @@ impl Arrived {
                 output_tokens,
                 turn,
                 cap,
+                bill,
             } => Row {
                 id: answer,
                 role: Role::Assistant,
@@ -668,6 +721,7 @@ impl Arrived {
                     turn: Arc::from(turn),
                     model,
                     cap,
+                    bill,
                 }),
             },
             Outcome::Stopped => Row {
@@ -727,6 +781,8 @@ pub struct ChatState {
     temperatures: BTreeMap<Arc<str>, Temperature>,
     /// Where the setup's caps in tokens stand, as the engine last said.
     caps: TokenCaps,
+    /// What was spent so far, as the engine last said.
+    spend: Option<Dollars>,
     /// What happens to a call that can change something, where the
     /// engine asks the window about one. The engine's approval setting
     /// can change it while the engine runs.
@@ -825,6 +881,13 @@ impl ChatState {
         self
     }
 
+    /// The same conversation, with what was spent as the engine starts.
+    #[must_use]
+    pub const fn spending(mut self, spend: Option<Dollars>) -> Self {
+        self.spend = spend;
+        self
+    }
+
     /// The same conversation, with this rule for a call that can change
     /// something. `None` where the engine asks the window about no call.
     #[must_use]
@@ -894,8 +957,9 @@ impl ChatState {
                 outcome,
                 at,
             } => self.finished(&answer, outcome, at),
-            Event::Counted { caps } => {
+            Event::Counted { caps, spend } => {
                 self.caps = caps;
+                self.spend = spend;
                 Vec::new()
             }
             Event::Picked { provider, model } => {
@@ -979,6 +1043,7 @@ impl ChatState {
             }),
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
+            spend: self.spend,
             changes: self.changes,
         }
     }
@@ -1304,6 +1369,7 @@ impl ChatState {
             return Vec::new();
         };
         let elapsed = at.saturating_duration_since(live.started);
+        let outcome = self.once(outcome);
         // Whatever still waits for an answer will never get one.
         let mut effects = live.withdraw_questions();
         effects.push(Effect::StopClock);
@@ -1317,6 +1383,22 @@ impl ChatState {
         };
         self.settle(arrived.ended(outcome));
         effects
+    }
+
+    /// That the setup has no price for the service that answers is said
+    /// once in a chat, on the first answer it holds for. Every later
+    /// answer would say the same.
+    fn once(&self, outcome: Outcome) -> Outcome {
+        let said = self.settled.iter().any(|row| {
+            row.receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.bill.cost == Cost::NoPrice)
+        });
+        if said && outcome.says_no_price() {
+            outcome.saying_no_more_of_it()
+        } else {
+            outcome
+        }
     }
 
     /// The row a turn in flight would leave if it ended now in `outcome`,
@@ -1341,10 +1423,13 @@ impl ChatState {
             // A row says what answered, not how it was sampled.
             temperatures: BTreeMap::new(),
             caps: Arc::clone(&self.caps),
+            spend: self.spend,
             changes: self.changes,
         };
-        // What the end would ask of the session is not carried out.
-        drop(after.finished(answer, outcome, at));
+        // What the end would ask of the session is not carried out. The
+        // copy has none of the rows before, so what they have already
+        // said is settled here.
+        drop(after.finished(answer, self.once(outcome), at));
         let row = after.settled.last().cloned()?;
         Some(Finishing { row, engine_turn })
     }
@@ -1377,6 +1462,7 @@ mod tests {
             output_tokens: 34,
             turn: "turn_1".to_owned(),
             cap: None,
+            bill: Bill::default(),
         }
     }
 
@@ -2758,6 +2844,7 @@ mod tests {
                 output_tokens: 1,
                 turn: "turn_1".to_owned(),
                 cap: None,
+                bill: Bill::default(),
             },
             at: start,
         });
@@ -2850,6 +2937,122 @@ mod tests {
             assert_eq!(finishing.row.tools[1].consent, Consent::Unanswered);
             assert_eq!(finishing.row.tools[1].progress, Progress::Unfinished);
         }
+    }
+
+    fn billed(cost: Cost) -> Outcome {
+        answered("the answer").with(Bill::of(cost, None))
+    }
+
+    /// Asks and ends the turn in `outcome`: the bill its receipt has.
+    fn bill_of(state: &mut ChatState, outcome: Outcome) -> Bill {
+        let now = Instant::now();
+        let (answer, _) = submit(state, "what?", now);
+        // Whoever saves the turn sees the row its end will make.
+        let saved = state
+            .ending_in(&answer, outcome.clone(), now)
+            .expect("the turn runs")
+            .row;
+        state.apply(Event::Finished {
+            answer,
+            outcome,
+            at: now,
+        });
+        let row = state.view().settled.last().cloned().expect("a row");
+        assert_eq!(row, saved);
+        row.receipt.expect("an answer has a receipt").bill
+    }
+
+    #[test]
+    fn a_missing_price_is_said_on_the_first_answer_of_a_chat_and_not_again() {
+        let mut state = ChatState::new();
+
+        assert_eq!(
+            bill_of(&mut state, billed(Cost::NoPrice)).cost,
+            Cost::NoPrice
+        );
+        // Every later answer would say the same.
+        assert_eq!(
+            bill_of(&mut state, billed(Cost::NoPrice)).cost,
+            Cost::NotShown
+        );
+        assert_eq!(
+            bill_of(&mut state, billed(Cost::NoPrice)).cost,
+            Cost::NotShown
+        );
+        // An answer with a price says what it cost, as ever.
+        assert_eq!(
+            bill_of(&mut state, billed(Cost::Micros(42_100))).cost,
+            Cost::Micros(42_100)
+        );
+    }
+
+    #[test]
+    fn a_chat_that_was_saved_saying_it_is_not_told_again() {
+        let mut said = Row::complete(Role::Assistant, "an earlier answer");
+        said.receipt = Some(Receipt {
+            elapsed: Duration::from_secs(1),
+            input_tokens: 1,
+            cached_tokens: 0,
+            output_tokens: 1,
+            turn: Arc::from("turn_0"),
+            model: Arc::from("far-model"),
+            cap: None,
+            bill: Bill::of(Cost::NoPrice, None),
+        });
+        let mut state = ChatState::restored([Row::complete(Role::User, "earlier"), said]);
+
+        assert_eq!(
+            bill_of(&mut state, billed(Cost::NoPrice)).cost,
+            Cost::NotShown
+        );
+    }
+
+    #[test]
+    fn what_an_answer_cost_stays_its_own_when_the_count_is_put_beside_it() {
+        let capped = Dollars::exact(420_000, Some(5_000_000));
+        let Outcome::Answered { cap, bill, .. } =
+            billed(Cost::Micros(42_100)).against(Some(TokenCap::exact(40, 100)), Some(capped))
+        else {
+            panic!("an answer stays an answer");
+        };
+        assert_eq!(cap, Some(TokenCap::exact(40, 100)));
+        assert_eq!(bill, Bill::of(Cost::Micros(42_100), Some(capped)));
+
+        // A total with no cap is the window's to show, not each answer's.
+        let uncapped = Dollars {
+            cap: None,
+            ..capped
+        };
+        let Outcome::Answered { bill, .. } =
+            billed(Cost::Micros(42_100)).against(None, Some(uncapped))
+        else {
+            panic!("an answer stays an answer");
+        };
+        assert_eq!(bill, Bill::of(Cost::Micros(42_100), None));
+        // A turn that did not answer has no receipt to say anything on.
+        assert_eq!(
+            Outcome::Stopped.against(None, Some(capped)),
+            Outcome::Stopped
+        );
+    }
+
+    #[test]
+    fn the_window_is_told_what_was_spent_with_the_caps() {
+        let mut state = ChatState::new();
+        assert_eq!(state.view().spend, None);
+        let spend = Dollars::exact(420_000, None);
+
+        state.apply(Event::Counted {
+            caps: TokenCaps::default(),
+            spend: Some(spend),
+        });
+
+        assert_eq!(state.view().spend, Some(spend));
+        // And a conversation that starts with a figure has it at once.
+        assert_eq!(
+            ChatState::new().spending(Some(spend)).view().spend,
+            Some(spend)
+        );
     }
 
     #[test]

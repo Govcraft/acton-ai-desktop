@@ -23,7 +23,7 @@ use super::wordmark::wordmark;
 use super::{chrome, format, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
-use crate::caps::TokenCaps;
+use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::Answers;
 use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
@@ -151,6 +151,8 @@ pub struct ChatWindow {
     /// Where the setup's caps in tokens stand, as the session last
     /// published it.
     caps: TokenCaps,
+    /// What was spent so far, as the session last published it.
+    spend: Option<Dollars>,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
@@ -402,6 +404,7 @@ impl ChatWindow {
             running,
             answers: view.answers,
             caps: view.caps,
+            spend: view.spend,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
@@ -1114,6 +1117,7 @@ impl ChatWindow {
             failed: turns::last_failure(&self.turns),
             home: home.as_deref(),
             ledger: self.running.ledger.as_deref(),
+            spend: self.spend,
         };
         Some(picker::panel(&shown, palette, cx))
     }
@@ -1146,6 +1150,7 @@ impl ChatWindow {
         self.turns = turns;
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
+        self.spend = view.spend;
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
         if let Some(changes) = view.changes {
@@ -1386,6 +1391,8 @@ impl ChatWindow {
             choosing: self.choosing.as_deref(),
             wording: self.wording.as_ref().map(|wording| &wording.input),
             caps: &self.caps,
+            spend: self.spend,
+            unpriced: &self.running.unpriced,
         };
         settings::pane(&shown, palette, cx)
     }

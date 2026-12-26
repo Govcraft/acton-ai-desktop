@@ -285,6 +285,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::caps::Bill;
     use crate::chat::{Receipt, Role};
 
     fn answer(ending: Ending, receipt: Option<Receipt>) -> Row {
@@ -307,6 +308,7 @@ mod tests {
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                 model: Arc::from("qwen3:8b"),
                 cap: None,
+                bill: Bill::default(),
             }),
         );
 
@@ -345,6 +347,7 @@ mod tests {
                     turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                     model: Arc::default(),
                     cap: None,
+                    bill: Bill::default(),
                 }),
             )
         };

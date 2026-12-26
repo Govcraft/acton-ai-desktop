@@ -35,7 +35,7 @@ use acton_ai::messages::{Message, MessageRole};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::caps::TokenCap;
+use crate::caps::{Bill, TokenCap};
 
 /// Whose notes these are.
 pub const APP: &str = "acton-ai-desktop";
@@ -231,6 +231,11 @@ pub struct Receipt {
     /// when the turn had ended, if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<TokenCap>,
+    /// What the answer cost, and where the dollars stood against the
+    /// setup's spend cap. A turn saved before the app showed either has
+    /// none, and one with nothing to say is written as it always was.
+    #[serde(default, skip_serializing_if = "Bill::is_empty")]
+    pub bill: Bill,
 }
 
 /// The start of something too long to keep whole.
@@ -744,6 +749,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::caps::{Cost, Dollars};
 
     fn tool(call: &str, arguments: Value, output: Option<Value>) -> Tool {
         Tool {
@@ -779,6 +785,7 @@ mod tests {
                 cached_tokens: 800,
                 output_tokens: 310,
                 cap: Some(TokenCap::exact(412_300, 2_000_000)),
+                bill: Bill::default(),
             }),
             tools: vec![
                 tool(
@@ -841,11 +848,45 @@ mod tests {
                 cached_tokens: 0,
                 output_tokens: 3,
                 cap: None,
+                bill: Bill::default(),
             })
         );
         // And a receipt with no cap is written as it always was.
         let written = note.text(0, NOTE_MAX).expect("a short note is written");
         assert!(!written.contains("\"cap\""), "{written}");
+        // The same goes for what the answer cost.
+        assert!(!written.contains("\"bill\""), "{written}");
+    }
+
+    #[test]
+    fn what_an_answer_cost_is_kept_with_its_receipt_and_read_back() {
+        let bill = Bill::of(
+            Cost::Micros(42_100),
+            Some(Dollars::exact(420_000, Some(5_000_000)).about()),
+        );
+        let mut note = whole();
+        note.receipt.as_mut().expect("a receipt").bill = bill;
+
+        let written = note.text(3, NOTE_MAX).expect("a short note is written");
+        assert!(
+            written.contains(
+                r#""bill":{"cost":{"micros":42100},"spend":{"spent":420000,"cap":5000000,"estimated":true}}"#
+            ),
+            "{written}"
+        );
+        let (turn, back) = read(&written).expect("the note is read back");
+        assert_eq!(turn, 3);
+        assert_eq!(back.receipt.expect("a receipt").bill, bill);
+
+        // A missing price is kept as that, not as a number.
+        note.receipt.as_mut().expect("a receipt").bill = Bill::of(Cost::NoPrice, None);
+        let written = note.text(3, NOTE_MAX).expect("a short note is written");
+        assert!(
+            written.contains(r#""bill":{"cost":"no_price"}"#),
+            "{written}"
+        );
+        let (_, back) = read(&written).expect("the note is read back");
+        assert_eq!(back.receipt.expect("a receipt").bill.cost, Cost::NoPrice);
     }
 
     #[test]

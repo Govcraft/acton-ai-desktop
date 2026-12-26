@@ -17,6 +17,7 @@ use super::account::plan_notice;
 use super::format;
 use super::window::ChatWindow;
 use crate::account::{EFFORTS, Effort};
+use crate::caps::Dollars;
 use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -41,6 +42,8 @@ pub(super) struct Shown<'a> {
     pub(super) home: Option<&'a Path>,
     /// The file the setup's cap keeps its count in, if it names one.
     pub(super) ledger: Option<&'a Path>,
+    /// What was spent so far, where the engine can say.
+    pub(super) spend: Option<Dollars>,
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -252,6 +255,12 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 // Said once, under the models the count is shown on.
                 .children(
                     counted.then(|| note(format::cap_scope(shown.ledger, shown.home), palette)),
+                )
+                // The dollars are the engine's count, at the setup's prices.
+                .children(
+                    shown
+                        .spend
+                        .map(|spend| note(format::spend_line(spend), palette)),
                 ),
         )
         .children(plan(shown, palette, cx))

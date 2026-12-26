@@ -282,6 +282,10 @@ pub struct Running {
     pub file: Option<PathBuf>,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
+    /// The providers the engine sends to another machine or a service
+    /// and that the setup gives no price for, by name. What their
+    /// answers cost is not known.
+    pub unpriced: Vec<String>,
 }
 
 /// The kind of cap that keeps the plan's listed models out.
@@ -547,6 +551,27 @@ pub fn sent(offer: &Offer) -> Sent {
     }
 }
 
+/// The providers among `running` whose answers cost money that the
+/// setup gives no price for, by name: the ones the engine has, that send
+/// to another machine or a service by name, and that `priced` says have
+/// no price. A model on this machine, in the app or on a plan is not one
+/// of them.
+#[must_use]
+pub fn unpriced(
+    running: &[Offer],
+    has: &BTreeSet<String>,
+    priced: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let names: BTreeSet<&str> = running
+        .iter()
+        .filter(|offer| has.contains(&offer.provider))
+        .filter(|offer| matches!(sent(offer), Sent::Host(_)))
+        .map(|offer| offer.provider.as_str())
+        .filter(|name| !priced(name))
+        .collect();
+    names.into_iter().map(str::to_owned).collect()
+}
+
 /// Where each provider of the engine that runs sends its turns, by the
 /// provider's name, for the notes a session keeps with its turns.
 ///
@@ -686,6 +711,44 @@ mod tests {
             place,
             ..scripted()
         }
+    }
+
+    #[test]
+    fn a_provider_without_a_price_is_one_that_costs_money_and_has_none() {
+        let named = |provider: &str, place: Place| Offer {
+            provider: provider.to_owned(),
+            ..offered(provider, place)
+        };
+        let far = || Place::Away("api.example.com".to_owned());
+        let offers = [
+            named("zeta", far()),
+            named("priced", far()),
+            named("local", Place::Here),
+            named("built-in", Place::BuiltIn),
+            // Its requests go on the plan, which has no prices to miss.
+            Offer {
+                signed: true,
+                ..named("plan", far())
+            },
+            // A place nobody can name is not guessed about.
+            named("somewhere", Place::Away(UNKNOWN.to_owned())),
+            // The setup offers it, and the engine that runs has not got it.
+            named("not-running", far()),
+            named("alpha", far()),
+        ];
+        let has: BTreeSet<String> = offers
+            .iter()
+            .map(|offer| offer.provider.clone())
+            .filter(|name| name != "not-running")
+            .collect();
+
+        // By name, in order.
+        assert_eq!(
+            unpriced(&offers, &has, |name| name == "priced"),
+            ["alpha", "zeta"]
+        );
+        // With a price for each, nothing is missing.
+        assert!(unpriced(&offers, &has, |_| true).is_empty());
     }
 
     fn leaves(model: &str, place: &Place) -> Option<Leaves> {

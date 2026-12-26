@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::account::Effort;
-use crate::caps::TokenCap;
+use crate::caps::{Cost, Dollars, TokenCap};
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
@@ -77,6 +77,122 @@ pub fn token_cap(cap: TokenCap) -> String {
     }
 }
 
+/// An amount of money, from millionths of a dollar: `$12.35`, `$0.42`,
+/// `$0.0421`.
+///
+/// A dollar and more is given to the cent. Less than a dollar is given to
+/// a hundredth of a cent, without the zeros that say nothing, because one
+/// answer often costs less than a cent. Something that cost less than
+/// that is said to have cost less than that, and is not shown as nothing.
+#[must_use]
+pub fn dollars(micros: u64) -> String {
+    /// A cent, and a hundredth of one, in millionths of a dollar.
+    const CENT: u64 = 10_000;
+    const FINEST: u64 = 100;
+    if micros == 0 {
+        return "$0.00".to_owned();
+    }
+    if micros >= 100 * CENT {
+        let cents = micros.saturating_add(CENT / 2) / CENT;
+        return format!("${}.{:02}", count(cents / 100), cents % 100);
+    }
+    let finest = micros.saturating_add(FINEST / 2) / FINEST;
+    if finest == 0 {
+        return "under $0.0001".to_owned();
+    }
+    // Rounding can reach the dollar: 99.996 cents is a dollar.
+    let (whole, part) = (finest / 10_000, finest % 10_000);
+    let digits = format!("{part:04}");
+    let kept = digits.trim_end_matches('0').len().max(2);
+    format!("${whole}.{}", &digits[..kept])
+}
+
+/// Where the dollars stand against the setup's spend cap:
+/// `$0.42 of the $5.00 spend cap used`. A cap that is reached says so,
+/// because the engine refuses the next request. A count that is partly
+/// the engine's estimate is said to be about that much.
+///
+/// `None` where the setup has no spend cap.
+#[must_use]
+pub fn spend_cap(spend: Dollars) -> Option<String> {
+    let cap = spend.cap?;
+    let about = if spend.estimated { "about " } else { "" };
+    let stands = format!(
+        "{about}{} of the {} spend cap used",
+        dollars(spend.spent),
+        dollars(cap)
+    );
+    Some(if spend.reached() {
+        format!("{stands}, cap reached")
+    } else {
+        stands
+    })
+}
+
+/// What was spent so far, as a sentence for the settings page and the
+/// list of models: against the setup's spend cap where it has one, and
+/// otherwise what this run's answers cost at the setup's prices.
+///
+/// A run can have answers from a model with no price, such as one on
+/// this machine or on a plan. That is as it should be and is not called
+/// missing: the sentence says that such a model adds nothing.
+#[must_use]
+pub fn spend_line(spend: Dollars) -> String {
+    let figure = match spend_cap(spend) {
+        Some(stands) if spend.reached() => {
+            format!("{stands}. The cap is reached, so the next message is refused.")
+        }
+        Some(stands) => format!("{stands}."),
+        None => format!(
+            "{}{} spent in this run, at the setup's prices.",
+            if spend.estimated { "About " } else { "" },
+            dollars(spend.spent)
+        ),
+    };
+    if spend.partial {
+        format!("{figure} A model with no price in the setup adds nothing to it.")
+    } else {
+        figure
+    }
+}
+
+/// What the settings page says of the providers the setup gives no price
+/// for: what their answers cost is not known, which is not the same as
+/// nothing. `None` when every provider that costs money has a price.
+#[must_use]
+pub fn no_price_line(unpriced: &[String]) -> Option<String> {
+    let (names, their) = match unpriced {
+        [] => return None,
+        [one] => (format!("`{one}`"), "its"),
+        [first @ .., last] => (
+            format!(
+                "{} and `{last}`",
+                first
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "their",
+        ),
+    };
+    Some(format!(
+        "The setup gives no price for {names}, so what {their} answers cost is not known.          No dollars are shown for them, and they are not counted as costing nothing."
+    ))
+}
+
+/// What an answer cost, for its receipt: `$0.0421`. An answer from a
+/// service the setup gives no price for says so, and is not shown as
+/// costing nothing. `None` where nothing is said about dollars.
+#[must_use]
+pub fn cost(cost: Cost) -> Option<String> {
+    match cost {
+        Cost::NotShown => None,
+        Cost::NoPrice => Some("no price in the setup, so what it cost is not known".to_owned()),
+        Cost::Micros(micros) => Some(dollars(micros)),
+    }
+}
+
 /// What the picker says about how long a cap in tokens counts for, which
 /// is as long as whatever keeps the count: the file the setup names for
 /// it, or else this run of the app, which hands it from each engine to
@@ -101,6 +217,11 @@ pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
 /// of it, that part is named beside it: `23,480 in (21,172 from cache)`.
 /// Where the setup caps the provider's tokens, where the count stood when
 /// the turn had ended follows: `412,300 of 2,000,000 tokens used`.
+///
+/// Where the setup gives the provider a price, what the answer cost comes
+/// after its tokens: `$0.0421`. That is the answer's own. A total is put
+/// on a receipt only against the setup's spend cap, and says that it is
+/// one: `$0.42 of the $5.00 spend cap used`.
 #[must_use]
 pub fn receipt(receipt: &Receipt) -> String {
     let cached = match receipt.cached_tokens {
@@ -111,10 +232,16 @@ pub fn receipt(receipt: &Receipt) -> String {
         .cap
         .map_or_else(String::new, |cap| format!(" · {}", token_cap(cap)));
     format!(
-        "{} · {} in{cached}, {} out{capped}",
+        "{} · {} in{cached}, {} out{}{capped}{}",
         took(receipt.elapsed),
         count(receipt.input_tokens),
         count(receipt.output_tokens),
+        cost(receipt.bill.cost).map_or_else(String::new, |cost| format!(" · {cost}")),
+        receipt
+            .bill
+            .spend
+            .and_then(spend_cap)
+            .map_or_else(String::new, |spend| format!(" · {spend}")),
     )
 }
 
@@ -756,6 +883,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::caps::Bill;
 
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
         Listed {
@@ -880,9 +1008,158 @@ mod tests {
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             model: Arc::from("qwen3:8b"),
             cap: None,
+            bill: Bill::default(),
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
+    }
+
+    #[test]
+    fn dollars_are_given_to_the_cent_and_finer_below_a_dollar() {
+        assert_eq!(dollars(0), "$0.00");
+        // A dollar and more: to the cent, rounded.
+        assert_eq!(dollars(1_000_000), "$1.00");
+        assert_eq!(dollars(12_345_000), "$12.35");
+        assert_eq!(dollars(12_344_999), "$12.34");
+        assert_eq!(dollars(5_000_000), "$5.00");
+        assert_eq!(dollars(1_234_500_000), "$1,234.50");
+        // Less than a dollar: to a hundredth of a cent, and no further
+        // than it says something.
+        assert_eq!(dollars(420_000), "$0.42");
+        assert_eq!(dollars(400_000), "$0.40");
+        assert_eq!(dollars(42_100), "$0.0421");
+        assert_eq!(dollars(5_000), "$0.005");
+        assert_eq!(dollars(42_149), "$0.0421");
+        assert_eq!(dollars(42_150), "$0.0422");
+        assert_eq!(dollars(100), "$0.0001");
+        // What rounds up to a dollar is a dollar.
+        assert_eq!(dollars(999_960), "$1.00");
+        // Less than can be shown is not nothing.
+        assert_eq!(dollars(49), "under $0.0001");
+        assert_eq!(dollars(1), "under $0.0001");
+        assert_eq!(dollars(50), "$0.0001");
+    }
+
+    fn costing(bill: Bill) -> String {
+        receipt(&Receipt {
+            elapsed: Duration::from_secs(38),
+            input_tokens: 14_210,
+            cached_tokens: 0,
+            output_tokens: 1_932,
+            turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+            model: Arc::from("far-model"),
+            cap: None,
+            bill,
+        })
+    }
+
+    #[test]
+    fn a_receipt_says_what_the_answer_cost_after_its_tokens() {
+        assert_eq!(
+            costing(Bill::of(Cost::Micros(42_100), None)),
+            "38s · 14,210 in, 1,932 out · $0.0421"
+        );
+        // Nothing is said of dollars for a model that costs none.
+        assert_eq!(costing(Bill::default()), "38s · 14,210 in, 1,932 out");
+    }
+
+    #[test]
+    fn a_receipt_never_shows_an_answer_with_no_price_as_free() {
+        let line = costing(Bill::of(Cost::NoPrice, None));
+
+        assert_eq!(
+            line,
+            "38s · 14,210 in, 1,932 out · no price in the setup, so what it cost is not known"
+        );
+        assert!(!line.contains('$'));
+    }
+
+    #[test]
+    fn a_total_is_on_a_receipt_only_against_a_cap_and_says_it_is_one() {
+        let stands = |spent, cap| Dollars::exact(spent, cap);
+        // With a spend cap: the answer's own cost, then the cap's count.
+        assert_eq!(
+            costing(Bill::of(
+                Cost::Micros(42_100),
+                Some(stands(420_000, Some(5_000_000)))
+            )),
+            "38s · 14,210 in, 1,932 out · $0.0421 · $0.42 of the $5.00 spend cap used"
+        );
+        // With no cap there is no total on the receipt.
+        assert_eq!(
+            costing(Bill::of(Cost::Micros(42_100), Some(stands(420_000, None)))),
+            "38s · 14,210 in, 1,932 out · $0.0421"
+        );
+        // A cap that is reached says so, and an estimate says about.
+        assert_eq!(
+            spend_cap(stands(5_010_000, Some(5_000_000))).as_deref(),
+            Some("$5.01 of the $5.00 spend cap used, cap reached")
+        );
+        assert_eq!(
+            spend_cap(stands(420_000, Some(5_000_000)).about()).as_deref(),
+            Some("about $0.42 of the $5.00 spend cap used")
+        );
+        assert_eq!(spend_cap(stands(420_000, None)), None);
+    }
+
+    #[test]
+    fn the_runs_spending_is_a_sentence_with_or_without_a_cap() {
+        let stands = |spent, cap| Dollars::exact(spent, cap);
+        assert_eq!(
+            spend_line(stands(420_000, Some(5_000_000))),
+            "$0.42 of the $5.00 spend cap used."
+        );
+        assert_eq!(
+            spend_line(stands(5_000_000, Some(5_000_000))),
+            "$5.00 of the $5.00 spend cap used, cap reached. The cap is reached, so the next \
+             message is refused."
+        );
+        // Without a cap it is said to be the run's, and whose prices.
+        assert_eq!(
+            spend_line(stands(420_000, None)),
+            "$0.42 spent in this run, at the setup's prices."
+        );
+        assert_eq!(
+            spend_line(stands(420_000, None).about()),
+            "About $0.42 spent in this run, at the setup's prices."
+        );
+        // A model on this machine or on a plan has no price and is not
+        // missing one: it is said to add nothing.
+        assert_eq!(
+            spend_line(stands(420_000, None).partly()),
+            "$0.42 spent in this run, at the setup's prices. A model with no price in the \
+             setup adds nothing to it."
+        );
+        assert_eq!(
+            spend_line(stands(420_000, Some(5_000_000)).partly()),
+            "$0.42 of the $5.00 spend cap used. A model with no price in the setup adds \
+             nothing to it."
+        );
+    }
+
+    #[test]
+    fn providers_without_a_price_are_named_and_never_called_free() {
+        assert_eq!(no_price_line(&[]), None);
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let one = no_price_line(&names(&["far"])).expect("a line");
+        assert!(
+            one.starts_with("The setup gives no price for `far`, so what its answers cost"),
+            "{one}"
+        );
+        let three = no_price_line(&names(&["a", "b", "c"])).expect("a line");
+        assert!(
+            three.starts_with("The setup gives no price for `a`, `b` and `c`, so what their"),
+            "{three}"
+        );
+        for line in [one, three] {
+            assert!(!line.contains('$'), "{line}");
+            assert!(line.contains("not known"), "{line}");
+        }
     }
 
     #[test]
@@ -895,6 +1172,7 @@ mod tests {
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             model: Arc::from("qwen3:8b"),
             cap: None,
+            bill: Bill::default(),
         });
 
         assert_eq!(receipt, "13s · 23,480 in (21,172 from cache), 602 out");
@@ -1349,6 +1627,7 @@ mod tests {
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             model: Arc::from("gpt-5.2"),
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
+            bill: Bill::default(),
         });
 
         assert_eq!(
