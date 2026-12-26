@@ -654,8 +654,9 @@ mod tests {
         // One of them the app goes by, in its own way.
         let files = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
         assert!(files.is_some_and(|said| said.contains("you are asked")));
-        // The tool rounds are given to the engine, and count as listed.
-        let rounds = entry("defaults.max_tool_rounds", "10 a turn");
-        assert_eq!(here(&rounds, &answers, &no_tools()), None);
+        // The limits of a turn are given to the engine, and count as listed.
+        for key in ["defaults.max_tool_rounds", "defaults.max_repeated_rounds"] {
+            assert_eq!(here(&entry(key, "10"), &answers, &no_tools()), None);
+        }
     }
 }

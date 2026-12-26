@@ -168,7 +168,7 @@ A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). It also reads whether you want `AGENTS.md` files used. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and the limits of a turn. Those are three keys under `[defaults]`: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
 
 ### Sign in with ChatGPT
 

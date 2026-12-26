@@ -149,10 +149,10 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// for the same reason: a tool the person denied in writing, or a sandbox
 /// they made stricter, must not come back looser in the window.
 ///
-/// How many times a turn may call tools is kept too: someone who set it
-/// expects it to count, and the engine lists it among its settings. The
-/// rest of `[defaults]` is left out until each key has been looked at for
-/// a window.
+/// The limits of a turn are kept too: how many times it may call tools, how
+/// often it may repeat itself, and how long one tool may take. Someone who
+/// set one expects it to count. The rest of `[defaults]` is left out: the
+/// window always tells the model the date and always counts what is used.
 ///
 /// Everything else is left out on purpose. The `acton-ai` command's own
 /// settings, `[cli]`, are the command's. Three of them are read on their
@@ -173,15 +173,28 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         mcp_servers: config.mcp_servers,
         web_search: config.web_search,
         skills: config.skills,
-        defaults: config
-            .defaults
-            .and_then(|defaults| defaults.max_tool_rounds)
-            .map(|rounds| ActonAIDefaults {
-                max_tool_rounds: Some(rounds),
-                ..ActonAIDefaults::default()
-            }),
+        defaults: config.defaults.and_then(|defaults| turn_limits(&defaults)),
         ..ActonAIConfig::default()
     }
+}
+
+/// The limits of a turn, and nothing else of `[defaults]`. `None` when the
+/// setup sets none of them.
+fn turn_limits(defaults: &ActonAIDefaults) -> Option<ActonAIDefaults> {
+    let &ActonAIDefaults {
+        max_tool_rounds,
+        max_repeated_rounds,
+        tool_timeout_secs,
+        ..
+    } = defaults;
+    let any =
+        max_tool_rounds.is_some() || max_repeated_rounds.is_some() || tool_timeout_secs.is_some();
+    any.then(|| ActonAIDefaults {
+        max_tool_rounds,
+        max_repeated_rounds,
+        tool_timeout_secs,
+        ..ActonAIDefaults::default()
+    })
 }
 
 /// Whether a setup lets the model be given `AGENTS.md` files, as the
@@ -262,6 +275,13 @@ const KEPT_WHOLE: [&str; 9] = [
     "skills",
 ];
 
+/// The keys of `[defaults]` that [`chat_only`] keeps: the limits of a turn.
+const KEPT_DEFAULTS: [&str; 3] = [
+    "max_tool_rounds",
+    "max_repeated_rounds",
+    "tool_timeout_secs",
+];
+
 /// Whether the engine is given what a setup file says for `key`, the key
 /// in parts as the engine names its settings.
 ///
@@ -273,7 +293,7 @@ const KEPT_WHOLE: [&str; 9] = [
 pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
     match key {
         [table, ..] if KEPT_WHOLE.contains(&table.as_ref()) => true,
-        [table, name] => table.as_ref() == "defaults" && name.as_ref() == "max_tool_rounds",
+        [table, name] => table.as_ref() == "defaults" && KEPT_DEFAULTS.contains(&name.as_ref()),
         _ => false,
     }
 }
@@ -779,7 +799,9 @@ paths = ["skills"]
                 "{table} is kept and not said to be handed on"
             );
         }
-        assert!(handed_on(&["defaults", "max_tool_rounds"]));
+        for key in KEPT_DEFAULTS {
+            assert!(handed_on(&["defaults", key]), "{key}");
+        }
         assert!(!handed_on(&["defaults", "date_in_prompt"]));
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
@@ -789,7 +811,8 @@ paths = ["skills"]
     }
 
     #[test]
-    fn of_the_defaults_only_the_tool_rounds_are_kept() -> Result<(), Box<dyn std::error::Error>> {
+    fn of_the_defaults_only_the_limits_of_a_turn_are_kept() -> Result<(), Box<dyn std::error::Error>>
+    {
         let full = acton_ai::config::from_str(
             r#"
 [providers.local]
@@ -799,17 +822,20 @@ model = "qwen3:8b"
 [defaults]
 max_tool_rounds = 3
 max_repeated_rounds = 0
+tool_timeout_secs = 45
 date_in_prompt = true
+usage_tracking = false
 "#,
         )?;
 
-        let kept = chat_only(full)
-            .defaults
-            .ok_or("the tool rounds were dropped")?;
+        let kept = chat_only(full).defaults.ok_or("the limits were dropped")?;
 
         assert_eq!(kept.max_tool_rounds, Some(3));
-        assert_eq!(kept.max_repeated_rounds, None);
+        // Zero is an answer of its own: it turns the check off.
+        assert_eq!(kept.max_repeated_rounds, Some(0));
+        assert_eq!(kept.tool_timeout_secs, Some(45));
         assert_eq!(kept.date_in_prompt, None);
+        assert_eq!(kept.usage_tracking, None);
 
         // A file that says nothing about them hands the engine no section.
         let plain = acton_ai::config::from_str(
