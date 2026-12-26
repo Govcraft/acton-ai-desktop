@@ -776,6 +776,9 @@ impl ChatState {
         let at_text = live.text.len();
         match live.running(&call) {
             Some(known) => {
+                // The question says what will run. The row shows that, name
+                // and arguments both, whatever was announced before it.
+                known.call.name = tool.clone();
                 known.call.arguments = arguments;
                 known.call.consent = consent;
                 known.asked = asked;
@@ -863,6 +866,17 @@ impl ChatState {
         }
         live.text.push_str(text);
         live.step = Step::Answering;
+        // A call is announced on a shorter path than the words before it
+        // travel, so its last words can arrive after it. The model writes
+        // nothing while it waits for its tools, so words that arrive while a
+        // call is still running were written before it, and the call moves
+        // behind them.
+        let end = live.text.len();
+        for tool in &mut live.tools {
+            if tool.call.is_running() {
+                tool.call.at = end;
+            }
+        }
     }
 
     fn finished(&mut self, answer: &EntryId, outcome: Outcome, at: Instant) -> Vec<Effect> {
@@ -1467,6 +1481,61 @@ mod tests {
             serde_json::json!({ "command": "ls -la" })
         );
         assert_eq!(step(&state), Step::Asking);
+    }
+
+    #[test]
+    fn words_that_arrive_after_their_call_was_announced_still_come_before_it() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        let answer = running(&mut state, start);
+        started(&mut state, "call_1", "list_directory", Value::Null);
+        assert_eq!(tools(&state)[0].at, "On it.".len());
+
+        // The end of the sentence, slower than the announcement.
+        state.apply(Event::Token {
+            answer: answer.clone(),
+            text: " Looking.".to_owned(),
+        });
+        assert_eq!(tools(&state)[0].at, "On it. Looking.".len());
+
+        // Once the call has ended, what the model writes comes after it.
+        ended(&mut state, "call_1", true);
+        state.apply(Event::Token {
+            answer,
+            text: " Two files.".to_owned(),
+        });
+        assert_eq!(tools(&state)[0].at, "On it. Looking.".len());
+    }
+
+    #[test]
+    fn a_question_names_the_tool_that_will_run_whatever_was_announced() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        started(
+            &mut state,
+            "call_1",
+            "read_file",
+            serde_json::json!({ "path": "notes.txt" }),
+        );
+
+        // The same call id, asked about as another tool.
+        let (_, effects) = ask(
+            &mut state,
+            "call_1",
+            "bash",
+            serde_json::json!({ "command": "rm notes.txt" }),
+            start,
+        );
+
+        assert!(effects.is_empty());
+        let shown = tools(&state);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name.as_ref(), "bash");
+        assert_eq!(
+            *shown[0].arguments,
+            serde_json::json!({ "command": "rm notes.txt" })
+        );
     }
 
     #[test]
