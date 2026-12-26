@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::caps::{Bill, TokenCap};
+use crate::own_command;
 use crate::sources::Sources;
 
 /// Whose notes these are.
@@ -419,10 +420,15 @@ pub fn latest(said: &[Message], notes: &[Kept]) -> Option<Sent> {
 ///
 /// A summary the engine wrote of older messages is kept among the
 /// messages, worded as a note to the model. It is not a question,
-/// whatever role the store gives it back with.
+/// whatever role the store gives it back with. Neither is a note the app
+/// gave the model, such as the one about a command the person ran.
 #[must_use]
 pub fn is_question(message: &Message) -> bool {
-    message.role == MessageRole::User && !message.text().starts_with(COMPACTION_NOTICE)
+    if message.role != MessageRole::User {
+        return false;
+    }
+    let text = message.text();
+    !text.starts_with(COMPACTION_NOTICE) && !own_command::is_note(&text)
 }
 
 /// How many questions a saved chat holds.

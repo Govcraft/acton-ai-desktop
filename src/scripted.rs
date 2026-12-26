@@ -26,6 +26,8 @@ use async_trait::async_trait;
 use futures::stream;
 use serde_json::json;
 
+use crate::library::note::is_question;
+
 /// The name the scripted provider is registered under.
 pub const PROVIDER: &str = "scripted";
 
@@ -180,10 +182,7 @@ enum Move {
 /// Decides the scripted model's move from the conversation so far.
 fn next_move(request: &ClientRequest<'_>) -> Move {
     let offered = request.tools.is_some_and(|tools| !tools.is_empty());
-    let asked = request
-        .messages
-        .iter()
-        .rposition(|message| message.role == MessageRole::User);
+    let asked = request.messages.iter().rposition(is_question);
     let Some(asked) = asked.filter(|_| offered) else {
         return Move::Say(reply_for(questions_in(request)));
     };
@@ -214,7 +213,7 @@ fn questions_in(request: &ClientRequest<'_>) -> usize {
     request
         .messages
         .iter()
-        .filter(|message| message.role == MessageRole::User)
+        .filter(|message| is_question(message))
         .count()
 }
 

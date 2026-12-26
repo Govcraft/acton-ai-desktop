@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
+use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -23,7 +24,7 @@ use super::picker::{self, Shown};
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, guidance, settings, sidebar, transcript};
+use super::{chrome, format, guidance, own_command, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::caps::{Dollars, TokenCaps};
@@ -417,8 +418,11 @@ impl ChatWindow {
             &composer,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    this.submit(window, cx);
+                match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                    // The line under the box says when a command is typed.
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
                 }
             },
         );
@@ -1309,14 +1313,16 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Sends what is typed as a question. While a turn is in flight the
-    /// draft stays where it is.
+    /// Sends what is typed: a question, or behind a `!` a command of the
+    /// person's own. While a turn is in flight the draft stays where it
+    /// is, and so does a `!` with no command behind it.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_working() {
             return;
         }
         let text = self.composer.read(cx).value();
-        if text.trim().is_empty() {
+        let sent = text.trim();
+        if sent.is_empty() || shell::command_in(sent) == Some("") {
             return;
         }
         self.missed = None;
@@ -1437,12 +1443,7 @@ impl ChatWindow {
     }
 
     fn title(&self) -> String {
-        format::chat_title(
-            self.turns
-                .iter()
-                .find_map(|turn| turn.question.as_ref())
-                .map(|row| row.text.as_ref()),
-        )
+        format::chat_title(turns::opening(&self.turns).as_deref())
     }
 
     fn title_bar(&self, palette: Palette, cx: &Context<Self>) -> TitleBar {
@@ -1723,6 +1724,8 @@ impl ChatWindow {
 
     fn composer(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let working = self.is_working();
+        let command = own_command::drafted(&self.composer.read(cx).value(), &self.folder);
+        let send = if command.is_some() { "Run" } else { "Send" };
         let button = if working {
             Button::new("stop")
                 .label("Stop")
@@ -1732,8 +1735,8 @@ impl ChatWindow {
         } else {
             Button::new("send")
                 .icon(IconName::ArrowUp)
-                .accessibility_label("Send")
-                .tooltip("Send")
+                .accessibility_label(send)
+                .tooltip(send)
                 .outline()
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
@@ -1773,6 +1776,12 @@ impl ChatWindow {
                     )
                     .child(button),
             )
+            .children(command.map(|says| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.warn)
+                    .child(says)
+            }))
             .child(self.status(palette, cx))
     }
 

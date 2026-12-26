@@ -28,6 +28,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | More than one line | Alt+Enter or Ctrl+J | Shift+Enter |
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |
+| Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
 | Be asked, or refuse every change | `/settings approval deny --session` | **Settings**, **approval**, **Change**. `auto` is not offered: the window always asks |
@@ -59,7 +60,6 @@ The engine's library has what these need. They are to be built in this order.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| A command of your own | `!git status`. The model reads it with your next message | The box sends such a line to the model as a question |
 | Queue a message while the model works | Type and press Enter during an answer. Up takes it back | The box keeps the draft until the answer ends |
 | Earlier messages in the box | Up and Down | Nothing answers the keys |
 | A list of what the app can do | `/help` | A page or a panel for it |

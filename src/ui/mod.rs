@@ -10,6 +10,7 @@ mod calls;
 mod chrome;
 mod format;
 mod guidance;
+mod own_command;
 mod picker;
 mod proposal;
 mod reveal;

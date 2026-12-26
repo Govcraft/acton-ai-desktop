@@ -14,6 +14,9 @@
 //!   lists.
 //! - [`instructions`] says which `AGENTS.md` files steer the model: the
 //!   ones the person was shown and said yes to, and their own.
+//! - [`own_command`] knows what the person ran themself by starting a line
+//!   with `!`: what it printed, how it ended, and the note a saved chat has
+//!   of it.
 //! - [`library`] keeps the chats, in the engine's own store on a file of the
 //!   app's. It lives as long as the app, beside whichever engine runs.
 //!
@@ -29,6 +32,7 @@ pub mod instructions;
 pub mod library;
 pub mod models;
 pub mod number;
+pub mod own_command;
 pub mod scripted;
 pub mod servers;
 pub mod settings;

@@ -25,10 +25,12 @@ use acton_ai::conversation::Conversation;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
-use acton_ai::types::ProposalId;
+use acton_ai::shell::{CommandEnded, CommandPrinted, Ending, OutputShown, RunCommand, StopCommand};
+use acton_ai::types::{CommandId, ProposalId};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
+use super::command::{self, Over};
 use super::noted::restored_row;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
@@ -38,6 +40,7 @@ pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Counted, Dollars, TokenCaps};
 use crate::library::note::{AnsweredBy, Sent};
+use crate::own_command::Line;
 use crate::trust::{self, Changes};
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -46,7 +49,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// Something the person did in the window.
 #[acton_message]
 pub enum Intent {
-    /// Send a question.
+    /// Send a question. A line that starts with `!` is a command of the
+    /// person's own instead: it is run on their computer, as them, and the
+    /// model reads what came of it with the next question.
     Submit {
         /// What they wrote.
         text: String,
@@ -55,7 +60,7 @@ pub enum Intent {
     /// tried again where it stands; one that was answered is asked once
     /// more. Does nothing while a turn runs.
     Retry,
-    /// Stop the turn in flight.
+    /// Stop the turn in flight, or the person's command.
     Stop,
     /// Answer the question of whether a call may run.
     Answer {
@@ -201,6 +206,13 @@ pub struct Start {
     /// The way to the files that steer the model. `None` for an engine
     /// that uses none.
     pub guided: Option<Guided>,
+    /// The engine's shell, which runs the person's own commands in the
+    /// chat's folder. `None` where there is no way to run one.
+    pub shell: Option<ActorHandle>,
+    /// How many tokens each provider's model has room for in messages, by
+    /// the provider's name. The note about a command is kept to a small
+    /// part of it.
+    pub rooms: Arc<BTreeMap<String, usize>>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -234,6 +246,57 @@ enum Handed {
     Spoke(ActorHandle),
     /// What came of a proposal.
     Proposal(ActorHandle, ProposalAnswered),
+    /// A message to the shell about the person's command.
+    Command(ToShell),
+}
+
+/// A message on its way to the shell. A shell that is not running any more
+/// would never say how the command ended, so then the session is told.
+struct ToShell {
+    /// The way to the shell.
+    shell: OutboundEnvelope,
+    /// What it is told.
+    told: Told,
+    /// The session, and the row the command will be.
+    session: ActorHandle,
+    id: EntryId,
+    /// When it was sent.
+    at: Instant,
+}
+
+/// What the shell is told.
+enum Told {
+    Run(RunCommand),
+    Stop(CommandId),
+}
+
+impl ToShell {
+    async fn send(self) {
+        let sent = match self.told {
+            Told::Run(run) => self.shell.try_send(run).await,
+            Told::Stop(id) => self.shell.try_send(StopCommand { id }).await,
+        };
+        if let Err(error) = sent {
+            tracing::warn!(%error, "the shell that runs the person's commands is gone");
+            not_run(&self.session, self.id, self.at);
+        }
+    }
+}
+
+/// Tells the session that nothing runs its command. In a task of its own:
+/// this is called while the session handles a message, and it takes the
+/// next one only after that.
+fn not_run(session: &ActorHandle, id: EntryId, at: Instant) {
+    let to = session.clone();
+    drop(session.tracker().spawn(async move {
+        to.send(Over {
+            id,
+            ending: Ending::Failed("the shell is not running".to_owned()),
+            left_out: 0,
+            at,
+        })
+        .await;
+    }));
 }
 
 /// The clock, while a turn runs.
@@ -277,6 +340,13 @@ pub struct Session {
     /// The way to the files that steer the model, for the task of each
     /// turn.
     guided: Option<Guided>,
+    /// The engine's shell.
+    shell: Option<ActorHandle>,
+    /// How many tokens each provider's model has room for in messages.
+    rooms: Arc<BTreeMap<String, usize>>,
+    /// The command that runs: the row it will be, and the shell's name for
+    /// it. Gone once the shell has said how it ended.
+    command: Option<(EntryId, CommandId)>,
     /// The keeper's revision with the latest change the session heard of.
     /// A list older than that says less than the session knows.
     heard: u64,
@@ -302,6 +372,9 @@ impl Default for Session {
             keeper: None,
             proposals: None,
             guided: None,
+            shell: None,
+            rooms: Arc::default(),
+            command: None,
             heard: 0,
             ended: None,
         }
@@ -363,6 +436,8 @@ pub fn configure(
     session.model.keeper.clone_from(&start.keeper);
     session.model.proposals.clone_from(&start.proposals);
     session.model.guided.clone_from(&start.guided);
+    session.model.shell.clone_from(&start.shell);
+    session.model.rooms = Arc::clone(&start.rooms);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -550,6 +625,64 @@ pub fn configure(
             let reply = ctx.reply_envelope();
             Reply::pending(async move { reply.send(Ended { finishing }).await })
         })
+        // The shell sends the next part of the output once this one is on
+        // screen, so a command that prints without end never gets ahead of
+        // the window.
+        .mutate_on::<CommandPrinted>(|actor, ctx| {
+            let printed = ctx.message();
+            let command = printed.id.clone();
+            if let Some(id) = row_of(actor, &command) {
+                let event = Event::CommandPrinted {
+                    id,
+                    lines: printed.lines.iter().map(Line::from).collect(),
+                    partial: printed.partial.as_ref().map(Line::from),
+                };
+                note(actor, event);
+            }
+            let shell = ctx.reply_envelope();
+            Reply::pending(async move { shell.send(OutputShown { id: command }).await })
+        })
+        .mutate_on_sync::<CommandEnded>(|actor, ctx| {
+            let ended = ctx.message();
+            let Some(id) = row_of(actor, &ended.id) else {
+                return;
+            };
+            actor.model.command = None;
+            let over = Over {
+                id,
+                ending: ended.ending.clone(),
+                left_out: ended.shared.left_out,
+                at: now(actor),
+            };
+            let session = actor.handle().clone();
+            // Tracked, so stopping the session waits until the chat has
+            // the command.
+            drop(actor.handle().tracker().spawn(command::put_on_record(
+                session,
+                actor.model.conversation.clone(),
+                actor.model.saving.clone(),
+                actor.model.guided.clone(),
+                ended.note.clone(),
+                over,
+            )));
+        })
+        .mutate_on_sync::<Over>(|actor, ctx| {
+            let Over {
+                id,
+                ending,
+                left_out,
+                at,
+            } = ctx.message().clone();
+            note(
+                actor,
+                Event::CommandEnded {
+                    id,
+                    ending,
+                    left_out,
+                    at,
+                },
+            );
+        })
         .mutate_on_sync::<LLMStreamStart>(|actor, _| note(actor, Event::RoundStarted))
         .mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
             if let Some(event) = lifecycle_event(ctx.message()) {
@@ -612,6 +745,12 @@ fn now(actor: &ManagedActor<Started, Session>) -> Instant {
     actor.handle().clock().now()
 }
 
+/// The row of the command the shell knows as `command`, while it runs.
+fn row_of(actor: &ManagedActor<Started, Session>, command: &CommandId) -> Option<EntryId> {
+    let (id, running) = actor.model.command.as_ref()?;
+    (running == command).then(|| id.clone())
+}
+
 fn hang_up(stop: Option<&oneshot::Sender<()>>) {
     if let Some(stop) = stop {
         // An error means the turn has already ended on its own.
@@ -655,11 +794,15 @@ fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Hand
         .flatten();
     let handed = on
         .into_iter()
-        .chain(
-            effects
+        .chain(effects.into_iter().flat_map(|effect| {
+            // A command of the person's own is something they said, too.
+            let spoke = matches!(effect, Effect::StartTurn { .. } | Effect::RunCommand { .. });
+            let spoke = spoke.then(|| actor.model.proposals.clone()).flatten();
+            spoke
+                .map(Handed::Spoke)
                 .into_iter()
-                .filter_map(|effect| perform(actor, effect)),
-        )
+                .chain(perform(actor, effect))
+        }))
         .collect();
     actor.model.feed.send_replace(actor.model.state.view());
     handed
@@ -716,8 +859,36 @@ async fn deliver(handed: Vec<Handed>) {
             Handed::On(proposals, on) => proposals.send(on).await,
             Handed::Spoke(proposals) => proposals.send(PersonSpoke).await,
             Handed::Proposal(proposals, answered) => proposals.send(answered).await,
+            Handed::Command(command) => command.send().await,
         }
     }
+}
+
+/// Has the shell run the person's command. `command` is what they typed
+/// after the `!`, and never anything a model, a tool or a saved chat says.
+fn run(actor: &mut ManagedActor<Started, Session>, id: EntryId, command: &str) -> Option<Handed> {
+    let provider = &actor.model.state.answers().provider;
+    let room = actor.model.rooms.get(&**provider).copied();
+    let run = RunCommand::new(command, actor.handle()).window(room);
+    actor.model.command = Some((id.clone(), run.id().clone()));
+    let handed = to_shell(actor, id.clone(), Told::Run(run));
+    if handed.is_none() {
+        not_run(actor.handle(), id, now(actor));
+    }
+    handed
+}
+
+/// `told` on its way to the shell. `None` where there is no shell.
+fn to_shell(actor: &ManagedActor<Started, Session>, id: EntryId, told: Told) -> Option<Handed> {
+    let shell = actor.model.shell.as_ref()?;
+    let session = actor.handle().clone();
+    Some(Handed::Command(ToShell {
+        shell: session.create_envelope(Some(shell.reply_address())),
+        told,
+        session,
+        id,
+        at: now(actor),
+    }))
 }
 
 fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option<Handed> {
@@ -785,7 +956,14 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 actor.model.books.clone(),
                 actor.model.guided.clone(),
             )));
-            return actor.model.proposals.clone().map(Handed::Spoke);
+        }
+        Effect::RunCommand { id, command } => {
+            return run(actor, id, &command);
+        }
+        Effect::StopCommand { id } => {
+            let (_, running) = actor.model.command.as_ref()?;
+            let told = Told::Stop(running.clone());
+            return to_shell(actor, id, told);
         }
         Effect::CancelTurn { .. } => hang_up(actor.model.stop.take().as_ref()),
         Effect::StartClock => {

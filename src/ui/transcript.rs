@@ -17,9 +17,10 @@ use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div,
 
 use super::calls::{self, Part, Tooling};
 use super::format;
+use super::own_command;
 use super::proposal;
-use super::turns::{Answer, Turn};
-use crate::chat::{Ending, EntryId, LiveView, Retry, Row, Step, ToolCall};
+use super::turns::{self, Answer, Turn};
+use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -42,7 +43,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
     });
     let settled = match &turn.answer {
         Answer::Settled(row) => Some(row),
-        Answer::Live(_) | Answer::Missing => None,
+        _ => None,
     };
     h_flex()
         .w_full()
@@ -52,20 +53,30 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .flex_1()
                 .min_w_0()
                 .gap(space::S4)
-                .child(header(turn.number, palette))
+                .child(header(turn, palette))
+                .children(
+                    turn.command()
+                        .map(|command| own_command::command(command, palette)),
+                )
                 .children(turn.question.as_ref().map(|row| question(row, palette)))
                 .children(earlier.flatten())
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
-                .children(turn.retry.map(|retry| again(retry, turn.number, tooling))),
+                .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
         .into_any_element()
 }
 
-/// `TURN 14`, then a hairline to the edge of the column.
-fn header(number: usize, palette: Palette) -> Div {
+/// `TURN 14`, then a hairline to the edge of the column. A command says
+/// that it is the person's own.
+fn header(turn: &Turn, palette: Palette) -> Div {
+    let whose = if turn.command().is_some() {
+        " · YOUR COMMAND"
+    } else {
+        ""
+    };
     h_flex()
         .gap(space::S4)
         .items_center()
@@ -73,7 +84,7 @@ fn header(number: usize, palette: Palette) -> Div {
             div()
                 .typeset(Type::LABEL)
                 .text_color(palette.ink)
-                .child(format!("TURN {number}")),
+                .child(format!("TURN {}{whose}", turn.number)),
         )
         .child(div().flex_1().h(px(1.0)).bg(palette.line))
 }
@@ -98,18 +109,21 @@ fn question(row: &Row, palette: Palette) -> Div {
         )
 }
 
-/// What the button that puts the question to the model again says.
-const fn retry_label(retry: Retry) -> &'static str {
-    match retry {
-        Retry::TryAgain => "Try again",
-        Retry::AskAgain => "Ask again",
+/// What the button that puts the question to the model again says. Under a
+/// command it names the question: the command is not run again.
+const fn retry_label(retry: Retry, after_command: bool) -> &'static str {
+    match (retry, after_command) {
+        (Retry::TryAgain, _) => "Try again",
+        (Retry::AskAgain, false) => "Ask again",
+        (Retry::AskAgain, true) => "Ask the last question again",
     }
 }
 
 /// The button under the last turn that puts its question to the model
 /// again.
-fn again(retry: Retry, turn: usize, tooling: &Tooling) -> Div {
-    let label = retry_label(retry);
+fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
+    let label = retry_label(retry, turn.command().is_some());
+    let turn = turn.number;
     let window = tooling.window.clone();
     h_flex().pl(size::INDENT).child(
         Button::new(SharedString::from(format!("retry-{turn}")))
@@ -131,6 +145,13 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
     let live = match &turn.answer {
         Answer::Missing => return None,
         Answer::Settled(row) => return drawn(row, turn.number, tooling, palette),
+        Answer::Running(running) => {
+            return Some(own_command::running(running, turn.number, tooling, palette));
+        }
+        Answer::Ran(row) => {
+            let ran = row.ran.as_deref()?;
+            return Some(own_command::ran(row, ran, turn.number, tooling, palette));
+        }
         Answer::Live(live) => live,
     };
     let parts = calls::parts(&live.text, &live.tools);
@@ -384,8 +405,25 @@ fn margin(answer: &Answer, palette: Palette) -> Div {
         .gap(space::S2);
     match answer {
         Answer::Live(live) => column.children(note(live, palette)),
-        Answer::Settled(_) | Answer::Missing => column,
+        Answer::Running(running) => column.children(running_note(running, palette)),
+        Answer::Settled(_) | Answer::Missing | Answer::Ran(_) => column,
     }
+}
+
+fn running_note(running: &RunningView, palette: Palette) -> [Div; 2] {
+    let (color, advice) = if running.stopping {
+        (palette.warn, "Waiting for it to end.")
+    } else {
+        (palette.ink, "Esc stops the command.")
+    };
+    [
+        div().typeset(Type::LABEL).text_color(color).child(format!(
+            "{} · {}",
+            turns::running_label(running).to_uppercase(),
+            format::clock(running.elapsed)
+        )),
+        div().typeset(Type::SMALL).child(advice),
+    ]
 }
 
 fn note(live: &LiveView, palette: Palette) -> [Div; 2] {

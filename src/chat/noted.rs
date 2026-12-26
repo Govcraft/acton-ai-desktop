@@ -16,9 +16,10 @@ use std::time::Duration;
 use acton_ai::messages::{Message, MessageRole};
 use serde_json::Value;
 
-use super::state::{ChatState, Ending, Receipt, Role, Row};
+use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row};
 use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
 use crate::library::note::{self, AnsweredBy, Kept, Note};
+use crate::own_command;
 
 /// What stands under the start of an answer when the rest of it was not
 /// kept and no message holds it.
@@ -28,8 +29,14 @@ const CUT_SHORT: &str = "\n\n[The rest of this answer was not saved with the cha
 ///
 /// System and tool messages are the engine's own business, and so is a
 /// summary the engine wrote of older messages: it is a note to the model,
-/// worded as one, and nothing the person said.
+/// worded as one, and nothing the person said. The note about a command
+/// the person ran shows as that command.
 pub(super) fn restored_row(message: &Message) -> Option<Row> {
+    if message.role == MessageRole::User
+        && let Some(noted) = own_command::read(&message.text())
+    {
+        return Some(Row::command(EntryId::new(), &noted.command, noted.ran));
+    }
     let role = match message.role {
         MessageRole::User if note::is_question(message) => Role::User,
         MessageRole::Assistant => Role::Assistant,
@@ -277,6 +284,7 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
                     .collect(),
                 None => vec![row.clone()],
             },
+            Role::Command => vec![row.clone()],
         })
         .collect()
 }
@@ -363,6 +371,32 @@ mod tests {
             tools,
             ..Row::complete(Role::Assistant, "Nothing is new.")
         }
+    }
+
+    #[test]
+    fn a_command_is_drawn_where_it_was_run_and_takes_no_answers_place() {
+        use crate::own_command::tests::{about, note as noted};
+        let said = [
+            Message::user(about("ls", "notes.txt", "[exit code 0]")),
+            Message::user("one"),
+            Message::assistant("first"),
+            Message::user(noted("The memory of this project changed.")),
+            Message::user(about("false", "(no output)", "[exit code 1]")),
+        ];
+        let rows = drawn(&said, &[]);
+        let shown: Vec<_> = rows.iter().map(|row| (row.role, &*row.text)).collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::Command, "ls"),
+                (Role::User, "one"),
+                (Role::Assistant, "first"),
+                (Role::Command, "false"),
+            ]
+        );
+        let ran = rows[0].ran.as_ref().expect("what came of it");
+        assert_eq!(ran.output.text(), "notes.txt");
+        assert_eq!(note::questions(&said), 1);
     }
 
     #[test]
