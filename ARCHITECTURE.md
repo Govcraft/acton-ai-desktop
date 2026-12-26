@@ -2,14 +2,14 @@
 
 Acton AI for the desktop is the `acton-ai` engine behind a GPUI window. The engine is the same one the `acton-ai` command uses. Nothing of it is reimplemented here and no command is run as a subprocess.
 
-This note covers the rules the code follows, the actor tree, one streamed turn from the key press to the receipt, how a tool call waits for the person's answer, and where each feature of acton-reactive 12 is used or why it is not.
+This note covers the rules the code follows, the actor tree, one streamed turn from the key press to the receipt, how a tool call waits for the person's answer, how the ChatGPT sign-in lives beside the engine, and where each feature of acton-reactive 12 is used or why it is not.
 
 ## The rules
 
 1. **Every piece of changing state has one owner.** A conversation is owned by one session actor. The window owns only what is the window's: where the transcript is scrolled to, which tool calls are opened and what is typed in the input box.
 2. **Work and results are messages.** A question, a piece of the answer, a tick of the clock and the outcome of a turn all reach the session as messages.
 3. **Nothing waits inside a handler.** A handler of the session decides and returns. The only thing one of them awaits is the delivery of an answer it has already decided, to a caller that is waiting for it. Waiting on the model happens in a task the session tracks, and waiting on the person happens nowhere: the question is state, and the answer is a later message.
-4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate. One value is shared and written once: the approval gate's reference to the session's supervisor, in a `OnceLock`, because the engine needs its hook before a session exists.
+4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate's own code. One value is shared and written once: the approval gate's reference to the session's supervisor, in a `OnceLock`, because the engine needs its hook before a session exists.
 5. **GPUI owns the main thread.** The actors run on their own workers. One bridge joins the two, and neither side ever blocks the other.
 6. **No answer means no.** A tool call that can change something runs only on an answer the person gave to that very question. Every way of not getting one refuses the call.
 
@@ -177,25 +177,85 @@ One limit of the tests: the engine's process sandbox starts the app's own binary
 
 The folder is fixed when an engine starts. Picking one in the window therefore stops the engine and starts another: `engine::reopen` takes the first engine's shutdown, waits for it on the workers and then begins as `engine::begin` does. `Shell` shows "Loading the model" in between, and the new chat starts empty. Nothing is carried over, because nothing is saved yet.
 
+## The ChatGPT sign-in
+
+A sign-in outlives every engine. Choosing another model, or another folder for the tools, stops one engine and starts the next, and the person must stay signed in across that. So the sign-in is not part of an engine: it has a runtime of its own for the life of the app, started in `main` beside the first engine and stopped after the window has closed.
+
+```mermaid
+flowchart TD
+    subgraph main["Main thread (GPUI)"]
+        P["AccountPanel<br/>view entity"]
+        SH["Shell<br/>starts engines"]
+    end
+    subgraph standing["Workers: the sign-in's runtime, for the life of the app"]
+        ST["standing<br/>supervisor, one for one"]
+        A["account<br/>owns AccountState"]
+        subgraph service["acton-ai's sign-in service"]
+            SE["session<br/>holds the tokens"]
+            AT["attempt<br/>one per sign-in"]
+            B2(("broker"))
+        end
+    end
+    subgraph engine["Workers: an engine's runtime, one at a time"]
+        E["provider on the plan"]
+    end
+    P -- "AccountIntent (queue)" --> A
+    A -- "AccountView (latest value)" --> P
+    ST -- supervises --> A
+    A -. "tracked task per question:<br/>begin, wait, list models, sign out" .-> SE
+    A -. "Report (the task's result)" .-> A
+    B2 -- "SessionEnded" --> A
+    SH -- "ServiceWanted (ask)" --> A
+    A -. "Granted (reply, when the saved sign-in is read)" .-> SH
+    E -- "token for each request" --> SE
+    SE --- AT
+```
+
+The parts:
+
+- `account::state::AccountState` is the functional core: `apply(Event) -> Vec<Effect>`, with no actor, clock, file or network in it. Signed out, opening the page, waiting in the browser, signed in with or without the plan's models, signing out, and every way an attempt ends are states and events there, tested by replaying events.
+- `account::actor` is the shell. The `account` actor owns that state, the handle to the engine's sign-in service, and the reply addresses of engines that asked too early. It is a supervised child of `standing`, built by a blueprint, so an incarnation that fails is replaced and reads the saved sign-in again.
+- `account::service` is the only module that names the engine's sign-in types. It turns them into the app's own plain values, chooses the app's name and folder, and holds the one rule about a stand-in: it must be a port of this machine, and a stand-in that is refused is never replaced by OpenAI.
+- `account::choice` reads and writes which model the person picked. The actor is its only writer.
+- `ui::account::AccountPanel` draws the published `AccountView` and sends back `AccountIntent`s. It is the same one-way flow as the chat, over a second bridge of the same shape.
+
+**Nothing waits in a handler.** Every question to the sign-in service (read who is signed in, begin an attempt, wait for the browser, list the models, sign out) runs in a task the actor tracks and comes back as a `Report` message carrying the next event. Waiting for the person in the browser can take minutes, and the actor answers everything else meanwhile.
+
+**Cancel is a message and a handle.** When an attempt begins, the actor keeps the sending half of a one-shot channel for it. Cancel fires it. The task that waits for the browser then uses the engine's `SignInCanceller`, which closes the local address the browser returns to, and still waits for the attempt's own end: a person who approves in the same moment is signed in, and the state machine takes a late success for what it is. The state goes back to signed out at once, without waiting for any of that.
+
+**An engine asks for the service.** `engine::open_signed` sends `ServiceWanted` with `ask` from its own task, outside every mailbox. The actor answers with a clone of the service handle and whether somebody is on a plan. If the saved sign-in has not been read yet it keeps the reply envelope and answers when it has, which is the same pattern as a tool call's question. The engine is then built with `chatgpt_service`, so its plan providers send each request with the token the one `session` actor holds, and stopping the engine leaves the sign-in alone.
+
+**The end of a session is a broadcast.** The engine's service broadcasts `SessionEnded` on the broker of the runtime it was started on, which is the sign-in's own. The account actor subscribes in `after_start`.
+
+**What the model can read.** A tool reads files in its folder without a question, and the tokens of a sign-in are files. So `trust::apart_from` takes the tools away from any folder that contains a sign-in folder or lies inside one, with links followed on both sides and whether or not the sign-in folder exists yet. `Engine::launch` applies it to every engine, whatever model answers, against the three places a sign-in is kept on a machine (the app's, the app's for a stand-in, and the `acton-ai` command's), and `engine::open_signed` adds the folder this run's sign-in really uses. The engine has a check of its own, but only when it is handed the sign-in service, which happens only for a plan model. The app's check does not depend on that. Without tools the app names an empty folder of its own as the workspace, because an engine that is told none goes by the folder the app was started in.
+
+**A stand-in is kept apart.** A run with the stand-in variable set keeps its sign-in in `chatgpt-stand-in` and its choice of model in `answering-stand-in.json`. A made-up account can then never replace the person's real one as the active account, and a stand-in's model can never become the model their next real start answers with.
+
+**The window shows what the service will act on.** The engine can still save a sign-in whose attempt reports itself cancelled, when the person approves in the browser in the moment they cancel in the window. So an attempt that ends cancelled makes the actor read the service's status once more, and the state machine takes that one reading, and only if nothing newer has happened since, as the truth.
+
+**Closing loses nothing.** `Closing::close` puts a closing mark behind everything the window has sent. The carrier hands each intent to the account actor in order and reports when it reaches the mark, and only then are the actors told to stop. An actor handles what is in its mailbox before it stops and waits for its tracked tasks, so a model picked just before the app closes is still written down.
+
+**Tokens stay in the engine.** The app never holds a token: it has the service handle, and the address of the sign-in page for as long as the attempt lasts. That address goes to the browser and to the clipboard when asked, and is never logged. The app writes no record of a conversation yet. When it does, each record must be cleaned with the service's `tokens_to_scrub` first.
+
 ## acton-reactive 12, feature by feature
 
 | Feature | Used | Where, or why not |
 | --- | --- | --- |
-| One actor owns each piece of state | Yes | `Session` owns `ChatState`. |
+| One actor owns each piece of state | Yes | `Session` owns `ChatState`. `Account` owns `AccountState`, the sign-in for the whole app. |
 | Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The relay uses `mutate_on` the same way for each piece of text. |
 | Read-only handlers (`act_on`) | No | Nothing asks the session a question. The window reads the published view. |
-| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. |
-| Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. |
-| Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). |
-| Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. |
-| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". |
+| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime. |
+| Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor. |
+| Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). The account actor subscribes to the sign-in service's `SessionEnded`. |
+| Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. An engine on its way asks the account actor for the sign-in service (`ServiceWanted`), also from a task of its own. |
+| Reply envelopes | Yes | The session keeps the envelope of each `MayRun` and answers through it when the person has decided. Dropping it is the refusal. See "Tools and approvals". The account actor keeps the envelope of a `ServiceWanted` that came before the saved sign-in was read. |
 | Scheduled sends | Yes | The elapsed time of a running turn is a `Tick` from `send_every`, cancelled when the turn ends. |
 | The actor's clock | Yes | Time enters the state machine from `handle.clock()`, so a test can run on a manual clock. |
-| Lifecycle hooks | Yes | `after_start` publishes the restored conversation and subscribes to the broker. `before_stop` hangs up the turn and cancels the clock. |
-| Tracked tasks | Yes | Each turn runs in a task tracked by its session, and the intent carrier is tracked by the workspace. Stopping an actor waits for its tasks. |
-| Runtime channels | Yes | The bridge (`mpsc`, `watch`) and the stop signal of a turn (`oneshot`). Not for approvals: those use the reply envelope. |
+| Lifecycle hooks | Yes | `after_start` publishes the restored conversation and subscribes to the broker. `before_stop` hangs up the turn and cancels the clock. The account actor's `after_start` subscribes and sends itself the message that reads the saved sign-in. |
+| Tracked tasks | Yes | Each turn runs in a task tracked by its session, and the intent carrier is tracked by the workspace. Stopping an actor waits for its tasks. Every question the account actor puts to the sign-in service is a tracked task whose result comes back as a message. |
+| Runtime channels | Yes | The bridge (`mpsc`, `watch`) and the stop signal of a turn (`oneshot`). Not for approvals: those use the reply envelope. The sign-in has a bridge of the same shape, a `watch` that says where the account actor is, and a `oneshot` per attempt for giving it up. |
 | Child actors | Partly | The session is a supervised child of the workspace. The token relay is a root actor, not a child of the session: a running actor's list of children is never pruned, so one child for every turn would grow for as long as the chat is open. |
-| Test support | Yes | `tests/streamed_turn.rs` and `tests/tool_approval.rs` run whole turns through the real engine and actors and read the result from the bridge, with no sleeps. |
+| Test support | Yes | `tests/streamed_turn.rs` and `tests/tool_approval.rs` run whole turns through the real engine and actors and read the result from the bridge, with no sleeps. `tests/chatgpt_sign_in.rs` runs the sign-in through the real account actor, the engine's real service and its stand-in for OpenAI. |
 | IPC, network exports, replicated state, placement, Wasm | No | The app is one process on one machine. The session database belongs to `acton-ai`'s own store actor. |
 
 ## Where the model comes from
@@ -205,6 +265,8 @@ The folder is fixed when an engine starts. Picking one in the window therefore s
 A spend cap is never dropped, and neither is a tool the person denied in writing or a sandbox they made stricter. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
 The result is a value, decided once: a setup to start the engine from, or a problem to show. Which model is in use never changes while the engine runs, so it is passed to the window as plain data and no actor owns it.
+
+The person can also pick one of the models of their ChatGPT plan in the window. That choice wins over the file's default provider, and the file still gives every rule: its spend cap, its sandbox and its tool rules. With no file at all the plan answers under the app's defaults. A new choice is a new engine: the shell stops the one that runs and starts the next, exactly as it does for a new folder.
 
 ## Opening the window
 
@@ -218,9 +280,9 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 
 ## What this slice leaves out
 
-- Nothing is saved: no database is opened, and the app writes no file of its own. The model's tools write only what the person allowed, in the folder shown.
+- No conversation is saved: no database is opened. The app's own files are the ChatGPT sign-in, which the engine writes, and the choice of model. The model's tools write only what the person allowed, in the folder shown.
 - One chat. The sidebar lists it and nothing else.
 - The built-in tools only. MCP servers, skills and sub-agents are not offered to the model yet.
 - A restored conversation shows its text but not its tool calls, because the engine's history does not carry them in a form the window can draw yet.
 - Recorded runs, test cases and running a turn again are not drawn yet.
-- Changing the model's setup needs a restart. There is no settings screen yet.
+- Changing the setup file needs a restart. There is no settings screen yet. Picking a model of a ChatGPT plan does not.

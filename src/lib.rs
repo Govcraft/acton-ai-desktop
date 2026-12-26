@@ -13,6 +13,7 @@
 //! `ARCHITECTURE.md` in the repository has the actor tree and follows one
 //! streamed turn from the key press to the receipt.
 
+pub mod account;
 pub mod bridge;
 pub mod chat;
 pub mod engine;

@@ -3,14 +3,17 @@
 //! The app still opens. It says what is wrong, where it looked, and what to
 //! put there, so the person can fix it without reading a manual.
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, SharedString, Window, div, px};
+use gpui_kit::{Context, Div, Entity, EventEmitter, SharedString, Window, div, px};
 
+use super::account::{AccountPanel, InUse, Picked};
 use super::chrome;
 use super::format;
 use super::wordmark::wordmark;
+use crate::account::{AccountBridge, Choice};
 use crate::setup::{self, Problem};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
@@ -65,6 +68,36 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
              Linux it is in the journal under `acton-ai-desktop`.",
             format::plain(reason)
         ),
+        Problem::SignIn { model } => format!(
+            "The app is set to answer with `{}` on your ChatGPT plan, and nobody is signed in \
+             with permission to use it.\n\n\
+             Sign in below, then pick a model. The other button goes back to the model your \
+             setup file names.",
+            format::plain(model)
+        ),
+        Problem::Plan {
+            model,
+            reason,
+            capped_in,
+        } => {
+            let cap = capped_in.as_deref().map_or_else(String::new, |capped_in| {
+                format!(
+                    "{} sets a spend cap, and the cap stays in force when your plan answers. \
+                     A cap counts dollars and the plan has no prices, so the engine refuses a \
+                     cap it could not keep. That file is where to say that requests without \
+                     a price are all right, or to remove the cap.\n\n",
+                    file(capped_in)
+                )
+            });
+            format!(
+                "The app could not start `{}` on your ChatGPT plan:\n\n\
+                 > {}\n\n\
+                 {cap}\
+                 Pick another model below, or go back to the model your setup file names.",
+                format::plain(model),
+                format::plain(reason)
+            )
+        }
         Problem::CapNeedsLedger {
             file: path,
             ledger,
@@ -94,39 +127,115 @@ pub struct SetupNeeded {
     folder: SharedString,
     headline: &'static str,
     explanation: SharedString,
+    /// Where the person signs in with ChatGPT and picks a model, which is
+    /// a way out of every problem this window shows.
+    account: Option<Entity<AccountPanel>>,
+    /// Whether signing in is the first thing to offer, ahead of the
+    /// explanation: nothing is set up at all.
+    sign_in_first: bool,
+    /// Whether the plan was picked to answer, so there is a way back to
+    /// the setup's model to offer.
+    plan_was_picked: bool,
 }
+
+impl EventEmitter<Picked> for SetupNeeded {}
 
 impl SetupNeeded {
     /// Builds the window for a problem.
-    pub fn new(problem: &Problem, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Nothing runs behind this window, so closing it ends the app.
+    pub fn new(
+        problem: &Problem,
+        account: Option<&AccountBridge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // No engine runs behind this window, so closing it ends the app.
         window.on_window_should_close(cx, |_, cx| {
             cx.quit();
             true
+        });
+        let account = account.map(|account| {
+            let panel = cx.new(|cx| AccountPanel::new(account, InUse::Nothing, cx));
+            // What the person picks there is for whoever starts engines.
+            cx.subscribe(&panel, |_, _, picked: &Picked, cx| cx.emit(picked.clone()))
+                .detach();
+            panel
         });
         Self {
             folder: chrome::folder_here(),
             headline: problem.headline(),
             explanation: explanation(problem, chrome::home().as_deref()).into(),
+            account,
+            sign_in_first: matches!(problem, Problem::NoFile { .. }),
+            plan_was_picked: matches!(problem, Problem::SignIn { .. } | Problem::Plan { .. }),
         }
     }
 
-    fn body(&self, palette: Palette) -> Div {
-        v_flex()
+    /// The sign-in panel in a box of its own, with the way back to the
+    /// setup's model when the plan was picked and did not start.
+    fn sign_in(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let panel = self.account.clone()?;
+        let back = self.plan_was_picked.then(|| {
+            h_flex().child(
+                Button::new("setup-use-setup")
+                    .label("Use the setup's model")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Picked(Choice::Setup)))),
+            )
+        });
+        Some(
+            v_flex()
+                .max_w(px(680.0))
+                .gap(space::S4)
+                .child(
+                    div()
+                        .p(space::S5)
+                        .rounded(size::RADIUS)
+                        .bg(palette.surf)
+                        .border_1()
+                        .border_color(palette.line)
+                        .child(panel),
+                )
+                .children(back),
+        )
+    }
+
+    fn body(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let explanation = div()
+            .max_w(px(680.0))
+            .typeset(Type::BODY)
+            .child(TextView::markdown("explanation", self.explanation.clone()).selectable(true));
+        let sign_in = self.sign_in(palette, cx);
+        let (first, second) = if self.sign_in_first {
+            (
+                sign_in.map(IntoElement::into_any_element),
+                Some(explanation.into_any_element()),
+            )
+        } else {
+            (
+                Some(explanation.into_any_element()),
+                sign_in.map(IntoElement::into_any_element),
+            )
+        };
+        div()
+            .id("setup-body")
             .flex_1()
             .min_h_0()
-            .px(space::S7)
-            .py(space::S7)
-            .gap(space::S5)
-            .child(wordmark(
-                size::WORDMARK_SQUARE_LARGE,
-                palette.brand,
-                palette.text,
-            ))
-            .child(div().typeset(Type::HEADING).child(self.headline))
-            .child(div().max_w(px(680.0)).typeset(Type::BODY).child(
-                TextView::markdown("explanation", self.explanation.clone()).selectable(true),
-            ))
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .px(space::S7)
+                    .py(space::S7)
+                    .gap(space::S5)
+                    .child(wordmark(
+                        size::WORDMARK_SQUARE_LARGE,
+                        palette.brand,
+                        palette.text,
+                    ))
+                    .child(div().typeset(Type::HEADING).child(self.headline))
+                    .children(first)
+                    .children(second),
+            )
     }
 }
 
@@ -142,7 +251,7 @@ impl Render for SetupNeeded {
                 chrome::title_bar(self.folder.clone(), palette)
                     .on_close_window(|_, _, cx| cx.quit()),
             )
-            .child(self.body(palette))
+            .child(self.body(palette, cx))
     }
 }
 
@@ -214,5 +323,41 @@ mod tests {
         assert!(text.starts_with("`~/.config/acton-ai/config.toml` sets a spend cap"));
         assert!(text.contains("`spend.db`"));
         assert!(text.contains("the app's own file, `~/.config/acton-ai-desktop/config.toml`"));
+    }
+
+    #[test]
+    fn a_plan_nobody_is_signed_in_for_says_what_to_do() {
+        let problem = Problem::SignIn {
+            model: "gpt-stand-in".to_owned(),
+        };
+
+        let text = explanation(&problem, None);
+
+        assert!(text.contains("`gpt\\-stand\\-in` on your ChatGPT plan"));
+        assert!(text.contains("Sign in below"));
+        assert_eq!(problem.headline(), "Sign in with ChatGPT to go on");
+    }
+
+    #[test]
+    fn a_plan_that_did_not_start_quotes_the_engine_and_explains_a_cap() {
+        let problem = |capped_in| Problem::Plan {
+            model: "gpt-stand-in".to_owned(),
+            reason: "provider `chatgpt` has no pricing".to_owned(),
+            capped_in,
+        };
+        let home = Some(Path::new("/home/dana"));
+
+        let capped = explanation(
+            &problem(Some(PathBuf::from(
+                "/home/dana/.config/acton-ai-desktop/config.toml",
+            ))),
+            home,
+        );
+        assert!(capped.contains("> provider \\`chatgpt\\` has no pricing"));
+        assert!(capped.contains("`~/.config/acton-ai-desktop/config.toml` sets a spend cap"));
+
+        let free = explanation(&problem(None), home);
+        assert!(!free.contains("spend cap"));
+        assert!(free.contains("Pick another model below"));
     }
 }

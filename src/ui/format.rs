@@ -6,8 +6,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::account::Choice;
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
+use crate::engine::StartsFrom;
 use crate::setup::{Using, Via};
 use crate::trust::Tools;
 
@@ -151,6 +153,7 @@ pub fn folder(path: &Path, home: Option<&Path>) -> String {
 pub fn using(using: &Using, home: Option<&Path>) -> String {
     match &using.via {
         Via::Script => format!("{} · scripted model, no network", using.model),
+        Via::Plan => format!("{} · your ChatGPT plan", using.model),
         Via::Provider { name, file, unread } => {
             let unread = unread.as_deref().map_or_else(String::new, |unread| {
                 format!(" · {} in this folder is not read", file_name(unread))
@@ -168,12 +171,24 @@ fn file_name(file: &Path) -> String {
     )
 }
 
-/// What is starting, in one line: the setup file, or the scripted model.
-pub fn starting(source: Option<&Path>, home: Option<&Path>) -> String {
-    source.map_or_else(
-        || "the scripted model, no network".to_owned(),
-        |file| format!("from {}", folder(file, home)),
-    )
+/// What is starting, in one line: the setup file, the plan's model, or the
+/// scripted model.
+pub fn starting(source: &StartsFrom, home: Option<&Path>) -> String {
+    match source {
+        StartsFrom::Script => "the scripted model, no network".to_owned(),
+        StartsFrom::File(file) => format!("from {}", folder(file, home)),
+        StartsFrom::Plan(model) => format!("{model} on your ChatGPT plan"),
+    }
+}
+
+/// What the window asks before it ends a chat that has messages in it:
+/// turns are not saved, so a new model's new chat is the end of this one.
+pub fn new_chat_question(choice: &Choice) -> String {
+    let with = match choice {
+        Choice::Plan { model } => model.as_str(),
+        Choice::Setup => "the setup's model",
+    };
+    format!("Start a new chat with {with}? This chat is not saved, and it ends here.")
 }
 
 /// How long a start may take before the window explains the wait.
@@ -195,9 +210,14 @@ pub const fn start_note(using: &Using) -> &'static str {
             "This window answers from a script, so it needs no server and no key. Every \
              answer still travels through the engine and its actors, a few words at a time."
         }
+        Via::Plan => {
+            "Answers come from the model named above, on your ChatGPT plan. What you ask \
+             here counts against your plan's limits. Turns are not saved when the window \
+             closes."
+        }
         Via::Provider { .. } => {
-            "Answers come from the model named above. It is offered no tools yet, and \
-             turns are not saved when the window closes."
+            "Answers come from the model named above. Turns are not saved when the window \
+             closes."
         }
     }
 }
@@ -342,6 +362,24 @@ mod tests {
             "qwen3:8b · local · ~/.config/acton-ai/config.toml"
         );
         assert_ne!(start_note(&scripted), start_note(&configured));
+
+        let plan = Using {
+            model: "gpt-stand-in".to_owned(),
+            via: Via::Plan,
+        };
+        assert_eq!(using(&plan, Some(home)), "gpt-stand-in · your ChatGPT plan");
+        assert!(start_note(&plan).contains("plan's limits"));
+    }
+
+    #[test]
+    fn ending_a_chat_for_another_model_is_asked_in_words() {
+        assert_eq!(
+            new_chat_question(&Choice::Plan {
+                model: "gpt-stand-in".to_owned()
+            }),
+            "Start a new chat with gpt-stand-in? This chat is not saved, and it ends here."
+        );
+        assert!(new_chat_question(&Choice::Setup).contains("the setup's model"));
     }
 
     #[test]
@@ -368,12 +406,19 @@ mod tests {
 
         assert_eq!(
             starting(
-                Some(Path::new("/home/dana/.config/acton-ai/config.toml")),
+                &StartsFrom::File(PathBuf::from("/home/dana/.config/acton-ai/config.toml")),
                 Some(home)
             ),
             "from ~/.config/acton-ai/config.toml"
         );
-        assert_eq!(starting(None, Some(home)), "the scripted model, no network");
+        assert_eq!(
+            starting(&StartsFrom::Script, Some(home)),
+            "the scripted model, no network"
+        );
+        assert_eq!(
+            starting(&StartsFrom::Plan("gpt-stand-in".to_owned()), Some(home)),
+            "gpt-stand-in on your ChatGPT plan"
+        );
     }
 
     #[test]

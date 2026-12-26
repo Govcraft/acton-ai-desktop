@@ -22,6 +22,7 @@ use acton_ai_desktop::chat::{
 };
 use acton_ai_desktop::engine::{self, Engine, Launch, Model, Opening, Shutdown, Source, ToolSetup};
 use acton_ai_desktop::scripted::{self, Pace};
+use acton_ai_desktop::setup::{Candidate, Origin};
 use acton_ai_desktop::trust::{self, Changes, Confinement, NoFolder, Refusal, Sandbox, Tools};
 use acton_reactive::prelude::*;
 use serde_json::json;
@@ -637,14 +638,38 @@ async fn a_gate_that_refuses_changes_says_the_setup_does_not_allow_them() {
     );
 }
 
+/// A setup with one model on this machine and the sandbox switched off.
+/// Nothing is sent to the model: the engine only talks to a provider when a
+/// question is asked. The sandbox is off because it runs each call in a copy
+/// of the program that started it, and the engine refuses to start one in a
+/// program that cannot be that copy, as a test program cannot.
+const UNSANDBOXED: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+base_url = "http://127.0.0.1:9"
+
+[sandbox]
+enabled = false
+"#;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn picking_a_folder_starts_the_engine_again_with_tools_in_it() -> anyhow::Result<()> {
     let workers = tokio::runtime::Handle::current();
+    let config = tempfile::tempdir()?;
+    let own = config.path().join("config.toml");
+    std::fs::write(&own, UNSANDBOXED)?;
+    let source = || {
+        Source::Files(vec![Candidate {
+            origin: Origin::Own,
+            file: own.clone(),
+        }])
+    };
     // Started where the model gets no tools, as from a launcher.
-    let Opening::Starting(starting) =
-        engine::begin(Source::Script(Pace::INSTANT), Err(NoFolder::Home), &workers)
-    else {
-        anyhow::bail!("the scripted model was refused");
+    let Opening::Starting(starting) = engine::begin(source(), Err(NoFolder::Home), &workers) else {
+        anyhow::bail!("the setup was refused");
     };
     let first = starting
         .engine
@@ -657,10 +682,10 @@ async fn picking_a_folder_starts_the_engine_again_with_tools_in_it() -> anyhow::
     let picked = folder.path().canonicalize()?;
     let Opening::Starting(starting) = engine::reopen(
         Shutdown::new(first.engine, workers),
-        Source::Script(Pace::INSTANT),
+        source(),
         Ok(picked.clone()),
     ) else {
-        anyhow::bail!("the scripted model was refused the second time");
+        anyhow::bail!("the setup was refused the second time");
     };
     let mut second = starting
         .engine

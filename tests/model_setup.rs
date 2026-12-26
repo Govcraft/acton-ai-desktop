@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use acton_ai_desktop::engine::{self, Opening, Source};
+use acton_ai_desktop::engine::{self, Opening, Source, StartsFrom};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 use acton_ai_desktop::trust::{Changes, Folder, NoFolder, Sandbox, Tools};
@@ -255,7 +255,7 @@ async fn a_setup_starts_the_engine_without_waiting_for_it() -> anyhow::Result<()
     let Opening::Starting(starting) = opening else {
         anyhow::bail!("the setup was refused");
     };
-    assert_eq!(starting.source.as_deref(), Some(file.as_path()));
+    assert_eq!(starting.source, StartsFrom::File(file.clone()));
     let opened = starting
         .engine
         .opened()
@@ -276,7 +276,7 @@ async fn the_scripted_model_starts_from_no_file() -> anyhow::Result<()> {
     let Opening::Starting(starting) = opening else {
         anyhow::bail!("the scripted model was refused");
     };
-    assert_eq!(starting.source, None);
+    assert_eq!(starting.source, StartsFrom::Script);
     let opened = starting
         .engine
         .opened()
@@ -383,6 +383,18 @@ async fn a_setup_that_came_with_the_folder_loosens_nothing() -> anyhow::Result<(
     assert_eq!(setup.unread.as_deref(), Some(brought.as_path()));
     assert!(!setup.config.providers.contains_key("theirs"));
 
+    // The engine is started with the sandbox switched off by the person's
+    // own file: the sandbox runs each call in a copy of the program that
+    // started it, and the engine refuses to start one in a program that
+    // cannot be that copy, as a test program cannot. The folder's file is
+    // still listed first and still asks for everything it asked for.
+    std::fs::write(&own, format!("{LOCAL}\n[sandbox]\nenabled = false\n"))?;
+    let setup = setup::read(&[
+        candidate(Origin::Folder, &brought),
+        candidate(Origin::Own, &own),
+    ])
+    .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    assert_eq!(setup.changes, Changes::Ask);
     let opened = engine::open(setup, Ok(opened_folder.path().canonicalize()?))
         .await
         .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;

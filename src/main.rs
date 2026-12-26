@@ -9,11 +9,12 @@ use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOption
 
 use std::path::PathBuf;
 
+use acton_ai_desktop::account::{self, AccountBridge, choice};
 use acton_ai_desktop::engine::{self, Source};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::theme;
-use acton_ai_desktop::ui::{self, Shell};
+use acton_ai_desktop::ui::{self, Shell, Start};
 
 /// The argument that starts the app on its built-in scripted model.
 const SCRIPTED: &str = "--scripted";
@@ -49,14 +50,15 @@ fn asked(mut arguments: impl Iterator<Item = String>) -> Asked {
     asked
 }
 
-/// The scripted model if it was asked for, and otherwise the setup files of
-/// this machine.
-fn source(asked: &Asked) -> Source {
-    if asked.scripted {
-        Source::Script(Pace::DEMO)
-    } else {
-        Source::Files(setup::candidates_here())
-    }
+/// The scripted model if it was asked for. Otherwise what the person last
+/// picked to answer with: the model of this machine's setup files, or one
+/// of the models of their ChatGPT plan.
+fn source(account: Option<&AccountBridge>) -> Source {
+    account.map_or(Source::Script(Pace::DEMO), |account| Source::Picked {
+        files: setup::candidates_here(),
+        answer_with: choice::file_here().map_or_else(Default::default, |file| choice::read(&file)),
+        account: account.plan.clone(),
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -74,12 +76,21 @@ fn main() -> anyhow::Result<()> {
         .thread_name("acton-ai-worker")
         .build()
         .context("the workers did not start")?;
-    let source = source(&asked);
-    let opening = engine::begin(
-        source.clone(),
-        engine::folder_here(asked.workspace.as_deref()),
-        workers.handle(),
-    );
+    // The ChatGPT sign-in lives as long as the app, beside whichever engine
+    // is running. The scripted model reads no file and signs in nowhere.
+    let (account, closing) = if asked.scripted {
+        (None, None)
+    } else {
+        let (account, closing) = account::begin(account::Setup::here(), workers.handle());
+        (Some(account), Some(closing))
+    };
+    let start = Start {
+        source: source(account.as_ref()),
+        folder: engine::folder_here(asked.workspace.as_deref()),
+        workers: workers.handle().clone(),
+        account,
+    };
+    let opening = engine::begin(start.source.clone(), start.folder.clone(), workers.handle());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -96,11 +107,15 @@ fn main() -> anyhow::Result<()> {
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| Shell::new(opening, source, window, cx))
+                cx.new(|cx| Shell::new(opening, start, window, cx))
             })
             .detach_and_log_err(cx);
         });
 
+    // The sign-in's actors stop now that nothing can ask them anything.
+    if let Some(closing) = closing {
+        workers.block_on(closing.close());
+    }
     // The window has stopped the engine by now, or was closed while the
     // engine was still starting. Either way nothing is left to wait for, and
     // a worker stuck in a lookup for a server that does not answer must not

@@ -249,6 +249,9 @@ pub enum NoFolder {
     Root,
     /// The folder could not be used, and why.
     Unusable(String),
+    /// A ChatGPT sign-in is kept in the folder or would be, or the folder
+    /// is inside the one it is kept in.
+    HoldsSignIn,
 }
 
 impl NoFolder {
@@ -259,6 +262,7 @@ impl NoFolder {
             Self::Home => "tools off: started in the home folder".to_owned(),
             Self::Root => "tools off: started in /".to_owned(),
             Self::Unusable(reason) => format!("tools off: {}", shown::one_line(reason, 80)),
+            Self::HoldsSignIn => "tools off: ChatGPT sign-ins are kept in this folder".to_owned(),
         }
     }
 }
@@ -301,6 +305,44 @@ pub fn folder(named: Option<&Path>, started_in: Option<&Path>, home: Option<&Pat
         Err(NoFolder::Home)
     } else {
         Ok(here)
+    }
+}
+
+/// A path with its links followed as far as it exists. The part that does
+/// not exist yet is kept as written, under the folder it will be made in.
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(there.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Takes the tools away from a folder that would let them read a saved
+/// sign-in: one that contains a folder of `kept`, or lies inside one.
+///
+/// The model's tools read files in their folder without a question. The
+/// tokens of a ChatGPT sign-in are files, so no model gets tools in a
+/// folder they are in, whichever model answers and whoever is signed in.
+/// Links are followed on both sides, since a tool follows them too. A
+/// folder that is kept need not exist yet: a sign-in can be made later.
+///
+/// # Errors
+///
+/// Returns [`NoFolder::HoldsSignIn`] for such a folder, and the reason it
+/// was given for a folder that was already refused.
+pub fn apart_from(folder: Folder, kept: &[PathBuf]) -> Folder {
+    let folder = folder?;
+    let tools = resolved(&folder);
+    let reaches = kept
+        .iter()
+        .map(|kept| resolved(kept))
+        .any(|kept| kept.starts_with(&tools) || tools.starts_with(&kept));
+    if reaches {
+        Err(NoFolder::HoldsSignIn)
+    } else {
+        Ok(folder)
     }
 }
 
@@ -444,6 +486,73 @@ mod tests {
             folder(Some(picked.path()), Some(home.path()), Some(home.path())),
             Ok(picked.path().canonicalize().expect("it exists"))
         );
+    }
+
+    #[test]
+    fn a_folder_that_holds_a_sign_in_gives_the_model_no_tools() {
+        let home = tempfile::tempdir().expect("a folder for the test");
+        let home = home.path().canonicalize().expect("it exists");
+        let kept = home.join(".config/acton-ai-desktop/chatgpt");
+        std::fs::create_dir_all(kept.join("accounts")).expect("the sign-in's folder");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).expect("a project");
+        let kept = [kept];
+        let refused = Err(NoFolder::HoldsSignIn);
+
+        // Beside it: fine.
+        assert_eq!(apart_from(Ok(project.clone()), &kept), Ok(project.clone()));
+        // Above it, at any height.
+        assert_eq!(apart_from(Ok(home.clone()), &kept), refused);
+        assert_eq!(apart_from(Ok(home.join(".config")), &kept), refused);
+        assert_eq!(
+            apart_from(Ok(home.join(".config/acton-ai-desktop")), &kept),
+            refused
+        );
+        // The folder itself, and inside it.
+        assert_eq!(apart_from(Ok(kept[0].clone()), &kept), refused);
+        assert_eq!(apart_from(Ok(kept[0].join("accounts")), &kept), refused);
+        // A name that only starts the same is another folder.
+        let alike = home.join(".conf");
+        std::fs::create_dir_all(&alike).expect("a folder");
+        assert_eq!(apart_from(Ok(alike.clone()), &kept), Ok(alike));
+        // No folder stays no folder, with its own reason.
+        assert_eq!(apart_from(Err(NoFolder::Home), &kept), Err(NoFolder::Home));
+        assert!(NoFolder::HoldsSignIn.label().contains("ChatGPT sign-in"));
+    }
+
+    #[test]
+    fn a_sign_in_that_is_not_made_yet_is_kept_apart_too() {
+        let home = tempfile::tempdir().expect("a folder for the test");
+        let home = home.path().canonicalize().expect("it exists");
+        std::fs::create_dir_all(home.join(".config")).expect("a folder");
+        // Nobody has signed in: the folder is not there yet.
+        let kept = [home.join(".config/acton-ai-desktop/chatgpt")];
+
+        assert_eq!(
+            apart_from(Ok(home.join(".config")), &kept),
+            Err(NoFolder::HoldsSignIn)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_sign_ins_folder_does_not_get_around_it() {
+        let home = tempfile::tempdir().expect("a folder for the test");
+        let home = home.path().canonicalize().expect("it exists");
+        let real = home.join("dotfiles/config");
+        std::fs::create_dir_all(real.join("acton-ai-desktop/chatgpt")).expect("the folder");
+        // The configuration folder is a link into another folder.
+        std::os::unix::fs::symlink(&real, home.join(".config")).expect("a link");
+        let kept = [home.join(".config/acton-ai-desktop/chatgpt")];
+
+        assert_eq!(
+            apart_from(Ok(home.join("dotfiles")), &kept),
+            Err(NoFolder::HoldsSignIn)
+        );
+        // And a link that leads to it is the folder it leads to.
+        let way_in = home.join("project");
+        std::os::unix::fs::symlink(&real, &way_in).expect("a link");
+        assert_eq!(apart_from(Ok(way_in), &kept), Err(NoFolder::HoldsSignIn));
     }
 
     #[test]

@@ -11,12 +11,15 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div, px};
 
-use super::window::FolderChosen;
+use super::account::Picked;
+use super::window::{FolderChosen, ModelChosen};
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
+use crate::account::{AccountBridge, AccountIntent, Choice};
 use crate::engine::{self, Opened, Opening, Shutdown, Source, Starting};
 use crate::setup::Problem;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
+use crate::trust::Folder;
 
 /// How often the running time of a start is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -37,11 +40,25 @@ enum Screen {
     Setup(Entity<SetupNeeded>),
 }
 
+/// What the window starts engines with, for as long as it is open.
+#[derive(Clone, Debug)]
+pub struct Start {
+    /// Where the model comes from.
+    pub source: Source,
+    /// The folder the model's tools work in, or why there is none.
+    pub folder: Folder,
+    /// The workers engines run on.
+    pub workers: tokio::runtime::Handle,
+    /// The window's ends of the ChatGPT sign-in. `None` when the app runs
+    /// on its scripted model, which signs in nowhere.
+    pub account: Option<AccountBridge>,
+}
+
 /// The root view of the app's window.
 pub struct Shell {
     folder: SharedString,
-    /// Where the model comes from, for starting the engine again.
-    source: Source,
+    /// What the next engine is started with.
+    start: Start,
     screen: Screen,
 }
 
@@ -50,22 +67,34 @@ impl Shell {
     /// is none.
     pub fn new(
         opening: Opening,
-        source: Source,
+        start: Start,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let account = start.account.clone();
         Self {
             folder: chrome::folder_here(),
-            source,
-            screen: Self::opening(opening, window, cx),
+            start,
+            screen: Self::opening(opening, account.as_ref(), window, cx),
         }
     }
 
-    fn opening(opening: Opening, window: &mut Window, cx: &mut Context<Self>) -> Screen {
+    fn opening(
+        opening: Opening,
+        account: Option<&AccountBridge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Screen {
         match opening {
-            Opening::Refused(problem) => Self::setup(&problem, window, cx),
+            Opening::Refused(problem) => Self::setup(&problem, account, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
         }
+    }
+
+    fn show(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
+        let account = self.start.account.clone();
+        self.screen = Self::opening(opening, account.as_ref(), window, cx);
+        cx.notify();
     }
 
     /// Starts over in the folder the person picked: the engine that runs is
@@ -81,18 +110,56 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
+        self.start.folder = engine::folder_here(Some(folder));
         let opening = engine::reopen(
             shutdown,
-            self.source.clone(),
-            engine::folder_here(Some(folder)),
+            self.start.source.clone(),
+            self.start.folder.clone(),
         );
         self.folder = format::folder(folder, chrome::home().as_deref()).into();
-        self.screen = Self::opening(opening, window, cx);
-        cx.notify();
+        self.show(opening, window, cx);
     }
 
-    fn setup(problem: &Problem, window: &mut Window, cx: &mut Context<Self>) -> Screen {
-        Screen::Setup(cx.new(|cx| SetupNeeded::new(problem, window, cx)))
+    /// Starts over with what the person picked to answer: the engine that
+    /// runs, if one does, is stopped and another is started on that model.
+    /// The account actor remembers the pick for the next start of the app.
+    fn answer_with(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = match &self.screen {
+            // Nothing to pick from is on screen while an engine starts.
+            Screen::Starting { .. } => return,
+            Screen::Chat(chat) => {
+                let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+                    return;
+                };
+                Some(shutdown)
+            }
+            Screen::Setup(_) => None,
+        };
+        if let Some(account) = &self.start.account {
+            account.intents.send(AccountIntent::Choose(choice.clone()));
+        }
+        self.start.source = self.start.source.clone().answering_with(choice);
+        let source = self.start.source.clone();
+        let folder = self.start.folder.clone();
+        let opening = match opening {
+            Some(shutdown) => engine::reopen(shutdown, source, folder),
+            None => engine::begin(source, folder, &self.start.workers),
+        };
+        self.show(opening, window, cx);
+    }
+
+    fn setup(
+        problem: &Problem,
+        account: Option<&AccountBridge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Screen {
+        let setup = cx.new(|cx| SetupNeeded::new(problem, account, window, cx));
+        cx.subscribe_in(&setup, window, |this, _, Picked(choice), window, cx| {
+            this.answer_with(choice.clone(), window, cx);
+        })
+        .detach();
+        Screen::Setup(setup)
     }
 
     fn starting(starting: Starting, window: &mut Window, cx: &mut Context<Self>) -> Screen {
@@ -119,8 +186,26 @@ impl Shell {
                         tools,
                     }) => {
                         let shutdown = Shutdown::new(engine, workers);
-                        let chat = cx
-                            .new(|cx| ChatWindow::new(bridge, shutdown, &using, tools, window, cx));
+                        let account = this.start.account.clone();
+                        let chat = cx.new(|cx| {
+                            ChatWindow::new(
+                                bridge,
+                                shutdown,
+                                &using,
+                                tools,
+                                account.as_ref(),
+                                window,
+                                cx,
+                            )
+                        });
+                        cx.subscribe_in(
+                            &chat,
+                            window,
+                            |this, _, ModelChosen(choice), window, cx| {
+                                this.answer_with(choice.clone(), window, cx);
+                            },
+                        )
+                        .detach();
                         cx.subscribe_in(
                             &chat,
                             window,
@@ -131,7 +216,10 @@ impl Shell {
                         .detach();
                         Screen::Chat(chat)
                     }
-                    Err(problem) => Self::setup(&problem, window, cx),
+                    Err(problem) => {
+                        let account = this.start.account.clone();
+                        Self::setup(&problem, account.as_ref(), window, cx)
+                    }
                 };
                 cx.notify();
             });
@@ -146,7 +234,7 @@ impl Shell {
         });
 
         Screen::Starting {
-            what: format::starting(source.as_deref(), chrome::home().as_deref()).into(),
+            what: format::starting(&source, chrome::home().as_deref()).into(),
             since: Instant::now(),
             _engine: engine,
             _clock: clock,
