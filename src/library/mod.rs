@@ -1,0 +1,552 @@
+//! The saved chats.
+//!
+//! The engine's own store keeps them, in a file of the app's. This module
+//! is the app's side of that: which sessions in the file are chats
+//! ([`id`]), where the file is ([`place`]), what is saved, listed, given a
+//! title and deleted when ([`state`]), which window may write to a chat
+//! ([`hold`]), and the actor that owns the list.
+//!
+//! A file that an older engine wrote is copied beside itself before the
+//! store opens it, because opening changes how the chats are kept. A file
+//! that a newer engine wrote is not opened, and the list says so in the
+//! store's own words.
+//!
+//! The library lives as long as the app, beside whichever engine is
+//! running, like the sign-in: a chat outlives the engine that answered it.
+//!
+//! ```text
+//! standing            supervisor, restarts the library one for one
+//! ├── library         owns the list; the only one that asks for changes
+//! memory_store        the engine's store actor, on the app's own file
+//! ```
+
+mod actor;
+pub mod hold;
+pub mod id;
+mod owner;
+pub mod place;
+pub mod state;
+mod store;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::memory::{CompactionRecord, InitMemoryStore, LoadConversationHistory, MemoryStore};
+use acton_ai::messages::Message;
+use acton_ai::prelude::ActorHost;
+use acton_ai::types::ConversationId;
+use acton_reactive::prelude::runtime::mpsc;
+use acton_reactive::prelude::runtime::sync::{oneshot, watch};
+use acton_reactive::prelude::*;
+
+pub use actor::LibraryIntent;
+pub use hold::Hold;
+pub use id::ChatId;
+pub use place::{Place, Unsaved};
+pub use state::{Keeps, LibraryView, Listed, Notice, Turn};
+
+use actor::{Left, Library, Parts, TurnEnded};
+use hold::{Claim, Locks};
+use store::Opening;
+
+/// The root the library runs under. It holds no state: it exists so that
+/// a library that fails is started again.
+#[acton_actor]
+struct Standing;
+
+/// How long the store gets to open its file or to read a chat.
+const STORE_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the store gets, when the app closes, to write what is still
+/// on its way to it. A change is one local transaction, so this is only
+/// reached when something else keeps the file busy.
+const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long the actors get to stop after that, before the app quits
+/// without them.
+const STOP_DEADLINE: Duration = Duration::from_secs(3);
+
+/// What the window sends, and the word that the app is closing.
+#[derive(Debug)]
+enum Inbound {
+    Intent(LibraryIntent),
+    Closed,
+}
+
+/// Where the window sends what the person does about the saved chats.
+#[derive(Clone, Debug)]
+pub struct LibraryIntents(mpsc::UnboundedSender<Inbound>);
+
+impl LibraryIntents {
+    /// Sends an intent. Nothing waits, and a library that has gone drops
+    /// it.
+    pub fn send(&self, intent: LibraryIntent) {
+        let _ = self.0.send(Inbound::Intent(intent));
+    }
+
+    fn close(&self) {
+        let _ = self.0.send(Inbound::Closed);
+    }
+}
+
+/// Where the window reads the saved chats from.
+#[derive(Clone, Debug)]
+pub struct LibraryFeed(watch::Receiver<LibraryView>);
+
+impl LibraryFeed {
+    /// The list as it stands, marked as seen.
+    #[must_use]
+    pub fn latest(&mut self) -> LibraryView {
+        self.0.borrow_and_update().clone()
+    }
+
+    /// Waits for the next change. `false` once the library has gone.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
+/// Where the library's actors are.
+#[derive(Clone, Debug)]
+enum Whereabouts {
+    Starting,
+    Running {
+        library: SupervisedChild,
+        store: ActorHandle,
+    },
+    /// There are none, and why.
+    Failed(Arc<str>),
+}
+
+/// A chat this app has open, which makes it the only place the chat is
+/// written from. Every engine that goes on with the chat has a copy, and
+/// the chat is let go when the last copy is.
+#[derive(Clone, Debug)]
+pub struct OpenChat {
+    id: ChatId,
+    /// The folder the chat's tools work in, as its session carries it.
+    folder: Option<Arc<str>>,
+    shelf: Shelf,
+    /// Never read: it is the claim on the chat. `None` where the chat
+    /// could not be locked.
+    _hold: Option<Arc<Hold>>,
+}
+
+impl OpenChat {
+    /// Which chat.
+    #[must_use]
+    pub const fn id(&self) -> &ChatId {
+        &self.id
+    }
+
+    /// Tells the library that a turn of the chat ended, however it ended.
+    /// The library saves it.
+    ///
+    /// `prompt` is the instructions the chat runs under, for a chat the
+    /// store does not know yet. `answered` is empty for a turn that was
+    /// stopped or failed.
+    ///
+    /// A turn that ends while the library is starting waits for it. One
+    /// that ends when there is no library is not saved, and the library's
+    /// own notice has already said that nothing is.
+    pub async fn turn_ended(
+        &self,
+        prompt: Arc<str>,
+        asked: Vec<Message>,
+        compactions: Vec<CompactionRecord>,
+        answered: Vec<Message>,
+    ) {
+        let turn = Turn {
+            chat: self.id.clone(),
+            prompt,
+            folder: self.folder.clone(),
+            asked,
+            compactions,
+            answered,
+        };
+        match self.shelf.found().await {
+            Ok((library, _)) => match library.current() {
+                Some(library) => library.send(TurnEnded(turn)).await,
+                None => tracing::warn!(chat = %turn.chat, "no library is running to save a turn"),
+            },
+            Err(why) => tracing::warn!(%why, chat = %turn.chat, "a turn was not saved"),
+        }
+    }
+}
+
+/// An engine's way to the saved chats: it takes a chat to write to, and
+/// reads a saved one to go on with.
+#[derive(Clone, Debug)]
+pub struct Shelf {
+    whereabouts: watch::Receiver<Whereabouts>,
+    locks: Locks,
+}
+
+impl Shelf {
+    async fn found(&self) -> Result<(SupervisedChild, ActorHandle), String> {
+        let mut whereabouts = self.whereabouts.clone();
+        let found = whereabouts
+            .wait_for(|found| !matches!(found, Whereabouts::Starting))
+            .await
+            .map(|found| (*found).clone())
+            .map_err(|_| "the saved chats stopped while they were starting".to_owned())?;
+        match found {
+            Whereabouts::Running { library, store } => Ok((library, store)),
+            Whereabouts::Failed(why) => Err(why.to_string()),
+            Whereabouts::Starting => Err("the saved chats are still starting".to_owned()),
+        }
+    }
+
+    /// A chat nobody has yet, open in this app. The store hears of it
+    /// when its first turn ends.
+    ///
+    /// `folder` is the folder the chat's tools work in, which is kept
+    /// with the chat. Write the same folder the same way each time.
+    pub async fn new_chat(&self, folder: Option<Arc<str>>) -> OpenChat {
+        let id = ChatId::new();
+        let hold = match self.locks.claim(&id).await {
+            Claim::Held(hold) => Some(Arc::new(hold)),
+            // Nobody else knows the name of a chat that was just made.
+            Claim::Open => None,
+            Claim::Unprotected(why) => {
+                tracing::warn!(%why, chat = %id, "a chat could not be locked");
+                None
+            }
+        };
+        OpenChat {
+            id,
+            folder,
+            shelf: self.clone(),
+            _hold: hold,
+        }
+    }
+
+    /// A saved chat as it was left, to go on with: the engine's history of
+    /// it, where each summary stands for the messages it covers.
+    ///
+    /// This reads and changes nothing, so it asks the store itself.
+    ///
+    /// # Errors
+    ///
+    /// Says why when there is no store, it does not answer in time, or it
+    /// cannot read the chat.
+    pub async fn saved(&self, conversation: &ConversationId) -> Result<Vec<Message>, String> {
+        let (_, store) = self.found().await?;
+        store
+            .ask_with_timeout(
+                LoadConversationHistory {
+                    conversation_id: conversation.clone(),
+                },
+                STORE_WAIT,
+            )
+            .await
+            .map_err(|error| format!("the saved chats did not answer: {error}"))?
+            .result
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The window's and the engines' connection to the saved chats.
+#[derive(Clone, Debug)]
+pub struct LibraryBridge {
+    /// Where the window sends intents.
+    pub intents: LibraryIntents,
+    /// Where the window reads the list.
+    pub feed: LibraryFeed,
+    /// What each engine is given.
+    pub shelf: Shelf,
+}
+
+/// Stops the library's actors when the app closes.
+#[derive(Debug)]
+pub struct Closing {
+    intents: LibraryIntents,
+    closed: tokio::task::JoinHandle<()>,
+}
+
+impl Closing {
+    /// Tells the actors to stop, after whatever the window still sent and
+    /// whatever is still on its way to the store, and waits for them: as
+    /// long as the store may take to write the rest, and then as long as
+    /// the actors may take to stop.
+    pub async fn close(self) {
+        self.intents.close();
+        let patience = SETTLE_DEADLINE + STOP_DEADLINE;
+        if tokio::time::timeout(patience, self.closed).await.is_err() {
+            tracing::warn!(?patience, "the saved chats were still stopping");
+        }
+    }
+}
+
+/// Starts the library on the workers and returns at once.
+///
+/// The window reads [`LibraryFeed`] and says what it finds, which is an
+/// empty list until the store has been read.
+#[must_use]
+pub fn begin(place: Place, workers: &tokio::runtime::Handle) -> (LibraryBridge, Closing) {
+    let (intents, inlet) = mpsc::unbounded_channel();
+    let keeps = match &place {
+        Place::File(_) => Keeps::Saved,
+        Place::Memory(why) => Keeps::WhileOpen(*why),
+    };
+    let (publish, feed) = watch::channel(LibraryView {
+        keeps,
+        ..LibraryView::default()
+    });
+    let (found, whereabouts) = watch::channel(Whereabouts::Starting);
+    let intents = LibraryIntents(intents);
+    let locks = Locks::of(&place);
+    let closed = workers.spawn(run(place, keeps, publish, found, (inlet, locks.clone())));
+    (
+        LibraryBridge {
+            intents: intents.clone(),
+            feed: LibraryFeed(feed),
+            shelf: Shelf { whereabouts, locks },
+        },
+        Closing { intents, closed },
+    )
+}
+
+/// The life of the library's actors: from their start until the window
+/// has closed.
+async fn run(
+    place: Place,
+    keeps: Keeps,
+    publish: watch::Sender<LibraryView>,
+    found: watch::Sender<Whereabouts>,
+    inlet: Inlet,
+) {
+    let (host, mut runtime) = match ActorHost::launch().await {
+        Ok(started) => started,
+        Err(error) => {
+            let why: Arc<str> = Arc::from(format!("their actors did not start: {error}"));
+            publish.send_replace(state::LibraryState::closed(Arc::clone(&why)).view());
+            found.send_replace(Whereabouts::Failed(why));
+            return;
+        }
+    };
+    let left = watch::Sender::new(Left::default());
+    // With no store there is nothing to own: the reason is all there is
+    // to show, and it stays on the feed.
+    let started = match open(&place, &mut runtime).await {
+        Ok((store, told)) => {
+            let parts = Parts {
+                store,
+                keeps,
+                told,
+                feed: publish.clone(),
+                left: left.clone(),
+            };
+            start(parts, (&mut runtime, &host), inlet)
+                .await
+                .map_err(Arc::from)
+        }
+        Err(why) => Err(why),
+    };
+    match started {
+        Ok((library, store, carried)) => {
+            found.send_replace(Whereabouts::Running {
+                library: library.clone(),
+                store,
+            });
+            let _ = carried.await;
+            settle(&library, left.subscribe()).await;
+        }
+        Err(why) => {
+            publish.send_replace(state::LibraryState::closed(Arc::clone(&why)).view());
+            found.send_replace(Whereabouts::Failed(why));
+        }
+    }
+    if let Err(error) = runtime.shutdown_all().await {
+        tracing::warn!(%error, "the saved chats did not stop cleanly");
+    }
+    drop(host);
+}
+
+/// Waits, as the app closes, until the store has answered every change
+/// the library has for it.
+///
+/// A change can take several steps: the first turn of a chat needs its
+/// session made, the store's answer, and then the turn. Stopping the
+/// actors in the middle would leave the rest unsaved, so the library is
+/// told that the app is closing, behind everything already in its
+/// mailbox, and says when nothing is left. What is not written by the
+/// deadline is given up, and counted in the log.
+async fn settle(library: &SupervisedChild, mut left: watch::Receiver<Left>) {
+    let Some(current) = library.current() else {
+        tracing::warn!("no library was running to finish saving as the app closed");
+        return;
+    };
+    current.send(actor::Closing).await;
+    let settled = tokio::time::timeout(
+        SETTLE_DEADLINE,
+        left.wait_for(|left| left.closing && left.unfinished == 0),
+    )
+    .await;
+    if !matches!(settled, Ok(Ok(_))) {
+        let given_up = left.borrow().unfinished;
+        tracing::warn!(
+            given_up,
+            ?SETTLE_DEADLINE,
+            "the app closed before every change to the saved chats was written"
+        );
+    }
+}
+
+/// Opens the store on the app's own file, and says what the person should
+/// hear about how it went. `Err` says why there is no store.
+///
+/// A file an older engine wrote is copied before the store opens it,
+/// because opening changes it for good. With no copy there is no store.
+async fn open(
+    place: &Place,
+    runtime: &mut ActorRuntime,
+) -> Result<(ActorHandle, Option<Notice>), Arc<str>> {
+    let mut told = None;
+    if let Place::File(file) = place {
+        let made = file.clone();
+        // Making a file can wait on the disk.
+        tokio::task::spawn_blocking(move || place::prepare(&made))
+            .await
+            .map_err(|error| Arc::from(format!("making the file was interrupted: {error}")))?
+            .map_err(|error| Arc::from(format!("the file could not be made: {error}")))?;
+        told = copied_first(file).await?;
+    }
+    let store = MemoryStore::spawn(runtime).await;
+    // The one question asked while starting: whether the store came up.
+    store
+        .ask_with_timeout(
+            InitMemoryStore {
+                config: store::config(place),
+            },
+            STORE_WAIT,
+        )
+        .await
+        .map_err(|error| Arc::from(format!("the store did not answer: {error}")))?
+        .result
+        .map_err(|error| store::why(&error))?;
+    Ok((store, told))
+}
+
+/// Copies the chats beside their file when opening the file would change
+/// how they are kept, and says where the copy is. `None` for a file that
+/// opening leaves as it is.
+///
+/// # Errors
+///
+/// When the file cannot be looked at or the copy cannot be made. The file
+/// is then left unopened and unchanged.
+async fn copied_first(file: &std::path::Path) -> Result<Option<Notice>, Arc<str>> {
+    let found = match store::opening(file).await {
+        Ok(Opening::AsItIs) => return Ok(None),
+        Ok(Opening::Changes(found)) => found,
+        Err(why) => return Err(Arc::from(format!("the chats could not be read: {why}"))),
+    };
+    let not_copied = |why: &dyn std::fmt::Display| -> Arc<str> {
+        Arc::from(format!(
+            "an older version of the app wrote the chats, and they could not be copied before \
+             this version changes how they are kept ({why}). Nothing was changed"
+        ))
+    };
+    let beside = file.to_owned();
+    let copy = tokio::task::spawn_blocking(move || place::new_copy(&beside, found))
+        .await
+        .map_err(|error| not_copied(&error))?
+        .map_err(|error| not_copied(&error))?;
+    if let Err(why) = store::copy(file, &copy).await {
+        // An empty file with the copy's name would pass for one.
+        let empty = copy.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(empty)).await;
+        return Err(not_copied(&why));
+    }
+    tracing::info!(
+        found,
+        "the chats were copied before their file was upgraded"
+    );
+    Ok(Some(Notice::CopiedFirst(Arc::from(
+        copy.to_string_lossy().as_ref(),
+    ))))
+}
+
+type Started = (SupervisedChild, ActorHandle, oneshot::Receiver<()>);
+
+/// What the window sends, and where a chat it wants deleted is locked.
+type Inlet = (mpsc::UnboundedReceiver<Inbound>, Locks);
+
+async fn start(
+    parts: Parts,
+    (runtime, host): (&mut ActorRuntime, &ActorHost),
+    (inlet, locks): Inlet,
+) -> Result<Started, String> {
+    let store = parts.store.clone();
+
+    let standing = runtime
+        .new_supervisor_with_name::<Standing>(
+            "standing".to_string(),
+            SupervisionStrategy::OneForOne,
+        )
+        .start()
+        .await;
+    let config =
+        ActorConfig::for_supervised_child("library", (*standing).clone(), Some(runtime.broker()))
+            .map_err(|error| format!("the library could not be named: {error}"))?;
+    let library = standing
+        .supervise_with::<Library, _>(runtime, config, move |library| {
+            actor::configure(library, &parts);
+        })
+        .await
+        .map_err(|error| format!("the library did not start: {error}"))?;
+
+    // Tracked by the root, so it is part of the shutdown. Put on the
+    // host's workers by name: this is called from a Tokio worker, and a
+    // plain `spawn` from there lands on acton's shared runtime instead.
+    let (carried, all_carried) = oneshot::channel();
+    drop(standing.tracker().spawn_on(
+        carry(inlet, locks, library.clone(), carried),
+        host.runtime().handle(),
+    ));
+    Ok((library, store, all_carried))
+}
+
+/// Carries what the person did from the window to the library, in order.
+/// It follows the actor across a restart, because a handle names only one
+/// incarnation. It says so when the app is closing and all of it has been
+/// handed over.
+///
+/// A chat to delete is taken here first, so the library hears of a
+/// deletion only for a chat no window has open.
+async fn carry(
+    mut inlet: mpsc::UnboundedReceiver<Inbound>,
+    locks: Locks,
+    library: SupervisedChild,
+    carried: oneshot::Sender<()>,
+) {
+    while let Some(Inbound::Intent(intent)) = inlet.recv().await {
+        let Some(library) = library.current() else {
+            tracing::warn!("no library is running to take an intent");
+            continue;
+        };
+        match intent {
+            LibraryIntent::Refresh => library.send(actor::Refresh).await,
+            LibraryIntent::NoticeRead => library.send(actor::NoticeRead).await,
+            // A title is not part of what was said, so no window has to
+            // let go of the chat for it.
+            LibraryIntent::Rename { chat, title } => {
+                library.send(actor::Rename { chat, title }).await;
+            }
+            LibraryIntent::Delete(chat) => match locks.claim(&chat).await {
+                Claim::Held(hold) => {
+                    let hold = Some(Arc::new(hold));
+                    library.send(actor::Delete { chat, hold }).await;
+                }
+                Claim::Open => library.send(actor::DeleteRefused).await,
+                Claim::Unprotected(why) => {
+                    tracing::warn!(%why, %chat, "a chat is deleted without its lock");
+                    library.send(actor::Delete { chat, hold: None }).await;
+                }
+            },
+        }
+    }
+    // Nobody waiting means the actors are already stopping.
+    let _ = carried.send(());
+}

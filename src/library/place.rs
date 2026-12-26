@@ -1,0 +1,282 @@
+//! Where the chats are kept.
+//!
+//! One rule decides it, as a pure function, so it can be read and tested
+//! in one place: a run that is not the person's own never opens the
+//! person's chats.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::owner;
+use crate::setup::APP;
+
+/// The file the chats are kept in.
+const FILE: &str = "chats.db";
+
+/// The file of a run against a stand-in for OpenAI.
+const STAND_IN_FILE: &str = "chats-stand-in.db";
+
+/// The variable that names a folder to keep the chats in instead.
+pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
+
+/// Why a run keeps its chats only while it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsaved {
+    /// The model built into the app answers. Its chats are for looking at
+    /// the app, not for keeping.
+    Scripted,
+    /// A build that a script can drive. It is for trying the app out and
+    /// must never open the person's chats.
+    Driven,
+    /// The system has no place for the app's data.
+    NoDataFolder,
+}
+
+/// Where a run keeps its chats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// In this file, which only its owner can read.
+    File(PathBuf),
+    /// Nowhere: they are gone when the app closes.
+    Memory(Unsaved),
+}
+
+/// What kind of run this is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Run {
+    /// The built-in scripted model answers.
+    pub scripted: bool,
+    /// The build lets a script drive the window.
+    pub driven: bool,
+    /// OpenAI is a stand-in on this machine.
+    pub stand_in: bool,
+}
+
+/// Where a run keeps its chats.
+///
+/// A folder that was named wins: that is how a trial or a driven build
+/// keeps chats at all, in a folder of its own. Otherwise only the person's
+/// own run, on a real model, uses the person's folder.
+#[must_use]
+pub fn place(data_dir: Option<&Path>, named: Option<&Path>, run: Run) -> Place {
+    let file = if run.stand_in { STAND_IN_FILE } else { FILE };
+    if let Some(folder) = named {
+        return Place::File(folder.join(file));
+    }
+    if run.scripted {
+        return Place::Memory(Unsaved::Scripted);
+    }
+    if run.driven {
+        return Place::Memory(Unsaved::Driven);
+    }
+    data_dir.map_or(Place::Memory(Unsaved::NoDataFolder), |dir| {
+        Place::File(dir.join(APP).join(file))
+    })
+}
+
+/// Where this run of the app keeps its chats on this machine.
+#[must_use]
+pub fn place_here(scripted: bool) -> Place {
+    let named = std::env::var_os(FOLDER_VARIABLE)
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from);
+    place(
+        dirs::data_dir().as_deref(),
+        named.as_deref(),
+        Run {
+            scripted,
+            driven: cfg!(feature = "driver"),
+            stand_in: crate::account::service::stand_in_here().is_some(),
+        },
+    )
+}
+
+/// How many copies of one version's chats can stand beside the file.
+const MOST_COPIES: u32 = 100;
+
+/// The name of the copy that is taken of the chats before a newer engine
+/// changes how they are kept: beside the file, named after the version of
+/// the layout they were found in. `attempt` counts from 1, for when a copy
+/// from an earlier try is already there.
+#[must_use]
+pub fn copy_name(file: &Path, found: u32, attempt: u32) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .map_or_else(|| "chats".into(), |stem| stem.to_string_lossy());
+    let again = if attempt > 1 {
+        format!(".{attempt}")
+    } else {
+        String::new()
+    };
+    file.with_file_name(format!("{stem}.before-upgrade-from-{found}{again}.db"))
+}
+
+/// Makes the empty file a copy of the chats goes into, for its owner
+/// alone, and says where it is. A copy that is already there is never
+/// written over: the next free name is taken.
+///
+/// # Errors
+///
+/// When the file cannot be made, or every name is taken.
+pub fn new_copy(file: &Path, found: u32) -> io::Result<PathBuf> {
+    for attempt in 1..=MOST_COPIES {
+        let copy = copy_name(file, found, attempt);
+        match owner::new_file(&copy) {
+            Ok(_) => return Ok(copy),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "there are too many copies of the chats beside their file already",
+    ))
+}
+
+/// Makes the file and its folder, for their owner alone.
+///
+/// The store would make the file itself, readable by whoever the system
+/// lets read new files. So it is made here first, and a file that is
+/// already there is closed to everybody else again. The store's journal
+/// beside it takes its permissions from the file.
+///
+/// # Errors
+///
+/// When the folder or the file cannot be made or closed.
+pub fn prepare(file: &Path) -> io::Result<()> {
+    if let Some(folder) = file.parent() {
+        owner::folder(folder)?;
+    }
+    owner::file(file).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DATA: &str = "/home/dana/.local/share";
+
+    fn own() -> Run {
+        Run::default()
+    }
+
+    #[test]
+    fn the_persons_own_run_keeps_its_chats_in_the_apps_data_folder() {
+        assert_eq!(
+            place(Some(Path::new(DATA)), None, own()),
+            Place::File(PathBuf::from(
+                "/home/dana/.local/share/acton-ai-desktop/chats.db"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_driven_build_never_opens_the_persons_chats() {
+        let driven = Run {
+            driven: true,
+            ..own()
+        };
+        assert_eq!(
+            place(Some(Path::new(DATA)), None, driven),
+            Place::Memory(Unsaved::Driven)
+        );
+        // It keeps chats when it is given a folder of its own.
+        assert_eq!(
+            place(Some(Path::new(DATA)), Some(Path::new("/tmp/trial")), driven),
+            Place::File(PathBuf::from("/tmp/trial/chats.db"))
+        );
+    }
+
+    #[test]
+    fn the_scripted_model_keeps_nothing() {
+        let scripted = Run {
+            scripted: true,
+            ..own()
+        };
+        assert_eq!(
+            place(Some(Path::new(DATA)), None, scripted),
+            Place::Memory(Unsaved::Scripted)
+        );
+    }
+
+    #[test]
+    fn a_run_against_a_stand_in_has_a_file_of_its_own() {
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+        assert_eq!(
+            place(Some(Path::new(DATA)), None, stand_in),
+            Place::File(PathBuf::from(
+                "/home/dana/.local/share/acton-ai-desktop/chats-stand-in.db"
+            ))
+        );
+    }
+
+    #[test]
+    fn with_no_place_for_data_nothing_is_kept() {
+        assert_eq!(
+            place(None, None, own()),
+            Place::Memory(Unsaved::NoDataFolder)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_and_a_folder_made_for_it_are_their_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        let folder = scratch.path().join("acton-ai-desktop");
+        let file = folder.join(FILE);
+
+        prepare(&file).expect("the file is made");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("it exists")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&file), 0o600);
+
+        // A file somebody opened up is closed again, and keeps what it has.
+        std::fs::write(&file, b"kept").expect("written");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("opened up");
+        prepare(&file).expect("the file is closed again");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read(&file).expect("read"), b"kept");
+    }
+
+    #[test]
+    fn a_copy_stands_beside_the_file_and_says_which_version_it_is_of() {
+        let file = Path::new("/home/dana/.local/share/acton-ai-desktop/chats.db");
+        assert_eq!(
+            copy_name(file, 9, 1),
+            Path::new("/home/dana/.local/share/acton-ai-desktop/chats.before-upgrade-from-9.db")
+        );
+        // A second copy of the same version does not take the first one's
+        // name.
+        assert_eq!(
+            copy_name(file, 9, 2),
+            Path::new("/home/dana/.local/share/acton-ai-desktop/chats.before-upgrade-from-9.2.db")
+        );
+        assert_eq!(
+            copy_name(Path::new("/tmp/trial/chats-stand-in.db"), 6, 1),
+            Path::new("/tmp/trial/chats-stand-in.before-upgrade-from-6.db")
+        );
+    }
+
+    #[test]
+    fn a_copy_that_is_there_is_never_written_over() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("chats.db");
+        let first = new_copy(&file, 9)?;
+        let second = new_copy(&file, 9)?;
+        assert_eq!(first, copy_name(&file, 9, 1));
+        assert_eq!(second, copy_name(&file, 9, 2));
+        assert!(first.is_file() && second.is_file());
+        Ok(())
+    }
+}

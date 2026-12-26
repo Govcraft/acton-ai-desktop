@@ -1,0 +1,803 @@
+//! What the library knows and decides, as a pure state machine.
+//!
+//! The library actor owns one of these. Events come in from the session
+//! (a turn ended), from the window (delete this chat) and from the store
+//! (what it answered). Effects go out as requests to the store. Nothing
+//! here waits, reads a file or knows an actor, so every rule about saving
+//! is tested without a database.
+//!
+//! One rule shapes it: the store is asked for one change at a time. The
+//! next one goes out when the last one was answered, so a turn is never
+//! saved before the session it belongs to exists, two turns of a chat are
+//! saved in the order they ended, and an answer from the store always
+//! belongs to the one change that is out.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use acton_ai::memory::CompactionRecord;
+use acton_ai::messages::Message;
+use acton_ai::types::ConversationId;
+
+use super::id::ChatId;
+use super::place::Unsaved;
+
+/// A saved chat, as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The chat.
+    pub id: ChatId,
+    /// The store's conversation behind it, for opening it again.
+    pub conversation: ConversationId,
+    /// The title the person gave it, if they gave it one.
+    pub title: Option<Arc<str>>,
+    /// How its first question begins. `None` for a chat nobody has
+    /// written in.
+    pub opening: Option<Arc<str>>,
+    /// The folder its tools worked in when it was started, if it had one.
+    pub folder: Option<Arc<str>>,
+    /// When it was started, as the store wrote it.
+    pub created: Arc<str>,
+    /// When it was last used, as the store wrote it.
+    pub last_active: Arc<str>,
+    /// How many messages it holds.
+    pub messages: usize,
+}
+
+/// What one turn of a chat leaves to save.
+///
+/// A turn that was stopped or failed is saved too: its question with no
+/// answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    /// The chat it belongs to.
+    pub chat: ChatId,
+    /// The instructions the chat runs under, for a chat the store does
+    /// not know yet.
+    pub prompt: Arc<str>,
+    /// The folder the chat's tools work in, for a chat the store does not
+    /// know yet. The same folder is always written the same way.
+    pub folder: Option<Arc<str>>,
+    /// What was sent.
+    pub asked: Vec<Message>,
+    /// The summaries the engine made during the turn.
+    pub compactions: Vec<CompactionRecord>,
+    /// What came back. Empty when nothing did.
+    pub answered: Vec<Message>,
+}
+
+/// Something the store said no to, or could not do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// The chats cannot be kept at all, and why. Nothing is saved.
+    Closed(Arc<str>),
+    /// A turn was not saved, and why. The chat on screen has it; the
+    /// saved one does not.
+    NotSaved(Arc<str>),
+    /// The saved chats could not be listed, and why.
+    NotListed(Arc<str>),
+    /// A chat was not deleted, and why.
+    NotDeleted(Arc<str>),
+    /// A chat was not deleted because a window has it open: this one, or
+    /// another one of the app on the same chats.
+    StillOpen,
+    /// A chat was not given its new title, and why.
+    NotRenamed(Arc<str>),
+    /// An older version of the app wrote the chats. They were copied to
+    /// this file before this version changed how they are kept.
+    CopiedFirst(Arc<str>),
+    /// The library failed and was started again while this many changes
+    /// were on their way to the store. Some of them may not be saved.
+    Interrupted(usize),
+}
+
+/// Whether what the person says here outlives the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Keeps {
+    /// Each turn is saved when it ends.
+    #[default]
+    Saved,
+    /// Chats last as long as the app runs, and why.
+    WhileOpen(Unsaved),
+}
+
+/// What the window draws of the library.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryView {
+    /// The saved chats, the one used last first.
+    pub chats: Arc<[Listed]>,
+    /// Whether chats are kept after the app closes.
+    pub keeps: Keeps,
+    /// What went wrong last, until the person has read it.
+    pub notice: Option<Notice>,
+}
+
+/// Something that happened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The library started. The store is ready.
+    Started,
+    /// A turn of a chat ended, however it ended.
+    TurnEnded(Turn),
+    /// The person wants a chat deleted, and has said so twice. No window
+    /// has it open, and none can open it until [`Effect::LetGo`].
+    DeleteAsked(ChatId),
+    /// The person wants a chat deleted that a window has open.
+    DeleteRefused,
+    /// The person gave a chat a title, or took its title away.
+    RenameAsked {
+        /// The chat.
+        chat: ChatId,
+        /// The title. `None` takes it away.
+        title: Option<Arc<str>>,
+    },
+    /// The window wants the list read again.
+    Refresh,
+    /// The person has read the notice.
+    NoticeRead,
+    /// The store answered the request for the list.
+    Listed(Result<Vec<Listed>, Arc<str>>),
+    /// The store answered the request for a session: the conversation it
+    /// made for the chat, or why it made none.
+    Created(Result<ConversationId, Arc<str>>),
+    /// The store answered the turn, the deletion or the title that was
+    /// out.
+    Done(Result<(), Arc<str>>),
+}
+
+/// Something the actor has to ask the store for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// The list of sessions.
+    List,
+    /// A session for a chat the store does not have yet.
+    Create {
+        /// The chat, which is the session's name.
+        chat: ChatId,
+        /// The instructions it runs under.
+        prompt: Arc<str>,
+        /// The folder its tools work in.
+        folder: Option<Arc<str>>,
+    },
+    /// A chat's title, set or taken away.
+    Title {
+        /// The chat.
+        chat: ChatId,
+        /// The title. `None` takes it away.
+        title: Option<Arc<str>>,
+    },
+    /// One turn, whole or not at all.
+    Save {
+        /// The store's conversation behind the turn's chat.
+        conversation: ConversationId,
+        /// The turn.
+        turn: Turn,
+    },
+    /// A chat gone, with everything in it.
+    Delete(ChatId),
+    /// The deletion of this chat was answered, so windows may have the
+    /// chat again, if it is still there.
+    LetGo {
+        /// The chat.
+        chat: ChatId,
+        /// Whether it was deleted.
+        gone: bool,
+    },
+}
+
+/// A change the store has been asked for and has not answered.
+#[derive(Clone, Debug, PartialEq)]
+enum Out {
+    /// A session is being made for this turn's chat. The turn follows.
+    Creating(Turn),
+    /// A turn of this chat is being saved.
+    Saving(ChatId),
+    /// This chat is being deleted.
+    Deleting(ChatId),
+    /// A chat is being given a title.
+    Titling,
+}
+
+/// A change that waits for the one that is out.
+#[derive(Clone, Debug, PartialEq)]
+enum Wanted {
+    Save(Turn),
+    Delete(ChatId),
+    Title(ChatId, Option<Arc<str>>),
+}
+
+/// The library's whole state.
+#[derive(Clone, Debug, Default)]
+pub struct LibraryState {
+    /// Whether the store can be asked anything yet.
+    started: bool,
+    keeps: Keeps,
+    chats: Arc<[Listed]>,
+    /// The chats the store has a session for, each with the conversation
+    /// behind it.
+    held: HashMap<ChatId, ConversationId>,
+    out: Option<Out>,
+    wanted: VecDeque<Wanted>,
+    notice: Option<Notice>,
+}
+
+impl LibraryState {
+    /// A library whose store is ready to be asked.
+    #[must_use]
+    pub fn new(keeps: Keeps) -> Self {
+        Self {
+            keeps,
+            ..Self::default()
+        }
+    }
+
+    /// The same, with something to tell the person about how the store
+    /// was opened.
+    #[must_use]
+    pub fn telling(mut self, notice: Option<Notice>) -> Self {
+        self.notice = notice;
+        self
+    }
+
+    /// A library with no store, and why. It lists nothing and saves
+    /// nothing, and says so.
+    #[must_use]
+    pub fn closed(why: Arc<str>) -> Self {
+        Self {
+            notice: Some(Notice::Closed(why)),
+            ..Self::default()
+        }
+    }
+
+    /// How many changes the store has not answered or has not been asked
+    /// for yet. The app waits for this to reach nothing before it closes.
+    #[must_use]
+    pub fn unfinished(&self) -> usize {
+        usize::from(self.out.is_some()) + self.wanted.len()
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self.notice, Some(Notice::Closed(_)))
+    }
+
+    /// What the window draws.
+    #[must_use]
+    pub fn view(&self) -> LibraryView {
+        LibraryView {
+            chats: Arc::clone(&self.chats),
+            keeps: self.keeps,
+            notice: self.notice.clone(),
+        }
+    }
+
+    /// Takes one event and says what has to happen because of it.
+    pub fn apply(&mut self, event: Event) -> Vec<Effect> {
+        if self.is_closed() {
+            // Nothing can be asked of a store that is not there.
+            return Vec::new();
+        }
+        match event {
+            Event::Started => {
+                self.started = true;
+                let mut effects = vec![Effect::List];
+                effects.extend(self.next());
+                effects
+            }
+            Event::TurnEnded(turn) => self.want(Wanted::Save(turn)),
+            Event::DeleteAsked(chat) => self.want(Wanted::Delete(chat)),
+            Event::DeleteRefused => {
+                self.notice = Some(Notice::StillOpen);
+                Vec::new()
+            }
+            Event::RenameAsked { chat, title } => self.want(Wanted::Title(chat, title)),
+            Event::Refresh if self.started => vec![Effect::List],
+            Event::Refresh => Vec::new(),
+            Event::NoticeRead => {
+                self.notice = None;
+                Vec::new()
+            }
+            Event::Listed(Ok(chats)) => {
+                self.held.extend(
+                    chats
+                        .iter()
+                        .map(|chat| (chat.id.clone(), chat.conversation.clone())),
+                );
+                self.chats = chats.into();
+                Vec::new()
+            }
+            Event::Listed(Err(why)) => {
+                self.notice = Some(Notice::NotListed(why));
+                Vec::new()
+            }
+            Event::Created(result) => self.created(result),
+            Event::Done(result) => self.done(result),
+        }
+    }
+
+    fn want(&mut self, wanted: Wanted) -> Vec<Effect> {
+        self.wanted.push_back(wanted);
+        self.next().into_iter().collect()
+    }
+
+    /// Sends the next change that waits, if none is out.
+    fn next(&mut self) -> Option<Effect> {
+        if !self.started || self.out.is_some() {
+            return None;
+        }
+        let (out, effect) = match self.wanted.pop_front()? {
+            Wanted::Save(turn) => match self.held.get(&turn.chat).cloned() {
+                Some(conversation) => (
+                    Out::Saving(turn.chat.clone()),
+                    Effect::Save { conversation, turn },
+                ),
+                None => {
+                    let effect = Effect::Create {
+                        chat: turn.chat.clone(),
+                        prompt: Arc::clone(&turn.prompt),
+                        folder: turn.folder.clone(),
+                    };
+                    (Out::Creating(turn), effect)
+                }
+            },
+            Wanted::Delete(chat) => (Out::Deleting(chat.clone()), Effect::Delete(chat)),
+            Wanted::Title(chat, title) => (Out::Titling, Effect::Title { chat, title }),
+        };
+        self.out = Some(out);
+        Some(effect)
+    }
+
+    fn created(&mut self, result: Result<ConversationId, Arc<str>>) -> Vec<Effect> {
+        let turn = match self.out.take() {
+            Some(Out::Creating(turn)) => turn,
+            // No session was asked for, so this answers nothing.
+            other => {
+                self.out = other;
+                return Vec::new();
+            }
+        };
+        match result {
+            Ok(conversation) => {
+                // The session is there. Its first turn follows at once,
+                // ahead of anything that waits.
+                self.held.insert(turn.chat.clone(), conversation.clone());
+                self.out = Some(Out::Saving(turn.chat.clone()));
+                vec![Effect::Save { conversation, turn }]
+            }
+            Err(why) => {
+                self.notice = Some(Notice::NotSaved(why));
+                self.next().into_iter().collect()
+            }
+        }
+    }
+
+    fn done(&mut self, result: Result<(), Arc<str>>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match (self.out.take(), result) {
+            (Some(Out::Saving(_)), Ok(())) => effects.push(Effect::List),
+            (Some(Out::Saving(_)), Err(why)) => self.notice = Some(Notice::NotSaved(why)),
+            (Some(Out::Deleting(chat)), Ok(())) => {
+                self.held.remove(&chat);
+                effects.push(Effect::LetGo { chat, gone: true });
+                effects.push(Effect::List);
+            }
+            (Some(Out::Deleting(chat)), Err(why)) => {
+                self.notice = Some(Notice::NotDeleted(why));
+                effects.push(Effect::LetGo { chat, gone: false });
+            }
+            (Some(Out::Titling), Ok(())) => effects.push(Effect::List),
+            (Some(Out::Titling), Err(why)) => self.notice = Some(Notice::NotRenamed(why)),
+            // No turn, deletion or title is out, so this answers nothing.
+            (other, _) => {
+                self.out = other;
+                return Vec::new();
+            }
+        }
+        effects.extend(self.next());
+        effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROMPT: &str = "Be brief.";
+    const FOLDER: &str = "/home/dana/project";
+
+    fn turn(chat: &ChatId, asked: &str, answered: Option<&str>) -> Turn {
+        Turn {
+            chat: chat.clone(),
+            prompt: Arc::from(PROMPT),
+            folder: Some(Arc::from(FOLDER)),
+            asked: vec![Message::user(asked)],
+            compactions: Vec::new(),
+            answered: answered.map(Message::assistant).into_iter().collect(),
+        }
+    }
+
+    fn listed(chat: &ChatId) -> Listed {
+        Listed {
+            id: chat.clone(),
+            conversation: ConversationId::new(),
+            title: None,
+            opening: None,
+            folder: None,
+            created: Arc::from("2026-12-25 10:00:00"),
+            last_active: Arc::from("2026-12-25 10:05:00"),
+            messages: 2,
+        }
+    }
+
+    fn started() -> LibraryState {
+        let mut state = LibraryState::new(Keeps::Saved);
+        assert_eq!(state.apply(Event::Started), vec![Effect::List]);
+        state
+    }
+
+    /// A library that lists `chat`, and the effect that saves a turn of it.
+    fn holding(chat: &ChatId) -> (LibraryState, impl Fn(Turn) -> Effect) {
+        let mut state = started();
+        let known = listed(chat);
+        let conversation = known.conversation.clone();
+        state.apply(Event::Listed(Ok(vec![known])));
+        (state, move |turn| Effect::Save {
+            conversation: conversation.clone(),
+            turn,
+        })
+    }
+
+    fn create(chat: &ChatId) -> Effect {
+        Effect::Create {
+            chat: chat.clone(),
+            prompt: Arc::from(PROMPT),
+            folder: Some(Arc::from(FOLDER)),
+        }
+    }
+
+    #[test]
+    fn the_first_turn_of_a_chat_makes_its_session_and_then_is_saved() {
+        let mut state = started();
+        let chat = ChatId::new();
+        let first = turn(&chat, "hello", Some("Hi."));
+
+        assert_eq!(
+            state.apply(Event::TurnEnded(first.clone())),
+            vec![create(&chat)]
+        );
+        // The session is there: the turn goes into its conversation.
+        let conversation = ConversationId::new();
+        let save = |turn| Effect::Save {
+            conversation: conversation.clone(),
+            turn,
+        };
+        assert_eq!(
+            state.apply(Event::Created(Ok(conversation.clone()))),
+            vec![save(first)]
+        );
+        // The turn is saved: the list has something new to show.
+        assert_eq!(state.apply(Event::Done(Ok(()))), vec![Effect::List]);
+
+        // Its next turn needs no new session.
+        let second = turn(&chat, "and?", Some("That is all."));
+        assert_eq!(
+            state.apply(Event::TurnEnded(second.clone())),
+            vec![save(second)]
+        );
+    }
+
+    #[test]
+    fn a_chat_the_store_lists_needs_no_new_session() {
+        let chat = ChatId::new();
+        let (mut state, save) = holding(&chat);
+        assert_eq!(state.view().chats.len(), 1);
+
+        let next = turn(&chat, "go on", Some("Done."));
+        assert_eq!(
+            state.apply(Event::TurnEnded(next.clone())),
+            vec![save(next)]
+        );
+    }
+
+    #[test]
+    fn the_store_is_asked_for_one_change_at_a_time_in_the_order_they_came() {
+        let chat = ChatId::new();
+        let other = ChatId::new();
+        let (mut state, save) = holding(&chat);
+        let first = turn(&chat, "one", Some("1"));
+        let second = turn(&chat, "two", None);
+
+        assert_eq!(
+            state.apply(Event::TurnEnded(first.clone())),
+            vec![save(first)]
+        );
+        // These wait for the answer to the first.
+        assert_eq!(state.apply(Event::TurnEnded(second.clone())), vec![]);
+        assert_eq!(state.apply(Event::DeleteAsked(other.clone())), vec![]);
+
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![Effect::List, save(second)]
+        );
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![Effect::List, Effect::Delete(other.clone())]
+        );
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![
+                Effect::LetGo {
+                    chat: other,
+                    gone: true
+                },
+                Effect::List
+            ]
+        );
+        // Nothing is out any more, so a late answer changes nothing.
+        assert_eq!(state.apply(Event::Done(Ok(()))), vec![]);
+        assert_eq!(
+            state.apply(Event::Created(Ok(ConversationId::new()))),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn a_turn_that_was_stopped_is_saved_as_a_question_with_no_answer() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+        let stopped = turn(&chat, "a long one", None);
+
+        let effects = state.apply(Event::TurnEnded(stopped));
+        let [Effect::Save { turn: saved, .. }] = effects.as_slice() else {
+            panic!("the turn is saved: {effects:?}");
+        };
+        assert_eq!(saved.asked.len(), 1);
+        assert!(saved.answered.is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_cannot_be_saved_says_so_and_the_next_one_still_goes() {
+        let chat = ChatId::new();
+        let (mut state, save) = holding(&chat);
+        let first = turn(&chat, "one", Some("1"));
+        let second = turn(&chat, "two", Some("2"));
+        state.apply(Event::TurnEnded(first));
+        state.apply(Event::TurnEnded(second.clone()));
+
+        let why: Arc<str> = Arc::from("the disk is full");
+        assert_eq!(
+            state.apply(Event::Done(Err(Arc::clone(&why)))),
+            vec![save(second)]
+        );
+        assert_eq!(state.view().notice, Some(Notice::NotSaved(why)));
+
+        // It stays until the person has read it.
+        state.apply(Event::Done(Ok(())));
+        assert!(state.view().notice.is_some());
+        state.apply(Event::NoticeRead);
+        assert_eq!(state.view().notice, None);
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_made_leaves_the_chat_unknown_to_the_store() {
+        let mut state = started();
+        let chat = ChatId::new();
+        state.apply(Event::TurnEnded(turn(&chat, "one", Some("1"))));
+
+        state.apply(Event::Created(Err(Arc::from("the file is locked"))));
+        assert!(matches!(state.view().notice, Some(Notice::NotSaved(_))));
+
+        // The next turn tries for a session again.
+        assert_eq!(
+            state.apply(Event::TurnEnded(turn(&chat, "two", Some("2")))),
+            vec![create(&chat)]
+        );
+    }
+
+    #[test]
+    fn a_deleted_chat_would_need_a_new_session() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+
+        assert_eq!(
+            state.apply(Event::DeleteAsked(chat.clone())),
+            vec![Effect::Delete(chat.clone())]
+        );
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![
+                Effect::LetGo {
+                    chat: chat.clone(),
+                    gone: true
+                },
+                Effect::List
+            ]
+        );
+        state.apply(Event::Listed(Ok(Vec::new())));
+        assert!(state.view().chats.is_empty());
+
+        // A turn that ended in it meanwhile is not lost: it makes the chat
+        // again.
+        assert_eq!(
+            state.apply(Event::TurnEnded(turn(&chat, "still here", None))),
+            vec![create(&chat)]
+        );
+    }
+
+    #[test]
+    fn a_title_goes_to_the_store_and_the_list_is_read_again() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+        let title: Option<Arc<str>> = Some(Arc::from("Trip to Lisbon"));
+
+        assert_eq!(
+            state.apply(Event::RenameAsked {
+                chat: chat.clone(),
+                title: title.clone(),
+            }),
+            vec![Effect::Title {
+                chat: chat.clone(),
+                title,
+            }]
+        );
+        // The list shows the title once the store has it.
+        assert_eq!(state.apply(Event::Done(Ok(()))), vec![Effect::List]);
+
+        // Taking the title away is the same request with none.
+        assert_eq!(
+            state.apply(Event::RenameAsked {
+                chat: chat.clone(),
+                title: None,
+            }),
+            vec![Effect::Title { chat, title: None }]
+        );
+        let why: Arc<str> = Arc::from("no session has that name");
+        assert_eq!(state.apply(Event::Done(Err(Arc::clone(&why)))), Vec::new());
+        assert_eq!(state.view().notice, Some(Notice::NotRenamed(why)));
+    }
+
+    #[test]
+    fn a_title_waits_for_the_turn_that_is_being_saved() {
+        let chat = ChatId::new();
+        let (mut state, save) = holding(&chat);
+        let ended = turn(&chat, "hello", Some("Hi."));
+        assert_eq!(
+            state.apply(Event::TurnEnded(ended.clone())),
+            vec![save(ended)]
+        );
+
+        let title: Option<Arc<str>> = Some(Arc::from("Greetings"));
+        assert_eq!(
+            state.apply(Event::RenameAsked {
+                chat: chat.clone(),
+                title: title.clone(),
+            }),
+            Vec::new()
+        );
+        // The turn is saved: the list is read, and the title goes out.
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![
+                Effect::List,
+                Effect::Title {
+                    chat: chat.clone(),
+                    title
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_still_on_its_way_to_the_store_is_counted() {
+        let mut state = started();
+        let chat = ChatId::new();
+        assert_eq!(state.unfinished(), 0);
+
+        // A session being made, with its turn; a second turn and a title
+        // behind it.
+        state.apply(Event::TurnEnded(turn(&chat, "one", Some("1"))));
+        state.apply(Event::TurnEnded(turn(&chat, "two", Some("2"))));
+        state.apply(Event::RenameAsked {
+            chat,
+            title: Some(Arc::from("Counting")),
+        });
+        assert_eq!(state.unfinished(), 3);
+
+        state.apply(Event::Created(Ok(ConversationId::new())));
+        assert_eq!(state.unfinished(), 3);
+        state.apply(Event::Done(Ok(())));
+        assert_eq!(state.unfinished(), 2);
+        state.apply(Event::Done(Ok(())));
+        state.apply(Event::Done(Ok(())));
+        assert_eq!(state.unfinished(), 0);
+        // Reading the list is not a change.
+        state.apply(Event::Refresh);
+        assert_eq!(state.unfinished(), 0);
+    }
+
+    #[test]
+    fn what_the_store_did_on_opening_is_told_until_it_is_read() {
+        let copy: Arc<str> = Arc::from("/home/dana/chats.before-upgrade-from-9.db");
+        let told = Some(Notice::CopiedFirst(Arc::clone(&copy)));
+        let mut state = LibraryState::new(Keeps::Saved).telling(told.clone());
+        assert_eq!(state.apply(Event::Started), vec![Effect::List]);
+        assert_eq!(state.view().notice, told);
+
+        state.apply(Event::NoticeRead);
+        assert_eq!(state.view().notice, None);
+    }
+
+    #[test]
+    fn a_chat_that_was_not_deleted_stays_and_says_why() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+        state.apply(Event::DeleteAsked(chat.clone()));
+
+        let why: Arc<str> = Arc::from("the file is read-only");
+        // Windows may have it again: it is still there.
+        assert_eq!(
+            state.apply(Event::Done(Err(Arc::clone(&why)))),
+            vec![Effect::LetGo { chat, gone: false }]
+        );
+        assert_eq!(state.view().notice, Some(Notice::NotDeleted(why)));
+        assert_eq!(state.view().chats.len(), 1);
+    }
+
+    #[test]
+    fn a_chat_that_a_window_has_open_is_not_deleted() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+
+        assert_eq!(state.apply(Event::DeleteRefused), vec![]);
+        assert_eq!(state.view().notice, Some(Notice::StillOpen));
+        assert_eq!(state.view().chats.len(), 1);
+    }
+
+    #[test]
+    fn what_ends_before_the_library_has_started_waits_for_it() {
+        let mut state = LibraryState::new(Keeps::Saved);
+        let chat = ChatId::new();
+        let early = turn(&chat, "early", Some("Yes."));
+
+        assert_eq!(state.apply(Event::TurnEnded(early)), vec![]);
+        assert_eq!(state.apply(Event::Refresh), vec![]);
+        assert_eq!(
+            state.apply(Event::Started),
+            vec![Effect::List, create(&chat)]
+        );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_keeps_the_one_on_screen() {
+        let mut state = started();
+        let chat = ChatId::new();
+        state.apply(Event::Listed(Ok(vec![listed(&chat)])));
+
+        let why: Arc<str> = Arc::from("the store did not answer");
+        state.apply(Event::Listed(Err(Arc::clone(&why))));
+        let view = state.view();
+        assert_eq!(view.chats.len(), 1);
+        assert_eq!(view.notice, Some(Notice::NotListed(why)));
+    }
+
+    #[test]
+    fn a_library_with_no_store_says_so_and_asks_for_nothing() {
+        let why: Arc<str> = Arc::from("the file could not be opened");
+        let mut state = LibraryState::closed(Arc::clone(&why));
+        let chat = ChatId::new();
+
+        assert_eq!(state.apply(Event::Started), vec![]);
+        assert_eq!(
+            state.apply(Event::TurnEnded(turn(&chat, "one", Some("1")))),
+            vec![]
+        );
+        // The reason stays: reading it does not make the chats kept.
+        assert_eq!(state.apply(Event::NoticeRead), vec![]);
+        assert_eq!(state.view().notice, Some(Notice::Closed(why)));
+    }
+
+    #[test]
+    fn a_run_that_keeps_nothing_says_so_in_its_view() {
+        let state = LibraryState::new(Keeps::WhileOpen(Unsaved::Scripted));
+        assert_eq!(state.view().keeps, Keeps::WhileOpen(Unsaved::Scripted));
+    }
+}
