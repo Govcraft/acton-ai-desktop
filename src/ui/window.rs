@@ -9,7 +9,9 @@ use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -21,6 +23,7 @@ use gpui_kit::{
 use super::account::{AccountPanel, Lists};
 use super::calls::{CallKey, Tooling};
 use super::picker::{self, Shown};
+use super::queued::{self, WaitsFor};
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
@@ -29,7 +32,7 @@ use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, 
 use crate::bridge::{Bridge, Intents};
 use crate::caps::{Dollars, TokenCaps};
 use crate::chat::state::{Answers, OPENS_AFTER};
-use crate::chat::{Answer, ApprovalId, ChatView, Intent, Verdict};
+use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
 use crate::engine::Shutdown;
 use crate::instructions::{
     Feed as FilesFeed, InstructionsView, Intent as FilesIntent, Intents as FilesIntents,
@@ -39,6 +42,7 @@ use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
+use crate::recall::{self, Recall};
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
     SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
@@ -57,6 +61,12 @@ actions!(
 /// How much sooner a model's long name is cut short under the message box
 /// than the place its requests go to, which stands beside it.
 const NAME_GIVES_WAY: f32 = 100.0;
+
+/// What the empty message box says.
+const ASK: &str = "Message the model";
+
+/// What the empty message box says while something runs.
+const ASK_NEXT: &str = "Type the next message. Enter queues it";
 
 /// The key context of the chat window, for its shortcuts.
 const KEY_CONTEXT: &str = "Chat";
@@ -150,6 +160,13 @@ struct Waiting {
     name: String,
 }
 
+/// A way through the message box and the earlier messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Up,
+    Down,
+}
+
 /// The chat window.
 ///
 /// It holds what the session last published, grouped into turns, and the
@@ -206,6 +223,20 @@ pub struct ChatWindow {
     /// engine could not take it yet. It takes over when the answer has
     /// finished, unless the person takes the pick back first.
     queued: Option<Waiting>,
+    /// Whether the session was told to keep what waits for that model.
+    pausing: bool,
+    /// The model the chat is moving to, from the moment the session is
+    /// told to get ready until it is. Nothing is sent in between: what is
+    /// typed stays in the box and goes along.
+    leaving: Option<Choice>,
+    /// The messages that wait for their turn, as the session last
+    /// published them.
+    queue: Queue,
+    /// The message the person wants back, until the session has taken it
+    /// out of the queue or has sent it.
+    awaited: Option<EntryId>,
+    /// Where the person is among the messages they sent earlier.
+    recall: Recall,
     /// Why a model that waited did not take over, until the person has
     /// read it or does something else about the model.
     missed: Option<String>,
@@ -297,6 +328,7 @@ impl ChatWindow {
         behind: Behind,
         account: Option<&AccountBridge>,
         chats: Chats,
+        unsent: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -411,7 +443,7 @@ impl ChatWindow {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
-                .placeholder("Message the model")
+                .placeholder(ASK)
                 .submit_on_enter(true)
         });
         let composer_events = cx.subscribe_in(
@@ -420,21 +452,30 @@ impl ChatWindow {
             |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    // The line under the box says when a command is typed.
-                    InputEvent::Change => cx.notify(),
+                    // The line under the box says when a command is typed,
+                    // and an earlier message that is changed is a new one.
+                    InputEvent::Change => {
+                        this.recall.forget();
+                        cx.notify();
+                    }
                     _ => {}
                 }
             },
         );
         composer.update(cx, |composer, cx| composer.focus(window, cx));
+        // The chat came from another engine, and its messages with it.
+        if view.queue.is_paused() {
+            intents.send(Intent::GoOn);
+        }
 
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
         // last one.
-        let feed = cx.spawn(async move |this, cx| {
+        let feed = cx.spawn_in(window, async move |this, cx| {
             while feed.changed().await {
                 let view = feed.latest();
-                if this.update(cx, |this, cx| this.show(&view, cx)).is_err() {
+                let shown = this.update_in(cx, |this, window, cx| this.show(&view, window, cx));
+                if shown.is_err() {
                     break;
                 }
             }
@@ -476,6 +517,11 @@ impl ChatWindow {
             settings_open: false,
             settings_focus: cx.focus_handle(),
             queued: None,
+            pausing: false,
+            leaving: None,
+            queue: view.queue,
+            awaited: None,
+            recall: Recall::default(),
             missed: None,
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
@@ -504,6 +550,7 @@ impl ChatWindow {
             _activation: activation,
         };
         this.ask_about_the_next_file(cx);
+        this.write(&unsent, window, cx);
         this
     }
 
@@ -1035,7 +1082,7 @@ impl ChatWindow {
         // A saved chat is on its way here, let through for the model
         // that answers now. Another model is picked once it is open, and
         // is then asked about like any other.
-        if self.fetching {
+        if self.fetching || self.leaving.is_some() {
             return;
         }
         // A question about a saved chat named the model that answers. It
@@ -1094,8 +1141,12 @@ impl ChatWindow {
                     provider: line.offer.provider.clone(),
                     name: line.offer.name.clone(),
                 });
+                // What the person sends from here on, and what waits
+                // already, is for the model they picked.
+                self.pausing = true;
+                self.intents.send(Intent::Pause);
             }
-            Standing::Answering | Standing::Blocked(_) => {}
+            Standing::Answering | Standing::Blocked(_) => self.go_on(),
             Standing::Ready => {
                 told();
                 self.handed = Some(line.offer.clone());
@@ -1103,10 +1154,14 @@ impl ChatWindow {
                     provider: line.offer.provider.clone(),
                 });
                 cx.emit(Answering(line.offer.choice()));
+                self.go_on();
             }
+            // The session says when nothing that was sent is still on its
+            // way to it. Then the chat can move.
             Standing::Restart => {
                 told();
-                cx.emit(EngineNeeded(line.offer.choice()));
+                self.leaving = Some(line.offer.choice());
+                self.intents.send(Intent::HandOver);
             }
         }
         cx.notify();
@@ -1116,7 +1171,15 @@ impl ChatWindow {
     /// What answers now goes on answering.
     pub(super) fn keep_answering(&mut self, cx: &mut Context<Self>) {
         self.queued = None;
+        self.go_on();
         cx.notify();
+    }
+
+    /// Lets what waits go again, if it was kept for a model.
+    fn go_on(&mut self) {
+        if std::mem::take(&mut self.pausing) {
+            self.intents.send(Intent::GoOn);
+        }
     }
 
     /// The answer has finished: the model that waited takes over, or the
@@ -1127,7 +1190,13 @@ impl ChatWindow {
         };
         match self.menu().after_waiting(&waited.provider) {
             Ok(line) => self.hand_to(line, cx),
-            Err(why) => self.missed = Some(format::missed(&waited.name, &why)),
+            // What waits was for that model, so the person says whether
+            // it goes to the one that answers.
+            Err(why) => {
+                self.missed = Some(format::missed(&waited.name, &why));
+                self.pausing = false;
+                self.intents.send(Intent::Hold);
+            }
         }
     }
 
@@ -1275,7 +1344,8 @@ impl ChatWindow {
     }
 
     /// Draws what the session published.
-    fn show(&mut self, view: &ChatView, cx: &mut Context<Self>) {
+    fn show(&mut self, view: &ChatView, window: &mut Window, cx: &mut Context<Self>) {
+        let was_working = self.is_working();
         let turns: Rc<[Turn]> = turns::turns(view).into();
         let change = turns::Change::between(&self.turns, &turns);
         self.turns = turns;
@@ -1295,9 +1365,18 @@ impl ChatWindow {
         {
             self.handed = None;
         }
+        self.queue = view.queue.clone();
+        self.receive(window, cx);
+        if self.is_working() != was_working {
+            let says = if was_working { ASK } else { ASK_NEXT };
+            self.composer.update(cx, |composer, cx| {
+                composer.set_placeholder(says, window, cx);
+            });
+        }
         // The answer has finished: the model picked meanwhile takes over.
         if !self.is_working() {
             self.take_over(cx);
+            self.move_on(cx);
         }
         self.scroller.update(cx, |scroller, cx| match change {
             turns::Change::Replaced { count } => scroller.reset(count, cx),
@@ -1313,18 +1392,39 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Moves the chat to the engine of the model the person picked, once
+    /// the session is ready for it.
+    fn move_on(&mut self, cx: &mut Context<Self>) {
+        if self.leaving.is_none() {
+            return;
+        }
+        if !self.queue.is_handed_over() {
+            // Asked again, in case a session that was started again since
+            // never heard it. Asking twice does nothing more.
+            self.intents.send(Intent::HandOver);
+        } else if let Some(choice) = self.leaving.take() {
+            cx.emit(EngineNeeded(choice));
+        }
+    }
+
     /// Sends what is typed: a question, or behind a `!` a command of the
-    /// person's own. While a turn is in flight the draft stays where it
-    /// is, and so does a `!` with no command behind it.
+    /// person's own. While something runs it waits its turn. A `!` with no
+    /// command behind it stays where it is. With nothing typed, the next
+    /// message that is held goes.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_working() {
+        if self.leaving.is_some() {
             return;
         }
         let text = self.composer.read(cx).value();
         let sent = text.trim();
-        if sent.is_empty() || shell::command_in(sent) == Some("") {
+        if sent.is_empty() {
+            self.send_next(window, cx);
             return;
         }
+        if shell::command_in(sent) == Some("") {
+            return;
+        }
+        self.recall.forget();
         self.missed = None;
         self.intents.send(Intent::Submit {
             text: text.to_string(),
@@ -1333,10 +1433,139 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.set_value("", window, cx));
     }
 
+    /// Sends the next message that is held.
+    pub(super) fn send_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() || !self.queue.is_held() {
+            return;
+        }
+        self.missed = None;
+        self.intents.send(Intent::SendNext);
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Asks the session for a message that waits. It may be sent before
+    /// the session hears this, so the text is put in the box only when the
+    /// session says that it has taken the message out.
+    pub(super) fn take_back(
+        &mut self,
+        message: &EntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.awaited.is_some() || self.leaving.is_some() {
+            return;
+        }
+        self.awaited = Some(message.clone());
+        self.intents.send(Intent::TakeBack {
+            id: message.clone(),
+        });
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// Puts the message the person wanted back in the box, once the
+    /// session has taken it out of the queue.
+    fn receive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(awaited) = &self.awaited else {
+            return;
+        };
+        let taken = self
+            .queue
+            .taken()
+            .filter(|message| &message.id == awaited)
+            .map(|message| Arc::clone(&message.text));
+        if let Some(text) = taken {
+            self.awaited = None;
+            self.recall.forget();
+            let typed = self.composer.read(cx).value();
+            self.write(&queued::joined(&text, &typed), window, cx);
+        } else if self
+            .queue
+            .waiting()
+            .iter()
+            .all(|message| &message.id != awaited)
+        {
+            // It has been sent.
+            self.awaited = None;
+        }
+    }
+
+    /// Puts `text` in the message box, with the cursor behind it.
+    fn write(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = SharedString::from(text.to_owned());
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(text, window, cx);
+            let end = composer.value().len();
+            composer.set_selections(vec![(end..end, false)], cx);
+        });
+        cx.notify();
+    }
+
+    /// What is typed and not sent.
+    pub(super) fn draft(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    /// Everything the person wrote that was not sent: the messages that
+    /// wait, and what is typed.
+    pub(super) fn unsent(&self, cx: &App) -> String {
+        self.queue
+            .waiting()
+            .iter()
+            .rfold(self.draft(cx), |after, message| {
+                queued::joined(&message.text, &after)
+            })
+    }
+
+    /// Up or Down was pressed in the message box, before the box has seen
+    /// it. Up in an empty box takes the last message that waits back.
+    /// Anything else is the box's, which moves its cursor. Where there is
+    /// no line to move to, the key goes through the earlier messages.
+    fn step(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaited.is_some() {
+            cx.stop_propagation();
+            return;
+        }
+        let composer = self.composer.read(cx);
+        if way == Way::Up
+            && composer.value().is_empty()
+            && let Some(last) = self.queue.waiting().last().map(|last| last.id.clone())
+        {
+            cx.stop_propagation();
+            self.take_back(&last, window, cx);
+            return;
+        }
+        let before = composer.selections();
+        cx.defer_in(window, move |this, window, cx| {
+            if this.composer.read(cx).selections() == before {
+                this.bring_back(way, window, cx);
+            }
+        });
+    }
+
+    /// Puts an earlier message in the box, or what was being written
+    /// before the first of them.
+    fn bring_back(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        let sent = recall::list(turns::sent(&self.turns));
+        let text = match way {
+            Way::Up => self
+                .recall
+                .older(&sent, &self.composer.read(cx).value())
+                .map(str::to_owned),
+            Way::Down => self.recall.newer(&sent),
+        };
+        if let Some(text) = text {
+            self.write(&text, window, cx);
+        }
+    }
+
     /// Puts the last question to the model again. What is typed in the
     /// message box stays there.
     pub(super) fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_working() {
+        if self.is_working() || self.leaving.is_some() {
             return;
         }
         self.missed = None;
@@ -1722,17 +1951,44 @@ impl ChatWindow {
         )
     }
 
+    /// What the messages in the queue wait for.
+    fn waits_for(&self) -> WaitsFor<'_> {
+        if let Some(waiting) = &self.queued {
+            return WaitsFor::Model(&waiting.name);
+        }
+        // A command of the person's own does not let go what is held.
+        let running = self
+            .turns
+            .last()
+            .is_some_and(|turn| turn.command().is_some());
+        if self.queue.is_held() && (running || !self.is_working()) {
+            return WaitsFor::Person {
+                failed: turns::last_failure(&self.turns).is_some(),
+            };
+        }
+        WaitsFor::Turn
+    }
+
     fn composer(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let working = self.is_working();
-        let command = own_command::drafted(&self.composer.read(cx).value(), &self.folder);
-        let send = if command.is_some() { "Run" } else { "Send" };
-        let button = if working {
+        let typed = self.composer.read(cx).value();
+        let command = own_command::drafted(&typed, &self.folder, working);
+        let send = match (working, command.is_some()) {
+            (false, false) => "Send",
+            (false, true) => "Run",
+            (true, false) => "Send when this is done",
+            (true, true) => "Run when this is done",
+        };
+        let stop = working.then(|| {
             Button::new("stop")
                 .label("Stop")
                 .outline()
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
-        } else {
+        });
+        // While something runs there is one more button only when there is
+        // something to queue.
+        let send = (!working || !typed.trim().is_empty()).then(|| {
             Button::new("send")
                 .icon(IconName::ArrowUp)
                 .accessibility_label(send)
@@ -1740,7 +1996,7 @@ impl ChatWindow {
                 .outline()
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-        };
+        });
         v_flex()
             .flex_none()
             .px(space::S7)
@@ -1748,8 +2004,15 @@ impl ChatWindow {
             .gap(space::S3)
             .border_t_1()
             .border_color(palette.line)
+            .children(queued::list(&self.queue, self.waits_for(), palette, cx))
             .child(
                 h_flex()
+                    .capture_action(
+                        cx.listener(|this, _: &MoveUp, window, cx| this.step(Way::Up, window, cx)),
+                    )
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        this.step(Way::Down, window, cx);
+                    }))
                     .items_end()
                     .gap(space::S3)
                     .px(space::S4)
@@ -1774,7 +2037,8 @@ impl ChatWindow {
                                 .aria_label("Message the model"),
                         ),
                     )
-                    .child(button),
+                    .children(send)
+                    .children(stop),
             )
             .children(command.map(|says| {
                 div()

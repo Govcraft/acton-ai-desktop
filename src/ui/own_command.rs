@@ -337,11 +337,12 @@ fn ended_line(ran: &Ran) -> String {
 
 /// What the line under the message box says while a command is typed in it.
 /// `None` for anything else.
-pub(super) fn drafted(draft: &str, folder: &str) -> Option<String> {
+pub(super) fn drafted(draft: &str, folder: &str, working: bool) -> Option<String> {
+    let when = if working { " when this is done," } else { "" };
     command_in(draft.trim()).map(|_| {
         format!(
-            "Your own command. It runs as you in {folder}, without asking, and the model reads \
-             the result with your next message."
+            "Your own command. It runs{when} as you in {folder}, without asking, and the model \
+             reads the result with your next message."
         )
     })
 }
@@ -467,10 +468,12 @@ mod tests {
 
     #[test]
     fn a_draft_that_is_a_command_says_what_will_happen() {
-        assert_eq!(drafted("list the files", "~/code"), None);
-        assert_eq!(drafted("what does !important mean?", "~/code"), None);
-        let says = drafted(" !ls", "~/code").expect("a command");
+        assert_eq!(drafted("list the files", "~/code", false), None);
+        assert_eq!(drafted("what does !important mean?", "~/code", false), None);
+        let says = drafted(" !ls", "~/code", false).expect("a command");
         assert!(says.contains("runs as you in ~/code"), "{says}");
-        assert!(drafted("!", "~/code").is_some());
+        assert!(drafted("!", "~/code", false).is_some());
+        let says = drafted("!ls", "~/code", true).expect("a command");
+        assert!(says.contains("runs when this is done"), "{says}");
     }
 }

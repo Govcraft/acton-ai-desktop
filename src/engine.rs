@@ -30,7 +30,7 @@ use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
-use crate::chat::{ChatView, Row};
+use crate::chat::{ChatView, Queue, Row};
 use crate::instructions::{self, InstructionsView, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Capped, PlanCap, Running};
@@ -347,6 +347,9 @@ pub struct Carried {
     pub messages: Vec<Message>,
     /// The finished rows, as the window drew them.
     pub rows: Arc<[Row]>,
+    /// What the person sent that waits for its turn. It goes on waiting
+    /// behind the new engine, and goes when that has started.
+    pub queue: Queue,
     /// The saved chat it is, held open for writing. `None` for a chat
     /// that is not saved.
     pub saved: Option<OpenChat>,
@@ -356,7 +359,7 @@ impl Carried {
     /// Whether there is anything to carry.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
+        self.messages.is_empty() && self.queue.is_empty()
     }
 }
 
@@ -706,6 +709,7 @@ impl Engine {
         let Carried {
             messages,
             rows,
+            queue,
             saved,
         } = carried.unwrap_or_default();
         let carried = (!messages.is_empty()).then_some((rows, messages.len()));
@@ -833,6 +837,7 @@ impl Engine {
                 .unwrap_or_default(),
             live: None,
             running: None,
+            queue,
             answers: start.answers.clone(),
             caps,
             spend,
@@ -1024,15 +1029,22 @@ impl Engine {
     }
 
     /// The chat as it stands, for an engine that takes it over: the
-    /// history the engine holds and the rows the session last published.
+    /// history the engine holds, and the rows and the waiting messages the
+    /// session last published. The messages go in the new engine with
+    /// [`Intent::GoOn`](crate::chat::Intent::GoOn).
     ///
     /// Taken between turns. A turn in flight would be cut off by the stop
     /// that follows, and what it had written so far is not in the history.
     #[must_use]
     pub fn carried(&self) -> Carried {
+        let (rows, queue) = {
+            let view = self.published.borrow();
+            (Arc::clone(&view.settled), view.queue.carried())
+        };
         Carried {
             messages: self.conversation.history(),
-            rows: Arc::clone(&self.published.borrow().settled),
+            rows,
+            queue,
             saved: self.saved.clone(),
         }
     }

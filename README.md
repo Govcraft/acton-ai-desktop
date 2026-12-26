@@ -18,6 +18,15 @@ Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stop
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
+You can type the next message while the model works. `Enter` puts it in line above the message box, and it goes when the answer has ended or you have stopped it. Several go one after another, in the order you wrote them, and a command with `!` can be one of them.
+
+- **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one.
+- After an answer that failed, the messages stay where they are, since the next one would likely fail too. **Send**, or `Enter` in the empty box, sends the first, and the rest follow once it is answered.
+- If you pick another model meanwhile, they go to that model, after it has taken over.
+- Messages that wait are not saved. Open another chat, and their text is in the message box there. Close the app, and they are gone.
+
+`Up` in the first line of the box brings back what you sent earlier in this chat, one message at a time, and `Down` goes the other way, back to what you were writing.
+
 A message that starts with `!` is a command of your own, such as `!git status`. See "Your own commands" below.
 
 ### Which model answers
@@ -323,7 +332,7 @@ Type `!` and a command to run it yourself, without leaving the chat: `!cargo tes
 
 - The command runs as you, in the folder the header names. It is not asked about and it is not in the sandbox: those hold back the model, and this is you. A line under the message box says so as soon as the `!` is typed.
 - Only what you type in the message box and send is looked at for a `!`. An answer, a tool's result, a saved chat or a question asked again never runs anything.
-- One thing goes on at a time: a command waits for no answer, and no answer for a command. `Esc` or **Stop** stops the command.
+- One thing goes on at a time: a command you send while the model works waits for the answer to end, and a question waits for a command. `Esc` or **Stop** stops the command.
 - Every command starts in the same folder with a new shell. A `cd` on a line of its own changes nothing for the next command: write `!cd docs && ls`.
 - A long output shows its last 24 lines, and **Show all** the rest. The window keeps the last 2,000 lines. The model is given no more of it than a small part of its context, and the line under the command says how many lines it was not given.
 - A program that needs a whole terminal, such as an editor, is stopped, and the window says so.

@@ -127,7 +127,7 @@ async fn a_turn_can_be_stopped_while_the_model_is_silent() -> anyhow::Result<()>
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_question_during_a_turn_is_refused() -> anyhow::Result<()> {
+async fn a_second_question_waits_and_goes_when_the_turn_is_stopped() -> anyhow::Result<()> {
     let (engine, mut bridge) = Engine::launch(Model::Scripted(SLOW)).await?;
 
     bridge.intents.send(Intent::Submit {
@@ -137,14 +137,16 @@ async fn a_second_question_during_a_turn_is_refused() -> anyhow::Result<()> {
         text: "two".to_owned(),
     });
     bridge.intents.send(Intent::Stop);
-    let view = until(&mut bridge.feed, "the turn stopped", |view| {
-        view.live.is_none() && !view.settled.is_empty()
+    // Intents arrive in order, so the second question met a running turn.
+    let view = until(&mut bridge.feed, "the second turn started", |view| {
+        view.live.is_some() && view.settled.len() == 3
     })
     .await;
 
-    // Intents arrive in order, so the second question met a running turn.
-    assert_eq!(view.settled.len(), 2);
     assert_eq!(view.settled[0].text.as_ref(), "one");
+    assert_eq!(view.settled[1].ending, Ending::Stopped);
+    assert_eq!(view.settled[2].text.as_ref(), "two");
+    assert!(view.queue.is_empty());
 
     engine.shutdown().await
 }

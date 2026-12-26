@@ -1,0 +1,185 @@
+//! The messages that wait for their turn, above the message box.
+//!
+//! Which message goes when is decided in [`crate::chat::queue`]. This says
+//! it in words and draws the list.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Div, SharedString, div, px};
+
+use super::ChatWindow;
+use crate::chat::Queue;
+use crate::theme::{Palette, Type, Typeset as _, size, space};
+
+/// The tallest the list gets before it scrolls.
+const TALLEST: f32 = 132.0;
+
+/// What the messages wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaitsFor<'a> {
+    /// What runs now to end.
+    Turn,
+    /// This model to take over.
+    Model(&'a str),
+    /// The person to send the next one.
+    Person {
+        /// Whether that is because the last answer failed.
+        failed: bool,
+    },
+}
+
+/// The line under the list.
+fn note(waits_for: WaitsFor<'_>, count: usize) -> String {
+    let next = if count == 1 { "it" } else { "the first" };
+    match waits_for {
+        WaitsFor::Turn if count == 1 => "Sends when this is done.".to_owned(),
+        WaitsFor::Turn => "They go one after another, when this is done.".to_owned(),
+        WaitsFor::Model(name) if count == 1 => format!("Goes to {name}, once it has taken over."),
+        WaitsFor::Model(name) => format!("They go to {name}, once it has taken over."),
+        WaitsFor::Person { failed: true } => {
+            format!(
+                "Not sent, because the last answer failed. Enter in the empty box sends {next}."
+            )
+        }
+        WaitsFor::Person { failed: false } => {
+            format!("Not sent. Enter in the empty box sends {next}.")
+        }
+    }
+}
+
+/// A message in one line: its first one with something in it.
+fn in_a_line(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    if lines.next().is_some() {
+        format!("{first} …")
+    } else {
+        first.to_owned()
+    }
+}
+
+/// The text of a box that gets a message back while something else is
+/// typed in it. Neither is lost.
+pub(super) fn joined(back: &str, typed: &str) -> String {
+    match (back.trim().is_empty(), typed.trim().is_empty()) {
+        (_, true) => back.to_owned(),
+        (true, false) => typed.to_owned(),
+        (false, false) => format!("{back}\n\n{typed}"),
+    }
+}
+
+/// The messages that wait, each with the way to take it back.
+pub(super) fn list(
+    queue: &Queue,
+    waits_for: WaitsFor<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Option<Div> {
+    if queue.is_empty() {
+        return None;
+    }
+    let held = matches!(waits_for, WaitsFor::Person { .. });
+    let rows = queue.waiting().iter().enumerate().map(|(place, message)| {
+        let line: SharedString = in_a_line(&message.text).into();
+        let id = message.id.clone();
+        h_flex()
+            .gap(space::S4)
+            .justify_between()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .typeset(Type::UI)
+                    .child(line.clone()),
+            )
+            .child(
+                div().flex_none().child(
+                    Button::new(("take-back", place))
+                        .label("Take back")
+                        .accessibility_label(format!("Take back: {line}"))
+                        .tooltip("Puts it in the message box and does not send it")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.take_back(&id, window, cx);
+                        })),
+                ),
+            )
+    });
+    Some(
+        v_flex()
+            .px(space::S4)
+            .py(space::S3)
+            .gap(space::S2)
+            .rounded(size::RADIUS)
+            .border_1()
+            .border_color(palette.line)
+            .child(
+                div()
+                    .id("queued")
+                    .max_h(px(TALLEST))
+                    .overflow_y_scroll()
+                    .child(v_flex().gap(space::S2).children(rows)),
+            )
+            .child(
+                h_flex()
+                    .gap(space::S4)
+                    .justify_between()
+                    .typeset(Type::SMALL)
+                    .text_color(if held { palette.warn } else { palette.mute })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(note(waits_for, queue.waiting().len())),
+                    )
+                    .children(held.then(|| {
+                        div().flex_none().child(
+                            Button::new("send-next")
+                                .label("Send")
+                                .accessibility_label("Send the next message that waits")
+                                .outline()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_next(window, cx);
+                                })),
+                        )
+                    })),
+            ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_note_says_what_the_messages_wait_for() {
+        assert_eq!(note(WaitsFor::Turn, 1), "Sends when this is done.");
+        assert_eq!(
+            note(WaitsFor::Model("Gemma"), 2),
+            "They go to Gemma, once it has taken over."
+        );
+        assert_eq!(
+            note(WaitsFor::Person { failed: true }, 1),
+            "Not sent, because the last answer failed. Enter in the empty box sends it."
+        );
+        assert_eq!(
+            note(WaitsFor::Person { failed: false }, 3),
+            "Not sent. Enter in the empty box sends the first."
+        );
+    }
+
+    #[test]
+    fn a_message_of_several_lines_says_that_there_is_more() {
+        assert_eq!(in_a_line("one"), "one");
+        assert_eq!(in_a_line("\n  one\n\ntwo"), "one …");
+    }
+
+    #[test]
+    fn a_message_that_comes_back_goes_before_what_is_typed() {
+        assert_eq!(joined("back", ""), "back");
+        assert_eq!(joined("back", "typed"), "back\n\ntyped");
+        assert_eq!(joined("", "typed"), "typed");
+    }
+}

@@ -28,6 +28,8 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Ask, and read the answer as it arrives | Type and press Enter | The same |
 | More than one line | Alt+Enter or Ctrl+J | Shift+Enter |
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
+| Queue a message while the model works | Type and press Enter during an answer. Up in the empty box takes the last one back | The same, and each message that waits has **Take back** beside it. After an answer that failed they wait until you press Enter in the empty box, or **Send** |
+| Earlier messages in the box | Up and Down. The list goes on from one chat to the next | Up and Down, for the messages of the chat that is open |
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |
 | Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
@@ -61,8 +63,6 @@ The engine's library has what these need. They are to be built in this order.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| Queue a message while the model works | Type and press Enter during an answer. Up takes it back | The box keeps the draft until the answer ends |
-| Earlier messages in the box | Up and Down | Nothing answers the keys |
 | A list of what the app can do | `/help` | A page or a panel for it |
 | How often a turn may repeat itself, and how long a tool may take | `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]` | The keys are left out |
 | Instructions of your own | `default_system_prompt` under `[cli]`, or `--system` | No place for them |
