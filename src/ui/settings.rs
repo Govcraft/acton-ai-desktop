@@ -583,7 +583,7 @@ fn chooser(
                 }))
         }))
         .child(
-            div().child(
+            h_flex().child(
                 Button::new(SharedString::from(format!("setting-keep-{key}")))
                     .label("Cancel")
                     .accessibility_label(format!("Leave {name} as it is"))
@@ -676,7 +676,7 @@ fn offered(
         Offer::Nothing => None,
         Offer::WhenItAnswers => Some(note(WHEN_IT_ANSWERS, palette)),
         Offer::Pick(picked) => Some(
-            div().child(
+            h_flex().child(
                 Button::new(SharedString::from(format!("setting-pick-{key}")))
                     .label(pick_label(picked))
                     .ghost()
@@ -709,7 +709,7 @@ fn offered(
             };
             let control = open.unwrap_or_else(|| {
                 let entry_key = Arc::clone(key);
-                div().child(
+                h_flex().child(
                     Button::new(SharedString::from(format!("setting-change-{key}")))
                         .label("Change")
                         .accessibility_label(format!("Change {}", called(entry)))
