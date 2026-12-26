@@ -20,6 +20,7 @@
 //! - [`own_command`] knows what the person ran themself by starting a line
 //!   with `!`: what it printed, how it ended, and the note a saved chat has
 //!   of it.
+//! - [`options`] reads the command line.
 //! - [`library`] keeps the chats, in the engine's own store on a file of the
 //!   app's. It lives as long as the app, beside whichever engine runs.
 //!
@@ -37,6 +38,7 @@ pub mod library;
 pub mod memory;
 pub mod models;
 pub mod number;
+pub mod options;
 pub mod own_command;
 pub mod recall;
 pub mod scripted;

@@ -243,6 +243,8 @@ The folder is the one the app was started in. Name another like this:
 cargo run -- --workspace ~/some/project
 ```
 
+`--help` lists the options and `--version` names the version. Both print and end without opening a window, and so does an option the app does not have, which is refused.
+
 Started in your home folder or in `/`, the model gets no tools: a launcher starts the app there, and that is not you choosing the folder. The header says so and has a "Choose a folder" button, which starts a new chat with tools in the folder you pick. A folder you name yourself is used, your home folder too. See "Sign in with ChatGPT" for what then keeps a tool from a saved sign-in.
 
 Each call is one line in the answer: the tool, what it was given, and how it went. Click the line to open the full arguments and result, and again to close it.

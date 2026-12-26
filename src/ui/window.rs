@@ -499,12 +499,10 @@ impl ChatWindow {
             intents,
             shutdown: Some(shutdown),
             // The folder the window names is the one the tools work in.
-            folder: match &tools {
-                Tools::On { folder, .. } => {
-                    format::folder(folder, chrome::home().as_deref()).into()
-                }
-                Tools::Off(_) => chrome::folder_here(),
-            },
+            folder: chrome::folder_named(match &tools {
+                Tools::On { folder, .. } => Some(folder),
+                Tools::Off(_) => None,
+            }),
             running,
             answers: view.answers,
             caps: view.caps,
