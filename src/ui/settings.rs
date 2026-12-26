@@ -14,16 +14,21 @@
 //! window does not do.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
+use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
 use super::format;
 use super::window::ChatWindow;
 use crate::chat::state::Answers;
-use crate::settings::{By, Change, Entry, Group, Kept, Listing, SettingsView, Was, grouped, here};
+use crate::settings::{
+    Asked, By, Change, Entry, Group, Keep, Kept, Listing, Offer, Picked, SettingsView, Standing,
+    Takes, Was, grouped, here, offer,
+};
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
@@ -45,6 +50,9 @@ pub(super) struct Shown<'a> {
     pub(super) answers: &'a Answers,
     /// The tools the model has in this chat.
     pub(super) tools: &'a Tools,
+    /// The setting the person is changing, by its key, and the field
+    /// they type its new value in.
+    pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
 }
 
 /// The chat behind the pane, while an answer arrives there.
@@ -150,6 +158,61 @@ pub fn called(entry: &Entry) -> String {
     )
 }
 
+/// What a field for a setting's new value says while it is empty.
+#[must_use]
+pub fn takes_line(takes: &Takes) -> String {
+    match takes {
+        Takes::Number { least, most } => format!("{least} to {most}"),
+        Takes::Other => String::new(),
+    }
+}
+
+/// How long each way of keeping a change lasts, under the field.
+///
+/// A change kept for this chat is the engine's "for this run": the app
+/// starts an engine for each new chat, so that is how long it lasts here.
+#[must_use]
+pub const fn keeps_note(saves: bool) -> &'static str {
+    if saves {
+        "Either way it counts from your next message. For this chat only, it lasts until a \
+         new chat or another start of the engine, and the file stays as it is. Saved, it is \
+         written to the app's own file as well."
+    } else {
+        "It counts from your next message and lasts until a new chat or another start of the \
+         engine. It cannot be saved: the app writes only to a file of its own."
+    }
+}
+
+/// What became of the change the person asked for, in a sentence.
+#[must_use]
+pub fn standing_line(asked: &Asked) -> String {
+    match (&asked.standing, asked.keep) {
+        (Standing::Asking, _) => "Asking the engine".to_owned(),
+        (Standing::Made { note }, keep) => {
+            let kept = match keep {
+                Keep::ThisRun => "Changed for this chat. It counts from your next message.",
+                Keep::Saved => "Changed and saved. It counts from your next message.",
+            };
+            note.as_ref()
+                .map_or_else(|| kept.to_owned(), |note| format!("{kept} {note}"))
+        }
+        (Standing::Refused(why), _) => why.to_string(),
+    }
+}
+
+/// The button that leads to what is picked under the message box.
+#[must_use]
+pub const fn pick_label(picked: Picked) -> &'static str {
+    match picked {
+        Picked::Model => "Pick the model under the message box",
+        Picked::Effort => "Pick the effort under the message box",
+    }
+}
+
+/// What the page says of a temperature that belongs to another model
+/// than the one that answers.
+pub const WHEN_IT_ANSWERS: &str = "Changed here in a chat that this model answers.";
+
 fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .typeset(Type::LABEL)
@@ -205,6 +268,11 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
         }))
 }
 
+/// What can be changed on the page, said at its top.
+pub const CAN_BE_CHANGED: &str = "One setting can be changed here so far: the temperature of \
+    the model that answers this chat. The model and the effort are picked under the message \
+    box. The other settings are shown and cannot be changed here yet.";
+
 /// What the pane says while the model waits for the person's yes or no.
 pub const WAITS: &str = "The model asks whether a tool may run. Nothing goes on until you answer.";
 
@@ -255,10 +323,135 @@ fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElem
         .into_any_element()
 }
 
+/// The field and the buttons for a setting's new value.
+fn editor(
+    entry: &Entry,
+    input: &Entity<InputState>,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
+    let name = called(entry);
+    let saves = shown.view.saves_to.is_some();
+    let asking = shown
+        .view
+        .asked
+        .as_ref()
+        .is_some_and(|asked| asked.standing == Standing::Asking);
+    let key = &entry.key;
+    v_flex()
+        .gap(space::S2)
+        .child(
+            h_flex()
+                .gap(space::S3)
+                .items_center()
+                .child(
+                    div().w(px(120.0)).flex_none().child(
+                        Input::new(input)
+                            .xsmall()
+                            .aria_label(format!("A new value for {name}")),
+                    ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("setting-use-{key}")))
+                        .label("Use in this chat")
+                        .accessibility_label(format!("Use this {name} in this chat"))
+                        .primary()
+                        .xsmall()
+                        .disabled(asking)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.change_setting(Keep::ThisRun, cx);
+                        })),
+                )
+                .children(saves.then(|| {
+                    Button::new(SharedString::from(format!("setting-save-{key}")))
+                        .label("Save to the app's file")
+                        .accessibility_label(format!("Save this {name} to the app's own file"))
+                        .outline()
+                        .xsmall()
+                        .disabled(asking)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.change_setting(Keep::Saved, cx);
+                        }))
+                }))
+                .child(
+                    Button::new(SharedString::from(format!("setting-keep-{key}")))
+                        .label("Cancel")
+                        .accessibility_label(format!("Leave {name} as it is"))
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.keep_setting(window, cx);
+                        })),
+                ),
+        )
+        .child(note(keeps_note(saves), palette))
+}
+
+/// What the page offers to do about a setting, under its line.
+fn offered(
+    entry: &Entry,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Option<Div> {
+    let key = &entry.key;
+    match offer(entry, shown.answers) {
+        Offer::Nothing => None,
+        Offer::WhenItAnswers => Some(note(WHEN_IT_ANSWERS, palette)),
+        Offer::Pick(picked) => Some(
+            div().child(
+                Button::new(SharedString::from(format!("setting-pick-{key}")))
+                    .label(pick_label(picked))
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_the_pick(window, cx);
+                    })),
+            ),
+        ),
+        Offer::Change => {
+            let editing = shown.editing.filter(|(editing, _)| *editing == &**key);
+            let asked = shown.view.asked.as_ref().filter(|asked| asked.key == *key);
+            let control = editing.map_or_else(
+                || {
+                    let entry_key = Arc::clone(key);
+                    div().child(
+                        Button::new(SharedString::from(format!("setting-change-{key}")))
+                            .label("Change")
+                            .accessibility_label(format!("Change {}", called(entry)))
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_setting(&entry_key, window, cx);
+                            })),
+                    )
+                },
+                |(_, input)| editor(entry, input, shown, palette, cx),
+            );
+            Some(
+                v_flex()
+                    .gap(space::S2)
+                    .child(control)
+                    .children(asked.map(|asked| {
+                        let refused = matches!(asked.standing, Standing::Refused(_));
+                        div()
+                            .typeset(Type::SMALL)
+                            .text_color(if refused { palette.warn } else { palette.mute })
+                            .child(SharedString::from(standing_line(asked)))
+                    })),
+            )
+        }
+    }
+}
+
 /// One setting: what it is called and its value, what it does, where
-/// the value came from, and what the window does when that is something
-/// else.
-fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette) -> Div {
+/// the value came from, what the window does when that is something
+/// else, and what the page offers to do about it.
+fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    // A sentence about what is picked under the message box leads there.
+    let leads = matches!(offer(entry, shown.answers), Offer::Pick(_));
+    let key = &entry.key;
     v_flex()
         .min_w_0()
         .gap(space::S1)
@@ -290,14 +483,25 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette) -> Div {
                 .text_color(palette.mute)
                 .child(SharedString::from(came_from(entry))),
         )
-        .children(
-            here(entry, shown.answers, shown.tools)
-                .map(|here| div().typeset(Type::SMALL).child(SharedString::from(here))),
-        )
+        .children(here(entry, shown.answers, shown.tools).map(|here| {
+            let said = div()
+                .id(SharedString::from(format!("setting-here-{key}")))
+                .typeset(Type::SMALL)
+                .child(SharedString::from(here));
+            if leads {
+                said.cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_the_pick(window, cx);
+                    }))
+            } else {
+                said
+            }
+        }))
+        .children(offered(entry, shown, palette, cx))
 }
 
 /// The settings under one of the engine's headings.
-fn group(group: &Group<'_>, shown: &Shown<'_>, palette: Palette) -> Div {
+fn group(group: &Group<'_>, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     v_flex()
         .gap(space::S4)
         .child(label(group.heading.to_uppercase(), palette))
@@ -305,12 +509,12 @@ fn group(group: &Group<'_>, shown: &Shown<'_>, palette: Palette) -> Div {
             group
                 .entries
                 .iter()
-                .map(|each| setting(each, shown, palette)),
+                .map(|each| setting(each, shown, palette, cx)),
         )
 }
 
 /// The engine's settings, under its headings.
-fn held(shown: &Shown<'_>, palette: Palette) -> Div {
+fn held(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let view = shown.view;
     let listed = view.listing == Listing::Listed;
     v_flex()
@@ -318,7 +522,7 @@ fn held(shown: &Shown<'_>, palette: Palette) -> Div {
         .children(
             grouped(&view.entries)
                 .iter()
-                .map(|each| group(each, shown, palette)),
+                .map(|each| group(each, shown, palette, cx)),
         )
         .children(
             (listed && view.entries.is_empty())
@@ -407,13 +611,9 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                         .bg(palette.surf)
                         .border_1()
                         .border_color(palette.line)
-                        .child(note(
-                            "Settings are shown here and cannot be changed here yet. The \
-                             model and the effort are changed under the message box.",
-                            palette,
-                        )),
+                        .child(note(CAN_BE_CHANGED, palette)),
                 )
-                .child(held(shown, palette))
+                .child(held(shown, palette, cx))
                 .child(record(shown, palette)),
         )
         .into_any_element()
@@ -495,6 +695,81 @@ mod tests {
         assert_eq!(
             came_from(&entry),
             "this run · at the next start: 0.7, config file"
+        );
+    }
+
+    fn asked(keep: Keep, standing: Standing) -> Asked {
+        Asked {
+            key: Arc::from("providers.local.temperature"),
+            keep,
+            standing,
+        }
+    }
+
+    #[test]
+    fn what_became_of_a_change_is_said_in_a_sentence() {
+        assert_eq!(
+            standing_line(&asked(Keep::ThisRun, Standing::Asking)),
+            "Asking the engine"
+        );
+        assert_eq!(
+            standing_line(&asked(Keep::ThisRun, Standing::Made { note: None })),
+            "Changed for this chat. It counts from your next message."
+        );
+        assert_eq!(
+            standing_line(&asked(
+                Keep::Saved,
+                Standing::Made {
+                    note: Some(Arc::from("Written without a lock."))
+                }
+            )),
+            "Changed and saved. It counts from your next message. Written without a lock."
+        );
+        // A refusal is the reason as it was given, and nothing around it.
+        assert_eq!(
+            standing_line(&asked(
+                Keep::Saved,
+                Standing::Refused(Arc::from("5 is outside what it takes."))
+            )),
+            "5 is outside what it takes."
+        );
+    }
+
+    #[test]
+    fn saving_is_only_spoken_of_where_there_is_a_file_to_save_to() {
+        assert!(keeps_note(true).contains("the app's own file"));
+        assert!(keeps_note(false).contains("cannot be saved"));
+        // Either way the person is told when it counts and how long.
+        for saves in [true, false] {
+            assert!(keeps_note(saves).contains("next message"));
+            assert!(keeps_note(saves).contains("new chat"));
+        }
+    }
+
+    #[test]
+    fn a_field_says_what_it_takes_while_it_is_empty() {
+        let number = |written| crate::number::Finite::written(written).expect("a number");
+        assert_eq!(
+            takes_line(&Takes::Number {
+                least: number("0"),
+                most: number("2")
+            }),
+            "0 to 2"
+        );
+        assert_eq!(takes_line(&Takes::Other), "");
+    }
+
+    #[test]
+    fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
+        assert!(CAN_BE_CHANGED.contains("temperature"));
+        assert!(CAN_BE_CHANGED.contains("under the message box"));
+        assert_eq!(
+            pick_label(Picked::Model),
+            "Pick the model under the message box"
+        );
+        assert_eq!(
+            pick_label(Picked::Effort),
+            "Pick the effort under the message box"
         );
     }
 

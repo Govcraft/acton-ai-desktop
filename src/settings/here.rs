@@ -12,8 +12,14 @@
 //!
 //! On each such setting the page says in a sentence what happens here.
 //! Without it the list would say something the window does not do.
+//!
+//! The same care goes for a change. The engine marks a setting as one a
+//! running program can take, and leaves it to the program to carry the
+//! change out. So the page offers a change only where the app does carry
+//! it out ([`offer`]): today a provider's temperature, which the session
+//! sends with every message, for the provider that answers this chat.
 
-use super::state::Entry;
+use super::state::{Entry, Takes};
 use crate::chat::state::Answers;
 use crate::trust::{Changes, Tools};
 
@@ -40,6 +46,59 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
                 format!("This chat asks for {effort}, which was picked under the message box.")
             })
         }
+    }
+}
+
+/// What the page offers to do about a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Nothing. The setting is shown.
+    Nothing,
+    /// A change, which counts from the next message of this chat.
+    Change,
+    /// A change, once the model it belongs to answers the chat. The
+    /// session sends a temperature for the provider that answers, so one
+    /// changed for another provider would not be seen to count here.
+    WhenItAnswers,
+    /// Nothing here: it is picked under the message box, and the page
+    /// leads there.
+    Pick(Picked),
+}
+
+/// What is picked under the message box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picked {
+    /// The model that answers.
+    Model,
+    /// How much it reasons.
+    Effort,
+}
+
+/// What the page offers to do about `entry` in a chat that `answers`.
+///
+/// A change is offered only for what the app carries out while the engine
+/// runs. Which model answers and how much it reasons are the person's
+/// pick under the message box: the app remembers the pick and starts
+/// every engine with it, so a change to either setting would not count in
+/// this window.
+#[must_use]
+pub fn offer(entry: &Entry, answers: &Answers) -> Offer {
+    let picked = &*answers.provider;
+    let own = !picked.is_empty() && entry.provider.as_deref() == Some(picked);
+    match &*entry.path {
+        [key] if key == "default_provider" => Offer::Pick(Picked::Model),
+        [table, _, name] if table == "providers" => match name.as_str() {
+            "reasoning_effort" if own => Offer::Pick(Picked::Effort),
+            "temperature" if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
+                if own {
+                    Offer::Change
+                } else {
+                    Offer::WhenItAnswers
+                }
+            }
+            _ => Offer::Nothing,
+        },
+        _ => Offer::Nothing,
     }
 }
 
@@ -81,6 +140,7 @@ mod tests {
 
     use super::*;
     use crate::account::Effort;
+    use crate::number::Finite;
     use crate::trust::{Confinement, NoFolder, Safeguards};
 
     fn entry(key: &str, shown: &str) -> Entry {
@@ -117,6 +177,100 @@ mod tests {
 
     fn no_tools() -> Tools {
         Tools::Off(NoFolder::Home)
+    }
+
+    /// A provider's setting as the engine lists it, with its key in parts.
+    fn listed(provider: &str, name: &str) -> Entry {
+        Entry {
+            path: ["providers", provider, name]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..of_provider(provider, &format!("providers.{provider}.{name}"))
+        }
+    }
+
+    fn temperature(provider: &str) -> Entry {
+        Entry {
+            takes: Takes::Number {
+                least: Finite::written("0").expect("a number"),
+                most: Finite::written("2").expect("a number"),
+            },
+            at_once: true,
+            ..listed(provider, "temperature")
+        }
+    }
+
+    #[test]
+    fn a_temperature_is_changed_for_the_model_that_answers_and_no_other() {
+        let answers = answered_by("local", None);
+
+        assert_eq!(offer(&temperature("local"), &answers), Offer::Change);
+        assert_eq!(offer(&temperature("other"), &answers), Offer::WhenItAnswers);
+        // Before the session has said what answers, none is the chat's.
+        assert_eq!(
+            offer(&temperature("local"), &Answers::default()),
+            Offer::WhenItAnswers
+        );
+        // A provider's name can have a dot in it.
+        assert_eq!(
+            offer(&temperature("gpt-5.2"), &answered_by("gpt-5.2", None)),
+            Offer::Change
+        );
+    }
+
+    #[test]
+    fn a_change_is_offered_only_where_the_engine_says_it_can_be_taken() {
+        let answers = answered_by("local", None);
+
+        // The engine does not say that a running program can take it.
+        let at_the_start = Entry {
+            at_once: false,
+            ..temperature("local")
+        };
+        assert_eq!(offer(&at_the_start, &answers), Offer::Nothing);
+        // The page has no control for what it takes.
+        let unknown = Entry {
+            takes: Takes::Other,
+            ..temperature("local")
+        };
+        assert_eq!(offer(&unknown, &answers), Offer::Nothing);
+        // The engine says a running program can take these too, and the
+        // app does not carry them out yet.
+        for name in ["model", "max_tokens", "context_window_tokens"] {
+            let entry = Entry {
+                at_once: true,
+                ..listed("local", name)
+            };
+            assert_eq!(offer(&entry, &answers), Offer::Nothing, "{name}");
+        }
+        let approval = Entry {
+            path: ["cli", "approval"].into_iter().map(str::to_owned).collect(),
+            at_once: true,
+            ..entry("cli.approval", "ask")
+        };
+        assert_eq!(offer(&approval, &answers), Offer::Nothing);
+    }
+
+    #[test]
+    fn the_model_and_the_effort_lead_to_the_pick_under_the_message_box() {
+        let answers = answered_by("local", None);
+        let provider = Entry {
+            path: ["default_provider".to_owned()].into_iter().collect(),
+            at_once: true,
+            ..entry("default_provider", "local")
+        };
+
+        assert_eq!(offer(&provider, &answers), Offer::Pick(Picked::Model));
+        assert_eq!(
+            offer(&listed("local", "reasoning_effort"), &answers),
+            Offer::Pick(Picked::Effort)
+        );
+        // The effort that is picked goes to the model that answers.
+        assert_eq!(
+            offer(&listed("other", "reasoning_effort"), &answers),
+            Offer::Nothing
+        );
     }
 
     #[test]

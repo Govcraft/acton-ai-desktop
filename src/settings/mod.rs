@@ -11,14 +11,18 @@
 //!   pure function of what the keeper said.
 //! - [`actor`] is the one owner of that state. It asks the keeper by
 //!   message, hears each change through the engine's broker, and publishes
-//!   the view.
+//!   the view. A change the person asks for on the page goes through it to
+//!   the keeper, in the person's name.
+//! - [`mod@here`] says what the window does where it does not go by a
+//!   setting, and what the page offers to do about each.
 
 pub mod actor;
 pub mod here;
 pub mod state;
 
-pub use actor::{Feed, Start, configure};
-pub use here::here;
+pub use actor::{Feed, Intent, Intents, Start, configure};
+pub use here::{Offer, Picked, here, offer};
 pub use state::{
-    By, Change, Entry, Group, Kept, Listing, Next, SettingsState, SettingsView, Was, grouped,
+    Asked, By, Change, Entry, Group, Keep, Kept, Listing, Next, SettingsState, SettingsView,
+    Standing, Takes, Was, grouped,
 };

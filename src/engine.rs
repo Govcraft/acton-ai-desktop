@@ -70,6 +70,8 @@ pub struct Engine {
     published: watch::Sender<ChatView>,
     /// Where the settings actor publishes what the engine holds.
     settings: watch::Sender<SettingsView>,
+    /// Where the window says what the person does on the settings page.
+    changes_asked: settings::Intents,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
     /// The session, across its restarts.
@@ -533,7 +535,9 @@ impl Engine {
         let conversation = ai
             .conversation()
             .system(prompt)
-            .sampling(session::sampling(effort))
+            // The temperature a setup gives a provider is the provider's
+            // own from the start. Only a change made later is sent along.
+            .sampling(session::sampling(effort, None))
             .restore(messages)
             .build()
             .await;
@@ -565,6 +569,7 @@ impl Engine {
             },
             books,
             caps: Arc::clone(&caps),
+            keeper: Some(ai.config_keeper().clone()),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -625,18 +630,24 @@ impl Engine {
             Some(runtime.broker()),
         )
         .context("the settings could not be named")?;
-        workspace
+        let listed = workspace
             .supervise_with::<settings::actor::Settings, _>(&runtime, config, move |actor| {
                 settings::configure(actor, &listing);
             })
             .await
             .context("the settings did not start")?;
 
-        // Tracked by the workspace, so it is part of its shutdown.
+        // Tracked by the workspace, so they are part of its shutdown.
         drop(
             workspace
                 .tracker()
                 .spawn(carry_intents(inlet, session.clone())),
+        );
+        let (changes_asked, asked) = settings::actor::intents();
+        drop(
+            workspace
+                .tracker()
+                .spawn(settings::actor::carry(asked, listed)),
         );
 
         let intents = bridge.intents.clone();
@@ -650,6 +661,7 @@ impl Engine {
                 conversation,
                 published,
                 settings,
+                changes_asked,
                 intents,
                 session,
                 workspace: (*workspace).clone(),
@@ -720,6 +732,12 @@ impl Engine {
     #[must_use]
     pub fn settings(&self) -> settings::Feed {
         settings::Feed::of(&self.settings)
+    }
+
+    /// Where a window says what the person does on the settings page.
+    #[must_use]
+    pub fn settings_intents(&self) -> settings::Intents {
+        self.changes_asked.clone()
     }
 
     /// The engine's configuration keeper: the actor that holds what the
@@ -822,9 +840,10 @@ impl Engine {
     ///
     /// Fails if something did not stop in time.
     pub async fn shutdown(self) -> anyhow::Result<()> {
-        // The carrier waits on the window's queue. Closing the queue ends it,
-        // so the workspace that tracks it can stop.
+        // Each carrier waits on a queue of the window's. Closing the queue
+        // ends it, so the workspace that tracks it can stop.
         self.intents.close();
+        self.changes_asked.close();
         // The app's own actors stop while the engine still answers. The
         // session hangs up its turn and waits for the task that ran it,
         // which settles the history and hands the turn to the saved chats

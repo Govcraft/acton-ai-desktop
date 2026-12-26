@@ -9,7 +9,7 @@
 //! [`ChatState`], feeds it every message it receives, carries out the
 //! effects and publishes [`ChatState::view`] to the window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use serde_json::Value;
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::account::Effort;
 use crate::caps::{TokenCap, TokenCaps};
+use crate::number::Finite;
 use crate::trust::Refusal;
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -199,6 +200,22 @@ pub struct LiveView {
     pub step: Step,
     /// Since the question was sent.
     pub elapsed: Duration,
+}
+
+/// A temperature the engine's settings give a provider: how varied its
+/// wording is. The session sends on what the engine's keeper holds. What
+/// range a change to it may be in is settled where the change is asked
+/// for, on the settings page.
+pub type Temperature = Finite;
+
+/// The provider a setting's key gives a temperature to, the key as the
+/// engine announces it: `providers.local.temperature`. `None` for any
+/// other key.
+#[must_use]
+pub fn tempered(key: &str) -> Option<&str> {
+    key.strip_prefix("providers.")?
+        .strip_suffix(".temperature")
+        .filter(|provider| !provider.is_empty())
 }
 
 /// What answers the next message, and how much it reasons first.
@@ -398,6 +415,15 @@ pub enum Event {
         /// How much. `None` is the model's own.
         effort: Effort,
     },
+    /// The engine's settings give a provider this temperature from now
+    /// on.
+    Tempered {
+        /// The engine's name for the provider.
+        provider: Arc<str>,
+        /// The temperature. `None` when the setting was taken out, which
+        /// leaves the provider with what it was started with.
+        temperature: Option<Temperature>,
+    },
 }
 
 /// Something the outside world has to do.
@@ -408,10 +434,15 @@ pub enum Effect {
         /// The engine's name for it.
         provider: Arc<str>,
     },
-    /// Ask for this much reasoning in the turns from here on.
-    Reason {
-        /// How much. `None` asks for nothing, and the model decides.
+    /// Send the turns from here on with these settings.
+    Sample {
+        /// How much reasoning to ask for. `None` asks for nothing, and
+        /// the model decides.
         effort: Effort,
+        /// The temperature the engine's settings give the provider that
+        /// answers, when they were changed while it runs. `None` leaves
+        /// it to what the provider was started with.
+        temperature: Option<Temperature>,
     },
     /// Send the question to the engine.
     StartTurn {
@@ -662,6 +693,10 @@ pub struct ChatState {
     each_time: Arc<[Arc<str>]>,
     /// What answers the next message.
     answers: Answers,
+    /// The temperature the engine's settings give each provider, where
+    /// they give one. The engine announces a change to it and leaves the
+    /// rest to whoever sends the turns, which is the session.
+    temperatures: BTreeMap<Arc<str>, Temperature>,
     /// Where the setup's caps in tokens stand, as the engine last said.
     caps: TokenCaps,
 }
@@ -827,17 +862,54 @@ impl ChatState {
                 if self.answers.provider == provider {
                     return Vec::new();
                 }
+                let before = self.temperature();
                 self.answers.provider = Arc::clone(&provider);
                 self.answers.model = model;
-                vec![Effect::AnswerWith { provider }]
+                let mut effects = vec![Effect::AnswerWith { provider }];
+                // Each provider has its own temperature, so the one that
+                // takes over is sent with its own.
+                if self.temperature() != before {
+                    effects.push(self.sample());
+                }
+                effects
             }
             Event::EffortPicked { effort } => {
                 if self.answers.effort == effort {
                     return Vec::new();
                 }
                 self.answers.effort = effort;
-                vec![Effect::Reason { effort }]
+                vec![self.sample()]
             }
+            Event::Tempered {
+                provider,
+                temperature,
+            } => {
+                let before = self.temperature();
+                match temperature {
+                    Some(temperature) => self.temperatures.insert(provider, temperature),
+                    None => self.temperatures.remove(&provider),
+                };
+                // Another provider's is kept for when that one answers.
+                if self.temperature() == before {
+                    Vec::new()
+                } else {
+                    vec![self.sample()]
+                }
+            }
+        }
+    }
+
+    /// The temperature the engine's settings give the provider that
+    /// answers, if they give it one.
+    fn temperature(&self) -> Option<Temperature> {
+        self.temperatures.get(&self.answers.provider).copied()
+    }
+
+    /// The settings the turns from here on are sent with.
+    fn sample(&self) -> Effect {
+        Effect::Sample {
+            effort: self.answers.effort,
+            temperature: self.temperature(),
         }
     }
 
@@ -1201,6 +1273,8 @@ impl ChatState {
             always: BTreeSet::new(),
             each_time: Arc::clone(&self.each_time),
             answers: self.answers.clone(),
+            // A row says what answered, not how it was sampled.
+            temperatures: BTreeMap::new(),
             caps: Arc::clone(&self.caps),
         };
         // What the end would ask of the session is not carried out.
@@ -2306,7 +2380,10 @@ mod tests {
         let high = Some(ReasoningEffort::High);
         assert_eq!(
             state.apply(Event::EffortPicked { effort: high }),
-            vec![Effect::Reason { effort: high }]
+            vec![Effect::Sample {
+                effort: high,
+                temperature: None
+            }]
         );
         assert!(state.apply(Event::EffortPicked { effort: high }).is_empty());
 
@@ -2319,8 +2396,110 @@ mod tests {
         // Back to the model's own is a change the engine has to hear of.
         assert_eq!(
             state.apply(Event::EffortPicked { effort: None }),
-            vec![Effect::Reason { effort: None }]
+            vec![Effect::Sample {
+                effort: None,
+                temperature: None
+            }]
         );
+    }
+
+    fn tempered_to(provider: &str, temperature: Option<f64>) -> Event {
+        Event::Tempered {
+            provider: Arc::from(provider),
+            temperature: temperature.and_then(Temperature::new),
+        }
+    }
+
+    #[test]
+    fn a_temperature_the_settings_give_the_model_that_answers_goes_out_at_once() {
+        use acton_ai::llm::ReasoningEffort;
+
+        let mut state = ChatState::new().answered_by(answers("local", "gemma3"));
+        let cool = Temperature::new(0.2);
+
+        assert_eq!(
+            state.apply(tempered_to("local", Some(0.2))),
+            vec![Effect::Sample {
+                effort: None,
+                temperature: cool
+            }]
+        );
+        // Said again, it is nothing new.
+        assert!(state.apply(tempered_to("local", Some(0.2))).is_empty());
+
+        // An effort picked afterwards goes out with it, not in its place.
+        let high = Some(ReasoningEffort::High);
+        assert_eq!(
+            state.apply(Event::EffortPicked { effort: high }),
+            vec![Effect::Sample {
+                effort: high,
+                temperature: cool
+            }]
+        );
+
+        // Taken out, the provider is left with what it was started with.
+        assert_eq!(
+            state.apply(tempered_to("local", None)),
+            vec![Effect::Sample {
+                effort: high,
+                temperature: None
+            }]
+        );
+    }
+
+    #[test]
+    fn another_models_temperature_waits_until_that_model_answers() {
+        let mut state = ChatState::new().answered_by(answers("local", "gemma3"));
+
+        // Nothing changes for the model that answers now.
+        assert!(state.apply(tempered_to("claude", Some(0.9))).is_empty());
+
+        // The pick that hands the chat over brings the temperature along,
+        // after the provider, so the two reach the engine in that order.
+        assert_eq!(
+            state.apply(Event::Picked {
+                provider: Arc::from("claude"),
+                model: Arc::from("claude-sonnet"),
+            }),
+            vec![
+                Effect::AnswerWith {
+                    provider: Arc::from("claude")
+                },
+                Effect::Sample {
+                    effort: None,
+                    temperature: Temperature::new(0.9)
+                },
+            ]
+        );
+        // And back: the first model has none of its own.
+        assert_eq!(
+            state.apply(Event::Picked {
+                provider: Arc::from("local"),
+                model: Arc::from("gemma3"),
+            }),
+            vec![
+                Effect::AnswerWith {
+                    provider: Arc::from("local")
+                },
+                Effect::Sample {
+                    effort: None,
+                    temperature: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_temperature_is_read_from_the_setting_the_engine_names() {
+        assert_eq!(tempered("providers.local.temperature"), Some("local"));
+        // A provider's name can have a dot in it.
+        assert_eq!(
+            tempered("providers.gpt-5.2 at work.temperature"),
+            Some("gpt-5.2 at work")
+        );
+        assert_eq!(tempered("providers.local.max_tokens"), None);
+        assert_eq!(tempered("providers..temperature"), None);
+        assert_eq!(tempered("default_provider"), None);
     }
 
     #[test]
