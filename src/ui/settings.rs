@@ -391,10 +391,10 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
 
 /// What can be changed on the page, said at its top.
 pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: the \
-    temperature of the model that answers this chat, a cap in tokens the setup has, and \
-    whether you are asked before a change or every change is refused. The model and the \
-    effort are picked under the message box. The other settings are shown and cannot be \
-    changed here yet.";
+    temperature of the model that answers this chat, a cap the setup has, in tokens or in \
+    dollars, and whether you are asked before a change or every change is refused. The model \
+    and the effort are picked under the message box. The other settings are shown and cannot \
+    be changed here yet.";
 
 /// What the field for a cap says about lowering and raising it.
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
@@ -1251,7 +1251,7 @@ mod tests {
     #[test]
     fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
         assert!(CAN_BE_CHANGED.contains("temperature"));
-        assert!(CAN_BE_CHANGED.contains("a cap in tokens"));
+        assert!(CAN_BE_CHANGED.contains("a cap the setup has, in tokens or in dollars"));
         assert!(CAN_BE_CHANGED.contains("asked before a change"));
         assert!(CAN_BE_CHANGED.contains("under the message box"));
         assert_eq!(
