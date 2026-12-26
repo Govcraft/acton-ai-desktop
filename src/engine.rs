@@ -75,6 +75,8 @@ pub struct Engine {
     intents: Intents,
     /// The session, across its restarts.
     session: SupervisedChild,
+    /// The settings actor, across its restarts.
+    listing: SupervisedChild,
     /// The root of the app's own actors, which stops before the engine.
     workspace: ActorHandle,
     /// What every call that can change something has to pass, when the
@@ -639,7 +641,7 @@ impl Engine {
         drop(
             workspace
                 .tracker()
-                .spawn(settings::actor::carry(asked, listed)),
+                .spawn(settings::actor::carry(asked, listed.clone())),
         );
 
         let intents = bridge.intents.clone();
@@ -656,6 +658,7 @@ impl Engine {
                 changes_asked,
                 intents,
                 session,
+                listing: listed,
                 workspace: (*workspace).clone(),
                 gate,
                 changes,
@@ -763,6 +766,13 @@ impl Engine {
     #[must_use]
     pub fn session(&self) -> SupervisedChild {
         self.session.clone()
+    }
+
+    /// The settings actor as its supervisor sees it. It follows the actor
+    /// across a restart.
+    #[must_use]
+    pub fn settings_actor(&self) -> SupervisedChild {
+        self.listing.clone()
     }
 
     /// Whether the model is told today's date with every question.

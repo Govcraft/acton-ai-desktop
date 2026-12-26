@@ -18,6 +18,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use acton_ai::types::SettingsTicket;
+
+use super::held::{ForEyes, Held};
 use crate::number::Finite;
 use crate::setup::Candidate;
 
@@ -75,6 +78,8 @@ pub enum Takes {
         /// The most it may be.
         most: Finite,
     },
+    /// A whole number of tokens, above zero.
+    Tokens,
 }
 
 /// How long a change the person asks for is kept.
@@ -93,6 +98,8 @@ pub enum Keep {
 pub enum Value {
     /// A number.
     Number(Finite),
+    /// A whole number.
+    Whole(u64),
 }
 
 /// A change the person asked for on the page, and what became of it.
@@ -120,14 +127,12 @@ pub enum Standing {
     Refused(Arc<str>),
     /// The keeper did not answer, so it is not known whether it was made.
     Unknown,
+    /// Nothing was changed yet: the keeper holds it until the person has
+    /// typed its word.
+    Held(Held),
 }
 
-/// What the keeper said to a change.
-///
-/// A change the keeper holds for a typed word arrives here as
-/// [`Outcome::Held`] and nothing more: the word and what it stands for
-/// are for the person's eyes, and this version has no place to show them,
-/// so they are not taken in at all.
+/// What the keeper said to a change, or to the word typed for one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// It is made.
@@ -138,16 +143,22 @@ pub enum Outcome {
     /// It is not made, and why.
     Refused(Arc<str>),
     /// The keeper holds it until a word is typed.
-    Held,
+    Held(Held),
     /// An answer this build does not know.
     Other,
     /// No answer came in the time it was given.
     Unanswered,
 }
 
-/// What the page says when the keeper holds a change for a typed word.
-pub const NEEDS_A_WORD: &str = "Nothing was changed. The engine holds this change until a word \
-    is typed, and this version cannot ask you for one yet.";
+/// What the page adds when the keeper refused the word that was typed.
+/// The keeper drops a held change with a wrong word, so the word cannot
+/// be typed again for it.
+pub const ASK_AGAIN: &str = "Ask for the change again if you still want it.";
+
+/// What the page says of a change that was waiting for its word when the
+/// settings were read anew.
+pub const GIVEN_BACK: &str = "Nothing was changed. The change was waiting for your word and was \
+    given back. Ask for it again if you still want it.";
 
 /// What the page says when the keeper did not answer a change. The change
 /// may have been made all the same, and the list is where that shows.
@@ -157,6 +168,22 @@ pub const NOT_KNOWN: &str = "The engine did not answer, so it is not known wheth
 /// What the page says to an answer this build does not know.
 pub const NOT_UNDERSTOOD: &str =
     "The engine answered in a way this version does not know. Look at the value above.";
+
+/// A count of tokens as a person writes one: digits, which may be set
+/// apart by commas, underscores or spaces. `None` for anything else, for
+/// nothing and for more than a setup file can hold.
+#[must_use]
+pub fn whole_tokens(written: &str) -> Option<u64> {
+    let digits: String = written
+        .chars()
+        .filter(|sign| !matches!(sign, ',' | '_') && !sign.is_whitespace())
+        .collect();
+    if digits.is_empty() || !digits.chars().all(|sign| sign.is_ascii_digit()) {
+        return None;
+    }
+    let tokens = digits.parse::<u64>().ok()?;
+    (tokens > 0 && i64::try_from(tokens).is_ok()).then_some(tokens)
+}
 
 /// What the next start of the engine will have for a setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -294,6 +321,11 @@ pub enum Event {
         /// How long to keep it.
         keep: Keep,
     },
+    /// The person typed this for the word of the change that is held.
+    Typed(ForEyes<Arc<str>>),
+    /// The person left the change as it is, or the page it was on is
+    /// gone.
+    LeftAlone,
     /// The keeper answered the change that was asked for.
     Answered {
         /// Which change it answers, by the number the change was asked
@@ -344,6 +376,18 @@ pub enum Effect {
         /// How long to keep it.
         keep: Keep,
     },
+    /// Hand the keeper what the person typed for the word of a held
+    /// change. The keeper compares it. The app does not.
+    Confirm {
+        /// The number the answer comes back under.
+        ask: u64,
+        /// The keeper's name for the held change.
+        ticket: SettingsTicket,
+        /// What the person typed, as they typed it.
+        typed: ForEyes<Arc<str>>,
+    },
+    /// Give a held change back to the keeper: nobody will type its word.
+    Withdraw(SettingsTicket),
 }
 
 /// What the engine holds, as far as the keeper has said.
@@ -360,6 +404,15 @@ pub struct SettingsState {
     /// How many changes the keeper was asked for. The last one's number
     /// is the one an answer has to carry.
     asks: u64,
+    /// Whether what the keeper was asked last is the word for a held
+    /// change. Its refusal then spends the change.
+    confirming: bool,
+    /// Whether the person left the page while the keeper had not answered
+    /// the last question. A change it then holds is for nobody.
+    left: bool,
+    /// A change the last incarnation of the actor left held, to give
+    /// back as this one starts.
+    give_back: Option<SettingsTicket>,
 }
 
 impl SettingsState {
@@ -380,9 +433,18 @@ impl SettingsState {
         self.record = published.record.iter().cloned().collect();
         // The answer to a change that was waiting went to the incarnation
         // that asked, which is gone.
+        //
+        // A change that waited for the person's word is given back: the
+        // page that showed the word belongs to what the last incarnation
+        // published, and nobody is to type a word for a change they can
+        // no longer see as it was asked.
         self.asked = published.asked.clone().map(|asked| Asked {
             standing: match asked.standing {
                 Standing::Asking => Standing::Unknown,
+                Standing::Held(held) => {
+                    self.give_back = Some(held.ticket);
+                    Standing::Refused(Arc::from(GIVEN_BACK))
+                }
                 other => other,
             },
             ..asked
@@ -390,28 +452,20 @@ impl SettingsState {
         self
     }
 
+    /// The change the last incarnation of the actor left held, which the
+    /// actor gives back to the keeper as it starts.
+    #[must_use]
+    pub fn left_held(&self) -> Option<SettingsTicket> {
+        self.give_back.clone()
+    }
+
     /// Takes in what the keeper said or the person asked for.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Wanted { key, written, keep } => self.wanted(key, &written, keep),
-            Event::Answered { ask, outcome } => {
-                // An answer nobody waits for is not about what is shown.
-                let awaited = ask == self.asks;
-                if let Some(asked) = self
-                    .asked
-                    .as_mut()
-                    .filter(|asked| awaited && asked.standing == Standing::Asking)
-                {
-                    asked.standing = match outcome {
-                        Outcome::Changed { note } => Standing::Made { note },
-                        Outcome::Refused(why) => Standing::Refused(why),
-                        Outcome::Held => Standing::Refused(Arc::from(NEEDS_A_WORD)),
-                        Outcome::Other => Standing::Refused(Arc::from(NOT_UNDERSTOOD)),
-                        Outcome::Unanswered => Standing::Unknown,
-                    };
-                }
-                Vec::new()
-            }
+            Event::Typed(typed) => self.typed(typed),
+            Event::LeftAlone => self.left_alone(),
+            Event::Answered { ask, outcome } => self.answered(ask, outcome),
             Event::Listed {
                 revision,
                 file,
@@ -448,26 +502,28 @@ impl SettingsState {
     fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
         // One at a time, so the line under the setting is about one
         // change.
-        if self
-            .asked
-            .as_ref()
-            .is_some_and(|asked| asked.standing == Standing::Asking)
-        {
+        if self.waits() {
             return Vec::new();
         }
+        // The keeper holds one change at a time. Another change means
+        // nobody will type the word for the one it holds.
+        let mut effects = self
+            .held()
+            .map(Effect::Withdraw)
+            .into_iter()
+            .collect::<Vec<_>>();
         let judged = self.judge(&key, written, keep);
-        let (standing, effects) = match judged {
+        let standing = match judged {
             Ok((path, value)) => {
-                self.asks += 1;
-                let change = Effect::Change {
-                    ask: self.asks,
+                effects.push(Effect::Change {
+                    ask: self.next_ask(false),
                     path,
                     value,
                     keep,
-                };
-                (Standing::Asking, vec![change])
+                });
+                Standing::Asking
             }
-            Err(why) => (Standing::Refused(Arc::from(why)), Vec::new()),
+            Err(why) => Standing::Refused(Arc::from(why)),
         };
         self.asked = Some(Asked {
             key,
@@ -475,6 +531,93 @@ impl SettingsState {
             standing,
         });
         effects
+    }
+
+    /// Whether the keeper has something of the page's and has not
+    /// answered.
+    fn waits(&self) -> bool {
+        self.asked
+            .as_ref()
+            .is_some_and(|asked| asked.standing == Standing::Asking)
+    }
+
+    /// The ticket of the change the keeper holds for the page, if it
+    /// holds one.
+    fn held(&self) -> Option<SettingsTicket> {
+        match &self.asked.as_ref()?.standing {
+            Standing::Held(held) => Some(held.ticket.clone()),
+            _ => None,
+        }
+    }
+
+    /// The number the next question to the keeper goes under.
+    fn next_ask(&mut self, confirming: bool) -> u64 {
+        self.asks += 1;
+        self.confirming = confirming;
+        self.left = false;
+        self.asks
+    }
+
+    /// The person typed `typed` for the word of the held change. It goes
+    /// to the keeper as it is: the keeper compares it, and a word that is
+    /// compared anywhere else would be a second door.
+    fn typed(&mut self, typed: ForEyes<Arc<str>>) -> Vec<Effect> {
+        let Some(ticket) = self.held() else {
+            return Vec::new();
+        };
+        let ask = self.next_ask(true);
+        if let Some(asked) = self.asked.as_mut() {
+            asked.standing = Standing::Asking;
+        }
+        vec![Effect::Confirm { ask, ticket, typed }]
+    }
+
+    /// The person left the change as it is, or the page is gone. A change
+    /// the keeper holds is given back. One it has not answered yet is
+    /// still read when the answer comes, and given back if the keeper
+    /// turns out to hold it: nobody is there to type its word.
+    fn left_alone(&mut self) -> Vec<Effect> {
+        self.left = self.waits();
+        let held = self.held();
+        if held.is_some() {
+            self.asked = None;
+        }
+        held.map(Effect::Withdraw).into_iter().collect()
+    }
+
+    /// The keeper answered the question that went out under `ask`, or
+    /// said nothing in the time it had.
+    fn answered(&mut self, ask: u64, outcome: Outcome) -> Vec<Effect> {
+        let awaited = ask == self.asks && self.waits();
+        let Some(asked) = self.asked.as_mut().filter(|_| awaited) else {
+            // An answer nobody waits for is not about what is shown. A
+            // change that is held for nobody is given back.
+            return match outcome {
+                Outcome::Held(held) => vec![Effect::Withdraw(held.ticket)],
+                _ => Vec::new(),
+            };
+        };
+        let confirming = std::mem::take(&mut self.confirming);
+        let outcome = match outcome {
+            Outcome::Held(held) if std::mem::take(&mut self.left) => {
+                self.asked = None;
+                return vec![Effect::Withdraw(held.ticket)];
+            }
+            outcome => outcome,
+        };
+        asked.standing = match outcome {
+            Outcome::Changed { note } => Standing::Made { note },
+            // The keeper drops a held change with a word that is not its
+            // word, so the word cannot be typed again for it.
+            Outcome::Refused(why) if confirming => {
+                Standing::Refused(Arc::from(format!("{why} {ASK_AGAIN}")))
+            }
+            Outcome::Refused(why) => Standing::Refused(why),
+            Outcome::Held(held) => Standing::Held(held),
+            Outcome::Other => Standing::Refused(Arc::from(NOT_UNDERSTOOD)),
+            Outcome::Unanswered => Standing::Unknown,
+        };
+        Vec::new()
     }
 
     fn judge(
@@ -493,6 +636,14 @@ impl SettingsState {
         }
         match &entry.takes {
             Takes::Other => Err("This setting is not changed here.".to_owned()),
+            Takes::Tokens => whole_tokens(written)
+                .map(|tokens| (Arc::clone(&entry.path), Value::Whole(tokens)))
+                .ok_or_else(|| {
+                    format!(
+                        "\"{}\" is not a whole number of tokens above zero.",
+                        written.trim()
+                    )
+                }),
             Takes::Number { least, most } => {
                 let number = Finite::written(written).ok_or_else(|| {
                     format!(
@@ -969,18 +1120,269 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_change_the_keeper_holds_for_a_word_reads_as_not_made() {
-        let mut state = with_a_temperature(None);
-        state.apply(wanted(WARMTH, "0.2", Keep::ThisRun));
+    const CAP: &str = "budget.provider_tokens.local";
 
-        state.apply(answered(&state, Outcome::Held));
+    /// A list with a cap in tokens the page can change.
+    fn with_a_cap() -> SettingsState {
+        let mut state = SettingsState::default();
+        state.apply(Event::Listed {
+            revision: 0,
+            file: Some(PathBuf::from("/home/dana/own.toml")),
+            entries: vec![Entry {
+                path: ["budget", "provider_tokens", "local"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                takes: Takes::Tokens,
+                at_once: true,
+                ..entry(CAP, "100")
+            }],
+        });
+        state
+    }
+
+    fn held() -> Held {
+        Held::new(
+            SettingsTicket::new(),
+            "raise",
+            &["The cap on local goes up.".to_owned()],
+        )
+    }
+
+    /// A state whose change to the cap the keeper holds as `held`.
+    fn holding(held: &Held) -> SettingsState {
+        let mut state = with_a_cap();
+        state.apply(wanted(CAP, "200", Keep::ThisRun));
+        state.apply(answered(&state, Outcome::Held(held.clone())));
+        state
+    }
+
+    fn typed(word: &str) -> Event {
+        Event::Typed(ForEyes::new(Arc::from(word)))
+    }
+
+    #[test]
+    fn a_count_of_tokens_is_read_the_way_a_person_writes_one() {
+        assert_eq!(whole_tokens("2000000"), Some(2_000_000));
+        assert_eq!(whole_tokens(" 2,000,000 "), Some(2_000_000));
+        assert_eq!(whole_tokens("2_000_000"), Some(2_000_000));
+        assert_eq!(whole_tokens("2 000 000"), Some(2_000_000));
+        for not_one in ["", " ", "0", "-5", "1.5", "2e6", "many", "12k", "+3"] {
+            assert_eq!(whole_tokens(not_one), None, "{not_one:?}");
+        }
+        // More than a setup file can hold.
+        assert_eq!(whole_tokens("9223372036854775807"), Some(i64::MAX as u64));
+        assert_eq!(whole_tokens("9223372036854775808"), None);
+    }
+
+    #[test]
+    fn a_cap_takes_a_whole_number_of_tokens_and_nothing_else() {
+        let mut state = with_a_cap();
+
+        assert!(state.apply(wanted(CAP, "a lot", Keep::ThisRun)).is_empty());
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(
+                "\"a lot\" is not a whole number of tokens above zero."
+            )))
+        );
+
+        let effects = state.apply(wanted(CAP, "2,000", Keep::Saved));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Change {
+                    value: Value::Whole(2000),
+                    keep: Keep::Saved,
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_change_the_keeper_holds_waits_for_the_persons_word() {
+        let held = held();
+        let mut state = with_a_cap();
+        state.apply(wanted(CAP, "200", Keep::ThisRun));
+
+        let effects = state.apply(answered(&state, Outcome::Held(held.clone())));
+
+        // Nothing is sent: the change waits, with the keeper's word and
+        // sentences for the page to show.
+        assert!(effects.is_empty());
+        assert_eq!(standing(&state), Some(Standing::Held(held)));
+        // The list is as it was.
+        assert_eq!(state.view().entries[0].value.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn what_the_person_types_goes_to_the_keeper_as_they_typed_it() {
+        let held = held();
+        let mut state = holding(&held);
+
+        // Not the word, and with spaces around it. The app does not look.
+        let effects = state.apply(typed(" Raise  "));
+
+        assert_eq!(
+            effects,
+            vec![Effect::Confirm {
+                ask: 2,
+                ticket: held.ticket.clone(),
+                typed: ForEyes::new(Arc::from(" Raise  ")),
+            }]
+        );
+        assert_eq!(standing(&state), Some(Standing::Asking));
+
+        // The keeper made it.
+        state.apply(answered(&state, Outcome::Changed { note: None }));
+        assert_eq!(standing(&state), Some(Standing::Made { note: None }));
+    }
+
+    #[test]
+    fn a_word_the_keeper_refuses_spends_the_change_and_the_page_says_so() {
+        let mut state = holding(&held());
+        state.apply(typed("yes"));
+
+        state.apply(answered(
+            &state,
+            Outcome::Refused(Arc::from("That is not the word. Nothing was changed.")),
+        ));
 
         assert_eq!(
             standing(&state),
-            Some(Standing::Refused(Arc::from(NEEDS_A_WORD)))
+            Some(Standing::Refused(Arc::from(
+                "That is not the word. Nothing was changed. Ask for the change again if you \
+                 still want it."
+            )))
         );
-        assert!(NEEDS_A_WORD.starts_with("Nothing was changed."));
+        // The keeper dropped the change, so there is nothing to type a
+        // word for and nothing to give back.
+        assert!(state.apply(typed("raise")).is_empty());
+        assert!(state.apply(Event::LeftAlone).is_empty());
+
+        // A refusal of a change itself is the keeper's sentence alone.
+        state.apply(wanted(CAP, "300", Keep::ThisRun));
+        state.apply(answered(&state, Outcome::Refused(Arc::from("Not now."))));
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from("Not now.")))
+        );
+    }
+
+    #[test]
+    fn a_word_typed_for_no_held_change_goes_nowhere() {
+        let mut state = with_a_cap();
+        assert!(state.apply(typed("raise")).is_empty());
+        state.apply(wanted(CAP, "200", Keep::ThisRun));
+        // The keeper has not answered: there is no word yet.
+        assert!(state.apply(typed("raise")).is_empty());
+        assert_eq!(standing(&state), Some(Standing::Asking));
+    }
+
+    #[test]
+    fn a_held_change_the_person_leaves_is_given_back() {
+        let held = held();
+        let mut state = holding(&held);
+
+        assert_eq!(
+            state.apply(Event::LeftAlone),
+            vec![Effect::Withdraw(held.ticket.clone())]
+        );
+        assert_eq!(standing(&state), None);
+        // Once.
+        assert!(state.apply(Event::LeftAlone).is_empty());
+    }
+
+    #[test]
+    fn a_change_left_before_its_answer_is_given_back_if_it_turns_out_held() {
+        let held = held();
+        let mut state = with_a_cap();
+        state.apply(wanted(CAP, "200", Keep::ThisRun));
+
+        // The page closes while the keeper has the change.
+        assert!(state.apply(Event::LeftAlone).is_empty());
+        assert_eq!(standing(&state), Some(Standing::Asking));
+
+        // It holds the change for nobody: the change goes back.
+        assert_eq!(
+            state.apply(answered(&state, Outcome::Held(held.clone()))),
+            vec![Effect::Withdraw(held.ticket)]
+        );
+        assert_eq!(standing(&state), None);
+    }
+
+    #[test]
+    fn a_change_made_after_the_page_was_left_is_still_said_to_be_made() {
+        let mut state = with_a_cap();
+        state.apply(wanted(CAP, "50", Keep::ThisRun));
+        state.apply(Event::LeftAlone);
+
+        state.apply(answered(&state, Outcome::Changed { note: None }));
+        assert_eq!(standing(&state), Some(Standing::Made { note: None }));
+
+        // The next change is asked by someone who is there again.
+        let held = held();
+        state.apply(wanted(CAP, "200", Keep::ThisRun));
+        assert!(
+            state
+                .apply(answered(&state, Outcome::Held(held.clone())))
+                .is_empty()
+        );
+        assert_eq!(standing(&state), Some(Standing::Held(held)));
+    }
+
+    #[test]
+    fn an_answer_nobody_waits_for_gives_back_what_it_holds() {
+        let held = held();
+        let mut state = with_a_cap();
+        state.apply(wanted(CAP, "200", Keep::ThisRun));
+        state.apply(answered(&state, Outcome::Unanswered));
+
+        // The answer to the same question, after its time was up.
+        assert_eq!(
+            state.apply(Event::Answered {
+                ask: 1,
+                outcome: Outcome::Held(held.clone()),
+            }),
+            vec![Effect::Withdraw(held.ticket)]
+        );
+        assert_eq!(standing(&state), Some(Standing::Unknown));
+    }
+
+    #[test]
+    fn another_change_gives_back_the_one_that_is_held() {
+        let held = held();
+        let mut state = holding(&held);
+
+        let effects = state.apply(wanted(CAP, "50", Keep::ThisRun));
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Withdraw(ticket), Effect::Change { ask: 2, value: Value::Whole(50), .. }]
+                    if *ticket == held.ticket
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(standing(&state), Some(Standing::Asking));
+    }
+
+    #[test]
+    fn an_actor_that_starts_again_gives_back_a_change_that_was_held() {
+        let held = held();
+        let first = holding(&held);
+        assert_eq!(first.left_held(), None);
+
+        let second = SettingsState::default().after(&first.view());
+
+        assert_eq!(second.left_held(), Some(held.ticket));
+        assert_eq!(
+            standing(&second),
+            Some(Standing::Refused(Arc::from(GIVEN_BACK)))
+        );
+        assert!(GIVEN_BACK.starts_with("Nothing was changed."));
     }
 
     #[test]
