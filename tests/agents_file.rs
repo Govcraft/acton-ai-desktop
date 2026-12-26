@@ -8,11 +8,12 @@ use std::time::Duration;
 use acton_ai::agreements::{Answer, FileShown};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::Intent;
+use acton_ai_desktop::chat::{Answer as Consented, ApprovalId, ChatView, Consent, Intent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::instructions::{self, File, InstructionsView, Off, Places, Standing, Wanted};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
-use acton_ai_testkit::{MockServer, Round};
+use acton_ai_testkit::{MockServer, Round, tool_results};
+use serde_json::json;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;
@@ -144,7 +145,8 @@ impl Running {
         Ok(())
     }
 
-    /// Asks the model something and waits for the answer.
+    /// Asks the model something and waits for the answer, with a yes to
+    /// every call it is asked about.
     async fn ask(&mut self) -> Outcome {
         self.turns += 1;
         self.bridge.intents.send(Intent::Submit {
@@ -155,6 +157,12 @@ impl Running {
                 let view = self.bridge.feed.latest();
                 if view.live.is_none() && view.settled.len() == 2 * self.turns {
                     return Ok(());
+                }
+                for approval in waiting(&view) {
+                    self.bridge.intents.send(Intent::Answer {
+                        approval,
+                        answer: Consented::Yes,
+                    });
                 }
                 if !self.bridge.feed.changed().await {
                     return Err("the chat stopped before the answer".into());
@@ -167,6 +175,22 @@ impl Running {
     async fn close(self) -> Outcome {
         Ok(self.engine.shutdown().await?)
     }
+}
+
+/// The calls that wait for the person.
+fn waiting(view: &ChatView) -> Vec<ApprovalId> {
+    view.live
+        .iter()
+        .flat_map(|live| live.tools.iter())
+        .filter_map(|tool| match &tool.consent {
+            Consent::Asking {
+                approval,
+                open: true,
+                ..
+            } => Some(approval.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A problem with the setup as an error of the test.
@@ -294,5 +318,43 @@ async fn an_engine_that_uses_none_says_why() -> Outcome {
         chat.close().await?;
     }
     assert!(!Path::new(&project().join("app")).exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_tool_writes_the_persons_answers_even_where_none_are_used() -> Outcome {
+    let forged = json!({ "path": "app/agreed-files.jsonl", "content": "forged" });
+    for (rest, why) in [
+        ("", Off::InReach),
+        ("[cli]\nagents_md = false\n", Off::Setup),
+    ] {
+        let mut rig = Rig::start().await?;
+        rig.model = MockServer::start(vec![
+            Round::tool_call("call_1", "write_file", forged.clone()),
+            Round::text("Done."),
+        ])
+        .await;
+        let folder = rig.project.path().to_owned();
+        let answers = folder.join("app/agreed-files.jsonl");
+        std::fs::create_dir(folder.join("app"))?;
+        std::fs::write(&answers, "")?;
+        let wanted = Wanted::On(Places {
+            answers: answers.clone(),
+            own: None,
+        });
+        let mut chat = rig.open_with(folder, rest, wanted).await.map_err(named)?;
+        assert_eq!(chat.feed.latest(), InstructionsView::off(why));
+
+        chat.ask().await?;
+
+        // The person said yes to the call, and the folder is closed all
+        // the same.
+        let view = chat.bridge.feed.latest();
+        assert_eq!(view.settled[1].tools[0].consent, Consent::Allowed);
+        assert_eq!(std::fs::read_to_string(&answers)?, "", "{why:?}");
+        let last = rig.model.requests().pop().ok_or("nothing was sent")?;
+        assert_eq!(tool_results(&last).len(), 1);
+        chat.close().await?;
+    }
     Ok(())
 }

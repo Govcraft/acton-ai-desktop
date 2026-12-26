@@ -99,18 +99,43 @@ pub fn place(data_dir: Option<&Path>, named: Option<&Path>, run: Run) -> Place {
 /// Where this run of the app keeps its chats on this machine.
 #[must_use]
 pub fn place_here(scripted: bool) -> Place {
-    let named = std::env::var_os(FOLDER_VARIABLE)
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from);
     place(
         dirs::data_dir().as_deref(),
-        named.as_deref(),
+        named_here().as_deref(),
         Run {
             scripted,
             driven: cfg!(feature = "driver"),
             stand_in: crate::account::service::stand_in_here().is_some(),
         },
     )
+}
+
+/// The folders the app keeps its own files in, whatever this run uses: its
+/// folder in `data_dir`, and the one that was `named` instead.
+///
+/// The chats are there, and what the person answered about a project's
+/// files. An answer counts in every later chat, so no chat's tools may
+/// write one, not even in a run that keeps no answers itself.
+#[must_use]
+pub fn folders(data_dir: Option<&Path>, named: Option<&Path>) -> Vec<PathBuf> {
+    data_dir
+        .map(|dir| dir.join(APP))
+        .into_iter()
+        .chain(named.map(Path::to_path_buf))
+        .collect()
+}
+
+/// The folders the app keeps its own files in on this machine.
+#[must_use]
+pub fn folders_here() -> Vec<PathBuf> {
+    folders(dirs::data_dir().as_deref(), named_here().as_deref())
+}
+
+/// The folder this run was told to keep its chats in.
+fn named_here() -> Option<PathBuf> {
+    std::env::var_os(FOLDER_VARIABLE)
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
 }
 
 /// How many copies of one version's chats can stand beside the file.
@@ -190,6 +215,22 @@ mod tests {
                 "/home/dana/.local/share/acton-ai-desktop/chats.db"
             ))
         );
+    }
+
+    #[test]
+    fn every_run_knows_the_folders_the_app_keeps_its_files_in() {
+        let own = PathBuf::from("/home/dana/.local/share/acton-ai-desktop");
+        let named = Path::new("/trial");
+
+        assert_eq!(
+            folders(Some(Path::new(DATA)), None),
+            std::slice::from_ref(&own)
+        );
+        assert_eq!(
+            folders(Some(Path::new(DATA)), Some(named)),
+            [own, named.to_path_buf()]
+        );
+        assert!(folders(None, None).is_empty());
     }
 
     #[test]

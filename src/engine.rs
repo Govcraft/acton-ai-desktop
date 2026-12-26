@@ -298,8 +298,8 @@ impl ToolSetup {
         }
     }
 
-    /// The same tools, unless nothing would keep them from a sign-in
-    /// saved in one of `kept`: then none, with that reason. See
+    /// The same tools, unless nothing would keep them out of
+    /// one of `kept`: then none, with that reason. See
     /// [`trust::apart_from`].
     #[must_use]
     pub fn kept_from(self, kept: &[PathBuf]) -> Self {
@@ -326,7 +326,7 @@ impl ToolSetup {
         }
     }
 
-    /// How the tools' folder lies to the sign-ins saved in `kept`.
+    /// How the tools' folder lies to the folders of `kept`.
     fn reach(&self, kept: &[PathBuf]) -> Reach {
         match self {
             Self::In { folder, .. } => trust::reach(folder, kept),
@@ -374,9 +374,9 @@ pub struct Launch {
     pub effort: Effort,
     /// The chat to go on with, if this engine takes one over.
     pub carried: Option<Carried>,
-    /// Folders a ChatGPT sign-in is kept in besides the ones every run
-    /// of the app knows of: the folder of the sign-in this run was given.
-    /// No tool reads any of them.
+    /// Folders no tool gets into, besides the ones every run of the app
+    /// knows of: the folder of the sign-in this run was given, and the one
+    /// the person's answers about a project's files are kept in.
     pub kept: Vec<PathBuf>,
     /// The setup file the model's configuration was read from, and whose
     /// it is. `None` for an engine that was started from no file.
@@ -621,12 +621,14 @@ impl Engine {
             instructions,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
-        // answers: its tokens are files. The engine keeps its tools out of
-        // every folder one can be in, and the tools are taken away where
+        // answers: its tokens are files. Nor do they write what the person
+        // answered about a project's files, whether or not this engine
+        // uses any: a later one does. The engine keeps its tools out of
+        // every folder those are in, and the tools are taken away where
         // that is not enough.
-        let kept: Vec<PathBuf> = crate::account::service::sign_ins_here()
-            .into_iter()
+        let kept: Vec<PathBuf> = closed_here()
             .chain(kept)
+            .chain(instructions.kept_in().map(Path::to_path_buf))
             .collect();
         let tools = tools.kept_from(&kept);
         let reach = tools.reach(&kept);
@@ -673,8 +675,6 @@ impl Engine {
         let (builder, gate) = with_gate(builder, &tools);
         let builder = kept
             .iter()
-            .map(PathBuf::as_path)
-            .chain(instructions.kept_in())
             .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
@@ -1241,6 +1241,8 @@ pub async fn open_counting(
     spent: Option<Keeper>,
     instructions: Wanted,
 ) -> Result<Opened, Problem> {
+    // Closed to the tools also where the setup wants no such files.
+    let answers = instructions.kept_in().map(Path::to_path_buf);
     let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
     let (config, source, changes, unread) = match setup {
         Some(setup) => (
@@ -1256,13 +1258,11 @@ pub async fn open_counting(
         .and_then(Plan::credentials)
         .map(Path::to_path_buf)
         .into_iter()
+        .chain(answers)
         .collect();
     // Decided here as the engine's start decides it, because a model of
     // the plan that has no tools is given an empty folder of its own.
-    let everywhere: Vec<PathBuf> = crate::account::service::sign_ins_here()
-        .into_iter()
-        .chain(kept.iter().cloned())
-        .collect();
+    let everywhere: Vec<PathBuf> = closed_here().chain(kept.iter().cloned()).collect();
     let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp).kept_from(&everywhere);
     let answering = setup::answering(&config, &picked.choice);
     let file = source.as_ref().map(|source| source.file.clone());
@@ -1408,6 +1408,14 @@ pub async fn open_counting(
         tools,
         running,
     })
+}
+
+/// The folders on this machine that no engine's tools get into: every one
+/// a ChatGPT sign-in can be kept in, and those of the app's own files.
+fn closed_here() -> impl Iterator<Item = PathBuf> {
+    crate::account::service::sign_ins_here()
+        .into_iter()
+        .chain(crate::library::place::folders_here())
 }
 
 /// The empty folder to name to an engine that has no tools, made if it is

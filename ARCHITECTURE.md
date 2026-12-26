@@ -263,7 +263,7 @@ Such a file comes with the folder, and its text goes in front of every question,
 - *What was shown is what is agreed to.* A file is read once per look, and that text is shown, hashed for the answer and given to the model. An answer about a file that is no longer the one on disk is not taken.
 - *Nothing waits in a handler.* Looking and keeping are tracked tasks that send one message back.
 - *It is not part of the chat.* The text is put into the conversation's system prompt before a turn and never saved with it. The names and fingerprints of the files go with the turn for the engine's audit trail.
-- *The answers are out of the tools' reach.* Their folder is closed to the built-in tools as a sign-in's folder is. In a chat whose folder holds them, no file is used, and the view says so (`instructions::Off`).
+- *The answers are out of the tools' reach.* Their folder is closed to the built-in tools as a sign-in's folder is (`library::place::folders_here`), in every chat, also in one that uses no such file: an answer counts in the chats that come later. In a chat whose folder holds them, no file is used either, and the view says so (`instructions::Off`).
 - *Another front end needs only the feed and the intents.* `Engine::instructions` and `Engine::instruction_intents` are all the window has. `tests/agents_file.rs` has no more than that either.
 
 ## Choosing a folder

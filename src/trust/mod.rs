@@ -330,10 +330,15 @@ impl NoFolder {
             Self::Home => "tools off: started in the home folder".to_owned(),
             Self::Root => "tools off: started in /".to_owned(),
             Self::Unusable(reason) => format!("tools off: {}", shown::one_line(reason, 80)),
-            Self::HoldsSignIn => "tools off: ChatGPT sign-ins are kept in this folder".to_owned(),
-            Self::SignInUnasked => "tools off: ChatGPT sign-ins are kept inside this folder, \
+            Self::HoldsSignIn => {
+                "tools off: ChatGPT sign-ins or the app's own files are kept in this folder"
+                    .to_owned()
+            }
+            Self::SignInUnasked => {
+                "tools off: ChatGPT sign-ins or the app's own files are kept inside this folder, \
                                     and your setup runs tools without asking"
-                .to_owned(),
+                    .to_owned()
+            }
         }
     }
 }
@@ -390,7 +395,11 @@ fn resolved(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// How the tools' folder lies to the folders a ChatGPT sign-in is kept in.
+/// How the tools' folder lies to the folders they are kept out of: those a
+/// ChatGPT sign-in is kept in, and those of the app's own files.
+///
+/// The app's own files count as a sign-in does. An answer about a
+/// project's `AGENTS.md` is one, and only the person may give it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     /// No sign-in is kept in the folder, and none would be.
