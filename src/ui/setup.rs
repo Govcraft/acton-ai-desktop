@@ -9,7 +9,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, Entity, EventEmitter, SharedString, Window, div, px};
 
-use super::account::{AccountPanel, InUse, Picked};
+use super::account::{AccountPanel, Lists, Picked};
 use super::chrome;
 use super::format;
 use super::wordmark::wordmark;
@@ -130,6 +130,9 @@ pub struct SetupNeeded {
     /// Where the person signs in with ChatGPT and picks a model, which is
     /// a way out of every problem this window shows.
     account: Option<Entity<AccountPanel>>,
+    /// Whether a chat is waiting for a model: the one it was handed to did
+    /// not start.
+    keeps_chat: bool,
     /// Whether signing in is the first thing to offer, ahead of the
     /// explanation: nothing is set up at all.
     sign_in_first: bool,
@@ -138,6 +141,10 @@ pub struct SetupNeeded {
     plan_was_picked: bool,
 }
 
+/// What the window says when a chat is waiting for a model.
+const KEEPS_CHAT: &str = "The chat you were in is kept while this window is open. It goes on \
+     with the model you pick here.";
+
 impl EventEmitter<Picked> for SetupNeeded {}
 
 impl SetupNeeded {
@@ -145,6 +152,7 @@ impl SetupNeeded {
     pub fn new(
         problem: &Problem,
         account: Option<&AccountBridge>,
+        keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -154,7 +162,7 @@ impl SetupNeeded {
             true
         });
         let account = account.map(|account| {
-            let panel = cx.new(|cx| AccountPanel::new(account, InUse::Nothing, cx));
+            let panel = cx.new(|cx| AccountPanel::new(account, Lists::Models, cx));
             // What the person picks there is for whoever starts engines.
             cx.subscribe(&panel, |_, _, picked: &Picked, cx| cx.emit(picked.clone()))
                 .detach();
@@ -165,6 +173,7 @@ impl SetupNeeded {
             headline: problem.headline(),
             explanation: explanation(problem, chrome::home().as_deref()).into(),
             account,
+            keeps_chat,
             sign_in_first: matches!(problem, Problem::NoFile { .. }),
             plan_was_picked: matches!(problem, Problem::SignIn { .. } | Problem::Plan { .. }),
         }
@@ -233,6 +242,13 @@ impl SetupNeeded {
                         palette.text,
                     ))
                     .child(div().typeset(Type::HEADING).child(self.headline))
+                    .children(self.keeps_chat.then(|| {
+                        div()
+                            .max_w(px(680.0))
+                            .typeset(Type::BODY)
+                            .text_color(palette.ok)
+                            .child(KEEPS_CHAT)
+                    }))
                     .children(first)
                     .children(second),
             )

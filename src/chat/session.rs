@@ -12,19 +12,21 @@
 //! dropped instead, because the turn was stopped or the session ended, is a
 //! no: the engine hears that no answer is coming and refuses the call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::conversation::Conversation;
+use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, MessageRole, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
-use super::state::{ChatState, ChatView, Effect, EntryId, Event, Role, Row, Ruling};
+use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Role, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
 use super::turn::{self, TurnFinished, TurnToken};
+use crate::account::Effort;
 use crate::trust;
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -48,6 +50,41 @@ pub enum Intent {
         /// What they said.
         answer: Answer,
     },
+    /// Have this provider of the engine answer from the next message on.
+    /// The chat stays as it is.
+    AnswerWith {
+        /// The engine's name for the provider.
+        provider: String,
+    },
+    /// Have the model reason this much from the next message on.
+    Reason {
+        /// How much. `None` leaves it to the model.
+        effort: Effort,
+    },
+}
+
+/// The sampling settings that ask for an effort and nothing else.
+///
+/// Whatever is left unset here is the provider's own, which is where a
+/// setup file's settings for it are.
+#[must_use]
+pub fn sampling(effort: Effort) -> SamplingParams {
+    effort.map_or_else(SamplingParams::default, |effort| {
+        SamplingParams::default().with_reasoning_effort(effort)
+    })
+}
+
+/// What a session starts with.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    /// What answers the first message.
+    pub answers: Answers,
+    /// The providers the engine has, each with the model it serves. A
+    /// chat can only be handed to one of these.
+    pub providers: Arc<BTreeMap<String, String>>,
+    /// The rows of a chat that goes on from another engine, as they were
+    /// drawn there, and how many messages of history they stand for.
+    pub carried: Option<(Arc<[Row]>, usize)>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -63,6 +100,17 @@ impl Request for MayRun {
 
 /// A decision on its way back to the engine.
 type Decided = (OutboundEnvelope, ApprovalDecision);
+
+/// Something the session hands to the engine before it takes its next
+/// message: a decision on a call, or a change to the turns from here on.
+enum Handed {
+    /// Whether a call may run, to the request that asked.
+    Decision(Decided),
+    /// The provider that answers from here on.
+    Provider(Conversation, Arc<str>),
+    /// How much the model is asked to reason from here on.
+    Reasoning(Conversation, Effort),
+}
 
 /// The clock, while a turn runs.
 #[acton_message]
@@ -83,6 +131,8 @@ pub struct Session {
     /// Where the engine waits for each open question's answer. Dropping an
     /// entry tells the engine that no answer is coming.
     waiting: HashMap<ApprovalId, OutboundEnvelope>,
+    /// The providers the engine has, each with the model it serves.
+    providers: Arc<BTreeMap<String, String>>,
 }
 
 impl Default for Session {
@@ -94,6 +144,7 @@ impl Default for Session {
             stop: None,
             clock: None,
             waiting: HashMap::new(),
+            providers: Arc::default(),
         }
     }
 }
@@ -106,15 +157,34 @@ pub fn configure(
     session: &mut ManagedActor<Idle, Session>,
     conversation: &Conversation,
     feed: &watch::Sender<ChatView>,
+    start: &Start,
 ) {
-    session.model.state = ChatState::restored(
-        conversation
-            .history()
-            .iter()
-            .filter_map(|message| restored_row(message.role, &message.text())),
-    );
+    let history = conversation.history();
+    let rows = match &start.carried {
+        // Nothing was said since the chat came over, so it is shown as it
+        // was drawn there.
+        Some((rows, messages)) if *messages == history.len() => {
+            ChatState::carried(Arc::clone(rows))
+        }
+        _ => ChatState::restored(
+            history
+                .iter()
+                .filter_map(|message| restored_row(message.role, &message.text())),
+        ),
+    };
+    // What the last incarnation published is newer than what the engine
+    // was started with: the engine's conversation outlives a session, and
+    // so does what the person picked for it.
+    let published = feed.borrow().answers.clone();
+    let answers = if published.provider.is_empty() {
+        start.answers.clone()
+    } else {
+        published
+    };
+    session.model.state = rows.answered_by(answers);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
+    session.model.providers = Arc::clone(&start.providers);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -122,6 +192,20 @@ pub fn configure(
         .mutate_on::<Intent>(|actor, ctx| {
             let at = now(actor);
             let event = match ctx.message() {
+                Intent::AnswerWith { provider } => {
+                    // The engine refuses a name it does not have. Nothing
+                    // is shown as answering that cannot answer.
+                    let Some((provider, model)) = actor.model.providers.get_key_value(provider)
+                    else {
+                        tracing::warn!(%provider, "the engine has no such provider to answer with");
+                        return Reply::ready();
+                    };
+                    Event::Picked {
+                        provider: Arc::from(provider.as_str()),
+                        model: Arc::from(model.as_str()),
+                    }
+                }
+                Intent::Reason { effort } => Event::EffortPicked { effort: *effort },
                 Intent::Submit { text } => Event::Submitted {
                     question: EntryId::new(),
                     answer: EntryId::new(),
@@ -275,8 +359,8 @@ fn lifecycle_event(lifecycle: &TurnLifecycle) -> Option<Event> {
 }
 
 /// Feeds one event to the state machine, carries out what it asks for and
-/// publishes the result. Returns the decisions to hand back to the engine.
-fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Decided> {
+/// publishes the result. Returns what is left to hand to the engine.
+fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Handed> {
     let decided = actor
         .model
         .state
@@ -296,19 +380,40 @@ fn note(actor: &mut ManagedActor<Started, Session>, event: Event) {
     drop(advance(actor, event));
 }
 
-/// Hands decisions back to the engine, each to the request that asked.
+/// Hands the engine what the session decided, in order.
 ///
-/// The one thing a handler of the session waits for. Each send goes into a
-/// channel whose other end is a request that is waiting for exactly this,
-/// so it never waits on another actor's mailbox.
-async fn deliver(decided: Vec<Decided>) {
-    for (reply, decision) in decided {
-        reply.send(decision).await;
+/// The one thing a handler of the session waits for. A decision goes into
+/// a channel whose other end is a request that is waiting for exactly
+/// this. A change of provider or of effort is put in the conversation's
+/// queue, and nothing waits for it to be carried out. Because the session
+/// takes its next message only after this, the question that follows a
+/// pick is queued behind it and is answered by what was picked.
+async fn deliver(handed: Vec<Handed>) {
+    for handed in handed {
+        match handed {
+            Handed::Decision((reply, decision)) => reply.send(decision).await,
+            Handed::Provider(conversation, provider) => {
+                if let Err(error) = conversation.set_provider(&*provider).await {
+                    tracing::warn!(%error, %provider, "the engine did not take the provider");
+                }
+            }
+            Handed::Reasoning(conversation, effort) => {
+                conversation.set_sampling(sampling(effort)).await;
+            }
+        }
     }
 }
 
-fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option<Decided> {
+fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option<Handed> {
     match effect {
+        Effect::AnswerWith { provider } => {
+            let conversation = actor.model.conversation.clone()?;
+            return Some(Handed::Provider(conversation, provider));
+        }
+        Effect::Reason { effort } => {
+            let conversation = actor.model.conversation.clone()?;
+            return Some(Handed::Reasoning(conversation, effort));
+        }
         Effect::Decide {
             approval,
             tool,
@@ -319,7 +424,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 Ruling::Approve => ApprovalDecision::Approve,
                 Ruling::Refuse(why) => trust::refuse(&tool, why),
             };
-            return Some((reply, decision));
+            return Some(Handed::Decision((reply, decision)));
         }
         Effect::StartTurn { answer, text } => {
             let conversation = actor.model.conversation.clone()?;

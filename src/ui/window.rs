@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
@@ -13,16 +13,18 @@ use gpui_kit::{
     StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
-use super::account::{AccountPanel, InUse, Picked};
+use super::account::{AccountPanel, Lists};
 use super::calls::{CallKey, Tooling};
+use super::picker::{self, Shown};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{chrome, format, transcript};
-use crate::account::{AccountBridge, Choice};
+use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
+use crate::chat::state::Answers;
 use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
-use crate::setup::{Using, Via};
+use crate::models::{self, Line, Menu, Offer, Origin, Running, Standing};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
 
@@ -48,12 +50,26 @@ pub struct FolderChosen(pub std::path::PathBuf);
 
 impl EventEmitter<FolderChosen> for ChatWindow {}
 
-/// The person picked what answers, and said so again if that ends a chat
-/// with messages in it.
+/// The person picked what answers, and the engine that runs has it: the
+/// chat's session was told, and this is for whoever remembers the pick.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelChosen(pub Choice);
+pub struct Answering(pub Choice);
 
-impl EventEmitter<ModelChosen> for ChatWindow {}
+impl EventEmitter<Answering> for ChatWindow {}
+
+/// The person picked a model the engine that runs was not started with.
+/// It takes an engine that has it, and the chat goes on behind that one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineNeeded(pub Choice);
+
+impl EventEmitter<EngineNeeded> for ChatWindow {}
+
+/// The person picked how much the model reasons. The chat's session was
+/// told, and this is for whoever remembers the pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reasoning(pub Effort);
+
+impl EventEmitter<Reasoning> for ChatWindow {}
 
 /// The chat window.
 ///
@@ -64,10 +80,16 @@ pub struct ChatWindow {
     intents: Intents,
     shutdown: Option<Shutdown>,
     folder: SharedString,
-    /// The model in use and where it is from, as the status row shows it.
-    using: SharedString,
-    /// What an empty chat says about that model.
-    start_note: &'static str,
+    /// What the engine can answer with, and what the setup offers.
+    running: Running,
+    /// What answers the next message, as the session last published it.
+    answers: Answers,
+    /// The sign-in as it stands, for the plan's part of the list of models.
+    signed: Option<AccountView>,
+    /// For telling the sign-in that the person has read about their plan.
+    account_intents: Option<AccountIntents>,
+    /// Whether the list of models is open.
+    listing: bool,
     /// The tools the model has.
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
@@ -76,16 +98,16 @@ pub struct ChatWindow {
     opened: HashSet<CallKey>,
     /// The tool calls the person asked to see all of, however long.
     whole: HashSet<CallKey>,
-    /// Where the person signs in with ChatGPT and picks one of their
-    /// plan's models.
+    /// Where the person signs in with ChatGPT.
     account: Option<Entity<AccountPanel>>,
-    /// What the person picked to answer with, while the window asks
-    /// whether to end this chat for it.
-    asking: Option<Choice>,
+    /// The model the person picked, while the window asks whether the chat
+    /// may be sent where that model runs.
+    asking: Option<Offer>,
     turns: Rc<[Turn]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     _feed: Task<()>,
+    _signed: Option<Task<()>>,
     _composer_events: Subscription,
 }
 
@@ -94,26 +116,35 @@ impl ChatWindow {
     pub fn new(
         bridge: Bridge,
         shutdown: Shutdown,
-        using: &Using,
+        running: Running,
         tools: Tools,
         account: Option<&AccountBridge>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let Bridge { intents, mut feed } = bridge;
-        let account = account.map(|account| {
-            let in_use = match using.via {
-                Via::Plan => InUse::Plan(using.model.clone()),
-                Via::Script | Via::Provider { .. } => InUse::Other,
-            };
-            let panel = cx.new(|cx| AccountPanel::new(account, in_use, cx));
-            cx.subscribe(&panel, |this, _, Picked(choice), cx| {
-                this.picked(choice.clone(), cx);
+        // The window lists every model itself, so the panel only signs in.
+        let panel =
+            account.map(|account| cx.new(|cx| AccountPanel::new(account, Lists::SignInOnly, cx)));
+        let mut signed = account.map(|account| account.feed.clone());
+        let signed_now = signed.as_mut().map(crate::account::AccountFeed::latest);
+        // The plan's part of the list follows the sign-in.
+        let signing = signed.map(|mut signed| {
+            cx.spawn(async move |this, cx| {
+                while signed.changed().await {
+                    let view = signed.latest();
+                    let shown = this.update(cx, |this, cx| {
+                        this.signed = Some(view);
+                        cx.notify();
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
             })
-            .detach();
-            panel
         });
-        let first: Rc<[Turn]> = turns::turns(&feed.latest()).into();
+        let view = feed.latest();
+        let first: Rc<[Turn]> = turns::turns(&view).into();
 
         let scroller = cx.new(|cx| MessageScrollerState::new(first.len(), cx));
         cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
@@ -164,18 +195,22 @@ impl ChatWindow {
                 }
                 Tools::Off(_) => chrome::folder_here(),
             },
-            using: format::using(using, chrome::home().as_deref()).into(),
-            start_note: format::start_note(using),
+            running,
+            answers: view.answers,
+            signed: signed_now,
+            account_intents: account.map(|account| account.intents.clone()),
+            listing: false,
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
             whole: HashSet::new(),
-            account,
+            account: panel,
             asking: None,
             turns: first,
             scroller,
             composer,
             _feed: feed,
+            _signed: signing,
             _composer_events: composer_events,
         }
     }
@@ -208,34 +243,101 @@ impl ChatWindow {
         .detach();
     }
 
-    /// The person picked what answers. A new model is a new engine and a
-    /// new chat, and turns are not saved: a chat with messages in it is
-    /// only ended when the person says so once more.
-    fn picked(&mut self, choice: Choice, cx: &mut Context<Self>) {
-        if self.turns.is_empty() {
-            cx.emit(ModelChosen(choice));
-        } else {
-            self.asking = Some(choice);
+    /// Every model the person can have answer, and what picking each does
+    /// right now.
+    fn menu(&self) -> Menu {
+        models::menu(
+            &self.running,
+            self.signed.as_ref(),
+            &self.answers.provider,
+            self.is_working(),
+        )
+    }
+
+    /// Opens the list of models, or closes it again.
+    pub(super) fn toggle_models(&mut self, cx: &mut Context<Self>) {
+        self.listing = !self.listing;
+        cx.notify();
+    }
+
+    /// The person picked a model in the list.
+    ///
+    /// The chat stays and goes to the model with the next message, all of
+    /// it. So a chat with messages in it is only handed to a place it has
+    /// not been sent to when the person says so once more.
+    pub(super) fn pick(&mut self, provider: &str, cx: &mut Context<Self>) {
+        let menu = self.menu();
+        let Some(line) = menu.line(provider) else {
+            return;
+        };
+        let leaves = menu.answering().map_or_else(
+            // What answers now is not in the list any more, so where the
+            // chat has been is not known. Anywhere but here is new.
+            || !line.offer.place.is_here(),
+            |from| models::leaves_for(&from.offer, &line.offer).is_some(),
+        );
+        if leaves && !self.turns.is_empty() {
+            self.asking = Some(line.offer.clone());
             cx.notify();
+        } else {
+            self.hand_to(line, cx);
         }
     }
 
-    /// The person's answer to whether this chat ends for the model they
-    /// picked.
-    fn settle(&mut self, start: bool, cx: &mut Context<Self>) {
-        let Some(choice) = self.asking.take() else {
+    /// The person's answer to whether the chat may be sent where the model
+    /// they picked runs.
+    fn settle(&mut self, send: bool, cx: &mut Context<Self>) {
+        let Some(offer) = self.asking.take() else {
             return;
         };
-        if start {
-            cx.emit(ModelChosen(choice));
+        cx.notify();
+        if !send {
+            return;
+        }
+        // What picking it does may have changed while the question stood.
+        if let Some(line) = self.menu().line(&offer.provider) {
+            self.hand_to(line, cx);
+        }
+    }
+
+    /// Hands the chat to a model, the way its line says.
+    fn hand_to(&mut self, line: &Line, cx: &mut Context<Self>) {
+        let told = || {
+            // The notice about the plan stands above its models, so
+            // somebody who picks one has been shown it.
+            if let (Origin::Plan, Some(account)) = (line.offer.origin, &self.account_intents) {
+                account.send(AccountIntent::Told);
+            }
+        };
+        match line.standing {
+            Standing::Answering | Standing::Blocked(_) => {}
+            Standing::Ready => {
+                told();
+                self.intents.send(Intent::AnswerWith {
+                    provider: line.offer.provider.clone(),
+                });
+                cx.emit(Answering(line.offer.choice()));
+            }
+            Standing::Restart => {
+                told();
+                cx.emit(EngineNeeded(line.offer.choice()));
+            }
         }
         cx.notify();
     }
 
-    /// The question whether to end this chat, with its two answers. Only
-    /// its own buttons answer it, as with a question about a tool call.
-    fn new_chat_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
-        let choice = self.asking.as_ref()?;
+    /// The person picked how much the model reasons.
+    pub(super) fn reason(&mut self, effort: Effort, cx: &mut Context<Self>) {
+        self.intents.send(Intent::Reason { effort });
+        cx.emit(Reasoning(effort));
+    }
+
+    /// The question whether the chat may be sent somewhere new, with its
+    /// two answers. Only its own buttons answer it, as with a question
+    /// about a tool call.
+    fn leave_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let offer = self.asking.as_ref()?;
+        let stay = format!("Stay with {}", self.answers.model);
         Some(
             h_flex()
                 .flex_none()
@@ -254,26 +356,68 @@ impl ChatWindow {
                     div()
                         .min_w_0()
                         .typeset(Type::UI)
-                        .child(format::new_chat_question(choice)),
+                        .child(format::leave_question(
+                            &offer.name,
+                            &offer.place,
+                            self.turns.len(),
+                        )),
                 )
                 .child(
                     h_flex()
                         .flex_none()
                         .gap(space::S3)
                         .child(
-                            Button::new("new-chat-start")
-                                .label("Start a new chat")
+                            Button::new("leave-send")
+                                .label("Send the chat there")
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx))),
                         )
                         .child(
-                            Button::new("new-chat-keep")
-                                .label("Keep this chat")
+                            Button::new("leave-stay")
+                                .label(stay)
                                 .outline()
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
                         ),
                 ),
+        )
+    }
+
+    /// The list of models and the effort levels, while it is open.
+    fn models(&self, palette: Palette, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if !self.listing {
+            return None;
+        }
+        let menu = self.menu();
+        let home = chrome::home();
+        let shown = Shown {
+            menu: &menu,
+            effort: self.answers.effort,
+            untold: self
+                .signed
+                .as_ref()
+                .and_then(AccountView::on_plan)
+                .is_some_and(|who| who.untold),
+            failed: turns::last_failure(&self.turns),
+            home: home.as_deref(),
+        };
+        Some(picker::panel(&shown, palette, cx))
+    }
+
+    /// What answers, in one line: the model, then where it is from.
+    fn using(&self) -> String {
+        self.menu().answering().map_or_else(
+            || self.answers.model.to_string(),
+            |line| format::answering(&line.offer, &self.running, chrome::home().as_deref()),
+        )
+    }
+
+    /// What an empty chat says about the model that will answer.
+    fn start_note(&self) -> &'static str {
+        format::start_note(
+            self.menu()
+                .answering()
+                .map_or(Origin::Setup, |line| line.offer.origin),
         )
     }
 
@@ -286,6 +430,7 @@ impl ChatWindow {
         let turns: Rc<[Turn]> = turns::turns(view).into();
         let change = turns::Change::between(&self.turns, &turns);
         self.turns = turns;
+        self.answers = view.answers.clone();
         self.scroller.update(cx, |scroller, cx| match change {
             turns::Change::Replaced { count } => scroller.reset(count, cx),
             turns::Change::Grew { added, resized } => {
@@ -542,14 +687,14 @@ impl ChatWindow {
                             .child(self.folder.clone()),
                     )
                     .child("·")
-                    .child(div().min_w_0().truncate().child(self.using.clone())),
+                    .child(div().min_w_0().truncate().child(self.using())),
             )
             .child(
                 div()
                     .max_w(px(560.0))
                     .typeset(Type::BODY)
                     .text_color(palette.mute)
-                    .child(self.start_note),
+                    .child(self.start_note()),
             )
     }
 
@@ -634,11 +779,20 @@ impl ChatWindow {
                     )
                     .child(button),
             )
-            .child(self.status(palette))
+            .child(self.status(palette, cx))
     }
 
-    /// The status row: what answers, and what is happening now.
-    fn status(&self, palette: Palette) -> Div {
+    /// The status row: what answers the next message and with what effort,
+    /// which is also the way to change either, and what is happening now.
+    fn status(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let menu = self.menu();
+        let answering = menu.answering().map(|line| &line.offer);
+        let next = format::answers_next(
+            answering.map_or(&*self.answers.model, |offer| offer.name.as_str()),
+            self.answers.effort,
+            answering.is_none_or(|offer| !offer.efforts.is_empty()),
+        );
+        let place = answering.map(|offer| format::whereabouts(&offer.place));
         let now = if self.shutdown.is_none() {
             "Closing".to_owned()
         } else {
@@ -651,7 +805,22 @@ impl ChatWindow {
             .gap(space::S5)
             .typeset(Type::META)
             .text_color(palette.mute)
-            .child(div().min_w_0().truncate().child(self.using.clone()))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap(space::S3)
+                    .child(
+                        div().flex_none().child(
+                            Button::new("answers")
+                                .label(next)
+                                .tooltip("Change the model or the effort")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
+                        ),
+                    )
+                    .children(place.map(|place| div().min_w_0().truncate().child(place))),
+            )
             .child(div().flex_none().child(now))
     }
 }
@@ -680,7 +849,8 @@ impl Render for ChatWindow {
                             .h_full()
                             .child(self.header(palette, cx))
                             .child(self.transcript(palette, cx))
-                            .children(self.new_chat_question(palette, cx))
+                            .children(self.models(palette, cx))
+                            .children(self.leave_question(palette, cx))
                             .child(self.composer(palette, cx)),
                     ),
             )

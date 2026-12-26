@@ -51,13 +51,18 @@ fn asked(mut arguments: impl Iterator<Item = String>) -> Asked {
 }
 
 /// The scripted model if it was asked for. Otherwise what the person last
-/// picked to answer with: the model of this machine's setup files, or one
-/// of the models of their ChatGPT plan.
+/// picked to answer with, and how much to reason: a provider of this
+/// machine's setup files, or one of the models of their ChatGPT plan.
 fn source(account: Option<&AccountBridge>) -> Source {
-    account.map_or(Source::Script(Pace::DEMO), |account| Source::Picked {
-        files: setup::candidates_here(),
-        answer_with: choice::file_here().map_or_else(Default::default, |file| choice::read(&file)),
-        account: account.plan.clone(),
+    account.map_or(Source::Script(Pace::DEMO), |account| {
+        let remembered =
+            choice::file_here().map_or_else(Default::default, |file| choice::read(&file));
+        Source::Picked {
+            files: setup::candidates_here(),
+            answer_with: remembered.choice,
+            effort: remembered.effort,
+            account: account.plan.clone(),
+        }
     })
 }
 

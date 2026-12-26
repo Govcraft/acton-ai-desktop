@@ -3,6 +3,7 @@
 //! This is wiring only: the engine, the actors and the bridge are connected
 //! here and nothing is decided here.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,14 +11,20 @@ use std::time::Duration;
 
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
+use acton_ai::conversation::Conversation;
+use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
+use runtime::sync::watch;
 
-use crate::account::{Choice, Plan};
+use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
+use crate::chat::state::Answers;
+use crate::chat::{ChatView, Row};
+use crate::models::{self, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
 use crate::trust::{self, Changes, Confinement, Folder, NoFolder, Sandbox, Tools};
@@ -48,6 +55,10 @@ struct Workspace;
 #[derive(Debug)]
 pub struct Engine {
     ai: ActonAI,
+    /// The engine's side of the chat: its history and what answers it.
+    conversation: Conversation,
+    /// Where the session publishes the chat as the window draws it.
+    published: watch::Sender<ChatView>,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
     /// The session, across its restarts.
@@ -82,9 +93,9 @@ pub struct Signed {
     /// The app's sign-in service. The engine sends the requests of every
     /// provider on the plan with it, and starts no sign-in of its own.
     pub service: ChatGpt,
-    /// The model of the plan the person picked in the window, which then
-    /// answers. Otherwise the setup says which provider does.
-    pub picked: Option<String>,
+    /// The models of the person's plan to have ready, each as a provider
+    /// of its own.
+    pub plan: Vec<String>,
     /// An empty folder of the app's own, named to the engine when the
     /// model has no tools. See [`Plan::apart`].
     pub apart: Option<PathBuf>,
@@ -142,27 +153,84 @@ impl ToolSetup {
     }
 }
 
+/// A chat that goes on behind another engine.
+///
+/// A provider is fixed when an engine starts, so a model the engine was
+/// not started with needs a new engine. The chat is not ended for that:
+/// its history goes to the new engine's conversation, and its rows to the
+/// new session, as they were drawn.
+#[derive(Clone, Debug, Default)]
+pub struct Carried {
+    /// The engine's history of the chat.
+    pub messages: Vec<Message>,
+    /// The finished rows, as the window drew them.
+    pub rows: Arc<[Row]>,
+}
+
+impl Carried {
+    /// Whether there is anything to carry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
 /// What to start the engine with.
 #[derive(Clone, Debug)]
 pub struct Launch {
-    /// The model that answers.
+    /// The models it can answer with.
     pub model: Model,
     /// The tools it has.
     pub tools: ToolSetup,
+    /// The provider that answers first, by its name. `None` leaves it to
+    /// the setup.
+    pub answer_with: Option<String>,
+    /// How much the model is asked to reason.
+    pub effort: Effort,
+    /// The chat to go on with, if this engine takes one over.
+    pub carried: Option<Carried>,
+}
+
+impl Launch {
+    /// A start on what the setup names, with a new chat.
+    #[must_use]
+    pub const fn new(model: Model, tools: ToolSetup) -> Self {
+        Self {
+            model,
+            tools,
+            answer_with: None,
+            effort: None,
+            carried: None,
+        }
+    }
 }
 
 impl From<Model> for Launch {
     /// A model with no tools.
     fn from(model: Model) -> Self {
-        Self {
+        Self::new(
             model,
-            tools: ToolSetup::Off(NoFolder::Unusable("no folder was given".to_owned())),
-        }
+            ToolSetup::Off(NoFolder::Unusable("no folder was given".to_owned())),
+        )
     }
 }
 
-/// Gives the builder its model.
+/// Gives the builder its models, and says which answers first.
 fn with_model(
+    builder: ActonAIBuilder,
+    model: Model,
+    tools: &ToolSetup,
+    answer_with: Option<&str>,
+) -> anyhow::Result<ActonAIBuilder> {
+    let builder = with_providers(builder, model, tools)?;
+    Ok(match answer_with {
+        Some(provider) => builder.default_provider(provider),
+        None => builder,
+    })
+}
+
+/// Gives the builder every provider it can answer with.
+fn with_providers(
     builder: ActonAIBuilder,
     model: Model,
     tools: &ToolSetup,
@@ -178,16 +246,18 @@ fn with_model(
             let Signed {
                 config,
                 service,
-                picked,
+                plan,
                 apart,
             } = *signed;
             let builder = configured(builder, config, tools)?.chatgpt_service(service);
-            let builder = match picked {
-                Some(model) => builder
-                    .provider_named(setup::PLAN_PROVIDER, ProviderConfig::chatgpt_plan(model))
-                    .default_provider(setup::PLAN_PROVIDER),
-                None => builder,
-            };
+            // A provider serves one model, so each of the plan's models is
+            // a provider of its own.
+            let builder = plan.into_iter().fold(builder, |builder, model| {
+                builder.provider_named(
+                    models::plan_provider(&model),
+                    ProviderConfig::chatgpt_plan(model),
+                )
+            });
             Ok(match (tools, apart) {
                 (ToolSetup::Off(_), Some(apart)) => builder.workspace(apart),
                 _ => builder,
@@ -251,23 +321,64 @@ impl Engine {
     ///
     /// Fails if the engine or one of the actors cannot start.
     pub async fn launch(launch: impl Into<Launch>) -> anyhow::Result<(Self, Bridge)> {
-        let Launch { model, tools } = launch.into();
+        let Launch {
+            model,
+            tools,
+            answer_with,
+            effort,
+            carried,
+        } = launch.into();
         // No engine's tools work where a ChatGPT sign-in is saved, whatever
         // model answers: its tokens are files a tool could read.
         let tools = tools.kept_from(&crate::account::service::sign_ins_here());
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
-        let builder = with_model(builder, model, &tools)?;
+        let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
         let (builder, gate) = with_tools(builder, &tools);
         let ai = builder.launch().await.context("the engine did not start")?;
 
+        let Carried { messages, rows } = carried.unwrap_or_default();
+        let carried = (!messages.is_empty()).then_some((rows, messages.len()));
         let conversation = ai
             .conversation()
             .system(system_prompt(&tools))
+            .sampling(session::sampling(effort))
+            .restore(messages)
             .build()
             .await;
         let (bridge, inlet, publish) = bridge::open();
+        let published = publish.clone();
+
+        let providers: BTreeMap<String, String> = ai
+            .provider_names()
+            .map(|name| {
+                let model = ai.provider_model(name).unwrap_or_default();
+                (name.to_owned(), model.to_owned())
+            })
+            .collect();
+        let answering = ai.default_provider_name();
+        let start = session::Start {
+            answers: Answers {
+                provider: Arc::from(answering),
+                model: Arc::from(providers.get(answering).map_or("", String::as_str)),
+                effort,
+            },
+            providers: Arc::new(providers),
+            carried,
+        };
+        // What answers, and a chat that came over, are on the bridge
+        // before anybody can read it: the window is built from this, and
+        // the session publishes the same when it has started.
+        publish.send_replace(ChatView {
+            settled: start
+                .carried
+                .as_ref()
+                .map(|(rows, _)| Arc::clone(rows))
+                .unwrap_or_default(),
+            live: None,
+            answers: start.answers.clone(),
+        });
 
         let mut runtime = ai.runtime().clone();
         let workspace = runtime
@@ -283,9 +394,10 @@ impl Engine {
             Some(runtime.broker()),
         )
         .context("the session could not be named")?;
+        let chat = conversation.clone();
         let session = workspace
             .supervise_with::<Session, _>(&runtime, config, move |session| {
-                session::configure(session, &conversation, &publish);
+                session::configure(session, &chat, &publish, &start);
             })
             .await
             .context("the session did not start")?;
@@ -309,6 +421,8 @@ impl Engine {
         Ok((
             Self {
                 ai,
+                conversation,
+                published,
                 intents,
                 session,
                 gate,
@@ -347,12 +461,30 @@ impl Engine {
         }
     }
 
-    /// The provider that answers and the model it serves.
+    /// The provider that answers a new chat, and the model it serves.
     #[must_use]
     pub fn answering(&self) -> (String, String) {
         let provider = self.ai.default_provider_name();
         let model = self.ai.provider_model(provider).unwrap_or_default();
         (provider.to_owned(), model.to_owned())
+    }
+
+    /// The names of the providers this engine can answer with.
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.ai.provider_names()
+    }
+
+    /// The chat as it stands, for an engine that takes it over: the
+    /// history the engine holds and the rows the session last published.
+    ///
+    /// Taken between turns. A turn in flight would be cut off by the stop
+    /// that follows, and what it had written so far is not in the history.
+    #[must_use]
+    pub fn carried(&self) -> Carried {
+        Carried {
+            messages: self.conversation.history(),
+            rows: Arc::clone(&self.published.borrow().settled),
+        }
     }
 
     /// The session as its supervisor sees it: whether it runs, and which
@@ -395,6 +527,8 @@ pub struct Opened {
     pub using: Using,
     /// The tools it has, for showing.
     pub tools: Tools,
+    /// What it can answer with, for the picker.
+    pub running: Running,
 }
 
 /// Starts the engine on the scripted model.
@@ -404,16 +538,21 @@ pub struct Opened {
 /// Returns the [`Problem`] to show when the engine or one of the actors
 /// cannot start.
 pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem> {
-    let launch = Launch {
-        model: Model::Scripted(pace),
-        tools: ToolSetup::in_folder(folder),
-    };
+    let launch = Launch::new(Model::Scripted(pace), ToolSetup::in_folder(folder));
     let (engine, bridge) = Engine::launch(launch)
         .await
         .map_err(|error| Problem::Engine {
             reason: format!("{error:#}"),
         })?;
     let tools = engine.tools();
+    let running = Running {
+        offers: vec![models::scripted()],
+        providers: engine.providers().map(str::to_owned).collect(),
+        capped_in: None,
+        signs_in: false,
+        file: None,
+        unread: None,
+    };
     Ok(Opened {
         engine,
         bridge,
@@ -422,6 +561,7 @@ pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem
             via: Via::Script,
         },
         tools,
+        running,
     })
 }
 
@@ -431,16 +571,21 @@ pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem
 ///
 /// Returns the [`Problem`] to show when the engine does not accept the setup.
 pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
-    open_signed(Some(setup), &Choice::Setup, None, folder).await
+    open_signed(Some(setup), &Remembered::default(), None, folder, None).await
 }
 
-/// Starts the engine on what the person picked to answer with: the model of
-/// the setup, or one of the models of their ChatGPT plan.
+/// Starts the engine with every model the person can use, answering with
+/// the one they picked: a provider of the setup, or one of the models of
+/// their ChatGPT plan.
 ///
 /// The setup still gives the rules when the plan answers: its spend cap,
 /// its sandbox and what it says about tools. With no setup at all the plan
 /// answers under the app's own defaults. Every provider that uses the
 /// sign-in gets its client from `account`.
+///
+/// The models of the plan are ready in the engine when somebody is signed
+/// in with a plan and they were listed by the time it starts. One that was
+/// not takes a new engine, which `carried` lets the chat go on behind.
 ///
 /// # Errors
 ///
@@ -449,9 +594,10 @@ pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
 /// it was given.
 pub async fn open_signed(
     setup: Option<Setup>,
-    answer_with: &Choice,
+    picked: &Remembered,
     account: Option<&Plan>,
     folder: Folder,
+    carried: Option<Carried>,
 ) -> Result<Opened, Problem> {
     let (config, source, changes, sandbox, unread) = match setup {
         Some(setup) => {
@@ -479,57 +625,109 @@ pub async fn open_signed(
         .into_iter()
         .collect();
     let tools = ToolSetup::of(trust::apart_from(folder, &kept), changes, sandbox);
-    let answering = setup::answering(&config, answer_with);
+    let answering = setup::answering(&config, &picked.choice);
     let file = source.map(|source| source.file);
+    let offers = models::of_setup(&config);
+    let capped = config.budget.is_some();
+    let capped_in = file.clone().filter(|_| setup::cap_keeps_plan_out(&config));
 
-    let signed = setup::signed_providers(&config, answer_with);
     // The model on the plan that answers, when the plan is what answers.
+    let wanted: Vec<String> = picked
+        .choice
+        .plan()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let signed = setup::signed_providers(&config, &wanted);
     let on_plan = signed
         .iter()
         .find(|(name, _)| answering.as_deref() == Some(name.as_str()))
         .map(|(_, provider)| provider.model.clone());
-    let capped = config.budget.is_some();
-    let model = match signed.first() {
+    let needs_sign_in = !signed.is_empty();
+    let refused = |reason: String| Problem::Plan {
+        model: on_plan
+            .clone()
+            .or_else(|| signed.first().map(|(_, first)| first.model.clone()))
+            .unwrap_or_default(),
+        reason,
+        capped_in: None,
+    };
+    let granted = match account {
+        Some(account) => match account.service().await {
+            Ok(granted) => Some((account, granted)),
+            Err(reason) if needs_sign_in => return Err(refused(reason)),
+            // Nothing here needs the sign-in, so the setup's models
+            // answer without it.
+            Err(_) => None,
+        },
+        None if needs_sign_in => {
+            return Err(refused("this run was started without the sign-in".into()));
+        }
+        None => None,
+    };
+    if let Some(model) = on_plan.clone()
+        && !granted.as_ref().is_some_and(|(_, granted)| granted.on_plan)
+    {
+        return Err(Problem::SignIn { model });
+    }
+    let model = match granted {
         None => Model::Configured(Box::new(config)),
-        Some((_, first)) => {
-            let refused = |reason: String| Problem::Plan {
-                model: on_plan.clone().unwrap_or_else(|| first.model.clone()),
-                reason,
-                capped_in: None,
-            };
-            let account = account
-                .ok_or_else(|| refused("this run was started without the sign-in".into()))?;
-            let granted = account.service().await.map_err(refused)?;
-            if let Some(model) = on_plan.clone().filter(|_| !granted.on_plan) {
-                return Err(Problem::SignIn { model });
+        Some((account, granted)) => {
+            // The plan's models are ready where the engine takes them: a
+            // spend cap that has no price for them keeps them out, and
+            // only the one that was picked is tried, so that the engine
+            // says why it will not start.
+            let listed = granted
+                .models
+                .iter()
+                .filter(|_| granted.on_plan && capped_in.is_none())
+                .map(|model| model.slug.to_string());
+            let mut plan = wanted;
+            for model in listed {
+                if !plan.contains(&model) {
+                    plan.push(model);
+                }
             }
             Model::Signed(Box::new(Signed {
                 config,
                 service: granted.service,
-                picked: answer_with.plan().map(str::to_owned),
+                plan,
                 apart: apart_for(&tools, account).await,
             }))
         }
     };
-    let (engine, bridge) = Engine::launch(Launch { model, tools })
-        .await
-        .map_err(|error| {
-            let reason = format!("{error:#}");
-            match (&on_plan, &file) {
-                (Some(model), _) => Problem::Plan {
-                    model: model.clone(),
-                    reason,
-                    capped_in: file.clone().filter(|_| capped),
-                },
-                (None, Some(file)) => Problem::Unusable {
-                    file: file.clone(),
-                    reason,
-                },
-                (None, None) => Problem::Engine { reason },
-            }
-        })?;
+    let launch = Launch {
+        model,
+        tools,
+        answer_with: answering,
+        effort: picked.effort,
+        carried,
+    };
+    let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
+        let reason = format!("{error:#}");
+        match (&on_plan, &file) {
+            (Some(model), _) => Problem::Plan {
+                model: model.clone(),
+                reason,
+                capped_in: file.clone().filter(|_| capped),
+            },
+            (None, Some(file)) => Problem::Unusable {
+                file: file.clone(),
+                reason,
+            },
+            (None, None) => Problem::Engine { reason },
+        }
+    })?;
     let (name, model) = engine.answering();
     let tools = engine.tools();
+    let running = Running {
+        offers,
+        providers: engine.providers().map(str::to_owned).collect(),
+        capped_in,
+        signs_in: account.is_some(),
+        file: file.clone(),
+        unread: unread.clone(),
+    };
     let via = match (on_plan, file) {
         (None, Some(file)) => Via::Provider { name, file, unread },
         // No file names the model, so the sign-in is where it is from.
@@ -540,6 +738,7 @@ pub async fn open_signed(
         bridge,
         using: Using { model, via },
         tools,
+        running,
     })
 }
 
@@ -571,13 +770,15 @@ pub enum Source {
     Script(Pace),
     /// The first setup file of these that exists.
     Files(Vec<Candidate>),
-    /// What the person picked in the window: the model of the first setup
-    /// file that exists, or one of the models of their ChatGPT plan.
+    /// What the person picked in the window: a provider of the first
+    /// setup file that exists, or one of the models of their ChatGPT plan.
     Picked {
         /// The setup files the app knows of.
         files: Vec<Candidate>,
         /// What they picked.
         answer_with: Choice,
+        /// How much they picked for it to reason.
+        effort: Effort,
         /// Where the engine gets its client for the plan.
         account: Plan,
     },
@@ -589,9 +790,34 @@ impl Source {
     #[must_use]
     pub fn answering_with(self, answer_with: Choice) -> Self {
         match self {
-            Self::Picked { files, account, .. } => Self::Picked {
+            Self::Picked {
+                files,
+                effort,
+                account,
+                ..
+            } => Self::Picked {
                 files,
                 answer_with,
+                effort,
+                account,
+            },
+            other => other,
+        }
+    }
+
+    /// The same source, asking for another effort.
+    #[must_use]
+    pub fn reasoning(self, effort: Effort) -> Self {
+        match self {
+            Self::Picked {
+                files,
+                answer_with,
+                account,
+                ..
+            } => Self::Picked {
+                files,
+                answer_with,
+                effort,
                 account,
             },
             other => other,
@@ -674,7 +900,19 @@ impl Pending {
 /// window opens with [`Opening::Starting`] and says what it is waiting for.
 #[must_use]
 pub fn begin(source: Source, folder: Folder, workers: &tokio::runtime::Handle) -> Opening {
-    start(source, folder, workers, std::future::ready(()))
+    begin_carrying(source, folder, workers, None)
+}
+
+/// [`begin`], for an engine that goes on with a chat whose own engine has
+/// already stopped.
+#[must_use]
+pub fn begin_carrying(
+    source: Source,
+    folder: Folder,
+    workers: &tokio::runtime::Handle,
+    carried: Option<Carried>,
+) -> Opening {
+    start(source, folder, workers, std::future::ready(carried))
 }
 
 /// Stops an engine and starts another in its place, with its tools in
@@ -688,17 +926,42 @@ pub fn reopen(previous: Shutdown, source: Source, folder: Folder) -> Opening {
     let workers = previous.workers.clone();
     // The stop is under way from here on, whatever becomes of the start.
     let stopped = previous.begin();
-    start(source, folder, &workers, stopped)
+    start(source, folder, &workers, async move {
+        stopped.await;
+        None
+    })
 }
 
-/// Starts the engine on the workers once `first` has ended.
+/// Stops an engine and starts another in its place that goes on with the
+/// same chat.
+///
+/// This is how a model takes over that the engine was not started with:
+/// one of the plan's models after a sign-in, for example. `carried` is the
+/// chat as [`Shutdown::carried`] gave it, taken between turns.
+#[must_use]
+pub fn reopen_carrying(
+    previous: Shutdown,
+    source: Source,
+    folder: Folder,
+    carried: Carried,
+) -> Opening {
+    let workers = previous.workers.clone();
+    let stopped = previous.begin();
+    start(source, folder, &workers, async move {
+        stopped.await;
+        Some(carried)
+    })
+}
+
+/// Starts the engine on the workers once `first` has ended, with the chat
+/// `first` hands over, if it hands one over.
 fn start(
     source: Source,
     folder: Folder,
     workers: &tokio::runtime::Handle,
-    first: impl Future<Output = ()> + Send + 'static,
+    first: impl Future<Output = Option<Carried>> + Send + 'static,
 ) -> Opening {
-    let (files, answer_with, account) = match source {
+    let (files, picked, account) = match source {
         Source::Script(pace) => {
             let engine = workers.spawn(async move {
                 first.await;
@@ -710,14 +973,22 @@ fn start(
                 workers: workers.clone(),
             });
         }
-        Source::Files(files) => (files, Choice::Setup, None),
+        Source::Files(files) => (files, Remembered::default(), None),
         Source::Picked {
             files,
             answer_with,
+            effort,
             account,
-        } => (files, answer_with, Some(account)),
+        } => (
+            files,
+            Remembered {
+                choice: answer_with,
+                effort,
+            },
+            Some(account),
+        ),
     };
-    let (setup, source) = match (setup::read(&files), answer_with.plan()) {
+    let (setup, source) = match (setup::read(&files), picked.choice.plan()) {
         (Ok(setup), Some(model)) => (Some(setup), StartsFrom::Plan(model.to_owned())),
         (Ok(setup), None) => {
             let from = StartsFrom::File(setup.source.file.clone());
@@ -728,8 +999,8 @@ fn start(
         (Err(problem), _) => return Opening::Refused(problem),
     };
     let engine = workers.spawn(async move {
-        first.await;
-        open_signed(setup, &answer_with, account.as_ref(), folder).await
+        let carried = first.await;
+        open_signed(setup, &picked, account.as_ref(), folder, carried).await
     });
     Opening::Starting(Starting {
         source,
@@ -757,6 +1028,13 @@ impl Shutdown {
     #[must_use]
     pub const fn new(engine: Engine, workers: tokio::runtime::Handle) -> Self {
         Self { engine, workers }
+    }
+
+    /// The chat as it stands, for an engine that takes it over. See
+    /// [`Engine::carried`].
+    #[must_use]
+    pub fn carried(&self) -> Carried {
+        self.engine.carried()
     }
 
     /// Starts stopping the engine. The returned future ends when the actors

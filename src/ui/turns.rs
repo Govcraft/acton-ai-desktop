@@ -4,7 +4,7 @@
 //! answer are one numbered turn. This grouping is a pure function of the
 //! published view, so the window holds no conversation state of its own.
 
-use crate::chat::{ChatView, LiveView, Role, Row, ToolCall};
+use crate::chat::{ChatView, Ending, LiveView, Role, Row, ToolCall};
 
 /// The answer half of a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +76,22 @@ impl Turn {
             Answer::Live(live) => (1, live.text.len(), calls(&live.tools)),
             Answer::Settled(row) => (2, row.text.len(), calls(&row.tools)),
         }
+    }
+}
+
+/// Why the last answer failed, if it did.
+///
+/// A provider that refuses a request says so here, in its own words: an
+/// effort the model does not take, for one. The next answer that is not a
+/// failure clears it.
+#[must_use]
+pub fn last_failure(turns: &[Turn]) -> Option<&str> {
+    match &turns.last()?.answer {
+        Answer::Settled(Row {
+            ending: Ending::Failed(why),
+            ..
+        }) => Some(why),
+        Answer::Settled(_) | Answer::Live(_) | Answer::Missing => None,
     }
 }
 
@@ -174,6 +190,7 @@ mod tests {
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),
             }),
+            answers: crate::chat::state::Answers::default(),
         }
     }
 
@@ -265,6 +282,34 @@ mod tests {
         let turns = turns(&view(&[(Role::User, "one")], Some("fir")));
 
         assert_eq!(turns[0].status(), "Writing the answer · 0:01 · Esc stops");
+    }
+
+    #[test]
+    fn only_the_last_answer_says_why_it_failed() {
+        let refused = Row {
+            ending: Ending::Failed(Arc::from("this model does not take the effort \"none\"")),
+            ..Row::complete(Role::Assistant, "")
+        };
+        let mut said = view(&[(Role::User, "one")], None);
+        said.settled = said.settled.iter().cloned().chain([refused]).collect();
+
+        assert_eq!(
+            last_failure(&turns(&said)),
+            Some("this model does not take the effort \"none\"")
+        );
+
+        // An answer after it clears it, and so does one that is arriving.
+        said.settled = said
+            .settled
+            .iter()
+            .cloned()
+            .chain([
+                Row::complete(Role::User, "two"),
+                Row::complete(Role::Assistant, "fine"),
+            ])
+            .collect();
+        assert_eq!(last_failure(&turns(&said)), None);
+        assert_eq!(last_failure(&[]), None);
     }
 
     #[test]

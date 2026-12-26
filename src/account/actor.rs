@@ -23,9 +23,9 @@ use acton_ai::chatgpt::{ChatGpt, SessionEnded};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
-use super::choice::{self, Choice};
+use super::choice::{self, Choice, Effort};
 use super::service::{self, Browser};
-use super::state::{AccountState, AccountView, AttemptId, Effect, Event, Grant};
+use super::state::{AccountState, AccountView, AttemptId, Effect, Event, Grant, PlanModel};
 
 /// Something the person did about the sign-in.
 #[acton_message]
@@ -47,6 +47,8 @@ pub enum AccountIntent {
     SignOut,
     /// Answer with this from now on.
     Choose(Choice),
+    /// Reason this much from now on.
+    Reason(Effort),
 }
 
 /// The sign-in service for an engine, and whether it can be used right now.
@@ -58,6 +60,9 @@ pub struct PlanService {
     pub service: ChatGpt,
     /// Whether somebody is signed in with permission to use their plan.
     pub on_plan: bool,
+    /// The models of their plan, as far as they were known when the engine
+    /// asked. An engine can only answer with what it was started with.
+    pub models: Arc<[PlanModel]>,
 }
 
 /// An engine asks for the sign-in service.
@@ -130,11 +135,11 @@ impl Default for Account {
 /// started again reads the sign-in from the service again, which is where
 /// it lives, and the choice from its file.
 pub(crate) fn configure(account: &mut ManagedActor<Idle, Account>, parts: &Parts) {
-    let choice = parts
+    let remembered = parts
         .remembered
         .as_deref()
-        .map_or(Choice::Setup, choice::read);
-    account.model.state = AccountState::with_choice(choice);
+        .map_or_else(Default::default, choice::read);
+    account.model.state = AccountState::remembering(remembered);
     account.model.feed = parts.feed.clone();
     account.model.service = parts.service.clone();
     account.model.browser = parts.browser.clone();
@@ -170,6 +175,7 @@ pub(crate) fn configure(account: &mut ManagedActor<Idle, Account>, parts: &Parts
                 AccountIntent::Told => Event::Told,
                 AccountIntent::SignOut => Event::SignOutRequested,
                 AccountIntent::Choose(choice) => Event::Chose(choice),
+                AccountIntent::Reason(effort) => Event::Reasons(effort),
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -209,15 +215,16 @@ pub(crate) fn configure(account: &mut ManagedActor<Idle, Account>, parts: &Parts
 /// The answer to an engine that asks for the service, once there is one.
 /// `None` while the saved sign-in is still being read.
 fn granted(actor: &ManagedActor<Started, Account>) -> Option<Granted> {
-    let on_plan = match actor.model.state.grant() {
+    let (on_plan, models) = match actor.model.state.grant() {
         Grant::NotYet => return None,
         Grant::Unavailable(why) => return Some(Granted(Err(why.to_string()))),
-        Grant::Ready { on_plan } => on_plan,
+        Grant::Ready { on_plan, models } => (on_plan, models),
     };
     Some(Granted(match &actor.model.service {
         Ok(service) => Ok(PlanService {
             service: service.clone(),
             on_plan,
+            models,
         }),
         Err(why) => Err(why.to_string()),
     }))
@@ -348,13 +355,13 @@ fn perform(actor: &mut ManagedActor<Started, Account>, effect: Effect) {
                     .map_err(|error| Arc::from(error.to_string())),
             ))
         }),
-        Effect::Remember(choice) => {
+        Effect::Remember(remembered) => {
             let Some(file) = actor.model.remembered.clone() else {
                 return;
             };
             drop(actor.handle().tracker().spawn(async move {
                 let written =
-                    tokio::task::spawn_blocking(move || choice::write(&file, &choice)).await;
+                    tokio::task::spawn_blocking(move || choice::write(&file, &remembered)).await;
                 match written {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => tracing::warn!(%error, "the choice of model was not saved"),

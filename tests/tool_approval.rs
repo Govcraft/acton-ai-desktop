@@ -100,14 +100,14 @@ fn settled_turns(view: &ChatView, turns: usize) -> bool {
 
 /// The engine on the scripted model, with the built-in tools in `folder`.
 async fn launch(pace: Pace, folder: &Path, changes: Changes) -> anyhow::Result<(Engine, Bridge)> {
-    Engine::launch(Launch {
-        model: Model::Scripted(pace),
-        tools: ToolSetup::In {
+    Engine::launch(Launch::new(
+        Model::Scripted(pace),
+        ToolSetup::In {
             folder: folder.canonicalize()?,
             changes,
             sandbox: Sandbox::Off,
         },
-    })
+    ))
     .await
 }
 
