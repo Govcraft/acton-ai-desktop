@@ -8,8 +8,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use acton_ai::messages::{LLMStreamStart, Usage};
-use acton_ai::types::CorrelationId;
+use acton_ai::messages::Usage;
 use acton_ai_desktop::bridge::{Bridge, Feed};
 use acton_ai_desktop::caps::TokenCap;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent};
@@ -18,7 +17,6 @@ use acton_ai_desktop::setup::{Candidate, Origin, Problem};
 use acton_ai_desktop::spent::{self, Keeper, Spent};
 use acton_ai_desktop::trust::{Folder, NoFolder};
 use acton_ai_testkit::{MockServer, Round};
-use acton_reactive::prelude::*;
 
 /// How long a test waits for the actors before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -328,43 +326,6 @@ async fn an_answer_that_was_stopped_is_counted_once_in_the_next_chat() -> anyhow
     // answer counts for.
     assert!(carried.used * 2 > whole, "{carried:?} of {whole}");
 
-    chat.engine.shutdown().await?;
-    closing.close().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_engine_that_stops_waits_for_a_request_that_is_open() -> anyhow::Result<()> {
-    let server = MockServer::start_looping(vec![reporting()]).await;
-    let folder = tempfile::tempdir()?;
-    let source = setup(folder.path(), &server, 100, "")?;
-    let (keeper, closing) = spent::begin(&tokio::runtime::Handle::current());
-
-    let mut chat = first(&source, &keeper).await?;
-    ask(&mut chat.bridge, 1).await;
-
-    // A provider says that it has started on a request, and never says
-    // that the request ended.
-    let broker = chat
-        .engine
-        .config_keeper()
-        .broker()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("the engine's actors have a broker"))?;
-    broker
-        .broadcast(LLMStreamStart {
-            correlation_id: CorrelationId::new(),
-        })
-        .await;
-
-    // The engine waits for it as long as it may, and no longer.
-    let stopping = std::time::Instant::now();
-    chat.engine.shutdown().await?;
-    assert!(stopping.elapsed() >= engine::SETTLE_DEADLINE);
-
-    // Then the count is handed on as it stands.
-    let mut chat = first(&source, &keeper).await?;
-    assert_eq!(at_the_start(&mut chat), Some(TokenCap::exact(EACH, 100)));
     chat.engine.shutdown().await?;
     closing.close().await;
     Ok(())

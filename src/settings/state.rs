@@ -118,6 +118,8 @@ pub enum Standing {
     },
     /// Nothing was changed, and why, in a sentence.
     Refused(Arc<str>),
+    /// The keeper did not answer, so it is not known whether it was made.
+    Unknown,
 }
 
 /// What the keeper said to a change.
@@ -139,11 +141,18 @@ pub enum Outcome {
     Held,
     /// An answer this build does not know.
     Other,
+    /// No answer came in the time it was given.
+    Unanswered,
 }
 
 /// What the page says when the keeper holds a change for a typed word.
 pub const NEEDS_A_WORD: &str = "Nothing was changed. The engine holds this change until a word \
     is typed, and this version cannot ask you for one yet.";
+
+/// What the page says when the keeper did not answer a change. The change
+/// may have been made all the same, and the list is where that shows.
+pub const NOT_KNOWN: &str = "The engine did not answer, so it is not known whether the change \
+    was made. Look at the value above.";
 
 /// What the page says to an answer this build does not know.
 pub const NOT_UNDERSTOOD: &str =
@@ -286,7 +295,13 @@ pub enum Event {
         keep: Keep,
     },
     /// The keeper answered the change that was asked for.
-    Answered(Outcome),
+    Answered {
+        /// Which change it answers, by the number the change was asked
+        /// under.
+        ask: u64,
+        /// What the keeper said, or that it said nothing.
+        outcome: Outcome,
+    },
     /// Its list of settings.
     Listed {
         /// The keeper's revision of the list.
@@ -319,6 +334,9 @@ pub enum Effect {
     Read,
     /// Ask the keeper to change a setting, as the person.
     Change {
+        /// The number this change is asked under. Its answer comes back
+        /// with it, so an answer is never taken for another change's.
+        ask: u64,
         /// The setting's key in parts.
         path: Arc<[String]>,
         /// Its new value.
@@ -339,6 +357,9 @@ pub struct SettingsState {
     entries: Vec<Entry>,
     record: VecDeque<Change>,
     asked: Option<Asked>,
+    /// How many changes the keeper was asked for. The last one's number
+    /// is the one an answer has to carry.
+    asks: u64,
 }
 
 impl SettingsState {
@@ -357,6 +378,15 @@ impl SettingsState {
     #[must_use]
     pub fn after(mut self, published: &SettingsView) -> Self {
         self.record = published.record.iter().cloned().collect();
+        // The answer to a change that was waiting went to the incarnation
+        // that asked, which is gone.
+        self.asked = published.asked.clone().map(|asked| Asked {
+            standing: match asked.standing {
+                Standing::Asking => Standing::Unknown,
+                other => other,
+            },
+            ..asked
+        });
         self
     }
 
@@ -364,18 +394,20 @@ impl SettingsState {
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Wanted { key, written, keep } => self.wanted(key, &written, keep),
-            Event::Answered(outcome) => {
+            Event::Answered { ask, outcome } => {
                 // An answer nobody waits for is not about what is shown.
+                let awaited = ask == self.asks;
                 if let Some(asked) = self
                     .asked
                     .as_mut()
-                    .filter(|asked| asked.standing == Standing::Asking)
+                    .filter(|asked| awaited && asked.standing == Standing::Asking)
                 {
                     asked.standing = match outcome {
                         Outcome::Changed { note } => Standing::Made { note },
                         Outcome::Refused(why) => Standing::Refused(why),
                         Outcome::Held => Standing::Refused(Arc::from(NEEDS_A_WORD)),
                         Outcome::Other => Standing::Refused(Arc::from(NOT_UNDERSTOOD)),
+                        Outcome::Unanswered => Standing::Unknown,
                     };
                 }
                 Vec::new()
@@ -414,8 +446,8 @@ impl SettingsState {
     /// there is no file to save to. Everything else is the keeper's to
     /// judge.
     fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
-        // One at a time: the keeper's answer names no change, so it is
-        // the answer to the one that waits.
+        // One at a time, so the line under the setting is about one
+        // change.
         if self
             .asked
             .as_ref()
@@ -425,7 +457,16 @@ impl SettingsState {
         }
         let judged = self.judge(&key, written, keep);
         let (standing, effects) = match judged {
-            Ok((path, value)) => (Standing::Asking, vec![Effect::Change { path, value, keep }]),
+            Ok((path, value)) => {
+                self.asks += 1;
+                let change = Effect::Change {
+                    ask: self.asks,
+                    path,
+                    value,
+                    keep,
+                };
+                (Standing::Asking, vec![change])
+            }
             Err(why) => (Standing::Refused(Arc::from(why)), Vec::new()),
         };
         self.asked = Some(Asked {
@@ -865,6 +906,14 @@ mod tests {
         }
     }
 
+    /// The keeper's answer to the change `state` asked for last.
+    fn answered(state: &SettingsState, outcome: Outcome) -> Event {
+        Event::Answered {
+            ask: state.asks,
+            outcome,
+        }
+    }
+
     fn standing(state: &SettingsState) -> Option<Standing> {
         state.view().asked.map(|asked| asked.standing)
     }
@@ -882,6 +931,7 @@ mod tests {
         assert_eq!(
             effects,
             vec![Effect::Change {
+                ask: 1,
                 path: ["providers", "gpt-5.2", "temperature"]
                     .into_iter()
                     .map(str::to_owned)
@@ -906,13 +956,13 @@ mod tests {
 
         assert!(
             state
-                .apply(Event::Answered(Outcome::Changed { note: None }))
+                .apply(answered(&state, Outcome::Changed { note: None }))
                 .is_empty()
         );
         assert_eq!(standing(&state), Some(Standing::Made { note: None }));
 
         state.apply(wanted(WARMTH, "0.3", Keep::ThisRun));
-        state.apply(Event::Answered(Outcome::Refused(Arc::from("Not now."))));
+        state.apply(answered(&state, Outcome::Refused(Arc::from("Not now."))));
         assert_eq!(
             standing(&state),
             Some(Standing::Refused(Arc::from("Not now.")))
@@ -924,7 +974,7 @@ mod tests {
         let mut state = with_a_temperature(None);
         state.apply(wanted(WARMTH, "0.2", Keep::ThisRun));
 
-        state.apply(Event::Answered(Outcome::Held));
+        state.apply(answered(&state, Outcome::Held));
 
         assert_eq!(
             standing(&state),
@@ -964,7 +1014,7 @@ mod tests {
                 1,
                 "{written}"
             );
-            state.apply(Event::Answered(Outcome::Changed { note: None }));
+            state.apply(answered(&state, Outcome::Changed { note: None }));
         }
     }
 
@@ -1026,18 +1076,63 @@ mod tests {
         let mut state = with_a_temperature(None);
 
         // An answer nobody waits for.
-        state.apply(Event::Answered(Outcome::Changed { note: None }));
+        state.apply(answered(&state, Outcome::Changed { note: None }));
         assert_eq!(standing(&state), None);
 
         assert_eq!(state.apply(wanted(WARMTH, "0.2", Keep::ThisRun)).len(), 1);
-        // The keeper's answer names no change, so a second is not sent
-        // while the first waits.
+        // A second is not sent while the first waits.
         assert!(state.apply(wanted(WARMTH, "0.9", Keep::ThisRun)).is_empty());
         assert_eq!(standing(&state), Some(Standing::Asking));
-        state.apply(Event::Answered(Outcome::Changed { note: None }));
+        state.apply(answered(&state, Outcome::Changed { note: None }));
         // A second answer is not about what is shown.
-        state.apply(Event::Answered(Outcome::Refused(Arc::from("Late."))));
+        state.apply(answered(&state, Outcome::Refused(Arc::from("Late."))));
         assert_eq!(standing(&state), Some(Standing::Made { note: None }));
+    }
+
+    #[test]
+    fn a_change_the_keeper_never_answers_stops_waiting_and_says_so() {
+        let mut state = with_a_temperature(None);
+        state.apply(wanted(WARMTH, "0.2", Keep::ThisRun));
+
+        state.apply(answered(&state, Outcome::Unanswered));
+
+        // Not "refused": the keeper may have made it all the same.
+        assert_eq!(standing(&state), Some(Standing::Unknown));
+        assert!(NOT_KNOWN.contains("not known"));
+        assert!(NOT_KNOWN.contains("Look at the value above"));
+
+        // The page takes another change, under a number of its own.
+        let again = state.apply(wanted(WARMTH, "0.3", Keep::ThisRun));
+        assert!(
+            matches!(again.as_slice(), [Effect::Change { ask: 2, .. }]),
+            "{again:?}"
+        );
+        // An answer to the first, late, is not taken for the second's.
+        state.apply(Event::Answered {
+            ask: 1,
+            outcome: Outcome::Changed { note: None },
+        });
+        assert_eq!(standing(&state), Some(Standing::Asking));
+        state.apply(answered(&state, Outcome::Refused(Arc::from("Not now."))));
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from("Not now.")))
+        );
+    }
+
+    #[test]
+    fn an_actor_that_starts_again_does_not_go_on_waiting_for_an_answer() {
+        let mut first = with_a_temperature(None);
+        first.apply(wanted(WARMTH, "0.2", Keep::ThisRun));
+
+        // The answer goes to the incarnation that asked.
+        let second = SettingsState::default().after(&first.view());
+        assert_eq!(standing(&second), Some(Standing::Unknown));
+
+        // What was already said about a change is kept as it was.
+        first.apply(answered(&first, Outcome::Changed { note: None }));
+        let third = SettingsState::default().after(&first.view());
+        assert_eq!(standing(&third), Some(Standing::Made { note: None }));
     }
 
     #[test]

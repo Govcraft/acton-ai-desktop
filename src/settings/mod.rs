@@ -20,9 +20,9 @@ pub mod actor;
 pub mod here;
 pub mod state;
 
-pub use actor::{Feed, Intent, Intents, Start, configure};
-pub use here::{Offer, Picked, here, offer};
+pub use actor::{ANSWER_DEADLINE, Feed, Intent, Intents, Start, configure};
+pub use here::{Offer, Picked, TELLS_THE_DATE, here, offer};
 pub use state::{
-    Asked, By, Change, Entry, Group, Keep, Kept, Listing, Next, SettingsState, SettingsView,
-    Standing, Takes, Was, grouped,
+    Asked, By, Change, Entry, Group, Keep, Kept, Listing, NOT_KNOWN, Next, SettingsState,
+    SettingsView, Standing, Takes, Was, grouped,
 };

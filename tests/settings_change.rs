@@ -484,3 +484,43 @@ async fn a_session_that_starts_again_goes_on_with_the_changed_temperature() -> O
     page.engine.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_keeper_never_answers_stops_waiting_and_says_so() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+
+    // The engine's keeper is gone, as when it stopped between the page
+    // being drawn and the person's change.
+    page.engine.config_keeper().stop().await?;
+
+    let asked = std::time::Instant::now();
+    page.change(TEMPERATURE, "0.2", Keep::Saved);
+    let view = page.answered().await?;
+
+    // The page does not go on waiting, and does not say more than it
+    // knows: not that the change was made, and not that it was not.
+    assert_eq!(
+        view.asked.map(|asked| asked.standing),
+        Some(Standing::Unknown)
+    );
+    assert!(asked.elapsed() < PATIENCE);
+    assert_eq!(rig.written()?, before);
+
+    // It takes another change, which fares the same.
+    page.change(TEMPERATURE, "0.3", Keep::ThisRun);
+    let again = shown(&mut page.settings, "the second change", |view| {
+        view.asked
+            .as_ref()
+            .is_some_and(|asked| asked.keep == Keep::ThisRun && asked.standing != Standing::Asking)
+    })
+    .await?;
+    assert_eq!(
+        again.asked.map(|asked| asked.standing),
+        Some(Standing::Unknown)
+    );
+
+    page.engine.shutdown().await.ok();
+    Ok(())
+}
