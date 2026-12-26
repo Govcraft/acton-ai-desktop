@@ -119,7 +119,7 @@ The app remembers the model and the effort for its next start.
 
 ### When the model proposes a setting
 
-A model that has tools can look up its settings, which changes nothing and asks nothing. It can also propose another **effort** or another **temperature** for itself. The proposal is a box in the answer that shows the value now, the value proposed and, apart from the app's own words, the reason the model gave. The model's turn waits until you answer:
+A model that has tools can look up its settings, which changes nothing and asks nothing. It can also propose another **effort** or another **temperature** for itself. The proposal is a box in the answer that shows the value now, the value proposed and, apart from the app's own words, the reason the model gave. A long reason shows its start and its end, and **Show all** has the rest. The model's turn waits until you answer:
 
 - **Use for now** makes the change from your next message on. An effort holds for as long as this chat is open. New chats, and this one when you open it again, have the effort you picked under the message box. A temperature lasts until you open another chat or close the app. A model the engine was not started with needs another start of the engine, which ends it too.
 - **Save to the app's file** is there for a temperature, when the engine was started from the app's own file. An effort is never saved from here.

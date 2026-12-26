@@ -48,9 +48,8 @@ pub struct Proposal {
     pub now: Arc<str>,
     /// The value proposed, as the engine words it.
     pub to: Arc<str>,
-    /// Why, in the model's words: one line, which the engine has cut
-    /// short and made printable. Never to be shown as part of the
-    /// question.
+    /// Why, in the model's words: one line, which can be long. Never to
+    /// be shown as part of the question.
     pub reason: Arc<str>,
     /// Whether a yes can also be written to the app's own file.
     pub can_save: bool,

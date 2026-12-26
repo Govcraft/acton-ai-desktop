@@ -163,7 +163,7 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
     let asked = live
         .proposal
         .as_ref()
-        .map(|asked| proposal::card(asked, tooling, palette));
+        .map(|asked| proposal::card(asked, turn.number, tooling, palette));
     if parts.is_empty() && asked.is_none() {
         return Some(
             div()

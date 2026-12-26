@@ -64,7 +64,7 @@ pub struct Tooling {
     /// The calls the person opened.
     pub opened: Rc<HashSet<CallKey>>,
     /// What the person asked to see all of, however long: a call by its
-    /// key, and its result by [`result_key`].
+    /// key, its result by [`result_key`], and a proposal by its id.
     pub whole: Rc<HashSet<CallKey>>,
     /// Where a call to a built-in tool runs, in the window's words: the
     /// folder, and what the sandbox keeps in.
@@ -391,11 +391,12 @@ fn bytes_of(bytes: usize) -> String {
     format::count(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
-/// Says how much of a call, or of its result, is on screen when that is not
-/// simply all of it, with the button that shows the rest. `what` names it.
-fn extent_note(
+/// Says how much of a call, its result or a proposal is on screen when that
+/// is not simply all of it, with the button that shows the rest. `whose` and
+/// `what` name it: the `bash` `call`.
+pub(super) fn extent_note(
     key: &CallKey,
-    tool: &ToolCall,
+    whose: &str,
     what: &str,
     turn: usize,
     seen: Seen,
@@ -432,7 +433,7 @@ fn extent_note(
         let call = key.clone();
         Button::new(SharedString::from(format!("{key}-extent")))
             .label(text)
-            .accessibility_label(format!("{verb} the {} {what}", shown::name(&tool.name)))
+            .accessibility_label(format!("{verb} the {} {what}", shown::name(whose)))
             .outline()
             .xsmall()
             .on_click(move |_, _, cx| {
@@ -470,7 +471,7 @@ fn details(
                     .child(label("RESULT", palette))
                     .child(block(key.clone(), &text))
                     .children(extent_note(
-                        &key, tool, "result", turn, seen, tooling, palette,
+                        &key, &tool.name, "result", turn, seen, tooling, palette,
                     )),
             )
         }
@@ -493,7 +494,9 @@ fn details(
                 .map(|fact| remembered::fact(key, fact, palette)),
         )
         .children(given)
-        .children(extent_note(key, tool, "call", turn, seen, tooling, palette))
+        .children(extent_note(
+            key, &tool.name, "call", turn, seen, tooling, palette,
+        ))
         .children(returned)
         .children(saved);
     (details, seen)
