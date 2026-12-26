@@ -7,52 +7,20 @@ use anyhow::Context as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::process::ExitCode;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
 use acton_ai_desktop::engine::{self, Background, Source};
 use acton_ai_desktop::instructions;
 use acton_ai_desktop::library;
 use acton_ai_desktop::memory;
+use acton_ai_desktop::options::{self, Asked};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::spent;
 use acton_ai_desktop::theme;
 use acton_ai_desktop::ui::{self, Shell, Start};
-
-/// The argument that starts the app on its built-in scripted model.
-const SCRIPTED: &str = "--scripted";
-
-/// The argument that names the folder the model's tools work in.
-const WORKSPACE: &str = "--workspace";
-
-/// What the command line asked for.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Asked {
-    /// The built-in scripted model instead of the setup files.
-    scripted: bool,
-    /// The folder for the model's tools.
-    workspace: Option<PathBuf>,
-}
-
-/// Reads the command line: `--scripted`, and `--workspace DIR` or
-/// `--workspace=DIR`. Anything else is left alone.
-fn asked(mut arguments: impl Iterator<Item = String>) -> Asked {
-    let mut asked = Asked::default();
-    while let Some(argument) = arguments.next() {
-        if argument == SCRIPTED {
-            asked.scripted = true;
-        } else if argument == WORKSPACE {
-            asked.workspace = arguments.next().map(PathBuf::from);
-        } else if let Some(folder) = argument
-            .strip_prefix(WORKSPACE)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            asked.workspace = Some(PathBuf::from(folder));
-        }
-    }
-    asked
-}
 
 /// The scripted model if it was asked for. Otherwise what the person last
 /// picked to answer with, and how much to reason: a provider of this
@@ -72,13 +40,26 @@ fn source(account: Option<&AccountBridge>, background: Background) -> Source {
     })
 }
 
-fn main() -> anyhow::Result<()> {
+/// How a program ends that was started with an option it does not have.
+const WRONG_USAGE: u8 = 2;
+
+fn main() -> anyhow::Result<ExitCode> {
     // Must come first. The sandbox runs each tool call in a copy of this
     // program: when this is such a copy it does the one call and exits here,
     // and never opens a window.
     acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
 
-    let asked = asked(std::env::args().skip(1));
+    let asked = match options::read(std::env::args_os().skip(1)) {
+        Ok(Asked::Open(options)) => options,
+        Ok(Asked::Print(text)) => {
+            writeln!(std::io::stdout(), "{text}").context("nothing could be printed")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(refused) => {
+            writeln!(std::io::stderr(), "{refused}").context("nothing could be printed")?;
+            return Ok(ExitCode::from(WRONG_USAGE));
+        }
+    };
     // The engine and its actors run on these workers. GPUI keeps the main
     // thread for itself. The engine sets up logging when it starts: on Linux
     // it writes to the journal under the app's name.
@@ -166,46 +147,5 @@ fn main() -> anyhow::Result<()> {
     // a worker stuck in a lookup for a server that does not answer must not
     // keep a closed app alive.
     workers.shutdown_background();
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn line(arguments: &[&str]) -> Asked {
-        asked(arguments.iter().map(|argument| (*argument).to_owned()))
-    }
-
-    #[test]
-    fn nothing_asked_means_the_setup_files_and_the_folder_the_app_started_in() {
-        assert_eq!(line(&[]), Asked::default());
-    }
-
-    #[test]
-    fn the_folder_can_be_named_either_way() {
-        let named = Asked {
-            scripted: false,
-            workspace: Some(PathBuf::from("/work/project")),
-        };
-
-        assert_eq!(line(&["--workspace", "/work/project"]), named);
-        assert_eq!(line(&["--workspace=/work/project"]), named);
-    }
-
-    #[test]
-    fn the_scripted_model_and_a_folder_go_together() {
-        assert_eq!(
-            line(&["--workspace", "/work", "--scripted"]),
-            Asked {
-                scripted: true,
-                workspace: Some(PathBuf::from("/work")),
-            }
-        );
-    }
-
-    #[test]
-    fn a_folder_argument_with_no_folder_names_none() {
-        assert_eq!(line(&["--workspace"]), Asked::default());
-    }
+    Ok(ExitCode::SUCCESS)
 }

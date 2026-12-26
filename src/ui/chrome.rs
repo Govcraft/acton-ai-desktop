@@ -1,6 +1,6 @@
 //! What every window of the app has: the title bar, and the folder it shows.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
@@ -15,8 +15,16 @@ pub fn home() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+/// The folder a window names, as a person writes it: the one the tools
+/// work in, and without one the folder the app was started in.
+pub fn folder_named(tools: Option<&Path>) -> SharedString {
+    tools.map_or_else(folder_here, |folder| {
+        format::folder(folder, home().as_deref()).into()
+    })
+}
+
 /// The folder the app was started in, as a person writes it.
-pub fn folder_here() -> SharedString {
+fn folder_here() -> SharedString {
     let here = std::env::current_dir().unwrap_or_default();
     format::folder(&here, home().as_deref()).into()
 }

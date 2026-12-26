@@ -93,16 +93,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let screen = Self::opening(
-            opening,
-            &start.workers,
-            start.account.as_ref(),
-            false,
-            window,
-            cx,
-        );
+        let screen = Self::opening(opening, &start, false, window, cx);
         Self {
-            folder: chrome::folder_here(),
+            folder: chrome::folder_named(start.folder.as_deref().ok()),
             start,
             carried: None,
             unsent: String::new(),
@@ -113,29 +106,19 @@ impl Shell {
 
     fn opening(
         opening: Opening,
-        workers: &tokio::runtime::Handle,
-        account: Option<&AccountBridge>,
+        start: &Start,
         keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
         match opening {
-            Opening::Refused(problem) => {
-                Self::setup(&problem, workers, account, keeps_chat, window, cx)
-            }
+            Opening::Refused(problem) => Self::setup(&problem, start, keeps_chat, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
         }
     }
 
     fn show(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Self::opening(
-            opening,
-            &self.start.workers,
-            self.start.account.as_ref(),
-            self.carried.is_some(),
-            window,
-            cx,
-        );
+        self.screen = Self::opening(opening, &self.start, self.carried.is_some(), window, cx);
         cx.notify();
     }
 
@@ -208,7 +191,7 @@ impl Shell {
             self.start.folder.clone(),
             Some(&self.start.library.shelf),
         );
-        self.folder = format::folder(folder, chrome::home().as_deref()).into();
+        self.folder = chrome::folder_named(self.start.folder.as_deref().ok());
         self.show(opening, window, cx);
     }
 
@@ -337,14 +320,24 @@ impl Shell {
 
     fn setup(
         problem: &Problem,
-        workers: &tokio::runtime::Handle,
-        account: Option<&AccountBridge>,
+        start: &Start,
         keeps_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
-        let setup =
-            cx.new(|cx| SetupNeeded::new(problem, workers, account, keeps_chat, window, cx));
+        let setup = cx.new(|cx| {
+            let folder = chrome::folder_named(start.folder.as_deref().ok());
+            let account = start.account.as_ref();
+            SetupNeeded::new(
+                folder,
+                problem,
+                &start.workers,
+                account,
+                keeps_chat,
+                window,
+                cx,
+            )
+        });
         cx.subscribe_in(&setup, window, |this, _, Picked(choice), window, cx| {
             this.answer_with(choice.clone(), window, cx);
         })
@@ -445,14 +438,9 @@ impl Shell {
                         .detach();
                         Screen::Chat(chat)
                     }
-                    Err(problem) => Self::setup(
-                        &problem,
-                        &this.start.workers,
-                        this.start.account.as_ref(),
-                        this.carried.is_some(),
-                        window,
-                        cx,
-                    ),
+                    Err(problem) => {
+                        Self::setup(&problem, &this.start, this.carried.is_some(), window, cx)
+                    }
                 };
                 cx.notify();
             });

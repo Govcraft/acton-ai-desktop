@@ -55,6 +55,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Delete an earlier chat | `acton-ai session delete NAME` | **Delete** on the chat's card |
 | Read back what was said | `/history` | Scroll up |
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
+| See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
 These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds` under `[defaults]`. `agents_md` and `memory` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.

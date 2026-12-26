@@ -165,9 +165,11 @@ const KEEPS_CHAT: &str = "The chat you were in is kept while this window is open
 impl EventEmitter<Picked> for SetupNeeded {}
 
 impl SetupNeeded {
-    /// Builds the window for a problem. What there is to choose a first
-    /// model from is found out on the workers.
+    /// Builds the window for a problem. Its title names `folder`, as the
+    /// window of a chat does. What there is to choose a first model from is
+    /// found out on the workers.
     pub fn new(
+        folder: SharedString,
         problem: &Problem,
         workers: &tokio::runtime::Handle,
         account: Option<&AccountBridge>,
@@ -198,7 +200,7 @@ impl SetupNeeded {
             _ => None,
         };
         Self {
-            folder: chrome::folder_here(),
+            folder,
             headline: problem.headline(),
             explanation: explanation(problem, chrome::home().as_deref()).into(),
             first,
