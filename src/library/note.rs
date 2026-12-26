@@ -436,6 +436,11 @@ fn size(value: &Value) -> usize {
     serde_json::to_string(value).map_or(0, |json| json.len())
 }
 
+/// How long a call is in a written note, in bytes.
+fn written(tool: &Tool) -> usize {
+    serde_json::to_string(tool).map_or(0, |json| json.len())
+}
+
 /// A value's start as text: a text as it is, anything else as JSON over
 /// several lines.
 fn head(value: &Value) -> String {
@@ -627,35 +632,77 @@ impl Note {
     }
 
     /// Makes room until the note is within [`NOTE_MAX`].
+    ///
+    /// The note is written out once to see how far over it is. After that
+    /// each call is measured alone, before and after it gives something
+    /// up, so a turn with thousands of calls is not written out again
+    /// for each one.
     fn fit(&mut self) {
+        let over = self.size().saturating_sub(NOTE_MAX);
         // What the calls returned, the largest first.
-        while self.size() > NOTE_MAX {
-            let largest = self
-                .tools
-                .iter_mut()
-                .filter(|tool| tool.output_size() > 0)
-                .max_by_key(|tool| tool.output_size());
-            match largest {
-                Some(tool) => tool.drop_output(),
-                None => break,
-            }
-        }
+        let over = self.shed(over, 0, Tool::output_size, Tool::drop_output);
         // Then what they were given.
-        while self.size() > NOTE_MAX {
-            let largest = self
-                .tools
-                .iter_mut()
-                .filter(|tool| tool.arguments_size() > size(&Value::Null))
-                .max_by_key(|tool| tool.arguments_size());
-            match largest {
-                Some(tool) => tool.drop_arguments(),
-                None => break,
-            }
+        let over = self.shed(
+            over,
+            size(&Value::Null),
+            Tool::arguments_size,
+            Tool::drop_arguments,
+        );
+        // Then the calls themselves, the last first. Each takes its own
+        // length and the comma before it.
+        let mut over = over;
+        while over > 0 {
+            let Some(tool) = self.tools.pop() else {
+                break;
+            };
+            over = over.saturating_sub(written(&tool) + 1);
+            self.count_dropped();
         }
-        // Then the calls themselves, the last first.
+        // The count of the calls that went takes a little room itself.
         while self.size() > NOTE_MAX && self.tools.pop().is_some() {
-            self.tools_dropped = Some(self.tools_dropped.map_or(1, |dropped| dropped + 1));
+            self.count_dropped();
         }
+    }
+
+    /// One more call that the note has no room for.
+    fn count_dropped(&mut self) {
+        self.tools_dropped = Some(self.tools_dropped.map_or(1, |dropped| dropped + 1));
+    }
+
+    /// Has the calls with the most of `weight` give it up with `drop`,
+    /// the heaviest first, until that made up for `over` bytes. A call
+    /// with no more than `least` has nothing to give. Says how far over
+    /// the note still is.
+    fn shed(
+        &mut self,
+        mut over: usize,
+        least: usize,
+        weight: impl Fn(&Tool) -> usize,
+        drop: impl Fn(&mut Tool),
+    ) -> usize {
+        if over == 0 {
+            return 0;
+        }
+        let mut heaviest: Vec<(usize, usize)> = self
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| (weight(tool), index))
+            .filter(|(weight, _)| *weight > least)
+            .collect();
+        heaviest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, index) in heaviest {
+            if over == 0 {
+                break;
+            }
+            let Some(tool) = self.tools.get_mut(index) else {
+                continue;
+            };
+            let before = written(tool);
+            drop(tool);
+            over = over.saturating_sub(before.saturating_sub(written(tool)));
+        }
+        over
     }
 
     /// How long the note is when written, in bytes.
