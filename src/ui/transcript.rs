@@ -21,6 +21,7 @@ use super::format;
 use super::own_command;
 use super::proposal;
 use super::remembered;
+use super::sent;
 use super::turns::{self, Answer, Turn};
 use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -124,23 +125,38 @@ const fn retry_label(retry: Retry, after_command: bool) -> &'static str {
     }
 }
 
-/// The button under the last turn that puts its question to the model
-/// again.
+/// The buttons under the last turn: one puts its question to the model
+/// again, the other opens what the model was sent for it.
 fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
     let label = retry_label(retry, turn.command().is_some());
     let turn = turn.number;
     let window = tooling.window.clone();
-    h_flex().pl(size::INDENT).child(
-        Button::new(SharedString::from(format!("retry-{turn}")))
-            .label(label)
-            .accessibility_label(format!("{label}: turn {turn}"))
-            .outline()
+    let sent = tooling.sent.then(|| {
+        let window = tooling.window.clone();
+        Button::new(SharedString::from(format!("sent-{turn}")))
+            .label(sent::NAME)
+            .ghost()
             .xsmall()
             .on_click(move |_, app, cx| {
                 // Fails only when the window has closed.
-                let _ = window.update(cx, |window, cx| window.retry(app, cx));
-            }),
-    )
+                let _ = window.update(cx, |window, cx| window.toggle_sent(app, cx));
+            })
+    });
+    h_flex()
+        .pl(size::INDENT)
+        .gap(space::S3)
+        .child(
+            Button::new(SharedString::from(format!("retry-{turn}")))
+                .label(label)
+                .accessibility_label(format!("{label}: turn {turn}"))
+                .outline()
+                .xsmall()
+                .on_click(move |_, app, cx| {
+                    // Fails only when the window has closed.
+                    let _ = window.update(cx, |window, cx| window.retry(app, cx));
+                }),
+        )
+        .children(sent)
 }
 
 /// The answer: what the model wrote as formatted text, with each tool call

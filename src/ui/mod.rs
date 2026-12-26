@@ -20,6 +20,7 @@ mod proposal;
 mod queued;
 mod remembered;
 mod reveal;
+mod sent;
 mod settings;
 mod setup;
 mod shell;

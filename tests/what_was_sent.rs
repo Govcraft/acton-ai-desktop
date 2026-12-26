@@ -1,0 +1,201 @@
+//! What the model was sent, through the real engine and the real actors,
+//! with no window.
+
+use std::path::Path;
+use std::time::Duration;
+
+use acton_ai_desktop::account::Remembered;
+use acton_ai_desktop::bridge::Bridge;
+use acton_ai_desktop::chat::{ChatView, Intent, Step};
+use acton_ai_desktop::engine::{self, Background, Carried, Engine, Model, Opened};
+use acton_ai_desktop::scripted::Pace;
+use acton_ai_desktop::setup::{self, Candidate, Origin};
+use acton_ai_testkit::{MockServer, Round};
+use serde_json::json;
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+type Outcome = Fallible<()>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// An engine on `model`, in `project`, with these keys in its setup file.
+async fn open(model: &MockServer, project: &Path, context: &str) -> Fallible<Opened> {
+    let data = tempfile::tempdir()?;
+    let file = data.path().join("config.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "default_provider = \"local\"\n\n{}\n[sandbox]\nenabled = false\n\n[context]\n{context}\n",
+            model.provider_toml("local", "model-a"),
+        ),
+    )?;
+    let setup = setup::read(&[Candidate {
+        origin: Origin::Own,
+        file,
+    }])
+    .map_err(|problem| format!("{problem:?}"))?;
+    engine::open_counting(
+        Some(setup),
+        &Remembered::default(),
+        None,
+        Ok(project.to_owned()),
+        None,
+        None,
+        Background::default(),
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}").into())
+}
+
+async fn until(bridge: &mut Bridge, wanted: impl Fn(&ChatView) -> bool) -> Fallible<ChatView> {
+    let waiting = async {
+        loop {
+            let view = bridge.feed.latest();
+            if wanted(&view) {
+                return Ok(view);
+            }
+            if !bridge.feed.changed().await {
+                return Err("the chat stopped before that".into());
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?
+}
+
+/// Asks, and waits until `turns` turns have ended.
+async fn ask(bridge: &mut Bridge, text: &str, turns: usize) -> Fallible<ChatView> {
+    bridge.intents.send(Intent::Submit {
+        text: text.to_owned(),
+    });
+    until(bridge, |view| {
+        view.live.is_none() && view.settled.len() == turns * 2
+    })
+    .await
+}
+
+fn reads_then_answers() -> Vec<Round> {
+    vec![
+        Round::tool_call("call_1", "read_file", json!({ "path": "notes.txt" })),
+        Round::text("It says hello."),
+        Round::text("Yes."),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_says_what_its_last_request_carried() -> Outcome {
+    let project = tempfile::tempdir()?;
+    std::fs::write(project.path().join("notes.txt"), "hello\n")?;
+    let model = MockServer::start(reads_then_answers()).await;
+    let Opened {
+        engine, mut bridge, ..
+    } = open(&model, project.path(), "").await?;
+    assert!(bridge.feed.latest().context.is_none());
+
+    let view = ask(&mut bridge, "What do the notes say?", 1).await?;
+    let first = view.context.ok_or("the first turn says what it sent")?;
+    // It read the file, so it asked the model twice.
+    assert_eq!(first.request, 2);
+    assert_eq!(first.carried.tool_results.count, 1);
+    assert!(first.carried.instructions.tokens > 0);
+    assert!(first.carried.tools.count > 0);
+    assert_eq!(first.lost.turns_without_tool_work, 0);
+
+    let view = ask(&mut bridge, "Is that all?", 2).await?;
+    let second = view.context.ok_or("the second turn says what it sent")?;
+    assert_ne!(second.turn, first.turn);
+    assert_eq!(second.request, 1);
+    assert!(second.carried.messages.count > first.carried.messages.count);
+
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_work_is_said_to_be_gone_only_where_the_setup_drops_it() -> Outcome {
+    let project = tempfile::tempdir()?;
+    std::fs::write(project.path().join("notes.txt"), "hello\n")?;
+    for (setting, gone) in [
+        ("keep_tool_rounds = false", 1),
+        ("keep_tool_rounds = true", 0),
+    ] {
+        let model = MockServer::start(reads_then_answers()).await;
+        let Opened {
+            engine, mut bridge, ..
+        } = open(&model, project.path(), setting).await?;
+
+        ask(&mut bridge, "What do the notes say?", 1).await?;
+        let view = ask(&mut bridge, "Is that all?", 2).await?;
+
+        let sent = view.context.ok_or("the turn says what it sent")?;
+        assert_eq!(sent.lost.turns_without_tool_work, gone, "{setting}");
+        let results = sent.carried.tool_results.count;
+        assert_eq!(results, 1 - gone, "{setting}");
+        engine.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_never_used_a_tool_lost_no_tool_work() -> Outcome {
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
+
+    ask(&mut bridge, "one", 1).await?;
+    let view = ask(&mut bridge, "two", 2).await?;
+
+    let sent = view.context.ok_or("the turn says what it sent")?;
+    assert_eq!(sent.lost.turns_without_tool_work, 0);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_says_what_it_had_sent() -> Outcome {
+    let slow = Pace {
+        first: Duration::from_secs(600),
+        between: Duration::ZERO,
+    };
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(slow)).await?;
+
+    bridge.intents.send(Intent::Submit {
+        text: "one".to_owned(),
+    });
+    until(&mut bridge, |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.step == Step::Thinking)
+    })
+    .await?;
+    bridge.intents.send(Intent::Stop);
+    let view = until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+
+    let sent = view.context.ok_or("the request had gone out")?;
+    assert_eq!(sent.carried.messages.count, 1);
+    // Nobody counted it, and that is not a zero.
+    assert_eq!(sent.carried.counted, None);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_goes_along_to_the_engine_that_takes_the_chat_over() -> Outcome {
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
+    let sent = ask(&mut bridge, "one", 1).await?.context;
+    assert!(sent.is_some());
+    let carried: Carried = engine.carried();
+    engine.shutdown().await?;
+
+    let (engine, mut bridge) = Engine::launch(engine::Launch {
+        carried: Some(carried),
+        ..engine::Launch::from(Model::Scripted(Pace::INSTANT))
+    })
+    .await?;
+    assert_eq!(bridge.feed.latest().context, sent);
+    let view = ask(&mut bridge, "two", 2).await?;
+    assert_ne!(view.context, sent);
+    engine.shutdown().await?;
+    Ok(())
+}

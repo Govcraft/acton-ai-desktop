@@ -90,6 +90,11 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
                      more. You can pick another model first.",
                 ),
                 entry(
+                    "What the model was sent",
+                    "Under the last question: what the request carried, and what of the chat the \
+                     model no longer had.",
+                ),
+                entry(
                     "Sources",
                     "Under an answer that searched the web: the pages it drew on.",
                 ),

@@ -50,6 +50,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap, and approval |
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
 | See what an answer took | `/receipt` | The line under each answer |
+| See what the model was sent, and what it no longer had | `/context`, and `/context summary` for the summary it read | **What the model was sent** under the last question. The page has the summary too, when there is one. For a chat you go on with, the command reads the last turn from its record, and the app has the page again after your next question |
 | Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**. The count is in the list of models, on the page, and on each receipt |
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
 | Start from nothing | `/clear` | **New chat** |
@@ -71,13 +72,12 @@ The engine's library has what this needs.
 | --- | --- | --- |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 
-## In the command's own code
+## Waiting for the library
 
-The command has these in code that belongs to it and is not in the library. The app does not copy them. They wait until the library has them.
+The library keeps the records of turns, and the app still needs two things of it: to remove the records of a chat that is deleted, and to keep a chat's records under the name the app gave it. Running a turn again and keeping it as a test case need its record, and the steps that do so are in code that belongs to the command. The app does not copy them.
 
 | What | How to see it in the command |
 | --- | --- |
-| What the model was sent | `/context`, and `/context summary` |
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
 | A record of each turn | On by default. `/receipt` says where the last one is |

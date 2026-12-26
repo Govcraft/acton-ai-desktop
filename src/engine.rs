@@ -21,6 +21,7 @@ use acton_ai::memory::{FactStoreConfig, MemoryTools};
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
+use acton_ai::record::ContextFigures;
 use acton_ai::shell::{Shell, ShellOptions};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
@@ -29,6 +30,7 @@ use runtime::sync::watch;
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::caps::{Books, Counted};
+use crate::chat::context::Recording;
 use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
@@ -431,6 +433,8 @@ pub struct Carried {
     /// What the person sent that waits for its turn. It goes on waiting
     /// behind the new engine, and goes when that has started.
     pub queue: Queue,
+    /// What the last turn sent the model.
+    pub context: Option<Arc<ContextFigures>>,
     /// The saved chat it is, held open for writing. `None` for a chat
     /// that is not saved.
     pub saved: Option<OpenChat>,
@@ -821,6 +825,7 @@ impl Engine {
             messages,
             rows,
             queue,
+            context,
             saved,
         } = carried.unwrap_or_default();
         let carried = (!messages.is_empty()).then_some((rows, messages.len()));
@@ -966,6 +971,7 @@ impl Engine {
                 Arc::default()
             },
             books,
+            recording: Some(Recording::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
             keeper: Some(ai.config_keeper().clone()),
@@ -992,6 +998,7 @@ impl Engine {
             caps,
             spend,
             changes: start.changes,
+            context,
         });
 
         let config = ActorConfig::for_supervised_child(
@@ -1216,14 +1223,19 @@ impl Engine {
     /// that follows, and what it had written so far is not in the history.
     #[must_use]
     pub fn carried(&self) -> Carried {
-        let (rows, queue) = {
+        let (rows, queue, context) = {
             let view = self.published.borrow();
-            (Arc::clone(&view.settled), view.queue.carried())
+            (
+                Arc::clone(&view.settled),
+                view.queue.carried(),
+                view.context.clone(),
+            )
         };
         Carried {
             messages: self.conversation.history(),
             rows,
             queue,
+            context,
             saved: self.saved.clone(),
         }
     }

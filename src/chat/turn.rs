@@ -25,6 +25,7 @@ use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::instructions::{InForce, InForceNow, LookNow};
 use acton_ai::memory::{CompactionRecord, MemoryNews, claims_a_change_it_did_not_make};
 use acton_ai::messages::{Content, ContentPart, Message, MessageRole, Usage};
+use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{self, AnsweredBy, Bill, Cost};
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
@@ -33,6 +34,7 @@ use runtime::sync::{oneshot, watch};
 use serde_json::Value;
 
 use super::command;
+use super::context::Recording;
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Books, Counted};
@@ -210,6 +212,9 @@ pub struct TurnFinished {
     /// Where the engine's count stands after it. `None` when the engine
     /// keeps none, or did not say.
     pub counted: Option<Counted>,
+    /// What its last request carried. `None` when it made none, or nothing
+    /// was written down.
+    pub context: Option<Arc<ContextFigures>>,
 }
 
 /// Receives the engine's tokens for one turn and passes them on, marked with
@@ -531,6 +536,8 @@ pub struct Asked {
     pub shown: watch::Receiver<ChatView>,
     /// The project's memory, for a chat that has it.
     pub memory: Option<Remembering>,
+    /// What writes down the requests the turn makes.
+    pub recording: Option<Recording>,
 }
 
 /// The way to the files that steer the model, for the task of each turn.
@@ -650,6 +657,7 @@ pub async fn run(
         by,
         shown,
         memory,
+        recording,
     } = asked;
     let mut stop = std::pin::pin!(stop);
     let mut stopped = false;
@@ -692,6 +700,14 @@ pub async fn run(
         .stream_to(&relay)
         .context_sources(sources);
     let options = if again { options.again() } else { options };
+    let recorded = match &recording {
+        Some(recording) => Some(recording.begin().await),
+        None => None,
+    };
+    let options = match &recorded {
+        Some(recorded) => recorded.on(options),
+        None => options,
+    };
     let (outcome, compactions) = {
         let turn = std::pin::pin!(conversation.send_with(question, options));
         match future::select(turn, hung_up).await {
@@ -708,6 +724,10 @@ pub async fn run(
     if let Err(error) = relay.stop().await {
         tracing::warn!(%error, %answer, "the token relay did not stop cleanly");
     }
+    let context = match recorded {
+        Some(recorded) => recorded.figures(conversation.keeps_tool_rounds()).await,
+        None => None,
+    };
     let counted = match &books {
         Some(books) => books.count().await,
         None => None,
@@ -733,6 +753,7 @@ pub async fn run(
             answer,
             outcome,
             counted,
+            context,
         })
         .await;
     if let Some(guided) = &guided {

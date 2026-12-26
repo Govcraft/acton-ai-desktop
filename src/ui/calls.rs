@@ -72,6 +72,8 @@ pub struct Tooling {
     /// The MCP servers whose tools the model has. Neither the folder nor
     /// the sandbox holds a call to one of those.
     pub servers: Arc<[Server]>,
+    /// Whether there is anything to show of what the last turn sent.
+    pub sent: bool,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
 }

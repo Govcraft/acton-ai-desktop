@@ -1093,6 +1093,7 @@ fn carried(reopened: Reopened) -> Carried {
         messages: history,
         rows: noted::drawn(&said, &notes),
         queue: Queue::default(),
+        context: None,
         saved: Some(chat),
     }
 }

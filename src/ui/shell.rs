@@ -287,6 +287,7 @@ impl Shell {
             messages: history,
             rows: noted::drawn(&said, &notes),
             queue: Queue::default(),
+            context: None,
             saved: Some(chat),
         };
         self.carried = (!carried.is_empty()).then(|| carried.clone());

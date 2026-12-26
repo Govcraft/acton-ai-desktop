@@ -335,6 +335,7 @@ mod tests {
             caps: Arc::default(),
             spend: None,
             changes: None,
+            context: None,
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))

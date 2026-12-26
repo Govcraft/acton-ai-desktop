@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::Waiting;
+use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
 use acton_ai::types::ProposalId;
@@ -338,6 +339,10 @@ pub struct ChatView {
     /// where the engine asks the window about no call, and before a
     /// session has said.
     pub changes: Option<Changes>,
+    /// What the last request of the last turn carried, and what the model
+    /// no longer had by then. `None` before the first turn of this run of
+    /// the app, and after one that asked no model.
+    pub context: Option<Arc<ContextFigures>>,
 }
 
 impl ChatView {
@@ -646,6 +651,11 @@ pub enum Event {
         caps: TokenCaps,
         /// What was spent so far, where the engine can say.
         spend: Option<Dollars>,
+    },
+    /// The engine wrote down what the turn that ends now sent the model.
+    Sent {
+        /// The figures of its last request, if it made one.
+        context: Option<Arc<ContextFigures>>,
     },
     /// The person picked what answers from the next message on. Only a
     /// provider the engine has gets here.
@@ -1077,6 +1087,8 @@ pub struct ChatState {
     /// engine asks the window about one. The engine's approval setting
     /// can change it while the engine runs.
     changes: Option<Changes>,
+    /// What the last request of the last turn carried.
+    context: Option<Arc<ContextFigures>>,
     /// Whether the setup's list of tools stands in for the question, so
     /// that a rule that stops refusing goes back to the list.
     by_list: bool,
@@ -1163,6 +1175,13 @@ impl ChatState {
     #[must_use]
     pub fn queueing(mut self, queue: Queue) -> Self {
         self.queue = queue;
+        self
+    }
+
+    /// The same conversation, whose last turn sent this.
+    #[must_use]
+    pub fn having_sent(mut self, context: Option<Arc<ContextFigures>>) -> Self {
+        self.context = context;
         self
     }
 
@@ -1371,6 +1390,10 @@ impl ChatState {
                 self.spend = spend;
                 Vec::new()
             }
+            Event::Sent { context } => {
+                self.context = context;
+                Vec::new()
+            }
             Event::Picked { provider, model } => {
                 if self.answers.provider == provider {
                     return Vec::new();
@@ -1415,6 +1438,7 @@ impl ChatState {
             caps: Arc::clone(&self.caps),
             spend: self.spend,
             changes: self.changes,
+            context: self.context.clone(),
         }
     }
 
@@ -1953,6 +1977,7 @@ impl ChatState {
             caps: Arc::clone(&self.caps),
             spend: self.spend,
             changes: self.changes,
+            context: None,
             by_list: self.by_list,
         };
         // What the end would ask of the session is not carried out. The
@@ -4239,6 +4264,65 @@ mod tests {
         assert_eq!(
             Outcome::Stopped.against(None, Some(capped)),
             Outcome::Stopped
+        );
+    }
+
+    #[test]
+    fn what_a_turn_sent_is_shown_until_another_turn_ends() {
+        let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
+        let record = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "started_at": "2026-12-26T00:00:00Z",
+            "finished_at": "2026-12-26T00:00:00Z",
+            "duration_ms": 5,
+            "usage": usage,
+            "cost": null,
+            "tools": [],
+            "messages": [],
+            "rounds": [{
+                "index": 0,
+                "turn_id": "turn",
+                "correlation_id": "request",
+                "provider": "local",
+                "model": "model-a",
+                "dispatch": 1,
+                "started_at": "2026-12-26T00:00:00Z",
+                "finished_at": "2026-12-26T00:00:00Z",
+                "duration_ms": 5,
+                "messages_carried": 0,
+                "messages_added": [{"role": "user", "content": "one"}],
+                "tools": [],
+                "tool_choice": null,
+                "text": "",
+                "tool_calls": [],
+                "stop_reason": null,
+                "usage": usage,
+                "cost": null,
+                "error": null,
+            }],
+            "tool_calls": [],
+        }))
+        .expect("a record");
+        let context = ContextFigures::of(&acton_ai::types::TurnId::new(), &record).map(Arc::new);
+        assert!(context.is_some());
+
+        let mut state = ChatState::new();
+        assert_eq!(state.view().context, None);
+        state.apply(Event::Sent {
+            context: context.clone(),
+        });
+        // The next question does not take it away.
+        submit(&mut state, "two", Instant::now());
+        assert_eq!(state.view().context, context);
+
+        // A turn that asked no model has none, and the older one is not
+        // shown as if it were its own.
+        state.apply(Event::Sent { context: None });
+        assert_eq!(state.view().context, None);
+        // It goes along to a session that takes the chat over.
+        assert_eq!(
+            ChatState::new().having_sent(context.clone()).view().context,
+            context
         );
     }
 

@@ -32,6 +32,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
 use super::command::{self, Over};
+use super::context::Recording;
 use super::noted::restored_rows;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
@@ -211,6 +212,9 @@ pub struct Start {
     /// The engine's books, where it keeps a count: each turn's task asks
     /// them what the answer cost and where the count stands.
     pub books: Option<Books>,
+    /// What writes down the requests of each turn. `None` for a session
+    /// that says nothing of what the model was sent.
+    pub recording: Option<Recording>,
     /// Where the setup's caps in tokens stand as the engine starts.
     pub caps: TokenCaps,
     /// What was spent as the engine starts, where the engine can say.
@@ -358,6 +362,8 @@ pub struct Session {
     places: Arc<BTreeMap<String, Sent>>,
     /// The engine's books, for the task of each turn.
     books: Option<Books>,
+    /// What writes down the requests of each turn.
+    recording: Option<Recording>,
     /// The engine's configuration keeper, asked what it holds when the
     /// session starts.
     keeper: Option<ActorHandle>,
@@ -397,6 +403,7 @@ impl Default for Session {
             saving: None,
             places: Arc::default(),
             books: None,
+            recording: None,
             keeper: None,
             proposals: None,
             guided: None,
@@ -459,8 +466,11 @@ pub fn configure(
         let queue = view.queue.clone();
         if interrupted { queue.held() } else { queue }
     };
+    // What the last turn sent is known to nobody else.
+    let context = feed.borrow().context.clone();
     session.model.state = rows
         .queueing(queue)
+        .having_sent(context)
         .answered_by(answers)
         .asking_each_time(Arc::clone(&start.each_time))
         .counting(caps)
@@ -468,6 +478,7 @@ pub fn configure(
         .ruled(changes)
         .listing(start.changes == Some(Changes::AsListed));
     session.model.books.clone_from(&start.books);
+    session.model.recording.clone_from(&start.recording);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
@@ -637,8 +648,10 @@ pub fn configure(
                 answer,
                 outcome,
                 counted,
+                context,
             } = ctx.message().clone();
             // Published with the end of the turn, in one view.
+            drop(actor.model.state.apply(Event::Sent { context }));
             if let Some(Counted { caps, spend }) = counted {
                 drop(actor.model.state.apply(Event::Counted { caps, spend }));
             }
@@ -999,6 +1012,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 by,
                 shown: actor.model.feed.subscribe(),
                 memory: actor.model.memory.clone(),
+                recording: actor.model.recording.clone(),
             };
             // Tracked, so stopping the session waits for the turn to let
             // go, and for what it left to be handed to the saved chats.

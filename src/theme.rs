@@ -346,6 +346,9 @@ pub mod size {
     pub const READING: Pixels = px(200.0);
     /// The width of the keys and names on the help page.
     pub const HELP_WITH: Pixels = px(210.0);
+    /// The most width a page of figures takes, so that a figure stays near
+    /// what it is the figure of.
+    pub const FIGURES: Pixels = px(640.0);
     /// The least of it that a low window leaves.
     pub const READING_LEAST: Pixels = px(72.0);
 }

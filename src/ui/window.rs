@@ -8,6 +8,7 @@ use std::time::Instant;
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::InstructionsView;
+use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
@@ -32,7 +33,7 @@ use super::remembered;
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, guidance, help, own_command, settings, sidebar, transcript};
+use super::{chrome, format, guidance, help, own_command, sent, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::caps::TokenCaps;
@@ -95,6 +96,8 @@ enum Front {
     Settings,
     /// What a person can do.
     Help,
+    /// What the model was sent.
+    Sent,
 }
 
 impl Front {
@@ -261,6 +264,10 @@ pub struct ChatWindow {
     front: Front,
     /// What has the keyboard while the help is open.
     help_focus: FocusHandle,
+    /// What has the keyboard while the page of figures is open.
+    sent_focus: FocusHandle,
+    /// What the last turn sent the model.
+    context: Option<Arc<ContextFigures>>,
     /// What has the keyboard while the settings are open, so that the
     /// window's shortcuts go on working with the message box away.
     settings_focus: FocusHandle,
@@ -570,6 +577,8 @@ impl ChatWindow {
             reveal: Reveal::default(),
             front: Front::Chat,
             help_focus: cx.focus_handle(),
+            sent_focus: cx.focus_handle(),
+            context: view.context,
             settings_focus,
             queued: None,
             pausing: false,
@@ -927,6 +936,12 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Help), window, cx);
     }
 
+    /// Opens the page that says what the model was sent, or goes back to
+    /// the chat.
+    pub(super) fn toggle_sent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Sent), window, cx);
+    }
+
     /// Puts `front` in the window. The chat goes on behind a page: an
     /// answer that is arriving keeps arriving.
     fn turn_to(&mut self, front: Front, window: &mut Window, cx: &mut Context<Self>) {
@@ -956,6 +971,7 @@ impl ChatWindow {
                 window.focus(&self.settings_focus, cx);
             }
             Front::Help => window.focus(&self.help_focus, cx),
+            Front::Sent => window.focus(&self.sent_focus, cx),
         }
         cx.notify();
     }
@@ -1434,6 +1450,7 @@ impl ChatWindow {
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
+        self.context.clone_from(&view.context);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
         if let Some(changes) = view.changes {
@@ -1890,6 +1907,17 @@ impl ChatWindow {
         )
     }
 
+    /// What the model was sent, in the place of the chat.
+    fn sent_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        sent::pane(
+            self.context.as_deref(),
+            self.behind().as_ref(),
+            &self.sent_focus,
+            palette,
+            cx,
+        )
+    }
+
     /// The settings, in the place of the chat.
     fn settings_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         let home = chrome::home();
@@ -2055,6 +2083,7 @@ impl ChatWindow {
             whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
             servers: self.tools.servers().into(),
+            sent: self.context.is_some(),
             window: cx.weak_entity(),
         };
         body.child(
@@ -2282,6 +2311,11 @@ impl Render for ChatWindow {
                             .min_w_0()
                             .h_full()
                             .child(self.help_pane(palette, cx)),
+                        Front::Sent => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.sent_pane(palette, cx)),
                         Front::Chat => v_flex()
                             .flex_1()
                             .min_w_0()
