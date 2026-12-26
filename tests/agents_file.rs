@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use acton_ai::agreements::{Answer, FileShown};
+use acton_ai::instructions::{InstructionFile, InstructionsView, Standing};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{Answer as Consented, ApprovalId, ChatView, Consent, Intent};
 use acton_ai_desktop::engine::{self, Background, Engine, Opened};
-use acton_ai_desktop::instructions::{self, File, InstructionsView, Off, Places, Standing, Wanted};
+use acton_ai_desktop::instructions::{self, Off, Places, Wanted};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round, tool_results};
 use serde_json::json;
@@ -114,7 +115,10 @@ impl Rig {
 
 impl Running {
     /// Waits until the files stand as `wanted` says.
-    async fn until(&mut self, wanted: impl Fn(&InstructionsView) -> bool) -> Fallible<Vec<File>> {
+    async fn until(
+        &mut self,
+        wanted: impl Fn(&InstructionsView) -> bool,
+    ) -> Fallible<Vec<InstructionFile>> {
         tokio::time::timeout(PATIENCE, async {
             loop {
                 let view = self.feed.latest();
@@ -130,7 +134,7 @@ impl Running {
     }
 
     /// The one file the person is asked about, once they are.
-    async fn asked(&mut self) -> Fallible<File> {
+    async fn asked(&mut self) -> Fallible<InstructionFile> {
         self.until(|view| view.asking().count() == 1).await?;
         let view = self.feed.latest();
         Ok(view
@@ -351,7 +355,8 @@ async fn an_engine_that_uses_none_says_why() -> Outcome {
             .await
             .map_err(named)?;
 
-        assert_eq!(chat.feed.latest(), InstructionsView::off(why));
+        assert_eq!(chat.feed.off(), Some(why));
+        assert!(chat.feed.latest().files.is_empty());
         chat.ask().await?;
         assert!(!rig.told()?.contains("French"), "{why:?}");
         chat.close().await?;
@@ -386,7 +391,7 @@ async fn no_file_tool_writes_the_persons_answers_and_all_around_them_stays_open(
             .await
             .map_err(named)?;
         // Answers no file tool can write are the person's, also here.
-        assert_eq!(chat.feed.latest().off, off);
+        assert_eq!(chat.feed.off(), off);
 
         chat.ask().await?;
 

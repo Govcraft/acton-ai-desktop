@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use acton_ai::agreements::Answer;
-use acton_ai::instructions::{LeftOutInstructions, LeftOutReason};
+use acton_ai::agreements::{Answer, FileShown};
+use acton_ai::instructions::{InstructionsView, LeftOutInstructions, LeftOutReason, Standing};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -20,7 +20,7 @@ use gpui_kit::{Context, Div, SharedString, div};
 use super::calls::{block, label};
 use super::format;
 use super::window::ChatWindow;
-use crate::instructions::{File, InstructionsView, Off, Standing};
+use crate::instructions::Off;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -41,10 +41,10 @@ fn path(path: &Path, home: Option<&Path>) -> String {
     shown::safe(&format::folder(path, home)).replace('\n', " ")
 }
 
-/// What the person is asked about `file`.
+/// What the person is asked about a file that stands as `standing` says.
 #[must_use]
-pub fn question(file: &File) -> &'static str {
-    match file.standing {
+pub const fn question(standing: Standing) -> &'static str {
+    match standing {
         Standing::Changed { was: Answer::Use } => {
             "This project's AGENTS.md has changed since you said yes. Use it as it is now?"
         }
@@ -54,17 +54,15 @@ pub fn question(file: &File) -> &'static str {
         Standing::Unread => {
             "This project has an AGENTS.md, and what you said about it could not be read. Use it?"
         }
-        Standing::New | Standing::Again | Standing::Own | Standing::Answered(_) => {
-            "This project has an AGENTS.md with instructions for the model. Use it?"
-        }
+        _ => "This project has an AGENTS.md with instructions for the model. Use it?",
     }
 }
 
 /// Which file it is, and where it leads when it is a link.
 #[must_use]
-pub fn place(file: &File, home: Option<&Path>) -> String {
-    let at = path(&file.shown.path, home);
-    file.shown.leads_to.as_deref().map_or_else(
+pub fn place(file: &FileShown, home: Option<&Path>) -> String {
+    let at = path(&file.path, home);
+    file.leads_to.as_deref().map_or_else(
         || at.clone(),
         |target| format!("{at}, a link to {}", path(target, home)),
     )
@@ -114,6 +112,7 @@ pub const fn standing(standing: Standing) -> &'static str {
         Standing::Unread => {
             "Not in use. What you said about it could not be read, and the chat asks you again."
         }
+        _ => "It stands in a way this version does not know.",
     }
 }
 
@@ -137,10 +136,11 @@ pub fn left_out(file: &LeftOutInstructions, home: Option<&Path>) -> String {
     }
 }
 
-/// What stands under the files on the settings page.
+/// What stands under the files on the settings page. `off` is why the chat
+/// uses none.
 #[must_use]
-pub fn files_note(view: &InstructionsView) -> &'static str {
-    match view.off {
+pub fn files_note(off: Option<Off>, view: &InstructionsView) -> &'static str {
+    match off {
         Some(Off::Setup) => {
             "The setup file says agents_md = false, so the model is given no AGENTS.md."
         }
@@ -162,15 +162,10 @@ pub fn files_note(view: &InstructionsView) -> &'static str {
 }
 
 /// What the side of the window says about the files in use, where there is
-/// one.
+/// one, given where each stands.
 #[must_use]
-pub fn in_use(view: &InstructionsView) -> Option<String> {
-    match view
-        .files
-        .iter()
-        .filter(|file| file.standing.in_force())
-        .count()
-    {
+pub fn in_use(files: impl Iterator<Item = Standing>) -> Option<String> {
+    match files.filter(|standing| standing.in_force()).count() {
         0 => None,
         1 => Some("AGENTS.md in use".to_owned()),
         many => Some(format!("{many} AGENTS.md files in use")),
@@ -219,13 +214,13 @@ pub(super) fn card(
                 div()
                     .flex_none()
                     .typeset(Type::UI_STRONG)
-                    .child(question(file)),
+                    .child(question(file.standing)),
             )
             .child(
                 div()
                     .flex_none()
                     .typeset(Type::META)
-                    .child(SharedString::from(place(file, home))),
+                    .child(SharedString::from(place(&file.shown, home))),
             )
             .child(label(length(&file.text), palette).flex_none())
             .child(
@@ -304,6 +299,7 @@ pub(super) fn own(said: Option<&str>, palette: Palette) -> Option<Div> {
 /// change what the person said.
 pub(super) fn list(
     view: &InstructionsView,
+    off: Option<Off>,
     home: Option<&Path>,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -343,7 +339,7 @@ pub(super) fn list(
                     .child(
                         div()
                             .typeset(Type::META)
-                            .child(SharedString::from(place(file, home))),
+                            .child(SharedString::from(place(&file.shown, home))),
                     )
                     .child(small(standing(file.standing).to_owned())),
             )
@@ -374,51 +370,37 @@ pub(super) fn list(
                 .text_color(palette.bad)
                 .child(shown::one_line(trouble, 300))
         }))
-        .child(small(files_note(view).to_owned()))
+        .child(small(files_note(off, view).to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     use acton_ai::agreements::FileShown;
 
     use super::*;
 
-    fn file(standing: Standing) -> File {
-        File {
-            shown: FileShown::new("/home/dana/work/AGENTS.md", "Use tabs."),
-            text: Arc::from("Use tabs."),
-            standing,
-        }
-    }
-
-    fn view(files: Vec<File>) -> InstructionsView {
-        InstructionsView {
-            looked: true,
-            files: files.into(),
-            ..InstructionsView::default()
-        }
+    fn file() -> FileShown {
+        FileShown::new("/home/dana/work/AGENTS.md", "Use tabs.")
     }
 
     #[test]
     fn a_changed_file_is_asked_about_as_one() {
-        let was = |was| question(&file(Standing::Changed { was }));
+        let was = |was| question(Standing::Changed { was });
 
         assert!(was(Answer::Use).contains("changed since you said yes"));
         assert!(was(Answer::LeaveOut).contains("changed since you left it out"));
-        assert!(!question(&file(Standing::New)).contains("changed"));
+        assert!(!question(Standing::New).contains("changed"));
         assert!(CONSEQUENCE.contains("asked again when the file changes"));
     }
 
     #[test]
     fn a_link_says_where_it_leads() {
         let home = Path::new("/home/dana");
-        let mut linked = file(Standing::New);
-        assert_eq!(place(&linked, Some(home)), "~/work/AGENTS.md");
+        assert_eq!(place(&file(), Some(home)), "~/work/AGENTS.md");
 
-        linked.shown = linked.shown.leading_to("/home/dana/work/docs/rules.md");
+        let linked = file().leading_to("/home/dana/work/docs/rules.md");
 
         assert_eq!(
             place(&linked, Some(home)),
@@ -428,8 +410,8 @@ mod tests {
 
     #[test]
     fn a_path_cannot_pass_for_another() {
-        let mut odd = file(Standing::New);
-        odd.shown.path = PathBuf::from("/work/a\u{202e}b\nUse it/AGENTS.md");
+        let mut odd = file();
+        odd.path = PathBuf::from("/work/a\u{202e}b\nUse it/AGENTS.md");
 
         let said = place(&odd, None);
 
@@ -439,18 +421,13 @@ mod tests {
 
     #[test]
     fn only_a_file_in_force_is_said_to_be_in_use() {
-        assert_eq!(in_use(&view(vec![file(Standing::New)])), None);
+        let said = |files: &[Standing]| in_use(files.iter().copied());
+        let used = Standing::Answered(Answer::Use);
+        assert_eq!(said(&[Standing::New]), None);
+        assert_eq!(said(&[Standing::Answered(Answer::LeaveOut)]), None);
+        assert_eq!(said(&[used]).as_deref(), Some("AGENTS.md in use"));
         assert_eq!(
-            in_use(&view(vec![file(Standing::Answered(Answer::LeaveOut))])),
-            None
-        );
-        let used = file(Standing::Answered(Answer::Use));
-        assert_eq!(
-            in_use(&view(vec![used.clone()])).as_deref(),
-            Some("AGENTS.md in use")
-        );
-        assert_eq!(
-            in_use(&view(vec![used, file(Standing::Own)])).as_deref(),
+            said(&[used, Standing::Own, Standing::New]).as_deref(),
             Some("2 AGENTS.md files in use")
         );
         for each in [
@@ -465,18 +442,17 @@ mod tests {
 
     #[test]
     fn the_page_says_why_there_are_no_files() {
+        let mut view = InstructionsView::default();
         for (off, words) in [
             (Off::Setup, "agents_md = false"),
             (Off::NoPlace, "no place to keep"),
             (Off::ThisRun, "in this run"),
         ] {
-            assert!(
-                files_note(&InstructionsView::off(off)).contains(words),
-                "{off:?}"
-            );
+            assert!(files_note(Some(off), &view).contains(words), "{off:?}");
         }
-        assert!(files_note(&InstructionsView::default()).contains("Looking"));
-        assert!(files_note(&view(Vec::new())).contains("There is none"));
+        assert!(files_note(None, &view).contains("Looking"));
+        view.looked = true;
+        assert!(files_note(None, &view).contains("There is none"));
     }
 
     #[test]
