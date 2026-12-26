@@ -72,6 +72,9 @@ pub enum Notice {
     NotListed(Arc<str>),
     /// A chat was not deleted, and why.
     NotDeleted(Arc<str>),
+    /// A chat was not deleted because a window has it open: this one, or
+    /// another one of the app on the same chats.
+    StillOpen,
 }
 
 /// Whether what the person says here outlives the window.
@@ -102,8 +105,11 @@ pub enum Event {
     Started,
     /// A turn of a chat ended, however it ended.
     TurnEnded(Turn),
-    /// The person wants a chat deleted, and has said so twice.
+    /// The person wants a chat deleted, and has said so twice. No window
+    /// has it open, and none can open it until [`Effect::LetGo`].
     DeleteAsked(ChatId),
+    /// The person wants a chat deleted that a window has open.
+    DeleteRefused,
     /// The window wants the list read again.
     Refresh,
     /// The person has read the notice.
@@ -138,6 +144,14 @@ pub enum Effect {
     },
     /// A chat gone, with everything in it.
     Delete(ChatId),
+    /// The deletion of this chat was answered, so windows may have the
+    /// chat again, if it is still there.
+    LetGo {
+        /// The chat.
+        chat: ChatId,
+        /// Whether it was deleted.
+        gone: bool,
+    },
 }
 
 /// A change the store has been asked for and has not answered.
@@ -222,6 +236,10 @@ impl LibraryState {
             }
             Event::TurnEnded(turn) => self.want(Wanted::Save(turn)),
             Event::DeleteAsked(chat) => self.want(Wanted::Delete(chat)),
+            Event::DeleteRefused => {
+                self.notice = Some(Notice::StillOpen);
+                Vec::new()
+            }
             Event::Refresh if self.started => vec![Effect::List],
             Event::Refresh => Vec::new(),
             Event::NoticeRead => {
@@ -307,9 +325,13 @@ impl LibraryState {
             (Some(Out::Saving(_)), Err(why)) => self.notice = Some(Notice::NotSaved(why)),
             (Some(Out::Deleting(chat)), Ok(())) => {
                 self.held.remove(&chat);
+                effects.push(Effect::LetGo { chat, gone: true });
                 effects.push(Effect::List);
             }
-            (Some(Out::Deleting(_)), Err(why)) => self.notice = Some(Notice::NotDeleted(why)),
+            (Some(Out::Deleting(chat)), Err(why)) => {
+                self.notice = Some(Notice::NotDeleted(why));
+                effects.push(Effect::LetGo { chat, gone: false });
+            }
             // Neither a turn nor a deletion is out, so this answers
             // nothing.
             (other, _) => {
@@ -441,9 +463,18 @@ mod tests {
         );
         assert_eq!(
             state.apply(Event::Done(Ok(()))),
-            vec![Effect::List, Effect::Delete(other)]
+            vec![Effect::List, Effect::Delete(other.clone())]
         );
-        assert_eq!(state.apply(Event::Done(Ok(()))), vec![Effect::List]);
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![
+                Effect::LetGo {
+                    chat: other,
+                    gone: true
+                },
+                Effect::List
+            ]
+        );
         // Nothing is out any more, so a late answer changes nothing.
         assert_eq!(state.apply(Event::Done(Ok(()))), vec![]);
         assert_eq!(
@@ -514,7 +545,16 @@ mod tests {
             state.apply(Event::DeleteAsked(chat.clone())),
             vec![Effect::Delete(chat.clone())]
         );
-        assert_eq!(state.apply(Event::Done(Ok(()))), vec![Effect::List]);
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            vec![
+                Effect::LetGo {
+                    chat: chat.clone(),
+                    gone: true
+                },
+                Effect::List
+            ]
+        );
         state.apply(Event::Listed(Ok(Vec::new())));
         assert!(state.view().chats.is_empty());
 
@@ -533,8 +573,22 @@ mod tests {
         state.apply(Event::DeleteAsked(chat.clone()));
 
         let why: Arc<str> = Arc::from("the file is read-only");
-        assert_eq!(state.apply(Event::Done(Err(Arc::clone(&why)))), vec![]);
+        // Windows may have it again: it is still there.
+        assert_eq!(
+            state.apply(Event::Done(Err(Arc::clone(&why)))),
+            vec![Effect::LetGo { chat, gone: false }]
+        );
         assert_eq!(state.view().notice, Some(Notice::NotDeleted(why)));
+        assert_eq!(state.view().chats.len(), 1);
+    }
+
+    #[test]
+    fn a_chat_that_a_window_has_open_is_not_deleted() {
+        let chat = ChatId::new();
+        let (mut state, _) = holding(&chat);
+
+        assert_eq!(state.apply(Event::DeleteRefused), vec![]);
+        assert_eq!(state.view().notice, Some(Notice::StillOpen));
         assert_eq!(state.view().chats.len(), 1);
     }
 

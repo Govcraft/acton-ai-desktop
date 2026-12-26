@@ -3,7 +3,8 @@
 //! The engine's own store keeps them, in a file of the app's. This module
 //! is the app's side of that: which sessions in the file are chats
 //! ([`id`]), where the file is ([`place`]), what is saved, listed and
-//! deleted when ([`state`]), and the actor that owns all of it.
+//! deleted when ([`state`]), which window may write to a chat ([`hold`]),
+//! and the actor that owns the list.
 //!
 //! The library lives as long as the app, beside whichever engine is
 //! running, like the sign-in: a chat outlives the engine that answered it.
@@ -15,7 +16,9 @@
 //! ```
 
 mod actor;
+pub mod hold;
 pub mod id;
+mod owner;
 pub mod place;
 pub mod state;
 mod store;
@@ -23,7 +26,7 @@ mod store;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{InitMemoryStore, LoadConversationHistory, MemoryStore};
+use acton_ai::memory::{CompactionRecord, InitMemoryStore, LoadConversationHistory, MemoryStore};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::ConversationId;
@@ -31,12 +34,14 @@ use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{oneshot, watch};
 use acton_reactive::prelude::*;
 
-pub use actor::{LibraryIntent, TurnEnded};
+pub use actor::LibraryIntent;
+pub use hold::Hold;
 pub use id::ChatId;
 pub use place::{Place, Unsaved};
 pub use state::{Keeps, LibraryView, Listed, Notice, Turn};
 
-use actor::{Library, Parts};
+use actor::{Library, Parts, TurnEnded};
+use hold::{Claim, Locks};
 
 /// The root the library runs under. It holds no state: it exists so that
 /// a library that fails is started again.
@@ -101,14 +106,70 @@ enum Whereabouts {
     Failed(Arc<str>),
 }
 
-/// An engine's way to the saved chats: it reports each turn that ends,
-/// and reads a saved chat to go on with.
+/// A chat this app has open, which makes it the only place the chat is
+/// written from. Every engine that goes on with the chat has a copy, and
+/// the chat is let go when the last copy is.
 #[derive(Clone, Debug)]
-pub struct Shelf(watch::Receiver<Whereabouts>);
+pub struct OpenChat {
+    id: ChatId,
+    shelf: Shelf,
+    /// Never read: it is the claim on the chat. `None` where the chat
+    /// could not be locked.
+    _hold: Option<Arc<Hold>>,
+}
+
+impl OpenChat {
+    /// Which chat.
+    #[must_use]
+    pub const fn id(&self) -> &ChatId {
+        &self.id
+    }
+
+    /// Tells the library that a turn of the chat ended, however it ended.
+    /// The library saves it.
+    ///
+    /// `prompt` is the instructions the chat runs under, for a chat the
+    /// store does not know yet. `answered` is empty for a turn that was
+    /// stopped or failed.
+    ///
+    /// A turn that ends while the library is starting waits for it. One
+    /// that ends when there is no library is not saved, and the library's
+    /// own notice has already said that nothing is.
+    pub async fn turn_ended(
+        &self,
+        prompt: Arc<str>,
+        asked: Vec<Message>,
+        compactions: Vec<CompactionRecord>,
+        answered: Vec<Message>,
+    ) {
+        let turn = Turn {
+            chat: self.id.clone(),
+            prompt,
+            asked,
+            compactions,
+            answered,
+        };
+        match self.shelf.found().await {
+            Ok((library, _)) => match library.current() {
+                Some(library) => library.send(TurnEnded(turn)).await,
+                None => tracing::warn!(chat = %turn.chat, "no library is running to save a turn"),
+            },
+            Err(why) => tracing::warn!(%why, chat = %turn.chat, "a turn was not saved"),
+        }
+    }
+}
+
+/// An engine's way to the saved chats: it takes a chat to write to, and
+/// reads a saved one to go on with.
+#[derive(Clone, Debug)]
+pub struct Shelf {
+    whereabouts: watch::Receiver<Whereabouts>,
+    locks: Locks,
+}
 
 impl Shelf {
     async fn found(&self) -> Result<(SupervisedChild, ActorHandle), String> {
-        let mut whereabouts = self.0.clone();
+        let mut whereabouts = self.whereabouts.clone();
         let found = whereabouts
             .wait_for(|found| !matches!(found, Whereabouts::Starting))
             .await
@@ -121,18 +182,23 @@ impl Shelf {
         }
     }
 
-    /// Tells the library that a turn ended. The library saves it.
-    ///
-    /// A turn that ends while the library is starting waits for it. One
-    /// that ends when there is no library is not saved, and the library's
-    /// own notice has already said that nothing is.
-    pub async fn turn_ended(&self, turn: Turn) {
-        match self.found().await {
-            Ok((library, _)) => match library.current() {
-                Some(library) => library.send(TurnEnded(turn)).await,
-                None => tracing::warn!(chat = %turn.chat, "no library is running to save a turn"),
-            },
-            Err(why) => tracing::warn!(%why, chat = %turn.chat, "a turn was not saved"),
+    /// A chat nobody has yet, open in this app. The store hears of it
+    /// when its first turn ends.
+    pub async fn new_chat(&self) -> OpenChat {
+        let id = ChatId::new();
+        let hold = match self.locks.claim(&id).await {
+            Claim::Held(hold) => Some(Arc::new(hold)),
+            // Nobody else knows the name of a chat that was just made.
+            Claim::Open => None,
+            Claim::Unprotected(why) => {
+                tracing::warn!(%why, chat = %id, "a chat could not be locked");
+                None
+            }
+        };
+        OpenChat {
+            id,
+            shelf: self.clone(),
+            _hold: hold,
         }
     }
 
@@ -211,12 +277,13 @@ pub fn begin(place: Place, workers: &tokio::runtime::Handle) -> (LibraryBridge, 
     });
     let (found, whereabouts) = watch::channel(Whereabouts::Starting);
     let intents = LibraryIntents(intents);
-    let closed = workers.spawn(run(place, keeps, publish, found, inlet));
+    let locks = Locks::of(&place);
+    let closed = workers.spawn(run(place, keeps, publish, found, (inlet, locks.clone())));
     (
         LibraryBridge {
             intents: intents.clone(),
             feed: LibraryFeed(feed),
-            shelf: Shelf(whereabouts),
+            shelf: Shelf { whereabouts, locks },
         },
         Closing { intents, closed },
     )
@@ -229,7 +296,7 @@ async fn run(
     keeps: Keeps,
     publish: watch::Sender<LibraryView>,
     found: watch::Sender<Whereabouts>,
-    inlet: mpsc::UnboundedReceiver<Inbound>,
+    inlet: Inlet,
 ) {
     let (host, mut runtime) = match ActorHost::launch().await {
         Ok(started) => started,
@@ -294,12 +361,15 @@ async fn open(place: &Place, runtime: &mut ActorRuntime) -> Result<ActorHandle, 
 
 type Started = (SupervisedChild, ActorHandle, oneshot::Receiver<()>);
 
+/// What the window sends, and where a chat it wants deleted is locked.
+type Inlet = (mpsc::UnboundedReceiver<Inbound>, Locks);
+
 async fn start(
     store: ActorHandle,
     keeps: Keeps,
     publish: &watch::Sender<LibraryView>,
     runtime: &mut ActorRuntime,
-    inlet: mpsc::UnboundedReceiver<Inbound>,
+    (inlet, locks): Inlet,
 ) -> Result<Started, String> {
     let parts = Parts {
         store: store.clone(),
@@ -329,7 +399,7 @@ async fn start(
     drop(
         standing
             .tracker()
-            .spawn(carry(inlet, library.clone(), carried)),
+            .spawn(carry(inlet, locks, library.clone(), carried)),
     );
     Ok((library, store, all_carried))
 }
@@ -338,15 +408,34 @@ async fn start(
 /// It follows the actor across a restart, because a handle names only one
 /// incarnation. It says so when the app is closing and all of it has been
 /// handed over.
+///
+/// A chat to delete is taken here first, so the library hears of a
+/// deletion only for a chat no window has open.
 async fn carry(
     mut inlet: mpsc::UnboundedReceiver<Inbound>,
+    locks: Locks,
     library: SupervisedChild,
     carried: oneshot::Sender<()>,
 ) {
     while let Some(Inbound::Intent(intent)) = inlet.recv().await {
-        match library.current() {
-            Some(library) => library.send(intent).await,
-            None => tracing::warn!("no library is running to take an intent"),
+        let Some(library) = library.current() else {
+            tracing::warn!("no library is running to take an intent");
+            continue;
+        };
+        match intent {
+            LibraryIntent::Refresh => library.send(actor::Refresh).await,
+            LibraryIntent::NoticeRead => library.send(actor::NoticeRead).await,
+            LibraryIntent::Delete(chat) => match locks.claim(&chat).await {
+                Claim::Held(hold) => {
+                    let hold = Some(Arc::new(hold));
+                    library.send(actor::Delete { chat, hold }).await;
+                }
+                Claim::Open => library.send(actor::DeleteRefused).await,
+                Claim::Unprotected(why) => {
+                    tracing::warn!(%why, %chat, "a chat is deleted without its lock");
+                    library.send(actor::Delete { chat, hold: None }).await;
+                }
+            },
         }
     }
     // Nobody waiting means the actors are already stopping.
