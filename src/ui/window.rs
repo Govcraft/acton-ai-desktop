@@ -29,7 +29,7 @@ use super::remembered;
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, guidance, own_command, settings, sidebar, transcript};
+use super::{chrome, format, guidance, help, own_command, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::caps::{Dollars, TokenCaps};
@@ -58,7 +58,9 @@ actions!(
     chat,
     [
         /// Stop the turn in flight.
-        StopTurn
+        StopTurn,
+        /// Open the page that says what a person can do, or close it.
+        ToggleHelp
     ]
 );
 
@@ -77,7 +79,29 @@ const KEY_CONTEXT: &str = "Chat";
 
 /// Registers the window's shortcuts. Call once, when the app starts.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT)),
+        KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),
+    ]);
+}
+
+/// What the window shows beside the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    /// The chat.
+    Chat,
+    /// The settings.
+    Settings,
+    /// What a person can do.
+    Help,
+}
+
+impl Front {
+    /// Where the way to `page` leads from here: there, or back to the chat
+    /// when it is open.
+    fn toggled(self, page: Self) -> Self {
+        if self == page { Self::Chat } else { page }
+    }
 }
 
 /// The person picked a folder for the model's tools to work in.
@@ -230,8 +254,10 @@ pub struct ChatWindow {
     /// Where the settings page is scrolled to. What opens on it is brought
     /// into view.
     reveal: Reveal,
-    /// Whether the settings are open in the place of the chat.
-    settings_open: bool,
+    /// What stands beside the sidebar: the chat, or a page in its place.
+    front: Front,
+    /// What has the keyboard while the help is open.
+    help_focus: FocusHandle,
     /// What has the keyboard while the settings are open, so that the
     /// window's shortcuts go on working with the message box away.
     settings_focus: FocusHandle,
@@ -537,7 +563,8 @@ impl ChatWindow {
             choosing: None,
             wording: None,
             reveal: Reveal::default(),
-            settings_open: false,
+            front: Front::Chat,
+            help_focus: cx.focus_handle(),
             settings_focus,
             queued: None,
             pausing: false,
@@ -617,9 +644,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.file_answers.send(FilesIntent::AskAgain { shown });
-        if self.settings_open {
-            self.toggle_settings(window, cx);
-        }
+        self.back_to_the_chat(window, cx);
     }
 
     /// The question about a project's `AGENTS.md`, while one waits for an
@@ -875,53 +900,76 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Goes back to the chat if the settings are open. Picking a chat in
-    /// the sidebar does: what the window says or asks about a chat stands
-    /// where the chat is.
-    pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
-            self.toggle_settings(window, cx);
-        }
+    /// Goes back to the chat if something else is in front. Picking a chat
+    /// in the sidebar does: what the window says or asks about a chat
+    /// stands where the chat is.
+    pub(super) fn back_to_the_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(Front::Chat, window, cx);
     }
 
     /// Opens the settings in the place of the chat, or goes back to the
-    /// chat. The chat goes on behind the settings: an answer that is
-    /// arriving keeps arriving.
+    /// chat.
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = !self.settings_open;
-        if self.settings_open {
-            self.reveal.rewind();
-            // A change that waits for a word is what the page is open for.
-            if let Some(asked) = self
-                .settings
-                .asked
-                .as_ref()
-                .filter(|_| self.wording.is_some())
-            {
-                self.reveal.show(&asked.key);
+        self.turn_to(self.front.toggled(Front::Settings), window, cx);
+    }
+
+    /// Opens the page that says what a person can do, or goes back to the
+    /// chat.
+    fn toggle_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Help), window, cx);
+    }
+
+    /// Puts `front` in the window. The chat goes on behind a page: an
+    /// answer that is arriving keeps arriving.
+    fn turn_to(&mut self, front: Front, window: &mut Window, cx: &mut Context<Self>) {
+        if self.front == front {
+            return;
+        }
+        if self.front == Front::Settings {
+            self.let_go_of_the_settings(cx);
+        }
+        self.front = front;
+        match front {
+            Front::Chat => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+            Front::Settings => {
+                self.reveal.rewind();
+                // A change that waits for a word is what the page is open
+                // for.
+                if let Some(asked) = self
+                    .settings
+                    .asked
+                    .as_ref()
+                    .filter(|_| self.wording.is_some())
+                {
+                    self.reveal.show(&asked.key);
+                }
+                window.focus(&self.settings_focus, cx);
             }
-            window.focus(&self.settings_focus, cx);
-        } else {
-            // A value that was typed and not sent is let go with the page,
-            // and a change that waits for the person's word is given back:
-            // nobody types a word for a change they no longer see.
-            self.editing = None;
-            self.choosing = None;
-            self.wording = None;
-            self.changes.send(SettingsIntent::Leave);
-            if let Some(facts) = &self.facts {
-                facts.update(cx, FactsPanel::leave);
-            }
-            self.composer
-                .update(cx, |composer, cx| composer.focus(window, cx));
+            Front::Help => window.focus(&self.help_focus, cx),
         }
         cx.notify();
+    }
+
+    /// Lets go of what was begun on the settings page. A value that was
+    /// typed and not sent goes with the page, and a change that waits for
+    /// the person's word is given back: nobody types a word for a change
+    /// they no longer see.
+    fn let_go_of_the_settings(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.choosing = None;
+        self.wording = None;
+        self.changes.send(SettingsIntent::Leave);
+        if let Some(facts) = &self.facts {
+            facts.update(cx, FactsPanel::leave);
+        }
     }
 
     /// Goes to what is picked under the message box: back to the chat,
     /// with the list of models and the effort levels open.
     pub(super) fn show_the_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_settings(window, cx);
+        self.back_to_the_chat(window, cx);
         self.listing = true;
         cx.notify();
     }
@@ -1048,7 +1096,7 @@ impl ChatWindow {
         if !held {
             // The keyboard goes back to where the person was: the field
             // for the value if it is still open, or the page.
-            if self.wording.take().is_some() && self.settings_open {
+            if self.wording.take().is_some() && self.front == Front::Settings {
                 match &self.editing {
                     Some(editing) => editing
                         .input
@@ -1067,7 +1115,7 @@ impl ChatWindow {
                 this.confirm_setting(cx);
             }
         });
-        if self.settings_open {
+        if self.front == Front::Settings {
             input.update(cx, |input, cx| input.focus(window, cx));
         }
         self.wording = Some(Wording {
@@ -1666,8 +1714,8 @@ impl ChatWindow {
 
     fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Escape leaves what is in front first.
-        if self.settings_open {
-            self.toggle_settings(window, cx);
+        if self.front != Front::Chat {
+            self.back_to_the_chat(window, cx);
         } else if self.is_working() {
             self.intents.send(Intent::Stop);
         } else {
@@ -1779,21 +1827,59 @@ impl ChatWindow {
                     .child(panel)
             }))
             .child(
-                h_flex().flex_none().child(
-                    Button::new("settings")
-                        .label("Settings")
-                        .tooltip(if self.settings_open {
-                            "Back to the chat"
-                        } else {
-                            "What the engine runs on, and what has changed since it started"
-                        })
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_settings(window, cx);
-                        })),
-                ),
+                h_flex()
+                    .flex_none()
+                    .gap(space::S2)
+                    .child(
+                        Button::new("settings")
+                            .label("Settings")
+                            .tooltip(if self.front == Front::Settings {
+                                "Back to the chat"
+                            } else {
+                                "What the engine runs on, and what has changed since it started"
+                            })
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_settings(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("help")
+                            .label("Help")
+                            .tooltip(if self.front == Front::Help {
+                                "Back to the chat"
+                            } else {
+                                "The keys, and what you can do here (F1)"
+                            })
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_help(window, cx);
+                            })),
+                    ),
             )
+    }
+
+    /// The chat behind a page, while a turn is in flight.
+    fn behind(&self) -> Option<settings::Behind> {
+        self.turns.last().and_then(|turn| {
+            Some(settings::Behind {
+                doing: turn.progress()?,
+                asks: turn.asks(),
+            })
+        })
+    }
+
+    /// What a person can do, in the place of the chat.
+    fn help_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        help::pane(
+            &help::sections(&self.tools, &self.memory),
+            self.behind().as_ref(),
+            &self.help_focus,
+            palette,
+            cx,
+        )
     }
 
     /// The settings, in the place of the chat.
@@ -1802,12 +1888,7 @@ impl ChatWindow {
         let shown = settings::Shown {
             view: &self.settings,
             focus: &self.settings_focus,
-            chat: self.turns.last().and_then(|turn| {
-                Some(settings::Behind {
-                    doing: turn.progress()?,
-                    asks: turn.asks(),
-                })
-            }),
+            chat: self.behind(),
             home: home.as_deref(),
             now: format::now(),
             answers: &self.answers,
@@ -2169,6 +2250,7 @@ impl Render for ChatWindow {
             .size_full()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.stop(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleHelp, window, cx| this.toggle_help(window, cx)))
             .bg(palette.bg)
             .text_color(palette.text)
             .typeset(Type::UI)
@@ -2179,14 +2261,18 @@ impl Render for ChatWindow {
                     .min_h_0()
                     .items_start()
                     .child(self.sidebar(palette, cx))
-                    .child(if self.settings_open {
-                        v_flex()
+                    .child(match self.front {
+                        Front::Settings => v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.settings_pane(palette, cx))
-                    } else {
-                        v_flex()
+                            .child(self.settings_pane(palette, cx)),
+                        Front::Help => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.help_pane(palette, cx)),
+                        Front::Chat => v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -2197,7 +2283,7 @@ impl Render for ChatWindow {
                             .children(self.file_question(palette, cx))
                             .children(self.leave_question(palette, cx))
                             .children(self.missed_note(palette, cx))
-                            .child(self.composer(palette, cx))
+                            .child(self.composer(palette, cx)),
                     }),
             )
     }

@@ -246,7 +246,7 @@ fn row(
                             // The row under the button hears the same
                             // click.
                             cx.stop_propagation();
-                            this.leave_settings(window, cx);
+                            this.back_to_the_chat(window, cx);
                             this.open_saved(&by_button, cx);
                         })),
                 )
@@ -280,7 +280,7 @@ fn row(
     row.cursor_pointer()
         .hover(|row| row.bg(palette.surf))
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.leave_settings(window, cx);
+            this.back_to_the_chat(window, cx);
             this.open_saved(&picked, cx);
         }))
 }
@@ -347,7 +347,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .small()
                 .disabled(shown.busy || fresh)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.leave_settings(window, cx);
+                    this.back_to_the_chat(window, cx);
                     this.new_chat(cx);
                 })),
         )

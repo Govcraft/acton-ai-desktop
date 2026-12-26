@@ -436,7 +436,7 @@ pub const WAITS: &str =
 
 /// The chat's question, above the pane wherever the pane is scrolled to.
 /// All of it leads back to the chat, where the question is answered.
-fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
+pub(super) fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
     h_flex()
         .id("settings-chat-waits")
         .flex_none()
@@ -452,7 +452,7 @@ fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElem
         .border_color(palette.warn)
         .cursor_pointer()
         .on_click(cx.listener(|this, _, window, cx| {
-            this.leave_settings(window, cx);
+            this.back_to_the_chat(window, cx);
         }))
         .child(
             v_flex()
@@ -474,7 +474,7 @@ fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElem
                     .outline()
                     .small()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.leave_settings(window, cx);
+                        this.back_to_the_chat(window, cx);
                     })),
             ),
         )
