@@ -367,6 +367,18 @@ impl Engine {
             providers: Arc::new(providers),
             carried,
         };
+        // What answers, and a chat that came over, are on the bridge
+        // before anybody can read it: the window is built from this, and
+        // the session publishes the same when it has started.
+        publish.send_replace(ChatView {
+            settled: start
+                .carried
+                .as_ref()
+                .map(|(rows, _)| Arc::clone(rows))
+                .unwrap_or_default(),
+            live: None,
+            answers: start.answers.clone(),
+        });
 
         let mut runtime = ai.runtime().clone();
         let workspace = runtime
