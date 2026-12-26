@@ -35,6 +35,7 @@ use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
+use crate::skills::{self, Skill};
 use crate::spent::{self, Keeper, Spent};
 use crate::trust::{
     self, Changes, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
@@ -44,9 +45,10 @@ use crate::trust::{
 const SYSTEM_PROMPT: &str = "You are a helpful assistant in a desktop app. Your answers are \
 shown as formatted Markdown: headings, lists, tables and code blocks.";
 
-/// What the model is told when it has tools.
-fn system_prompt(tools: &ToolSetup) -> String {
-    match tools {
+/// What the model is told when it has tools, and `of_skills` when it has
+/// skills as well.
+fn system_prompt(tools: &ToolSetup, of_skills: Option<&str>) -> String {
+    let told = match tools {
         ToolSetup::Off(_) => SYSTEM_PROMPT.to_owned(),
         ToolSetup::In { folder, .. } => format!(
             "{SYSTEM_PROMPT} You have tools that read and change files and run commands in the \
@@ -54,6 +56,10 @@ fn system_prompt(tools: &ToolSetup) -> String {
              each one that changes something before it runs.",
             folder.display()
         ),
+    };
+    match of_skills {
+        Some(skills) => format!("{told} {skills}"),
+        None => told,
     }
 }
 
@@ -136,6 +142,8 @@ pub struct Engine {
     safeguards: Safeguards,
     /// The MCP servers this engine is connected to.
     servers: Arc<[Server]>,
+    /// The skills this engine has read, where the setup says to look.
+    skills: Option<Arc<[Skill]>>,
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
@@ -461,14 +469,17 @@ fn configured(
             // file says.
             let config = setup::with_approval(config, *changes);
             let config = servers::started_in(config, folder);
+            let config = skills::looked_for_in(config, folder);
             trust::confine(builder, config, folder, *sandbox)
         }
         // The setup's rules for tools mean nothing to a model that has
         // none, and a sandbox nobody uses must not stop the app starting.
         // The servers are left out too: their tools are tools, and nobody
-        // is asked about a call here.
+        // is asked about a call here. So are the skills, which the model
+        // reads with tools and which are mostly about using them.
         ToolSetup::Off(_) => {
             config.mcp_servers.clear();
+            config.skills = None;
             config.sandbox = None;
             config.tool_policy = None;
             builder.apply_config(config)
@@ -594,6 +605,7 @@ impl Engine {
         };
 
         let servers = servers::connected(&ai, &named);
+        let skills = skills::read(&ai);
 
         // Where the count stands as the engine starts: where the engines
         // before it in this run left it. One that keeps its count in a
@@ -607,7 +619,7 @@ impl Engine {
             saved,
         } = carried.unwrap_or_default();
         let carried = (!messages.is_empty()).then_some((rows, messages.len()));
-        let prompt = system_prompt(&tools);
+        let prompt = system_prompt(&tools, skills::told(skills.as_deref().unwrap_or_default()));
         let saving = saved.clone().map(|chat| session::Saving {
             chat,
             prompt: Arc::from(prompt.as_str()),
@@ -791,6 +803,7 @@ impl Engine {
                 no_tools,
                 safeguards,
                 servers,
+                skills,
                 saved,
                 spent,
             },
@@ -820,6 +833,7 @@ impl Engine {
                 changes,
                 safeguards: self.safeguards.clone(),
                 servers: Arc::clone(&self.servers),
+                skills: self.skills.clone(),
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
             _ => Tools::Off(NoFolder::Unusable(

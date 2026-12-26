@@ -915,6 +915,25 @@ fn servers(tools: &Tools, palette: Palette) -> Div {
         .child(note(format::servers_note(tools), palette))
 }
 
+/// The setup's skills: what each is for and the file it was read from.
+fn skills(tools: &Tools, home: Option<&Path>, palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S4)
+        .child(label("SKILLS", palette))
+        .children(tools.skills().iter().map(|skill| {
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .typeset(Type::META)
+                        .child(SharedString::from(shown::name(&skill.name))),
+                )
+                .child(note(format::skill_purpose(skill), palette))
+                .child(note(format::folder(&skill.file, home), palette))
+        }))
+        .child(note(format::skills_note(tools), palette))
+}
+
 /// The changes made since the engine started, the newest first.
 fn record(shown: &Shown<'_>, palette: Palette) -> Div {
     let changes = shown.view.record.iter().rev();
@@ -969,6 +988,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 )
                 .child(held(shown, palette, cx))
                 .child(servers(shown.tools, palette))
+                .child(skills(shown.tools, shown.home, palette))
                 .child(record(shown, palette)),
         )
         .into_any_element()

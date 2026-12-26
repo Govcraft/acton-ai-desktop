@@ -257,6 +257,7 @@ mod tests {
             changes,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
+            skills: None,
         }
     }
 

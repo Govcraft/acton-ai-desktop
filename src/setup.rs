@@ -140,8 +140,8 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 
 /// Keeps what a chat needs from a setup: the providers, which one is the
 /// default, how a long history is cut to fit the model, the spend cap, the
-/// person's own rules for the tools, the MCP servers, and which service
-/// searches the web.
+/// person's own rules for the tools, the MCP servers, which service searches
+/// the web, and where the person keeps skills.
 ///
 /// The cap is kept because leaving it out would let someone spend past a
 /// limit they set and never know. The sandbox and the tool rules are kept
@@ -155,8 +155,7 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 ///
 /// Everything else is left out on purpose. The `acton-ai` command's own
 /// settings, `[cli]`, are the command's: what the window does about a
-/// change is the window's rule ([`Changes::in_setup`]). Skills wait for
-/// their own place in the window. Saved sessions, audit
+/// change is the window's rule ([`Changes::in_setup`]). Saved sessions, audit
 /// records and telemetry belong to the `acton-ai` command's own folders,
 /// which the app does not write to.
 #[must_use]
@@ -170,6 +169,7 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         tool_policy: config.tool_policy,
         mcp_servers: config.mcp_servers,
         web_search: config.web_search,
+        skills: config.skills,
         defaults: config
             .defaults
             .and_then(|defaults| defaults.max_tool_rounds)
@@ -202,7 +202,7 @@ pub fn with_approval(config: ActonAIConfig, changes: Changes) -> ActonAIConfig {
 }
 
 /// The tables and top keys of a setup file that [`chat_only`] keeps whole.
-const KEPT_WHOLE: [&str; 8] = [
+const KEPT_WHOLE: [&str; 9] = [
     "providers",
     "default_provider",
     "context",
@@ -211,6 +211,7 @@ const KEPT_WHOLE: [&str; 8] = [
     "tool_policy",
     "mcp_servers",
     "web_search",
+    "skills",
 ];
 
 /// Whether the engine is given what a setup file says for `key`, the key
@@ -684,6 +685,9 @@ command = "some-server"
 [web_search]
 provider = "searxng"
 base_url = "http://localhost:8888"
+
+[skills]
+paths = ["skills"]
 "#,
         )?;
 
