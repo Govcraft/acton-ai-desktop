@@ -59,7 +59,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds` under `[defaults]`. `agents_md` and `memory` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md` and `memory` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 ## In the command, and only a screen away here
 
@@ -68,7 +68,6 @@ The engine's library has what these need. They are to be built in this order.
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
 | A list of what the app can do | `/help` | A page or a panel for it |
-| How often a turn may repeat itself, and how long a tool may take | `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]` | The keys are left out |
 | Instructions of your own | `default_system_prompt` under `[cli]`, or `--system` | No place for them |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 
