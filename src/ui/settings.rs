@@ -26,8 +26,8 @@ use super::format;
 use super::window::ChatWindow;
 use crate::chat::state::Answers;
 use crate::settings::{
-    Asked, By, Change, Entry, Group, Keep, Kept, Listing, Offer, Picked, SettingsView, Standing,
-    Takes, Was, grouped, here, offer,
+    Asked, By, Change, Entry, Group, Keep, Kept, Listing, NOT_KNOWN, Offer, Picked, SettingsView,
+    Standing, Takes, Was, grouped, here, offer,
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -197,6 +197,7 @@ pub fn standing_line(asked: &Asked) -> String {
                 .map_or_else(|| kept.to_owned(), |note| format!("{kept} {note}"))
         }
         (Standing::Refused(why), _) => why.to_string(),
+        (Standing::Unknown, _) => NOT_KNOWN.to_owned(),
     }
 }
 
@@ -434,10 +435,11 @@ fn offered(
                     .gap(space::S2)
                     .child(control)
                     .children(asked.map(|asked| {
-                        let refused = matches!(asked.standing, Standing::Refused(_));
+                        let amiss =
+                            matches!(asked.standing, Standing::Refused(_) | Standing::Unknown);
                         div()
                             .typeset(Type::SMALL)
-                            .text_color(if refused { palette.warn } else { palette.mute })
+                            .text_color(if amiss { palette.warn } else { palette.mute })
                             .child(SharedString::from(standing_line(asked)))
                     })),
             )
@@ -724,6 +726,10 @@ mod tests {
                 }
             )),
             "Changed and saved. It counts from your next message. Written without a lock."
+        );
+        assert_eq!(
+            standing_line(&asked(Keep::Saved, Standing::Unknown)),
+            NOT_KNOWN
         );
         // A refusal is the reason as it was given, and nothing around it.
         assert_eq!(

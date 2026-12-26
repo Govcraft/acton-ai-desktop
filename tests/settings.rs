@@ -13,7 +13,7 @@ use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::chat::state::Answers;
 use acton_ai_desktop::engine::{self, Opened};
 use acton_ai_desktop::settings::{
-    By, Entry, Feed, Kept, Listing, SettingsView, Was, grouped, here,
+    By, Entry, Feed, Kept, Listing, SettingsView, TELLS_THE_DATE, Was, grouped, here,
 };
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::{Changes, Confinement, NoFolder, Safeguards, Tools};
@@ -359,6 +359,15 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
     assert_eq!(
         here(rounds, &Answers::default(), &opened.engine.tools()),
         None
+    );
+    // The app turns today's date on for every engine it starts. The list
+    // reads what the file would give, so the line has the app's sentence.
+    let date = setting(&view, "defaults.date_in_prompt").ok_or("no date line")?;
+    assert!(opened.engine.tells_the_date());
+    assert_eq!(&*date.shown, "off", "{date:?}");
+    assert_eq!(
+        here(date, &Answers::default(), &opened.engine.tools()).as_deref(),
+        Some(TELLS_THE_DATE)
     );
     for key in ["cli.approval", "cli.agents_md"] {
         let entry = setting(&view, key).ok_or_else(|| format!("{key} is not listed"))?;

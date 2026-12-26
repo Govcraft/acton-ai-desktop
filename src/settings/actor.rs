@@ -6,13 +6,17 @@
 //! message like any other. Each change the keeper makes reaches it through
 //! the engine's broker, whoever asked for the change.
 //!
-//! A change the person asks for on the page goes to the keeper the same
-//! way, in the person's name, and the keeper's answer comes back as a
-//! message. The actor changes nothing in what it shows by itself: the
-//! keeper announces the change it made, and lists the setting anew.
+//! A change the person asks for on the page goes to the keeper in the
+//! person's name. A task of the actor's own asks and waits, for no longer
+//! than it is given, and sends what came of it back as a message with the
+//! number the change was asked under. So no handler waits, an answer is
+//! never taken for another change's, and a keeper that says nothing does
+//! not leave the page waiting. The actor changes nothing in what it shows
+//! by itself: the keeper announces the change it made, and lists the
+//! setting anew.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::config::{
     Caller, ChangeSettings, ConfigChanged, KeepSetting, ListSettings, SettingChange, SettingEntry,
@@ -123,11 +127,29 @@ impl Feed {
     }
 }
 
+/// How long the keeper gets to answer a change. It answers in a moment,
+/// so this passes only when it has stopped or is being started again.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(5);
+
+/// What came of a change the keeper was asked for, from the task that
+/// asked.
+#[acton_message]
+struct Answered {
+    /// The number the change was asked under.
+    ask: u64,
+    /// What the keeper said, or that it said nothing in time.
+    outcome: Outcome,
+    /// A change the keeper holds for a typed word, to be given back.
+    withdraw: Option<WithdrawChange>,
+}
+
 /// What every incarnation of the actor is started with.
 #[derive(Clone, Debug)]
 pub struct Start {
     /// The engine's configuration keeper.
     pub keeper: ActorHandle,
+    /// How long the keeper gets to answer a change.
+    pub answer_within: Duration,
     /// The setup file the engine was started from and whose it is.
     pub source: Option<Candidate>,
     /// Where the window reads the settings from.
@@ -140,6 +162,7 @@ pub struct Settings {
     state: SettingsState,
     feed: watch::Sender<SettingsView>,
     keeper: Option<ActorHandle>,
+    answer_within: Duration,
 }
 
 impl Default for Settings {
@@ -148,6 +171,7 @@ impl Default for Settings {
             state: SettingsState::default(),
             feed: watch::Sender::new(SettingsView::default()),
             keeper: None,
+            answer_within: ANSWER_DEADLINE,
         }
     }
 }
@@ -161,6 +185,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
     settings.model.state = SettingsState::of(start.source.clone()).after(&start.feed.borrow());
     settings.model.feed = start.feed.clone();
     settings.model.keeper = Some(start.keeper.clone());
+    settings.model.answer_within = start.answer_within;
 
     settings
         .mutate_on::<Listed>(|actor, ctx| {
@@ -179,36 +204,16 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
                 Event::Wanted { key, written, keep },
             )))
         })
-        // The keeper's answer to a change. Nothing of it is logged. Of a
-        // change the keeper holds for a typed word only the ticket is
-        // read, to give the change back: the word and what it stands for
-        // are for the person's eyes, and this version has nowhere to show
-        // them.
-        .mutate_on::<SettingsOutcome>(|actor, ctx| {
-            let (outcome, withdrawn) = match ctx.message() {
-                SettingsOutcome::Changed { note, .. } => (
-                    Outcome::Changed {
-                        note: note.as_deref().map(Arc::from),
-                    },
-                    None,
-                ),
-                SettingsOutcome::Refused { why } => {
-                    (Outcome::Refused(Arc::from(why.as_str())), None)
-                }
-                SettingsOutcome::Held { ticket, .. } => (
-                    Outcome::Held,
-                    to_keeper(actor).map(|envelope| {
-                        Outbound::Withdraw(
-                            envelope,
-                            WithdrawChange {
-                                ticket: ticket.clone(),
-                            },
-                        )
-                    }),
-                ),
-                _ => (Outcome::Other, None),
-            };
-            let outbound = advance(actor, Event::Answered(outcome))
+        // What came of a change, from the task that asked the keeper.
+        .mutate_on::<Answered>(|actor, ctx| {
+            let Answered {
+                ask,
+                outcome,
+                withdraw,
+            } = ctx.message().clone();
+            let withdrawn =
+                withdraw.and_then(|withdraw| Some(Outbound::Withdraw(to_keeper(actor)?, withdraw)));
+            let outbound = advance(actor, Event::Answered { ask, outcome })
                 .into_iter()
                 .chain(withdrawn)
                 .collect();
@@ -249,8 +254,6 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
 enum Outbound {
     /// The question what it holds.
     Read(OutboundEnvelope),
-    /// A change the person asked for.
-    Change(OutboundEnvelope, ChangeSettings),
     /// A change the keeper holds for a typed word, given back.
     Withdraw(OutboundEnvelope, WithdrawChange),
 }
@@ -281,21 +284,75 @@ fn advance(actor: &mut ManagedActor<Started, Settings>, event: Event) -> Vec<Out
         .into_iter()
         .filter_map(|effect| {
             let envelope = to_keeper(actor)?;
-            Some(match effect {
-                Effect::Read => Outbound::Read(envelope),
-                Effect::Change { path, value, keep } => {
-                    Outbound::Change(envelope, change(&path, value, keep))
+            match effect {
+                Effect::Read => Some(Outbound::Read(envelope)),
+                Effect::Change {
+                    ask,
+                    path,
+                    value,
+                    keep,
+                } => {
+                    ask_for(actor, ask, change(&path, value, keep));
+                    None
                 }
-            })
+            }
         })
         .collect()
+}
+
+/// Starts the task that asks the keeper for `change` and tells this actor
+/// what came of it.
+///
+/// The task is the actor's own: the actor does not stop before it has
+/// ended, and it ends when the keeper has answered or its time is up.
+fn ask_for(actor: &ManagedActor<Started, Settings>, ask: u64, change: ChangeSettings) {
+    let Some(keeper) = actor.model.keeper.clone() else {
+        return;
+    };
+    let within = actor.model.answer_within;
+    let back = actor.handle().clone();
+    drop(actor.handle().tracker().spawn(async move {
+        let (outcome, withdraw) = match keeper.ask_with_timeout(change, within).await {
+            Ok(answer) => read(answer),
+            Err(error) => {
+                tracing::debug!(%error, "the keeper did not answer a change");
+                (Outcome::Unanswered, None)
+            }
+        };
+        back.send(Answered {
+            ask,
+            outcome,
+            withdraw,
+        })
+        .await;
+    }));
+}
+
+/// What the keeper said to a change, as far as the app takes it in.
+///
+/// Nothing of the answer is logged. Of a change the keeper holds for a
+/// typed word only the ticket is read, to give the change back: the word
+/// and what it stands for are for the person's eyes, and this version has
+/// nowhere to show them.
+#[must_use]
+pub fn read(answer: SettingsOutcome) -> (Outcome, Option<WithdrawChange>) {
+    match answer {
+        SettingsOutcome::Changed { note, .. } => (
+            Outcome::Changed {
+                note: note.as_deref().map(Arc::from),
+            },
+            None,
+        ),
+        SettingsOutcome::Refused { why } => (Outcome::Refused(Arc::from(why.as_str())), None),
+        SettingsOutcome::Held { ticket, .. } => (Outcome::Held, Some(WithdrawChange { ticket })),
+        _ => (Outcome::Other, None),
+    }
 }
 
 async fn deliver(outbound: Vec<Outbound>) {
     for outbound in outbound {
         match outbound {
             Outbound::Read(envelope) => envelope.send(ListSettings).await,
-            Outbound::Change(envelope, change) => envelope.send(change).await,
             Outbound::Withdraw(envelope, withdraw) => envelope.send(withdraw).await,
         }
     }
@@ -434,6 +491,28 @@ mod tests {
             takes(&SettingKind::Whole { least: 1, most: 9 }),
             Takes::Other
         );
+    }
+
+    #[test]
+    fn the_keepers_answer_to_a_change_is_read_for_what_the_page_says() {
+        let (made, given_back) = read(SettingsOutcome::Changed {
+            revision: 4,
+            note: Some("Written without a lock.".to_owned()),
+        });
+        assert_eq!(
+            made,
+            Outcome::Changed {
+                note: Some(Arc::from("Written without a lock."))
+            }
+        );
+        assert!(given_back.is_none());
+
+        // A refusal is the keeper's sentence, and nothing is given back.
+        let (refused, given_back) = read(SettingsOutcome::Refused {
+            why: "Not now.".to_owned(),
+        });
+        assert_eq!(refused, Outcome::Refused(Arc::from("Not now.")));
+        assert!(given_back.is_none());
     }
 
     #[test]

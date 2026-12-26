@@ -29,7 +29,6 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::models::{self, Capped, PlanCap, Running};
-use crate::rounds::{self, WhenQuiet};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
@@ -93,9 +92,6 @@ pub struct Engine {
     /// Where this run's count against the caps is kept between engines.
     /// It is told what this engine used when the engine stops.
     spent: Option<Keeper>,
-    /// Knows when no request of this engine is open, which is when its
-    /// count is whole. Started only where the count is handed on.
-    rounds: Option<ActorHandle>,
 }
 
 /// Which model the engine answers with.
@@ -586,11 +582,6 @@ impl Engine {
         });
 
         let mut runtime = ai.runtime().clone();
-        // Listening before the first request can be sent.
-        let rounds = match &spent {
-            Some(_) => Some(rounds::start(&mut runtime).await),
-            None => None,
-        };
         let workspace = runtime
             .new_supervisor_with_name::<Workspace>(
                 "workspace".to_string(),
@@ -621,6 +612,7 @@ impl Engine {
         let (settings, _) = watch::channel(SettingsView::default());
         let listing = settings::Start {
             keeper: ai.config_keeper().clone(),
+            answer_within: settings::ANSWER_DEADLINE,
             source,
             feed: settings.clone(),
         };
@@ -671,7 +663,6 @@ impl Engine {
                 safeguards,
                 saved,
                 spent,
-                rounds,
             },
             bridge,
         ))
@@ -753,60 +744,6 @@ impl Engine {
         self.saved.as_ref().map(OpenChat::id)
     }
 
-    /// Tells the keeper of this run's count what this engine used itself,
-    /// for the caps of the engine that starts next.
-    ///
-    /// Called once, when the session has stopped: no turn runs any more,
-    /// and no new request is sent. A request the person stopped is closed
-    /// by its provider a moment after the turn is, and the provider says
-    /// what it used as it closes it. So the count is read only when no
-    /// request is open, and then it has every request in it, once. The
-    /// engine itself is stopped after this.
-    async fn hand_on(&self) {
-        let Some(keeper) = &self.spent else {
-            return;
-        };
-        if tokio::time::timeout(SETTLE_DEADLINE, self.settled())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                ?SETTLE_DEADLINE,
-                "a request was still open, so what it used may not be counted on"
-            );
-        }
-        match caps::usage(&self.ai).await {
-            Some(usage) => keeper.used(spent::own(&usage)).await,
-            None => tracing::warn!("the engine did not say what it used, so it is not counted on"),
-        }
-    }
-
-    /// Ends when the last turn has been put away and no request is open.
-    async fn settled(&self) {
-        // A turn that was stopped is put away by the conversation first.
-        if let Err(error) = self.conversation.sync().await {
-            tracing::debug!(%error, "the conversation did not say that its last turn was put away");
-        }
-        let Some(rounds) = &self.rounds else {
-            return;
-        };
-        // Once the broker has answered, every start it was told of is in
-        // the mailbox of the actor that keeps the open requests, ahead of
-        // the question that follows.
-        if let Err(error) = self
-            .ai
-            .runtime()
-            .broker()
-            .ask_with_timeout(FlushBroadcasts, SETTLE_DEADLINE)
-            .await
-        {
-            tracing::debug!(%error, "the broker did not say that the requests were told of");
-        }
-        if let Err(error) = rounds.ask_with_timeout(WhenQuiet, SETTLE_DEADLINE).await {
-            tracing::debug!(%error, "the open requests were not waited for");
-        }
-    }
-
     /// The chat as it stands, for an engine that takes it over: the
     /// history the engine holds and the rows the session last published.
     ///
@@ -826,6 +763,12 @@ impl Engine {
     #[must_use]
     pub fn session(&self) -> SupervisedChild {
         self.session.clone()
+    }
+
+    /// Whether the model is told today's date with every question.
+    #[must_use]
+    pub fn tells_the_date(&self) -> bool {
+        self.ai.default_date_in_prompt()
     }
 
     /// Whether a spend cap is in force for every request this engine sends.
@@ -853,11 +796,42 @@ impl Engine {
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
         }
-        self.hand_on().await;
-        self.ai
-            .shutdown()
-            .await
-            .context("the engine did not stop cleanly")
+        let Some(keeper) = self.spent else {
+            return self
+                .ai
+                .shutdown()
+                .await
+                .context("the engine did not stop cleanly");
+        };
+        // The session has stopped: no turn runs any more, and no new
+        // request is sent. A request the person stopped is closed by its
+        // provider a moment after the turn is, and the provider says what
+        // it used as it closes it. The engine waits until none is open and
+        // reads its count then, so the count has every request in it, once.
+        //
+        // An engine that does not stop cleanly gives no count with its
+        // error. The count as it stands now is kept for that case: it may
+        // miss a request that is still closing, and is never more than was
+        // used.
+        let so_far = caps::usage(&self.ai).await;
+        let stopped = self.ai.shutdown_with_usage(SETTLE_DEADLINE).await;
+        let (usage, stopped) = match stopped {
+            Ok(last) => {
+                if !last.settled {
+                    tracing::warn!(
+                        ?SETTLE_DEADLINE,
+                        "a request was still open, so what it used may not be counted on"
+                    );
+                }
+                (last.usage, Ok(()))
+            }
+            Err(error) => (so_far, Err(error)),
+        };
+        match usage {
+            Some(usage) => keeper.used(spent::own(&usage)).await,
+            None => tracing::warn!("the engine did not say what it used, so it is not counted on"),
+        }
+        stopped.context("the engine did not stop cleanly")
     }
 }
 

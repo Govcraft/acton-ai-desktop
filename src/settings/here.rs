@@ -37,6 +37,9 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
             Tools::Off(_) => NO_TOOLS_RUN.to_owned(),
             Tools::On { confinement, .. } => format!("In this chat: {}.", confinement.meaning()),
         }),
+        // The app starts every engine with the date on, over the file. The
+        // engine's list reads the file, so it may say otherwise.
+        "defaults.date_in_prompt" => (*entry.shown != *"on").then(|| TELLS_THE_DATE.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
         _ => {
             let effort = answers.effort?;
@@ -129,6 +132,10 @@ const fn asks(tools: &Tools) -> &'static str {
 
 const NO_TOOLS_RUN: &str = "The model has no tools in this chat, so nothing runs.";
 
+/// The app's own way with today's date, where the list says otherwise.
+pub const TELLS_THE_DATE: &str =
+    "This window always tells the model today's date, whatever this says.";
+
 const OF_THE_COMMAND: &str = "A setting of the acton-ai command. This window does not use it.";
 
 #[cfg(test)]
@@ -177,6 +184,29 @@ mod tests {
 
     fn no_tools() -> Tools {
         Tools::Off(NoFolder::Home)
+    }
+
+    #[test]
+    fn the_date_line_says_what_the_window_does_where_the_list_reads_off() {
+        let answers = Answers::default();
+        assert_eq!(
+            here(
+                &entry("defaults.date_in_prompt", "off"),
+                &answers,
+                &no_tools()
+            )
+            .as_deref(),
+            Some(TELLS_THE_DATE)
+        );
+        // A list that agrees with the window needs no sentence.
+        assert_eq!(
+            here(
+                &entry("defaults.date_in_prompt", "on"),
+                &answers,
+                &no_tools()
+            ),
+            None
+        );
     }
 
     /// A provider's setting as the engine lists it, with its key in parts.
