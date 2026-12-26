@@ -34,6 +34,7 @@ use acton_ai::safe_defaults::SafeDefaults;
 use acton_ai::tools::sandbox::HardeningMode;
 
 use crate::servers::Server;
+use crate::skills::Skill;
 
 /// What happens to a call that can change something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,6 +489,9 @@ pub enum Tools {
         safeguards: Safeguards,
         /// The MCP servers that offer the model tools of their own.
         servers: Arc<[Server]>,
+        /// The skills the model can read. `None` when the setup names no
+        /// place to look for any.
+        skills: Option<Arc<[Skill]>>,
     },
 }
 
@@ -536,6 +540,18 @@ impl Tools {
         match self {
             Self::On { servers, .. } => servers,
             Self::Off(_) => &[],
+        }
+    }
+
+    /// The skills the model can read.
+    #[must_use]
+    pub fn skills(&self) -> &[Skill] {
+        match self {
+            Self::On {
+                skills: Some(skills),
+                ..
+            } => skills,
+            Self::On { .. } | Self::Off(_) => &[],
         }
     }
 
@@ -614,6 +630,7 @@ mod tests {
             changes: Changes::Ask,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
+            skills: None,
         };
         tools.rule(Changes::Refuse);
         assert!(
@@ -893,6 +910,7 @@ mod tests {
                 notices: Arc::default(),
             },
             servers: Arc::default(),
+            skills: None,
         };
 
         assert_eq!(

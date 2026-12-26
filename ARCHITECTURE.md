@@ -159,6 +159,8 @@ sequenceDiagram
 
 Which web pages a turn drew on is worked out once, from its calls, when the turn ends (`sources`). The reading of the calls is the engine's (`acton_ai::tools::sources`). The list is part of the answer's row and of the note saved with the turn, because a saved chat keeps only the start of a long page and the rest is what says how far it was read. A turn saved before there was a list gets one from its calls, if all of them were kept whole, and none otherwise.
 
+**Skills are the engine's too.** The engine reads the files a setup names as it starts, and gives the model a tool that lists them and one that returns the text of a skill. The app does three things around that. `skills::looked_for_in` puts the tools' folder in front of a path written without one, because the command looks in the folder it was started in. `skills::read` lists what the engine read, `Tools::On` carries the list to the front end, and "names no place" stays apart from "nothing found there". And the model is told in a sentence when to look (`skills::told`), only where there are skills. `engine::configured` takes the section out where the model has no tools.
+
 Whether a call is asked about is the engine's own rule (`needs_approval`), which asks for every tool of a server. `tests/mcp_servers.rs` checks it with a small server that notes each call it gets in a file.
 
 **Whose setup counts.** Only a file in the person's own configuration folder is read: the app's, then the `acton-ai` command's. The command also reads `acton-ai.toml` in the folder it is started in, and the app does not. Such a file comes with the folder, and a setup can name the server the conversation is sent to, switch the sandbox off and list tools that run unasked. A cloned repository could otherwise have a command run on the first message with no click. `setup::candidates` marks that file `Origin::Folder`, `setup::first_existing` passes it over, and the window names it as left unread: in the row under the input box, or on the "no model is set up" screen with how to adopt it.
@@ -504,7 +506,7 @@ Two ways around it, and the saved chats use both. `TaskTracker::spawn_on(task, h
 
 ## Where the model comes from
 
-`setup` finds the model before anything starts. It looks for the app's own file first and then for the `acton-ai` command's file in the person's configuration folder, and it only reads them. It does not read the `acton-ai.toml` that the command reads from the folder it is started in ("Whose setup counts" above says why). From the file it keeps the providers, the default provider, the rules for cutting a long history, the spend cap, the sandbox, the rules for the tools, the MCP servers and the web search, and reads how the file wants changes approved. It drops every other section: skills wait for their own place in the window, and saved sessions, audit records and telemetry belong to the command's own folders.
+`setup` finds the model before anything starts. It looks for the app's own file first and then for the `acton-ai` command's file in the person's configuration folder, and it only reads them. It does not read the `acton-ai.toml` that the command reads from the folder it is started in ("Whose setup counts" above says why). From the file it keeps the providers, the default provider, the rules for cutting a long history, the spend cap, the sandbox, the rules for the tools, the MCP servers, the web search and the skills, and reads how the file wants changes approved. It drops every other section: saved sessions, audit records and telemetry belong to the command's own folders.
 
 A spend cap is never dropped, in dollars or in tokens, and neither is a tool the person denied in writing or a sandbox they made stricter. One case cannot be honoured: a cap in the command's file that keeps its spending in a ledger, because the app would have to write to the command's ledger. That setup is refused with the reason, and a file of the app's own starts the app.
 
@@ -525,7 +527,7 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 ## What this slice leaves out
 
 - The app's own files are the ChatGPT sign-in, which the engine writes, the choice of model, and the chats with their lock files. The model's tools write only what the person allowed, in the folder shown.
-- The built-in tools and those of MCP servers only. Skills and sub-agents are not offered to the model yet. A server's prompts, resources and events have no place in the window.
+- The built-in tools, those of MCP servers and the two for skills only. Sub-agents are not offered to the model yet. A server's prompts, resources and events have no place in the window.
 - A session that is started again after a failure shows its text but not its tool calls or receipts: it rebuilds from the engine's history and draws only what was said. A saved chat that is opened again shows them, from its notes.
 - A reopened chat is asked about by where its latest question was answered. There is no list yet of every place a chat has been sent.
 - Recorded runs, test cases and running a turn again are not drawn yet.

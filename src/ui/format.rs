@@ -19,6 +19,7 @@ use crate::models::{
     Blocked, Capped, Line, Missed, Offer, Origin, Place, PlanCap, PlanNote, Running,
 };
 use crate::servers::{Server, Whereabouts};
+use crate::skills::Skill;
 use crate::sources::Sources;
 use crate::trust::{Changes, Tools, shown};
 
@@ -435,6 +436,50 @@ pub fn servers_note(tools: &Tools) -> &'static str {
             "They were started with this chat. The tools the setup file lists run without a \
              question, and every other call is refused. The sandbox does not hold a server."
         }
+    }
+}
+
+/// The most of a skill's own description that is shown.
+const SKILL_MAX: usize = 300;
+
+/// What a skill is for, in the words of its file, on one line.
+#[must_use]
+pub fn skill_purpose(skill: &Skill) -> String {
+    shown::one_line(&skill.description, SKILL_MAX)
+}
+
+/// What stands under the skills on the settings page.
+#[must_use]
+pub fn skills_note(tools: &Tools) -> &'static str {
+    match tools {
+        Tools::Off(_) => {
+            "The model has no tools in this chat, so it is given no skill of the setup file."
+        }
+        Tools::On { skills: None, .. } => {
+            "The setup file names no place for skills. A [skills] section with paths = [...] \
+             adds one, and the app reads it with the next chat."
+        }
+        Tools::On {
+            skills: Some(skills),
+            ..
+        } if skills.is_empty() => {
+            "No skill was found where the setup file says to look. A skill is a file ending in \
+             .md that starts with a name and a description."
+        }
+        Tools::On { changes, .. } => match changes {
+            Changes::Ask => {
+                "They were read when this chat was opened. The model reads one without a \
+                 question. What it then does is asked about like anything else."
+            }
+            Changes::Refuse => {
+                "They were read when this chat was opened. The model can read one, and calls \
+                 that change something are still refused."
+            }
+            Changes::AsListed => {
+                "They were read when this chat was opened. The model can read one only if the \
+                 setup file's list of tools has list_skills and activate_skill."
+            }
+        },
     }
 }
 
@@ -1540,6 +1585,7 @@ mod tests {
             changes,
             safeguards: Safeguards::default(),
             servers,
+            skills: None,
         };
         let one = || {
             Arc::from([server(
@@ -1555,6 +1601,47 @@ mod tests {
         assert!(servers_note(&tools(Changes::AsListed, one())).contains("without a question"));
     }
 
+    fn skill(description: &str) -> Skill {
+        Skill {
+            name: Arc::from("release-notes"),
+            description: Arc::from(description),
+            file: Arc::from(Path::new("/home/dana/skills/release-notes.md")),
+        }
+    }
+
+    #[test]
+    fn a_skills_purpose_is_one_safe_line() {
+        assert_eq!(
+            skill_purpose(&skill("Write release\nnotes.")),
+            shown::one_line("Write release\nnotes.", SKILL_MAX)
+        );
+        assert!(!skill_purpose(&skill("Write release\nnotes.")).contains('\n'));
+        let long = skill_purpose(&skill(&"word ".repeat(200)));
+        assert!(long.chars().count() <= SKILL_MAX, "{long}");
+    }
+
+    #[test]
+    fn the_page_says_what_became_of_the_skills() {
+        use crate::trust::{Confinement, NoFolder, Safeguards};
+
+        let tools = |changes, skills: Option<Arc<[Skill]>>| Tools::On {
+            folder: PathBuf::from("/home/dana"),
+            confinement: Confinement::Kernel,
+            changes,
+            safeguards: Safeguards::default(),
+            servers: Arc::default(),
+            skills,
+        };
+        let one = || Some(Arc::from([skill("Write release notes.")]));
+
+        assert!(skills_note(&Tools::Off(NoFolder::Home)).contains("no tools"));
+        assert!(skills_note(&tools(Changes::Ask, None)).contains("names no place"));
+        assert!(skills_note(&tools(Changes::Ask, Some(Arc::default()))).contains("No skill"));
+        assert!(skills_note(&tools(Changes::Ask, one())).contains("without a question"));
+        assert!(skills_note(&tools(Changes::Refuse, one())).contains("still refused"));
+        assert!(skills_note(&tools(Changes::AsListed, one())).contains("activate_skill"));
+    }
+
     #[test]
     fn what_keeps_a_command_from_a_sign_in_is_said_in_the_engines_words() {
         use crate::trust::{Changes, Confinement, NoFolder, Safeguards};
@@ -1568,6 +1655,7 @@ mod tests {
                 notices: notices.iter().map(|notice| Arc::from(*notice)).collect(),
             },
             servers: Arc::default(),
+            skills: None,
         };
 
         // Nothing to say in a folder with no sign-in in it.
@@ -1608,6 +1696,7 @@ mod tests {
             changes: crate::trust::Changes::Ask,
             safeguards: crate::trust::Safeguards::default(),
             servers: Arc::default(),
+            skills: None,
         };
         let home = Path::new("/home/dana");
         let here = tools("/home/dana/code/acton-ai");

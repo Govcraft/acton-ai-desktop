@@ -143,7 +143,7 @@ A cap is not added or taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers have a section of the app's own: see "MCP servers" below.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and how many times a turn may call tools (`max_tool_rounds` under `[defaults]`). The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers and the skills have sections of the app's own: see "MCP servers" and "Skills" below.
 
 ### Sign in with ChatGPT
 
@@ -271,6 +271,35 @@ The app starts the servers with each chat and stops them with it, as the `acton-
 - You are asked before a call to a server, whatever the tool says it does. "Always allow this tool" is for that one tool until the app closes. `approval = "deny"` refuses the calls, and an `allow` list decides about them by name, such as `mcp__notes__add_note`.
 - Where the model has no tools, no server is started.
 - A server that does not start keeps the model from starting, and the window says which one it was and why.
+
+#### Skills
+
+A skill is a file of instructions for one kind of work, such as how you write release notes. The model sees the names and what each is for, and reads one when your request calls for it. A `[skills]` section says where yours are, as it does for the `acton-ai` command:
+
+```toml
+[skills]
+paths = ["/home/you/skills", "docs/skills"]
+```
+
+Each path is one file or a folder of them. A path with nothing in front, like the second, is looked for in the folder the tools work in, so a chat about another folder reads that folder's skills. Write `~` out in full. A skill is a file ending in `.md` that starts with a name and a description:
+
+```markdown
+---
+name: release-notes
+description: Write the release notes for a version of a program.
+---
+
+Start with what changed for the reader.
+```
+
+A folder with a `SKILL.md` is one skill, and the other files in it are not read as skills.
+
+- **Settings** lists the skills that were read, what each is for and its file. A skill added or changed is read by the next chat you open.
+- Reading a skill changes nothing, so it runs without a question. What the model then does is asked about like anything else.
+- The model follows what a skill says, so name only places whose files you trust.
+- Where a `[tool_policy]` lists the tools that may run, the list needs `list_skills` and `activate_skill` too.
+- Where the model has no tools, it is given no skills.
+- A path that is not there keeps the model from starting, and the window says which one. A file that is not a skill is passed over.
 
 With the scripted model you can try the built-in tools without a model of your own: ask it to `list`, `write notes.txt` or `run ls`.
 
