@@ -35,11 +35,12 @@ use super::noted::restored_row;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
-use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
+use super::turn::{self, Asked, Ended, Ends, LookedAt, TurnFinished, TurnToken};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Counted, Dollars, TokenCaps};
 use crate::library::note::{AnsweredBy, Sent};
+use crate::memory::{InQuestion, Remembering};
 use crate::own_command::Line;
 use crate::trust::{self, Changes};
 
@@ -227,6 +228,8 @@ pub struct Start {
     /// The way to the files that steer the model. `None` for an engine
     /// that uses none.
     pub guided: Option<Guided>,
+    /// The project's memory. `None` for a chat that has none.
+    pub memory: Option<Remembering>,
     /// The engine's shell, which runs the person's own commands in the
     /// chat's folder. `None` where there is no way to run one.
     pub shell: Option<ActorHandle>,
@@ -241,6 +244,8 @@ pub struct Start {
 pub(crate) struct MayRun {
     /// The call.
     pub(crate) invocation: ToolInvocation,
+    /// The remembered fact it would correct or forget.
+    pub(crate) about: Option<Arc<InQuestion>>,
 }
 
 impl Request for MayRun {
@@ -361,6 +366,8 @@ pub struct Session {
     /// The way to the files that steer the model, for the task of each
     /// turn.
     guided: Option<Guided>,
+    /// The project's memory, for the task of each turn.
+    memory: Option<Remembering>,
     /// The engine's shell.
     shell: Option<ActorHandle>,
     /// How many tokens each provider's model has room for in messages.
@@ -393,6 +400,7 @@ impl Default for Session {
             keeper: None,
             proposals: None,
             guided: None,
+            memory: None,
             shell: None,
             rooms: Arc::default(),
             command: None,
@@ -457,7 +465,8 @@ pub fn configure(
         .asking_each_time(Arc::clone(&start.each_time))
         .counting(caps)
         .spending(spend)
-        .ruled(changes);
+        .ruled(changes)
+        .listing(start.changes == Some(Changes::AsListed));
     session.model.books.clone_from(&start.books);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
@@ -467,6 +476,7 @@ pub fn configure(
     session.model.keeper.clone_from(&start.keeper);
     session.model.proposals.clone_from(&start.proposals);
     session.model.guided.clone_from(&start.guided);
+    session.model.memory.clone_from(&start.memory);
     session.model.shell.clone_from(&start.shell);
     session.model.rooms = Arc::clone(&start.rooms);
 
@@ -588,6 +598,7 @@ pub fn configure(
                 tool_call_id,
                 ..
             } = ctx.message().invocation.clone();
+            let fact = ctx.message().about.clone();
             // The question gets a name of its own, and the engine's reply
             // address waits under that name for the person's answer.
             let approval = ApprovalId::new();
@@ -603,6 +614,7 @@ pub fn configure(
                     call: Arc::from(tool_call_id),
                     tool: Arc::from(tool_name),
                     arguments: Arc::new(arguments),
+                    fact,
                     at,
                 },
             )))
@@ -729,6 +741,10 @@ pub fn configure(
         .mutate_on_sync::<TurnToken>(|actor, ctx| {
             let TurnToken { answer, text } = ctx.message().clone();
             note(actor, Event::Token { answer, text });
+        })
+        .mutate_on_sync::<LookedAt>(|actor, ctx| {
+            let LookedAt { answer, checked } = ctx.message().clone();
+            note(actor, Event::Remembered { answer, checked });
         })
         .mutate_on_sync::<Tick>(|actor, _| {
             let at = now(actor);
@@ -946,6 +962,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             let reply = actor.model.waiting.remove(&approval)?;
             let decision = match ruling {
                 Ruling::Approve => ApprovalDecision::Approve,
+                Ruling::AsListed => ApprovalDecision::AsListed,
                 Ruling::Refuse(why) => trust::refuse(&tool, why),
             };
             return Some(Handed::Decision((reply, decision)));
@@ -981,6 +998,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 stop: stopped,
                 by,
                 shown: actor.model.feed.subscribe(),
+                memory: actor.model.memory.clone(),
             };
             // Tracked, so stopping the session waits for the turn to let
             // go, and for what it left to be handed to the saved chats.

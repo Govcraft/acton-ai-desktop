@@ -184,6 +184,7 @@ fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
             arguments: given,
             output: returned,
         },
+        fact: None,
     }
 }
 
@@ -329,6 +330,7 @@ mod tests {
             consent,
             progress,
             shortened: Shortened::default(),
+            fact: None,
         }
     }
 

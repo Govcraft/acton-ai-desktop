@@ -15,6 +15,8 @@ use acton_ai::config::ActonAIConfig;
 use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
 use acton_ai::conversation::Conversation;
 use acton_ai::launch::LaunchEvent;
+use acton_ai::memory::MemoryTools;
+use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
@@ -33,6 +35,7 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row};
 use crate::instructions::{self, InstructionsView, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
+use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
@@ -119,13 +122,14 @@ struct Steering {
 
 /// Starts what finds the `AGENTS.md` files of a chat whose tools work in
 /// `folder`, and has the person asked about them. `base` is what the model
-/// is told before any of them.
+/// is told before any of them, and what `memory` told it stands after them.
 async fn steer(
     runtime: &mut ActorRuntime,
     workspace: &SupervisorHandle,
     wanted: Wanted,
     folder: Option<PathBuf>,
     base: Arc<str>,
+    memory: Option<Remembering>,
 ) -> anyhow::Result<Steering> {
     let (answered, inlet) = instructions::actor::intents();
     let places = match wanted {
@@ -164,10 +168,47 @@ async fn steer(
             .spawn(instructions::actor::carry(inlet, by.clone())),
     );
     Ok(Steering {
-        guided: Some(session::Guided { by, base }),
+        guided: Some(session::Guided { by, base, memory }),
         files,
         answered,
     })
+}
+
+/// Opens what is remembered about the project the tools of a chat work in,
+/// or says why the chat goes without. A chat never fails to open for want
+/// of its memory.
+async fn remember(
+    runtime: &mut ActorRuntime,
+    ai: &ActonAI,
+    wanted: memory::Wanted,
+    folder: Option<&Path>,
+    saved: Option<&OpenChat>,
+) -> Result<Remembering, memory::Off> {
+    let facts = match wanted {
+        memory::Wanted::On(facts) => facts,
+        memory::Wanted::Barred(_) => return Err(memory::Off::Setup),
+        memory::Wanted::Off(why) => return Err(why),
+    };
+    let folder = folder.ok_or(memory::Off::NoFolder)?;
+    let window = ai.context_window_for(ai.default_provider_name());
+    let tokens = window.as_ref().map(|window| window.config().max_tokens);
+    if let Some(tokens) = tokens.filter(|_| !window_holds_memory(tokens)) {
+        return Err(memory::Off::SmallWindow(tokens));
+    }
+    let chat = ForChat {
+        session: saved.map(|chat| chat.id().to_string()),
+        sessions: match saved {
+            Some(chat) => chat.store().await,
+            None => None,
+        },
+        window,
+    };
+    memory::open(runtime, &facts, ai.time_source().clone(), folder, chat)
+        .await
+        .map_err(|why| {
+            tracing::warn!(%why, "the chat goes on without project memory");
+            memory::Off::Unopened(Arc::from(why))
+        })
 }
 
 /// The root of the app's own actors. It starts each conversation's session
@@ -214,6 +255,8 @@ pub struct Engine {
     servers: Arc<[Server]>,
     /// The skills this engine has read, where the setup says to look.
     skills: Option<Arc<[Skill]>>,
+    /// What is remembered about the project, or why this chat has none.
+    memory: Result<Remembering, memory::Off>,
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
@@ -392,6 +435,8 @@ pub struct Launch {
     /// Whether the model is given `AGENTS.md` files, and where the
     /// person's answers about them are kept.
     pub instructions: Wanted,
+    /// Whether the chat has project memory, and which facts it uses.
+    pub memory: memory::Wanted,
 }
 
 impl Launch {
@@ -408,6 +453,7 @@ impl Launch {
             source: None,
             spent: None,
             instructions: Wanted::Off(instructions::Off::ThisRun),
+            memory: memory::Wanted::Off(memory::Off::ThisRun),
         }
     }
 }
@@ -582,15 +628,15 @@ fn with_gate(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Opt
     };
     // A setup that lists the tools that may run has approved them in
     // writing. The engine's own rules refuse every other call, and nobody
-    // is asked.
-    if *changes == Changes::AsListed {
-        return (builder, None);
-    }
-    // Every command waits for the person here, or is refused. The engine
-    // is told so: where nothing else keeps a command from a sign-in saved
-    // inside the folder, it relies on that and says so when it has
-    // started, and the session then takes no "always" for the shell.
-    let builder = builder.shell_asked_each_time(true);
+    // is asked. The gate is there all the same, for the person can refuse
+    // changes on the settings page, and that comes before the list.
+    //
+    // In any other chat every command waits for the person, or is refused.
+    // The engine is told so: where nothing else keeps a command from a
+    // sign-in saved inside the folder, it relies on that and says so when
+    // it has started, and the session then takes no "always" for the
+    // shell.
+    let builder = builder.shell_asked_each_time(*changes != Changes::AsListed);
     let gate = Gate::new(*changes);
     let asked = gate.clone();
     let builder = builder.on_tool_approval(move |invocation| {
@@ -622,6 +668,7 @@ impl Engine {
             source,
             spent,
             instructions,
+            memory: remembered,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
         // answers: its tokens are files. Nor do they write what the person
@@ -639,6 +686,9 @@ impl Engine {
         // where no tool can write them.
         let folder = tools.folder().map(Path::to_path_buf);
         let instructions = instructions.out_of_reach(folder.as_deref());
+        // Nor do they reach into the file of the facts. That is no reason
+        // to take them away: the memory tools change the same facts.
+        let facts_kept = remembered.closed_to(folder.as_deref());
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
@@ -662,6 +712,13 @@ impl Engine {
             Model::Configured(config) => servers::named(config),
             Model::Signed(signed) => servers::named(&signed.config),
         };
+        // Whether the setup lists the tools that may run, for saying what
+        // the next start does.
+        let lists_tools = match &model {
+            Model::Scripted(_) => false,
+            Model::Configured(config) => trust::lists_tools(config),
+            Model::Signed(signed) => trust::lists_tools(&signed.config),
+        };
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -678,6 +735,7 @@ impl Engine {
         let (builder, gate) = with_gate(builder, &tools);
         let builder = kept
             .iter()
+            .chain(&facts_kept)
             .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
@@ -749,6 +807,19 @@ impl Engine {
             ToolSetup::Off(_) => None,
         };
 
+        // What earlier chats, here and in the terminal, found worth
+        // keeping about the project. It is read anew by each engine and
+        // never saved with the chat.
+        let memory = remember(
+            &mut runtime,
+            &ai,
+            remembered,
+            folder.as_deref(),
+            saved.as_ref(),
+        )
+        .await;
+        let remembering = memory.as_ref().ok();
+
         // The files that steer the model, which every question asks for.
         let steering = steer(
             &mut runtime,
@@ -756,9 +827,14 @@ impl Engine {
             instructions,
             folder.clone(),
             Arc::from(prompt.as_str()),
+            remembering.cloned(),
         )
         .await?;
 
+        let (prompt, messages) = match remembering.map(Remembering::told) {
+            Some(told) => (told.after(&prompt), told.resume(messages)),
+            None => (prompt, messages),
+        };
         let conversation = ai
             .conversation()
             .system(prompt)
@@ -772,6 +848,12 @@ impl Engine {
             Some(tool) => tool
                 .install(conversation)
                 .context("the model could not be given its settings")?,
+            None => conversation,
+        };
+        let conversation = match remembering {
+            Some(memory) => MemoryTools::new(memory.handle().clone())
+                .install(conversation)
+                .context("the model could not be given its memory")?,
             None => conversation,
         };
         let conversation = conversation.build().await;
@@ -823,6 +905,7 @@ impl Engine {
             changes: tools.changes(),
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
             guided: steering.guided,
+            memory: remembering.cloned(),
             shell: Some(shell),
             rooms: Arc::new(rooms),
         };
@@ -860,6 +943,9 @@ impl Engine {
         // From here on a call that can change something has someone to ask.
         if let Some(gate) = &gate {
             gate.staff(session.clone());
+            if let Some(memory) = remembering {
+                gate.remember(memory.clone());
+            }
         }
         // And a proposal has someone to be put to.
         if let Some(asker) = asker.current() {
@@ -877,6 +963,7 @@ impl Engine {
             keeper: ai.config_keeper().clone(),
             answer_within: settings::ANSWER_DEADLINE,
             source,
+            lists_tools,
             feed: settings.clone(),
         };
         let config = ActorConfig::for_supervised_child(
@@ -930,6 +1017,7 @@ impl Engine {
                 safeguards,
                 servers,
                 skills,
+                memory,
                 saved,
                 spent,
             },
@@ -938,8 +1026,7 @@ impl Engine {
     }
 
     /// What the engine asks before a call that can change something runs.
-    /// `None` when the model has no tools, or the setup lists the ones that
-    /// may run.
+    /// `None` when the model has no tools.
     #[must_use]
     pub fn gate(&self) -> Option<Gate> {
         self.gate.clone()
@@ -1013,6 +1100,16 @@ impl Engine {
     #[must_use]
     pub fn instruction_intents(&self) -> instructions::Intents {
         self.files_answered.clone()
+    }
+
+    /// What the model was told of the project's memory as this engine
+    /// started, or why the chat has none.
+    #[must_use]
+    pub fn memory(&self) -> MemoryView {
+        match &self.memory {
+            Ok(memory) => MemoryView::On(memory.given()),
+            Err(why) => MemoryView::Off(why.clone()),
+        }
     }
 
     /// The engine's configuration keeper: the actor that holds what the
@@ -1104,6 +1201,10 @@ impl Engine {
         }
         if let Some(tool) = &self.settings_tool {
             tool.stop().await;
+        }
+        // No turn runs any more, so nothing asks it anything.
+        if let Ok(memory) = &self.memory {
+            memory.close().await;
         }
         let Some(keeper) = self.spent else {
             return self
@@ -1232,14 +1333,14 @@ pub async fn open_signed(
     folder: Folder,
     carried: Option<Carried>,
 ) -> Result<Opened, Problem> {
-    let wanted = Wanted::default();
-    open_counting(setup, picked, account, folder, carried, None, wanted).await
+    let background = Background::default();
+    open_counting(setup, picked, account, folder, carried, None, background).await
 }
 
 /// [`open_signed`], for an engine whose caps go on from where the engines
 /// before it in this run left them, `spent` keeping the count between
-/// them, and whose model is given the `instructions` the setup lets it
-/// have.
+/// them, and whose model is given what the setup lets it have of the
+/// `background`.
 ///
 /// # Errors
 ///
@@ -1251,11 +1352,16 @@ pub async fn open_counting(
     folder: Folder,
     carried: Option<Carried>,
     spent: Option<Keeper>,
-    instructions: Wanted,
+    background: Background,
 ) -> Result<Opened, Problem> {
+    let Background {
+        instructions,
+        memory,
+    } = background;
     // Closed to the tools also where the setup wants no such files.
     let answers = instructions.kept_in().map(Path::to_path_buf);
     let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
+    let memory = memory.allowed_by(setup.as_ref().is_none_or(|setup| setup.memory));
     let (config, source, changes, unread) = match setup {
         Some(setup) => (
             setup.config,
@@ -1374,6 +1480,7 @@ pub async fn open_counting(
         source,
         spent,
         instructions,
+        memory,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
@@ -1451,6 +1558,16 @@ async fn apart_for(tools: &ToolSetup, account: &Plan) -> Option<PathBuf> {
     }
 }
 
+/// What a model is given besides the chat, before the setup has its say.
+/// By default it is given nothing.
+#[derive(Clone, Debug, Default)]
+pub struct Background {
+    /// Whether it is given `AGENTS.md` files.
+    pub instructions: Wanted,
+    /// Whether its chats have project memory, and which facts they use.
+    pub memory: memory::Wanted,
+}
+
 /// Which model to start the engine on.
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -1469,8 +1586,8 @@ pub enum Source {
         effort: Effort,
         /// Where the engine gets its client for the plan.
         account: Plan,
-        /// Whether the model is given `AGENTS.md` files.
-        instructions: Wanted,
+        /// What the model is given besides the chat.
+        background: Background,
     },
 }
 
@@ -1484,14 +1601,14 @@ impl Source {
                 files,
                 effort,
                 account,
-                instructions,
+                background,
                 ..
             } => Self::Picked {
                 files,
                 answer_with,
                 effort,
                 account,
-                instructions,
+                background,
             },
             other => other,
         }
@@ -1505,14 +1622,14 @@ impl Source {
                 files,
                 answer_with,
                 account,
-                instructions,
+                background,
                 ..
             } => Self::Picked {
                 files,
                 answer_with,
                 effort,
                 account,
-                instructions,
+                background,
             },
             other => other,
         }
@@ -1717,7 +1834,7 @@ fn start(
     first: impl Future<Output = Option<Carried>> + Send + 'static,
     spent: Option<Keeper>,
 ) -> Opening {
-    let (files, picked, account, wanted) = match source {
+    let (files, picked, account, background) = match source {
         Source::Script(pace) => {
             let engine =
                 workers.spawn(async move { open_scripted(pace, folder, first.await).await });
@@ -1727,13 +1844,13 @@ fn start(
                 workers: workers.clone(),
             });
         }
-        Source::Files(files) => (files, Remembered::default(), None, Wanted::default()),
+        Source::Files(files) => (files, Remembered::default(), None, Background::default()),
         Source::Picked {
             files,
             answer_with,
             effort,
             account,
-            instructions,
+            background,
         } => (
             files,
             Remembered {
@@ -1741,7 +1858,7 @@ fn start(
                 effort,
             },
             Some(account),
-            instructions,
+            background,
         ),
     };
     let (setup, source) = match (setup::read(&files), picked.choice.plan()) {
@@ -1757,7 +1874,7 @@ fn start(
     let engine = workers.spawn(async move {
         let carried = first.await;
         let account = account.as_ref();
-        open_counting(setup, &picked, account, folder, carried, spent, wanted).await
+        open_counting(setup, &picked, account, folder, carried, spent, background).await
     });
     Opening::Starting(Starting {
         source,

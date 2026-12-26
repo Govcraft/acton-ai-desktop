@@ -55,7 +55,9 @@ pub(super) async fn put_on_record(
     session.send(over).await;
 }
 
-async fn noted(conversation: &Conversation, saving: Option<&Saving>, note: &str) {
+/// Puts something the person did not say into the conversation, for the
+/// next question, and saves it with the chat if the chat is saved.
+pub(super) async fn noted(conversation: &Conversation, saving: Option<&Saving>, note: &str) {
     // A command can print anything, a token of the app's own sign-in
     // among it. A chat that is saved does not keep one, so its model is not
     // given one either.
@@ -69,7 +71,7 @@ async fn noted(conversation: &Conversation, saving: Option<&Saving>, note: &str)
     // The conversation takes the note in its own time. This is behind it
     // in its line.
     if let Err(error) = conversation.sync().await {
-        tracing::warn!(%error, "the history was read before it had the note about a command");
+        tracing::warn!(%error, "the history was read before it had the note");
     }
     let Some(saving) = saving else {
         return;

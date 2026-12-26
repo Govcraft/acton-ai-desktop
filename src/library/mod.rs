@@ -153,6 +153,22 @@ impl OpenChat {
         self.folder.as_deref()
     }
 
+    /// The engine's store that has the chat, once it runs. `None` when it
+    /// does not start in time or not at all.
+    pub async fn store(&self) -> Option<ActorHandle> {
+        match runtime::time::timeout(STORE_WAIT, self.shelf.found()).await {
+            Ok(Ok((_, store))) => Some(store),
+            Ok(Err(why)) => {
+                tracing::warn!(%why, "a chat's store is not there");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("a chat's store took too long to start");
+                None
+            }
+        }
+    }
+
     /// Tells the library that a turn of the chat ended, however it ended.
     /// The library saves it.
     ///

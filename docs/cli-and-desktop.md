@@ -42,6 +42,8 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
+| Have the model remember something about the project | Ask "Remember that the next release is called Grey Wagtail", then say yes | The same request, then **Allow once**. The two share what is remembered: open a chat about the same project in the other one and ask for it |
+| Correct or forget a fact | Ask for it, then answer the question, which shows what the fact says now | The same |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap the setup has, and approval |
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
@@ -55,7 +57,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds` under `[defaults]`. `agents_md` under `[cli]` does too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds` under `[defaults]`. `agents_md` and `memory` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 ## In the command, and only a screen away here
 
@@ -63,6 +65,7 @@ The engine's library has what these need. They are to be built in this order.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
+| Go through what is remembered about a project | `acton-ai memory list`, and `add`, `edit` and `forget` beside it | A page for it. **Settings** says how much there is |
 | A list of what the app can do | `/help` | A page or a panel for it |
 | How often a turn may repeat itself, and how long a tool may take | `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]` | The keys are left out |
 | Instructions of your own | `default_system_prompt` under `[cli]`, or `--system` | No place for them |
@@ -78,7 +81,6 @@ The command has these in code that belongs to it and is not in the library. The 
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
 | A record of each turn | On by default. `/receipt` says where the last one is |
-| What the model remembers about a project | `acton-ai memory`. One store for both is being designed |
 
 ## Different on purpose
 

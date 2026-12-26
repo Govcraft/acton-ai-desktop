@@ -174,6 +174,8 @@ pub struct Start {
     pub answer_within: Duration,
     /// The setup file the engine was started from and whose it is.
     pub source: Option<Candidate>,
+    /// Whether that file lists the tools that may run.
+    pub lists_tools: bool,
     /// Where the window reads the settings from.
     pub feed: watch::Sender<SettingsView>,
 }
@@ -211,14 +213,15 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
     settings.model.feed = start.feed.clone();
     settings.model.keeper = Some(start.keeper.clone());
     settings.model.answer_within = start.answer_within;
+    let lists_tools = start.lists_tools;
 
     settings
-        .mutate_on::<Listed>(|actor, ctx| {
+        .mutate_on::<Listed>(move |actor, ctx| {
             let listed = ctx.message();
             let event = Event::Listed {
                 revision: listed.revision,
                 file: listed.file.clone(),
-                entries: entries(listed),
+                entries: entries(listed, lists_tools),
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -517,8 +520,9 @@ fn entry(setting: &SettingEntry) -> Entry {
 /// own reading of the file, and it is said only where the keeper has the
 /// file the app starts from: the app's own. Of any other file the keeper
 /// knows nothing, so what it concludes about a next start would not be
-/// true here.
-fn entries(listed: &Listed) -> Vec<Entry> {
+/// true here. `lists_tools` says whether the setup lists the tools that
+/// may run, which the next start goes by where it does not refuse.
+fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
     listed
         .entries
         .iter()
@@ -535,6 +539,7 @@ fn entries(listed: &Listed) -> Vec<Entry> {
                     let rule = here::next_rule(
                         setting.value.as_ref().map(ToString::to_string).as_deref(),
                         next.value.as_ref().map(ToString::to_string).as_deref(),
+                        lists_tools,
                     )?;
                     Some(Next {
                         shown: Arc::from(rule.label()),

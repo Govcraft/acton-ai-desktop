@@ -389,6 +389,7 @@ impl Shell {
                             changes: engine.settings_intents(),
                             files: engine.instructions(),
                             answers: engine.instruction_intents(),
+                            memory: engine.memory(),
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,

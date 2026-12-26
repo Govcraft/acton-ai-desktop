@@ -18,6 +18,7 @@
 //! rules for the tools and the MCP servers from them and leaves the rest.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use acton_ai::config::{ActonAIConfig, ActonAIDefaults, CliFileConfig};
 use acton_ai::prelude::ProviderConfig;
@@ -154,9 +155,10 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// a window.
 ///
 /// Everything else is left out on purpose. The `acton-ai` command's own
-/// settings, `[cli]`, are the command's. Two of them are read on their own:
-/// what the window does about a change ([`Changes::in_setup`]), and whether
-/// `AGENTS.md` files are used ([`agents_md`]). Saved sessions, audit
+/// settings, `[cli]`, are the command's. Three of them are read on their
+/// own: what the window does about a change ([`Changes::in_setup`]), whether
+/// `AGENTS.md` files are used ([`agents_md`]), and whether a chat has
+/// project memory ([`memory`]). Saved sessions, audit
 /// records and telemetry belong to the `acton-ai` command's own folders,
 /// which the app does not write to.
 #[must_use]
@@ -191,6 +193,40 @@ pub fn agents_md(whole: &ActonAIConfig) -> bool {
         .as_ref()
         .and_then(|cli| cli.agents_md)
         .unwrap_or(true)
+}
+
+/// Whether a setup lets a chat have project memory, as the `acton-ai`
+/// command reads it.
+#[must_use]
+pub fn memory(whole: &ActonAIConfig) -> bool {
+    whole
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.memory)
+        .unwrap_or(true)
+}
+
+/// The `acton-ai` command's own configuration on this machine, for where
+/// it keeps what both share. `Ok(None)` when it has none.
+///
+/// # Errors
+///
+/// Says that a file is there and cannot be read. What is wrong with it
+/// goes to the log only as far as it names no line of the file.
+pub fn of_the_command() -> Result<Option<ActonAIConfig>, Arc<str>> {
+    let Some(file) = candidates_here()
+        .into_iter()
+        .find(|candidate| candidate.origin == Origin::Shared && candidate.file.exists())
+        .map(|candidate| candidate.file)
+    else {
+        return Ok(None);
+    };
+    acton_ai::config::from_path(&file).map(Some).map_err(|_| {
+        Arc::from(format!(
+            "{} cannot be read, and it can say where the facts are",
+            file.display()
+        ))
+    })
 }
 
 /// Tells the engine the window's own rule for a call that can change
@@ -357,6 +393,9 @@ pub struct Setup {
     /// Whether it lets the model be given `AGENTS.md` files. It does
     /// unless it says `agents_md = false`.
     pub agents_md: bool,
+    /// Whether it lets a chat have project memory. It does unless it says
+    /// `memory = false`.
+    pub memory: bool,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
 }
@@ -467,6 +506,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
     // keeps.
     let changes = Changes::in_setup(&whole);
     let agents_md = agents_md(&whole);
+    let memory = memory(&whole);
     let config = chat_only(whole);
     if config.is_empty() {
         return Err(unusable("it names no provider".to_owned()));
@@ -483,6 +523,7 @@ pub fn read(candidates: &[Candidate]) -> Result<Setup, Problem> {
         config,
         changes,
         agents_md,
+        memory,
         unread,
     })
 }
@@ -648,7 +689,7 @@ approval = "auto"
 
         let whole = acton_ai::config::from_str(
             "default_provider = \"local\"\n\n[providers.local]\ntype = \"ollama\"\n\
-             model = \"a-model\"\n\n[cli]\napproval = \"auto\"\nagents_md = false\n\
+             model = \"a-model\"\n\n[cli]\napproval = \"auto\"\nagents_md = false\nmemory = false\n\
              default_session = \"main\"\n",
         )?;
         // The file says auto. The window asks, and that is what is told.
@@ -660,6 +701,7 @@ approval = "auto"
         let cli = told.cli.ok_or("the engine is told no rule")?;
         assert_eq!(cli.approval, Some(ApprovalMode::Ask));
         assert_eq!(cli.agents_md, None);
+        assert_eq!(cli.memory, None);
         assert_eq!(cli.default_session, None);
         assert_eq!(cli.default_system_prompt, None);
         // What a chat needs is as it was.

@@ -12,6 +12,7 @@ use acton_ai::tools::builtins::{SetupHint, WEB_SEARCH_TOOL, setup_hint};
 use mti::prelude::*;
 use serde_json::Value;
 
+use crate::memory::InQuestion;
 use crate::sources::Sources;
 
 /// Names one question put to the person: may this call run?
@@ -146,6 +147,9 @@ pub struct ToolCall {
     /// What a saved chat left out of it, for a call of a chat that was
     /// opened again.
     pub shortened: Shortened,
+    /// The remembered fact it corrects or forgets, for a call the person
+    /// was asked about while the chat was open.
+    pub fact: Option<Arc<InQuestion>>,
 }
 
 impl ToolCall {

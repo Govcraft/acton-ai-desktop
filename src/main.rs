@@ -10,9 +10,10 @@ use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOption
 use std::path::PathBuf;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
-use acton_ai_desktop::engine::{self, Source};
-use acton_ai_desktop::instructions::{self, Wanted};
+use acton_ai_desktop::engine::{self, Background, Source};
+use acton_ai_desktop::instructions;
 use acton_ai_desktop::library;
+use acton_ai_desktop::memory;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::spent;
@@ -56,8 +57,8 @@ fn asked(mut arguments: impl Iterator<Item = String>) -> Asked {
 /// The scripted model if it was asked for. Otherwise what the person last
 /// picked to answer with, and how much to reason: a provider of this
 /// machine's setup files, or one of the models of their ChatGPT plan. With
-/// it go the `instructions` this run uses.
-fn source(account: Option<&AccountBridge>, instructions: Wanted) -> Source {
+/// it goes the `background` this run gives a model.
+fn source(account: Option<&AccountBridge>, background: Background) -> Source {
     account.map_or(Source::Script(Pace::DEMO), |account| {
         let remembered =
             choice::file_here().map_or_else(Default::default, |file| choice::read(&file));
@@ -66,7 +67,7 @@ fn source(account: Option<&AccountBridge>, instructions: Wanted) -> Source {
             answer_with: remembered.choice,
             effort: remembered.effort,
             account: account.plan.clone(),
-            instructions,
+            background,
         }
     })
 }
@@ -99,12 +100,24 @@ fn main() -> anyhow::Result<()> {
     let place = library::place::place_here(asked.scripted);
     // What the person answers about a project's files is kept beside them.
     let steering = instructions::wanted(&place, dirs::home_dir().as_deref());
+    // What is remembered about projects is the command's too: the person's
+    // own run finds it where the command keeps it.
+    let remembered = memory::wanted(
+        library::place::facts_here(asked.scripted),
+        setup::of_the_command,
+    );
     let (library, chats_closing) = library::begin(place, workers.handle());
     // So does the count against the setup's caps: each engine goes on
     // from where the one before it stopped, until the app closes.
     let (spent, spent_closing) = spent::begin(workers.handle());
     let start = Start {
-        source: source(account.as_ref(), steering),
+        source: source(
+            account.as_ref(),
+            Background {
+                instructions: steering,
+                memory: remembered,
+            },
+        ),
         folder: engine::folder_here(asked.workspace.as_deref()),
         workers: workers.handle().clone(),
         account,

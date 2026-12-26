@@ -22,19 +22,21 @@ use std::time::Duration;
 use acton_ai::audit::ContextSource;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
-use acton_ai::memory::CompactionRecord;
+use acton_ai::memory::{CompactionRecord, MemoryNews, claims_a_change_it_did_not_make};
 use acton_ai::messages::{Content, ContentPart, Message, MessageRole, Usage};
 use acton_ai::stream::CollectedResponse;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
 use runtime::sync::{oneshot, watch};
 
+use super::command;
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Bill, Books, Cost, Counted};
 use crate::instructions::{self, InForce, InForceNow, prompt_with};
 use crate::library::note::{self, AnsweredBy};
 use crate::library::{Noted, OpenChat, TurnRecord};
+use crate::memory::{Checked, Remembering};
 
 /// How long the session and the broker each get to answer the task that
 /// saves a turn. Neither waits for anything, so this is only ever used up
@@ -139,6 +141,16 @@ pub struct TurnToken {
     pub text: String,
 }
 
+/// The project's memory was looked at for a question, and there is
+/// something to say about it.
+#[acton_message]
+pub struct LookedAt {
+    /// The answer row of the question.
+    pub answer: EntryId,
+    /// What came of it.
+    pub checked: Checked,
+}
+
 /// What would the turn that fills `answer` leave on screen, ending in
 /// `outcome`? Asked by the task that saves the turn.
 #[acton_message]
@@ -224,13 +236,18 @@ const fn sent(usage: &Usage) -> u64 {
 /// A turn the engine let go of because it was cancelled, or because the
 /// app is closing, did not fail: by the engine's own account nothing
 /// went wrong. It was stopped, and is shown and saved as that.
+///
+/// `remembers` says whether the chat has project memory. Only then can an
+/// answer claim a change to it.
 fn outcome_of(
     result: Result<CollectedResponse, acton_ai::error::ActonAIError>,
+    remembers: bool,
     cost: impl FnOnce(&Usage) -> Cost,
 ) -> (Outcome, Vec<CompactionRecord>) {
     match result {
         Ok(response) => (
             Outcome::Answered {
+                unchanged: remembers && claims_a_change_it_did_not_make(&response),
                 text: response.text,
                 input_tokens: sent(&response.usage),
                 cached_tokens: response.usage.cache_read_tokens,
@@ -485,6 +502,8 @@ pub struct Asked {
     pub by: AnsweredBy,
     /// The conversation as the session last published it.
     pub shown: watch::Receiver<ChatView>,
+    /// The project's memory, for a chat that has it.
+    pub memory: Option<Remembering>,
 }
 
 /// The way to the files that steer the model, for the task of each turn.
@@ -494,6 +513,9 @@ pub struct Guided {
     pub by: SupervisedChild,
     /// What the app says to the model before any file.
     pub base: Arc<str>,
+    /// The project's memory, which stands after the files as it was when
+    /// the chat was opened. What changed since is told as a note.
+    pub memory: Option<Remembering>,
 }
 
 /// How long the files get to be looked at before a question goes out
@@ -526,6 +548,10 @@ impl Guided {
     async fn steer(&self, conversation: &Conversation) -> Vec<ContextSource> {
         let InForce { fragment, sources } = self.in_force().await;
         let prompt = prompt_with(&self.base, &fragment);
+        let prompt = match &self.memory {
+            Some(memory) => memory.told().after(&prompt),
+            None => prompt,
+        };
         if conversation.system_prompt().as_deref() != Some(prompt.as_str()) {
             conversation.set_system_prompt(prompt).await;
         }
@@ -536,6 +562,30 @@ impl Guided {
     pub(super) async fn look_again(&self) {
         if let Some(by) = self.by.current() {
             by.send(instructions::Intent::Look).await;
+        }
+    }
+}
+
+/// Tells the model what others changed about the project's memory since it
+/// was last told: another chat, the `acton-ai` command, or the person.
+///
+/// The news stands in the history before the question, as something the
+/// person did not say. A question goes out whether or not this works.
+/// `None` where there is nothing to say about it.
+async fn tell_news(
+    news: Result<Option<MemoryNews>, String>,
+    conversation: &Conversation,
+    saving: Option<&Saving>,
+) -> Option<Checked> {
+    match news {
+        Ok(news) => {
+            let news = news?;
+            command::noted(conversation, saving, &news.text).await;
+            Some(Checked::from(&news))
+        }
+        Err(why) => {
+            tracing::warn!(%why, "the question goes out without news of the project's memory");
+            Some(Checked::Failed(Arc::from(why)))
         }
     }
 }
@@ -569,13 +619,37 @@ pub async fn run(
         stop,
         by,
         shown,
+        memory,
     } = asked;
+    let mut stop = std::pin::pin!(stop);
+    let mut stopped = false;
     // Before the turn can be stopped, so that a question the person stops
     // is in the history like any other. It takes a moment at most.
     let sources = match &guided {
         Some(guided) => guided.steer(&conversation).await,
         None => Vec::new(),
     };
+    // Another try finds its question at the end of the history, and a note
+    // after it would make it a new one. Finding out can take a while when
+    // something else writes to the facts, so the person can stop it.
+    if let Some(memory) = memory.as_ref().filter(|_| !again) {
+        let looking = std::pin::pin!(memory.news());
+        match future::select(looking, stop.as_mut()).await {
+            Either::Left((news, _)) => {
+                if let Some(checked) = tell_news(news, &conversation, saving.as_ref()).await {
+                    let answer = answer.clone();
+                    session.send(LookedAt { answer, checked }).await;
+                }
+            }
+            Either::Right(_) => stopped = true,
+        }
+    }
+    // Ready at once when the person stopped the turn already.
+    let hung_up = std::pin::pin!(async move {
+        if !stopped {
+            let _ = stop.await;
+        }
+    });
     let relay = start_relay(&mut runtime, &session, &answer).await;
     let history = conversation.history();
     let before = Before {
@@ -589,8 +663,8 @@ pub async fn run(
     let options = if again { options.again() } else { options };
     let (outcome, compactions) = {
         let turn = std::pin::pin!(conversation.send_with(question, options));
-        match future::select(turn, stop).await {
-            Either::Left((result, _)) => outcome_of(result, |usage| {
+        match future::select(turn, hung_up).await {
+            Either::Left((result, _)) => outcome_of(result, memory.is_some(), |usage| {
                 books.as_ref().map_or(Cost::NotShown, |books| {
                     books.cost(&by.provider, usage, &by.place)
                 })
@@ -749,6 +823,7 @@ mod tests {
                         output: Some(Arc::new(serde_json::Value::String(output.to_owned()))),
                     },
                     shortened: Shortened::default(),
+                    fact: None,
                 }]
                 .into(),
                 receipt: receipt_turn.map(|turn| Receipt {
@@ -839,10 +914,10 @@ mod tests {
             ActonAIError::runtime_shutdown(),
             ActonAIError::turn_cancelled(),
         ] {
-            assert_eq!(outcome_of(Err(let_go), unpriced).0, Outcome::Stopped);
+            assert_eq!(outcome_of(Err(let_go), true, unpriced).0, Outcome::Stopped);
         }
         let (outcome, summaries) =
-            outcome_of(Err(ActonAIError::prompt_failed("no route")), unpriced);
+            outcome_of(Err(ActonAIError::prompt_failed("no route")), true, unpriced);
         assert!(
             matches!(&outcome, Outcome::Failed { reason } if reason.contains("no route")),
             "{outcome:?}"
