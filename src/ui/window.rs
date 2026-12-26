@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
+use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,14 +34,13 @@ use super::wordmark::wordmark;
 use super::{chrome, format, guidance, help, own_command, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
-use crate::caps::{Dollars, TokenCaps};
+use crate::caps::TokenCaps;
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
 use crate::engine::Shutdown;
 use crate::instructions::{
     Feed as FilesFeed, InstructionsView, Intent as FilesIntent, Intents as FilesIntents,
 };
-use crate::library::note::{self, Sent};
 use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };

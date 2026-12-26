@@ -20,10 +20,9 @@ use std::sync::Arc;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{ProviderInfo, ProviderLocation, reasoning_efforts};
+use acton_ai::session::note::{Sent, TokenCap};
 
 use crate::account::{AccountView, Choice, Models, Phase, PlanModel};
-use crate::caps::TokenCap;
-use crate::library::note::Sent;
 use crate::scripted;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
@@ -669,7 +668,8 @@ pub fn place_of(sent: &Sent) -> Option<Place> {
         Sent::BuiltIn => Some(Place::BuiltIn),
         Sent::Host(host) => Some(Place::Away(host.clone())),
         Sent::ChatGptPlan => Some(Place::Away(PLAN_PLACE.to_owned())),
-        Sent::Unknown => None,
+        // Nor is a place named that this version has no word for.
+        _ => None,
     }
 }
 
@@ -863,19 +863,14 @@ mod tests {
 
     #[test]
     fn a_chat_sent_away_and_then_answered_here_is_asked_about_when_opened_with_away() {
-        use crate::library::note::{self, AnsweredBy, Kept, Note};
         use acton_ai::messages::Message;
+        use acton_ai::session::note::{self, AnsweredBy, Kept, Note};
+        use acton_ai::types::TurnId;
 
-        let kept = |turn: usize, place: Sent| Kept {
-            turn,
-            engine_turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-            note: Note {
-                answered_by: Some(AnsweredBy {
-                    place,
-                    ..AnsweredBy::default()
-                }),
-                ..Note::default()
-            },
+        let kept = |question: usize, place: Sent| {
+            let mut note = Note::default();
+            note.answered_by = Some(AnsweredBy::new("", "", place));
+            Kept::new(question, TurnId::new(), note)
         };
         let far = offered("far", Place::Away("api.example.com".to_owned()));
         let said = [

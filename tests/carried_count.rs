@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::messages::Usage;
+use acton_ai::session::note::TokenCap;
 use acton_ai_desktop::bridge::{Bridge, Feed};
-use acton_ai_desktop::caps::TokenCap;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent};
 use acton_ai_desktop::engine::{self, Opened, Opening, Shutdown, Source};
 use acton_ai_desktop::settings;

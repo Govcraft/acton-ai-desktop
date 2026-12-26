@@ -25,6 +25,7 @@ use acton_ai::conversation::Conversation;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
 use acton_ai::shell::{CommandEnded, CommandPrinted, Ending, OutputShown, RunCommand, StopCommand};
 use acton_ai::types::{CommandId, ProposalId};
 use acton_reactive::prelude::*;
@@ -38,8 +39,7 @@ use super::tools::{Answer, ApprovalId};
 use super::turn::{self, Asked, Ended, Ends, LookedAt, TurnFinished, TurnToken};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
-use crate::caps::{Books, Counted, Dollars, TokenCaps};
-use crate::library::note::{AnsweredBy, Sent};
+use crate::caps::{Books, Counted, TokenCaps};
 use crate::memory::{InQuestion, Remembering};
 use crate::own_command::Line;
 use crate::trust::{self, Changes};
@@ -981,16 +981,16 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             // What answers this turn is what answers now: a pick that
             // comes while it runs is for the next one.
             let answers = actor.model.state.answers();
-            let by = AnsweredBy {
-                provider: answers.provider.to_string(),
-                model: answers.model.to_string(),
-                place: actor
+            let by = AnsweredBy::new(
+                &*answers.provider,
+                &*answers.model,
+                actor
                     .model
                     .places
                     .get(&*answers.provider)
                     .cloned()
                     .unwrap_or_default(),
-            };
+            );
             let asked = Asked {
                 answer,
                 question: text,

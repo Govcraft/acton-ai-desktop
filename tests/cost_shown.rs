@@ -10,13 +10,13 @@
 //! The servers are on this machine, so a model without a price is one that
 //! runs here: it shows no dollars and is not said to miss a price. What a
 //! service without a price says is decided from where a turn was sent, in
-//! `caps::Cost::of`, and is tested there.
+//! `caps::cost_of`, and is tested there.
 
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::session::note::{Bill, Cost, Dollars};
 use acton_ai_desktop::bridge::{Bridge, Feed};
-use acton_ai_desktop::caps::{Bill, Cost, Dollars};
 use acton_ai_desktop::chat::{ChatView, Ending, Intent};
 use acton_ai_desktop::engine::{self, Opened, Opening, Shutdown, Source};
 use acton_ai_desktop::setup::{Candidate, Origin};

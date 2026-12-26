@@ -15,13 +15,13 @@ use acton_ai::memory::{
 };
 use acton_ai::messages::{Message, MessageRole};
 use acton_ai::prelude::ActorHost;
+use acton_ai::session::note::{self, Sent};
 use acton_ai::types::AgentId;
 use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{
     ChatView, Consent, Ending, Intent, Progress, Queue, Retry, Role, Row, Step, noted,
 };
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
-use acton_ai_desktop::library::note::{self, Sent};
 use acton_ai_desktop::library::{
     self, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
     Reopened, TurnRecord, Unsaved,
@@ -666,8 +666,8 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
     // With each turn is what the window showed of it besides: how it
     // ended, what it took, and where it was answered.
     let mut notes = library.shelf.noted(&conversation).await?;
-    notes.sort_by_key(|kept| kept.turn);
-    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    notes.sort_by_key(|kept| kept.question);
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.question).collect();
     assert_eq!(turns, [0, 1]);
     assert_eq!(notes[0].note.ending, note::Ending::Complete);
     assert!(notes[0].note.receipt.is_some());
@@ -743,7 +743,7 @@ async fn a_question_that_is_tried_again_is_saved_once_with_every_try() -> Outcom
     let said = library.shelf.said(&conversation).await?;
     assert_eq!(texts(&said), ["one", scripted::reply_for(1)]);
     let notes = library.shelf.noted(&conversation).await?;
-    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.question).collect();
     assert_eq!(turns, [0, 0]);
     let again = noted::drawn(&said, &notes);
     assert_eq!(
@@ -768,7 +768,7 @@ async fn a_question_that_is_tried_again_is_saved_once_with_every_try() -> Outcom
         ["one", scripted::reply_for(1), "one", scripted::reply_for(2)]
     );
     let notes = library.shelf.noted(&conversation).await?;
-    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.question).collect();
     assert_eq!(turns, [0, 0, 1]);
 
     engine.shutdown().await?;
@@ -952,8 +952,8 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
     // The fourth turn's note is on the fourth question, counted over what
     // the store holds, tool work and all.
     let mut notes = library.shelf.noted(&listed_chat.conversation).await?;
-    notes.sort_by_key(|kept| kept.turn);
-    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    notes.sort_by_key(|kept| kept.question);
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.question).collect();
     assert_eq!(turns, [0, 1, 2, 3]);
     closing.close().await;
     Ok(())
@@ -1020,7 +1020,7 @@ async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> O
     assert_eq!(texts(&said), ["one"]);
     let notes = library.shelf.noted(&conversation).await?;
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].turn, 0);
+    assert_eq!(notes[0].question, 0);
     assert_eq!(
         notes[0].note.ending,
         note::Ending::Stopped,

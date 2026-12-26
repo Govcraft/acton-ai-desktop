@@ -451,11 +451,11 @@ fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::session::note::Bill;
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
-    use crate::caps::Bill;
     use crate::chat::{Receipt, Role};
 
     fn answer(ending: Ending, receipt: Option<Receipt>) -> Row {

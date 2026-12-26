@@ -23,176 +23,36 @@ use std::time::Duration;
 use acton_ai::accounting::UsageSnapshot;
 use acton_ai::messages::Usage;
 use acton_ai::prelude::ActonAI;
-
-use crate::library::note::Sent;
+use acton_ai::session::note::{Cost, Dollars, Sent, TokenCap};
 use acton_reactive::prelude::*;
-use serde::{Deserialize, Serialize};
 
 /// How long the broker has to hand on what the providers reported.
 const WAIT: Duration = Duration::from_secs(2);
-
-/// One provider's tokens against its cap, as the engine last counted them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenCap {
-    /// The tokens counted so far: what was sent, cached or not, and what
-    /// the model wrote.
-    pub used: u64,
-    /// The cap. The engine refuses the provider's next request once the
-    /// count has reached it.
-    pub cap: u64,
-    /// Whether part of the count is the engine's estimate, because the
-    /// provider reported no usage for a request. It is shown as "about".
-    /// A count that is exact is written as it always was, without this.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub estimated: bool,
-}
-
-impl TokenCap {
-    /// A count the provider reported itself, against its cap.
-    #[must_use]
-    pub const fn exact(used: u64, cap: u64) -> Self {
-        Self {
-            used,
-            cap,
-            estimated: false,
-        }
-    }
-
-    /// The same count, part of it the engine's estimate.
-    #[must_use]
-    pub const fn about(self) -> Self {
-        Self {
-            estimated: true,
-            ..self
-        }
-    }
-
-    /// How many tokens are left before the cap is reached.
-    #[must_use]
-    pub const fn left(self) -> u64 {
-        self.cap.saturating_sub(self.used)
-    }
-
-    /// Whether the cap is reached, so that the next request is refused.
-    #[must_use]
-    pub const fn reached(self) -> bool {
-        self.used >= self.cap
-    }
-}
 
 /// The providers of an engine that are capped in tokens, by the engine's
 /// name for each, and where each stands.
 pub type TokenCaps = Arc<BTreeMap<Arc<str>, TokenCap>>;
 
-/// What an answer cost, as the engine priced it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Cost {
-    /// Nothing is said about dollars: the model runs on this machine, on
-    /// a plan or in the app, another provider may have answered in its
-    /// place, or the turn was answered before the app showed what an
-    /// answer costs.
-    #[default]
-    NotShown,
-    /// The answer came from a service the setup gives no price for, so
-    /// what it cost is not known. It is not zero.
-    NoPrice,
-    /// The setup gives a price, and the provider did not say what the
-    /// answer used, so there is nothing to price. It is not zero.
-    NotReported,
-    /// What the setup's prices make of the tokens the answer took, in
-    /// millionths of a dollar.
-    Micros(u64),
-}
-
-impl Cost {
-    /// What an answer cost: `priced` is what the engine's rates make of
-    /// `usage`, the tokens its provider reported, and `place` is where
-    /// the turn was sent.
-    ///
-    /// A price in the setup is taken at its word wherever the model runs.
-    /// Without one, an answer from another machine or a service by name
-    /// cost something nobody here can name. One from this machine, from
-    /// the app's own model or on a ChatGPT plan is not paid for by the
-    /// token, and one from a place nobody can name is not guessed about.
-    ///
-    /// A usage of nothing at all means that the provider reported none,
-    /// never that none was used. The engine then prices nothing, and that
-    /// is not what the answer cost.
-    #[must_use]
-    pub const fn of(priced: Option<u64>, usage: &Usage, place: &Sent) -> Self {
-        match (priced, place) {
-            (Some(_), _) if usage.is_empty() => Self::NotReported,
-            (Some(micros), _) => Self::Micros(micros),
-            (None, Sent::Host(_)) => Self::NoPrice,
-            (None, Sent::Here | Sent::BuiltIn | Sent::ChatGptPlan | Sent::Unknown) => {
-                Self::NotShown
-            }
-        }
-    }
-
-    /// Whether there is nothing to say.
-    #[must_use]
-    pub const fn is_not_shown(&self) -> bool {
-        matches!(self, Self::NotShown)
-    }
-}
-
-/// What was spent so far, as the engine counts it, in millionths of a
-/// dollar, and the setup's spend cap when it has one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Dollars {
-    /// Spent so far.
-    pub spent: u64,
-    /// The cap. The engine refuses the next request once it is reached.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap: Option<u64>,
-    /// Whether part of the figure is the engine's estimate, because a
-    /// provider reported no usage for a request. It is shown as "about".
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub estimated: bool,
-    /// Whether tokens were counted that have no price in the setup, as
-    /// those of a model on this machine or on a plan, and so add nothing
-    /// to the figure.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub partial: bool,
-}
-
-impl Dollars {
-    /// A figure the engine counted from what the providers reported, all
-    /// of it priced.
-    #[must_use]
-    pub const fn exact(spent: u64, cap: Option<u64>) -> Self {
-        Self {
-            spent,
-            cap,
-            estimated: false,
-            partial: false,
-        }
-    }
-
-    /// The same figure, as one that is partly the engine's estimate.
-    #[must_use]
-    pub const fn about(self) -> Self {
-        Self {
-            estimated: true,
-            ..self
-        }
-    }
-
-    /// The same figure, as one that models without a price add nothing to.
-    #[must_use]
-    pub const fn partly(self) -> Self {
-        Self {
-            partial: true,
-            ..self
-        }
-    }
-
-    /// Whether the cap is reached, so that the next request is refused.
-    #[must_use]
-    pub fn reached(self) -> bool {
-        self.cap.is_some_and(|cap| self.spent >= cap)
+/// What an answer cost: `priced` is what the engine's rates make of
+/// `usage`, the tokens its provider reported, and `place` is where
+/// the turn was sent.
+///
+/// A price in the setup is taken at its word wherever the model runs.
+/// Without one, an answer from another machine or a service by name
+/// cost something nobody here can name. One from this machine, from
+/// the app's own model or on a ChatGPT plan is not paid for by the
+/// token, and one from a place nobody can name is not guessed about.
+///
+/// A usage of nothing at all means that the provider reported none,
+/// never that none was used. The engine then prices nothing, and that
+/// is not what the answer cost.
+#[must_use]
+pub const fn cost_of(priced: Option<u64>, usage: &Usage, place: &Sent) -> Cost {
+    match (priced, place) {
+        (Some(_), _) if usage.is_empty() => Cost::NotReported,
+        (Some(micros), _) => Cost::Micros(micros),
+        (None, Sent::Host(_)) => Cost::NoPrice,
+        (None, _) => Cost::NotShown,
     }
 }
 
@@ -212,53 +72,31 @@ impl Dollars {
 #[must_use]
 pub fn spent(usage: &UsageSnapshot) -> Option<Dollars> {
     match usage.spend() {
-        Some(spend) => Some(Dollars {
-            spent: spend.spent_microusd,
-            cap: spend.cap_microusd,
-            estimated: spend.estimated,
-            partial: spend.unpriced,
-        })
+        Some(spend) => Some(dollars(
+            spend.spent_microusd,
+            spend.cap_microusd,
+            spend.estimated,
+            spend.unpriced,
+        ))
         // Tokens without a price and no dollars beside them: no figure.
         .filter(|dollars| dollars.cap.is_some() || dollars.spent > 0 || !dollars.partial),
-        None => (usage.counted_microusd > 0).then_some(Dollars {
-            spent: usage.counted_microusd,
-            cap: None,
-            estimated: usage.estimated_requests > 0 || usage.carried.estimated,
-            partial: !usage.unpriced.is_empty(),
+        None => (usage.counted_microusd > 0).then(|| {
+            dollars(
+                usage.counted_microusd,
+                None,
+                usage.estimated_requests > 0 || usage.carried.estimated,
+                !usage.unpriced.is_empty(),
+            )
         }),
     }
 }
 
-/// What an answer cost and, where the setup caps what may be spent, where
-/// that stood when the turn had ended.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bill {
-    /// What the answer cost.
-    #[serde(default, skip_serializing_if = "Cost::is_not_shown")]
-    pub cost: Cost,
-    /// Where the dollars stood against the setup's spend cap. `None` for
-    /// a setup with no such cap: a total with no cap to hold it against
-    /// is not put on every answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spend: Option<Dollars>,
-}
-
-impl Bill {
-    /// Whether it says nothing.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.cost.is_not_shown() && self.spend.is_none()
-    }
-
-    /// The bill of an answer that cost `cost`, with where the count
-    /// `stands` when that is against a cap.
-    #[must_use]
-    pub fn of(cost: Cost, stands: Option<Dollars>) -> Self {
-        Self {
-            cost,
-            spend: stands.filter(|stands| stands.cap.is_some()),
-        }
-    }
+/// A figure, with what is said about how far it can be relied on.
+const fn dollars(spent: u64, cap: Option<u64>, estimated: bool, partial: bool) -> Dollars {
+    let mut figure = Dollars::exact(spent, cap);
+    figure.estimated = estimated;
+    figure.partial = partial;
+    figure
 }
 
 /// Where the engine's count stands: its caps in tokens, and its dollars.
@@ -290,14 +128,13 @@ pub fn counted(usage: &UsageSnapshot) -> BTreeMap<Arc<str>, TokenCap> {
         .iter()
         .flat_map(|budget| &budget.provider_tokens)
         .map(|(provider, standing)| {
-            (
-                Arc::from(provider.as_str()),
-                TokenCap {
-                    used: standing.spent_tokens,
-                    cap: standing.limit_tokens,
-                    estimated: estimated(usage, provider),
-                },
-            )
+            let count = TokenCap::exact(standing.spent_tokens, standing.limit_tokens);
+            let count = if estimated(usage, provider) {
+                count.about()
+            } else {
+                count
+            };
+            (Arc::from(provider.as_str()), count)
         })
         .collect()
 }
@@ -402,12 +239,14 @@ impl Books {
             .pricing()
             .cost_for(provider, usage)
             .map(|cost| cost.total_microusd);
-        Cost::of(priced, usage, place)
+        cost_of(priced, usage, place)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::session::note::Bill;
+
     use super::*;
 
     /// The engine's account of what it used, read the way it writes it:
@@ -519,15 +358,15 @@ mod tests {
         };
         // A price is taken at its word, wherever the model runs.
         for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(Cost::of(Some(42_100), &used, place), Cost::Micros(42_100));
+            assert_eq!(cost_of(Some(42_100), &used, place), Cost::Micros(42_100));
         }
         // An answer the setup prices at nothing cost nothing, and says so.
-        assert_eq!(Cost::of(Some(0), &used, &Sent::Here), Cost::Micros(0));
+        assert_eq!(cost_of(Some(0), &used, &Sent::Here), Cost::Micros(0));
         // No price for a service: not known, which is not nothing.
-        assert_eq!(Cost::of(None, &used, &far), Cost::NoPrice);
+        assert_eq!(cost_of(None, &used, &far), Cost::NoPrice);
         // No price for what is not paid for by the token: nothing is said.
         for place in [Sent::Here, Sent::BuiltIn, Sent::ChatGptPlan, Sent::Unknown] {
-            assert_eq!(Cost::of(None, &used, &place), Cost::NotShown, "{place:?}");
+            assert_eq!(cost_of(None, &used, &place), Cost::NotShown, "{place:?}");
         }
     }
 
@@ -537,17 +376,17 @@ mod tests {
         let silent = Usage::default();
         // The engine prices no tokens at nothing. That is not the cost.
         for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(Cost::of(Some(0), &silent, place), Cost::NotReported);
+            assert_eq!(cost_of(Some(0), &silent, place), Cost::NotReported);
         }
         // Without a price it is the price that is missing, or nothing is.
-        assert_eq!(Cost::of(None, &silent, &far), Cost::NoPrice);
-        assert_eq!(Cost::of(None, &silent, &Sent::Here), Cost::NotShown);
+        assert_eq!(cost_of(None, &silent, &far), Cost::NoPrice);
+        assert_eq!(cost_of(None, &silent, &Sent::Here), Cost::NotShown);
         // Tokens from a cache alone are a report.
         let cached = Usage {
             cache_read_tokens: 10,
             ..silent
         };
-        assert_eq!(Cost::of(Some(3), &cached, &far), Cost::Micros(3));
+        assert_eq!(cost_of(Some(3), &cached, &far), Cost::Micros(3));
     }
 
     #[test]

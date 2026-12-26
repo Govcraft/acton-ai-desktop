@@ -18,14 +18,13 @@ use std::sync::Arc;
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
     ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries, LoadConversation,
-    LoadTurnNotes, MAX_TURN_NOTE_BYTES, PersistenceConfig, PersistenceError, SaveSessionTurn,
-    SchemaState, SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote,
-    schema_state,
+    LoadTurnNotes, PersistenceConfig, PersistenceError, SaveSessionTurn, SchemaState,
+    SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote, schema_state,
 };
+use acton_ai::session::note::{self, Kept};
 use acton_ai::types::{AgentId, ConversationId, TurnId};
 
 use super::id::ChatId;
-use super::note::{self, Kept};
 use super::place::Place;
 use super::state::{Listed, Noted, Turn, TurnRecord};
 
@@ -155,14 +154,7 @@ pub(super) const fn noted(conversation: ConversationId) -> LoadTurnNotes {
 pub(super) fn notes(stored: Vec<TurnNote>) -> Vec<Kept> {
     stored
         .into_iter()
-        .filter_map(|stored| {
-            let (turn, note) = note::read(&stored.text)?;
-            Some(Kept {
-                turn,
-                engine_turn: Arc::from(stored.turn_id.to_string()),
-                note,
-            })
-        })
+        .filter_map(|stored| note::read(&stored))
         .collect()
 }
 
@@ -174,13 +166,12 @@ pub(super) fn notes(stored: Vec<TurnNote>) -> Vec<Kept> {
 /// that ended before it did. `None` for a note the store would refuse
 /// for its length: it would take the whole turn with it.
 fn written(noted: &Noted, question: usize) -> Option<TurnNote> {
-    let text = noted.note.text(question, MAX_TURN_NOTE_BYTES)?;
     let turn = noted
         .engine_turn
         .as_deref()
         .and_then(|turn| TurnId::parse(turn).ok())
         .unwrap_or_default();
-    Some(TurnNote::new(turn, text))
+    noted.note.for_turn(turn, question)
 }
 
 /// The request that saves one turn, whole or not at all.
@@ -249,6 +240,7 @@ pub(super) fn delete(chat: &ChatId) -> DeleteSession {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::memory::MAX_TURN_NOTE_BYTES;
     use acton_ai::messages::Message;
 
     use super::*;
@@ -330,32 +322,41 @@ mod tests {
     }
 
     fn stopped() -> note::Note {
-        note::Note {
-            ending: note::Ending::Stopped,
-            ..note::Note::default()
-        }
+        note::Note::ended(note::Ending::Stopped)
     }
 
     #[test]
     fn a_turns_note_is_saved_under_the_engines_name_for_the_turn_and_read_back() {
-        let engine_turn = TurnId::new().to_string();
-        let turn = noted_turn(Some(&engine_turn), stopped());
+        let engine_turn = TurnId::new();
+        let turn = noted_turn(Some(&engine_turn.to_string()), stopped());
 
         let request = save(ConversationId::new(), turn, Some(4));
         let stored = request.turn.note.expect("the turn has its note");
-        assert_eq!(stored.turn_id.to_string(), engine_turn);
+        assert_eq!(stored.turn_id, engine_turn);
 
-        // As the store gives them back, with one that is not the app's
+        // As the store gives them back, with one that is no such note
         // among them.
         let other = TurnNote::new(TurnId::new(), "the tools ran fine");
         let read = notes(vec![other, stored]);
-        assert_eq!(
-            read,
-            [Kept {
-                turn: 4,
-                engine_turn: Arc::from(engine_turn),
-                note: stopped(),
-            }]
+        assert_eq!(read, [Kept::new(4, engine_turn, stopped())]);
+    }
+
+    #[test]
+    fn a_note_this_app_wrote_under_its_own_name_is_still_read() {
+        // As the app saved a turn before the format moved to the engine.
+        let turn = TurnId::new();
+        let text = r#"{"app":"acton-ai-desktop","v":1,"turn":2,"ending":"stopped"}"#;
+        let read = notes(vec![TurnNote::new(turn.clone(), text)]);
+        assert_eq!(read, [Kept::new(2, turn, stopped())]);
+
+        // And it is saved under the engine's name from here on, which the
+        // command reads as well.
+        let request = save(ConversationId::new(), noted_turn(None, stopped()), Some(2));
+        let stored = request.turn.note.expect("the turn has its note");
+        assert!(
+            stored
+                .text
+                .starts_with(r#"{"app":"acton-ai","v":1,"turn":2"#)
         );
     }
 
@@ -385,10 +386,8 @@ mod tests {
     fn a_note_the_store_would_refuse_is_left_out_and_the_turn_is_saved() {
         // A note is cut to size before it gets here. One that was not
         // must not take the turn with it.
-        let long = note::Note {
-            shown: Some("a".repeat(MAX_TURN_NOTE_BYTES + 1)),
-            ..stopped()
-        };
+        let mut long = stopped();
+        long.shown = Some("a".repeat(MAX_TURN_NOTE_BYTES + 1));
 
         let request = save(ConversationId::new(), noted_turn(None, long), Some(0));
         assert_eq!(request.turn.note, None);
