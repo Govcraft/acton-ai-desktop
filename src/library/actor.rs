@@ -1,0 +1,179 @@
+//! The actor that owns the list of saved chats.
+//!
+//! It is the only thing that asks the store to change anything. A session
+//! tells it that a turn ended, the window tells it what the person wants,
+//! and the store's answers come back to it as messages. What to do about
+//! each is decided in [`super::state`]; this file carries the decisions
+//! out.
+
+use acton_ai::memory::{
+    ListSessions, OperationCompleted, SessionCreated, SessionList, SessionTurnSaved,
+};
+use acton_reactive::prelude::runtime::sync::watch;
+use acton_reactive::prelude::*;
+
+use super::id::ChatId;
+use super::state::{Effect, Event, Keeps, LibraryState, LibraryView, Turn};
+use super::store;
+
+/// What the person does about the saved chats.
+#[acton_message]
+pub enum LibraryIntent {
+    /// Delete this chat. The window has asked whether they are sure.
+    Delete(ChatId),
+    /// Read the list again.
+    Refresh,
+    /// The notice has been read.
+    NoticeRead,
+}
+
+/// A turn of a chat ended, however it ended. Sent by the chat's session.
+#[acton_message]
+pub struct TurnEnded(pub Turn);
+
+/// The library's first message to each of its incarnations.
+#[acton_message]
+struct Up;
+
+/// What a library starts with.
+#[derive(Clone, Debug)]
+pub(super) struct Parts {
+    /// The store, with its file open.
+    pub(super) store: ActorHandle,
+    /// Whether the chats outlive the app.
+    pub(super) keeps: Keeps,
+    /// Where the window reads the list from.
+    pub(super) feed: watch::Sender<LibraryView>,
+}
+
+/// The saved chats and what is on its way to the store.
+#[acton_actor(no_default)]
+pub(super) struct Library {
+    state: LibraryState,
+    feed: watch::Sender<LibraryView>,
+    store: Option<ActorHandle>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            state: LibraryState::default(),
+            feed: watch::Sender::new(LibraryView::default()),
+            store: None,
+        }
+    }
+}
+
+/// A request on its way to the store, with this actor as the place its
+/// answer comes back to.
+type Asked = (OutboundEnvelope, Effect);
+
+/// Sets up a library: its state, its handlers and its hooks.
+///
+/// The supervisor calls this for every incarnation. One that had to be
+/// started again reads the list afresh. A change the last one was waiting
+/// for is not asked for twice: the store has it or said why not, and the
+/// list shows which.
+pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts) {
+    library.model.feed = parts.feed.clone();
+    library.model.state = LibraryState::new(parts.keeps);
+    library.model.store = Some(parts.store.clone());
+
+    // Every handler changes the state, so every one takes its turn. What
+    // it waits for is handing its requests to the store's mailbox, never
+    // an answer.
+    library
+        .mutate_on::<Up>(|actor, _| Reply::pending(deliver(advance(actor, Event::Started))))
+        .mutate_on::<TurnEnded>(|actor, ctx| {
+            let TurnEnded(turn) = ctx.message().clone();
+            Reply::pending(deliver(advance(actor, Event::TurnEnded(turn))))
+        })
+        .mutate_on::<LibraryIntent>(|actor, ctx| {
+            let event = match ctx.message().clone() {
+                LibraryIntent::Delete(chat) => Event::DeleteAsked(chat),
+                LibraryIntent::Refresh => Event::Refresh,
+                LibraryIntent::NoticeRead => Event::NoticeRead,
+            };
+            Reply::pending(deliver(advance(actor, event)))
+        })
+        .mutate_on::<SessionList>(|actor, ctx| {
+            let listed = ctx
+                .message()
+                .result
+                .clone()
+                .map(|sessions| sessions.into_iter().filter_map(store::listed).collect())
+                .map_err(|error| store::why(&error));
+            Reply::pending(deliver(advance(actor, Event::Listed(listed))))
+        })
+        .mutate_on::<SessionCreated>(|actor, ctx| {
+            let created = ctx
+                .message()
+                .result
+                .clone()
+                .map_err(|error| store::why(&error));
+            Reply::pending(deliver(advance(actor, Event::Created(created))))
+        })
+        .mutate_on::<SessionTurnSaved>(|actor, ctx| {
+            let saved = ctx
+                .message()
+                .result
+                .clone()
+                .map(drop)
+                .map_err(|error| store::why(&error));
+            Reply::pending(deliver(advance(actor, Event::Done(saved))))
+        })
+        // The store answers a deletion with this. It is the only request of
+        // the library's that it answers so.
+        .mutate_on::<OperationCompleted>(|actor, ctx| {
+            let done = ctx
+                .message()
+                .result
+                .clone()
+                .map_err(|error| store::why(&error));
+            Reply::pending(deliver(advance(actor, Event::Done(done))))
+        });
+
+    // The window may already be open, so say at once what is known, and
+    // then read the list.
+    library.after_start(|actor| {
+        actor.model.feed.send_replace(actor.model.state.view());
+        let handle = actor.handle().clone();
+        Reply::pending(async move { handle.send(Up).await })
+    });
+}
+
+/// Feeds one event to the state machine and publishes the result. Returns
+/// what there is to ask the store.
+fn advance(actor: &mut ManagedActor<Started, Library>, event: Event) -> Vec<Asked> {
+    let effects = actor.model.state.apply(event);
+    actor.model.feed.send_replace(actor.model.state.view());
+    let Some(store) = actor.model.store.as_ref() else {
+        return Vec::new();
+    };
+    effects
+        .into_iter()
+        .map(|effect| {
+            // The answer comes back to this actor's own mailbox.
+            let envelope = actor.handle().create_envelope(Some(store.reply_address()));
+            (envelope, effect)
+        })
+        .collect()
+}
+
+/// Hands the store its requests, in order.
+///
+/// The one thing a handler of this actor waits for: room in the store's
+/// mailbox. One change is out at a time, so neither mailbox is ever near
+/// full, and this never waits for an answer.
+async fn deliver(asked: Vec<Asked>) {
+    for (envelope, effect) in asked {
+        match effect {
+            Effect::List => envelope.send(ListSessions).await,
+            Effect::Create { chat, prompt } => envelope.send(store::create(&chat, &prompt)).await,
+            Effect::Save { conversation, turn } => {
+                envelope.send(store::save(conversation, turn)).await;
+            }
+            Effect::Delete(chat) => envelope.send(store::delete(&chat)).await,
+        }
+    }
+}
