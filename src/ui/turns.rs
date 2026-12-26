@@ -4,7 +4,7 @@
 //! answer are one numbered turn. This grouping is a pure function of the
 //! published view, so the window holds no conversation state of its own.
 
-use crate::chat::{ChatView, Ending, LiveView, Role, Row, ToolCall};
+use crate::chat::{ChatView, Ending, LiveView, Role, Row, Step, ToolCall};
 
 /// The answer half of a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +59,13 @@ impl Turn {
     pub fn status(&self) -> String {
         self.progress()
             .map_or_else(idle_hint, |progress| format!("{progress} · Esc stops"))
+    }
+
+    /// Whether this turn waits for the person's yes or no to a call. The
+    /// work stands still until they answer.
+    #[must_use]
+    pub fn asks(&self) -> bool {
+        matches!(&self.answer, Answer::Live(live) if live.step == Step::Asking)
     }
 
     /// What this turn is doing and for how long, while its answer is
@@ -183,7 +190,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::chat::{EntryId, Step};
+    use crate::chat::EntryId;
 
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
@@ -205,6 +212,37 @@ mod tests {
 
     fn question(turn: &Turn) -> Option<&str> {
         turn.question.as_ref().map(|row| row.text.as_ref())
+    }
+
+    #[test]
+    fn a_turn_says_when_it_waits_for_the_persons_answer() {
+        let rows = [(Role::User, "write notes.txt")];
+        let mut running = view(&rows, Some(""));
+        let writing = turns(&running);
+        let last = writing.last().expect("a turn");
+        assert!(!last.asks());
+        assert_eq!(
+            last.progress().as_deref(),
+            Some("Writing the answer · 0:01")
+        );
+        assert_eq!(last.status(), "Writing the answer · 0:01 · Esc stops");
+
+        if let Some(live) = running.live.as_mut() {
+            live.step = Step::Asking;
+        }
+        let asking = turns(&running);
+        let last = asking.last().expect("a turn");
+        assert!(last.asks());
+        assert_eq!(last.progress().as_deref(), Some("Waiting on you · 0:01"));
+
+        // A turn that has ended is doing nothing and asks nothing.
+        let ended = turns(&view(
+            &[(Role::User, "one"), (Role::Assistant, "first")],
+            None,
+        ));
+        let last = ended.last().expect("a turn");
+        assert!(!last.asks());
+        assert_eq!(last.progress(), None);
     }
 
     #[test]
