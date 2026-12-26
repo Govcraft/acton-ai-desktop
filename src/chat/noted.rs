@@ -1,0 +1,617 @@
+//! A turn as its note keeps it, and a saved chat as it is drawn again.
+//!
+//! The messages of a saved chat hold what was said. What the window
+//! showed besides is in the note the app keeps with each turn
+//! ([`crate::library::note`]): the calls, how the turn ended, what it took
+//! and where it was answered. [`of`] makes the note from the row a turn
+//! left, and [`drawn`] puts the two together again when the chat is
+//! opened.
+//!
+//! Both are pure. The note's format is not known here: this file knows
+//! the rows, and the note's own module knows how it is written.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::messages::{Message, MessageRole};
+use serde_json::Value;
+
+use super::state::{ChatState, Ending, Receipt, Role, Row};
+use super::tools::{Consent, Progress, Shortened, ToolCall};
+use crate::library::note::{self, AnsweredBy, Kept, Note};
+
+/// What stands under the start of an answer when the rest of it was not
+/// kept and no message holds it.
+const CUT_SHORT: &str = "\n\n[The rest of this answer was not saved with the chat.]";
+
+/// The row a message of a chat shows as, if it shows at all.
+///
+/// System and tool messages are the engine's own business, and so is a
+/// summary the engine wrote of older messages: it is a note to the model,
+/// worded as one, and nothing the person said.
+pub(super) fn restored_row(message: &Message) -> Option<Row> {
+    let role = match message.role {
+        MessageRole::User if note::is_question(message) => Role::User,
+        MessageRole::Assistant => Role::Assistant,
+        MessageRole::User | MessageRole::System | MessageRole::Tool => return None,
+    };
+    let text = message.text();
+    (!text.trim().is_empty()).then(|| Row::complete(role, &text))
+}
+
+/// The answer the messages of one turn give when they are drawn again:
+/// every piece the model wrote, a blank line between two.
+fn answer_text(answered: &[Message]) -> String {
+    ChatState::restored(answered.iter().filter_map(restored_row))
+        .rows()
+        .iter()
+        .filter(|row| row.role == Role::Assistant)
+        .map(|row| &*row.text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn kept_consent(consent: &Consent) -> note::Consent {
+    match consent {
+        Consent::NotAsked => note::Consent::NotAsked,
+        Consent::Allowed => note::Consent::Allowed,
+        Consent::AlwaysAllowed => note::Consent::AlwaysAllowed,
+        Consent::Declined => note::Consent::Declined,
+        // A question that is still up when its turn is saved was never
+        // answered.
+        Consent::Asking { .. } | Consent::Unanswered => note::Consent::Unanswered,
+    }
+}
+
+fn kept_call(tool: &ToolCall) -> note::Tool {
+    note::Tool {
+        call: tool.call.to_string(),
+        name: tool.name.to_string(),
+        arguments: (*tool.arguments).clone(),
+        arguments_clipped: None,
+        at: tool.at,
+        consent: kept_consent(&tool.consent),
+        result: match &tool.progress {
+            Progress::Finished {
+                success,
+                summary,
+                output,
+            } => Some(note::Returned {
+                success: *success,
+                summary: summary.to_string(),
+                output: output.as_deref().cloned(),
+                output_clipped: None,
+            }),
+            Progress::Running | Progress::Unfinished => None,
+        },
+    }
+}
+
+/// The note for the turn that left `row`.
+///
+/// `by` is what answered it and `answered` are the messages the turn
+/// left after its question, as they are saved. The answer's text goes
+/// into the note only when those messages would not give the same text
+/// back: a turn that was stopped leaves none of it among them, and an
+/// answer that called tools is there in pieces, while each call says
+/// where in the text as it arrived it was made.
+///
+/// Nothing is cleaned or cut here. Whoever saves the note does both, in
+/// that order.
+#[must_use]
+pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
+    let (ending, why) = match &row.ending {
+        Ending::Complete => (note::Ending::Complete, None),
+        Ending::Stopped => (note::Ending::Stopped, None),
+        Ending::Failed(why) => (note::Ending::Failed, Some(why.to_string())),
+        Ending::Unanswered => (note::Ending::Unanswered, None),
+    };
+    let shown =
+        (!row.text.is_empty() && *row.text != *answer_text(answered)).then(|| row.text.to_string());
+    Note {
+        ending,
+        why,
+        shown,
+        shown_clipped: None,
+        answered_by: by,
+        receipt: row.receipt.as_ref().map(|receipt| note::Receipt {
+            elapsed_ms: u64::try_from(receipt.elapsed.as_millis()).unwrap_or(u64::MAX),
+            input_tokens: receipt.input_tokens,
+            cached_tokens: receipt.cached_tokens,
+            output_tokens: receipt.output_tokens,
+        }),
+        tools: row.tools.iter().map(kept_call).collect(),
+        tools_dropped: None,
+    }
+}
+
+/// A place in `text` that is no further than `at` and lies between two
+/// characters.
+fn within(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
+    let (arguments, given) = match &tool.arguments_clipped {
+        Some(cut) => (Value::String(cut.head.clone()), Some(cut.bytes)),
+        None => (tool.arguments.clone(), None),
+    };
+    let (progress, returned) = match &tool.result {
+        None => (Progress::Unfinished, None),
+        Some(result) => {
+            let (output, bytes) = match &result.output_clipped {
+                Some(cut) => (Some(Value::String(cut.head.clone())), Some(cut.bytes)),
+                None => (result.output.clone(), None),
+            };
+            let progress = Progress::Finished {
+                success: result.success,
+                summary: Arc::from(result.summary.as_str()),
+                output: output.map(Arc::new),
+            };
+            (progress, bytes)
+        }
+    };
+    ToolCall {
+        call: Arc::from(tool.call.as_str()),
+        name: Arc::from(tool.name.as_str()),
+        arguments: Arc::new(arguments),
+        at: within(text, tool.at),
+        consent: match tool.consent {
+            note::Consent::NotAsked => Consent::NotAsked,
+            note::Consent::Allowed => Consent::Allowed,
+            note::Consent::AlwaysAllowed => Consent::AlwaysAllowed,
+            note::Consent::Declined => Consent::Declined,
+            note::Consent::Unanswered => Consent::Unanswered,
+        },
+        progress,
+        shortened: Shortened {
+            arguments: given,
+            output: returned,
+        },
+    }
+}
+
+/// An answer's row with what its turn's note holds.
+fn noted(mut row: Row, kept: &Kept) -> Row {
+    let note = &kept.note;
+    match (&note.shown, note.shown_clipped) {
+        (Some(shown), None) => row.text = Arc::from(shown.as_str()),
+        // Only its start was kept. What the messages hold is whole, so
+        // that is shown where there is any.
+        (Some(shown), Some(_)) if row.text.is_empty() => {
+            row.text = Arc::from(format!("{shown}{CUT_SHORT}"));
+        }
+        _ => {}
+    }
+    row.tools = note
+        .tools
+        .iter()
+        .map(|tool| restored_call(tool, &row.text))
+        .collect();
+    row.ending = match note.ending {
+        note::Ending::Complete => Ending::Complete,
+        note::Ending::Stopped => Ending::Stopped,
+        note::Ending::Failed => Ending::Failed(Arc::from(note.why.as_deref().unwrap_or_default())),
+        // The note does not say, so the messages do: an answer that is
+        // there ran to its end, and one that is not was never on record.
+        note::Ending::Unanswered => row.ending,
+    };
+    row.receipt = note.receipt.map(|receipt| Receipt {
+        elapsed: Duration::from_millis(receipt.elapsed_ms),
+        input_tokens: receipt.input_tokens,
+        cached_tokens: receipt.cached_tokens,
+        output_tokens: receipt.output_tokens,
+        turn: Arc::clone(&kept.engine_turn),
+        model: Arc::from(note.answered_by.as_ref().map_or("", |by| by.model.as_str())),
+    });
+    row
+}
+
+/// The rows a saved chat is drawn as when it is opened again.
+///
+/// `said` is everything the store holds of the chat and `notes` are the
+/// notes it holds, in any order. Every question gets an answer row. A
+/// turn with a note is drawn as the window showed it: its calls, how it
+/// ended and what it took. A turn with none, such as one saved before the
+/// app kept notes, is drawn from its messages: what was said, and a row
+/// that says so where no answer is on record.
+#[must_use]
+pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
+    // Which question each question row is. A note names its question by
+    // that number, counted over all of them, shown or not.
+    let mut numbers = Vec::new();
+    let mut rows = Vec::new();
+    let mut questions = 0;
+    for message in said {
+        let asked = note::is_question(message);
+        if let Some(row) = restored_row(message) {
+            if asked {
+                numbers.push(questions);
+            }
+            rows.push(row);
+        }
+        questions += usize::from(asked);
+    }
+    let placed = note::by_question(notes.iter().cloned(), questions);
+    let mut numbers = numbers.into_iter();
+    // The note of the question whose answer comes next.
+    let mut due: Option<&Kept> = None;
+    ChatState::restored(rows)
+        .rows()
+        .iter()
+        .map(|row| match row.role {
+            Role::User => {
+                due = numbers
+                    .next()
+                    .and_then(|number| placed.get(number))
+                    .and_then(Option::as_ref);
+                row.clone()
+            }
+            Role::Assistant => match due.take() {
+                Some(kept) => noted(row.clone(), kept),
+                None => row.clone(),
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_ai::memory::{COMPACTION_NOTICE, summary_message};
+    use serde_json::json;
+
+    use super::*;
+    use crate::library::note::{NOTE_MAX, Sent, VALUE_MAX};
+
+    const ENGINE_TURN: &str = "turn_01h455vb4pex5vsknk084sn02q";
+
+    fn by(model: &str, place: Sent) -> Option<AnsweredBy> {
+        Some(AnsweredBy {
+            provider: "local".to_owned(),
+            model: model.to_owned(),
+            place,
+        })
+    }
+
+    /// A note as the store gives it back: written, and read again.
+    fn kept(turn: usize, note: &Note) -> Kept {
+        let text = note.text(turn, NOTE_MAX).expect("the note is written");
+        let (turn, note) = note::read(&text).expect("the note is read");
+        Kept {
+            turn,
+            engine_turn: Arc::from(ENGINE_TURN),
+            note,
+        }
+    }
+
+    fn call(name: &str, at: usize, consent: Consent, progress: Progress) -> ToolCall {
+        ToolCall {
+            call: Arc::from(format!("call_{name}")),
+            name: Arc::from(name),
+            arguments: Arc::new(json!({ "path": "notes.txt" })),
+            at,
+            consent,
+            progress,
+            shortened: Shortened::default(),
+        }
+    }
+
+    fn returned(output: Value) -> Progress {
+        Progress::Finished {
+            success: true,
+            summary: Arc::from("read 14 lines"),
+            output: Some(Arc::new(output)),
+        }
+    }
+
+    /// What a row shows, without the name it happens to have.
+    fn shown(row: &Row) -> (Role, &str, &[ToolCall], &Ending, Option<&Receipt>) {
+        (
+            row.role,
+            &row.text,
+            &row.tools,
+            &row.ending,
+            row.receipt.as_ref(),
+        )
+    }
+
+    #[test]
+    fn a_saved_chat_is_drawn_as_what_was_said_in_it() {
+        let said = [
+            Message::system("Be brief."),
+            Message::user("one"),
+            Message::assistant("First."),
+            // What the engine wrote for the model when the chat grew long.
+            summary_message("They asked for one."),
+            Message::user("two"),
+            // Stopped before an answer came.
+            Message::user("three"),
+            Message::assistant("Third."),
+        ];
+
+        let rows = drawn(&said, &[]);
+        let texts: Vec<(Role, &str)> = rows.iter().map(|row| (row.role, &*row.text)).collect();
+        assert_eq!(
+            texts,
+            [
+                (Role::User, "one"),
+                (Role::Assistant, "First."),
+                (Role::User, "two"),
+                (Role::Assistant, ""),
+                (Role::User, "three"),
+                (Role::Assistant, "Third."),
+            ]
+        );
+        assert_eq!(rows[3].ending, Ending::Unanswered);
+        // What a turn took is not in the messages.
+        assert!(rows.iter().all(|row| row.receipt.is_none()));
+    }
+
+    #[test]
+    fn a_question_that_only_quotes_the_engines_notice_is_still_shown() {
+        let quoted = format!("what does \"{COMPACTION_NOTICE}\" mean?");
+        let rows = drawn(&[Message::user(&quoted)], &[]);
+        assert_eq!(&*rows[0].text, quoted);
+    }
+
+    #[test]
+    fn a_turn_with_calls_is_drawn_again_as_the_window_showed_it() {
+        // The text as it arrived: two rounds, with the calls between.
+        let streamed = "Let me look.The file has fourteen lines.";
+        let row = Row {
+            tools: [
+                call(
+                    "read_file",
+                    12,
+                    Consent::NotAsked,
+                    returned(json!({ "text": "fourteen lines" })),
+                ),
+                call("write_file", 12, Consent::Declined, Progress::Unfinished),
+                call(
+                    "bash",
+                    12,
+                    Consent::AlwaysAllowed,
+                    Progress::Finished {
+                        success: false,
+                        summary: Arc::from("exit code 2"),
+                        output: None,
+                    },
+                ),
+            ]
+            .into(),
+            receipt: Some(Receipt {
+                elapsed: Duration::from_millis(4_210),
+                input_tokens: 1_200,
+                cached_tokens: 800,
+                output_tokens: 310,
+                turn: Arc::from(ENGINE_TURN),
+                model: Arc::from("gemma3:27b"),
+            }),
+            ..Row::complete(Role::Assistant, streamed)
+        };
+        // The engine keeps the answer in the pieces the rounds gave.
+        let answered = [
+            Message::assistant("Let me look."),
+            Message::assistant("The file has fourteen lines."),
+        ];
+
+        let note = of(&row, by("gemma3:27b", Sent::Here), &answered);
+        // The messages would give the pieces a blank line apart, where
+        // the calls say they were made twelve bytes into the text.
+        assert_eq!(note.shown.as_deref(), Some(streamed));
+
+        let mut said = vec![Message::user("how long is notes.txt?")];
+        said.extend(answered);
+        let rows = drawn(&said, &[kept(0, &note)]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(shown(&rows[1]), shown(&row));
+    }
+
+    #[test]
+    fn an_answer_the_messages_give_back_is_not_kept_twice() {
+        let row = Row::complete(Role::Assistant, "Third.");
+        let note = of(&row, None, &[Message::assistant("Third.")]);
+
+        assert_eq!(note.shown, None);
+        assert_eq!(note.ending, note::Ending::Complete);
+        assert!(note.tools.is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_was_stopped_keeps_what_had_arrived_and_says_it_was_stopped() {
+        let row = Row {
+            ending: Ending::Stopped,
+            tools: [call(
+                "bash",
+                9,
+                Consent::Asking {
+                    approval: crate::chat::ApprovalId::new(),
+                    waited: Duration::from_secs(2),
+                    open: true,
+                },
+                Progress::Running,
+            )]
+            .into(),
+            ..Row::complete(Role::Assistant, "I will run")
+        };
+        // A turn that was stopped leaves its question alone.
+        let note = of(
+            &row,
+            by("far-model", Sent::Host("api.example.com".to_owned())),
+            &[],
+        );
+        assert_eq!(note.shown.as_deref(), Some("I will run"));
+        assert_eq!(note.tools[0].consent, note::Consent::Unanswered);
+        assert_eq!(note.tools[0].result, None);
+        assert_eq!(note.receipt, None);
+
+        let rows = drawn(&[Message::user("run it")], &[kept(0, &note)]);
+        assert_eq!(&*rows[1].text, "I will run");
+        assert_eq!(rows[1].ending, Ending::Stopped);
+        assert_eq!(rows[1].tools[0].consent, Consent::Unanswered);
+        assert_eq!(rows[1].tools[0].progress, Progress::Unfinished);
+        assert_eq!(rows[1].tools[0].at, 9);
+    }
+
+    #[test]
+    fn a_turn_that_failed_says_why_again() {
+        let row = Row {
+            ending: Ending::Failed(Arc::from("the model refused the request")),
+            ..Row::complete(Role::Assistant, "")
+        };
+        let note = of(&row, None, &[]);
+        assert_eq!(note.shown, None);
+
+        let rows = drawn(&[Message::user("hello")], &[kept(0, &note)]);
+        assert_eq!(
+            rows[1].ending,
+            Ending::Failed(Arc::from("the model refused the request"))
+        );
+        assert_eq!(&*rows[1].text, "");
+    }
+
+    #[test]
+    fn each_note_is_drawn_with_the_question_it_names_and_no_other() {
+        let said = [
+            Message::user("one"),
+            Message::assistant("First."),
+            // Saved before the app kept notes, or its note was lost.
+            Message::user("two"),
+            Message::assistant("Second."),
+            summary_message("They asked for one and two."),
+            Message::user("three"),
+            Message::assistant("Third."),
+        ];
+        let receipt = |tokens| Row {
+            receipt: Some(Receipt {
+                elapsed: Duration::from_secs(1),
+                input_tokens: tokens,
+                cached_tokens: 0,
+                output_tokens: 1,
+                turn: Arc::from(ENGINE_TURN),
+                model: Arc::from("gemma3:27b"),
+            }),
+            ..Row::complete(Role::Assistant, "")
+        };
+        let first = of(&receipt(100), by("gemma3:27b", Sent::Here), &[]);
+        let third = of(&receipt(300), by("gemma3:27b", Sent::Here), &[]);
+        // In the order the store happens to give them, with one for a
+        // question the chat does not have.
+        let notes = [kept(2, &third), kept(9, &third), kept(0, &first)];
+
+        let rows = drawn(&said, &notes);
+        let sent: Vec<Option<u64>> = rows
+            .iter()
+            .filter(|row| row.role == Role::Assistant)
+            .map(|row| row.receipt.as_ref().map(|receipt| receipt.input_tokens))
+            .collect();
+        // The summary between them is no question, so the third question
+        // is still the third.
+        assert_eq!(sent, [Some(100), None, Some(300)]);
+        assert_eq!(&*rows[3].text, "Second.");
+        assert_eq!(rows[3].ending, Ending::Complete);
+    }
+
+    #[test]
+    fn what_was_too_long_to_keep_comes_back_as_its_start_and_says_how_long_it_was() {
+        let long = "o".repeat(VALUE_MAX * 2);
+        let row = Row {
+            tools: [call(
+                "read_file",
+                0,
+                Consent::NotAsked,
+                returned(Value::String(long.clone())),
+            )]
+            .into(),
+            ..Row::complete(Role::Assistant, "Done.")
+        };
+        let note = of(&row, None, &[Message::assistant("Done.")]).clipped();
+
+        let rows = drawn(&[Message::user("read it")], &[kept(0, &note)]);
+        let again = &rows[1].tools[0];
+        assert_eq!(again.shortened.output, Some(long.len() + 2));
+        assert_eq!(again.shortened.arguments, None);
+        let Progress::Finished {
+            output: Some(output),
+            ..
+        } = &again.progress
+        else {
+            panic!("the call returned: {:?}", again.progress);
+        };
+        let start = output.as_str().expect("the start is text");
+        assert!(long.starts_with(start) && start.len() < long.len());
+        // The arguments were short, and are whole.
+        assert_eq!(*again.arguments, json!({ "path": "notes.txt" }));
+    }
+
+    #[test]
+    fn a_call_is_never_placed_past_the_text_or_inside_a_character() {
+        let mut note = of(&Row::complete(Role::Assistant, "né"), None, &[]);
+        note.tools = vec![
+            note::Tool {
+                call: "a".to_owned(),
+                name: "bash".to_owned(),
+                arguments: Value::Null,
+                arguments_clipped: None,
+                at: 2,
+                consent: note::Consent::NotAsked,
+                result: None,
+            },
+            note::Tool {
+                call: "b".to_owned(),
+                name: "bash".to_owned(),
+                arguments: Value::Null,
+                arguments_clipped: None,
+                at: 4_000,
+                consent: note::Consent::NotAsked,
+                result: None,
+            },
+        ];
+
+        let rows = drawn(&[Message::user("hello")], &[kept(0, &note)]);
+        let at: Vec<usize> = rows[1].tools.iter().map(|tool| tool.at).collect();
+        assert_eq!(at, [1, 3]);
+    }
+
+    #[test]
+    fn a_note_that_does_not_say_how_its_turn_ended_leaves_that_to_the_messages() {
+        let unsaid = Note {
+            ending: note::Ending::Unanswered,
+            ..Note::default()
+        };
+        let said = [
+            Message::user("one"),
+            Message::assistant("First."),
+            Message::user("two"),
+        ];
+
+        let rows = drawn(&said, &[kept(0, &unsaid), kept(1, &unsaid)]);
+        assert_eq!(rows[1].ending, Ending::Complete);
+        assert_eq!(rows[3].ending, Ending::Unanswered);
+    }
+
+    #[test]
+    fn an_answer_whose_start_alone_was_kept_says_so_when_no_message_holds_it() {
+        let cut = Note {
+            ending: note::Ending::Stopped,
+            shown: Some("It began".to_owned()),
+            shown_clipped: Some(90_000),
+            ..Note::default()
+        };
+
+        // Stopped, so no message holds the answer.
+        let rows = drawn(&[Message::user("go on")], &[kept(0, &cut)]);
+        assert_eq!(*rows[1].text, format!("It began{CUT_SHORT}"));
+        // With the whole answer among the messages, that is what shows.
+        let said = [
+            Message::user("go on"),
+            Message::assistant("It began and ended."),
+        ];
+        let rows = drawn(&said, &[kept(0, &cut)]);
+        assert_eq!(&*rows[1].text, "It began and ended.");
+    }
+}

@@ -325,6 +325,7 @@ mod tests {
             at: 0,
             consent,
             progress: Progress::Unfinished,
+            shortened: crate::chat::Shortened::default(),
         };
         let row = Row {
             tools: [

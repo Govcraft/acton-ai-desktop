@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use mti::prelude::*;
 use serde_json::Value;
 
-use super::tools::{Answer, ApprovalId, Consent, Progress, ToolCall};
+use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::account::Effort;
 use crate::trust::Refusal;
 
@@ -430,14 +430,8 @@ impl LiveTool {
     }
 
     /// The call as it stands when its turn ends.
-    fn settled(mut self) -> ToolCall {
-        if self.call.is_asking() {
-            self.call.consent = Consent::Unanswered;
-        }
-        if self.call.is_running() {
-            self.call.progress = Progress::Unfinished;
-        }
-        self.call
+    fn settled(self) -> ToolCall {
+        self.call.settled()
     }
 }
 
@@ -510,6 +504,106 @@ impl Live {
     }
 }
 
+/// What a turn leaves as its row, and the engine's name for the turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finishing {
+    /// The answer's row, as it stands once the turn has ended.
+    pub row: Row,
+    /// The engine's own name for the turn, once it has said so. A turn
+    /// that answered has it in its receipt too. One that was stopped or
+    /// failed has it only here.
+    pub engine_turn: Option<Arc<str>>,
+}
+
+/// What had arrived of an answer when its turn ended.
+struct Arrived {
+    answer: EntryId,
+    /// The text as it streamed.
+    text: String,
+    /// The calls, as they stand at the end of a turn.
+    tools: Arc<[ToolCall]>,
+    /// Since the question was sent.
+    elapsed: Duration,
+    /// The model the question went to.
+    model: Arc<str>,
+}
+
+impl Arrived {
+    /// The row the turn leaves, having ended in `outcome`.
+    fn ended(self, outcome: Outcome) -> Row {
+        let Self {
+            answer,
+            text: streamed,
+            tools,
+            elapsed,
+            model,
+        } = self;
+        match outcome {
+            Outcome::Answered {
+                text,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                turn,
+            } => Row {
+                id: answer,
+                role: Role::Assistant,
+                // Each tool says where in the streamed text it was called,
+                // so an answer with tools keeps the text as it arrived.
+                text: if tools.is_empty() || streamed.is_empty() {
+                    Arc::from(text)
+                } else {
+                    Arc::from(streamed)
+                },
+                tools,
+                ending: Ending::Complete,
+                receipt: Some(Receipt {
+                    elapsed,
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    turn: Arc::from(turn),
+                    model,
+                }),
+            },
+            Outcome::Stopped => Row {
+                id: answer,
+                role: Role::Assistant,
+                text: Arc::from(streamed),
+                tools,
+                ending: Ending::Stopped,
+                receipt: None,
+            },
+            Outcome::Failed { reason } => Row {
+                id: answer,
+                role: Role::Assistant,
+                text: Arc::from(streamed),
+                tools,
+                ending: Ending::Failed(Arc::from(reason)),
+                receipt: None,
+            },
+        }
+    }
+}
+
+/// The row a turn leaves when the window's last view of it is all there
+/// is to go by: the conversation that held the turn has closed.
+///
+/// `live` is the turn as it was last shown, `outcome` how it ended and
+/// `model` what the question went to. The time it took is the time the
+/// view last showed.
+#[must_use]
+pub fn cut_off(live: &LiveView, outcome: Outcome, model: Arc<str>) -> Row {
+    Arrived {
+        answer: live.id.clone(),
+        text: live.text.to_string(),
+        tools: live.tools.iter().cloned().map(ToolCall::settled).collect(),
+        elapsed: live.elapsed,
+        model,
+    }
+    .ended(outcome)
+}
+
 /// The conversation.
 #[derive(Clone, Debug, Default)]
 pub struct ChatState {
@@ -561,6 +655,12 @@ impl ChatState {
             always: BTreeSet::new(),
             answers: Answers::default(),
         }
+    }
+
+    /// What answers the next message.
+    #[must_use]
+    pub const fn answers(&self) -> &Answers {
+        &self.answers
     }
 
     /// The finished rows.
@@ -789,6 +889,7 @@ impl ChatState {
                 at: live.text.len(),
                 consent: Consent::NotAsked,
                 progress: Progress::Running,
+                shortened: Shortened::default(),
             },
         });
     }
@@ -885,6 +986,7 @@ impl ChatState {
                     at: at_text,
                     consent,
                     progress: Progress::Running,
+                    shortened: Shortened::default(),
                 },
             }),
         }
@@ -980,53 +1082,40 @@ impl ChatState {
         let mut effects = live.withdraw_questions();
         effects.push(Effect::StopClock);
         let tools: Arc<[ToolCall]> = live.tools.into_iter().map(LiveTool::settled).collect();
-        let row = match outcome {
-            Outcome::Answered {
-                text,
-                input_tokens,
-                cached_tokens,
-                output_tokens,
-                turn,
-            } => Row {
-                id: live.answer,
-                role: Role::Assistant,
-                // Each tool says where in the streamed text it was called,
-                // so an answer with tools keeps the text as it arrived.
-                text: if tools.is_empty() || live.text.is_empty() {
-                    Arc::from(text)
-                } else {
-                    Arc::from(live.text)
-                },
-                tools,
-                ending: Ending::Complete,
-                receipt: Some(Receipt {
-                    elapsed,
-                    input_tokens,
-                    cached_tokens,
-                    output_tokens,
-                    turn: Arc::from(turn),
-                    model: live.model,
-                }),
-            },
-            Outcome::Stopped => Row {
-                id: live.answer,
-                role: Role::Assistant,
-                text: Arc::from(live.text),
-                tools,
-                ending: Ending::Stopped,
-                receipt: None,
-            },
-            Outcome::Failed { reason } => Row {
-                id: live.answer,
-                role: Role::Assistant,
-                text: Arc::from(live.text),
-                tools,
-                ending: Ending::Failed(Arc::from(reason)),
-                receipt: None,
-            },
+        let arrived = Arrived {
+            answer: live.answer,
+            text: live.text,
+            tools,
+            elapsed,
+            model: live.model,
         };
-        self.settle(row);
+        self.settle(arrived.ended(outcome));
         effects
+    }
+
+    /// The row a turn in flight would leave if it ended now in `outcome`,
+    /// and the engine's name for the turn if the engine has given one.
+    ///
+    /// Nothing changes: the turn still runs afterwards. This is for
+    /// whoever saves the turn, which happens before the conversation
+    /// hears that it ended. The row is made the way the turn's real end
+    /// makes it, so what is saved is what the window will show.
+    ///
+    /// `None` when no turn is filling `answer`.
+    #[must_use]
+    pub fn ending_in(&self, answer: &EntryId, outcome: Outcome, at: Instant) -> Option<Finishing> {
+        let live = self.live.as_ref().filter(|live| &live.answer == answer)?;
+        let engine_turn = live.engine.clone();
+        let mut after = Self {
+            settled: Arc::default(),
+            live: Some(live.clone()),
+            always: BTreeSet::new(),
+            answers: self.answers.clone(),
+        };
+        // What the end would ask of the session is not carried out.
+        drop(after.finished(answer, outcome, at));
+        let row = after.settled.last().cloned()?;
+        Some(Finishing { row, engine_turn })
     }
 
     fn settle(&mut self, row: Row) {
@@ -2130,5 +2219,109 @@ mod tests {
         assert!(after.settled[1].receipt.is_some());
         assert_eq!(after.live, None);
         assert_eq!(&*after.answers.model, "claude-sonnet");
+    }
+
+    /// A turn with a call that returned and a question nobody has
+    /// answered yet.
+    fn mid_turn(state: &mut ChatState, start: Instant) -> EntryId {
+        let answer = running(state, start);
+        started(
+            state,
+            "call_1",
+            "read_file",
+            serde_json::json!({ "path": "a" }),
+        );
+        ended(state, "call_1", true);
+        ask(
+            state,
+            "call_2",
+            "bash",
+            serde_json::json!({ "command": "ls" }),
+            start + Duration::from_secs(1),
+        );
+        answer
+    }
+
+    #[test]
+    fn what_a_turn_would_leave_is_what_it_then_leaves_and_asking_changes_nothing() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(3);
+        for outcome in [
+            answered("Done."),
+            Outcome::Stopped,
+            Outcome::Failed {
+                reason: "the model refused".to_owned(),
+            },
+        ] {
+            let mut state = ChatState::new();
+            let answer = mid_turn(&mut state, start);
+            let before = state.view();
+
+            let finishing = state
+                .ending_in(&answer, outcome.clone(), end)
+                .expect("a turn is filling that row");
+            // The turn still runs, and its question still stands.
+            assert_eq!(state.view(), before);
+            // The engine's name for the turn, also where no receipt has it.
+            assert_eq!(finishing.engine_turn.as_deref(), Some(TURN));
+
+            state.apply(Event::Finished {
+                answer,
+                outcome,
+                at: end,
+            });
+            assert_eq!(state.view().settled.last(), Some(&finishing.row));
+            // A question that was still up was never answered.
+            assert_eq!(finishing.row.tools[1].consent, Consent::Unanswered);
+            assert_eq!(finishing.row.tools[1].progress, Progress::Unfinished);
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_by_a_turn_that_is_not_running() {
+        let mut state = ChatState::new();
+        let now = Instant::now();
+        assert_eq!(
+            state.ending_in(&EntryId::new(), Outcome::Stopped, now),
+            None
+        );
+
+        let answer = running(&mut state, now);
+        // Another turn's row, such as one that ended a moment ago.
+        assert_eq!(
+            state.ending_in(&EntryId::new(), Outcome::Stopped, now),
+            None
+        );
+        assert!(state.ending_in(&answer, Outcome::Stopped, now).is_some());
+        // Before the engine has named the turn there is no name to give.
+        let mut unnamed = ChatState::new();
+        let (answer, _) = submit(&mut unnamed, "hi", now);
+        let finishing = unnamed
+            .ending_in(&answer, Outcome::Stopped, now)
+            .expect("the turn runs");
+        assert_eq!(finishing.engine_turn, None);
+    }
+
+    #[test]
+    fn the_last_view_of_a_turn_gives_the_row_its_end_would() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(3);
+        for outcome in [answered("Done."), Outcome::Stopped] {
+            let mut state = ChatState::new();
+            let answer = mid_turn(&mut state, start);
+            // The clock last ticked when the turn ended.
+            state.apply(Event::Ticked { at: end });
+            let view = state.view();
+            let live = view.live.as_ref().expect("the turn runs");
+
+            let row = cut_off(live, outcome.clone(), view.answers.model.clone());
+
+            state.apply(Event::Finished {
+                answer,
+                outcome,
+                at: end,
+            });
+            assert_eq!(state.view().settled.last(), Some(&row));
+        }
     }
 }

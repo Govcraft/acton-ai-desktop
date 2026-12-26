@@ -23,6 +23,7 @@
 mod actor;
 pub mod hold;
 pub mod id;
+pub mod note;
 mod owner;
 pub mod place;
 pub mod state;
@@ -44,8 +45,9 @@ use acton_reactive::prelude::*;
 pub use actor::LibraryIntent;
 pub use hold::Hold;
 pub use id::ChatId;
+pub use note::Kept;
 pub use place::{Place, Unsaved};
-pub use state::{Keeps, LibraryView, Listed, Notice, Turn};
+pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn};
 
 use actor::{Left, Library, Parts, TurnEnded};
 use hold::{Claim, Locks};
@@ -152,7 +154,8 @@ impl OpenChat {
     ///
     /// `prompt` is the instructions the chat runs under, for a chat the
     /// store does not know yet. `answered` is empty for a turn that was
-    /// stopped or failed.
+    /// stopped or failed. `note` is what the window showed of the turn
+    /// besides, with nothing of a sign-in in it and cut to what is kept.
     ///
     /// A turn that ends while the library is starting waits for it. One
     /// that ends when there is no library is not saved, and the library's
@@ -163,6 +166,7 @@ impl OpenChat {
         asked: Vec<Message>,
         compactions: Vec<CompactionRecord>,
         answered: Vec<Message>,
+        note: Option<Noted>,
     ) {
         let turn = Turn {
             chat: self.id.clone(),
@@ -171,6 +175,7 @@ impl OpenChat {
             asked,
             compactions,
             answered,
+            note: note.map(Box::new),
         };
         match self.shelf.found().await {
             Ok((library, _)) => match library.current() {
@@ -193,6 +198,10 @@ pub struct Reopened {
     /// The engine's history of it, to go on from: each summary stands
     /// for the messages it covers.
     pub history: Vec<Message>,
+    /// What the app kept of its turns besides what was said, for the
+    /// turns that have a note this version can read. In no order: each
+    /// says which question it belongs to.
+    pub notes: Vec<Kept>,
 }
 
 /// Why a saved chat was not opened.
@@ -286,6 +295,15 @@ impl Shelf {
             .saved(&listed.conversation)
             .await
             .map_err(NotOpened::Unread)?;
+        // The chat is opened without its notes sooner than not at all:
+        // what was said is all there, and where it went is then asked.
+        let notes = self
+            .noted(&listed.conversation)
+            .await
+            .unwrap_or_else(|why| {
+                tracing::warn!(%why, chat = %listed.id, "a chat's notes could not be read");
+                Vec::new()
+            });
         Ok(Reopened {
             chat: OpenChat {
                 id: listed.id.clone(),
@@ -295,7 +313,26 @@ impl Shelf {
             },
             said,
             history,
+            notes,
         })
+    }
+
+    /// What the app kept of a saved chat's turns besides what was said:
+    /// the notes this version can read.
+    ///
+    /// # Errors
+    ///
+    /// Says why when there is no store, it does not answer in time, or it
+    /// cannot read the notes.
+    pub async fn noted(&self, conversation: &ConversationId) -> Result<Vec<Kept>, String> {
+        let (_, store) = self.found().await?;
+        store
+            .ask_with_timeout(store::noted(conversation.clone()), STORE_WAIT)
+            .await
+            .map_err(|error| format!("the saved chats did not answer: {error}"))?
+            .result
+            .map(store::notes)
+            .map_err(|error| error.to_string())
     }
 
     /// Everything that was said in a saved chat, oldest first.
@@ -444,11 +481,16 @@ async fn run(
     };
     match started {
         Ok((library, store, carried)) => {
+            // Before anyone is told where the library is: no turn of this
+            // run is saved yet, so the store's list is every chat that
+            // can have a lock file and no holder. Told first, a chat could
+            // be saved and let go between the list and the clearing, and
+            // lose its file to a list that did not know it.
+            tidy(&store, &locks).await;
             found.send_replace(Whereabouts::Running {
                 library: library.clone(),
                 store: store.clone(),
             });
-            tidy(&store, &locks).await;
             let _ = carried.await;
             settle(&library, left.subscribe()).await;
         }

@@ -17,13 +17,15 @@ use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::AgentId;
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Role, Step, session};
-use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
+use acton_ai_desktop::chat::{ChatView, Consent, Ending, Intent, Progress, Role, Row, Step, noted};
+use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
+use acton_ai_desktop::library::note::{self, Sent};
 use acton_ai_desktop::library::{
     self, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
     Reopened, Unsaved,
 };
 use acton_ai_desktop::scripted::{self, Pace};
+use acton_ai_desktop::trust::{Changes, Sandbox};
 use acton_reactive::prelude::*;
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
@@ -63,6 +65,7 @@ async fn turn(chat: &OpenChat, asked: &str, answered: Option<&str>) {
         vec![Message::user(asked)],
         Vec::new(),
         answered.map(Message::assistant).into_iter().collect(),
+        None,
     )
     .await;
 }
@@ -662,6 +665,151 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
     let (library, closing) = library::begin(Place::File(file), &workers);
     let saved = library.shelf.saved(&conversation).await?;
     assert_eq!(texts(&saved), ["one", scripted::reply_for(1), "two"]);
+
+    // With each turn is what the window showed of it besides: how it
+    // ended, what it took, and where it was answered.
+    let mut notes = library.shelf.noted(&conversation).await?;
+    notes.sort_by_key(|kept| kept.turn);
+    let turns: Vec<usize> = notes.iter().map(|kept| kept.turn).collect();
+    assert_eq!(turns, [0, 1]);
+    assert_eq!(notes[0].note.ending, note::Ending::Complete);
+    assert!(notes[0].note.receipt.is_some());
+    assert_eq!(notes[1].note.ending, note::Ending::Stopped);
+    assert_eq!(notes[1].note.receipt, None);
+    for kept in &notes {
+        let by = kept.note.answered_by.as_ref().ok_or("nothing says who")?;
+        assert_eq!(by.provider, scripted::PROVIDER);
+        assert_eq!(by.model, scripted::MODEL);
+        // The app's own model sends nothing anywhere.
+        assert_eq!(by.place, Sent::BuiltIn);
+    }
+    assert_eq!(
+        note::latest(&library.shelf.said(&conversation).await?, &notes),
+        Some(Sent::BuiltIn)
+    );
+    closing.close().await;
+    Ok(())
+}
+
+/// What a row shows, apart from the name it happens to have. The time a
+/// turn took is kept to the millisecond.
+fn showing(row: &Row) -> impl PartialEq + std::fmt::Debug + '_ {
+    let receipt = row.receipt.as_ref().map(|receipt| {
+        (
+            receipt.elapsed.as_millis(),
+            receipt.input_tokens,
+            receipt.cached_tokens,
+            receipt.output_tokens,
+            &*receipt.turn,
+            &*receipt.model,
+        )
+    });
+    (row.role, &*row.text, &*row.tools, &row.ending, receipt)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let work = tempfile::tempdir()?;
+    std::fs::write(work.path().join("notes.txt"), "fourteen lines")?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+
+    // A turn that calls a tool, one that only answers, and one whose
+    // change the person declines.
+    let tools = ToolSetup::In {
+        folder: work.path().canonicalize()?,
+        changes: Changes::Ask,
+        sandbox: Sandbox::Off,
+    };
+    let (engine, mut bridge) = Engine::launch(Launch {
+        carried: Some(Carried {
+            saved: Some(chat.clone()),
+            ..Carried::default()
+        }),
+        ..Launch::new(Model::Scripted(Pace::INSTANT), tools)
+    })
+    .await?;
+    bridge.intents.send(ask("list"));
+    shown(&mut bridge.feed, "the listing", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    bridge.intents.send(ask("two"));
+    shown(&mut bridge.feed, "the second answer", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    bridge.intents.send(ask("write new.txt"));
+    // A question takes an answer once it has been up for a moment.
+    let open = |view: &ChatView| {
+        view.live
+            .iter()
+            .flat_map(|live| live.tools.iter())
+            .find_map(|tool| match &tool.consent {
+                Consent::Asking {
+                    approval,
+                    open: true,
+                    ..
+                } => Some(approval.clone()),
+                _ => None,
+            })
+    };
+    let asking = shown(&mut bridge.feed, "the question about the write", |view| {
+        open(view).is_some()
+    })
+    .await?;
+    let approval = open(&asking).ok_or("no question is open")?;
+    bridge.intents.send(Intent::Answer {
+        approval,
+        answer: acton_ai_desktop::chat::Answer::No,
+    });
+    let before = shown(&mut bridge.feed, "the third answer", |view| {
+        view.live.is_none() && view.settled.len() == 6
+    })
+    .await?;
+    // What this test is about is on screen: a call that returned, a
+    // receipt, and a call that was declined.
+    assert!(matches!(
+        before.settled[1].tools.first().map(|tool| &tool.progress),
+        Some(Progress::Finished {
+            success: true,
+            output: Some(_),
+            ..
+        })
+    ));
+    assert!(before.settled[3].receipt.is_some());
+    assert_eq!(
+        before.settled[5].tools.first().map(|tool| &tool.consent),
+        Some(&Consent::Declined)
+    );
+    let listed_chat = listed(&mut chats, "all three turns", |view| {
+        view.chats.first().is_some_and(|chat| chat.messages >= 6)
+    })
+    .await?
+    .chats[0]
+        .clone();
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+
+    // The app starts again and the person picks the chat.
+    let (library, closing) = library::begin(Place::File(file), &workers);
+    let reopened = library
+        .shelf
+        .open(&listed_chat)
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    assert_eq!(reopened.notes.len(), 3);
+    let again = noted::drawn(&reopened.said, &reopened.notes);
+    assert_eq!(again.len(), before.settled.len());
+    for (again, before) in again.iter().zip(before.settled.iter()) {
+        assert_eq!(showing(again), showing(before));
+    }
+    drop(reopened);
     closing.close().await;
     Ok(())
 }
@@ -689,6 +837,60 @@ async fn a_turn_that_ends_as_the_app_closes_is_still_saved() -> Outcome {
 
     // The turn itself is in the file, not only the chat's name.
     assert_eq!(messages_in(&file).await?, [(name, 2)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+    let slow = Pace {
+        first: Duration::from_secs(600),
+        between: Duration::ZERO,
+    };
+    let (engine, mut bridge) = Engine::launch(saving(slow, &chat, None)).await?;
+
+    bridge.intents.send(ask("one"));
+    shown(&mut bridge.feed, "the model had the question", |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.step == Step::Thinking)
+    })
+    .await?;
+    // The app closes while the model is still thinking. The session
+    // hangs up the turn and takes no more questions, so what is kept of
+    // the turn is what its last view showed.
+    engine.shutdown().await?;
+    let view = listed(&mut chats, "the question", |view| view.chats.len() == 1).await?;
+    let conversation = view.chats[0].conversation.clone();
+    drop(chat);
+    closing.close().await;
+
+    let (library, closing) = library::begin(Place::File(file), &workers);
+    let said = library.shelf.said(&conversation).await?;
+    assert_eq!(texts(&said), ["one"]);
+    let notes = library.shelf.noted(&conversation).await?;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].turn, 0);
+    assert_eq!(
+        notes[0].note.ending,
+        note::Ending::Stopped,
+        "{:?}",
+        notes[0].note
+    );
+    assert_eq!(
+        notes[0].note.answered_by.as_ref().map(|by| &by.place),
+        Some(&Sent::BuiltIn)
+    );
+    // Opened again, it says that it was stopped, not that nothing is on
+    // record.
+    let rows = noted::drawn(&said, &notes);
+    assert_eq!(rows[1].ending, Ending::Stopped);
+    closing.close().await;
     Ok(())
 }
 
@@ -740,10 +942,11 @@ fn carried(reopened: Reopened) -> Carried {
         chat,
         said,
         history,
+        notes,
     } = reopened;
     Carried {
         messages: history,
-        rows: session::drawn(&said),
+        rows: noted::drawn(&said, &notes),
         saved: Some(chat),
     }
 }

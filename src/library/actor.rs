@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use acton_ai::memory::{OperationCompleted, SessionCreated, SessionSummaryList, SessionTurnSaved};
+use acton_ai::memory::{
+    ConversationLoaded, OperationCompleted, SessionCreated, SessionSummaryList, SessionTurnSaved,
+};
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 
@@ -198,6 +200,12 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
                 .map_err(|error| store::why(&error));
             Reply::pending(deliver(advance(actor, Event::Created(created))))
         })
+        // Only the library's own count comes back here. A window that
+        // reads a chat asks the store itself and gets its own answer.
+        .mutate_on::<ConversationLoaded>(|actor, ctx| {
+            let counted = store::questions(ctx.message());
+            Reply::pending(deliver(advance(actor, Event::Counted(counted))))
+        })
         .mutate_on::<SessionTurnSaved>(|actor, ctx| {
             let saved = ctx
                 .message()
@@ -313,8 +321,15 @@ async fn deliver(asked: Vec<Asked>) {
             Effect::Title { chat, title } => {
                 envelope.send(store::title(&chat, title.as_deref())).await;
             }
-            Effect::Save { conversation, turn } => {
-                envelope.send(store::save(conversation, turn)).await;
+            Effect::Count(conversation) => envelope.send(store::said(conversation)).await,
+            Effect::Save {
+                conversation,
+                turn,
+                question,
+            } => {
+                envelope
+                    .send(store::save(conversation, turn, question))
+                    .await;
             }
             Effect::Delete(chat) => envelope.send(store::delete(&chat)).await,
             // Carried out before anything was handed over.

@@ -394,11 +394,21 @@ fn details(
         ),
         Progress::Running | Progress::Unfinished => None,
     };
+    // A call of a chat that was opened again, of which the chat kept
+    // only the start: nobody should take that start for all of it.
+    let saved =
+        format::shortened_note(tool.shortened.arguments, tool.shortened.output).map(|says| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(says)
+        });
     let details = v_flex()
         .gap(space::S3)
         .children(given)
         .children(extent_note(key, tool, turn, showing, tooling, palette))
-        .children(returned);
+        .children(returned)
+        .children(saved);
     (details, showing)
 }
 
@@ -623,6 +633,7 @@ mod tests {
             at,
             consent,
             progress,
+            shortened: crate::chat::Shortened::default(),
         }
     }
 

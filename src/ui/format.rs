@@ -465,22 +465,74 @@ pub fn leave_question(name: &str, place: &Place, turns: usize) -> String {
     )
 }
 
-/// What the window asks before it opens a saved chat that the model that
-/// answers now would be sent, all of it, somewhere else.
+/// What the window asks before it goes on with a saved chat that the
+/// model that answers now would be sent, all of it, somewhere it was not
+/// answered from last.
 ///
 /// It is the picker's question in the picker's words. The difference is
-/// what the app knows: it keeps no record of where a saved chat has been
-/// sent, and says so instead of saying that it has not been.
-pub fn open_question(model: Option<&str>, place: &Place, chat: &str) -> String {
+/// what the app knows. `last` is where the chat's latest question was
+/// answered, as the chat's own record has it. A chat saved before the app
+/// kept that has none, and the question says so instead of saying that
+/// the chat has not been there.
+pub fn open_question(
+    model: Option<&str>,
+    place: &Place,
+    chat: &str,
+    last: Option<&Place>,
+) -> String {
     let at = whereabouts(place);
     let lead = model.map_or_else(
         || format!("The model that answers now is at {at}"),
         |model| format!("{model} answers from {at}"),
     );
-    format!(
-        "{lead}. The app has no record that the chat \u{201c}{chat}\u{201d} was sent there: all of \
-         it would go with your next message."
-    )
+    let known = match last {
+        Some(Place::Here) => {
+            format!("The chat \u{201c}{chat}\u{201d} was last answered on this machine")
+        }
+        Some(Place::BuiltIn) => format!(
+            "The chat \u{201c}{chat}\u{201d} was last answered by the model built into the app"
+        ),
+        Some(Place::Away(last)) => {
+            format!("The chat \u{201c}{chat}\u{201d} was last answered from {last}")
+        }
+        None => format!(
+            "The app has no record of where the chat \u{201c}{chat}\u{201d} was last answered"
+        ),
+    };
+    format!("{lead}. {known}: all of it would go there with your next message.")
+}
+
+/// What stands under a call of a reopened chat whose arguments or result
+/// were too long to keep whole. `None` for a call that is all there.
+///
+/// `arguments` and `output` are how long each was, in bytes, when only
+/// its start was kept.
+#[must_use]
+pub fn shortened_note(arguments: Option<usize>, output: Option<usize>) -> Option<String> {
+    let of = |what: &str, bytes: usize| format!("the start of {what} ({} in all)", size(bytes));
+    let kept = match (arguments, output) {
+        (None, None) => return None,
+        (Some(given), None) => of("its arguments", given),
+        (None, Some(returned)) => of("what it returned", returned),
+        (Some(given), Some(returned)) => format!(
+            "{} and {}",
+            of("its arguments", given),
+            of("what it returned", returned)
+        ),
+    };
+    Some(format!("Only {kept} was saved with the chat."))
+}
+
+/// A length in bytes, in the unit that reads best.
+fn size(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    if bytes < KIB {
+        format!("{bytes} bytes")
+    } else if bytes < KIB * KIB {
+        format!("{} KB", bytes.div_ceil(KIB))
+    } else {
+        format!("{} MB", bytes.div_ceil(KIB * KIB))
+    }
 }
 
 /// The line on the open chat's card when the chat was started in another
@@ -734,16 +786,13 @@ mod tests {
 
     #[test]
     fn a_saved_chat_is_asked_about_in_the_pickers_words() {
-        let asked = open_question(
-            Some("gpt-5"),
-            &Place::Away("OpenAI, on your ChatGPT plan".to_owned()),
-            "The budget",
-        );
+        let plan = Place::Away("OpenAI, on your ChatGPT plan".to_owned());
+        let asked = open_question(Some("gpt-5"), &plan, "The budget", None);
         assert_eq!(
             asked,
-            "gpt-5 answers from OpenAI, on your ChatGPT plan. The app has no record that the \
-             chat \u{201c}The budget\u{201d} was sent there: all of it would go with your next \
-             message."
+            "gpt-5 answers from OpenAI, on your ChatGPT plan. The app has no record of where \
+             the chat \u{201c}The budget\u{201d} was last answered: all of it would go there \
+             with your next message."
         );
         // A model the app cannot find among the listed ones has no name
         // to go by.
@@ -751,10 +800,51 @@ mod tests {
             None,
             &Place::Away("a place the app cannot name".to_owned()),
             "The budget",
+            None,
         );
         assert!(unnamed.starts_with(
             "The model that answers now is at a place the app cannot name. The app has no record"
         ));
+    }
+
+    #[test]
+    fn a_saved_chat_that_says_where_it_was_last_answered_is_asked_about_with_that() {
+        let plan = Place::Away("OpenAI, on your ChatGPT plan".to_owned());
+        let asked = |last: &Place| open_question(Some("gpt-5"), &plan, "The budget", Some(last));
+
+        assert_eq!(
+            asked(&Place::Here),
+            "gpt-5 answers from OpenAI, on your ChatGPT plan. The chat \u{201c}The budget\u{201d} \
+             was last answered on this machine: all of it would go there with your next message."
+        );
+        assert!(
+            asked(&Place::Away("api.example.com".to_owned()))
+                .contains("was last answered from api.example.com: all of it")
+        );
+        assert!(
+            asked(&Place::BuiltIn)
+                .contains("was last answered by the model built into the app: all of it")
+        );
+    }
+
+    #[test]
+    fn a_call_that_was_not_kept_whole_says_how_much_there_was() {
+        assert_eq!(shortened_note(None, None), None);
+        assert_eq!(
+            shortened_note(None, Some(40_000)).as_deref(),
+            Some("Only the start of what it returned (40 KB in all) was saved with the chat.")
+        );
+        assert_eq!(
+            shortened_note(Some(900), None).as_deref(),
+            Some("Only the start of its arguments (900 bytes in all) was saved with the chat.")
+        );
+        assert_eq!(
+            shortened_note(Some(20_000), Some(3_000_000)).as_deref(),
+            Some(
+                "Only the start of its arguments (20 KB in all) and the start of what it \
+                 returned (3 MB in all) was saved with the chat."
+            )
+        );
     }
 
     #[test]

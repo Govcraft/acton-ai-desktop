@@ -25,8 +25,9 @@ use crate::bridge::{Bridge, Intents};
 use crate::chat::state::Answers;
 use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
+use crate::library::note::{self, Sent};
 use crate::library::{
-    ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened,
+    ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
@@ -80,6 +81,13 @@ impl EventEmitter<Reasoning> for ChatWindow {}
 pub struct ChatPicked(pub Listed);
 
 impl EventEmitter<ChatPicked> for ChatWindow {}
+
+/// The person said that a saved chat may be sent where the model that
+/// answers runs. The chat has been read and is held open for this window.
+#[derive(Clone, Debug)]
+pub struct ChatAllowed(pub Reopened);
+
+impl EventEmitter<ChatAllowed> for ChatWindow {}
 
 /// The person asked for a chat with nothing in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,8 +176,9 @@ pub struct ChatWindow {
     chat_note: Option<SharedString>,
     /// The chat the person is giving a title, with what they have typed.
     renaming: Option<Renaming>,
-    /// The saved chat the person picked, while the window asks whether it
-    /// may be sent where the model that answers runs.
+    /// The saved chat the person picked, read and held open, while the
+    /// window asks whether it may be sent where the model that answers
+    /// runs.
     opening: Option<Opening>,
     /// Whether a saved chat is being read to go on with.
     fetching: bool,
@@ -188,7 +197,13 @@ pub struct ChatWindow {
 
 /// A saved chat the person picked and is being asked about.
 struct Opening {
-    chat: Listed,
+    /// The chat as the list has it, for its name.
+    listed: Listed,
+    /// The chat, read and held open for this window. Letting go of this
+    /// lets go of the chat.
+    reopened: Reopened,
+    /// Where its latest question was answered, if its own record says.
+    last: Option<Sent>,
     /// Where all of it would be sent and by which model, as the question
     /// says.
     leaves: Leaves,
@@ -359,14 +374,10 @@ impl ChatWindow {
         self.shutdown.take()
     }
 
-    /// Goes on with a saved chat. The shell takes it from here: it starts
-    /// an engine that has the chat. Not while an answer is arriving, which
+    /// Goes on with a saved chat. The shell takes it from here: it reads
+    /// the chat, which holds it open for this window, and hands it back
+    /// to [`read`](Self::read). Not while an answer is arriving, which
     /// would be cut off.
-    ///
-    /// The model that answers gets the whole chat with the next message.
-    /// So when that model is not on this machine the person is asked
-    /// first, as the picker asks, and the chat stays closed until they
-    /// say yes.
     pub(super) fn open_saved(&mut self, chat: &Listed, cx: &mut Context<Self>) {
         if self.is_working() || self.fetching || self.shutdown.is_none() {
             return;
@@ -374,42 +385,62 @@ impl ChatWindow {
         self.confirming = None;
         self.renaming = None;
         self.chat_note = None;
+        // A chat that was being asked about is let go.
         self.opening = None;
+        self.fetching = true;
         cx.notify();
-        match self.opens_away() {
-            Some(leaves) => {
-                // One question at a time.
-                self.asking = None;
-                self.opening = Some(Opening {
-                    chat: chat.clone(),
-                    leaves,
-                });
-            }
-            None => self.fetch(chat.clone(), cx),
-        }
+        cx.emit(ChatPicked(chat.clone()));
     }
 
-    /// Where a saved chat would be sent with the next message: `None`
-    /// when what answers, and what was picked to answer a moment ago, are
-    /// both on this machine.
-    fn opens_away(&self) -> Option<Leaves> {
+    /// The shell has read the saved chat the person picked. Gives it back
+    /// when the shell may go on with it at once. Keeps it, and asks, when
+    /// the person has to say so first.
+    ///
+    /// The model that answers gets the whole chat with the next message.
+    /// With a model on this machine nothing leaves. With any other the
+    /// person is asked, as the picker asks, unless the chat's own record
+    /// says that its latest question was answered from the same place.
+    /// Nothing is sent and no engine is started on the chat until they
+    /// say yes.
+    pub(super) fn read(
+        &mut self,
+        listed: Listed,
+        reopened: Reopened,
+        cx: &mut Context<Self>,
+    ) -> Option<Reopened> {
+        self.fetching = false;
+        cx.notify();
+        let last = note::latest(&reopened.said, &reopened.notes);
+        let Some(leaves) = self.opens_away(last.as_ref()) else {
+            return Some(reopened);
+        };
+        // One question at a time.
+        self.asking = None;
+        self.opening = Some(Opening {
+            listed,
+            reopened,
+            last,
+            leaves,
+        });
+        None
+    }
+
+    /// Where a saved chat would be sent with the next message, given
+    /// where its latest question was answered: `None` when neither what
+    /// answers nor what was picked to answer a moment ago would be sent
+    /// anything new.
+    fn opens_away(&self, last: Option<&Sent>) -> Option<Leaves> {
         let menu = self.menu();
         models::opens_away_between(
             menu.answering().map(|line| &line.offer),
             self.handed.as_ref(),
+            last,
         )
     }
 
-    /// Has the shell read the chat and start an engine on it. Until that
-    /// has worked or failed, what answers is not changed: the chat was let
-    /// through for the model that answers now.
-    fn fetch(&mut self, chat: Listed, cx: &mut Context<Self>) {
-        self.fetching = true;
-        cx.emit(ChatPicked(chat));
-    }
-
-    /// The person's answer to whether a saved chat may be opened although
-    /// the model that answers would be sent all of it somewhere else.
+    /// The person's answer to whether a saved chat may be gone on with
+    /// although the model that answers would be sent all of it somewhere
+    /// new. A no lets go of the chat.
     fn settle_opening(&mut self, send: bool, cx: &mut Context<Self>) {
         let Some(asked) = self.opening.take() else {
             return;
@@ -420,9 +451,9 @@ impl ChatWindow {
         }
         // What answers may have changed while the question stood. A yes
         // counts for the place that was named and for no other.
-        match models::asks_again(&asked.leaves.place, self.opens_away()) {
+        match models::asks_again(&asked.leaves.place, self.opens_away(asked.last.as_ref())) {
             Some(leaves) => self.opening = Some(Opening { leaves, ..asked }),
-            None => self.fetch(asked.chat, cx),
+            None => cx.emit(ChatAllowed(asked.reopened)),
         }
     }
 
@@ -431,11 +462,22 @@ impl ChatWindow {
         if self.is_working() || self.turns.is_empty() || self.shutdown.is_none() {
             return;
         }
+        // A saved chat that was being asked about is let go.
+        self.opening = None;
         cx.emit(NewChat);
     }
 
     /// Asks before a chat is deleted.
     pub(super) fn ask_delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        // A chat this window holds for a question cannot be deleted, so
+        // the question goes and the chat is let go.
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|asked| &asked.listed.id == chat)
+        {
+            self.opening = None;
+        }
         self.renaming = None;
         self.confirming = Some(chat.clone());
         cx.notify();
@@ -711,10 +753,12 @@ impl ChatWindow {
         if let Some(asked) = &self.opening {
             // A saved chat that was picked: the same question, before the
             // chat is opened.
+            let last = asked.last.as_ref().and_then(models::place_of);
             let said = format::open_question(
                 asked.leaves.model.as_deref(),
                 &asked.leaves.place,
-                &format::chat_name(&asked.chat),
+                &format::chat_name(&asked.listed),
+                last.as_ref(),
             );
             let send = Button::new("open-send")
                 .label("Send the chat there")

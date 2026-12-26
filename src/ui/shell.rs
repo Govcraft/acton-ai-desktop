@@ -13,12 +13,13 @@ use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div
 
 use super::account::Picked;
 use super::window::{
-    Answering, Behind, ChatPicked, Chats, EngineNeeded, FolderChosen, NewChat, Reasoning,
+    Answering, Behind, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen, NewChat,
+    Reasoning,
 };
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
-use crate::chat::session;
+use crate::chat::noted;
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
@@ -213,10 +214,11 @@ impl Shell {
         }
         self.picking = true;
         let shelf = self.start.library.shelf.clone();
+        let picked = listed.clone();
         let taking = self
             .start
             .workers
-            .spawn(async move { shelf.open(&listed).await });
+            .spawn(async move { shelf.open(&picked).await });
         let chat = chat.downgrade();
         cx.spawn_in(window, async move |this, cx| {
             let taken = taking
@@ -229,7 +231,15 @@ impl Shell {
                     return;
                 };
                 match taken {
-                    Ok(reopened) => this.go_on_with(&chat, reopened, window, cx),
+                    // The window says whether the chat may go on at once.
+                    // If the person has to be asked first, the window
+                    // keeps the chat and says so with `ChatAllowed`.
+                    Ok(reopened) => {
+                        let allowed = chat.update(cx, |chat, cx| chat.read(listed, reopened, cx));
+                        if let Some(reopened) = allowed {
+                            this.go_on_with(&chat, reopened, window, cx);
+                        }
+                    }
                     Err(why) => chat.update(cx, |chat, cx| chat.not_opened(&why, cx)),
                 }
             });
@@ -256,10 +266,11 @@ impl Shell {
             chat,
             said,
             history,
+            notes,
         } = reopened;
         let carried = Carried {
             messages: history,
-            rows: session::drawn(&said),
+            rows: noted::drawn(&said, &notes),
             saved: Some(chat),
         };
         self.carried = (!carried.is_empty()).then(|| carried.clone());
@@ -350,6 +361,14 @@ impl Shell {
                             window,
                             |this, chat, ChatPicked(listed), window, cx| {
                                 this.open_saved(chat, listed.clone(), window, cx);
+                            },
+                        )
+                        .detach();
+                        cx.subscribe_in(
+                            &chat,
+                            window,
+                            |this, chat, ChatAllowed(reopened), window, cx| {
+                                this.go_on_with(chat, reopened.clone(), window, cx);
                             },
                         )
                         .detach();
