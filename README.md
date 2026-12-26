@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: an early working slice.** One chat with a live model, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Turns are not saved yet. Recorded runs and test cases come next.
+**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Turns are not saved yet. Recorded runs and test cases come next.
 
 ![Four turns in the chat window: each has a numbered header, the question, the answer and a receipt line. The last turn was stopped and says so.](docs/screenshots/turns.png)
 
@@ -38,6 +38,34 @@ base_url = "http://127.0.0.1:11434"
 ```
 
 The window opens at once and says "Loading the model" until the engine has started, which can take a while when a local server loads its model first. With no file, or one the engine cannot use, the app still opens and says what is wrong and where it looked.
+
+The engine tells the model today's date, so a question about dates is answered from the day you ask it.
+
+### Sign in with ChatGPT
+
+If you have a ChatGPT Plus or Pro plan, the app can answer with your plan's models, and needs no key and no setup file. OpenAI offers this to open-source apps that run on your own machine.
+
+The panel "ChatGPT plan" is on the first screen when no model is set up, and at the bottom of the sidebar in the chat. "Sign in with ChatGPT" opens OpenAI's sign-in page in your browser, and the window says "Finish in your browser" with a running time until you have approved there. "Cancel" gives the attempt up at once. If no browser opens, "Copy the address" gives you the page to open yourself.
+
+Once you are signed in, the panel lists the models your plan offers this app. "Use" starts a new chat with one, and the app remembers the choice for its next start. What you ask counts against your plan's limits, which "See your usage" opens. "Use the setup's model" goes back to the model of your setup file. Turns are not saved yet, so before a chat with messages in it ends for another model, the window asks.
+
+"Sign out" ends the session at OpenAI as well as on this machine, and the app goes back to your setup's model at its next start.
+
+A few things to know:
+
+- The app signs in under its own name, "Acton AI Desktop", and keeps its sign-in in `acton-ai-desktop/chatgpt` in your configuration folder, in files only you can read. Signing in here does not sign the `acton-ai` command in, or out.
+- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change.
+- A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
+- The model's tools never work in a folder that contains the sign-in. The engine refuses to start that way and says so.
+- The choice of model is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
+
+To try the screens without an account, run the engine's stand-in for OpenAI, which lives on your machine and approves every sign-in as an account it makes up:
+
+```bash
+cargo run --example chatgpt_stand_in
+```
+
+It prints the line to start the app against it. The app accepts a stand-in only at a port of your own machine, and with one named it never talks to OpenAI.
 
 To look around with no model at all, use the scripted one. It has four answers and repeats them:
 

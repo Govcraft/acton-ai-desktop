@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
+use crate::account::{Choice, Plan};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
@@ -67,6 +69,25 @@ pub enum Model {
     Scripted(Pace),
     /// The providers of a setup that was read from a file.
     Configured(Box<ActonAIConfig>),
+    /// The providers of a setup, with the ones that use the person's
+    /// ChatGPT sign-in.
+    Signed(Box<Signed>),
+}
+
+/// A setup together with the person's ChatGPT sign-in.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    /// The setup. It may name no provider at all.
+    pub config: ActonAIConfig,
+    /// The app's sign-in service. The engine sends the requests of every
+    /// provider on the plan with it, and starts no sign-in of its own.
+    pub service: ChatGpt,
+    /// The model of the plan the person picked in the window, which then
+    /// answers. Otherwise the setup says which provider does.
+    pub picked: Option<String>,
+    /// An empty folder of the app's own, named to the engine when the
+    /// model has no tools. See [`Plan::apart`].
+    pub apart: Option<PathBuf>,
 }
 
 /// The tools the model is to have.
@@ -138,18 +159,44 @@ fn with_model(
             ProviderConfig::custom(scripted::MODEL),
             Arc::new(ScriptedModel::new(pace)),
         )),
-        Model::Configured(mut config) => {
-            // The setup's rules for tools mean nothing to a model that has
-            // none, and a sandbox nobody uses must not stop the app starting.
-            if matches!(tools, ToolSetup::Off(_)) {
-                config.sandbox = None;
-                config.tool_policy = None;
-            }
-            builder
-                .apply_config(*config)
-                .context("the setup could not be applied")
+        Model::Configured(config) => configured(builder, *config, tools),
+        Model::Signed(signed) => {
+            let Signed {
+                config,
+                service,
+                picked,
+                apart,
+            } = *signed;
+            let builder = configured(builder, config, tools)?.chatgpt_service(service);
+            let builder = match picked {
+                Some(model) => builder
+                    .provider_named(setup::PLAN_PROVIDER, ProviderConfig::chatgpt_plan(model))
+                    .default_provider(setup::PLAN_PROVIDER),
+                None => builder,
+            };
+            Ok(match (tools, apart) {
+                (ToolSetup::Off(_), Some(apart)) => builder.workspace(apart),
+                _ => builder,
+            })
         }
     }
+}
+
+/// Gives the builder the providers and the rules of a setup.
+fn configured(
+    builder: ActonAIBuilder,
+    mut config: ActonAIConfig,
+    tools: &ToolSetup,
+) -> anyhow::Result<ActonAIBuilder> {
+    // The setup's rules for tools mean nothing to a model that has none,
+    // and a sandbox nobody uses must not stop the app starting.
+    if matches!(tools, ToolSetup::Off(_)) {
+        config.sandbox = None;
+        config.tool_policy = None;
+    }
+    builder
+        .apply_config(config)
+        .context("the setup could not be applied")
 }
 
 /// Gives the builder its tools, and the gate every call that can change
@@ -191,7 +238,9 @@ impl Engine {
     /// Fails if the engine or one of the actors cannot start.
     pub async fn launch(launch: impl Into<Launch>) -> anyhow::Result<(Self, Bridge)> {
         let Launch { model, tools } = launch.into();
-        let builder = ActonAI::builder().app_name(setup::APP);
+        // The model is told today's date with every question. Without it a
+        // model takes the end of its training data for the present.
+        let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
         let builder = with_model(builder, model, &tools)?;
         let (builder, gate) = with_tools(builder, &tools);
         let ai = builder.launch().await.context("the engine did not start")?;
@@ -365,38 +414,131 @@ pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem
 ///
 /// Returns the [`Problem`] to show when the engine does not accept the setup.
 pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
-    let tools = ToolSetup::of(folder, setup.changes, setup.sandbox());
-    let Setup {
-        source,
-        config,
-        unread,
-        ..
-    } = setup;
-    let launch = Launch {
-        model: Model::Configured(Box::new(config)),
-        tools,
+    open_signed(Some(setup), &Choice::Setup, None, folder).await
+}
+
+/// Starts the engine on what the person picked to answer with: the model of
+/// the setup, or one of the models of their ChatGPT plan.
+///
+/// The setup still gives the rules when the plan answers: its spend cap,
+/// its sandbox and what it says about tools. With no setup at all the plan
+/// answers under the app's own defaults. Every provider that uses the
+/// sign-in gets its client from `account`.
+///
+/// # Errors
+///
+/// Returns the [`Problem`] to show: nobody is signed in for the model that
+/// answers, the sign-in cannot be used, or the engine does not accept what
+/// it was given.
+pub async fn open_signed(
+    setup: Option<Setup>,
+    answer_with: &Choice,
+    account: Option<&Plan>,
+    folder: Folder,
+) -> Result<Opened, Problem> {
+    let (config, source, changes, sandbox, unread) = match setup {
+        Some(setup) => {
+            let sandbox = setup.sandbox();
+            (
+                setup.config,
+                Some(setup.source),
+                setup.changes,
+                sandbox,
+                setup.unread,
+            )
+        }
+        None => (
+            ActonAIConfig::default(),
+            None,
+            Changes::Ask,
+            Sandbox::Default,
+            None,
+        ),
     };
-    let (engine, bridge) = Engine::launch(launch)
+    let tools = ToolSetup::of(folder, changes, sandbox);
+    let answering = setup::answering(&config, answer_with);
+    let file = source.map(|source| source.file);
+
+    let signed = setup::signed_providers(&config, answer_with);
+    // The model on the plan that answers, when the plan is what answers.
+    let on_plan = signed
+        .iter()
+        .find(|(name, _)| answering.as_deref() == Some(name.as_str()))
+        .map(|(_, provider)| provider.model.clone());
+    let capped = config.budget.is_some();
+    let model = match signed.first() {
+        None => Model::Configured(Box::new(config)),
+        Some((_, first)) => {
+            let refused = |reason: String| Problem::Plan {
+                model: on_plan.clone().unwrap_or_else(|| first.model.clone()),
+                reason,
+                capped_in: None,
+            };
+            let account = account
+                .ok_or_else(|| refused("this run was started without the sign-in".into()))?;
+            let granted = account.service().await.map_err(refused)?;
+            if let Some(model) = on_plan.clone().filter(|_| !granted.on_plan) {
+                return Err(Problem::SignIn { model });
+            }
+            Model::Signed(Box::new(Signed {
+                config,
+                service: granted.service,
+                picked: answer_with.plan().map(str::to_owned),
+                apart: apart_for(&tools, account).await,
+            }))
+        }
+    };
+    let (engine, bridge) = Engine::launch(Launch { model, tools })
         .await
-        .map_err(|error| Problem::Unusable {
-            file: source.file.clone(),
-            reason: format!("{error:#}"),
+        .map_err(|error| {
+            let reason = format!("{error:#}");
+            match (&on_plan, &file) {
+                (Some(model), _) => Problem::Plan {
+                    model: model.clone(),
+                    reason,
+                    capped_in: file.clone().filter(|_| capped),
+                },
+                (None, Some(file)) => Problem::Unusable {
+                    file: file.clone(),
+                    reason,
+                },
+                (None, None) => Problem::Engine { reason },
+            }
         })?;
     let (name, model) = engine.answering();
     let tools = engine.tools();
+    let via = match (on_plan, file) {
+        (None, Some(file)) => Via::Provider { name, file, unread },
+        // No file names the model, so the sign-in is where it is from.
+        _ => Via::Plan,
+    };
     Ok(Opened {
         engine,
         bridge,
-        using: Using {
-            model,
-            via: Via::Provider {
-                name,
-                file: source.file,
-                unread,
-            },
-        },
+        using: Using { model, via },
         tools,
     })
+}
+
+/// The empty folder to name to an engine that has no tools, made if it is
+/// not there yet. `None` when the model has tools, which have a folder.
+async fn apart_for(tools: &ToolSetup, account: &Plan) -> Option<PathBuf> {
+    if !matches!(tools, ToolSetup::Off(_)) {
+        return None;
+    }
+    let apart = account.apart()?.to_owned();
+    let made = {
+        let apart = apart.clone();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(apart)).await
+    };
+    match made {
+        Ok(Ok(())) => Some(apart),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the app's empty folder could not be made");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// Which model to start the engine on.
@@ -406,6 +548,41 @@ pub enum Source {
     Script(Pace),
     /// The first setup file of these that exists.
     Files(Vec<Candidate>),
+    /// What the person picked in the window: the model of the first setup
+    /// file that exists, or one of the models of their ChatGPT plan.
+    Picked {
+        /// The setup files the app knows of.
+        files: Vec<Candidate>,
+        /// What they picked.
+        answer_with: Choice,
+        /// Where the engine gets its client for the plan.
+        account: Plan,
+    },
+}
+
+impl Source {
+    /// The same source, answering with something else. The scripted model
+    /// and a run without the sign-in have nothing to pick from.
+    #[must_use]
+    pub fn answering_with(self, answer_with: Choice) -> Self {
+        match self {
+            Self::Picked { files, account, .. } => Self::Picked {
+                files,
+                answer_with,
+                account,
+            },
+            other => other,
+        }
+    }
+
+    /// What the person picked to answer with, where there is a choice.
+    #[must_use]
+    pub const fn answer_with(&self) -> Option<&Choice> {
+        match self {
+            Self::Picked { answer_with, .. } => Some(answer_with),
+            Self::Script(_) | Self::Files(_) => None,
+        }
+    }
 }
 
 /// The folder the tools of this run work in: the one named, or the one the
@@ -427,10 +604,21 @@ pub enum Opening {
     Starting(Starting),
 }
 
+/// What an engine starts from, for saying so while it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartsFrom {
+    /// The model built into the app.
+    Script,
+    /// A setup file.
+    File(PathBuf),
+    /// A model of the person's ChatGPT plan.
+    Plan(String),
+}
+
 /// An engine that is starting.
 pub struct Starting {
-    /// The setup file it starts from. `None` for the scripted model.
-    pub source: Option<PathBuf>,
+    /// What it starts from.
+    pub source: StartsFrom,
     /// The engine, when it has started.
     pub engine: Pending,
     /// The workers it runs on.
@@ -487,25 +675,39 @@ fn start(
     workers: &tokio::runtime::Handle,
     first: impl Future<Output = ()> + Send + 'static,
 ) -> Opening {
-    let (source, engine) = match source {
-        Source::Script(pace) => (
-            None,
-            workers.spawn(async move {
+    let (files, answer_with, account) = match source {
+        Source::Script(pace) => {
+            let engine = workers.spawn(async move {
                 first.await;
                 open_scripted(pace, folder).await
-            }),
-        ),
-        Source::Files(candidates) => match setup::read(&candidates) {
-            Ok(setup) => (
-                Some(setup.source.file.clone()),
-                workers.spawn(async move {
-                    first.await;
-                    open(setup, folder).await
-                }),
-            ),
-            Err(problem) => return Opening::Refused(problem),
-        },
+            });
+            return Opening::Starting(Starting {
+                source: StartsFrom::Script,
+                engine: Pending(engine),
+                workers: workers.clone(),
+            });
+        }
+        Source::Files(files) => (files, Choice::Setup, None),
+        Source::Picked {
+            files,
+            answer_with,
+            account,
+        } => (files, answer_with, Some(account)),
     };
+    let (setup, source) = match (setup::read(&files), answer_with.plan()) {
+        (Ok(setup), Some(model)) => (Some(setup), StartsFrom::Plan(model.to_owned())),
+        (Ok(setup), None) => {
+            let from = StartsFrom::File(setup.source.file.clone());
+            (Some(setup), from)
+        }
+        // The plan needs no file: it answers under the app's own defaults.
+        (Err(Problem::NoFile { .. }), Some(model)) => (None, StartsFrom::Plan(model.to_owned())),
+        (Err(problem), _) => return Opening::Refused(problem),
+    };
+    let engine = workers.spawn(async move {
+        first.await;
+        open_signed(setup, &answer_with, account.as_ref(), folder).await
+    });
     Opening::Starting(Starting {
         source,
         engine: Pending(engine),

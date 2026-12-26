@@ -13,14 +13,16 @@ use gpui_kit::{
     StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
+use super::account::{AccountPanel, InUse, Picked};
 use super::calls::{CallKey, Tooling};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{chrome, format, transcript};
+use crate::account::{AccountBridge, Choice};
 use crate::bridge::{Bridge, Intents};
 use crate::chat::{Answer, ApprovalId, ChatView, Intent};
 use crate::engine::Shutdown;
-use crate::setup::Using;
+use crate::setup::{Using, Via};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
 
@@ -46,6 +48,13 @@ pub struct FolderChosen(pub std::path::PathBuf);
 
 impl EventEmitter<FolderChosen> for ChatWindow {}
 
+/// The person picked what answers, and said so again if that ends a chat
+/// with messages in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChosen(pub Choice);
+
+impl EventEmitter<ModelChosen> for ChatWindow {}
+
 /// The chat window.
 ///
 /// It holds what the session last published, grouped into turns, and the
@@ -67,6 +76,12 @@ pub struct ChatWindow {
     opened: HashSet<CallKey>,
     /// The tool calls the person asked to see all of, however long.
     whole: HashSet<CallKey>,
+    /// Where the person signs in with ChatGPT and picks one of their
+    /// plan's models.
+    account: Option<Entity<AccountPanel>>,
+    /// What the person picked to answer with, while the window asks
+    /// whether to end this chat for it.
+    asking: Option<Choice>,
     turns: Rc<[Turn]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -81,10 +96,23 @@ impl ChatWindow {
         shutdown: Shutdown,
         using: &Using,
         tools: Tools,
+        account: Option<&AccountBridge>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let Bridge { intents, mut feed } = bridge;
+        let account = account.map(|account| {
+            let in_use = match using.via {
+                Via::Plan => InUse::Plan(using.model.clone()),
+                Via::Script | Via::Provider { .. } => InUse::Other,
+            };
+            let panel = cx.new(|cx| AccountPanel::new(account, in_use, cx));
+            cx.subscribe(&panel, |this, _, Picked(choice), cx| {
+                this.picked(choice.clone(), cx);
+            })
+            .detach();
+            panel
+        });
         let first: Rc<[Turn]> = turns::turns(&feed.latest()).into();
 
         let scroller = cx.new(|cx| MessageScrollerState::new(first.len(), cx));
@@ -142,6 +170,8 @@ impl ChatWindow {
             tools,
             opened: HashSet::new(),
             whole: HashSet::new(),
+            account,
+            asking: None,
             turns: first,
             scroller,
             composer,
@@ -176,6 +206,75 @@ impl ChatWindow {
             let _ = this.update(cx, |_, cx| cx.emit(FolderChosen(folder)));
         })
         .detach();
+    }
+
+    /// The person picked what answers. A new model is a new engine and a
+    /// new chat, and turns are not saved: a chat with messages in it is
+    /// only ended when the person says so once more.
+    fn picked(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if self.turns.is_empty() {
+            cx.emit(ModelChosen(choice));
+        } else {
+            self.asking = Some(choice);
+            cx.notify();
+        }
+    }
+
+    /// The person's answer to whether this chat ends for the model they
+    /// picked.
+    fn settle(&mut self, start: bool, cx: &mut Context<Self>) {
+        let Some(choice) = self.asking.take() else {
+            return;
+        };
+        if start {
+            cx.emit(ModelChosen(choice));
+        }
+        cx.notify();
+    }
+
+    /// The question whether to end this chat, with its two answers. Only
+    /// its own buttons answer it, as with a question about a tool call.
+    fn new_chat_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let choice = self.asking.as_ref()?;
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .mx(space::S7)
+                .mb(space::S3)
+                .px(space::S4)
+                .py(space::S3)
+                .gap(space::S4)
+                .justify_between()
+                .rounded(size::RADIUS)
+                .bg(palette.surf)
+                .border_1()
+                .border_color(palette.warn)
+                .child(
+                    div()
+                        .min_w_0()
+                        .typeset(Type::UI)
+                        .child(format::new_chat_question(choice)),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(space::S3)
+                        .child(
+                            Button::new("new-chat-start")
+                                .label("Start a new chat")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx))),
+                        )
+                        .child(
+                            Button::new("new-chat-keep")
+                                .label("Keep this chat")
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
+                        ),
+                ),
+        )
     }
 
     fn is_working(&self) -> bool {
@@ -340,6 +439,17 @@ impl ChatWindow {
                             .child(format::turn_count(self.turns.len())),
                     ),
             )
+            .child(div().flex_1().min_h_0())
+            .children(self.account.clone().map(|panel| {
+                div()
+                    .flex_none()
+                    .px(space::S3)
+                    .pt(space::S4)
+                    .pb(space::S3)
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .child(panel)
+            }))
     }
 
     fn header(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -570,6 +680,7 @@ impl Render for ChatWindow {
                             .h_full()
                             .child(self.header(palette, cx))
                             .child(self.transcript(palette, cx))
+                            .children(self.new_chat_question(palette, cx))
                             .child(self.composer(palette, cx)),
                     ),
             )

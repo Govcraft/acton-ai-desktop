@@ -5,6 +5,7 @@
 //! intent. The window keeps no copy of the conversation to edit and decides
 //! nothing about it.
 
+mod account;
 mod calls;
 mod chrome;
 mod format;
@@ -16,5 +17,5 @@ mod window;
 mod wordmark;
 
 pub use setup::SetupNeeded;
-pub use shell::Shell;
+pub use shell::{Shell, Start};
 pub use window::{ChatWindow, init};

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use acton_ai_desktop::engine::{self, Opening, Source};
+use acton_ai_desktop::engine::{self, Opening, Source, StartsFrom};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 use acton_ai_desktop::trust::{Changes, Folder, NoFolder, Sandbox, Tools};
@@ -255,7 +255,7 @@ async fn a_setup_starts_the_engine_without_waiting_for_it() -> anyhow::Result<()
     let Opening::Starting(starting) = opening else {
         anyhow::bail!("the setup was refused");
     };
-    assert_eq!(starting.source.as_deref(), Some(file.as_path()));
+    assert_eq!(starting.source, StartsFrom::File(file.clone()));
     let opened = starting
         .engine
         .opened()
@@ -276,7 +276,7 @@ async fn the_scripted_model_starts_from_no_file() -> anyhow::Result<()> {
     let Opening::Starting(starting) = opening else {
         anyhow::bail!("the scripted model was refused");
     };
-    assert_eq!(starting.source, None);
+    assert_eq!(starting.source, StartsFrom::Script);
     let opened = starting
         .engine
         .opened()

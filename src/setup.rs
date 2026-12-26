@@ -21,7 +21,9 @@
 use std::path::{Path, PathBuf};
 
 use acton_ai::config::ActonAIConfig;
+use acton_ai::prelude::ProviderConfig;
 
+use crate::account::Choice;
 use crate::trust::{Changes, Sandbox};
 
 /// The app's name, for its own files and for the engine.
@@ -162,6 +164,58 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
     }
 }
 
+/// The type a setup gives a provider that uses the person's ChatGPT plan.
+const SIGNED_TYPE: &str = "chatgpt";
+
+/// The name the person's ChatGPT plan goes by among the providers when they
+/// picked one of its models in the window.
+pub const PLAN_PROVIDER: &str = "chatgpt";
+
+/// The providers that send their requests with the ChatGPT sign-in: the
+/// ones the setup gives the type `chatgpt`, and the plan's model the person
+/// picked in the window. Sorted by name.
+///
+/// What the person picked goes by the name [`PLAN_PROVIDER`]. A provider
+/// of that name in the setup gives way to it for this run.
+#[must_use]
+pub fn signed_providers(config: &ActonAIConfig, choice: &Choice) -> Vec<(String, ProviderConfig)> {
+    let picked = choice.plan();
+    let mut signed: Vec<_> = config
+        .providers
+        .iter()
+        .filter(|(name, provider)| {
+            provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE)
+                && !(picked.is_some() && name.as_str() == PLAN_PROVIDER)
+        })
+        .map(|(name, provider)| (name.clone(), provider.to_provider_config()))
+        .chain(picked.map(|model| {
+            (
+                PLAN_PROVIDER.to_owned(),
+                ProviderConfig::chatgpt_plan(model),
+            )
+        }))
+        .collect();
+    signed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    signed
+}
+
+/// The name of the provider that answers: the plan when the person picked
+/// one of its models, and otherwise the one the setup makes the default.
+/// `None` when the setup leaves that open, which the engine refuses.
+#[must_use]
+pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
+    if choice.plan().is_some() {
+        return Some(PLAN_PROVIDER.to_owned());
+    }
+    config.default_provider.clone().or_else(|| {
+        let mut names = config.providers.keys();
+        match (names.next(), names.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        }
+    })
+}
+
 /// The ledger file a setup keeps its spending in, if it has a cap that
 /// lasts across restarts.
 fn ledger(config: &ActonAIConfig) -> Option<&Path> {
@@ -239,6 +293,22 @@ pub enum Problem {
         /// What went wrong, in the engine's words.
         reason: String,
     },
+    /// The model that answers is on the person's ChatGPT plan, and nobody
+    /// is signed in with permission to use it.
+    SignIn {
+        /// The model.
+        model: String,
+    },
+    /// A model on the person's ChatGPT plan could not be started.
+    Plan {
+        /// The model.
+        model: String,
+        /// What went wrong, in the engine's words.
+        reason: String,
+        /// The setup file whose spend cap is in force for this run, if
+        /// there is one. A cap counts money, and the plan has no prices.
+        capped_in: Option<PathBuf>,
+    },
 }
 
 impl Problem {
@@ -250,6 +320,8 @@ impl Problem {
             Self::Unusable { .. } => "The model setup could not be used",
             Self::CapNeedsLedger { .. } => "The spend cap cannot be kept from here",
             Self::Engine { .. } => "The engine did not start",
+            Self::SignIn { .. } => "Sign in with ChatGPT to go on",
+            Self::Plan { .. } => "The model on your ChatGPT plan did not start",
         }
     }
 }
@@ -318,6 +390,8 @@ pub struct Using {
 pub enum Via {
     /// The model built into the app.
     Script,
+    /// The person's ChatGPT plan, through the app's sign-in.
+    Plan,
     /// A provider read from a file.
     Provider {
         /// The provider's name in the file.
@@ -548,5 +622,117 @@ total_usd = 5.0
                 unread: None,
             }
         );
+    }
+    const TWO_PROVIDERS: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "ollama"
+model = "qwen3:8b"
+
+[providers.plan]
+type = "ChatGPT"
+model = "gpt-from-the-file"
+"#;
+
+    fn picked(model: &str) -> Choice {
+        Choice::Plan {
+            model: model.to_owned(),
+        }
+    }
+
+    fn named(signed: &[(String, ProviderConfig)]) -> Vec<(&str, &str)> {
+        signed
+            .iter()
+            .map(|(name, provider)| (name.as_str(), provider.model.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_provider_the_setup_gives_the_chatgpt_type_uses_the_sign_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = acton_ai::config::from_str(TWO_PROVIDERS)?;
+
+        let signed = signed_providers(&config, &Choice::Setup);
+
+        assert_eq!(named(&signed), [("plan", "gpt-from-the-file")]);
+        assert_eq!(answering(&config, &Choice::Setup).as_deref(), Some("local"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_picked_in_the_window_answers_beside_the_setups_providers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = acton_ai::config::from_str(TWO_PROVIDERS)?;
+
+        let signed = signed_providers(&config, &picked("gpt-picked"));
+
+        assert_eq!(
+            named(&signed),
+            [(PLAN_PROVIDER, "gpt-picked"), ("plan", "gpt-from-the-file")]
+        );
+        assert_eq!(
+            answering(&config, &picked("gpt-picked")).as_deref(),
+            Some(PLAN_PROVIDER)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_picked_in_the_window_takes_the_place_of_a_provider_of_its_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = acton_ai::config::from_str(
+            r#"
+[providers.chatgpt]
+type = "chatgpt"
+model = "gpt-from-the-file"
+"#,
+        )?;
+
+        assert_eq!(
+            named(&signed_providers(&config, &picked("gpt-picked"))),
+            [(PLAN_PROVIDER, "gpt-picked")]
+        );
+        // Left to the setup, its one provider answers.
+        assert_eq!(
+            named(&signed_providers(&config, &Choice::Setup)),
+            [(PLAN_PROVIDER, "gpt-from-the-file")]
+        );
+        assert_eq!(
+            answering(&config, &Choice::Setup).as_deref(),
+            Some(PLAN_PROVIDER)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_no_setup_at_all_the_plan_can_still_answer() {
+        let none = ActonAIConfig::default();
+
+        assert!(signed_providers(&none, &Choice::Setup).is_empty());
+        assert_eq!(answering(&none, &Choice::Setup), None);
+        assert_eq!(
+            named(&signed_providers(&none, &picked("gpt-picked"))),
+            [(PLAN_PROVIDER, "gpt-picked")]
+        );
+    }
+
+    #[test]
+    fn several_providers_and_no_default_leave_the_answer_to_the_engine()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = acton_ai::config::from_str(
+            r#"
+[providers.one]
+type = "ollama"
+model = "a"
+
+[providers.two]
+type = "ollama"
+model = "b"
+"#,
+        )?;
+
+        assert_eq!(answering(&config, &Choice::Setup), None);
+        Ok(())
     }
 }
