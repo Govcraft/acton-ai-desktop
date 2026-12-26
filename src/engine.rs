@@ -22,7 +22,7 @@ use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
-use crate::caps::{self, Books};
+use crate::caps::Books;
 use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
@@ -840,30 +840,20 @@ impl Engine {
         // provider a moment after the turn is, and the provider says what
         // it used as it closes it. The engine waits until none is open and
         // reads its count then, so the count has every request in it, once.
-        //
-        // An engine that does not stop cleanly gives no count with its
-        // error. The count as it stands now is kept for that case: it may
-        // miss a request that is still closing, and is never more than was
-        // used.
-        let so_far = caps::usage(&self.ai).await;
-        let stopped = self.ai.shutdown_with_usage(SETTLE_DEADLINE).await;
-        let (usage, stopped) = match stopped {
-            Ok(last) => {
-                if !last.settled {
-                    tracing::warn!(
-                        ?SETTLE_DEADLINE,
-                        "a request was still open, so what it used may not be counted on"
-                    );
-                }
-                (last.usage, Ok(()))
-            }
-            Err(error) => (so_far, Err(error)),
-        };
-        match usage {
+        // The count is read before the stop and stands however the stop
+        // itself goes.
+        let last = self.ai.shutdown_with_usage(SETTLE_DEADLINE).await;
+        if !last.settled {
+            tracing::warn!(
+                ?SETTLE_DEADLINE,
+                "a request was still open, so what it used may not be counted on"
+            );
+        }
+        match last.usage {
             Some(usage) => keeper.used(spent::own(&usage)).await,
             None => tracing::warn!("the engine did not say what it used, so it is not counted on"),
         }
-        stopped.context("the engine did not stop cleanly")
+        last.stopped.context("the engine did not stop cleanly")
     }
 }
 

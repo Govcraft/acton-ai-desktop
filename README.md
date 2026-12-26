@@ -198,6 +198,7 @@ Before a tool writes a file, edits one or runs a command, the window shows what 
 - Characters that do not show, or that change the direction text reads in, are replaced by a visible mark.
 - Nothing you type in the message box answers the question, and `Enter` there never allows a call. The three buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
 - `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
+- A model that is told no often asks for the very same call again at once. You are not asked twice: until your next message the same call is refused for you, and its line says "declined by you". A different call is asked about as usual.
 
 Your setup can change this in two ways, and the header says so when it does:
 
