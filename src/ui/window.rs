@@ -33,8 +33,8 @@ use crate::library::{
 };
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::settings::{
-    Feed as SettingsFeed, Intent as SettingsIntent, Intents as SettingsIntents, Keep, SettingsView,
-    Standing as ChangeStanding,
+    Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
+    SettingsView, Standing as ChangeStanding,
 };
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
@@ -163,6 +163,9 @@ pub struct ChatWindow {
     changes: SettingsIntents,
     /// The setting the person is changing, with what they have typed.
     editing: Option<Editing>,
+    /// The field for the word of a change the engine holds, while it
+    /// holds one.
+    wording: Option<Wording>,
     /// Whether the settings are open in the place of the chat.
     settings_open: bool,
     /// What has the keyboard while the settings are open, so that the
@@ -242,6 +245,13 @@ struct Editing {
     _events: Subscription,
 }
 
+/// The field for the word of a change the engine holds. It starts empty
+/// and the app never writes to it.
+struct Wording {
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
 /// A chat that is being given a title.
 struct Renaming {
     chat: ChatId,
@@ -269,12 +279,13 @@ impl ChatWindow {
         let settings_now = held.latest();
         // The settings follow the engine's own keeper, through the actor
         // that listens to it.
-        let holding = cx.spawn(async move |this, cx| {
+        let holding = cx.spawn_in(window, async move |this, cx| {
             while held.changed().await {
                 let view = held.latest();
-                let shown = this.update(cx, |this, cx| {
+                let shown = this.update_in(cx, |this, window, cx| {
                     this.settings = view;
                     this.close_a_change_that_was_made();
+                    this.field_for_a_held_change(window, cx);
                     cx.notify();
                 });
                 if shown.is_err() {
@@ -394,6 +405,7 @@ impl ChatWindow {
             settings: settings_now,
             changes,
             editing: None,
+            wording: None,
             settings_open: false,
             settings_focus: cx.focus_handle(),
             queued: None,
@@ -685,8 +697,12 @@ impl ChatWindow {
         if self.settings_open {
             window.focus(&self.settings_focus, cx);
         } else {
-            // A value that was typed and not sent is let go with the page.
+            // A value that was typed and not sent is let go with the page,
+            // and a change that waits for the person's word is given back:
+            // nobody types a word for a change they no longer see.
             self.editing = None;
+            self.wording = None;
+            self.changes.send(SettingsIntent::Leave);
             self.composer
                 .update(cx, |composer, cx| composer.focus(window, cx));
         }
@@ -759,6 +775,69 @@ impl ChatWindow {
         self.editing = None;
         window.focus(&self.settings_focus, cx);
         cx.notify();
+    }
+
+    /// Sends the engine what the person typed for the word of the change
+    /// it holds, as they typed it. The engine compares it: the app never
+    /// looks at what was typed and never types the word itself.
+    pub(super) fn confirm_setting(&mut self, cx: &mut Context<Self>) {
+        let Some(wording) = &self.wording else {
+            return;
+        };
+        let typed = wording.input.read(cx).value();
+        self.changes.send(SettingsIntent::Confirm {
+            typed: ForEyes::new(Arc::from(typed.as_ref())),
+        });
+        cx.notify();
+    }
+
+    /// The person leaves the setting as it is: the engine gets the change
+    /// it holds back.
+    pub(super) fn leave_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wording = None;
+        self.editing = None;
+        self.changes.send(SettingsIntent::Leave);
+        window.focus(&self.settings_focus, cx);
+        cx.notify();
+    }
+
+    /// Opens an empty field for the word when the engine holds a change,
+    /// and lets it go when it holds none. Enter in the field goes ahead.
+    fn field_for_a_held_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self
+            .settings
+            .asked
+            .as_ref()
+            .is_some_and(|asked| matches!(asked.standing, ChangeStanding::Held(_)));
+        if !held {
+            // The keyboard goes back to where the person was: the field
+            // for the value if it is still open, or the page.
+            if self.wording.take().is_some() && self.settings_open {
+                match &self.editing {
+                    Some(editing) => editing
+                        .input
+                        .update(cx, |input, cx| input.focus(window, cx)),
+                    None => window.focus(&self.settings_focus, cx),
+                }
+            }
+            return;
+        }
+        if self.wording.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.confirm_setting(cx);
+            }
+        });
+        if self.settings_open {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        self.wording = Some(Wording {
+            input,
+            _events: events,
+        });
     }
 
     /// Closes the field of a change the engine has made. One it refused
@@ -1261,6 +1340,8 @@ impl ChatWindow {
                 .editing
                 .as_ref()
                 .map(|editing| (&*editing.key, &editing.input)),
+            wording: self.wording.as_ref().map(|wording| &wording.input),
+            caps: &self.caps,
         };
         settings::pane(&shown, palette, cx)
     }

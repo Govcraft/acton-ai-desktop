@@ -14,18 +14,27 @@
 //! not leave the page waiting. The actor changes nothing in what it shows
 //! by itself: the keeper announces the change it made, and lists the
 //! setting anew.
+//!
+//! A change that loosens something is held by the keeper until the person
+//! has typed a word. The actor hands the keeper what they typed, as they
+//! typed it, and gives a held change back when nobody is going to answer
+//! it: the person left it, the page closed, the answer came after its
+//! time, or the actor was started again.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::config::{
-    Caller, ChangeSettings, ConfigChanged, KeepSetting, ListSettings, SettingChange, SettingEntry,
-    SettingKind, SettingWhen, SettingsList as Listed, SettingsOutcome, WithdrawChange,
+    Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ListSettings, SettingChange,
+    SettingEntry, SettingKind, SettingWhen, SettingsList as Listed, SettingsOutcome,
+    WithdrawChange,
 };
+use acton_ai::types::SettingsTicket;
 use acton_reactive::prelude::runtime::mpsc;
-use acton_reactive::prelude::runtime::sync::watch;
+use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
 use acton_reactive::prelude::*;
 
+use super::held::{ForEyes, Held};
 use super::state::{
     By, Effect, Entry, Event, Keep, Kept, Next, Outcome, SettingsState, SettingsView, Takes, Value,
 };
@@ -44,6 +53,15 @@ pub enum Intent {
         /// How long to keep it.
         keep: Keep,
     },
+    /// Go ahead with the change the keeper holds, with what the person
+    /// typed for its word. Only what a person typed is ever sent here.
+    Confirm {
+        /// What they typed, as they typed it.
+        typed: ForEyes<Arc<str>>,
+    },
+    /// Leave the change that waits as it is: the person said so, or the
+    /// page it was on is gone.
+    Leave,
 }
 
 /// What travels from the window to the settings actor.
@@ -131,6 +149,10 @@ impl Feed {
 /// so this passes only when it has stopped or is being started again.
 pub const ANSWER_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long an answer is listened for after the page was told that none
+/// came, to give back a change the keeper turns out to hold.
+pub const GIVE_BACK_WITHIN: Duration = Duration::from_secs(30);
+
 /// What came of a change the keeper was asked for, from the task that
 /// asked.
 #[acton_message]
@@ -139,8 +161,6 @@ struct Answered {
     ask: u64,
     /// What the keeper said, or that it said nothing in time.
     outcome: Outcome,
-    /// A change the keeper holds for a typed word, to be given back.
-    withdraw: Option<WithdrawChange>,
 }
 
 /// What every incarnation of the actor is started with.
@@ -163,6 +183,8 @@ pub struct Settings {
     feed: watch::Sender<SettingsView>,
     keeper: Option<ActorHandle>,
     answer_within: Duration,
+    /// Says to this incarnation's tasks that it is stopping.
+    stopping: CancellationToken,
 }
 
 impl Default for Settings {
@@ -172,6 +194,7 @@ impl Default for Settings {
             feed: watch::Sender::new(SettingsView::default()),
             keeper: None,
             answer_within: ANSWER_DEADLINE,
+            stopping: CancellationToken::new(),
         }
     }
 }
@@ -198,26 +221,18 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             Reply::pending(deliver(advance(actor, event)))
         })
         .mutate_on::<Intent>(|actor, ctx| {
-            let Intent::Change { key, written, keep } = ctx.message().clone();
-            Reply::pending(deliver(advance(
-                actor,
-                Event::Wanted { key, written, keep },
-            )))
+            let event = match ctx.message().clone() {
+                Intent::Change { key, written, keep } => Event::Wanted { key, written, keep },
+                Intent::Confirm { typed } => Event::Typed(typed),
+                Intent::Leave => Event::LeftAlone,
+            };
+            Reply::pending(deliver(advance(actor, event)))
         })
-        // What came of a change, from the task that asked the keeper.
+        // What came of a change or of a typed word, from the task that
+        // asked the keeper.
         .mutate_on::<Answered>(|actor, ctx| {
-            let Answered {
-                ask,
-                outcome,
-                withdraw,
-            } = ctx.message().clone();
-            let withdrawn =
-                withdraw.and_then(|withdraw| Some(Outbound::Withdraw(to_keeper(actor)?, withdraw)));
-            let outbound = advance(actor, Event::Answered { ask, outcome })
-                .into_iter()
-                .chain(withdrawn)
-                .collect();
-            Reply::pending(deliver(outbound))
+            let Answered { ask, outcome } = ctx.message().clone();
+            Reply::pending(deliver(advance(actor, Event::Answered { ask, outcome })))
         })
         .mutate_on::<ConfigChanged>(|actor, ctx| {
             let changed = ctx.message();
@@ -238,10 +253,19 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
     // The window may already be open, so say at once what is known. The
     // changes are subscribed to before the list is asked for, so none
     // falls between the two.
+    settings.before_stop(|actor| {
+        actor.model.stopping.cancel();
+        Reply::ready()
+    });
     settings.after_start(|actor| {
         actor.model.feed.send_replace(actor.model.state.view());
         let handle = actor.handle().clone();
-        let asked = to_keeper(actor).map(Outbound::Read).into_iter().collect();
+        // A change the last incarnation left held is given back first.
+        let given_back = actor.model.state.left_held().map(Effect::Withdraw);
+        let asked = carry_out(
+            actor,
+            given_back.into_iter().chain([Effect::Read]).collect(),
+        );
         Reply::pending(async move {
             handle.subscribe::<ConfigChanged>().await;
             deliver(asked).await;
@@ -267,11 +291,26 @@ fn to_keeper(actor: &ManagedActor<Started, Settings>) -> Option<OutboundEnvelope
 /// where a person asks, and nothing else sends this.
 #[must_use]
 pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
-    let Value::Number(number) = value;
-    let change = [SettingChange::set(path.iter().cloned(), number.get())];
+    let key = path.iter().cloned();
+    let change = [match value {
+        Value::Number(number) => SettingChange::set(key, number.get()),
+        // A count the page took is one a setup file can hold.
+        Value::Whole(whole) => SettingChange::set(key, i64::try_from(whole).unwrap_or(i64::MAX)),
+    }];
     match keep {
         Keep::ThisRun => ChangeSettings::for_this_run(change, Caller::Person),
         Keep::Saved => ChangeSettings::saved(change, Caller::Person),
+    }
+}
+
+/// What the keeper is handed for the word of a change it holds: what the
+/// person typed, with nothing done to it. The keeper is the one who
+/// decides what counts as the word.
+#[must_use]
+pub fn confirm(ticket: SettingsTicket, typed: &ForEyes<Arc<str>>) -> ConfirmChange {
+    ConfirmChange {
+        ticket,
+        word: typed.shown().to_string(),
     }
 }
 
@@ -280,72 +319,145 @@ pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
 fn advance(actor: &mut ManagedActor<Started, Settings>, event: Event) -> Vec<Outbound> {
     let effects = actor.model.state.apply(event);
     actor.model.feed.send_replace(actor.model.state.view());
+    carry_out(actor, effects)
+}
+
+/// Starts what `effects` call for and returns what is left to send.
+fn carry_out(actor: &ManagedActor<Started, Settings>, effects: Vec<Effect>) -> Vec<Outbound> {
     effects
         .into_iter()
-        .filter_map(|effect| {
-            let envelope = to_keeper(actor)?;
-            match effect {
-                Effect::Read => Some(Outbound::Read(envelope)),
-                Effect::Change {
-                    ask,
-                    path,
-                    value,
-                    keep,
-                } => {
-                    ask_for(actor, ask, change(&path, value, keep));
-                    None
-                }
+        .filter_map(|effect| match effect {
+            Effect::Read => Some(Outbound::Read(to_keeper(actor)?)),
+            Effect::Change {
+                ask,
+                path,
+                value,
+                keep,
+            } => {
+                ask_for(actor, ask, Question::Change(change(&path, value, keep)));
+                None
             }
+            Effect::Confirm { ask, ticket, typed } => {
+                ask_for(actor, ask, Question::Word(confirm(ticket, &typed)));
+                None
+            }
+            Effect::Withdraw(ticket) => Some(Outbound::Withdraw(
+                to_keeper(actor)?,
+                WithdrawChange { ticket },
+            )),
         })
         .collect()
 }
 
-/// Starts the task that asks the keeper for `change` and tells this actor
+/// What a task asks the keeper.
+enum Question {
+    /// For a change.
+    Change(ChangeSettings),
+    /// To go ahead with a change it holds, with the person's word.
+    Word(ConfirmChange),
+}
+
+/// Starts the task that asks the keeper `question` and tells this actor
 /// what came of it.
 ///
 /// The task is the actor's own: the actor does not stop before it has
-/// ended, and it ends when the keeper has answered or its time is up.
-fn ask_for(actor: &ManagedActor<Started, Settings>, ask: u64, change: ChangeSettings) {
+/// ended, and it ends when the keeper has answered or stopped, or when
+/// [`GIVE_BACK_WITHIN`] is up. Once the actor is stopping it listens no
+/// longer for an answer that is already late, so a stop never waits for a
+/// keeper that says nothing for longer than the page does.
+fn ask_for(actor: &ManagedActor<Started, Settings>, ask: u64, question: Question) {
     let Some(keeper) = actor.model.keeper.clone() else {
         return;
     };
     let within = actor.model.answer_within;
+    let stopping = actor.model.stopping.clone();
     let back = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        let (outcome, withdraw) = match keeper.ask_with_timeout(change, within).await {
-            Ok(answer) => read(answer),
-            Err(error) => {
-                tracing::debug!(%error, "the keeper did not answer a change");
-                (Outcome::Unanswered, None)
-            }
+        let asked = keeper.clone();
+        let keeper = asked.clone();
+        let answer = async move {
+            let answer = match question {
+                Question::Change(change) => asked.ask_with_timeout(change, GIVE_BACK_WITHIN).await,
+                Question::Word(word) => asked.ask_with_timeout(word, GIVE_BACK_WITHIN).await,
+            };
+            answer
+                .inspect_err(|error| tracing::debug!(%error, "the keeper did not answer"))
+                .ok()
         };
-        back.send(Answered {
-            ask,
-            outcome,
-            withdraw,
-        })
-        .await;
+        let tell = async |outcome| back.send(Answered { ask, outcome }).await;
+        let give_back = async |ticket| keeper.send(WithdrawChange { ticket }).await;
+        heard(answer, within, &stopping, tell, give_back).await;
     }));
 }
 
-/// What the keeper said to a change, as far as the app takes it in.
+/// Waits for the keeper's `answer` and tells the actor what came of it.
 ///
-/// Nothing of the answer is logged. Of a change the keeper holds for a
-/// typed word only the ticket is read, to give the change back: the word
-/// and what it stands for are for the person's eyes, and this version has
-/// nowhere to show them.
-#[must_use]
-pub fn read(answer: SettingsOutcome) -> (Outcome, Option<WithdrawChange>) {
+/// The actor is told within `within`, with the answer or that none came,
+/// so the page does not go on waiting. The answer is still listened for
+/// after that, until the actor is `stopping`. A late one cannot be shown
+/// as the answer to anything, so all that is done about it is to give
+/// back a change the keeper holds: nobody is going to type a word for it.
+/// The same goes for a held change told to an actor that is stopping,
+/// which may not take it in.
+async fn heard(
+    answer: impl Future<Output = Option<SettingsOutcome>>,
+    within: Duration,
+    stopping: &CancellationToken,
+    tell: impl AsyncFnOnce(Outcome),
+    give_back: impl AsyncFnOnce(SettingsTicket),
+) {
+    let mut answer = std::pin::pin!(answer);
+    // The runtime's own clock: this runs in a task of the actor's.
+    let for_nobody = match runtime::time::timeout(within, &mut answer).await {
+        Ok(Some(answer)) => {
+            let held = ticket_of(&answer);
+            tell(read(answer)).await;
+            held.filter(|_| stopping.is_cancelled())
+        }
+        Ok(None) => {
+            tell(Outcome::Unanswered).await;
+            None
+        }
+        Err(_) => {
+            tell(Outcome::Unanswered).await;
+            tokio::select! {
+                biased;
+                late = &mut answer => late.as_ref().and_then(ticket_of),
+                () = stopping.cancelled() => None,
+            }
+        }
+    };
+    if let Some(ticket) = for_nobody {
+        give_back(ticket).await;
+    }
+}
+
+/// The ticket of a change the keeper holds, if `answer` says it holds
+/// one.
+fn ticket_of(answer: &SettingsOutcome) -> Option<SettingsTicket> {
     match answer {
-        SettingsOutcome::Changed { note, .. } => (
-            Outcome::Changed {
-                note: note.as_deref().map(Arc::from),
-            },
-            None,
-        ),
-        SettingsOutcome::Refused { why } => (Outcome::Refused(Arc::from(why.as_str())), None),
-        SettingsOutcome::Held { ticket, .. } => (Outcome::Held, Some(WithdrawChange { ticket })),
-        _ => (Outcome::Other, None),
+        SettingsOutcome::Held { ticket, .. } => Some(ticket.clone()),
+        _ => None,
+    }
+}
+
+/// What the keeper said to a change, as the page takes it in.
+///
+/// Nothing of the answer is logged. The word of a change the keeper holds
+/// and what the change means go on in a type that cannot be printed.
+#[must_use]
+pub fn read(answer: SettingsOutcome) -> Outcome {
+    match answer {
+        SettingsOutcome::Changed { note, .. } => Outcome::Changed {
+            note: note.as_deref().map(Arc::from),
+        },
+        SettingsOutcome::Refused { why } => Outcome::Refused(Arc::from(why.as_str())),
+        SettingsOutcome::Held {
+            ticket,
+            word,
+            means,
+        } => Outcome::Held(Held::new(ticket, &word, &means)),
+        _ => Outcome::Other,
     }
 }
 
@@ -407,6 +519,7 @@ pub fn takes(kind: &SettingKind) -> Takes {
                 _ => Takes::Other,
             }
         }
+        SettingKind::Tokens => Takes::Tokens,
         _ => Takes::Other,
     }
 }
@@ -462,10 +575,21 @@ mod tests {
         let saved = change(&path, value, Keep::Saved);
         assert_eq!(saved.by, Caller::Person);
         assert_eq!(saved.keep, KeepSetting::Saved);
+
+        // A count of tokens goes as a whole number, the way a setup file
+        // writes one.
+        let cap = ["budget", "provider_tokens", "local"].map(str::to_owned);
+        assert_eq!(
+            change(&cap, Value::Whole(2_000_000), Keep::ThisRun).changes,
+            [SettingChange::set(
+                ["budget", "provider_tokens", "local"],
+                2_000_000_i64
+            )]
+        );
     }
 
     #[test]
-    fn the_page_has_a_control_for_a_number_in_a_range_and_nothing_else_yet() {
+    fn the_page_has_a_control_for_a_number_in_a_range_and_a_count_of_tokens() {
         let number = |written| Finite::written(written).expect("a number");
         assert_eq!(
             takes(&SettingKind::Decimal {
@@ -486,7 +610,8 @@ mod tests {
             Takes::Other
         );
         assert_eq!(takes(&SettingKind::Text), Takes::Other);
-        assert_eq!(takes(&SettingKind::Tokens), Takes::Other);
+        assert_eq!(takes(&SettingKind::Tokens), Takes::Tokens);
+        assert_eq!(takes(&SettingKind::Dollars), Takes::Other);
         assert_eq!(
             takes(&SettingKind::Whole { least: 1, most: 9 }),
             Takes::Other
@@ -495,24 +620,166 @@ mod tests {
 
     #[test]
     fn the_keepers_answer_to_a_change_is_read_for_what_the_page_says() {
-        let (made, given_back) = read(SettingsOutcome::Changed {
-            revision: 4,
-            note: Some("Written without a lock.".to_owned()),
-        });
         assert_eq!(
-            made,
+            read(SettingsOutcome::Changed {
+                revision: 4,
+                note: Some("Written without a lock.".to_owned()),
+            }),
             Outcome::Changed {
                 note: Some(Arc::from("Written without a lock."))
             }
         );
-        assert!(given_back.is_none());
+        // A refusal is the keeper's sentence.
+        assert_eq!(
+            read(SettingsOutcome::Refused {
+                why: "Not now.".to_owned(),
+            }),
+            Outcome::Refused(Arc::from("Not now."))
+        );
+        // A held change keeps its ticket, its word and what it means.
+        let ticket = SettingsTicket::new();
+        let Outcome::Held(held) = read(held_with(&ticket)) else {
+            panic!("a held change is read as held");
+        };
+        assert_eq!(held.ticket, ticket);
+        assert_eq!(&**held.word.shown(), "raise");
+        assert_eq!(&*held.means.shown()[0], "The cap goes up.");
+    }
 
-        // A refusal is the keeper's sentence, and nothing is given back.
-        let (refused, given_back) = read(SettingsOutcome::Refused {
-            why: "Not now.".to_owned(),
+    #[test]
+    fn the_keeper_is_handed_what_the_person_typed_as_they_typed_it() {
+        let ticket = SettingsTicket::new();
+        let handed = confirm(ticket.clone(), &ForEyes::new(Arc::from(" Raise\t")));
+        assert_eq!(handed.ticket, ticket);
+        assert_eq!(handed.word, " Raise\t");
+    }
+
+    fn held_with(ticket: &SettingsTicket) -> SettingsOutcome {
+        SettingsOutcome::Held {
+            ticket: ticket.clone(),
+            word: "raise".to_owned(),
+            means: vec!["The cap goes up.".to_owned()],
+        }
+    }
+
+    /// What `heard` told the actor and gave back to the keeper, when the
+    /// keeper answers `answer` after `after` and the page waits `within`.
+    async fn heard_after(
+        answer: Option<SettingsOutcome>,
+        after: Duration,
+        within: Duration,
+    ) -> (Vec<Outcome>, Vec<SettingsTicket>) {
+        heard_until(answer, after, within, &CancellationToken::new()).await
+    }
+
+    /// [`heard_after`], for an actor that says through `stopping` when it
+    /// stops.
+    async fn heard_until(
+        answer: Option<SettingsOutcome>,
+        after: Duration,
+        within: Duration,
+        stopping: &CancellationToken,
+    ) -> (Vec<Outcome>, Vec<SettingsTicket>) {
+        let (told, mut tellings) = mpsc::channel(4);
+        let (given, mut givings) = mpsc::channel(4);
+        heard(
+            async move {
+                tokio::time::sleep(after).await;
+                answer
+            },
+            within,
+            stopping,
+            async |outcome| drop(told.send(outcome).await),
+            async |ticket| drop(given.send(ticket).await),
+        )
+        .await;
+        let mut outcomes = Vec::new();
+        while let Ok(outcome) = tellings.try_recv() {
+            outcomes.push(outcome);
+        }
+        let mut tickets = Vec::new();
+        while let Ok(ticket) = givings.try_recv() {
+            tickets.push(ticket);
+        }
+        (outcomes, tickets)
+    }
+
+    const SOON: Duration = Duration::from_millis(1);
+    const LATER: Duration = Duration::from_millis(60);
+    const A_WHILE: Duration = Duration::from_millis(20);
+
+    #[tokio::test]
+    async fn an_answer_in_time_is_told_and_nothing_is_given_back() {
+        let ticket = SettingsTicket::new();
+        let (told, given_back) = heard_after(Some(held_with(&ticket)), SOON, A_WHILE).await;
+
+        // The held change is the page's to show: it is not given back.
+        assert!(matches!(told.as_slice(), [Outcome::Held(held)] if held.ticket == ticket));
+        assert!(given_back.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_held_change_that_is_answered_too_late_is_given_back() {
+        let ticket = SettingsTicket::new();
+        let (told, given_back) = heard_after(Some(held_with(&ticket)), LATER, A_WHILE).await;
+
+        // The page was told in time that no answer came, and nothing else.
+        assert_eq!(told, [Outcome::Unanswered]);
+        // Nobody will type a word for the change, so the keeper has it back.
+        assert_eq!(given_back, [ticket]);
+    }
+
+    #[tokio::test]
+    async fn an_actor_that_stops_no_longer_listens_for_a_late_answer() {
+        let ticket = SettingsTicket::new();
+        let stopping = CancellationToken::new();
+        let stops = stopping.clone();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(LATER).await;
+            stops.cancel();
         });
-        assert_eq!(refused, Outcome::Refused(Arc::from("Not now.")));
-        assert!(given_back.is_none());
+        let began = std::time::Instant::now();
+
+        // The keeper would answer after a time no test waits for.
+        let never = Duration::from_secs(600);
+        let (told, given_back) =
+            heard_until(Some(held_with(&ticket)), never, A_WHILE, &stopping).await;
+
+        assert_eq!(told, [Outcome::Unanswered]);
+        assert!(given_back.is_empty());
+        assert!(began.elapsed() < Duration::from_secs(60));
+        stop.await.expect("the stop was said");
+    }
+
+    #[tokio::test]
+    async fn a_held_change_told_to_an_actor_that_is_stopping_is_given_back() {
+        let ticket = SettingsTicket::new();
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+
+        let (told, given_back) =
+            heard_until(Some(held_with(&ticket)), SOON, A_WHILE, &stopping).await;
+
+        // It is told, in case the actor still takes it in, and given back
+        // in case it does not. Giving back twice changes nothing.
+        assert!(matches!(told.as_slice(), [Outcome::Held(held)] if held.ticket == ticket));
+        assert_eq!(given_back, [ticket]);
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_that_holds_nothing_changes_nothing() {
+        let late = SettingsOutcome::Changed {
+            revision: 1,
+            note: None,
+        };
+        let (told, given_back) = heard_after(Some(late), LATER, A_WHILE).await;
+        assert_eq!(told, [Outcome::Unanswered]);
+        assert!(given_back.is_empty());
+
+        // A keeper that is gone is told of the same way, at once.
+        let (told, given_back) = heard_after(None, SOON, A_WHILE).await;
+        assert_eq!(told, [Outcome::Unanswered]);
+        assert!(given_back.is_empty());
     }
 
     #[test]

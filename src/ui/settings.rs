@@ -24,10 +24,11 @@ use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div,
 
 use super::format;
 use super::window::ChatWindow;
+use crate::caps::TokenCaps;
 use crate::chat::state::Answers;
 use crate::settings::{
-    Asked, By, Change, Entry, Group, Keep, Kept, Listing, NOT_KNOWN, Offer, Picked, SettingsView,
-    Standing, Takes, Was, grouped, here, offer,
+    Asked, By, Change, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer, Picked,
+    SettingsView, Standing, Takes, Was, grouped, here, offer,
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -53,6 +54,10 @@ pub(super) struct Shown<'a> {
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
     pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
+    /// The field for the word of a change the engine holds.
+    pub(super) wording: Option<&'a Entity<InputState>>,
+    /// Where the setup's caps in tokens stand in this run.
+    pub(super) caps: &'a TokenCaps,
 }
 
 /// The chat behind the pane, while an answer arrives there.
@@ -163,6 +168,7 @@ pub fn called(entry: &Entry) -> String {
 pub fn takes_line(takes: &Takes) -> String {
     match takes {
         Takes::Number { least, most } => format!("{least} to {most}"),
+        Takes::Tokens => "tokens, above zero".to_owned(),
         Takes::Other => String::new(),
     }
 }
@@ -198,7 +204,40 @@ pub fn standing_line(asked: &Asked) -> String {
         }
         (Standing::Refused(why), _) => why.to_string(),
         (Standing::Unknown, _) => NOT_KNOWN.to_owned(),
+        // The word is in the box above this line, and nowhere else.
+        (Standing::Held(_), _) => "Nothing is changed until you have typed it.".to_owned(),
     }
+}
+
+/// What the page asks of the person for a change the engine holds.
+///
+/// The word is the engine's, shown as the engine gave it. The app never
+/// types it for the person and never compares what they type.
+#[must_use]
+pub fn word_line(held: &Held) -> String {
+    format!(
+        "The engine holds this change until you agree to it. To go ahead, type this in the \
+         field: {}",
+        held.word.shown()
+    )
+}
+
+/// What the line of a cap in tokens says once the cap is reached, as
+/// after a change that put it below what the run has already used.
+#[must_use]
+pub fn reached_line(entry: &Entry, caps: &TokenCaps) -> Option<String> {
+    let [table, kind, provider] = &*entry.path else {
+        return None;
+    };
+    let cap = caps
+        .get(provider.as_str())
+        .filter(|_| table == "budget" && kind == "provider_tokens")?;
+    cap.reached().then(|| {
+        format!(
+            "{}. The cap is reached, so this model's next message is refused.",
+            format::token_cap(*cap)
+        )
+    })
 }
 
 /// The button that leads to what is picked under the message box.
@@ -270,9 +309,14 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
 }
 
 /// What can be changed on the page, said at its top.
-pub const CAN_BE_CHANGED: &str = "One setting can be changed here so far: the temperature of \
-    the model that answers this chat. The model and the effort are picked under the message \
-    box. The other settings are shown and cannot be changed here yet.";
+pub const CAN_BE_CHANGED: &str = "Two kinds of setting can be changed here so far: the \
+    temperature of the model that answers this chat, and a cap in tokens the setup has. The \
+    model and the effort are picked under the message box. The other settings are shown and \
+    cannot be changed here yet.";
+
+/// What the field for a cap says about lowering and raising it.
+pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
+    to type something first, so that nothing but you can raise it.";
 
 /// What the pane says while the model waits for the person's yes or no.
 pub const WAITS: &str = "The model asks whether a tool may run. Nothing goes on until you answer.";
@@ -387,7 +431,74 @@ fn editor(
                 ),
         )
         .child(note(keeps_note(saves), palette))
+        .children((entry.takes == Takes::Tokens).then(|| note(CAP_NOTE, palette)))
 }
+
+/// The box for a change the engine holds: what the change means in the
+/// engine's sentences, the engine's word, a field to type it in, and the
+/// way out.
+fn word_box(
+    entry: &Entry,
+    held: &Held,
+    input: &Entity<InputState>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
+    let name = called(entry);
+    let key = &entry.key;
+    v_flex()
+        .gap(space::S2)
+        .p(space::S3)
+        .rounded(size::RADIUS)
+        .border_1()
+        .border_color(palette.warn)
+        .children(held.means.shown().iter().map(|means| {
+            div()
+                .typeset(Type::SMALL)
+                .child(SharedString::from(means.to_string()))
+        }))
+        .child(
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(SharedString::from(word_line(held))),
+        )
+        .child(
+            h_flex()
+                .gap(space::S3)
+                .items_center()
+                .child(
+                    div().w(px(160.0)).flex_none().child(
+                        Input::new(input)
+                            .xsmall()
+                            .aria_label(format!("The word to go ahead with {name}")),
+                    ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("setting-confirm-{key}")))
+                        .label("Go ahead")
+                        .accessibility_label(format!("Go ahead with the change to {name}"))
+                        .primary()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_setting(cx))),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("setting-leave-{key}")))
+                        .label("Leave it as it is")
+                        .accessibility_label(format!("Leave {name} as it is"))
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.leave_held(window, cx);
+                        })),
+                ),
+        )
+        .child(note(NOTHING_YET, palette))
+}
+
+/// Under the box for a held change.
+const NOTHING_YET: &str = "Nothing is changed until then. What you type goes to the engine as \
+    you typed it, and the engine decides whether it is the word.";
 
 /// What the page offers to do about a setting, under its line.
 fn offered(
@@ -414,6 +525,15 @@ fn offered(
         Offer::Change => {
             let editing = shown.editing.filter(|(editing, _)| *editing == &**key);
             let asked = shown.view.asked.as_ref().filter(|asked| asked.key == *key);
+            // A change the engine holds has the word's box in the place
+            // of the field for the value.
+            let held = asked.and_then(|asked| match &asked.standing {
+                Standing::Held(held) => Some((held, shown.wording?)),
+                _ => None,
+            });
+            if let Some((held, input)) = held {
+                return Some(word_box(entry, held, input, palette, cx));
+            }
             let control = editing.map_or_else(
                 || {
                     let entry_key = Arc::clone(key);
@@ -441,6 +561,12 @@ fn offered(
                             .typeset(Type::SMALL)
                             .text_color(if amiss { palette.warn } else { palette.mute })
                             .child(SharedString::from(standing_line(asked)))
+                    }))
+                    .children(reached_line(entry, shown.caps).map(|reached| {
+                        div()
+                            .typeset(Type::SMALL)
+                            .text_color(palette.warn)
+                            .child(SharedString::from(reached))
                     })),
             )
         }
@@ -762,12 +888,91 @@ mod tests {
             }),
             "0 to 2"
         );
+        assert_eq!(takes_line(&Takes::Tokens), "tokens, above zero");
         assert_eq!(takes_line(&Takes::Other), "");
+    }
+
+    fn held() -> Held {
+        Held::new(
+            acton_ai::types::SettingsTicket::new(),
+            "raise",
+            &["The cap on local goes up.".to_owned()],
+        )
+    }
+
+    #[test]
+    fn a_held_change_asks_for_the_engines_word_and_says_nothing_is_changed() {
+        assert_eq!(
+            word_line(&held()),
+            "The engine holds this change until you agree to it. To go ahead, type this in \
+             the field: raise"
+        );
+        // The line under the setting does not repeat the word.
+        let line = standing_line(&asked(Keep::ThisRun, Standing::Held(held())));
+        assert_eq!(line, "Nothing is changed until you have typed it.");
+        assert!(NOTHING_YET.contains("as you typed it"));
+        assert!(CAP_NOTE.contains("asks you to type"));
+    }
+
+    #[test]
+    fn a_cap_that_is_reached_says_that_the_next_message_is_refused() {
+        let cap = Entry {
+            key: Arc::from("budget.provider_tokens.local"),
+            path: ["budget", "provider_tokens", "local"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        let stands = |used, cap| {
+            TokenCaps::new(
+                [(
+                    Arc::from("local"),
+                    crate::caps::TokenCap {
+                        used,
+                        cap,
+                        estimated: false,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            )
+        };
+
+        // Lowered below what the run has used.
+        assert_eq!(
+            reached_line(&cap, &stands(40, 30)).as_deref(),
+            Some(
+                "40 of 30 tokens used, cap reached. The cap is reached, so this model's next \
+                 message is refused."
+            )
+        );
+        // Room is left: nothing to say.
+        assert_eq!(reached_line(&cap, &stands(40, 500)), None);
+        // Another model's count says nothing about this cap.
+        let other = Entry {
+            path: ["budget", "provider_tokens", "other"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..cap.clone()
+        };
+        assert_eq!(reached_line(&other, &stands(40, 30)), None);
+        // Nor does it speak for a setting that is not a cap.
+        let temperature = Entry {
+            path: ["providers", "local", "temperature"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..cap
+        };
+        assert_eq!(reached_line(&temperature, &stands(40, 30)), None);
     }
 
     #[test]
     fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
         assert!(CAN_BE_CHANGED.contains("temperature"));
+        assert!(CAN_BE_CHANGED.contains("a cap in tokens"));
         assert!(CAN_BE_CHANGED.contains("under the message box"));
         assert_eq!(
             pick_label(Picked::Model),

@@ -16,8 +16,9 @@
 //! The same care goes for a change. The engine marks a setting as one a
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
-//! it out ([`offer`]): today a provider's temperature, which the session
-//! sends with every message, for the provider that answers this chat.
+//! it out ([`offer`]): a provider's temperature, which the session sends
+//! with every message, for the provider that answers this chat, and a cap
+//! in tokens where the engine itself follows a change to it.
 
 use super::state::{Entry, Takes};
 use crate::chat::state::Answers;
@@ -101,6 +102,19 @@ pub fn offer(entry: &Entry, answers: &Answers) -> Offer {
             }
             _ => Offer::Nothing,
         },
+        // The engine applies a cap in tokens itself, for whichever model
+        // answers, where it started with caps from its setup. A cap the
+        // setup does not have is not offered: the app counts against the
+        // caps the engine started with.
+        [table, kind, _]
+            if table == "budget"
+                && kind == "provider_tokens"
+                && entry.at_once
+                && entry.takes == Takes::Tokens
+                && entry.value.is_some() =>
+        {
+            Offer::Change
+        }
         _ => Offer::Nothing,
     }
 }
@@ -247,6 +261,53 @@ mod tests {
             offer(&temperature("gpt-5.2"), &answered_by("gpt-5.2", None)),
             Offer::Change
         );
+    }
+
+    fn cap(provider: &str) -> Entry {
+        Entry {
+            path: ["budget", "provider_tokens", provider]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            takes: Takes::Tokens,
+            at_once: true,
+            value: Some(Arc::from("2000000")),
+            ..entry(&format!("budget.provider_tokens.{provider}"), "2000000")
+        }
+    }
+
+    #[test]
+    fn a_cap_in_tokens_is_changed_where_the_engine_follows_the_change() {
+        // Whichever model answers: the engine applies the cap itself.
+        let answers = answered_by("local", None);
+        assert_eq!(offer(&cap("local"), &answers), Offer::Change);
+        assert_eq!(offer(&cap("other"), &answers), Offer::Change);
+        assert_eq!(offer(&cap("local"), &Answers::default()), Offer::Change);
+
+        // An engine that was started with caps of the app's making does
+        // not follow a change to the setup's.
+        let at_the_start = Entry {
+            at_once: false,
+            ..cap("local")
+        };
+        assert_eq!(offer(&at_the_start, &answers), Offer::Nothing);
+        // A cap the setup does not have is not added here.
+        let absent = Entry {
+            value: None,
+            ..cap("local")
+        };
+        assert_eq!(offer(&absent, &answers), Offer::Nothing);
+        // The spend cap in dollars is not offered: the app shows no
+        // dollars to hold it against.
+        let dollars = Entry {
+            path: ["budget", "total_usd"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            at_once: true,
+            ..entry("budget.total_usd", "5")
+        };
+        assert_eq!(offer(&dollars, &answers), Offer::Nothing);
     }
 
     #[test]

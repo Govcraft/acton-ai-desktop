@@ -137,6 +137,30 @@ pub fn tempered_by(changes: &[(String, Option<String>)]) -> Vec<Event> {
         .collect()
 }
 
+/// Whether a change to the engine's settings changed a cap. The engine
+/// follows such a change itself. The app reads the count again, so that
+/// what stands under the message box is the cap the next request meets.
+#[must_use]
+pub fn recapped(changes: &[(String, Option<String>)]) -> bool {
+    changes.iter().any(|(key, _)| key.starts_with("budget."))
+}
+
+/// Starts a task of the session's own that asks the engine where the
+/// caps stand and tells the session. The engine's accountant hears of
+/// the change before the question reaches it: the task asks the broker
+/// first, which has handed the change on by the time it answers.
+fn count_again(actor: &ManagedActor<Started, Session>) {
+    let Some(books) = actor.model.books.clone() else {
+        return;
+    };
+    let session = actor.handle().clone();
+    drop(actor.handle().tracker().spawn(async move {
+        if let Some(caps) = books.caps().await {
+            session.send(Recounted { caps }).await;
+        }
+    }));
+}
+
 /// What a session starts with.
 #[derive(Clone, Debug, Default)]
 pub struct Start {
@@ -197,6 +221,12 @@ enum Handed {
 /// The clock, while a turn runs.
 #[acton_message]
 struct Tick;
+
+/// Where the caps in tokens stand, read again after one was changed.
+#[acton_message]
+struct Recounted {
+    caps: TokenCaps,
+}
 
 /// One conversation and the turn it may have in flight.
 #[acton_actor(no_default)]
@@ -341,11 +371,19 @@ pub fn configure(
         // goes out with each turn, and the session sends the turns.
         .mutate_on::<ConfigChanged>(|actor, ctx| {
             actor.model.heard = actor.model.heard.max(ctx.message().revision);
+            if recapped(&ctx.message().changes) {
+                count_again(actor);
+            }
             let handed = tempered_by(&ctx.message().changes)
                 .into_iter()
                 .flat_map(|event| advance(actor, event))
                 .collect();
             Reply::pending(deliver(handed))
+        })
+        // Where the caps stand since one of them was changed.
+        .mutate_on_sync::<Recounted>(|actor, ctx| {
+            let caps = Arc::clone(&ctx.message().caps);
+            note(actor, Event::Counted { caps });
         })
         // What the keeper held when the session started. A session its
         // supervisor starts again learns here what was changed while the

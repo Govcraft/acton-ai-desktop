@@ -13,16 +13,20 @@
 //!   message, hears each change through the engine's broker, and publishes
 //!   the view. A change the person asks for on the page goes through it to
 //!   the keeper, in the person's name.
+//! - [`held`] is a change the keeper holds until the person has typed a
+//!   word, and how the word is kept from every log.
 //! - [`mod@here`] says what the window does where it does not go by a
 //!   setting, and what the page offers to do about each.
 
 pub mod actor;
+pub mod held;
 pub mod here;
 pub mod state;
 
 pub use actor::{ANSWER_DEADLINE, Feed, Intent, Intents, Start, configure};
+pub use held::{ForEyes, Held};
 pub use here::{Offer, Picked, TELLS_THE_DATE, here, offer};
 pub use state::{
-    Asked, By, Change, Entry, Group, Keep, Kept, Listing, NOT_KNOWN, Next, SettingsState,
-    SettingsView, Standing, Takes, Was, grouped,
+    ASK_AGAIN, Asked, By, Change, Entry, GIVEN_BACK, Group, Keep, Kept, Listing, NOT_KNOWN, Next,
+    SettingsState, SettingsView, Standing, Takes, Was, grouped,
 };

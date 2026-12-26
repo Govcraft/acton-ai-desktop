@@ -11,18 +11,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::config::ReadSettings;
+use acton_ai::config::{
+    ChangeSettings, ConfirmChange, ListSettings, ReadSettings, SettingsList, SettingsOutcome,
+    WithdrawChange,
+};
 use acton_ai::llm::ReasoningEffort;
+use acton_ai::types::SettingsTicket;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Feed as ChatFeed;
+use acton_ai_desktop::caps::TokenCap;
 use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
+use acton_ai_desktop::settings::actor::Settings;
 use acton_ai_desktop::settings::{
-    Entry, Feed, Intent, Intents, Keep, Kept, Listing, Offer, SettingsView, Standing, offer,
+    self, Entry, Feed, ForEyes, GIVEN_BACK, Held, Intent, Intents, Keep, Kept, Listing, Offer,
+    SettingsView, Standing, offer,
 };
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::NoFolder;
 use acton_ai_testkit::{MockServer, Round};
+use acton_reactive::prelude::runtime::mpsc;
+use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 use serde_json::Value;
 
@@ -89,6 +98,8 @@ struct Rig {
     local: MockServer,
     other: MockServer,
     folder: tempfile::TempDir,
+    /// The setup's section on caps, for a rig that caps a model.
+    budget: String,
 }
 
 impl Rig {
@@ -97,6 +108,19 @@ impl Rig {
             local: MockServer::start_looping(vec![Round::text("Hello.")]).await,
             other: MockServer::start_looping(vec![Round::text("From the other.")]).await,
             folder: tempfile::tempdir()?,
+            budget: String::new(),
+        })
+    }
+
+    /// A rig whose setup caps `local` at `cap` tokens. Each answer of
+    /// `local` reports [`EACH`] tokens.
+    async fn capped(cap: u64) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            local: MockServer::start_looping(vec![Round::text("Hello.").with_usage(30, 10)]).await,
+            budget: format!(
+                "\n[budget]\nallow_unpriced = true\n\n[budget.provider_tokens]\nlocal = {cap}\n"
+            ),
+            ..Self::start().await?
         })
     }
 
@@ -106,9 +130,10 @@ impl Rig {
 
     fn text(&self) -> String {
         format!(
-            "default_provider = \"local\"\n\n{}temperature = 0.7\n\n{}",
+            "default_provider = \"local\"\n\n{}temperature = 0.7\n\n{}{}",
             self.local.provider_toml("local", "model-a"),
             self.other.provider_toml("other", "model-b"),
+            self.budget,
         )
     }
 
@@ -214,6 +239,90 @@ impl Page {
         .await
     }
 }
+
+impl Page {
+    /// Asks for a cap of `written` tokens for this chat and waits for the
+    /// keeper to hold the change for the person's word.
+    async fn held(&mut self, written: &str) -> Result<Held, Box<dyn std::error::Error>> {
+        self.change(CAP, written, Keep::ThisRun);
+        // Whatever the page said of the change before this one, a held
+        // change is this one's: the keeper holds one at a time.
+        let view = shown(&mut self.settings, "the change held", |view| {
+            view.asked
+                .as_ref()
+                .is_some_and(|asked| matches!(asked.standing, Standing::Held(_)))
+        })
+        .await?;
+        match view.asked.map(|asked| asked.standing) {
+            Some(Standing::Held(held)) => Ok(held),
+            other => Err(format!("the change was not held: {other:?}").into()),
+        }
+    }
+
+    /// The person types `typed` for the word and goes ahead.
+    fn type_word(&self, typed: &str) {
+        self.changes.send(Intent::Confirm {
+            typed: ForEyes::new(Arc::from(typed)),
+        });
+    }
+
+    /// Waits until the keeper has answered the word that was typed.
+    async fn after_the_word(&mut self) -> Result<Standing, Box<dyn std::error::Error>> {
+        let view = shown(&mut self.settings, "the answer to the word", |view| {
+            view.asked.as_ref().is_some_and(|asked| {
+                !matches!(asked.standing, Standing::Asking | Standing::Held(_))
+            })
+        })
+        .await?;
+        Ok(view.asked.ok_or("nothing was asked")?.standing)
+    }
+
+    /// Waits until the chat's count shows `local` capped at `cap`.
+    async fn capped_at(&mut self, cap: u64) -> Result<TokenCap, Box<dyn std::error::Error>> {
+        let view = said(&mut self.said, "the changed cap", |view| {
+            view.caps
+                .get("local")
+                .is_some_and(|stands| stands.cap == cap)
+        })
+        .await?;
+        Ok(*view.caps.get("local").ok_or("no cap")?)
+    }
+
+    /// What the keeper says to the word for `held`, asked directly. A
+    /// change it no longer holds is refused whatever the word.
+    async fn keeper_on(&self, held: &Held) -> Result<String, Box<dyn std::error::Error>> {
+        let said = self
+            .engine
+            .config_keeper()
+            .ask_with_timeout(
+                ConfirmChange {
+                    ticket: held.ticket().clone(),
+                    word: held.word.shown().to_string(),
+                },
+                PATIENCE,
+            )
+            .await?;
+        match said {
+            SettingsOutcome::Refused { why } => Ok(why),
+            SettingsOutcome::Changed { .. } => Ok("changed".to_owned()),
+            _ => Ok("something else".to_owned()),
+        }
+    }
+
+    /// What the keeper's list shows for the cap.
+    fn cap(&mut self) -> Option<String> {
+        setting(&self.settings.latest(), CAP)
+            .and_then(|entry| entry.value.as_deref().map(str::to_owned))
+    }
+}
+
+const CAP: &str = "budget.provider_tokens.local";
+
+/// What `local` reports for each answer in a capped rig.
+const EACH: u64 = 40;
+
+/// What the keeper says of a change it does not hold.
+const NOT_WAITING: &str = "That change is no longer waiting. Nothing was changed.";
 
 fn setting<'a>(view: &'a SettingsView, key: &str) -> Option<&'a Entry> {
     view.entries.iter().find(|entry| &*entry.key == key)
@@ -522,5 +631,304 @@ async fn a_change_the_keeper_never_answers_stops_waiting_and_says_so() -> Outcom
     );
 
     page.engine.shutdown().await.ok();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+
+    // The engine follows a change to the cap, so the page offers one.
+    let view = page.settings.latest();
+    let cap = setting(&view, CAP).ok_or("no cap")?;
+    assert!(cap.at_once, "{cap:?}");
+    assert_eq!(offer(cap, &page.said.latest().answers), Offer::Change);
+
+    page.ask("first").await?;
+    assert_eq!(page.capped_at(1000).await?.used, EACH);
+
+    // Lowered: made without a word, and the count under the message box
+    // is against the new cap.
+    page.change(CAP, "500", Keep::ThisRun);
+    let view = page.answered().await?;
+    assert_eq!(
+        view.asked.map(|asked| asked.standing),
+        Some(Standing::Made { note: None })
+    );
+    page.holds(CAP, "500").await?;
+    let stands = page.capped_at(500).await?;
+    assert_eq!(stands.used, EACH);
+    assert!(!stands.reached());
+    assert_eq!(rig.written()?, before);
+
+    // Lowered below what this run has used: the cap is reached, and the
+    // engine refuses the next message before it reaches the model.
+    page.change(CAP, "30", Keep::ThisRun);
+    page.holds(CAP, "30").await?;
+    assert!(page.capped_at(30).await?.reached());
+    page.chat.send(ChatIntent::Submit {
+        text: "second".to_owned(),
+    });
+    said(&mut page.said, "the refused message", |view| {
+        view.live.is_none() && view.settled.len() > 2
+    })
+    .await?;
+    assert_eq!(rig.local.requests().len(), 1);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_that_is_raised_waits_for_the_word_the_person_types() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+
+    let held = page.held("2,000").await?;
+
+    // The keeper's word and what the change means are there to show.
+    assert!(!held.word.shown().is_empty());
+    assert!(!held.means.shown().is_empty());
+    // Nothing is changed while it waits.
+    assert_eq!(page.cap().as_deref(), Some("1000"));
+    assert_eq!(page.capped_at(1000).await?.cap, 1000);
+
+    // The person types the word, with a space after it. It goes to the
+    // keeper as typed.
+    let typed = format!("{} ", held.word.shown());
+    page.type_word(&typed);
+    assert_eq!(page.after_the_word().await?, Standing::Made { note: None });
+    page.holds(CAP, "2000").await?;
+    assert_eq!(page.capped_at(2000).await?.cap, 2000);
+    // For this chat only: the file is as it was.
+    assert_eq!(rig.written()?, before);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_that_is_not_the_keepers_changes_nothing_and_spends_the_change() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    let held = page.held("2000").await?;
+    page.type_word("yes");
+
+    let Standing::Refused(why) = page.after_the_word().await? else {
+        return Err("a wrong word was not refused".into());
+    };
+    // The keeper's sentence, and that the change has to be asked again.
+    assert!(why.starts_with("That is not the word."), "{why}");
+    assert!(
+        why.ends_with("Ask for the change again if you still want it."),
+        "{why}"
+    );
+    assert_eq!(page.cap().as_deref(), Some("1000"));
+    // The keeper dropped the change: its real word is too late.
+    assert_eq!(page.keeper_on(&held).await?, NOT_WAITING);
+    assert_eq!(page.cap().as_deref(), Some("1000"));
+
+    // Asked again, it is held again, as another change.
+    let again = page.held("2000").await?;
+    assert_ne!(again.ticket(), held.ticket());
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_change_the_person_leaves_is_given_back_to_the_keeper() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    // "Leave it as it is", or the page closes.
+    let held = page.held("2000").await?;
+    page.changes.send(Intent::Leave);
+    shown(&mut page.settings, "the change let go", |view| {
+        view.asked.is_none()
+    })
+    .await?;
+    // The keeper no longer holds it, whoever has the word.
+    assert_eq!(page.keeper_on(&held).await?, NOT_WAITING);
+
+    // Another change asked while one is held gives the held one back.
+    let held = page.held("3000").await?;
+    page.change(CAP, "900", Keep::ThisRun);
+    page.holds(CAP, "900").await?;
+    assert_eq!(page.keeper_on(&held).await?, NOT_WAITING);
+    assert_eq!(page.cap().as_deref(), Some("900"));
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_actor_that_starts_again_gives_back_a_held_change() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let held = page.held("2000").await?;
+
+    // The actor ends and its supervisor starts another.
+    let mut settings = page.engine.settings_actor();
+    let previous = settings.wait_running().await?;
+    let next = settings.status().generation().next();
+    previous.stop().await?;
+    tokio::time::timeout(PATIENCE, settings.wait_generation(next)).await??;
+
+    // The page says the change was given back, and no word is asked for.
+    let view = shown(&mut page.settings, "the change given back", |view| {
+        view.asked
+            .as_ref()
+            .is_some_and(|asked| asked.standing == Standing::Refused(Arc::from(GIVEN_BACK)))
+            && view.listing == Listing::Listed
+    })
+    .await?;
+    assert_eq!(
+        setting(&view, CAP).and_then(|cap| cap.value.as_deref()),
+        Some("1000")
+    );
+    // The new actor has listed, which it asked for after giving the
+    // change back: the keeper has heard of both.
+    assert_eq!(page.keeper_on(&held).await?, NOT_WAITING);
+
+    // And the page goes on: a word typed now is for nothing.
+    page.type_word(held.word.shown());
+    let held = page.held("2000").await?;
+    page.type_word(held.word.shown());
+    assert_eq!(page.after_the_word().await?, Standing::Made { note: None });
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+/// A keeper that is slow to answer a change. It hands the question for
+/// the list on to the engine's keeper, answers every change after a while
+/// by holding it under `ticket`, and says which changes it was given back.
+#[acton_actor]
+struct SlowKeeper {
+    engines: Option<ActorHandle>,
+    settings: Option<ActorHandle>,
+    ticket: Option<SettingsTicket>,
+    given_back: Option<mpsc::UnboundedSender<SettingsTicket>>,
+}
+
+/// How long the slow keeper takes, and how long the page waits for it.
+const SLOW: Duration = Duration::from_millis(300);
+const WAITED: Duration = Duration::from_millis(30);
+
+fn slow_keeper(keeper: &mut ManagedActor<Idle, SlowKeeper>) {
+    keeper
+        .act_on::<ListSettings>(|actor, ctx| {
+            let asked = actor
+                .model
+                .engines
+                .as_ref()
+                .map(|engines| ctx.new_envelope(&engines.reply_address()));
+            Reply::pending(async move {
+                if let Some(asked) = asked {
+                    asked.send(ListSettings).await;
+                }
+            })
+        })
+        .act_on::<SettingsList>(|actor, ctx| {
+            let settings = actor.model.settings.clone();
+            let list = ctx.message().clone();
+            Reply::pending(async move {
+                if let Some(settings) = settings {
+                    settings.send(list).await;
+                }
+            })
+        })
+        .mutate_on::<ChangeSettings>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let held = actor
+                .model
+                .ticket
+                .clone()
+                .map(|ticket| SettingsOutcome::Held {
+                    ticket,
+                    word: "raise".to_owned(),
+                    means: vec!["The cap goes up.".to_owned()],
+                });
+            Reply::pending(async move {
+                runtime::time::sleep(SLOW).await;
+                if let Some(held) = held {
+                    reply.send(held).await;
+                }
+            })
+        })
+        .mutate_on_sync::<WithdrawChange>(|actor, ctx| {
+            if let Some(given_back) = &actor.model.given_back {
+                let _ = given_back.send(ctx.message().ticket.clone());
+            }
+        });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_keeper_holds_after_its_time_was_up_is_given_back() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let page = rig.open(Origin::Own).await?;
+    let ticket = SettingsTicket::new();
+    let (given_back, mut givings) = mpsc::unbounded_channel();
+
+    // A settings actor of the test's own, which gives its keeper less
+    // time than the keeper takes.
+    let mut app = ActonApp::launch_async().await;
+    let mut keeper = app.new_actor::<SlowKeeper>();
+    let mut actor = app.new_actor::<Settings>();
+    keeper.model.engines = Some(page.engine.config_keeper().clone());
+    keeper.model.settings = Some(actor.handle().clone());
+    keeper.model.ticket = Some(ticket.clone());
+    keeper.model.given_back = Some(given_back);
+    slow_keeper(&mut keeper);
+    let keeper = keeper.start().await;
+    let (publish, _) = watch::channel(SettingsView::default());
+    settings::configure(
+        &mut actor,
+        &settings::Start {
+            keeper,
+            answer_within: WAITED,
+            source: None,
+            feed: publish.clone(),
+        },
+    );
+    let actor = actor.start().await;
+    let mut feed = Feed::of(&publish);
+    shown(&mut feed, "the keeper's list", |view| {
+        view.listing == Listing::Listed
+    })
+    .await?;
+
+    actor
+        .send(Intent::Change {
+            key: Arc::from(CAP),
+            written: Arc::from("2000"),
+            keep: Keep::ThisRun,
+        })
+        .await;
+
+    // The page stops waiting and says that it does not know.
+    shown(&mut feed, "that no answer came", |view| {
+        view.asked
+            .as_ref()
+            .is_some_and(|asked| asked.standing == Standing::Unknown)
+    })
+    .await?;
+    // The keeper then holds the change. Nobody was shown its word, so
+    // the change goes back to it.
+    let back = tokio::time::timeout(PATIENCE, givings.recv()).await?;
+    assert_eq!(back, Some(ticket));
+    // And the page never asked for a word.
+    assert_eq!(
+        feed.latest().asked.map(|asked| asked.standing),
+        Some(Standing::Unknown)
+    );
+
+    app.shutdown_all().await?;
+    page.engine.shutdown().await?;
     Ok(())
 }
