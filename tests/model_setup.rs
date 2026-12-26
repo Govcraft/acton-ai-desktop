@@ -255,7 +255,7 @@ async fn with_no_setup_nothing_is_started() -> anyhow::Result<()> {
     );
 
     assert!(
-        matches!(&opening, Opening::Refused(Problem::NoFile { looked_in, unread: None }) if looked_in == &[missing]),
+        matches!(&opening, Opening::Refused(Problem::NoFile { looked_in, unread: None, .. }) if looked_in == &[missing]),
         "a model was started with no setup"
     );
     Ok(())
@@ -390,8 +390,9 @@ fn a_setup_that_came_with_the_folder_starts_no_model() -> anyhow::Result<()> {
     assert_eq!(
         problem,
         Err(Problem::NoFile {
-            looked_in: vec![own],
+            looked_in: vec![own.clone()],
             unread: Some(brought),
+            own: Some(own),
         }),
         "the folder's file was used, or not reported"
     );

@@ -8,6 +8,7 @@
 mod account;
 mod calls;
 mod chrome;
+mod first_model;
 mod format;
 mod guidance;
 mod own_command;

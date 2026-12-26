@@ -14,6 +14,9 @@
 //!   lists.
 //! - [`instructions`] says which `AGENTS.md` files steer the model: the
 //!   ones the person was shown and said yes to, and their own.
+//! - [`first_model`] is the choosing of a model where none is set up: one
+//!   actor owns it, and the engine's own looks at the machine and writes
+//!   the setup file. It runs only while there is something to choose.
 //! - [`own_command`] knows what the person ran themself by starting a line
 //!   with `!`: what it printed, how it ended, and the note a saved chat has
 //!   of it.
@@ -28,6 +31,7 @@ pub mod bridge;
 pub mod caps;
 pub mod chat;
 pub mod engine;
+pub mod first_model;
 pub mod instructions;
 pub mod library;
 pub mod models;
