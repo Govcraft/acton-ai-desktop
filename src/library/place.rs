@@ -7,6 +7,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::owner;
 use crate::setup::APP;
 
 /// The file the chats are kept in.
@@ -104,50 +105,7 @@ pub fn prepare(file: &Path) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         owner::folder(folder)?;
     }
-    owner::file(file)
-}
-
-#[cfg(unix)]
-mod owner {
-    use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-    use std::io;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-    use std::path::Path;
-
-    /// Makes the folder and whatever is missing above it. Only a folder
-    /// this call makes is closed to others: one that was there is the
-    /// person's to arrange.
-    pub(super) fn folder(folder: &Path) -> io::Result<()> {
-        if folder.is_dir() {
-            return Ok(());
-        }
-        DirBuilder::new().recursive(true).mode(0o700).create(folder)
-    }
-
-    pub(super) fn file(file: &Path) -> io::Result<()> {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(file)?;
-        fs::set_permissions(file, Permissions::from_mode(0o600))
-    }
-}
-
-#[cfg(not(unix))]
-mod owner {
-    use std::fs::{self, OpenOptions};
-    use std::io;
-    use std::path::Path;
-
-    pub(super) fn folder(folder: &Path) -> io::Result<()> {
-        fs::create_dir_all(folder)
-    }
-
-    pub(super) fn file(file: &Path) -> io::Result<()> {
-        OpenOptions::new().create(true).append(true).open(file)?;
-        Ok(())
-    }
+    owner::file(file).map(drop)
 }
 
 #[cfg(test)]

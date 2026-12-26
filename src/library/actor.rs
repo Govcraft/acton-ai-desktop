@@ -6,18 +6,22 @@
 //! each is decided in [`super::state`]; this file carries the decisions
 //! out.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use acton_ai::memory::{
     ListSessions, OperationCompleted, SessionCreated, SessionList, SessionTurnSaved,
 };
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 
+use super::hold::Hold;
 use super::id::ChatId;
 use super::state::{Effect, Event, Keeps, LibraryState, LibraryView, Turn};
 use super::store;
 
 /// What the person does about the saved chats.
-#[acton_message]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryIntent {
     /// Delete this chat. The window has asked whether they are sure.
     Delete(ChatId),
@@ -26,6 +30,26 @@ pub enum LibraryIntent {
     /// The notice has been read.
     NoticeRead,
 }
+
+/// Delete this chat. No window has it open, and `hold` keeps it that way
+/// until the store has answered. `None` where chats cannot be locked.
+#[acton_message]
+pub(super) struct Delete {
+    pub(super) chat: ChatId,
+    pub(super) hold: Option<Arc<Hold>>,
+}
+
+/// A chat the person wants deleted is open in a window, so it stays.
+#[acton_message]
+pub(super) struct DeleteRefused;
+
+/// Read the list again.
+#[acton_message]
+pub(super) struct Refresh;
+
+/// The notice has been read.
+#[acton_message]
+pub(super) struct NoticeRead;
 
 /// A turn of a chat ended, however it ended. Sent by the chat's session.
 #[acton_message]
@@ -52,6 +76,9 @@ pub(super) struct Library {
     state: LibraryState,
     feed: watch::Sender<LibraryView>,
     store: Option<ActorHandle>,
+    /// The chats being deleted, each held so that no window opens one
+    /// before the store has answered.
+    deleting: HashMap<ChatId, Arc<Hold>>,
 }
 
 impl Default for Library {
@@ -60,6 +87,7 @@ impl Default for Library {
             state: LibraryState::default(),
             feed: watch::Sender::new(LibraryView::default()),
             store: None,
+            deleting: HashMap::new(),
         }
     }
 }
@@ -88,13 +116,19 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
             let TurnEnded(turn) = ctx.message().clone();
             Reply::pending(deliver(advance(actor, Event::TurnEnded(turn))))
         })
-        .mutate_on::<LibraryIntent>(|actor, ctx| {
-            let event = match ctx.message().clone() {
-                LibraryIntent::Delete(chat) => Event::DeleteAsked(chat),
-                LibraryIntent::Refresh => Event::Refresh,
-                LibraryIntent::NoticeRead => Event::NoticeRead,
-            };
-            Reply::pending(deliver(advance(actor, event)))
+        .mutate_on::<Delete>(|actor, ctx| {
+            let Delete { chat, hold } = ctx.message().clone();
+            if let Some(hold) = hold {
+                actor.model.deleting.insert(chat.clone(), hold);
+            }
+            Reply::pending(deliver(advance(actor, Event::DeleteAsked(chat))))
+        })
+        .mutate_on::<DeleteRefused>(|actor, _| {
+            Reply::pending(deliver(advance(actor, Event::DeleteRefused)))
+        })
+        .mutate_on::<Refresh>(|actor, _| Reply::pending(deliver(advance(actor, Event::Refresh))))
+        .mutate_on::<NoticeRead>(|actor, _| {
+            Reply::pending(deliver(advance(actor, Event::NoticeRead)))
         })
         .mutate_on::<SessionList>(|actor, ctx| {
             let listed = ctx
@@ -147,17 +181,43 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
 fn advance(actor: &mut ManagedActor<Started, Library>, event: Event) -> Vec<Asked> {
     let effects = actor.model.state.apply(event);
     actor.model.feed.send_replace(actor.model.state.view());
-    let Some(store) = actor.model.store.as_ref() else {
+    let Some(store) = actor.model.store.clone() else {
         return Vec::new();
     };
     effects
         .into_iter()
-        .map(|effect| {
-            // The answer comes back to this actor's own mailbox.
-            let envelope = actor.handle().create_envelope(Some(store.reply_address()));
-            (envelope, effect)
+        .filter_map(|effect| match effect {
+            Effect::LetGo { chat, gone } => {
+                let_go(actor, &chat, gone);
+                None
+            }
+            effect => {
+                // The answer comes back to this actor's own mailbox.
+                let envelope = actor.handle().create_envelope(Some(store.reply_address()));
+                Some((envelope, effect))
+            }
         })
         .collect()
+}
+
+/// Lets go of a chat whose deletion was answered. One that is gone takes
+/// its lock file with it, which is work on the disk: a tracked task does
+/// it, while the chat is still held, so nobody takes the chat in between.
+fn let_go(actor: &mut ManagedActor<Started, Library>, chat: &ChatId, gone: bool) {
+    let Some(hold) = actor.model.deleting.remove(chat) else {
+        return;
+    };
+    if !gone {
+        return;
+    }
+    let Ok(hold) = Arc::try_unwrap(hold) else {
+        return;
+    };
+    drop(actor.handle().tracker().spawn(async move {
+        if let Err(error) = runtime::task::spawn_blocking(move || hold.retire()).await {
+            tracing::debug!(?error, "a deleted chat's lock file stays");
+        }
+    }));
 }
 
 /// Hands the store its requests, in order.
@@ -174,6 +234,8 @@ async fn deliver(asked: Vec<Asked>) {
                 envelope.send(store::save(conversation, turn)).await;
             }
             Effect::Delete(chat) => envelope.send(store::delete(&chat)).await,
+            // Carried out before anything was handed over.
+            Effect::LetGo { .. } => {}
         }
     }
 }
