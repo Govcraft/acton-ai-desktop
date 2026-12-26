@@ -27,7 +27,7 @@ use acton_ai::types::{AgentId, ConversationId, TurnId};
 use super::id::ChatId;
 use super::note::{self, Kept};
 use super::place::Place;
-use super::state::{Listed, Noted, Turn};
+use super::state::{Listed, Noted, Turn, TurnRecord};
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -197,10 +197,14 @@ pub(super) fn save(
         chat,
         prompt: _,
         folder: _,
-        asked,
-        compactions,
-        answered,
-        note,
+        record:
+            TurnRecord {
+                asked,
+                again: _,
+                compactions,
+                answered,
+                note,
+            },
     } = turn;
     let note = note
         .zip(question)
@@ -294,10 +298,10 @@ mod tests {
             chat: chat.clone(),
             prompt: Arc::from("Be brief."),
             folder: None,
-            asked: vec![Message::user("hello")],
-            compactions: Vec::new(),
-            answered: Vec::new(),
-            note: None,
+            record: TurnRecord {
+                asked: vec![Message::user("hello")],
+                ..TurnRecord::default()
+            },
         };
 
         let request = save(conversation.clone(), turn, Some(0));
@@ -314,13 +318,14 @@ mod tests {
             chat: ChatId::new(),
             prompt: Arc::from("Be brief."),
             folder: None,
-            asked: vec![Message::user("hello")],
-            compactions: Vec::new(),
-            answered: Vec::new(),
-            note: Some(Box::new(Noted {
-                engine_turn: engine_turn.map(Arc::from),
-                note,
-            })),
+            record: TurnRecord {
+                asked: vec![Message::user("hello")],
+                note: Some(Box::new(Noted {
+                    engine_turn: engine_turn.map(Arc::from),
+                    note,
+                })),
+                ..TurnRecord::default()
+            },
         }
     }
 

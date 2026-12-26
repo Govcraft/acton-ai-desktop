@@ -18,7 +18,7 @@
 //! a chat holds when it does not know, counts on only when the store says
 //! a turn is saved, and asks again after a turn that was not.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use acton_ai::memory::CompactionRecord;
@@ -61,10 +61,28 @@ pub struct Noted {
     pub note: Note,
 }
 
-/// What one turn of a chat leaves to save.
+/// What one turn leaves behind.
 ///
-/// A turn that was stopped or failed is saved too: its question with no
-/// answer.
+/// A turn that was stopped or failed leaves something too: its question
+/// with no answer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnRecord {
+    /// What was sent.
+    pub asked: Vec<Message>,
+    /// Whether this was another try at a question an earlier turn left
+    /// with no answer. `asked` is then that question, and the store has it
+    /// already unless that turn could not be saved.
+    pub again: bool,
+    /// The summaries the engine made during the turn.
+    pub compactions: Vec<CompactionRecord>,
+    /// What came back. Empty when nothing did.
+    pub answered: Vec<Message>,
+    /// What the window showed of the turn besides, cut to what is kept.
+    /// `None` when nobody could say.
+    pub note: Option<Box<Noted>>,
+}
+
+/// One turn of a chat to save.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     /// The chat it belongs to.
@@ -75,15 +93,21 @@ pub struct Turn {
     /// The folder the chat's tools work in, for a chat the store does not
     /// know yet. The same folder is always written the same way.
     pub folder: Option<Arc<str>>,
-    /// What was sent.
-    pub asked: Vec<Message>,
-    /// The summaries the engine made during the turn.
-    pub compactions: Vec<CompactionRecord>,
-    /// What came back. Empty when nothing did.
-    pub answered: Vec<Message>,
-    /// What the window showed of the turn besides. `None` when nobody
-    /// could say.
-    pub note: Option<Box<Noted>>,
+    /// What the turn left.
+    pub record: TurnRecord,
+}
+
+/// Which question of its chat a turn is, counted from 0, when the store
+/// holds `count` questions of the chat before the turn is saved.
+///
+/// A turn that adds a question is the next one. A turn that adds none is
+/// another try at the last one there is.
+fn number(record: &TurnRecord, count: usize) -> Option<usize> {
+    if note::questions(&record.asked) == 0 {
+        count.checked_sub(1)
+    } else {
+        Some(count)
+    }
 }
 
 /// Something the store said no to, or could not do.
@@ -252,6 +276,9 @@ pub struct LibraryState {
     /// How many questions the store holds of a chat, for the chats where
     /// that is known. The next question of such a chat has that number.
     questions: HashMap<ChatId, usize>,
+    /// The chats whose latest question could not be saved, so the store
+    /// does not have it.
+    lost: HashSet<ChatId>,
     out: Option<Out>,
     wanted: VecDeque<Wanted>,
     notice: Option<Notice>,
@@ -385,14 +412,22 @@ impl LibraryState {
     /// A turn with a note needs the number of its question. Where the
     /// library does not know how many questions the chat holds, the store
     /// is asked first. A turn with no note needs no number.
-    fn saving(&self, conversation: ConversationId, turn: Turn) -> (Out, Effect) {
+    ///
+    /// Another try at a question the store has does not add the question
+    /// a second time. One that the store never got is saved with this try.
+    fn saving(&self, conversation: ConversationId, mut turn: Turn) -> (Out, Effect) {
+        if turn.record.again && !self.lost.contains(&turn.chat) {
+            turn.record.asked.clear();
+        }
         let known = self.questions.get(&turn.chat).copied();
-        if turn.note.is_some() && known.is_none() {
+        if turn.record.note.is_some() && known.is_none() {
             let effect = Effect::Count(conversation.clone());
             return (Out::Counting(conversation, turn), effect);
         }
-        let out = Out::Saving(turn.chat.clone(), note::questions(&turn.asked));
-        let question = known.filter(|_| turn.note.is_some());
+        let out = Out::Saving(turn.chat.clone(), note::questions(&turn.record.asked));
+        let question = known
+            .filter(|_| turn.record.note.is_some())
+            .and_then(|count| number(&turn.record, count));
         (
             out,
             Effect::Save {
@@ -415,11 +450,13 @@ impl LibraryState {
         // With no count the turn is saved without its note: what was said
         // matters more than what the window showed of it, and a note with
         // a number that is a guess would sit on the wrong turn for good.
-        let question = result.ok();
-        if let Some(count) = question {
+        let count = result.ok();
+        if let Some(count) = count {
             self.questions.insert(turn.chat.clone(), count);
         }
-        self.out = Some(Out::Saving(turn.chat.clone(), note::questions(&turn.asked)));
+        let question = count.and_then(|count| number(&turn.record, count));
+        let asked = note::questions(&turn.record.asked);
+        self.out = Some(Out::Saving(turn.chat.clone(), asked));
         vec![Effect::Save {
             conversation,
             turn,
@@ -448,6 +485,7 @@ impl LibraryState {
                 vec![effect]
             }
             Err(why) => {
+                self.lost.insert(turn.chat);
                 self.notice = Some(Notice::NotSaved(why));
                 self.next().into_iter().collect()
             }
@@ -460,20 +498,27 @@ impl LibraryState {
             (Some(Out::Saving(chat, asked)), Ok(())) => {
                 // The store has the turn, so the chat's next question is
                 // that much further on.
+                self.lost.remove(&chat);
                 if let Some(count) = self.questions.get_mut(&chat) {
                     *count += asked;
                 }
                 effects.push(Effect::List);
             }
-            (Some(Out::Saving(chat, _)), Err(why)) => {
+            (Some(Out::Saving(chat, asked)), Err(why)) => {
                 // What the store holds of the chat is not what was
                 // counted on any more. It is asked before the next note.
                 self.questions.remove(&chat);
+                // Another try whose question the store has loses only
+                // itself.
+                if asked > 0 {
+                    self.lost.insert(chat);
+                }
                 self.notice = Some(Notice::NotSaved(why));
             }
             (Some(Out::Deleting(chat)), Ok(())) => {
                 self.held.remove(&chat);
                 self.questions.remove(&chat);
+                self.lost.remove(&chat);
                 effects.push(Effect::LetGo { chat, gone: true });
                 effects.push(Effect::List);
             }
@@ -506,22 +551,29 @@ mod tests {
             chat: chat.clone(),
             prompt: Arc::from(PROMPT),
             folder: Some(Arc::from(FOLDER)),
-            asked: vec![Message::user(asked)],
-            compactions: Vec::new(),
-            answered: answered.map(Message::assistant).into_iter().collect(),
-            note: None,
+            record: TurnRecord {
+                asked: vec![Message::user(asked)],
+                answered: answered.map(Message::assistant).into_iter().collect(),
+                ..TurnRecord::default()
+            },
         }
     }
 
     /// A turn with what the window showed of it.
     fn noted(chat: &ChatId, asked: &str, answered: Option<&str>) -> Turn {
-        Turn {
-            note: Some(Box::new(Noted {
-                engine_turn: None,
-                note: Note::default(),
-            })),
-            ..turn(chat, asked, answered)
-        }
+        let mut turn = turn(chat, asked, answered);
+        turn.record.note = Some(Box::new(Noted {
+            engine_turn: None,
+            note: Note::default(),
+        }));
+        turn
+    }
+
+    /// Another try at `asked`, with what the window showed of it.
+    fn again(chat: &ChatId, asked: &str, answered: Option<&str>) -> Turn {
+        let mut turn = noted(chat, asked, answered);
+        turn.record.again = true;
+        turn
     }
 
     fn listed(chat: &ChatId) -> Listed {
@@ -777,6 +829,86 @@ mod tests {
     }
 
     #[test]
+    fn another_try_adds_no_question_and_is_numbered_as_the_one_it_answers() {
+        let chat = ChatId::new();
+        let (mut state, conversation) = listing(&chat);
+
+        // The store is asked how many there are, and holds three.
+        let effects = state.apply(Event::TurnEnded(again(&chat, "three", None)));
+        assert_eq!(effects, [Effect::Count(conversation.clone())]);
+        let mut tried = again(&chat, "three", None);
+        tried.record.asked.clear();
+        assert_eq!(
+            state.apply(Event::Counted(Ok(3))),
+            [numbered(&conversation, tried, Some(2))]
+        );
+        state.apply(Event::Done(Ok(())));
+
+        // The count is known from here on, and did not move.
+        let mut answered = again(&chat, "three", Some("3"));
+        let effects = state.apply(Event::TurnEnded(answered.clone()));
+        answered.record.asked.clear();
+        assert_eq!(effects, [numbered(&conversation, answered, Some(2))]);
+        state.apply(Event::Done(Ok(())));
+
+        let next = noted(&chat, "four", Some("4"));
+        assert_eq!(
+            state.apply(Event::TurnEnded(next.clone())),
+            [numbered(&conversation, next, Some(3))]
+        );
+    }
+
+    #[test]
+    fn another_try_brings_a_question_the_store_never_got() {
+        let chat = ChatId::new();
+        let (mut state, conversation) = listing(&chat);
+        state.questions.insert(chat.clone(), 2);
+
+        state.apply(Event::TurnEnded(noted(&chat, "three", None)));
+        state.apply(Event::Done(Err(Arc::from("the disk is full"))));
+
+        let tried = again(&chat, "three", Some("3"));
+        state.apply(Event::TurnEnded(tried.clone()));
+        assert_eq!(
+            state.apply(Event::Counted(Ok(2))),
+            [numbered(&conversation, tried, Some(2))]
+        );
+        state.apply(Event::Done(Ok(())));
+
+        // The store has it now.
+        let effects = state.apply(Event::TurnEnded(again(&chat, "three", None)));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Save { turn, question: Some(2), .. }] if turn.record.asked.is_empty()
+        ));
+    }
+
+    #[test]
+    fn another_try_that_is_not_saved_does_not_bring_the_question_again() {
+        let chat = ChatId::new();
+        let (mut state, conversation) = listing(&chat);
+        state.questions.insert(chat.clone(), 2);
+        // The question is saved with the turn that was stopped.
+        state.apply(Event::TurnEnded(noted(&chat, "three", None)));
+        state.apply(Event::Done(Ok(())));
+        // The next try is not saved.
+        state.apply(Event::TurnEnded(again(&chat, "three", None)));
+        state.apply(Event::Done(Err(Arc::from("the disk is full"))));
+
+        // The one after it answers the question the store has.
+        let mut tried = again(&chat, "three", Some("3"));
+        assert_eq!(
+            state.apply(Event::TurnEnded(tried.clone())),
+            [Effect::Count(conversation.clone())]
+        );
+        tried.record.asked.clear();
+        assert_eq!(
+            state.apply(Event::Counted(Ok(3))),
+            [numbered(&conversation, tried, Some(2))]
+        );
+    }
+
+    #[test]
     fn the_first_turn_of_a_new_chat_is_its_first_question() {
         let mut state = started();
         let chat = ChatId::new();
@@ -861,8 +993,8 @@ mod tests {
         let [Effect::Save { turn: saved, .. }] = effects.as_slice() else {
             panic!("the turn is saved: {effects:?}");
         };
-        assert_eq!(saved.asked.len(), 1);
-        assert!(saved.answered.is_empty());
+        assert_eq!(saved.record.asked.len(), 1);
+        assert!(saved.record.answered.is_empty());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use acton_ai::types::ProposalId;
 
-use crate::chat::{ChatView, Ending, LiveView, Role, Row, Step, ToolCall};
+use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, Step, ToolCall};
 
 /// The answer half of a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,8 +27,13 @@ pub struct Turn {
     /// What the person asked. An answer with no question before it, which a
     /// restored conversation can start with, has none.
     pub question: Option<Row>,
+    /// What earlier tries at the question left, oldest first.
+    pub earlier: Vec<Row>,
     /// The answer.
     pub answer: Answer,
+    /// How the question can be put to the model again. Only the last turn
+    /// offers that, and only when nothing runs.
+    pub retry: Option<Retry>,
 }
 
 impl Turn {
@@ -36,15 +41,27 @@ impl Turn {
         Self {
             number,
             question: Some(question),
+            earlier: Vec::new(),
             answer: Answer::Missing,
+            retry: None,
         }
     }
 
-    fn unasked(number: usize, answer: Row) -> Self {
+    const fn unasked(number: usize, answer: Answer) -> Self {
         Self {
             number,
             question: None,
-            answer: Answer::Settled(answer),
+            earlier: Vec::new(),
+            answer,
+            retry: None,
+        }
+    }
+
+    /// Puts `answer` in the turn. One that is there already is from an
+    /// earlier try at the question.
+    fn answer(&mut self, answer: Answer) {
+        if let Answer::Settled(before) = std::mem::replace(&mut self.answer, answer) {
+            self.earlier.push(before);
         }
     }
 
@@ -86,11 +103,12 @@ impl Turn {
     }
 
     /// What decides how tall the turn is drawn: how its answer stands, how
-    /// much text it has, how each of its tool calls stands, and which
-    /// proposal is in front of the person.
-    fn shape(&self) -> (u8, usize, Vec<u8>, Option<&ProposalId>) {
+    /// much text it has, how each of its tool calls stands, which proposal
+    /// is in front of the person, how many tries came before, and whether
+    /// it offers another.
+    fn shape(&self) -> Shape<'_> {
         let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
-        match &self.answer {
+        let (stands, text, calls, proposal) = match &self.answer {
             Answer::Missing => (0, 0, Vec::new(), None),
             Answer::Live(live) => (
                 1,
@@ -99,8 +117,27 @@ impl Turn {
                 live.proposal.as_ref().map(|proposal| &proposal.id),
             ),
             Answer::Settled(row) => (2, row.text.len(), calls(&row.tools), None),
+        };
+        Shape {
+            stands,
+            text,
+            calls,
+            proposal,
+            earlier: self.earlier.len(),
+            offers: self.retry.is_some(),
         }
     }
+}
+
+/// What a turn's height follows from. See [`Turn::shape`].
+#[derive(PartialEq, Eq)]
+struct Shape<'a> {
+    stands: u8,
+    text: usize,
+    calls: Vec<u8>,
+    proposal: Option<&'a ProposalId>,
+    earlier: usize,
+    offers: bool,
 }
 
 /// Why the last answer failed, if it did.
@@ -165,30 +202,31 @@ impl Change {
 }
 
 /// Groups the rows of a conversation into turns.
+///
+/// An answer belongs to the question before it. A question that was tried
+/// more than once has several, and they are all in its turn.
 #[must_use]
 pub fn turns(view: &ChatView) -> Vec<Turn> {
     let mut turns = view.settled.iter().fold(Vec::new(), |mut turns, row| {
         let number = turns.len() + 1;
         match (row.role, turns.last_mut()) {
             (Role::User, _) => turns.push(Turn::asked(number, row.clone())),
-            (Role::Assistant, Some(Turn { answer, .. })) if *answer == Answer::Missing => {
-                *answer = Answer::Settled(row.clone());
+            (Role::Assistant, Some(turn)) => turn.answer(Answer::Settled(row.clone())),
+            (Role::Assistant, None) => {
+                turns.push(Turn::unasked(number, Answer::Settled(row.clone())));
             }
-            (Role::Assistant, _) => turns.push(Turn::unasked(number, row.clone())),
         }
         turns
     });
     if let Some(live) = &view.live {
+        let answer = Answer::Live(live.clone());
         match turns.last_mut() {
-            Some(Turn { answer, .. }) if *answer == Answer::Missing => {
-                *answer = Answer::Live(live.clone());
-            }
-            _ => turns.push(Turn {
-                number: turns.len() + 1,
-                question: None,
-                answer: Answer::Live(live.clone()),
-            }),
+            Some(turn) => turn.answer(answer),
+            None => turns.push(Turn::unasked(1, answer)),
         }
+    }
+    if let Some(last) = turns.last_mut() {
+        last.retry = view.retry();
     }
     turns
 }
@@ -276,9 +314,56 @@ mod tests {
             Change::between(&shown, &next),
             Change::Grew {
                 added: 1,
-                resized: None
+                // It no longer offers another try.
+                resized: Some(0)
             }
         );
+    }
+
+    #[test]
+    fn every_try_at_a_question_is_in_its_turn() {
+        let rows = [
+            (Role::User, "one"),
+            (Role::Assistant, "half"),
+            (Role::Assistant, "whole"),
+        ];
+        let tried = turns(&view(&rows, None));
+        assert_eq!(tried.len(), 1);
+        assert_eq!(question(&tried[0]), Some("one"));
+        assert_eq!(tried[0].earlier.len(), 1);
+        assert_eq!(&*tried[0].earlier[0].text, "half");
+        assert!(matches!(&tried[0].answer, Answer::Settled(row) if &*row.text == "whole"));
+
+        // The try that runs is the answer, and the turn gets taller.
+        let stopped = turns(&view(&rows[..2], None));
+        let trying = turns(&view(&rows[..2], Some("")));
+        assert_eq!(trying.len(), 1);
+        assert!(trying[0].is_live());
+        assert_eq!(trying[0].earlier.len(), 1);
+        assert_eq!(
+            Change::between(&stopped, &trying),
+            Change::Grew {
+                added: 0,
+                resized: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_last_turn_offers_another_try_and_not_while_one_runs() {
+        let rows = [
+            (Role::User, "one"),
+            (Role::Assistant, "first"),
+            (Role::User, "two"),
+            (Role::Assistant, "second"),
+        ];
+        let offers = |turns: &[Turn]| turns.iter().map(|turn| turn.retry).collect::<Vec<_>>();
+        assert_eq!(
+            offers(&turns(&view(&rows, None))),
+            [None, Some(Retry::AskAgain)]
+        );
+        assert_eq!(offers(&turns(&view(&rows[..3], Some("")))), [None, None]);
+        assert_eq!(turns(&view(&[], None)), []);
     }
 
     #[test]
@@ -468,20 +553,5 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(question(&turns[0]), None);
         assert_eq!(question(&turns[1]), Some("one"));
-    }
-
-    #[test]
-    fn two_answers_in_a_row_are_two_turns() {
-        let turns = turns(&view(
-            &[
-                (Role::User, "one"),
-                (Role::Assistant, "first"),
-                (Role::Assistant, "again"),
-            ],
-            None,
-        ));
-
-        assert_eq!(turns.len(), 2);
-        assert_eq!(question(&turns[1]), None);
     }
 }

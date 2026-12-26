@@ -231,6 +231,32 @@ pub struct Answers {
     pub effort: Effort,
 }
 
+/// How the last question of a conversation can be put to the model again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// It got no answer: its turn was stopped or failed, or no answer is
+    /// on record. It is tried again where it stands, and the model takes
+    /// up from the tool work that is there.
+    TryAgain,
+    /// It was answered. It is asked once more, as a question of its own.
+    AskAgain,
+}
+
+/// What another try at the last question among `settled` would be, and
+/// that question. `None` when nothing was asked yet.
+fn retry_of(settled: &[Row]) -> Option<(Retry, &Row)> {
+    let question = settled.iter().rfind(|row| row.role == Role::User)?;
+    let answered = settled
+        .last()
+        .is_some_and(|last| last.role == Role::Assistant && last.ending == Ending::Complete);
+    let retry = if answered {
+        Retry::AskAgain
+    } else {
+        Retry::TryAgain
+    };
+    Some((retry, question))
+}
+
 /// Everything the window needs to draw the conversation.
 ///
 /// Cheap to clone: the finished rows are shared, and only the turn in flight
@@ -253,6 +279,18 @@ pub struct ChatView {
     /// where the engine asks the window about no call, and before a
     /// session has said.
     pub changes: Option<Changes>,
+}
+
+impl ChatView {
+    /// How the last question can be put to the model again. `None` while
+    /// a turn runs, and when nothing was asked yet.
+    #[must_use]
+    pub fn retry(&self) -> Option<Retry> {
+        if self.live.is_some() {
+            return None;
+        }
+        retry_of(&self.settled).map(|(retry, _)| retry)
+    }
 }
 
 /// How a turn ended, as the engine reports it.
@@ -364,6 +402,16 @@ pub enum Event {
         answer: EntryId,
         /// What they wrote.
         text: String,
+        /// When.
+        at: Instant,
+    },
+    /// The person asked for another try at the last question.
+    RetryRequested {
+        /// The row for the question, should it be asked once more as a
+        /// question of its own.
+        question: EntryId,
+        /// The row the answer will fill.
+        answer: EntryId,
         /// When.
         at: Instant,
     },
@@ -521,6 +569,9 @@ pub enum Effect {
         answer: EntryId,
         /// The question.
         text: String,
+        /// Whether this is another try at a question that has no answer
+        /// yet.
+        again: bool,
     },
     /// Stop the turn in flight.
     CancelTurn {
@@ -947,6 +998,11 @@ impl ChatState {
                 text,
                 at,
             } => self.submitted(question, answer, &text, at),
+            Event::RetryRequested {
+                question,
+                answer,
+                at,
+            } => self.retried(question, answer, at),
             Event::StopRequested => self.stop_requested(),
             Event::RoundStarted => {
                 self.round_started();
@@ -1090,6 +1146,42 @@ impl ChatState {
             ending: Ending::Complete,
             receipt: None,
         });
+        self.begin(answer, text.to_owned(), false, at)
+    }
+
+    /// Another try at the last question.
+    ///
+    /// A question that was answered is asked once more. One that was not
+    /// stays where it is, and so does what the earlier try left: a file it
+    /// wrote is written, whatever the next try does. Only the row that
+    /// says no answer is on record makes way.
+    fn retried(&mut self, question: EntryId, answer: EntryId, at: Instant) -> Vec<Effect> {
+        if self.live.is_some() {
+            return Vec::new();
+        }
+        let Some((retry, asked)) = retry_of(&self.settled) else {
+            return Vec::new();
+        };
+        let text = asked.text.to_string();
+        match retry {
+            Retry::AskAgain => self.submitted(question, answer, &text, at),
+            Retry::TryAgain => {
+                let placeholder = self.settled.last().is_some_and(|last| {
+                    last.ending == Ending::Unanswered
+                        && last.text.is_empty()
+                        && last.tools.is_empty()
+                });
+                if placeholder {
+                    let keep = self.settled.len() - 1;
+                    self.settled = self.settled.iter().take(keep).cloned().collect();
+                }
+                self.begin(answer, text, true, at)
+            }
+        }
+    }
+
+    /// Starts the turn that fills `answer`.
+    fn begin(&mut self, answer: EntryId, text: String, again: bool, at: Instant) -> Vec<Effect> {
         self.live = Some(Live {
             answer: answer.clone(),
             text: String::new(),
@@ -1104,7 +1196,8 @@ impl ChatState {
         vec![
             Effect::StartTurn {
                 answer,
-                text: text.to_owned(),
+                text,
+                again,
             },
             Effect::StartClock,
         ]
@@ -1555,6 +1648,7 @@ mod tests {
                 Effect::StartTurn {
                     answer: answer.clone(),
                     text: "hello".to_owned(),
+                    again: false,
                 },
                 Effect::StartClock,
             ]
@@ -1567,6 +1661,124 @@ mod tests {
         assert_eq!(live.id, answer);
         assert_eq!(live.step, Step::Sending);
         assert!(state.view().live.is_some());
+    }
+
+    fn retry(state: &mut ChatState, at: Instant) -> (EntryId, Vec<Effect>) {
+        let answer = EntryId::new();
+        let effects = state.apply(Event::RetryRequested {
+            question: EntryId::new(),
+            answer: answer.clone(),
+            at,
+        });
+        (answer, effects)
+    }
+
+    fn finish(state: &mut ChatState, answer: &EntryId, outcome: Outcome) {
+        state.apply(Event::Finished {
+            answer: answer.clone(),
+            outcome,
+            at: Instant::now(),
+        });
+    }
+
+    fn drawn(state: &ChatState) -> Vec<(Role, String, Ending)> {
+        state
+            .rows()
+            .iter()
+            .map(|row| (row.role, row.text.to_string(), row.ending.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_question_with_no_answer_is_tried_again_where_it_stands() {
+        for (outcome, ending) in [
+            (Outcome::Stopped, Ending::Stopped),
+            (
+                Outcome::Failed {
+                    reason: "no route".to_owned(),
+                },
+                Ending::Failed(Arc::from("no route")),
+            ),
+        ] {
+            let mut state = ChatState::new();
+            let (first, _) = submit(&mut state, "hello", Instant::now());
+            state.apply(Event::Token {
+                answer: first.clone(),
+                text: "Half".to_owned(),
+            });
+            assert_eq!(state.view().retry(), None);
+            finish(&mut state, &first, outcome);
+            assert_eq!(state.view().retry(), Some(Retry::TryAgain));
+
+            let (second, effects) = retry(&mut state, Instant::now());
+            assert_eq!(
+                effects,
+                [
+                    Effect::StartTurn {
+                        answer: second.clone(),
+                        text: "hello".to_owned(),
+                        again: true,
+                    },
+                    Effect::StartClock,
+                ]
+            );
+            finish(&mut state, &second, answered("Whole."));
+
+            // The question is there once, and both tries under it.
+            assert_eq!(
+                drawn(&state),
+                [
+                    (Role::User, "hello".to_owned(), Ending::Complete),
+                    (Role::Assistant, "Half".to_owned(), ending),
+                    (Role::Assistant, "Whole.".to_owned(), Ending::Complete),
+                ]
+            );
+            assert_eq!(state.view().retry(), Some(Retry::AskAgain));
+        }
+    }
+
+    #[test]
+    fn a_question_that_was_answered_is_asked_once_more() {
+        let mut state = ChatState::new();
+        let (first, _) = submit(&mut state, "hello", Instant::now());
+        finish(&mut state, &first, answered("One."));
+
+        let (second, effects) = retry(&mut state, Instant::now());
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartTurn { text, again: false, .. }, Effect::StartClock] if text == "hello"
+        ));
+        finish(&mut state, &second, answered("Two."));
+
+        let said: Vec<String> = drawn(&state).into_iter().map(|(_, text, _)| text).collect();
+        assert_eq!(said, ["hello", "One.", "hello", "Two."]);
+    }
+
+    #[test]
+    fn nothing_is_tried_again_while_a_turn_runs_or_before_a_question() {
+        let mut state = ChatState::new();
+        assert_eq!(state.view().retry(), None);
+        assert!(retry(&mut state, Instant::now()).1.is_empty());
+
+        let (answer, _) = submit(&mut state, "hello", Instant::now());
+        assert!(retry(&mut state, Instant::now()).1.is_empty());
+        assert_eq!(state.view().live.map(|live| live.id), Some(answer));
+    }
+
+    #[test]
+    fn a_restored_question_with_no_answer_can_be_tried_again() {
+        let mut state = ChatState::restored([Row::complete(Role::User, "hello")]);
+        assert_eq!(state.view().retry(), Some(Retry::TryAgain));
+
+        let (answer, effects) = retry(&mut state, Instant::now());
+        assert!(matches!(
+            effects.first(),
+            Some(Effect::StartTurn { again: true, .. })
+        ));
+        finish(&mut state, &answer, answered("Hi."));
+        // The row that said there was no answer has made way for it.
+        let said: Vec<String> = drawn(&state).into_iter().map(|(_, text, _)| text).collect();
+        assert_eq!(said, ["hello", "Hi."]);
     }
 
     #[test]

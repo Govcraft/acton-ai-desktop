@@ -32,9 +32,7 @@ mod store;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{
-    CompactionRecord, InitMemoryStore, LoadConversation, LoadConversationHistory, MemoryStore,
-};
+use acton_ai::memory::{InitMemoryStore, LoadConversation, LoadConversationHistory, MemoryStore};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
 use acton_ai::types::ConversationId;
@@ -47,7 +45,7 @@ pub use hold::Hold;
 pub use id::ChatId;
 pub use note::Kept;
 pub use place::{Place, Unsaved};
-pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn};
+pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
 
 use actor::{Left, Library, Parts, TurnEnded};
 use hold::{Claim, Locks};
@@ -159,29 +157,18 @@ impl OpenChat {
     /// The library saves it.
     ///
     /// `prompt` is the instructions the chat runs under, for a chat the
-    /// store does not know yet. `answered` is empty for a turn that was
-    /// stopped or failed. `note` is what the window showed of the turn
-    /// besides, with nothing of a sign-in in it and cut to what is kept.
+    /// store does not know yet. `record` is what the turn left, with nothing
+    /// of a sign-in in it.
     ///
     /// A turn that ends while the library is starting waits for it. One
     /// that ends when there is no library is not saved, and the library's
     /// own notice has already said that nothing is.
-    pub async fn turn_ended(
-        &self,
-        prompt: Arc<str>,
-        asked: Vec<Message>,
-        compactions: Vec<CompactionRecord>,
-        answered: Vec<Message>,
-        note: Option<Noted>,
-    ) {
+    pub async fn turn_ended(&self, prompt: Arc<str>, record: TurnRecord) {
         let turn = Turn {
             chat: self.id.clone(),
             prompt,
             folder: self.folder.clone(),
-            asked,
-            compactions,
-            answered,
-            note: note.map(Box::new),
+            record,
         };
         match self.shelf.found().await {
             Ok((library, _)) => match library.current() {

@@ -380,14 +380,15 @@ pub fn read(text: &str) -> Option<(usize, Note)> {
 /// The notes of a chat, each at the place of the question it belongs to.
 ///
 /// A chat with `questions` questions gets as many places. A note that
-/// names a question the chat does not have is left out, and so is a
-/// second note for the same question: the first one stays.
+/// names a question the chat does not have is left out. A question that
+/// was tried more than once has a note for each try, in the order `kept`
+/// has them, which is the order they were saved in.
 #[must_use]
-pub fn by_question(kept: impl IntoIterator<Item = Kept>, questions: usize) -> Vec<Option<Kept>> {
-    let mut placed: Vec<Option<Kept>> = vec![None; questions];
+pub fn by_question(kept: impl IntoIterator<Item = Kept>, questions: usize) -> Vec<Vec<Kept>> {
+    let mut placed: Vec<Vec<Kept>> = vec![Vec::new(); questions];
     for note in kept {
-        if let Some(place @ None) = placed.get_mut(note.turn) {
-            *place = Some(note);
+        if let Some(place) = placed.get_mut(note.turn) {
+            place.push(note);
         }
     }
     placed
@@ -395,12 +396,12 @@ pub fn by_question(kept: impl IntoIterator<Item = Kept>, questions: usize) -> Ve
 
 /// Where a chat's latest question was sent, when its note says so.
 ///
-/// `None` when the latest question has no note that could be read, and
-/// when that note names no place. An earlier question's place does not
+/// The latest try at it counts. `None` when it has no note that could be
+/// read, and when that note names no place. An earlier question's place does not
 /// count: what was said since may never have been sent there.
 #[must_use]
-pub fn last_sent(notes: &[Option<Kept>]) -> Option<&Sent> {
-    let by = notes.last()?.as_ref()?.note.answered_by.as_ref()?;
+pub fn last_sent(notes: &[Vec<Kept>]) -> Option<&Sent> {
+    let by = notes.last()?.last()?.note.answered_by.as_ref()?;
     (!matches!(by.place, Sent::Unknown)).then_some(&by.place)
 }
 
@@ -1049,24 +1050,34 @@ mod tests {
         let notes = [
             kept_note(2, Sent::Here),
             kept_note(0, away.clone()),
-            // A second note for a question: the first one stays.
+            // A second try at the question.
             kept_note(2, away.clone()),
             // A question the chat does not have.
             kept_note(7, away.clone()),
         ];
 
         let placed = by_question(notes, 4);
-        let places: Vec<Option<Sent>> = placed
+        let places: Vec<Vec<Sent>> = placed
             .iter()
-            .map(|note| {
-                note.as_ref()
-                    .and_then(|kept| kept.note.answered_by.clone())
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter_map(|kept| kept.note.answered_by.clone())
                     .map(|by| by.place)
+                    .collect()
             })
             .collect();
         // The turns at 1 and 3 were saved before the app kept notes, or
         // their notes could not be read.
-        assert_eq!(places, [Some(away), None, Some(Sent::Here), None]);
+        assert_eq!(
+            places,
+            [
+                vec![away.clone()],
+                Vec::new(),
+                vec![Sent::Here, away],
+                Vec::new()
+            ]
+        );
     }
 
     #[test]
@@ -1080,6 +1091,10 @@ mod tests {
 
         let still_away = by_question([kept_note(0, Sent::Here), kept_note(1, away.clone())], 2);
         assert_eq!(last_sent(&still_away), Some(&away));
+
+        // The latest question was tried again somewhere else.
+        let moved = by_question([kept_note(0, away.clone()), kept_note(0, Sent::Here)], 1);
+        assert_eq!(last_sent(&moved), Some(&Sent::Here));
 
         // The latest question has no note, so nothing says where it went.
         let unnoted = by_question([kept_note(0, away)], 2);
