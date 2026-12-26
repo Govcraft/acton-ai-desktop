@@ -349,6 +349,7 @@ impl Shell {
                         };
                         let behind = Behind {
                             bridge,
+                            settings: engine.settings(),
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,

@@ -9,6 +9,9 @@
 //! - In front, [`ui`] draws exactly what the session publishes and sends back
 //!   what the person does.
 //! - [`bridge`] is the only connection between the two.
+//! - [`settings`] shows what the engine runs on: one actor asks the engine's
+//!   configuration keeper, hears each change, and publishes what the window
+//!   lists.
 //! - [`library`] keeps the chats, in the engine's own store on a file of the
 //!   app's. It lives as long as the app, beside whichever engine runs.
 //!
@@ -23,6 +26,7 @@ pub mod engine;
 pub mod library;
 pub mod models;
 pub mod scripted;
+pub mod settings;
 pub mod setup;
 pub mod theme;
 pub mod trust;

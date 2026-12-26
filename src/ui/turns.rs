@@ -57,13 +57,21 @@ impl Turn {
     /// What is happening in this turn, for the status row.
     #[must_use]
     pub fn status(&self) -> String {
+        self.progress()
+            .map_or_else(idle_hint, |progress| format!("{progress} · Esc stops"))
+    }
+
+    /// What this turn is doing and for how long, while its answer is
+    /// arriving. `None` for a turn that has ended.
+    #[must_use]
+    pub fn progress(&self) -> Option<String> {
         match &self.answer {
-            Answer::Live(live) => format!(
-                "{} · {} · Esc stops",
+            Answer::Live(live) => Some(format!(
+                "{} · {}",
                 live.step.label(),
                 super::format::clock(live.elapsed)
-            ),
-            Answer::Settled(_) | Answer::Missing => idle_hint(),
+            )),
+            Answer::Settled(_) | Answer::Missing => None,
         }
     }
 
