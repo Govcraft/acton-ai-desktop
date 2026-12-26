@@ -35,6 +35,8 @@ use acton_ai::messages::{Message, MessageRole};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::caps::TokenCap;
+
 /// Whose notes these are.
 pub const APP: &str = "acton-ai-desktop";
 
@@ -225,6 +227,10 @@ pub struct Receipt {
     pub cached_tokens: u64,
     /// Tokens the model wrote.
     pub output_tokens: u64,
+    /// Where the provider's tokens stood against the setup's cap on them
+    /// when the turn had ended, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<TokenCap>,
 }
 
 /// The start of something too long to keep whole.
@@ -772,6 +778,10 @@ mod tests {
                 input_tokens: 1_200,
                 cached_tokens: 800,
                 output_tokens: 310,
+                cap: Some(TokenCap {
+                    used: 412_300,
+                    cap: 2_000_000,
+                }),
             }),
             tools: vec![
                 tool(
@@ -805,6 +815,10 @@ mod tests {
         assert_eq!(value["ending"], "complete");
         assert_eq!(value["answered_by"]["place"], json!({ "kind": "here" }));
         assert_eq!(value["receipt"]["elapsed_ms"], 4_210);
+        assert_eq!(
+            value["receipt"]["cap"],
+            json!({ "used": 412_300, "cap": 2_000_000 })
+        );
         assert_eq!(value["tools"][0]["consent"], "allowed");
         assert_eq!(
             value["tools"][0]["result"]["output"]["text"],
@@ -814,6 +828,27 @@ mod tests {
         assert!(value.get("why").is_none());
         assert!(value["tools"][1].get("result").is_none());
         assert!(value.get("tools_dropped").is_none());
+    }
+
+    #[test]
+    fn a_receipt_from_before_caps_were_kept_is_read_as_one_without() {
+        let text = r#"{"app":"acton-ai-desktop","v":1,"turn":0,"ending":"complete",
+            "receipt":{"elapsed_ms":900,"input_tokens":12,"cached_tokens":0,"output_tokens":3}}"#;
+        let (_, note) = read(text).expect("a note of an earlier build");
+
+        assert_eq!(
+            note.receipt,
+            Some(Receipt {
+                elapsed_ms: 900,
+                input_tokens: 12,
+                cached_tokens: 0,
+                output_tokens: 3,
+                cap: None,
+            })
+        );
+        // And a receipt with no cap is written as it always was.
+        let written = note.text(0, NOTE_MAX).expect("a short note is written");
+        assert!(!written.contains("\"cap\""), "{written}");
     }
 
     #[test]

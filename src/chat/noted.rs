@@ -119,6 +119,7 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
             input_tokens: receipt.input_tokens,
             cached_tokens: receipt.cached_tokens,
             output_tokens: receipt.output_tokens,
+            cap: receipt.cap,
         }),
         tools: row.tools.iter().map(kept_call).collect(),
         tools_dropped: None,
@@ -207,6 +208,7 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
         output_tokens: receipt.output_tokens,
         turn: Arc::clone(&kept.engine_turn),
         model: Arc::from(note.answered_by.as_ref().map_or("", |by| by.model.as_str())),
+        cap: receipt.cap,
     });
     row
 }
@@ -390,6 +392,12 @@ mod tests {
                 output_tokens: 310,
                 turn: Arc::from(ENGINE_TURN),
                 model: Arc::from("gemma3:27b"),
+                // Where the provider's tokens stood is part of what the
+                // window showed, and comes back with the rest.
+                cap: Some(crate::caps::TokenCap {
+                    used: 412_300,
+                    cap: 2_000_000,
+                }),
             }),
             ..Row::complete(Role::Assistant, streamed)
         };
@@ -495,6 +503,7 @@ mod tests {
                 output_tokens: 1,
                 turn: Arc::from(ENGINE_TURN),
                 model: Arc::from("gemma3:27b"),
+                cap: None,
             }),
             ..Row::complete(Role::Assistant, "")
         };

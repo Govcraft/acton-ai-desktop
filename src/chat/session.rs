@@ -29,6 +29,7 @@ use super::tools::{Answer, ApprovalId};
 pub use super::turn::Saving;
 use super::turn::{self, Asked, Ended, Ends, TurnFinished, TurnToken};
 use crate::account::Effort;
+use crate::caps::{Books, TokenCaps};
 use crate::library::note::{AnsweredBy, Sent};
 use crate::trust;
 
@@ -97,6 +98,11 @@ pub struct Start {
     /// The tools the person is asked about every time, by name: the
     /// shell, where nothing else keeps a command from a saved sign-in.
     pub each_time: Arc<[Arc<str>]>,
+    /// The engine's books, where the setup caps a provider in tokens:
+    /// each turn's task asks them where the count stands.
+    pub books: Option<Books>,
+    /// Where those caps stand as the engine starts.
+    pub caps: TokenCaps,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -149,6 +155,8 @@ pub struct Session {
     saving: Option<Saving>,
     /// Where each provider's turns are sent.
     places: Arc<BTreeMap<String, Sent>>,
+    /// The engine's books, for the task of each turn.
+    books: Option<Books>,
     /// The turn the session was last asked about by the task that saves
     /// it, and when. That is when the turn ended: what is saved of it and
     /// what the window shows then say the same time.
@@ -167,6 +175,7 @@ impl Default for Session {
             providers: Arc::default(),
             saving: None,
             places: Arc::default(),
+            books: None,
             ended: None,
         }
     }
@@ -200,9 +209,19 @@ pub fn configure(
     } else {
         published
     };
+    // The same goes for the caps: a turn of the last incarnation moved
+    // the count on from where the engine started.
+    let published = Arc::clone(&feed.borrow().caps);
+    let caps = if published.is_empty() {
+        Arc::clone(&start.caps)
+    } else {
+        published
+    };
     session.model.state = rows
         .answered_by(answers)
-        .asking_each_time(Arc::clone(&start.each_time));
+        .asking_each_time(Arc::clone(&start.each_time))
+        .counting(caps);
+    session.model.books.clone_from(&start.books);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
@@ -284,7 +303,15 @@ pub fn configure(
             )))
         })
         .mutate_on::<TurnFinished>(|actor, ctx| {
-            let TurnFinished { answer, outcome } = ctx.message().clone();
+            let TurnFinished {
+                answer,
+                outcome,
+                caps,
+            } = ctx.message().clone();
+            // Published with the end of the turn, in one view.
+            if let Some(caps) = caps {
+                drop(actor.model.state.apply(Event::Counted { caps }));
+            }
             // A turn that was saved ended when the task that saved it
             // asked what it leaves, not when the saving was done.
             let at = actor
@@ -494,6 +521,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 session,
                 asked,
                 actor.model.saving.clone(),
+                actor.model.books.clone(),
             )));
         }
         Effect::CancelTurn { .. } => hang_up(actor.model.stop.take().as_ref()),

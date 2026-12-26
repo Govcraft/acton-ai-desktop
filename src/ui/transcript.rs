@@ -306,6 +306,7 @@ mod tests {
                 output_tokens: 1_932,
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                 model: Arc::from("qwen3:8b"),
+                cap: None,
             }),
         );
 
@@ -343,6 +344,7 @@ mod tests {
                     output_tokens: 1_932,
                     turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                     model: Arc::default(),
+                    cap: None,
                 }),
             )
         };

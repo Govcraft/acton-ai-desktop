@@ -179,6 +179,7 @@ mod tests {
 
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
+            caps: Arc::default(),
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))

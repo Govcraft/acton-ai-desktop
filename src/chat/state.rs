@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::account::Effort;
+use crate::caps::{TokenCap, TokenCaps};
 use crate::trust::Refusal;
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -129,6 +130,10 @@ pub struct Receipt {
     pub turn: Arc<str>,
     /// The model that answered. One chat can have several.
     pub model: Arc<str>,
+    /// Where the tokens of the provider that answered stood against the
+    /// setup's cap on them when the turn had ended. `None` for a provider
+    /// with no cap in tokens.
+    pub cap: Option<TokenCap>,
 }
 
 /// One finished row of the conversation.
@@ -223,6 +228,9 @@ pub struct ChatView {
     pub live: Option<LiveView>,
     /// What answers the next message.
     pub answers: Answers,
+    /// The providers the setup caps in tokens, and where each stands as
+    /// the engine last counted.
+    pub caps: TokenCaps,
 }
 
 /// How a turn ended, as the engine reports it.
@@ -240,6 +248,9 @@ pub enum Outcome {
         output_tokens: u64,
         /// The engine's name for the turn.
         turn: String,
+        /// Where the tokens of the provider that answered stand against
+        /// the setup's cap on them, the turn included.
+        cap: Option<TokenCap>,
     },
     /// The turn was stopped before it finished.
     Stopped,
@@ -248,6 +259,33 @@ pub enum Outcome {
         /// Why, in the engine's words.
         reason: String,
     },
+}
+
+impl Outcome {
+    /// The same outcome, saying where the provider that answered stands
+    /// against its cap in tokens. Only a turn that answered has a receipt
+    /// to say it on.
+    #[must_use]
+    pub fn against(self, standing: Option<TokenCap>) -> Self {
+        match self {
+            Self::Answered {
+                text,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                turn,
+                cap: _,
+            } => Self::Answered {
+                text,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                turn,
+                cap: standing,
+            },
+            other @ (Self::Stopped | Self::Failed { .. }) => other,
+        }
+    }
 }
 
 /// Something that happened.
@@ -340,6 +378,11 @@ pub enum Event {
         outcome: Outcome,
         /// When.
         at: Instant,
+    },
+    /// The engine said where the setup's caps in tokens stand.
+    Counted {
+        /// Each capped provider, and where it stands.
+        caps: TokenCaps,
     },
     /// The person picked what answers from the next message on. Only a
     /// provider the engine has gets here.
@@ -545,6 +588,7 @@ impl Arrived {
                 cached_tokens,
                 output_tokens,
                 turn,
+                cap,
             } => Row {
                 id: answer,
                 role: Role::Assistant,
@@ -564,6 +608,7 @@ impl Arrived {
                     output_tokens,
                     turn: Arc::from(turn),
                     model,
+                    cap,
                 }),
             },
             Outcome::Stopped => Row {
@@ -617,6 +662,8 @@ pub struct ChatState {
     each_time: Arc<[Arc<str>]>,
     /// What answers the next message.
     answers: Answers,
+    /// Where the setup's caps in tokens stand, as the engine last said.
+    caps: TokenCaps,
 }
 
 impl ChatState {
@@ -703,6 +750,14 @@ impl ChatState {
         self
     }
 
+    /// The same conversation, with where the setup's caps in tokens stand
+    /// as the engine starts.
+    #[must_use]
+    pub fn counting(mut self, caps: TokenCaps) -> Self {
+        self.caps = caps;
+        self
+    }
+
     /// Takes one event and says what has to happen because of it.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
@@ -764,6 +819,10 @@ impl ChatState {
                 outcome,
                 at,
             } => self.finished(&answer, outcome, at),
+            Event::Counted { caps } => {
+                self.caps = caps;
+                Vec::new()
+            }
             Event::Picked { provider, model } => {
                 if self.answers.provider == provider {
                     return Vec::new();
@@ -795,6 +854,7 @@ impl ChatState {
                 elapsed: live.now.saturating_duration_since(live.started),
             }),
             answers: self.answers.clone(),
+            caps: Arc::clone(&self.caps),
         }
     }
 
@@ -1141,6 +1201,7 @@ impl ChatState {
             always: BTreeSet::new(),
             each_time: Arc::clone(&self.each_time),
             answers: self.answers.clone(),
+            caps: Arc::clone(&self.caps),
         };
         // What the end would ask of the session is not carried out.
         drop(after.finished(answer, outcome, at));
@@ -1175,6 +1236,7 @@ mod tests {
             cached_tokens: 5,
             output_tokens: 34,
             turn: "turn_1".to_owned(),
+            cap: None,
         }
     }
 
@@ -2299,6 +2361,7 @@ mod tests {
                 cached_tokens: 0,
                 output_tokens: 1,
                 turn: "turn_1".to_owned(),
+                cap: None,
             },
             at: start,
         });

@@ -7,11 +7,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::account::Effort;
+use crate::caps::TokenCap;
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
-use crate::models::{Blocked, Missed, Offer, Origin, Place, PlanNote, Running};
+use crate::models::{
+    Blocked, Capped, Line, Missed, Offer, Origin, Place, PlanCap, PlanNote, Running,
+};
 use crate::trust::Tools;
 
 /// How many characters of a chat's first question make its name.
@@ -54,18 +57,53 @@ pub fn count(number: u64) -> String {
         .join(",")
 }
 
+/// Where a provider's tokens stand against the setup's cap on them:
+/// `412,300 of 2,000,000 tokens used`. A cap that is reached says so,
+/// because the engine refuses the provider's next request.
+#[must_use]
+pub fn token_cap(cap: TokenCap) -> String {
+    let stands = format!("{} of {} tokens used", count(cap.used), count(cap.cap));
+    if cap.reached() {
+        format!("{stands}, cap reached")
+    } else {
+        stands
+    }
+}
+
+/// What the picker says about how long a cap in tokens counts for, which
+/// is as long as whatever keeps the count: the file the setup names for
+/// it, or else the engine that runs.
+#[must_use]
+pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
+    match ledger {
+        Some(ledger) => format!(
+            "The tokens are counted in {}, across chats and restarts. The count does not \
+             start again by itself.",
+            folder(ledger, home)
+        ),
+        None => "The tokens are counted by the engine that runs. A new chat starts the count \
+                 again, and so does a model that starts the engine again."
+            .to_owned(),
+    }
+}
+
 /// The measured part of a receipt: `38s · 14,210 in, 1,932 out`.
 ///
 /// The count going in is the whole prompt. When a prompt cache served part
 /// of it, that part is named beside it: `23,480 in (21,172 from cache)`.
+/// Where the setup caps the provider's tokens, where the count stood when
+/// the turn had ended follows: `412,300 of 2,000,000 tokens used`.
 #[must_use]
 pub fn receipt(receipt: &Receipt) -> String {
     let cached = match receipt.cached_tokens {
         0 => String::new(),
         cached => format!(" ({} from cache)", count(cached)),
     };
+    let capped = receipt
+        .cap
+        .map_or_else(String::new, |cap| format!(" · {}", token_cap(cap)));
     format!(
-        "{} · {} in{cached}, {} out",
+        "{} · {} in{cached}, {} out{capped}",
         took(receipt.elapsed),
         count(receipt.input_tokens),
         count(receipt.output_tokens),
@@ -417,11 +455,28 @@ pub fn offer_note(offer: &Offer) -> String {
     }
 }
 
+/// One line of the picker under a model's name, with where its tokens
+/// stand where the setup caps them.
+pub fn line_note(line: &Line) -> String {
+    let note = offer_note(&line.offer);
+    match line.cap {
+        Some(cap) => format!("{note} · {}", token_cap(cap)),
+        None => note,
+    }
+}
+
 /// Why a model of the picker cannot be picked right now.
 pub fn blocked(why: &Blocked) -> &'static str {
     match why {
         Blocked::SignIn => "needs the sign-in",
-        Blocked::Capped(_) => "kept out by the spend cap",
+        Blocked::Capped(Capped {
+            cap: PlanCap::Dollars,
+            ..
+        }) => "kept out by the spend cap",
+        Blocked::Capped(Capped {
+            cap: PlanCap::Tokens,
+            ..
+        }) => "not covered by the cap in tokens",
         Blocked::Busy => "takes over after this answer",
     }
 }
@@ -432,7 +487,14 @@ pub fn missed(name: &str, why: &Missed) -> String {
     let why = match why {
         Missed::Gone => "it is not in the list any more",
         Missed::Blocked(Blocked::SignIn) => "it needs the sign-in",
-        Missed::Blocked(Blocked::Capped(_)) => "the spend cap keeps it out",
+        Missed::Blocked(Blocked::Capped(Capped {
+            cap: PlanCap::Dollars,
+            ..
+        })) => "the spend cap keeps it out",
+        Missed::Blocked(Blocked::Capped(Capped {
+            cap: PlanCap::Tokens,
+            ..
+        })) => "the cap in tokens does not cover it",
         Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
     };
     format!("{name} did not take over: {why}.")
@@ -466,15 +528,23 @@ pub fn plan_note(note: &PlanNote) -> Option<String> {
     })
 }
 
-/// What the picker says when the setup's spend cap keeps the plan's models
-/// out, with the file that says so.
-pub fn capped_note(file: &Path, home: Option<&Path>) -> String {
-    format!(
-        "{} sets a spend cap. A cap counts dollars and the plan has no prices, so the engine \
-         does not start with both. That file is where to say that requests without a price \
-         are all right, or to remove the cap. The app leaves it as it is.",
-        folder(file, home)
-    )
+/// What the picker says when the setup's cap keeps the models of the
+/// plan's list out: the file that says so, why, and the way out.
+pub fn capped_note(capped: &Capped, home: Option<&Path>) -> String {
+    let file = folder(&capped.file, home);
+    match capped.cap {
+        PlanCap::Dollars => format!(
+            "{file} sets a spend cap. A cap counts dollars and the plan has no prices, so the \
+             engine does not start with both. That file is where to say that requests without \
+             a price are all right, or to remove the cap. The app leaves it as it is."
+        ),
+        PlanCap::Tokens => format!(
+            "{file} caps a ChatGPT provider in tokens. A cap in tokens covers only the \
+             provider it names, and these models would use the same plan with no cap. To use \
+             one of them, name it as a provider in that file and give it a cap in tokens. The \
+             app leaves the file as it is."
+        ),
+    }
 }
 
 /// What the picker says under the effort levels.
@@ -797,6 +867,7 @@ mod tests {
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             model: Arc::from("qwen3:8b"),
+            cap: None,
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
@@ -811,6 +882,7 @@ mod tests {
             output_tokens: 602,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             model: Arc::from("qwen3:8b"),
+            cap: None,
         });
 
         assert_eq!(receipt, "13s · 23,480 in (21,172 from cache), 602 out");
@@ -1197,16 +1269,90 @@ mod tests {
 
     #[test]
     fn a_cap_that_keeps_the_plan_out_names_its_file_and_is_left_alone() {
-        let note = capped_note(
-            Path::new("/home/dana/.config/acton-ai-desktop/config.toml"),
-            Some(Path::new("/home/dana")),
-        );
+        let capped = |cap| Capped {
+            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
+            cap,
+        };
+        let home = Some(Path::new("/home/dana"));
+
+        let note = capped_note(&capped(PlanCap::Dollars), home);
         assert!(note.starts_with("~/.config/acton-ai-desktop/config.toml sets a spend cap."));
         assert!(note.ends_with("The app leaves it as it is."));
         assert_eq!(
-            blocked(&Blocked::Capped(PathBuf::from("/x"))),
+            blocked(&Blocked::Capped(capped(PlanCap::Dollars))),
             "kept out by the spend cap"
         );
+
+        // A cap in tokens says why it does not reach the list, and the
+        // way to a model of the list all the same.
+        let note = capped_note(&capped(PlanCap::Tokens), home);
+        assert!(note.starts_with(
+            "~/.config/acton-ai-desktop/config.toml caps a ChatGPT provider in tokens."
+        ));
+        assert!(note.contains("covers only the provider it names"));
+        assert!(note.contains("name it as a provider in that file"));
+        assert!(note.ends_with("The app leaves the file as it is."));
+        assert_eq!(
+            blocked(&Blocked::Capped(capped(PlanCap::Tokens))),
+            "not covered by the cap in tokens"
+        );
+    }
+
+    #[test]
+    fn tokens_against_a_cap_are_said_as_counts_and_a_reached_cap_says_so() {
+        let stands = |used| TokenCap {
+            used,
+            cap: 2_000_000,
+        };
+
+        assert_eq!(token_cap(stands(0)), "0 of 2,000,000 tokens used");
+        assert_eq!(
+            token_cap(stands(412_300)),
+            "412,300 of 2,000,000 tokens used"
+        );
+        assert_eq!(
+            token_cap(stands(2_000_000)),
+            "2,000,000 of 2,000,000 tokens used, cap reached"
+        );
+        // One request can take the count past the cap.
+        assert_eq!(
+            token_cap(stands(2_014_210)),
+            "2,014,210 of 2,000,000 tokens used, cap reached"
+        );
+    }
+
+    #[test]
+    fn a_receipt_says_where_a_capped_providers_tokens_stood() {
+        let receipt = receipt(&Receipt {
+            elapsed: Duration::from_secs(38),
+            input_tokens: 14_210,
+            cached_tokens: 0,
+            output_tokens: 1_932,
+            turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
+            model: Arc::from("gpt-5.2"),
+            cap: Some(TokenCap {
+                used: 412_300,
+                cap: 2_000_000,
+            }),
+        });
+
+        assert_eq!(
+            receipt,
+            "38s · 14,210 in, 1,932 out · 412,300 of 2,000,000 tokens used"
+        );
+    }
+
+    #[test]
+    fn how_long_a_cap_in_tokens_counts_for_is_said_as_it_is() {
+        let home = Some(Path::new("/home/dana"));
+
+        let engine = cap_scope(None, home);
+        assert!(engine.starts_with("The tokens are counted by the engine that runs."));
+        assert!(engine.contains("A new chat starts the count again"));
+
+        let ledger = cap_scope(Some(Path::new("/home/dana/.local/share/spend.db")), home);
+        assert!(ledger.starts_with("The tokens are counted in ~/.local/share/spend.db"));
+        assert!(ledger.contains("does not start again by itself"));
     }
 
     #[test]
@@ -1222,9 +1368,22 @@ mod tests {
         assert_eq!(
             missed(
                 "Stand-in",
-                &Missed::Blocked(Blocked::Capped(PathBuf::from("/x")))
+                &Missed::Blocked(Blocked::Capped(Capped {
+                    file: PathBuf::from("/x"),
+                    cap: PlanCap::Dollars,
+                }))
             ),
             "Stand-in did not take over: the spend cap keeps it out."
+        );
+        assert_eq!(
+            missed(
+                "Stand-in",
+                &Missed::Blocked(Blocked::Capped(Capped {
+                    file: PathBuf::from("/x"),
+                    cap: PlanCap::Tokens,
+                }))
+            ),
+            "Stand-in did not take over: the cap in tokens does not cover it."
         );
         assert_eq!(waiting("Stand-in"), "then Stand-in");
     }
