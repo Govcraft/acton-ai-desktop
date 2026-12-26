@@ -10,7 +10,7 @@ use crate::account::Effort;
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
-use crate::models::{Blocked, Offer, Origin, Place, PlanNote, Running};
+use crate::models::{Blocked, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::trust::Tools;
 
 /// How many characters of a chat's first question make its name.
@@ -223,6 +223,23 @@ pub fn blocked(why: &Blocked) -> &'static str {
         Blocked::Capped(_) => "kept out by the spend cap",
         Blocked::Busy => "takes over after this answer",
     }
+}
+
+/// What the window says when a model that waited for an answer to finish
+/// did not take over, so the pick does not just disappear.
+pub fn missed(name: &str, why: &Missed) -> String {
+    let why = match why {
+        Missed::Gone => "it is not in the list any more",
+        Missed::Blocked(Blocked::SignIn) => "it needs the sign-in",
+        Missed::Blocked(Blocked::Capped(_)) => "the spend cap keeps it out",
+        Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
+    };
+    format!("{name} did not take over: {why}.")
+}
+
+/// What the status row says while a model waits for the answer to finish.
+pub fn waiting(name: &str) -> String {
+    format!("then {name}")
 }
 
 /// What the picker says about the person's ChatGPT plan, where there is
@@ -609,6 +626,26 @@ mod tests {
             blocked(&Blocked::Capped(PathBuf::from("/x"))),
             "kept out by the spend cap"
         );
+    }
+
+    #[test]
+    fn a_model_that_waited_and_did_not_take_over_says_why() {
+        assert_eq!(
+            missed("Stand-in", &Missed::Gone),
+            "Stand-in did not take over: it is not in the list any more."
+        );
+        assert_eq!(
+            missed("Stand-in", &Missed::Blocked(Blocked::SignIn)),
+            "Stand-in did not take over: it needs the sign-in."
+        );
+        assert_eq!(
+            missed(
+                "Stand-in",
+                &Missed::Blocked(Blocked::Capped(PathBuf::from("/x")))
+            ),
+            "Stand-in did not take over: the spend cap keeps it out."
+        );
+        assert_eq!(waiting("Stand-in"), "then Stand-in");
     }
 
     #[test]

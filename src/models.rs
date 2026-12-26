@@ -274,6 +274,15 @@ pub enum Blocked {
     Busy,
 }
 
+/// Why a model that waited for an answer to finish did not take over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Missed {
+    /// It is not in the list any more, as a plan's model after a sign-out.
+    Gone,
+    /// It is in the list and cannot be picked now.
+    Blocked(Blocked),
+}
+
 /// What picking a model does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Standing {
@@ -346,6 +355,27 @@ impl Menu {
         self.lines
             .iter()
             .find(|line| line.offer.provider == provider)
+    }
+
+    /// The line a model that waited for an answer takes over through, now
+    /// that the answer has finished.
+    ///
+    /// # Errors
+    ///
+    /// Says why when it cannot take over: the person signed out meanwhile,
+    /// or a spend cap came between.
+    pub fn after_waiting(&self, provider: &str) -> Result<&Line, Missed> {
+        let line = self.line(provider).ok_or(Missed::Gone)?;
+        match &line.standing {
+            Standing::Blocked(why @ (Blocked::SignIn | Blocked::Capped(_))) => {
+                Err(Missed::Blocked(why.clone()))
+            }
+            // Still busy means it goes on waiting, which picking it does.
+            Standing::Blocked(Blocked::Busy)
+            | Standing::Answering
+            | Standing::Ready
+            | Standing::Restart => Ok(line),
+        }
     }
 }
 
@@ -694,6 +724,56 @@ model = "gpt-stand-in"
         // A model the engine has takes over without one, answer or not.
         let menu = menu_of(&["local", "claude"], &account, true);
         assert_eq!(standing_of(&menu, "claude"), Standing::Ready);
+    }
+
+    #[test]
+    fn a_model_that_waited_takes_over_or_says_why_it_cannot() {
+        let account = signed_in(listed());
+        let waited = plan_provider("gpt-other");
+
+        // The answer has finished: it takes over the way its line says.
+        let menu = menu_of(&["local"], &account, false);
+        assert_eq!(
+            menu.after_waiting(&waited).map(|line| &line.standing),
+            Ok(&Standing::Restart)
+        );
+
+        let offer = menu
+            .after_waiting(&waited)
+            .expect("it is listed")
+            .offer
+            .clone();
+
+        // The person signed out meanwhile, so the plan's models are gone.
+        let signed_out = AccountView {
+            phase: Phase::SignedOut { last: None },
+            notice: None,
+        };
+        let menu = menu_of(&["local"], &signed_out, false);
+        assert_eq!(menu.after_waiting(&waited).err(), Some(Missed::Gone));
+
+        // One the engine has stays in the list, and needs the sign-in.
+        let held = Running {
+            offers: vec![offer],
+            ..running(&["local", &waited])
+        };
+        let menu = super::menu(&held, Some(&signed_out), "local", false);
+        assert_eq!(
+            menu.after_waiting(&waited).err(),
+            Some(Missed::Blocked(Blocked::SignIn))
+        );
+
+        // A spend cap that came between keeps it out.
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
+        let capped = Running {
+            capped_in: Some(file.clone()),
+            ..running(&["local"])
+        };
+        let menu = super::menu(&capped, Some(&account), "local", false);
+        assert_eq!(
+            menu.after_waiting(&waited).err(),
+            Some(Missed::Blocked(Blocked::Capped(file)))
+        );
     }
 
     fn menu_of(providers: &[&str], account: &AccountView, busy: bool) -> Menu {

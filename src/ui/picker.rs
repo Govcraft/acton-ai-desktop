@@ -71,7 +71,19 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
         // A model that needs a new engine can be picked while an answer is
         // arriving: the window keeps the pick until the answer has finished.
         Standing::Blocked(why @ Blocked::Busy) if queued == Some(provider.as_str()) => {
-            return said(format::blocked(why), palette.ok);
+            return h_flex()
+                .flex_none()
+                .gap(space::S3)
+                .child(said(format::blocked(why), palette.ok))
+                .child(
+                    Button::new("waiting-cancel")
+                        .label("Cancel")
+                        .accessibility_label(format!("Cancel the switch to {name}"))
+                        .tooltip("What answers now goes on answering.")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| this.keep_answering(cx))),
+                );
         }
         Standing::Blocked(Blocked::Busy) => {
             "Answers after the answer that is arriving. The chat stays, and the engine starts \
