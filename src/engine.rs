@@ -25,6 +25,7 @@ use crate::chat::gate::Gate;
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Row};
+use crate::library::{OpenChat, Shelf};
 use crate::models::{self, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::setup::{self, Candidate, Problem, Setup, Using, Via};
@@ -71,6 +72,9 @@ pub struct Engine {
     changes: Option<Changes>,
     /// Why the model has no tools, when it has none.
     no_tools: Option<NoFolder>,
+    /// The saved chat this engine writes to, held open for as long as the
+    /// engine or one that takes the chat over is there.
+    saved: Option<OpenChat>,
 }
 
 /// Which model the engine answers with.
@@ -166,6 +170,9 @@ pub struct Carried {
     pub messages: Vec<Message>,
     /// The finished rows, as the window drew them.
     pub rows: Arc<[Row]>,
+    /// The saved chat it is, held open for writing. `None` for a chat
+    /// that is not saved.
+    pub saved: Option<OpenChat>,
 }
 
 impl Carried {
@@ -335,15 +342,31 @@ impl Engine {
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
+        // The app's sign-in, whichever model answers: its tokens are taken
+        // out of every turn that is saved.
+        let sign_in = match &model {
+            Model::Signed(signed) => Some(signed.service.clone()),
+            Model::Configured(_) | Model::Scripted(_) => None,
+        };
         let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
         let (builder, gate) = with_tools(builder, &tools);
         let ai = builder.launch().await.context("the engine did not start")?;
 
-        let Carried { messages, rows } = carried.unwrap_or_default();
+        let Carried {
+            messages,
+            rows,
+            saved,
+        } = carried.unwrap_or_default();
         let carried = (!messages.is_empty()).then_some((rows, messages.len()));
+        let prompt = system_prompt(&tools);
+        let saving = saved.clone().map(|chat| session::Saving {
+            chat,
+            prompt: Arc::from(prompt.as_str()),
+            sign_in,
+        });
         let conversation = ai
             .conversation()
-            .system(system_prompt(&tools))
+            .system(prompt)
             .sampling(session::sampling(effort))
             .restore(messages)
             .build()
@@ -367,6 +390,7 @@ impl Engine {
             },
             providers: Arc::new(providers),
             carried,
+            saving,
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -429,6 +453,7 @@ impl Engine {
                 gate,
                 changes,
                 no_tools,
+                saved,
             },
             bridge,
         ))
@@ -493,6 +518,7 @@ impl Engine {
         Carried {
             messages: self.conversation.history(),
             rows: Arc::clone(&self.published.borrow().settled),
+            saved: self.saved.clone(),
         }
     }
 
@@ -546,8 +572,15 @@ pub struct Opened {
 ///
 /// Returns the [`Problem`] to show when the engine or one of the actors
 /// cannot start.
-pub async fn open_scripted(pace: Pace, folder: Folder) -> Result<Opened, Problem> {
-    let launch = Launch::new(Model::Scripted(pace), ToolSetup::in_folder(folder));
+pub async fn open_scripted(
+    pace: Pace,
+    folder: Folder,
+    carried: Option<Carried>,
+) -> Result<Opened, Problem> {
+    let launch = Launch {
+        carried,
+        ..Launch::new(Model::Scripted(pace), ToolSetup::in_folder(folder))
+    };
     let (engine, bridge) = Engine::launch(launch)
         .await
         .map_err(|error| Problem::Engine {
@@ -908,21 +941,62 @@ impl Pending {
 /// file is known before any window opens. Starting the engine can take a
 /// minute when a server loads its model first, so nothing waits for it: the
 /// window opens with [`Opening::Starting`] and says what it is waiting for.
+///
+/// With a `shelf` the engine's chat is a new saved chat: each of its turns
+/// is saved when it ends.
 #[must_use]
-pub fn begin(source: Source, folder: Folder, workers: &tokio::runtime::Handle) -> Opening {
-    begin_carrying(source, folder, workers, None)
+pub fn begin(
+    source: Source,
+    folder: Folder,
+    workers: &tokio::runtime::Handle,
+    shelf: Option<&Shelf>,
+) -> Opening {
+    begin_carrying(source, folder, workers, None, shelf)
 }
 
 /// [`begin`], for an engine that goes on with a chat whose own engine has
-/// already stopped.
+/// already stopped. A chat that is saved stays the saved chat it is.
 #[must_use]
 pub fn begin_carrying(
     source: Source,
     folder: Folder,
     workers: &tokio::runtime::Handle,
     carried: Option<Carried>,
+    shelf: Option<&Shelf>,
 ) -> Opening {
-    start(source, folder, workers, std::future::ready(carried))
+    let kept_with = chat_folder(&folder);
+    let first = on_shelf(std::future::ready(carried), shelf.cloned(), kept_with);
+    start(source, folder, workers, first)
+}
+
+/// The folder that is kept with a chat started now: the one its tools
+/// work in, written the way the app resolved it, so the same folder is
+/// always the same text. `None` when the model has no tools' folder.
+#[must_use]
+pub fn chat_folder(folder: &Folder) -> Option<Arc<str>> {
+    folder
+        .as_ref()
+        .ok()
+        .map(|folder| Arc::from(folder.to_string_lossy().as_ref()))
+}
+
+/// Gives the chat an engine starts with a place among the saved chats,
+/// unless it has one: a new chat in `folder`, which the store hears of
+/// when its first turn ends. With no shelf the chat is left as it is.
+async fn on_shelf(
+    first: impl Future<Output = Option<Carried>> + Send,
+    shelf: Option<Shelf>,
+    folder: Option<Arc<str>>,
+) -> Option<Carried> {
+    let carried = first.await;
+    let Some(shelf) = shelf else {
+        return carried;
+    };
+    let mut carried = carried.unwrap_or_default();
+    if carried.saved.is_none() {
+        carried.saved = Some(shelf.new_chat(folder).await);
+    }
+    Some(carried)
 }
 
 /// Stops an engine and starts another in its place, with its tools in
@@ -930,16 +1004,24 @@ pub fn begin_carrying(
 ///
 /// This is how the person gives the model tools after the app was started
 /// where it gets none: the folder is fixed when an engine starts, so a new
-/// folder is a new engine.
+/// folder is a new engine. With a `shelf` the new engine's chat is a new
+/// saved chat.
 #[must_use]
-pub fn reopen(previous: Shutdown, source: Source, folder: Folder) -> Opening {
+pub fn reopen(
+    previous: Shutdown,
+    source: Source,
+    folder: Folder,
+    shelf: Option<&Shelf>,
+) -> Opening {
     let workers = previous.workers.clone();
     // The stop is under way from here on, whatever becomes of the start.
     let stopped = previous.begin();
-    start(source, folder, &workers, async move {
+    let first = async move {
         stopped.await;
         None
-    })
+    };
+    let first = on_shelf(first, shelf.cloned(), chat_folder(&folder));
+    start(source, folder, &workers, first)
 }
 
 /// Stops an engine and starts another in its place that goes on with the
@@ -973,10 +1055,8 @@ fn start(
 ) -> Opening {
     let (files, picked, account) = match source {
         Source::Script(pace) => {
-            let engine = workers.spawn(async move {
-                first.await;
-                open_scripted(pace, folder).await
-            });
+            let engine =
+                workers.spawn(async move { open_scripted(pace, folder, first.await).await });
             return Opening::Starting(Starting {
                 source: StartsFrom::Script,
                 engine: Pending(engine),
@@ -1074,5 +1154,68 @@ async fn carry_intents(mut inlet: Inlet, session: SupervisedChild) {
             Some(session) => session.send(intent).await,
             None => tracing::warn!(?intent, "no session is running to take this"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{self, Place, Unsaved};
+
+    #[test]
+    fn the_same_folder_is_kept_as_the_same_text() -> std::io::Result<()> {
+        let work = tempfile::tempdir()?;
+        let folder = trust::folder(Some(work.path()), None, None);
+        let kept = chat_folder(&folder).expect("the folder is usable");
+        // Another way to spell the folder names the same one.
+        let again = trust::folder(Some(&work.path().join(".")), None, None);
+        assert_eq!(chat_folder(&again), Some(kept));
+        // A model with no tools' folder has no folder to keep.
+        assert_eq!(chat_folder(&Err(NoFolder::Home)), None);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_an_engine_starts_keeps_the_tools_folder() {
+        let workers = tokio::runtime::Handle::current();
+        let (library, closing) = library::begin(Place::Memory(Unsaved::Scripted), &workers);
+        let folder: Option<Arc<str>> = Some(Arc::from("/home/dana/project"));
+
+        // A new chat gets the folder.
+        let started = on_shelf(
+            std::future::ready(None),
+            Some(library.shelf.clone()),
+            folder.clone(),
+        )
+        .await
+        .and_then(|carried| carried.saved)
+        .expect("the engine's chat is a saved chat");
+        assert_eq!(started.folder(), folder.as_deref());
+
+        // A chat that is carried over stays the chat it is, with the
+        // folder it was started in, whatever folder this engine has.
+        let carried = Carried {
+            saved: Some(started.clone()),
+            ..Carried::default()
+        };
+        let gone_on = on_shelf(
+            std::future::ready(Some(carried)),
+            Some(library.shelf.clone()),
+            Some(Arc::from("/home/dana/elsewhere")),
+        )
+        .await
+        .and_then(|carried| carried.saved)
+        .expect("the chat is still a saved chat");
+        assert_eq!(gone_on.id(), started.id());
+        assert_eq!(gone_on.folder(), folder.as_deref());
+
+        // With no shelf nothing is saved.
+        assert!(
+            on_shelf(std::future::ready(None), None, folder)
+                .await
+                .is_none()
+        );
+        drop((started, gone_on));
+        closing.close().await;
     }
 }

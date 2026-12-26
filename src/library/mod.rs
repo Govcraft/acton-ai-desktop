@@ -139,6 +139,12 @@ impl OpenChat {
         &self.id
     }
 
+    /// The folder its tools worked in when it was started, if it had one.
+    #[must_use]
+    pub fn folder(&self) -> Option<&str> {
+        self.folder.as_deref()
+    }
+
     /// Tells the library that a turn of the chat ended, however it ended.
     /// The library saves it.
     ///

@@ -17,6 +17,7 @@ use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
+use crate::library::LibraryBridge;
 use crate::setup::Problem;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Folder;
@@ -52,6 +53,8 @@ pub struct Start {
     /// The window's ends of the ChatGPT sign-in. `None` when the app runs
     /// on its scripted model, which signs in nowhere.
     pub account: Option<AccountBridge>,
+    /// The window's ends of the saved chats.
+    pub library: LibraryBridge,
 }
 
 /// The root view of the app's window.
@@ -165,6 +168,7 @@ impl Shell {
             shutdown,
             self.start.source.clone(),
             self.start.folder.clone(),
+            Some(&self.start.library.shelf),
         );
         self.folder = format::folder(folder, chrome::home().as_deref()).into();
         self.show(opening, window, cx);
@@ -183,6 +187,7 @@ impl Shell {
             self.start.folder.clone(),
             &self.start.workers,
             self.carried.clone(),
+            Some(&self.start.library.shelf),
         );
         self.show(opening, window, cx);
     }

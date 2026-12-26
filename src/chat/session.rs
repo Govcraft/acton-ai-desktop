@@ -25,7 +25,8 @@ use runtime::sync::{oneshot, watch};
 
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Role, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
-use super::turn::{self, TurnFinished, TurnToken};
+pub use super::turn::Saving;
+use super::turn::{self, Asked, TurnFinished, TurnToken};
 use crate::account::Effort;
 use crate::trust;
 
@@ -85,6 +86,9 @@ pub struct Start {
     /// The rows of a chat that goes on from another engine, as they were
     /// drawn there, and how many messages of history they stand for.
     pub carried: Option<(Arc<[Row]>, usize)>,
+    /// Where each turn is saved when it ends. `None` for a session that
+    /// is not saved.
+    pub saving: Option<Saving>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -133,6 +137,8 @@ pub struct Session {
     waiting: HashMap<ApprovalId, OutboundEnvelope>,
     /// The providers the engine has, each with the model it serves.
     providers: Arc<BTreeMap<String, String>>,
+    /// Where each turn is saved when it ends.
+    saving: Option<Saving>,
 }
 
 impl Default for Session {
@@ -145,6 +151,7 @@ impl Default for Session {
             clock: None,
             waiting: HashMap::new(),
             providers: Arc::default(),
+            saving: None,
         }
     }
 }
@@ -185,6 +192,7 @@ pub fn configure(
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
+    session.model.saving.clone_from(&start.saving);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -432,14 +440,19 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             actor.model.stop = Some(stop);
             let session = actor.handle().clone();
             let runtime = actor.runtime().clone();
-            // Tracked, so stopping the session waits for the turn to let go.
+            let asked = Asked {
+                answer,
+                question: text,
+                stop: stopped,
+            };
+            // Tracked, so stopping the session waits for the turn to let
+            // go, and for what it left to be handed to the saved chats.
             drop(actor.handle().tracker().spawn(turn::run(
                 runtime,
                 conversation,
                 session,
-                answer,
-                text,
-                stopped,
+                asked,
+                actor.model.saving.clone(),
             )));
         }
         Effect::CancelTurn { .. } => hang_up(actor.model.stop.take().as_ref()),
