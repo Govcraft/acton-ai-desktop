@@ -1,0 +1,90 @@
+# The command and the app, feature by feature
+
+What a person can do in `acton-ai chat`, and whether this app can do it too. The aim is that something seen working in the terminal works here as well, shown in the way that suits a window.
+
+A pull request that brings a feature over, or changes one, updates its line here.
+
+The list was read from the engine this app is built with, acton-ai 0.43.0 at `84ef3a9`. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have.
+
+## To try both on the same model
+
+Both read `acton-ai/config.toml` in your configuration folder, `~/.config` on Linux. The app uses its own `acton-ai-desktop/config.toml` instead when there is one, so with such a file, give both the same provider. Then, in a folder of a project:
+
+```bash
+acton-ai chat
+```
+
+```bash
+acton-ai-desktop
+```
+
+From a checkout of this repository the second is `cargo run -- --workspace /path/to/the/project`.
+
+## In both
+
+| What | In the command | In the app |
+| --- | --- | --- |
+| Ask, and read the answer as it arrives | Type and press Enter | The same |
+| More than one line | Alt+Enter or Ctrl+J | Shift+Enter |
+| Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
+| Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
+| Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
+| Be asked, or refuse every change | `/settings approval deny --session` | **Settings**, **approval**, **Change**. `auto` is not offered: the window always asks |
+| See all of a long output | Ctrl+O | Click the call, then **Show all** |
+| Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
+| Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
+| See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
+| Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap the setup has, and approval |
+| Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
+| See what an answer took | `/receipt` | The line under each answer |
+| Keep to a spend cap | `[budget]` in the setup file | The same section. The count is under the message box and on each receipt |
+| Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
+| Start from nothing | `/clear` | **New chat** |
+| Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list` | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |
+| Delete an earlier chat | `acton-ai session delete NAME` | **Delete** on the chat's card |
+| Read back what was said | `/history` | Scroll up |
+| Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
+| Leave | `/exit` or Ctrl+D | Close the window |
+
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, and `max_tool_rounds` under `[defaults]`. `approval` under `[cli]` counts in both too, except that the app asks where the file says `auto`.
+
+## In the command, and only a screen away here
+
+The engine's library has what these need. They are to be built in this order.
+
+| What | How to see it in the command | What the app lacks |
+| --- | --- | --- |
+| MCP servers | A `[mcp_servers.NAME]` section, then ask for something the server does | The section is left out when the app starts the engine, and nothing shows which servers run |
+| Web search | A `[web_search]` section, then ask about something recent | The section is left out |
+| Skills | `[skills] paths`, or `--skill-dir DIR`, then ask what skills there are | The section is left out |
+| Try again | `/retry` | A button on the last turn |
+| Queue a message while the model works | Type and press Enter during an answer. Up takes it back | The box keeps the draft until the answer ends |
+| Earlier messages in the box | Up and Down | Nothing answers the keys |
+| A list of what the app can do | `/help` | A page or a panel for it |
+| How often a turn may repeat itself, and how long a tool may take | `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]` | The keys are left out |
+| Instructions of your own | `default_system_prompt` under `[cli]`, or `--system` | No place for them |
+| A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
+
+## In the command's own code
+
+The command has these in code that belongs to it and is not in the library. The app does not copy them. They wait until the library has them.
+
+| What | How to see it in the command |
+| --- | --- |
+| A command of your own | `!git status`. The model reads it with your next message. The library can put a note in a chat, but what runs the command is the command's |
+| Set up a first model | `acton-ai chat` with no setup file. It looks for Ollama and for keys in the environment, asks, and writes the file. The app shows an example file and offers the ChatGPT sign-in |
+| What the model was sent | `/context`, and `/context summary` |
+| Keep a turn as a test case | `/case`, then `/case keep` |
+| Run a turn several more times | `/again 3` |
+| A record of each turn | On by default. `/receipt` says where the last one is |
+| What the model remembers about a project | `acton-ai memory`. One store for both is being designed |
+| `AGENTS.md` of a project | On by default. The library can read the file, and the rest of the path is being moved there |
+
+## Different on purpose
+
+- **A folder's `acton-ai.toml`.** The command reads one after asking whether you trust the folder. The app leaves it unread and says so: what comes with a folder must not decide where a chat is sent.
+- **`approval = "auto"`.** The window asks all the same.
+- **Today's date.** The app always tells the model. In the command, `date_in_prompt` under `[defaults]` decides.
+- **Options for one run**, such as `--seed`, `--top-p`, `--extra-body` or `--set`. A window is not started once for each question. What is worth changing belongs on the settings page.
+- **Output for scripts**, such as `--json`, `-m`, `--no-stream` and `--render`.
+- **`[persistence]`, `[audit]`, `[telemetry]`, `[introspection]` and `[checkpoint]`.** They name files, sockets and services that are the command's. The app does not write to them. `[jobs]` is for `acton-ai run-job`.
