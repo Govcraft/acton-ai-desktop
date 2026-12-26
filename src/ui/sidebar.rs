@@ -24,6 +24,9 @@ pub(super) struct Shown<'a> {
     pub(super) open: Option<&'a Listed>,
     /// The name of the chat that is open: its title, or how it begins.
     pub(super) title: String,
+    /// Where the open chat was started, when that is another folder than
+    /// the one this window's tools work in.
+    pub(super) folder_note: Option<String>,
     /// How many turns the chat that is open has.
     pub(super) turns: usize,
     /// Whether an answer is arriving. The chat stays until it has.
@@ -115,29 +118,36 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
         return card.child(title_field(&open.id, input, &shown.title, cx));
     }
     let renamed = open.clone();
-    card.child(name_line(&shown.title, Type::UI_STRONG)).child(
-        h_flex()
-            .gap(space::S2)
-            .justify_between()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .typeset(Type::META)
-                    .text_color(palette.mute)
-                    .child(format::turn_count(shown.turns)),
-            )
-            .child(
-                Button::new("rename-open-chat")
-                    .label("Rename")
-                    .accessibility_label(format!("Give the chat {} a title", shown.title))
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.ask_rename(&renamed, window, cx);
-                    })),
-            ),
-    )
+    card.child(name_line(&shown.title, Type::UI_STRONG))
+        .children(shown.folder_note.clone().map(|note| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(note)
+        }))
+        .child(
+            h_flex()
+                .gap(space::S2)
+                .justify_between()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typeset(Type::META)
+                        .text_color(palette.mute)
+                        .child(format::turn_count(shown.turns)),
+                )
+                .child(
+                    Button::new("rename-open-chat")
+                        .label("Rename")
+                        .accessibility_label(format!("Give the chat {} a title", shown.title))
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ask_rename(&renamed, window, cx);
+                        })),
+                ),
+        )
 }
 
 fn name_line(name: &str, face: Type) -> Div {

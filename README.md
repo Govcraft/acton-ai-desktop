@@ -96,7 +96,8 @@ The sidebar lists the saved chats, the one used last first. Each is named by its
 - **Rename** gives a chat a title. One that is longer than the store takes, 512 bytes, is refused and the sidebar says so. Saving an empty title takes the title away, and the chat is named by how it begins again.
 - **Delete** asks first, and a deleted chat cannot be brought back. A chat that is open in any window of the app is not deleted.
 - A chat that another window of the app has open is not opened in a second one: the sidebar says so and nothing changes.
-- Opening a chat does not move the window to the chat's folder. The tools work in the folder the window shows, whichever chat is open.
+- **A saved chat is not sent anywhere new without a question.** The model that answers gets the whole chat with your next message. The app keeps no record yet of where a saved chat has been sent, so when the model that answers is not on this machine it asks first, in the same words as the model list, each time you open a saved chat. "Leave it closed" changes nothing. With a model on this machine there is no question.
+- Opening a chat does not move the window to the chat's folder. The tools work in the folder the window shows, whichever chat is open. When the chat was started in another folder, its card says so: "Started in ledger. Tools work in acton-ai."
 - A saved chat comes back as its questions and answers. The tool calls and the receipt of a turn are not saved yet, so a reopened chat does not show them.
 
 To try the screens without an account, run the engine's stand-in for OpenAI, which lives on your machine and approves every sign-in as an account it makes up:

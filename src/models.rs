@@ -477,12 +477,161 @@ pub fn leaves_for<'a>(from: &Offer, to: &'a Offer) -> Option<&'a str> {
     }
 }
 
+/// What the window says for the place of a model it cannot find among
+/// the ones it lists.
+const UNLISTED: &str = "a place the app cannot name";
+
+/// Where a saved chat would be sent, and by which model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leaves {
+    /// The model that would be sent the chat, by the name it is shown
+    /// under. `None` for a model the app cannot find among the listed
+    /// ones.
+    pub model: Option<String>,
+    /// Where its requests go.
+    pub place: Place,
+}
+
+/// The place a saved chat would be sent to with the next message, if the
+/// model that answers now goes on with it.
+///
+/// Where a saved chat was answered is not on record. So it counts as a
+/// chat that has not left this machine: with a model on this machine
+/// nothing leaves, and with any other the whole chat would. A model that
+/// is not among the listed ones is not known to be here.
+#[must_use]
+pub fn opens_away(answering: Option<&Offer>) -> Option<Leaves> {
+    match answering {
+        None => Some(Leaves {
+            model: None,
+            place: Place::Away(UNLISTED.to_owned()),
+        }),
+        Some(offer) if offer.place.is_here() => None,
+        Some(offer) => Some(Leaves {
+            model: Some(offer.name.clone()),
+            place: offer.place.clone(),
+        }),
+    }
+}
+
+/// The place a saved chat would be sent to, when a model was picked a
+/// moment ago and the engine has not yet said that it answers.
+///
+/// Until the engine says so, either model may be the one that gets the
+/// next message. So the chat is let through without a question only when
+/// both are on this machine, and the one that was picked is named first.
+#[must_use]
+pub fn opens_away_between(answering: Option<&Offer>, picked: Option<&Offer>) -> Option<Leaves> {
+    picked
+        .and_then(|picked| opens_away(Some(picked)))
+        .or_else(|| opens_away(answering))
+}
+
+/// What a yes to "send the chat there" is worth once it is given: `None`
+/// when the chat may be opened, or what to ask about instead.
+///
+/// The question named a place. If what answers has changed since and the
+/// chat would go somewhere else, the yes was not for that place.
+#[must_use]
+pub fn asks_again(asked: &Place, now: Option<Leaves>) -> Option<Leaves> {
+    now.filter(|leaves| leaves.place != *asked)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::account::{EFFORTS, Who};
+
+    fn offered(name: &str, place: Place) -> Offer {
+        Offer {
+            name: name.to_owned(),
+            place,
+            ..scripted()
+        }
+    }
+
+    fn leaves(model: &str, place: &Place) -> Option<Leaves> {
+        Some(Leaves {
+            model: Some(model.to_owned()),
+            place: place.clone(),
+        })
+    }
+
+    #[test]
+    fn a_saved_chat_is_asked_about_before_it_goes_to_a_model_somewhere_else() {
+        // On this machine, or built into the app, nothing leaves.
+        assert_eq!(opens_away(Some(&offered("gemma", Place::Here))), None);
+        assert_eq!(opens_away(Some(&scripted())), None);
+        // Anywhere else the whole chat would go, so the place is asked
+        // about: another machine on the network as much as a service.
+        let service = Place::Away(PLAN_PLACE.to_owned());
+        assert_eq!(
+            opens_away(Some(&offered("gpt", service.clone()))),
+            leaves("gpt", &service)
+        );
+        let network = Place::at("http://192.168.1.20:11434");
+        assert!(!network.is_here());
+        assert_eq!(
+            opens_away(Some(&offered("llama", network.clone()))),
+            leaves("llama", &network)
+        );
+        // A model the app cannot find is not known to be here.
+        assert_eq!(
+            opens_away(None),
+            Some(Leaves {
+                model: None,
+                place: Place::Away(UNLISTED.to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn a_model_picked_a_moment_ago_counts_before_the_engine_says_so() {
+        let here = offered("gemma", Place::Here);
+        let away = offered("far", Place::Away("api.example.com".to_owned()));
+        let plan = offered("gpt", Place::Away(PLAN_PLACE.to_owned()));
+        // Nothing was picked: what answers decides.
+        assert_eq!(opens_away_between(Some(&here), None), None);
+        assert_eq!(
+            opens_away_between(Some(&away), None),
+            leaves("far", &away.place)
+        );
+        // Picked a model somewhere else while one on this machine still
+        // answers: the next message may be the picked one's.
+        assert_eq!(
+            opens_away_between(Some(&here), Some(&away)),
+            leaves("far", &away.place)
+        );
+        // Picked one on this machine while one somewhere else still
+        // answers: the pick may not have arrived yet.
+        assert_eq!(
+            opens_away_between(Some(&away), Some(&here)),
+            leaves("far", &away.place)
+        );
+        // Both somewhere else: the one that was picked is named.
+        assert_eq!(
+            opens_away_between(Some(&plan), Some(&away)),
+            leaves("far", &away.place)
+        );
+        assert_eq!(opens_away_between(Some(&here), Some(&here)), None);
+    }
+
+    #[test]
+    fn a_yes_counts_only_for_the_place_that_was_asked_about() {
+        let asked = Place::Away("api.example.com".to_owned());
+        // Still the same place: the chat may go.
+        assert_eq!(asks_again(&asked, leaves("far", &asked)), None);
+        // What answers is on this machine by now: nothing leaves.
+        assert_eq!(asks_again(&asked, None), None);
+        // What answers changed to another place: that one is asked about.
+        let other = Place::Away(PLAN_PLACE.to_owned());
+        assert_eq!(
+            asks_again(&asked, leaves("gpt", &other)),
+            leaves("gpt", &other)
+        );
+    }
 
     fn setup(toml: &str) -> ActonAIConfig {
         acton_ai::config::from_str(toml).expect("the setup parses")

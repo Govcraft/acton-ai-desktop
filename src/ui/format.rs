@@ -268,7 +268,8 @@ pub fn chat_meta(chat: &Listed, now_seconds: u64) -> String {
 pub fn not_opened(why: &NotOpened) -> String {
     match why {
         NotOpened::Elsewhere => {
-            "That chat is open in another window of the app. It can be written from one              window at a time."
+            "That chat is open in another window of the app. It can be written from one window \
+             at a time."
                 .to_owned()
         }
         NotOpened::Gone => "That chat has been deleted.".to_owned(),
@@ -462,6 +463,50 @@ pub fn leave_question(name: &str, place: &Place, turns: usize) -> String {
          next message.",
         whereabouts(place)
     )
+}
+
+/// What the window asks before it opens a saved chat that the model that
+/// answers now would be sent, all of it, somewhere else.
+///
+/// It is the picker's question in the picker's words. The difference is
+/// what the app knows: it keeps no record of where a saved chat has been
+/// sent, and says so instead of saying that it has not been.
+pub fn open_question(model: Option<&str>, place: &Place, chat: &str) -> String {
+    let at = whereabouts(place);
+    let lead = model.map_or_else(
+        || format!("The model that answers now is at {at}"),
+        |model| format!("{model} answers from {at}"),
+    );
+    format!(
+        "{lead}. The app has no record that the chat \u{201c}{chat}\u{201d} was sent there: all of \
+         it would go with your next message."
+    )
+}
+
+/// The line on the open chat's card when the chat was started in another
+/// folder than the one this window's tools work in. `None` when they are
+/// the same, when the chat has no folder on record, and when this window
+/// has no tools.
+#[must_use]
+pub fn folder_note(started: Option<&str>, tools: &Tools, home: Option<&Path>) -> Option<String> {
+    let started = Path::new(started?);
+    let Tools::On { folder: works, .. } = tools else {
+        return None;
+    };
+    if started == works.as_path() {
+        return None;
+    }
+    let (was, is) = (file_name(started), file_name(works));
+    // Two folders of one name are told apart by where they are.
+    Some(if was == is {
+        format!(
+            "Started in {}. Tools work in {}.",
+            folder(started, home),
+            folder(works, home)
+        )
+    } else {
+        format!("Started in {was}. Tools work in {is}.")
+    })
 }
 
 /// A file's own name, without its folder.
@@ -685,6 +730,73 @@ mod tests {
         assert_eq!(turn_count(0), "0 turns");
         assert_eq!(turn_count(1), "1 turn");
         assert_eq!(turn_count(15), "15 turns");
+    }
+
+    #[test]
+    fn a_saved_chat_is_asked_about_in_the_pickers_words() {
+        let asked = open_question(
+            Some("gpt-5"),
+            &Place::Away("OpenAI, on your ChatGPT plan".to_owned()),
+            "The budget",
+        );
+        assert_eq!(
+            asked,
+            "gpt-5 answers from OpenAI, on your ChatGPT plan. The app has no record that the \
+             chat \u{201c}The budget\u{201d} was sent there: all of it would go with your next \
+             message."
+        );
+        // A model the app cannot find among the listed ones has no name
+        // to go by.
+        let unnamed = open_question(
+            None,
+            &Place::Away("a place the app cannot name".to_owned()),
+            "The budget",
+        );
+        assert!(unnamed.starts_with(
+            "The model that answers now is at a place the app cannot name. The app has no record"
+        ));
+    }
+
+    #[test]
+    fn a_chat_started_in_another_folder_says_where_the_tools_work_now() {
+        let tools = |folder: &str| Tools::On {
+            folder: PathBuf::from(folder),
+            confinement: crate::trust::Confinement::Kernel,
+            changes: crate::trust::Changes::Ask,
+        };
+        let home = Path::new("/home/dana");
+        let here = tools("/home/dana/code/acton-ai");
+        // The same folder, and a chat with no folder on record: no line.
+        assert_eq!(
+            folder_note(Some("/home/dana/code/acton-ai"), &here, Some(home)),
+            None
+        );
+        assert_eq!(folder_note(None, &here, Some(home)), None);
+        assert_eq!(
+            folder_note(Some("/home/dana/projects/ledger"), &here, Some(home)).as_deref(),
+            Some("Started in ledger. Tools work in acton-ai.")
+        );
+        // Two folders of one name are told apart by where they are.
+        assert_eq!(
+            folder_note(Some("/home/dana/old/acton-ai"), &here, Some(home)).as_deref(),
+            Some("Started in ~/old/acton-ai. Tools work in ~/code/acton-ai.")
+        );
+        // A window with no tools has no folder to compare with.
+        assert_eq!(
+            folder_note(
+                Some("/home/dana/projects/ledger"),
+                &Tools::Off(crate::trust::NoFolder::Home),
+                Some(home)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refusal_to_open_reads_as_one_sentence_after_another() {
+        let said = not_opened(&NotOpened::Elsewhere);
+        assert!(!said.contains("  "), "{said}");
+        assert!(said.ends_with("from one window at a time."));
     }
 
     #[test]
