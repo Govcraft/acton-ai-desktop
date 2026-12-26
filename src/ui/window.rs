@@ -71,6 +71,14 @@ pub struct Reasoning(pub Effort);
 
 impl EventEmitter<Reasoning> for ChatWindow {}
 
+/// A model that takes over when the answer that is arriving has finished.
+struct Waiting {
+    /// The engine's name for it.
+    provider: String,
+    /// What the person knows it as.
+    name: String,
+}
+
 /// The chat window.
 ///
 /// It holds what the session last published, grouped into turns, and the
@@ -91,9 +99,12 @@ pub struct ChatWindow {
     /// Whether the list of models is open.
     listing: bool,
     /// The model the person picked while an answer was arriving and the
-    /// engine could not take it yet, by its provider. It takes over when
-    /// the answer has finished.
-    queued: Option<String>,
+    /// engine could not take it yet. It takes over when the answer has
+    /// finished, unless the person takes the pick back first.
+    queued: Option<Waiting>,
+    /// Why a model that waited did not take over, until the person has
+    /// read it or does something else about the model.
+    missed: Option<String>,
     /// The tools the model has.
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
@@ -205,6 +216,7 @@ impl ChatWindow {
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
             queued: None,
+            missed: None,
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
@@ -271,6 +283,7 @@ impl ChatWindow {
     /// it. So a chat with messages in it is only handed to a place it has
     /// not been sent to when the person says so once more.
     pub(super) fn pick(&mut self, provider: &str, cx: &mut Context<Self>) {
+        self.missed = None;
         let menu = self.menu();
         let Some(line) = menu.line(provider) else {
             return;
@@ -318,7 +331,10 @@ impl ChatWindow {
         self.queued = None;
         match line.standing {
             Standing::Blocked(models::Blocked::Busy) => {
-                self.queued = Some(line.offer.provider.clone());
+                self.queued = Some(Waiting {
+                    provider: line.offer.provider.clone(),
+                    name: line.offer.name.clone(),
+                });
             }
             Standing::Answering | Standing::Blocked(_) => {}
             Standing::Ready => {
@@ -334,6 +350,55 @@ impl ChatWindow {
             }
         }
         cx.notify();
+    }
+
+    /// The person took back a pick that waits for the answer to finish.
+    /// What answers now goes on answering.
+    pub(super) fn keep_answering(&mut self, cx: &mut Context<Self>) {
+        self.queued = None;
+        cx.notify();
+    }
+
+    /// The answer has finished: the model that waited takes over, or the
+    /// window says why it does not.
+    fn take_over(&mut self, cx: &mut Context<Self>) {
+        let Some(waited) = self.queued.take() else {
+            return;
+        };
+        match self.menu().after_waiting(&waited.provider) {
+            Ok(line) => self.hand_to(line, cx),
+            Err(why) => self.missed = Some(format::missed(&waited.name, &why)),
+        }
+    }
+
+    /// Why a model that waited did not take over, with the way to put the
+    /// line away.
+    fn missed_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let missed = self.missed.clone()?;
+        Some(
+            h_flex()
+                .flex_none()
+                .mx(space::S7)
+                .mb(space::S3)
+                .gap(space::S4)
+                .justify_between()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(div().min_w_0().child(missed))
+                .child(
+                    div().flex_none().child(
+                        Button::new("missed-ok")
+                            .label("OK")
+                            .accessibility_label("Put this note away")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.missed = None;
+                                cx.notify();
+                            })),
+                    ),
+                ),
+        )
     }
 
     /// The person picked how much the model reasons.
@@ -403,7 +468,10 @@ impl ChatWindow {
         let shown = Shown {
             menu: &menu,
             effort: self.answers.effort,
-            queued: self.queued.as_deref(),
+            queued: self
+                .queued
+                .as_ref()
+                .map(|waiting| waiting.provider.as_str()),
             untold: self
                 .signed
                 .as_ref()
@@ -443,11 +511,8 @@ impl ChatWindow {
         self.turns = turns;
         self.answers = view.answers.clone();
         // The answer has finished: the model picked meanwhile takes over.
-        if !self.is_working()
-            && let Some(provider) = self.queued.take()
-            && let Some(line) = self.menu().line(&provider)
-        {
-            self.hand_to(line, cx);
+        if !self.is_working() {
+            self.take_over(cx);
         }
         self.scroller.update(cx, |scroller, cx| match change {
             turns::Change::Replaced { count } => scroller.reset(count, cx),
@@ -473,6 +538,7 @@ impl ChatWindow {
         if text.trim().is_empty() {
             return;
         }
+        self.missed = None;
         self.intents.send(Intent::Submit {
             text: text.to_string(),
         });
@@ -838,7 +904,13 @@ impl ChatWindow {
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
                         ),
                     )
-                    .children(place.map(|place| div().min_w_0().truncate().child(place))),
+                    .children(place.map(|place| div().min_w_0().truncate().child(place)))
+                    .children(self.queued.as_ref().map(|waiting| {
+                        div()
+                            .flex_none()
+                            .text_color(palette.ok)
+                            .child(format::waiting(&waiting.name))
+                    })),
             )
             .child(div().flex_none().child(now))
     }
@@ -870,6 +942,7 @@ impl Render for ChatWindow {
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
                             .children(self.leave_question(palette, cx))
+                            .children(self.missed_note(palette, cx))
                             .child(self.composer(palette, cx)),
                     ),
             )
