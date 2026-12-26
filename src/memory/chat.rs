@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::clock::TimeSource;
+use acton_ai::memory::persistence::BUSY_WAIT;
 use acton_ai::memory::{
     ContextWindow, FactStore, FactStoreConfig, LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL,
-    MemoryNews, MemoryTold, NewsForTurn, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
+    MemoryNews, MemoryTold, NewsForTurn, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
 use acton_ai::policy::ToolInvocation;
 use acton_ai::project::Project;
@@ -23,10 +24,12 @@ use super::{Given, InQuestion};
 use crate::setup::APP;
 
 /// How long the engine's actors get to answer. The store may wait for
-/// another program that writes to the same file, up to four times for one
-/// answer. What was given as news counts as told even when nobody took it,
-/// so this is as long as the engine itself waits and never shorter.
-const ANSWER_WAIT: Duration = Duration::from_secs(140);
+/// another program that writes to the same file.
+const ANSWER_WAIT: Duration = BUSY_WAIT.saturating_add(Duration::from_secs(5));
+
+/// How long a question waits for the news. News that comes too late is not
+/// lost: the engine gives it again until it hears that the model has it.
+const NEWS_WAIT: Duration = Duration::from_secs(5);
 
 /// The chat that memory is opened for.
 #[derive(Clone, Debug, Default)]
@@ -147,19 +150,25 @@ impl Remembering {
         &self.facts
     }
 
-    /// What others changed since the model was last told. Whatever this
-    /// gives counts as told, so give it to the model.
+    /// What others changed since the model was last told. The same news
+    /// comes again until [`Self::has_heard`] says that the model has it.
     ///
     /// # Errors
     ///
     /// Says why it could not be found out.
     pub async fn news(&self) -> Result<Option<MemoryNews>, String> {
         self.chat
-            .ask_with_timeout(NewsForTurn, ANSWER_WAIT)
+            .ask_with_timeout(NewsForTurn, NEWS_WAIT)
             .await
             .map_err(|error| error.to_string())?
             .result
             .map_err(|error| error.to_string())
+    }
+
+    /// Says that the model has been given `news`: it is in the
+    /// conversation.
+    pub async fn has_heard(&self, news: MemoryNews) {
+        self.chat.send(NewsTold { news }).await;
     }
 
     /// The fact a call would correct or forget, for the person who is

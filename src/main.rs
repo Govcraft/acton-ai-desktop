@@ -79,8 +79,12 @@ fn main() -> anyhow::Result<ExitCode> {
     // The saved chats live as long as the app too. Only the person's own
     // run on a real model keeps them in their data folder.
     let place = library::place::place_here(asked.scripted);
-    // What the person answers about a project's files is kept beside them.
-    let steering = instructions::wanted(&place, dirs::home_dir().as_deref());
+    // What the person answers about a project's files counts in the command
+    // too: the person's own run keeps it where the command does.
+    let steering = instructions::wanted(
+        library::place::answers_here(asked.scripted),
+        dirs::home_dir().as_deref(),
+    );
     // What is remembered about projects is the command's too: the person's
     // own run finds it where the command keeps it.
     let remembered = memory::wanted(

@@ -31,7 +31,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
 use super::command::{self, Over};
-use super::noted::restored_row;
+use super::noted::restored_rows;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
@@ -427,7 +427,7 @@ pub fn configure(
         Some((rows, messages)) if *messages == history.len() => {
             ChatState::carried(Arc::clone(rows))
         }
-        _ => ChatState::restored(history.iter().filter_map(restored_row)),
+        _ => ChatState::restored(history.iter().flat_map(restored_rows)),
     };
     // What the last incarnation published is newer than what the engine
     // was started with: the engine's conversation outlives a session, and

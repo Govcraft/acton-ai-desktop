@@ -45,7 +45,7 @@ use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::skills::{self, Skill};
 use crate::spent::{self, Keeper, Spent};
 use crate::trust::{
-    self, Changes, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
+    self, Changes, Closed, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
 };
 
 /// What the model is told it is, where the person says nothing about it.
@@ -377,17 +377,17 @@ impl ToolSetup {
     }
 
     /// The same tools, unless nothing would keep them out of
-    /// one of `kept`: then none, with that reason. See
+    /// one of `closed`: then none, with that reason. See
     /// [`trust::apart_from`].
     #[must_use]
-    pub fn kept_from(self, kept: &[PathBuf]) -> Self {
+    pub fn kept_from(self, closed: &Closed) -> Self {
         match self {
             Self::In {
                 folder,
                 changes,
                 sandbox,
             } => Self::of(
-                trust::apart_from(Ok(folder), kept, changes),
+                trust::apart_from(Ok(folder), closed, changes),
                 changes,
                 sandbox,
             ),
@@ -455,10 +455,10 @@ pub struct Launch {
     pub effort: Effort,
     /// The chat to go on with, if this engine takes one over.
     pub carried: Option<Carried>,
-    /// Folders no tool gets into, besides the ones every run of the app
-    /// knows of: the folder of the sign-in this run was given, and the one
+    /// Folders the tools are kept from, besides the ones every run of the
+    /// app knows of: the one of the sign-in this run was given, and the one
     /// the person's answers about a project's files are kept in.
-    pub kept: Vec<PathBuf>,
+    pub closed: Closed,
     /// The setup file the model's configuration was read from, and whose
     /// it is. `None` for an engine that was started from no file.
     pub source: Option<Candidate>,
@@ -487,7 +487,10 @@ impl Launch {
             answer_with: None,
             effort: None,
             carried: None,
-            kept: Vec::new(),
+            closed: Closed {
+                sign_ins: Vec::new(),
+                own: Vec::new(),
+            },
             source: None,
             spent: None,
             instructions: Wanted::Off(instructions::Off::ThisRun),
@@ -703,7 +706,7 @@ impl Engine {
             answer_with,
             effort,
             carried,
-            kept,
+            closed,
             source,
             spent,
             instructions,
@@ -711,23 +714,25 @@ impl Engine {
             own_instructions,
         } = launch.into();
         // No engine's tools read a saved ChatGPT sign-in, whatever model
-        // answers: its tokens are files. Nor do they write what the person
-        // answered about a project's files, whether or not this engine
-        // uses any: a later one does. The engine keeps its tools out of
-        // every folder those are in, and the tools are taken away where
-        // that is not enough.
-        let kept: Vec<PathBuf> = closed_here()
-            .chain(kept)
-            .chain(instructions.kept_in().map(Path::to_path_buf))
-            .collect();
-        let tools = tools.kept_from(&kept);
-        let reach = tools.reach(&kept);
-        // The person's answers about a project's files are only theirs
-        // where no tool can write them.
+        // answers: its tokens are files. The engine keeps every tool out of
+        // the folders those are in, and the tools are taken away where that
+        // is not enough. Its file tools also refuse the app's own files and
+        // what the person answered about a project's files, whether or not
+        // this engine uses any: a later one does.
+        let closed = closed_here().and(closed).and(Closed {
+            own: instructions
+                .kept_in()
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect(),
+            ..Closed::default()
+        });
+        let tools = tools.kept_from(&closed);
+        let reach = tools.reach(&closed.sign_ins);
         let folder = tools.folder().map(Path::to_path_buf);
-        let instructions = instructions.out_of_reach(folder.as_deref());
-        // Nor do they reach into the file of the facts. That is no reason
-        // to take them away: the memory tools change the same facts.
+        // Nor do the file tools reach into the file of the facts. That is
+        // no reason to take them away: the memory tools change the same
+        // facts.
         let facts_kept = remembered.closed_to(folder.as_deref());
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
@@ -773,10 +778,15 @@ impl Engine {
             None => builder,
         };
         let (builder, gate) = with_gate(builder, &tools);
-        let builder = kept
+        let builder = closed
+            .sign_ins
+            .iter()
+            .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
+        let builder = closed
+            .own
             .iter()
             .chain(&facts_kept)
-            .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
+            .fold(builder, |builder, folder| builder.shield_from_tools(folder));
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
             .launch()
@@ -1430,7 +1440,7 @@ pub async fn open_counting(
         instructions,
         memory,
     } = background;
-    // Closed to the tools also where the setup wants no such files.
+    // Closed to the file tools also where the setup wants no such files.
     let answers = instructions.kept_in().map(Path::to_path_buf);
     let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
     let memory = memory.allowed_by(setup.as_ref().is_none_or(|setup| setup.memory));
@@ -1447,15 +1457,17 @@ pub async fn open_counting(
         None => (ActonAIConfig::default(), None, Changes::Ask, None),
     };
     // The sign-in this run uses is kept from the tools too, wherever it is.
-    let kept: Vec<PathBuf> = account
-        .and_then(Plan::credentials)
-        .map(Path::to_path_buf)
-        .into_iter()
-        .chain(answers)
-        .collect();
+    let closed = Closed {
+        sign_ins: account
+            .and_then(Plan::credentials)
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect(),
+        own: answers.into_iter().collect(),
+    };
     // Decided here as the engine's start decides it, because a model of
     // the plan that has no tools is given an empty folder of its own.
-    let everywhere: Vec<PathBuf> = closed_here().chain(kept.iter().cloned()).collect();
+    let everywhere = closed_here().and(closed.clone());
     let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp).kept_from(&everywhere);
     let answering = setup::answering(&config, &picked.choice);
     let file = source.as_ref().map(|source| source.file.clone());
@@ -1551,7 +1563,7 @@ pub async fn open_counting(
         answer_with: answering,
         effort: picked.effort,
         carried,
-        kept,
+        closed,
         source,
         spent,
         instructions,
@@ -1607,10 +1619,11 @@ pub async fn open_counting(
 
 /// The folders on this machine that no engine's tools get into: every one
 /// a ChatGPT sign-in can be kept in, and those of the app's own files.
-fn closed_here() -> impl Iterator<Item = PathBuf> {
-    crate::account::service::sign_ins_here()
-        .into_iter()
-        .chain(crate::library::place::folders_here())
+fn closed_here() -> Closed {
+    Closed {
+        sign_ins: crate::account::service::sign_ins_here(),
+        own: crate::library::place::folders_here(),
+    }
 }
 
 /// The empty folder to name to an engine that has no tools, made if it is

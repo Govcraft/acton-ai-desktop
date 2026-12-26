@@ -573,6 +573,7 @@ impl Guided {
 /// person did not say. A question goes out whether or not this works.
 /// `None` where there is nothing to say about it.
 async fn tell_news(
+    memory: &Remembering,
     news: Result<Option<MemoryNews>, String>,
     conversation: &Conversation,
     saving: Option<&Saving>,
@@ -581,7 +582,9 @@ async fn tell_news(
         Ok(news) => {
             let news = news?;
             command::noted(conversation, saving, &news.text).await;
-            Some(Checked::from(&news))
+            let checked = Checked::from(&news);
+            memory.has_heard(news).await;
+            Some(checked)
         }
         Err(why) => {
             tracing::warn!(%why, "the question goes out without news of the project's memory");
@@ -636,7 +639,8 @@ pub async fn run(
         let looking = std::pin::pin!(memory.news());
         match future::select(looking, stop.as_mut()).await {
             Either::Left((news, _)) => {
-                if let Some(checked) = tell_news(news, &conversation, saving.as_ref()).await {
+                if let Some(checked) = tell_news(memory, news, &conversation, saving.as_ref()).await
+                {
                     let answer = answer.clone();
                     session.send(LookedAt { answer, checked }).await;
                 }

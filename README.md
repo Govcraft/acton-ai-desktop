@@ -187,7 +187,7 @@ A few things to know:
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No built-in tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder). An MCP server of your setup is a program of its own, and nothing here keeps it from a file you can read yourself.
   - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.
-  - The app's own folder, `acton-ai-desktop` in your data folder (`~/.local/share` on Linux), is closed to the tools in the same way. Your chats are there, and your answers about the `AGENTS.md` files of projects, which nobody but you may give.
+  - The model's file tools also refuse the app's own folder, `acton-ai-desktop` in your data folder (`~/.local/share` on Linux), where your chats are, and the folder with your answers about the `AGENTS.md` files of projects, `acton-ai/agreed` in your configuration folder. A shell command can reach these two when the tools work in a folder that holds them, such as your home folder, or when the sandbox is off. A command you allow can then read or change what is there, and so can one that your setup lists to run without a question.
   - In a sign-in's own folder or the app's, or inside one, the model gets no tools. The header says "tools off: ChatGPT sign-ins or the app's own files are kept in this folder", and "Choose a folder" picks another.
   - A setup that lists tools to run without a question gets no tools in a folder with a sign-in inside it, because nobody would read a command before it runs.
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
@@ -363,7 +363,7 @@ A project can carry an `AGENTS.md` that tells a model how to work in it: which c
 - Your own `AGENTS.md`, in `~/.agents`, is used in every folder without a question.
 - A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. The settings say which one and why.
 - `agents_md = false` under `[cli]` in the setup file turns all of this off, as it does for the `acton-ai` command.
-- Your answers are in `acton-ai-desktop/agreed-files.jsonl` in your data folder. Where the model's tools could reach that file, no `AGENTS.md` is used, and the settings say so.
+- Your answers are in `acton-ai/agreed/files.jsonl` in your configuration folder, and the `acton-ai` command uses the same ones from version 0.44 on: answer in one, and the other does not ask. Earlier builds of the app kept them in a file of their own, so you are asked once more about files you answered about there. The model's file tools refuse that folder. A shell command can reach it when the tools work in a folder around it, such as your home folder, or when the sandbox is off.
 
 #### What is remembered about a project
 
@@ -378,7 +378,7 @@ Tell the model something worth knowing in later chats, such as "Remember that th
 - When an answer speaks of a change to these facts and the model made none, a line under it says that nothing was changed.
 - **Settings** says how much is remembered, and why a chat has none: the setup turns it off, the model works in no folder, its window is under 8,000 tokens, or the facts could not be opened.
 - `memory = false` under `[cli]` in the setup file turns it off, as it does for the command.
-- The facts are where the command keeps them: `project-memory.db` beside its sessions, in `acton-ai` in your data folder unless its own setup names another place. The model's file tools are kept out of that folder.
+- The facts are where the command keeps them: `project-memory.db` beside its sessions, in `acton-ai` in your data folder unless its own setup names another place. The model's file tools are kept out of that folder. A shell command can reach it in the same two cases as the answers above.
 - A run on the scripted model or against a stand-in, and a build with the `driver` feature, never open your facts.
 
 With the scripted model you can try the built-in tools without a model of your own: ask it to `list`, `write notes.txt` or `run ls`.

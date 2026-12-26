@@ -24,7 +24,7 @@ use acton_ai_desktop::engine::{self, Engine, Launch, Model, Opening, Shutdown, S
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{Candidate, Origin};
 use acton_ai_desktop::trust::{
-    self, Changes, Confinement, NoFolder, Refusal, Safeguards, Sandbox, Tools,
+    self, Changes, Closed, Confinement, NoFolder, Refusal, Safeguards, Sandbox, Tools,
 };
 use acton_reactive::prelude::*;
 use serde_json::json;
@@ -449,7 +449,10 @@ async fn always_answers_for_that_tool_until_the_app_closes() -> anyhow::Result<(
 /// the person keeps a command from a file.
 async fn launch_knowing(folder: &Path, kept: PathBuf) -> anyhow::Result<(Engine, Bridge)> {
     Engine::launch(Launch {
-        kept: vec![kept],
+        closed: Closed {
+            sign_ins: vec![kept],
+            ..Closed::default()
+        },
         ..Launch::new(
             Model::Scripted(Pace::INSTANT),
             ToolSetup::In {

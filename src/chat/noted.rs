@@ -13,43 +13,49 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::memory::{self, note::Noted};
 use acton_ai::messages::{Message, MessageRole};
 use serde_json::Value;
 
 use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row};
 use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
 use crate::library::note::{self, AnsweredBy, Kept, Note};
-use crate::own_command;
 
 /// What stands under the start of an answer when the rest of it was not
 /// kept and no message holds it.
 const CUT_SHORT: &str = "\n\n[The rest of this answer was not saved with the chat.]";
 
-/// The row a message of a chat shows as, if it shows at all.
+/// The rows a message of a chat shows as. Most show as one, or not at all.
 ///
 /// System and tool messages are the engine's own business, and so is a
 /// summary the engine wrote of older messages: it is a note to the model,
 /// worded as one, and nothing the person said. The note about a command
 /// the person ran shows as that command.
-pub(super) fn restored_row(message: &Message) -> Option<Row> {
-    if message.role == MessageRole::User
-        && let Some(noted) = own_command::read(&message.text())
-    {
-        return Some(Row::command(EntryId::new(), &noted.command, noted.ran));
+pub(super) fn restored_rows(message: &Message) -> Vec<Row> {
+    let said = |role, text: &str| (!text.trim().is_empty()).then(|| Row::complete(role, text));
+    if message.role == MessageRole::Assistant {
+        return said(Role::Assistant, &message.text()).into_iter().collect();
     }
-    let role = match message.role {
-        MessageRole::User if note::is_question(message) => Role::User,
-        MessageRole::Assistant => Role::Assistant,
-        MessageRole::User | MessageRole::System | MessageRole::Tool => return None,
+    let Some(read) = memory::note::read(message) else {
+        return Vec::new();
     };
-    let text = message.text();
-    (!text.trim().is_empty()).then(|| Row::complete(role, &text))
+    let question = note::is_question(message)
+        .then(|| said(Role::User, &read.words))
+        .flatten();
+    read.notes
+        .iter()
+        .filter_map(|noted| match noted {
+            Noted::Command(ran) => Some(Row::command(EntryId::new(), &ran.command, ran.into())),
+            _ => None,
+        })
+        .chain(question)
+        .collect()
 }
 
 /// The answer the messages of one turn give when they are drawn again:
 /// every piece the model wrote, a blank line between two.
 fn answer_text(answered: &[Message]) -> String {
-    ChatState::restored(answered.iter().filter_map(restored_row))
+    ChatState::restored(answered.iter().flat_map(restored_rows))
         .rows()
         .iter()
         .filter(|row| row.role == Role::Assistant)
@@ -254,8 +260,8 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
     let mut questions = 0;
     for message in said {
         let asked = note::is_question(message);
-        if let Some(row) = restored_row(message) {
-            if asked {
+        for row in restored_rows(message) {
+            if row.role == Role::User {
                 numbers.push(questions);
             }
             rows.push(row);
@@ -293,6 +299,7 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
 #[cfg(test)]
 mod tests {
     use acton_ai::memory::{COMPACTION_NOTICE, summary_message};
+    use acton_ai::shell::NOTE_OPENING;
     use serde_json::json;
 
     use super::*;
@@ -377,7 +384,13 @@ mod tests {
 
     #[test]
     fn a_command_is_drawn_where_it_was_run_and_takes_no_answers_place() {
-        use crate::own_command::tests::{about, note as noted};
+        let noted = |body: &str| {
+            let name = "note_01h455vb4pex5vsknk084sn02q";
+            format!("[note {name}] The app wrote this.\n{body}\n[end of note {name}]")
+        };
+        let about = |command: &str, printed: &str, ended: &str| {
+            noted(&format!("{NOTE_OPENING}\n$ {command}\n{printed}\n{ended}"))
+        };
         let said = [
             Message::user(about("ls", "notes.txt", "[exit code 0]")),
             Message::user("one"),

@@ -7,6 +7,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use acton_ai::agreements::shared_file;
+
 use super::owner;
 use crate::setup::APP;
 
@@ -16,8 +18,8 @@ const FILE: &str = "chats.db";
 /// The file of a run against a stand-in for OpenAI.
 const STAND_IN_FILE: &str = "chats-stand-in.db";
 
-/// The file the person's answers about a project's files are kept in,
-/// beside the chats.
+/// The file a trial keeps the person's answers about a project's files in,
+/// beside its chats.
 const ANSWERS: &str = "agreed-files.jsonl";
 
 /// The same, of a run against a stand-in for OpenAI.
@@ -50,21 +52,6 @@ pub enum Place {
     File(PathBuf),
     /// Nowhere: they are gone when the app closes.
     Memory(Unsaved),
-}
-
-impl Place {
-    /// The file this run keeps the person's answers about a project's
-    /// files in. `None` for a run that keeps nothing.
-    #[must_use]
-    pub fn answers(&self) -> Option<PathBuf> {
-        match self {
-            Self::File(chats) if chats.ends_with(STAND_IN_FILE) => {
-                Some(chats.with_file_name(STAND_IN_ANSWERS))
-            }
-            Self::File(chats) => Some(chats.with_file_name(ANSWERS)),
-            Self::Memory(_) => None,
-        }
-    }
 }
 
 /// What kind of run this is.
@@ -155,25 +142,77 @@ pub fn facts_here(scripted: bool) -> Facts {
     facts(named_here().as_deref(), run_here(scripted))
 }
 
-/// The folders the app keeps its own files in, whatever this run uses: its
-/// folder in `data_dir`, and the one that was `named` instead.
+/// The file a run keeps the person's answers about a project's files in.
+/// `None` for a run that keeps none.
+///
+/// The rule is the one for the chats. A folder that was named wins, so a
+/// trial has answers of its own beside its chats, and so does a run against
+/// a stand-in. Otherwise only the person's own run, on a real model, uses
+/// the person's answers: they are in `shared`, which the `acton-ai` command
+/// uses too, so a file is asked about once.
+#[must_use]
+pub fn answers(
+    data_dir: Option<&Path>,
+    named: Option<&Path>,
+    run: Run,
+    shared: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let beside = if run.stand_in {
+        STAND_IN_ANSWERS
+    } else {
+        ANSWERS
+    };
+    if let Some(folder) = named {
+        return Some(folder.join(beside));
+    }
+    match run {
+        Run { scripted: true, .. } | Run { driven: true, .. } => None,
+        Run { stand_in: true, .. } => data_dir.map(|dir| dir.join(APP).join(beside)),
+        Run { .. } => shared,
+    }
+}
+
+/// The file this run of the app keeps the person's answers in.
+#[must_use]
+pub fn answers_here(scripted: bool) -> Option<PathBuf> {
+    answers(
+        dirs::data_dir().as_deref(),
+        named_here().as_deref(),
+        run_here(scripted),
+        shared_file(),
+    )
+}
+
+/// The folders of the app's own files and of what the person agreed to,
+/// whatever this run uses: the app's folder in `data_dir`, the one that was
+/// `named` instead, and the one of the file `shared` with the command.
 ///
 /// The chats are there, and what the person answered about a project's
-/// files. An answer counts in every later chat, so no chat's tools may
+/// files. An answer counts in every later chat, so no chat's file tools may
 /// write one, not even in a run that keeps no answers itself.
 #[must_use]
-pub fn folders(data_dir: Option<&Path>, named: Option<&Path>) -> Vec<PathBuf> {
+pub fn folders(
+    data_dir: Option<&Path>,
+    named: Option<&Path>,
+    shared: Option<&Path>,
+) -> Vec<PathBuf> {
     data_dir
         .map(|dir| dir.join(APP))
         .into_iter()
         .chain(named.map(Path::to_path_buf))
+        .chain(shared.and_then(Path::parent).map(Path::to_path_buf))
         .collect()
 }
 
-/// The folders the app keeps its own files in on this machine.
+/// The folders of the app's own files and of what the person agreed to, on
+/// this machine.
 #[must_use]
 pub fn folders_here() -> Vec<PathBuf> {
-    folders(dirs::data_dir().as_deref(), named_here().as_deref())
+    folders(
+        dirs::data_dir().as_deref(),
+        named_here().as_deref(),
+        shared_file().as_deref(),
+    )
 }
 
 /// The folder this run was told to keep its chats in.
@@ -300,14 +339,18 @@ mod tests {
         let named = Path::new("/trial");
 
         assert_eq!(
-            folders(Some(Path::new(DATA)), None),
+            folders(Some(Path::new(DATA)), None, None),
             std::slice::from_ref(&own)
         );
         assert_eq!(
-            folders(Some(Path::new(DATA)), Some(named)),
-            [own, named.to_path_buf()]
+            folders(
+                Some(Path::new(DATA)),
+                Some(named),
+                Some(Path::new("/config/agreed/files.jsonl"))
+            ),
+            [own, named.to_path_buf(), PathBuf::from("/config/agreed")]
         );
-        assert!(folders(None, None).is_empty());
+        assert!(folders(None, None, None).is_empty());
     }
 
     #[test]
@@ -329,15 +372,43 @@ mod tests {
 
     #[test]
     fn a_trials_answers_are_not_the_persons() {
-        let answers = |stand_in| {
-            place(Some(Path::new(DATA)), None, Run { stand_in, ..own() })
-                .answers()
-                .expect("the run keeps its chats")
+        let shared = Path::new("/config/agreed/files.jsonl");
+        let trial = Path::new("/trial");
+        let kept = |named, run| {
+            answers(
+                Some(Path::new(DATA)),
+                named,
+                run,
+                Some(shared.to_path_buf()),
+            )
+        };
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+        let driven = Run {
+            driven: true,
+            ..own()
+        };
+        let scripted = Run {
+            scripted: true,
+            ..own()
         };
 
-        assert_ne!(answers(false), answers(true));
-        assert_eq!(answers(false).parent(), answers(true).parent());
-        assert_eq!(Place::Memory(Unsaved::Driven).answers(), None);
+        assert_eq!(kept(None, own()).as_deref(), Some(shared));
+        for run in [own(), stand_in, driven, scripted] {
+            // A folder of its own keeps every other run off the person's.
+            let named = kept(Some(trial), run).expect("a place in the folder");
+            assert_eq!(named.parent(), Some(trial));
+        }
+        assert_eq!(
+            kept(None, stand_in),
+            Some(PathBuf::from(DATA).join(APP).join(STAND_IN_ANSWERS))
+        );
+        assert_eq!(kept(None, driven), None);
+        assert_eq!(kept(None, scripted), None);
+        // A system with no place for them has none.
+        assert_eq!(answers(None, None, own(), None), None);
     }
 
     #[test]
