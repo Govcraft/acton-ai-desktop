@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `93ddf33`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from the engine this app is built with, acton-ai's main branch at `75c8d1f`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -70,11 +70,13 @@ The engine's library has what this needs.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
+| Say why with a no, or what to do instead | Tab on the question about a call, then type and press Enter | **Deny** takes no words |
+| Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | The settings page has no place for two amounts |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 
 ## Waiting for the library
 
-The library keeps the records of turns, and the app still needs two things of it: to remove the records of a chat that is deleted, and to keep a chat's records under the name the app gave it. Running a turn again and keeping it as a test case need its record, and the steps that do so are in code that belongs to the command. The app does not copy them.
+The library keeps the records of turns, and the app still needs two things of it: to remove the records of a chat that is deleted, and to keep a chat's records under the name the app gave it. Running a turn again and keeping it as a test case need its record. The library makes the test case. Running a turn again is in code that belongs to the command, and the app does not copy it.
 
 | What | How to see it in the command |
 | --- | --- |
