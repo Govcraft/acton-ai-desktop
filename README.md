@@ -358,8 +358,11 @@ A project can carry an `AGENTS.md` that tells a model how to work in it: which c
 
 Tell the model something worth knowing in later chats, such as "Remember that the next release is called Grey Wagtail". It asks before it saves the fact, and every later chat about the project starts with it. A project is the folder with the `.git` in it, whichever folder inside it the tools work in.
 
-- The app and the `acton-ai` command share these facts. What you save in one is known in the other.
+- The app and the `acton-ai` command share these facts, from version 0.44 of the command on. What you save in one is known in the other.
 - To correct or forget a fact, ask for it. The model names a fact only by an ID, so the question shows what the fact says now and what it would say.
+- **Settings**, then **Show what is remembered**, lists the facts, the newest first, with who saved each one and when. **Add a fact** writes one yourself. **Correct** and **Forget** stand under each. This also works in a chat that uses no project memory itself.
+- A fact that is forgotten keeps what it said in its history on your machine. **Forget and erase its history** removes that too.
+- A fact that was changed elsewhere while you were typing is not written over. The app says so and shows what it says now, and **Save** then puts your words in its place.
 - When a fact is saved, corrected or forgotten outside the chat you have open, the model is told with your next message, and a line before its answer says so.
 - When an answer speaks of a change to these facts and the model made none, a line under it says that nothing was changed.
 - **Settings** says how much is remembered, and why a chat has none: the setup turns it off, the model works in no folder, its window is under 8,000 tokens, or the facts could not be opened.

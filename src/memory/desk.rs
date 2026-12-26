@@ -1,0 +1,489 @@
+//! The actor a front end goes through a project's facts with.
+//!
+//! It never waits in a handler. The engine's store of facts does the
+//! reading and the writing, and its watch says when another chat or the
+//! `acton-ai` command has changed something. Nothing is read before a front
+//! end shows the facts, and nothing after it has stopped.
+//!
+//! Only what a person does comes here. A model has its own tools for the
+//! facts, and the person is asked about what those would change.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::clock::TimeSource;
+use acton_ai::memory::persistence::BUSY_WAIT;
+use acton_ai::memory::{
+    EraseFactHistory, Fact, FactAuthor, FactChange, FactError, FactStore, FactStoreConfig,
+    FactWatch, ForgetFact, ListFacts, NewFact, ProjectMemoryChanged, SaveFact, UpdateFact,
+};
+use acton_ai::project::Project;
+use acton_ai::types::MemoryId;
+use acton_reactive::prelude::runtime::mpsc;
+use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
+use acton_reactive::prelude::*;
+use anyhow::Context as _;
+
+use super::facts::{Change, Effect, Event, FactsState, FactsView, History, Outcome, Why};
+use crate::setup::APP;
+
+/// How long the store gets for one answer. It may first have to wait for
+/// another program that writes to the same file.
+const ANSWER_WAIT: Duration = BUSY_WAIT.saturating_add(Duration::from_secs(5));
+
+/// What a front end says about the facts.
+#[acton_message]
+pub enum Intent {
+    /// It shows them from now on.
+    Open,
+    /// It shows them no more.
+    Close,
+    /// The person wants something changed.
+    Change(Change),
+}
+
+/// What travels from a front end to the actor.
+#[derive(Debug)]
+enum Inbound {
+    Intent(Intent),
+    /// The engine is stopping. Nothing after this is carried.
+    Closed,
+}
+
+/// A front end's end for saying what the person does about the facts.
+/// Sending never waits.
+#[derive(Clone, Debug)]
+pub struct Intents(mpsc::UnboundedSender<Inbound>);
+
+impl Intents {
+    /// Sends an intent. Returns at once.
+    pub fn send(&self, intent: Intent) {
+        self.deliver(Inbound::Intent(intent));
+    }
+
+    /// Ends the queue: nothing sent after this is carried to the actor.
+    pub(crate) fn close(&self) {
+        self.deliver(Inbound::Closed);
+    }
+
+    fn deliver(&self, inbound: Inbound) {
+        // An error means nobody listens: the actors have stopped.
+        let _ = self.0.send(inbound);
+    }
+}
+
+/// A front end's end for reading the facts.
+#[derive(Clone, Debug)]
+pub struct Feed(watch::Receiver<FactsView>);
+
+impl Feed {
+    /// The facts as they stand now.
+    #[must_use]
+    pub fn latest(&mut self) -> FactsView {
+        self.0.borrow_and_update().clone()
+    }
+
+    /// Waits until something has changed since the facts were last read
+    /// here. Returns `false` once nothing ever will again.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
+/// A front end's ends of the facts.
+#[derive(Clone, Debug)]
+pub struct FactsBridge {
+    /// Where it says what the person does.
+    pub intents: Intents,
+    /// Where it reads what there is.
+    pub feed: Feed,
+}
+
+/// The engine's store of facts.
+#[derive(Clone, Debug)]
+pub enum Store {
+    /// The one the chat uses for its memory.
+    Held(ActorHandle),
+    /// None yet, because the chat has no memory. This says where the facts
+    /// are. They are opened when the person first looks at them.
+    At(FactStoreConfig, TimeSource),
+}
+
+/// What every incarnation of the actor is started with.
+#[derive(Clone, Debug)]
+struct Start {
+    store: Store,
+    project: Arc<str>,
+    feed: watch::Sender<FactsView>,
+}
+
+/// Whether the store is open, from the task that opens it.
+#[acton_message]
+struct StoreOpened {
+    result: Result<ActorHandle, Arc<str>>,
+}
+
+/// The facts, from the task that follows them.
+#[acton_message]
+struct FactsRead {
+    result: Result<Arc<[Fact]>, Arc<str>>,
+}
+
+/// What came of a change, from the task that had it made.
+#[acton_message]
+struct ChangeSettled {
+    outcome: Outcome,
+}
+
+/// The facts of one project, for one front end.
+#[acton_actor(no_default)]
+struct Desk {
+    state: FactsState,
+    start: Option<Start>,
+    /// The store, once there is one.
+    store: Option<ActorHandle>,
+    /// Whether it is being opened.
+    opening: bool,
+    /// Ends the task that follows the facts.
+    following: CancellationToken,
+    /// Says to this incarnation's tasks that it is stopping.
+    stopping: CancellationToken,
+}
+
+impl Default for Desk {
+    fn default() -> Self {
+        let stopping = CancellationToken::new();
+        Self {
+            state: FactsState::default(),
+            start: None,
+            store: None,
+            opening: false,
+            following: stopping.child_token(),
+            stopping,
+        }
+    }
+}
+
+/// Starts what a front end goes through the facts of the project with that
+/// `folder` belongs to.
+///
+/// # Errors
+///
+/// Fails if the project cannot be found or the actor does not start.
+pub async fn start(
+    runtime: &ActorRuntime,
+    supervisor: &SupervisorHandle,
+    folder: &Path,
+    store: Store,
+) -> anyhow::Result<FactsBridge> {
+    let project = Project::of_folder(folder).context("the project's folder could not be found")?;
+    let publish = watch::Sender::new(FactsView::default());
+    let feed = Feed(publish.subscribe());
+    let start = Start {
+        store,
+        project: Arc::from(project.key()),
+        feed: publish,
+    };
+    let config =
+        ActorConfig::for_supervised_child("facts", (**supervisor).clone(), Some(runtime.broker()))
+            .context("the facts could not be named")?;
+    let desk = supervisor
+        .supervise_with::<Desk, _>(runtime, config, move |actor| configure(actor, &start))
+        .await
+        .context("the facts did not start")?;
+    let (intents, inlet) = mpsc::unbounded_channel();
+    // Tracked by the supervisor, so it is part of its shutdown.
+    drop(supervisor.tracker().spawn(carry(inlet, desk)));
+    Ok(FactsBridge {
+        intents: Intents(intents),
+        feed,
+    })
+}
+
+/// Carries what the person does from the queue to the actor, until the
+/// queue is closed. It follows the actor across a restart.
+async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, desk: SupervisedChild) {
+    while let Some(Inbound::Intent(intent)) = inlet.recv().await {
+        match desk.current() {
+            Some(desk) => desk.send(intent).await,
+            None => tracing::warn!("no actor is running to take what was said about a fact"),
+        }
+    }
+}
+
+/// Sets up the actor. The supervisor calls this for every incarnation.
+/// Nothing is carried from one to the next: a front end that still shows
+/// the facts reads that nobody follows them, and says so again.
+fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
+    if let Store::Held(store) = &start.store {
+        desk.model.store = Some(store.clone());
+    }
+    // What an incarnation before this one published no longer holds.
+    start.feed.send_replace(FactsView::default());
+    desk.model.start = Some(start.clone());
+
+    desk.mutate_on::<Intent>(|actor, ctx| {
+        let event = match ctx.message().clone() {
+            Intent::Open => Event::Opened,
+            Intent::Close => Event::Closed,
+            Intent::Change(change) => Event::Wanted(change),
+        };
+        advance(actor, event);
+        Reply::ready()
+    })
+    .mutate_on::<StoreOpened>(|actor, ctx| {
+        actor.model.opening = false;
+        match ctx.message().result.clone() {
+            Ok(store) => {
+                actor.model.store = Some(store);
+                if actor.model.state.view().open {
+                    follow(actor);
+                }
+            }
+            Err(why) => advance(actor, Event::Read(Err(why))),
+        }
+        Reply::ready()
+    })
+    .mutate_on::<FactsRead>(|actor, ctx| {
+        advance(actor, Event::Read(ctx.message().result.clone()));
+        Reply::ready()
+    })
+    .mutate_on::<ProjectMemoryChanged>(|actor, ctx| {
+        let facts = Arc::from(ctx.message().facts.as_slice());
+        advance(actor, Event::Read(Ok(facts)));
+        Reply::ready()
+    })
+    .mutate_on::<ChangeSettled>(|actor, ctx| {
+        advance(actor, Event::Settled(ctx.message().outcome.clone()));
+        Reply::ready()
+    });
+
+    desk.before_stop(|actor| {
+        actor.model.stopping.cancel();
+        Reply::ready()
+    });
+}
+
+/// Feeds one event to the state, publishes the result and starts what the
+/// event calls for.
+fn advance(actor: &mut ManagedActor<Started, Desk>, event: Event) {
+    let effect = actor.model.state.apply(event);
+    if let Some(start) = &actor.model.start {
+        start.feed.send_replace(actor.model.state.view());
+    }
+    match effect {
+        Some(Effect::Follow) => follow(actor),
+        Some(Effect::LetGo) => actor.model.following.cancel(),
+        Some(Effect::Make(change)) => start_changing(actor, change),
+        None => {}
+    }
+}
+
+/// Starts the task that reads the facts and then has them watched, for as
+/// long as a front end shows them. Where the store is not open yet, it is
+/// opened first, and this is called again.
+fn follow(actor: &mut ManagedActor<Started, Desk>) {
+    let Some(start) = &actor.model.start else {
+        return;
+    };
+    let Some(store) = actor.model.store.clone() else {
+        if let Store::At(facts, time) = start.store.clone()
+            && !actor.model.opening
+        {
+            actor.model.opening = true;
+            open_store(actor, facts, time);
+        }
+        return;
+    };
+    let project = Arc::clone(&start.project);
+    // One at a time: a look that is asked for again takes the place of the
+    // one before it.
+    actor.model.following.cancel();
+    actor.model.following = actor.model.stopping.child_token();
+    let ended = actor.model.following.clone();
+    let mut runtime = actor.runtime().clone();
+    let back = actor.handle().clone();
+    drop(actor.handle().tracker().spawn(async move {
+        // The watch keeps quiet about a file it cannot read, so the first
+        // look is made here, where a reason can be given.
+        let result = tokio::select! {
+            result = read(&store, &project) => result,
+            () = ended.cancelled() => return,
+        };
+        let readable = result.is_ok();
+        back.send(FactsRead { result }).await;
+        if !readable {
+            return;
+        }
+        let watch = FactWatch::start(&mut runtime, &store, &*project, &back).await;
+        ended.cancelled().await;
+        stop(&watch).await;
+    }));
+}
+
+/// Starts the task that opens the store and stops it with this actor.
+fn open_store(actor: &ManagedActor<Started, Desk>, facts: FactStoreConfig, time: TimeSource) {
+    let stopping = actor.model.stopping.clone();
+    let mut runtime = actor.runtime().clone();
+    let back = actor.handle().clone();
+    drop(actor.handle().tracker().spawn(async move {
+        match FactStore::start_with_time_source(&mut runtime, &facts, time).await {
+            Ok(store) => {
+                back.send(StoreOpened {
+                    result: Ok(store.clone()),
+                })
+                .await;
+                stopping.cancelled().await;
+                stop(&store).await;
+            }
+            Err(error) => {
+                back.send(StoreOpened {
+                    result: Err(Arc::from(error.to_string())),
+                })
+                .await;
+            }
+        }
+    }));
+}
+
+async fn stop(actor: &ActorHandle) {
+    if let Err(error) = actor.stop().await {
+        tracing::warn!(%error, "an actor of the project's facts did not stop cleanly");
+    }
+}
+
+async fn read(store: &ActorHandle, project: &str) -> Result<Arc<[Fact]>, Arc<str>> {
+    let request = ListFacts {
+        project: project.to_owned(),
+    };
+    let listed = store
+        .ask_with_timeout(request, ANSWER_WAIT)
+        .await
+        .map_err(|error| Arc::from(error.to_string()))?;
+    listed
+        .result
+        .map(Arc::from)
+        .map_err(|error| Arc::from(error.to_string()))
+}
+
+/// Starts the task that has a change made and says what came of it. The
+/// actor waits for it when it stops: the person asked for the change.
+fn start_changing(actor: &ManagedActor<Started, Desk>, change: Change) {
+    let back = actor.handle().clone();
+    let ends = actor.model.store.clone().zip(
+        actor
+            .model
+            .start
+            .as_ref()
+            .map(|start| start.project.clone()),
+    );
+    drop(actor.handle().tracker().spawn(async move {
+        let outcome = match ends {
+            Some((store, project)) => make(&store, &project, change)
+                .await
+                .unwrap_or_else(|error| Outcome::NotDone(Why::from(error))),
+            None => Outcome::NotDone(Why::Said(Arc::from("the facts are not open yet"))),
+        };
+        back.send(ChangeSettled { outcome }).await;
+    }));
+}
+
+/// The person, in this app and outside any chat.
+fn person() -> FactAuthor {
+    FactAuthor::person().in_app(APP)
+}
+
+/// Asks the store one thing.
+async fn ask<M>(store: &ActorHandle, request: M) -> Result<M::Response, FactError>
+where
+    M: Request + ActonMessage + 'static,
+{
+    store
+        .ask_with_timeout(request, ANSWER_WAIT)
+        .await
+        .map_err(|error| FactError::Unanswered {
+            reason: error.to_string(),
+        })
+}
+
+async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outcome, FactError> {
+    let project = project.to_owned();
+    match change {
+        Change::Add { content } => {
+            let request = SaveFact {
+                fact: NewFact {
+                    project,
+                    content,
+                    tags: Vec::new(),
+                    author: person(),
+                },
+                // A person who words a fact means that wording.
+                refuse_nearly_the_same: false,
+            };
+            let saved = ask(store, request).await?.result?;
+            Ok(if saved.created {
+                Outcome::Saved(saved.fact)
+            } else {
+                Outcome::AlreadySaved(saved.fact)
+            })
+        }
+        Change::Correct {
+            fact,
+            revision,
+            content,
+        } => {
+            let request = UpdateFact {
+                project,
+                reference: fact.to_string(),
+                change: FactChange {
+                    content: Some(content),
+                    tags: None,
+                },
+                expected_revision: Some(revision),
+                author: person(),
+            };
+            Ok(Outcome::Corrected(ask(store, request).await?.result?))
+        }
+        Change::Forget {
+            fact,
+            revision,
+            erase,
+        } => {
+            let request = ForgetFact {
+                project: project.clone(),
+                reference: fact.to_string(),
+                expected_revision: Some(revision),
+                author: person(),
+            };
+            let gone = ask(store, request).await?.result?;
+            let history = if erase {
+                erased(store, project, &gone.id).await
+            } else {
+                History::Kept
+            };
+            Ok(Outcome::Forgotten {
+                fact: gone.id,
+                history,
+            })
+        }
+    }
+}
+
+/// Erases what a fact that is gone said from its history.
+async fn erased(store: &ActorHandle, project: String, fact: &MemoryId) -> History {
+    let request = EraseFactHistory {
+        project,
+        reference: fact.to_string(),
+        author: person(),
+    };
+    let erased = match ask(store, request).await {
+        Ok(erased) => erased.result,
+        Err(error) => Err(error),
+    };
+    match erased {
+        Ok(erased) if erased.copies_left.is_empty() => History::Erased,
+        Ok(erased) => History::CopiesLeft(erased.copies_left.len()),
+        Err(error) => History::NotErased(Arc::from(error.to_string())),
+    }
+}

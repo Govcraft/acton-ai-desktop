@@ -15,8 +15,8 @@ use acton_ai::config::ActonAIConfig;
 use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
 use acton_ai::conversation::Conversation;
 use acton_ai::launch::LaunchEvent;
-use acton_ai::memory::MemoryTools;
 use acton_ai::memory::facts::window_holds_memory;
+use acton_ai::memory::{FactStoreConfig, MemoryTools};
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
@@ -35,6 +35,7 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row};
 use crate::instructions::{self, InstructionsView, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
+use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
@@ -211,6 +212,27 @@ async fn remember(
         })
 }
 
+/// Starts what the person goes through the project's facts with. `None`
+/// where there is no project or no place for facts. A chat that has no
+/// memory of its own can still show them.
+async fn facts_of(
+    runtime: &ActorRuntime,
+    workspace: &SupervisorHandle,
+    ai: &ActonAI,
+    kept: Option<FactStoreConfig>,
+    folder: Option<&Path>,
+    remembering: Option<&Remembering>,
+) -> Option<FactsBridge> {
+    let store = match remembering {
+        Some(memory) => desk::Store::Held(memory.store().clone()),
+        None => desk::Store::At(kept?, ai.time_source().clone()),
+    };
+    desk::start(runtime, workspace, folder?, store)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "the project's facts cannot be shown"))
+        .ok()
+}
+
 /// The root of the app's own actors. It starts each conversation's session
 /// and starts it again if it ever ends by accident.
 #[acton_actor]
@@ -257,6 +279,8 @@ pub struct Engine {
     skills: Option<Arc<[Skill]>>,
     /// What is remembered about the project, or why this chat has none.
     memory: Result<Remembering, memory::Off>,
+    /// The way to the project's facts, for the person to go through.
+    facts: Option<FactsBridge>,
     /// The saved chat this engine writes to, held open for as long as the
     /// engine or one that takes the chat over is there.
     saved: Option<OpenChat>,
@@ -810,6 +834,7 @@ impl Engine {
         // What earlier chats, here and in the terminal, found worth
         // keeping about the project. It is read anew by each engine and
         // never saved with the chat.
+        let kept = remembered.kept().cloned();
         let memory = remember(
             &mut runtime,
             &ai,
@@ -819,6 +844,15 @@ impl Engine {
         )
         .await;
         let remembering = memory.as_ref().ok();
+        let facts = facts_of(
+            &runtime,
+            &workspace,
+            &ai,
+            kept,
+            folder.as_deref(),
+            remembering,
+        )
+        .await;
 
         // The files that steer the model, which every question asks for.
         let steering = steer(
@@ -1018,6 +1052,7 @@ impl Engine {
                 servers,
                 skills,
                 memory,
+                facts,
                 saved,
                 spent,
             },
@@ -1112,6 +1147,13 @@ impl Engine {
         }
     }
 
+    /// The way to the facts of the chat's project, for a person to see and
+    /// change them. `None` where there is no project or no place for them.
+    #[must_use]
+    pub fn facts(&self) -> Option<FactsBridge> {
+        self.facts.clone()
+    }
+
     /// The engine's configuration keeper: the actor that holds what the
     /// engine runs on and makes every change to it.
     #[must_use]
@@ -1190,6 +1232,9 @@ impl Engine {
         self.intents.close();
         self.changes_asked.close();
         self.files_answered.close();
+        if let Some(facts) = &self.facts {
+            facts.intents.close();
+        }
         // The app's own actors stop while the engine still answers. The
         // session hangs up its turn and waits for the task that ran it,
         // which settles the history and hands the turn to the saved chats

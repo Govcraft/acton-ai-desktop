@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::shell;
@@ -22,6 +22,7 @@ use gpui_kit::{
 
 use super::account::{AccountPanel, Lists};
 use super::calls::{CallKey, Tooling};
+use super::facts::FactsPanel;
 use super::picker::{self, Shown};
 use super::queued::{self, WaitsFor};
 use super::remembered;
@@ -43,6 +44,7 @@ use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
 };
 use crate::memory::MemoryView;
+use crate::memory::desk::FactsBridge;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::recall::{self, Recall};
 use crate::settings::{
@@ -145,6 +147,8 @@ pub struct Behind {
     pub answers: FilesIntents,
     /// The project's memory, as this chat was given it.
     pub memory: MemoryView,
+    /// The window's ends of the project's facts, where it has any.
+    pub facts: Option<FactsBridge>,
 }
 
 /// The saved chats, as a chat window is given them.
@@ -206,6 +210,8 @@ pub struct ChatWindow {
     file_answers: FilesIntents,
     /// The project's memory, as this chat was given it.
     memory: MemoryView,
+    /// Where the person goes through what is remembered.
+    facts: Option<Entity<FactsPanel>>,
     /// The file the window asks about, and since when. A question that has
     /// only just appeared takes no answer yet.
     file_asked: Option<(FileShown, Instant)>,
@@ -348,7 +354,11 @@ impl ChatWindow {
             files: mut steering,
             answers: file_answers,
             memory,
+            facts,
         } = behind;
+        let settings_focus = cx.focus_handle();
+        let facts = facts
+            .map(|facts| cx.new(|cx| FactsPanel::new(facts, settings_focus.clone(), window, cx)));
         let files_now = steering.latest();
         // The files follow the actor that reads them.
         let reading = cx.spawn(async move |this, cx| {
@@ -515,13 +525,14 @@ impl ChatWindow {
             files: files_now,
             file_answers,
             memory,
+            facts,
             file_asked: None,
             editing: None,
             choosing: None,
             wording: None,
             reveal: Reveal::default(),
             settings_open: false,
-            settings_focus: cx.focus_handle(),
+            settings_focus,
             queued: None,
             pausing: false,
             leaving: None,
@@ -892,6 +903,9 @@ impl ChatWindow {
             self.choosing = None;
             self.wording = None;
             self.changes.send(SettingsIntent::Leave);
+            if let Some(facts) = &self.facts {
+                facts.update(cx, FactsPanel::leave);
+            }
             self.composer
                 .update(cx, |composer, cx| composer.focus(window, cx));
         }
@@ -1711,9 +1725,7 @@ impl ChatWindow {
                 .as_ref()
                 .map(|renaming| (&renaming.chat, &renaming.input)),
             note: self.chat_note.as_ref(),
-            now: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs()),
+            now: format::now(),
         };
         v_flex()
             .w(size::SIDEBAR)
@@ -1791,13 +1803,12 @@ impl ChatWindow {
                 })
             }),
             home: home.as_deref(),
-            now: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs()),
+            now: format::now(),
             answers: &self.answers,
             tools: &self.tools,
             files: &self.files,
             memory: &self.memory,
+            facts: self.facts.as_ref(),
             editing: self
                 .editing
                 .as_ref()

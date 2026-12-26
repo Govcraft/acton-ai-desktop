@@ -10,6 +10,8 @@
 //! Nothing here draws anything.
 
 mod chat;
+pub mod desk;
+pub mod facts;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,6 +68,16 @@ impl Wanted {
         }
     }
 
+    /// Where the facts are, also for a chat that uses none of them: the
+    /// person can go through them all the same.
+    #[must_use]
+    pub const fn kept(&self) -> Option<&FactStoreConfig> {
+        match self {
+            Self::On(facts) | Self::Barred(facts) => Some(facts),
+            Self::Off(_) => None,
+        }
+    }
+
     /// The folder the facts are kept in, which no tool may touch. A fact is
     /// read by every later chat about the project, so a model changes one
     /// only through the memory tools, where the person sees what it says.
@@ -75,10 +87,7 @@ impl Wanted {
     /// leave them nothing to work on.
     #[must_use]
     pub fn closed_to(&self, tools: Option<&Path>) -> Option<PathBuf> {
-        let (Self::On(facts) | Self::Barred(facts)) = self else {
-            return None;
-        };
-        let kept = facts.file()?.parent()?.to_path_buf();
+        let kept = self.kept()?.file()?.parent()?.to_path_buf();
         let inside = trust::reach(tools?, std::slice::from_ref(&kept)) == Reach::Inside;
         (!kept.as_os_str().is_empty() && !inside).then_some(kept)
     }

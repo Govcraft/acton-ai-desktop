@@ -141,6 +141,12 @@ impl Remembering {
         &self.chat
     }
 
+    /// The engine's actor that keeps the facts.
+    #[must_use]
+    pub const fn store(&self) -> &ActorHandle {
+        &self.facts
+    }
+
     /// What others changed since the model was last told. Whatever this
     /// gives counts as told, so give it to the model.
     ///
