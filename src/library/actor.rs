@@ -41,6 +41,8 @@ pub enum LibraryIntent {
     Refresh,
     /// The notice has been read.
     NoticeRead,
+    /// The person has read what is left of deleted chats.
+    RemainsRead,
 }
 
 /// Delete this chat. No window has it open, and `hold` keeps it that way
@@ -77,6 +79,10 @@ pub(super) struct Refresh;
 /// The notice has been read.
 #[acton_message]
 pub(super) struct NoticeRead;
+
+/// The person has read what is left of deleted chats.
+#[acton_message]
+pub(super) struct RemainsRead;
 
 /// A turn of a chat ended, however it ended. Sent by the chat's session.
 #[acton_message]
@@ -266,6 +272,9 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
         .mutate_on::<NoticeRead>(|actor, _| {
             Reply::pending(deliver(advance(actor, Event::NoticeRead)))
         })
+        .mutate_on::<RemainsRead>(|actor, _| {
+            Reply::pending(deliver(advance(actor, Event::RemainsRead)))
+        })
         .mutate_on::<SessionSummaryList>(|actor, ctx| {
             let listed = ctx
                 .message()
@@ -308,14 +317,18 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
                 .map_err(|error| store::why(&error));
             Reply::pending(deliver(advance(actor, Event::Done(done))))
         })
-        // Told to everyone once a chat is deleted: what became of the
-        // records of its turns. Only what is left is worth a word.
-        .mutate_on::<RecordsRemoved>(|actor, ctx| match &ctx.message().result {
-            Ok(_) => Reply::ready(),
-            Err(error) => {
-                let why = Arc::from(error.to_string());
-                Reply::pending(deliver(advance(actor, Event::RecordsLeft(why))))
+        // Told to everyone once a chat is deleted: what became of all that
+        // was kept beside it. Only what is left is worth a word.
+        .mutate_on::<RecordsRemoved>(|actor, ctx| {
+            let left = &ctx.message().left;
+            if left.is_empty() {
+                return Reply::ready();
             }
+            let left = left
+                .iter()
+                .map(|error| Arc::from(error.to_string()))
+                .collect();
+            Reply::pending(deliver(advance(actor, Event::Remains(left))))
         });
 
     // The window may already be open, so say at once what is known, and

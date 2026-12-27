@@ -1078,6 +1078,11 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// The person has read what is left of the chats they deleted.
+    pub(super) fn read_remains(&self) {
+        self.library.send(LibraryIntent::RemainsRead);
+    }
+
     /// Asks the person for a folder and tells whoever listens which one
     /// they picked. Nothing changes if they pick none.
     fn choose_folder(&mut self, cx: &mut Context<Self>) {

@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use acton_ai::agreements::shared_file;
-use acton_ai::record::RecordsConfig;
+use acton_ai::record::ChatFiles;
 
 use super::owner;
 use crate::setup::APP;
@@ -30,19 +30,9 @@ const STAND_IN_ANSWERS: &str = "agreed-files-stand-in.jsonl";
 /// chats.
 const FACTS: &str = "project-memory.db";
 
-/// The folder the records of the chats' turns are kept in, beside the
-/// chats.
-const TURNS: &str = "turns";
-
-/// The same, of a run against a stand-in for OpenAI.
-const STAND_IN_TURNS: &str = "turns-stand-in";
-
-/// The folder the copies of the files that chats change are kept in, beside
-/// the chats.
-const COPIES: &str = "kept";
-
-/// The same, of a run against a stand-in for OpenAI.
-const STAND_IN_COPIES: &str = "kept-stand-in";
+/// What the folders beside the chats of a run against a stand-in for OpenAI
+/// have after their names.
+const STAND_IN_FOLDER: &str = "-stand-in";
 
 /// The variable that names a folder to keep the chats in instead.
 pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
@@ -79,40 +69,42 @@ pub struct CopiesPlace {
 }
 
 impl Place {
-    /// What the folder of this name is called beside these chats: a run
-    /// against a stand-in has its own.
-    fn beside(file: &Path, own: &str, stand_in: &str) -> PathBuf {
-        let of_a_stand_in = file.file_name().is_some_and(|name| name == STAND_IN_FILE);
-        file.with_file_name(if of_a_stand_in { stand_in } else { own })
+    /// The folders of what is kept of the chats beside their file: the
+    /// records of their turns, the copies of the files they changed, and
+    /// whatever else the engine keeps of a chat. They have the names the
+    /// engine gives them, and a run against a stand-in has its own. `None`
+    /// where the chats are kept nowhere, because each of them holds what was
+    /// said or what was in a file.
+    #[must_use]
+    pub fn files(&self) -> Option<ChatFiles> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        let mut files = ChatFiles::beside(file);
+        if file.file_name().is_some_and(|name| name == STAND_IN_FILE) {
+            for folder in [
+                &mut files.turns,
+                &mut files.runs,
+                &mut files.kept_files,
+                &mut files.typed,
+            ] {
+                folder.as_mut_os_string().push(STAND_IN_FOLDER);
+            }
+        }
+        Some(files)
     }
 
-    /// Where the copies of the files that the chats' tools change are kept:
-    /// beside the file the chats are in. `None` where the chats are kept
-    /// nowhere, because a copy holds what was in a file.
+    /// Where the copies of the files that the chats' tools change are kept.
+    /// `None` where the chats are kept nowhere.
     #[must_use]
     pub fn copies(&self) -> Option<CopiesPlace> {
         let Self::File(file) = self else {
             return None;
         };
         Some(CopiesPlace {
-            folder: Self::beside(file, COPIES, STAND_IN_COPIES),
+            folder: self.files()?.kept_files,
             chats: file.clone(),
         })
-    }
-
-    /// Where the records of the chats' turns are kept, with no limit yet:
-    /// beside the file the chats are in. `None` where the chats are kept
-    /// nowhere, because a record holds what was said.
-    #[must_use]
-    pub fn records(&self) -> Option<RecordsConfig> {
-        let Self::File(file) = self else {
-            return None;
-        };
-        Some(RecordsConfig::new(Self::beside(
-            file,
-            TURNS,
-            STAND_IN_TURNS,
-        )))
     }
 }
 
@@ -515,29 +507,40 @@ mod tests {
     }
 
     #[test]
-    fn the_records_of_the_turns_are_beside_the_chats_they_are_of() {
-        let turns = |named, run| {
+    fn what_is_kept_of_the_chats_is_beside_the_file_they_are_in() {
+        let folders_of = |named, run| {
             place(Some(Path::new(DATA)), named, run)
-                .records()
-                .map(|records| records.folder)
+                .files()
+                .map(|files| files.all().map(Path::to_path_buf))
         };
+        let named = |folder: &Path, names: [&str; 4]| Some(names.map(|name| folder.join(name)));
         let stand_in = Run {
             stand_in: true,
             ..own()
         };
         let app = Path::new(DATA).join(APP);
 
-        assert_eq!(turns(None, own()), Some(app.join("turns")));
-        assert_eq!(turns(None, stand_in), Some(app.join("turns-stand-in")));
+        let names = ["turns", "again", "kept", "typed"];
+        assert_eq!(folders_of(None, own()), named(&app, names));
         assert_eq!(
-            turns(Some(Path::new("/tmp/trial")), own()),
-            Some(PathBuf::from("/tmp/trial/turns"))
+            folders_of(None, stand_in),
+            named(
+                &app,
+                [
+                    "turns-stand-in",
+                    "again-stand-in",
+                    "kept-stand-in",
+                    "typed-stand-in"
+                ]
+            )
         );
+        let trial = Path::new("/tmp/trial");
+        assert_eq!(folders_of(Some(trial), own()), named(trial, names));
         // The tools are kept out of the folder they are in.
         let closed = folders(Some(Path::new(DATA)), None, None, None);
         assert!(closed.contains(&app));
-        // Chats that are kept nowhere leave no record behind either.
-        assert_eq!(Place::Memory(Unsaved::Driven).records(), None);
+        // Chats that are kept nowhere leave nothing beside them either.
+        assert_eq!(Place::Memory(Unsaved::Driven).files(), None);
     }
 
     #[test]

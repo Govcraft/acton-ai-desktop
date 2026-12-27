@@ -201,9 +201,6 @@ pub enum Notice {
     /// The library failed and was started again while this many changes
     /// were on their way to the store. Some of them may not be saved.
     Interrupted(usize),
-    /// A chat was deleted, and some of the records of its turns are still
-    /// there, and why.
-    RecordsLeft(Arc<str>),
 }
 
 /// Whether what the person says here outlives the window.
@@ -225,6 +222,10 @@ pub struct LibraryView {
     pub keeps: Keeps,
     /// What went wrong last, until the person has read it.
     pub notice: Option<Notice>,
+    /// What could not be removed of the chats that were deleted, each with
+    /// its path and the reason, until the person has read it. The chats are
+    /// gone from the list, so nothing else leads there.
+    pub remains: Arc<[Arc<str>]>,
     /// Which chats hold some of the same messages as the one the person
     /// thinks of deleting, once the store has said so.
     pub shared: Option<Shared>,
@@ -315,6 +316,8 @@ pub enum Event {
     Refresh,
     /// The person has read the notice.
     NoticeRead,
+    /// The person has read what is left of deleted chats.
+    RemainsRead,
     /// The store answered the request for the list.
     Listed(Result<Vec<Listed>, Arc<str>>),
     /// The store answered the request for a session: the conversation it
@@ -326,9 +329,8 @@ pub enum Event {
     /// The store answered the turn, the deletion, the title or the going
     /// back that was out.
     Done(Result<(), Arc<str>>),
-    /// The records of a deleted chat's turns could not all be removed, and
-    /// why.
-    RecordsLeft(Arc<str>),
+    /// These are left of a deleted chat, each with its path and the reason.
+    Remains(Vec<Arc<str>>),
 }
 
 /// Something the actor has to ask the store for.
@@ -438,6 +440,7 @@ pub struct LibraryState {
     out: Option<Out>,
     wanted: VecDeque<Wanted>,
     notice: Option<Notice>,
+    remains: Vec<Arc<str>>,
     shared: Option<Shared>,
 }
 
@@ -487,6 +490,7 @@ impl LibraryState {
             chats: Arc::clone(&self.chats),
             keeps: self.keeps,
             notice: self.notice.clone(),
+            remains: Arc::from(self.remains.as_slice()),
             shared: self.shared.clone(),
         }
     }
@@ -530,6 +534,10 @@ impl LibraryState {
                 self.notice = None;
                 Vec::new()
             }
+            Event::RemainsRead => {
+                self.remains.clear();
+                Vec::new()
+            }
             Event::Listed(Ok(chats)) => {
                 for chat in &chats {
                     self.hold(chat);
@@ -544,8 +552,8 @@ impl LibraryState {
             Event::Created(result) => self.created(result),
             Event::Counted(result) => self.counted(result),
             Event::Done(result) => self.done(result),
-            Event::RecordsLeft(why) => {
-                self.notice = Some(Notice::RecordsLeft(why));
+            Event::Remains(left) => {
+                self.remains.extend(left);
                 Vec::new()
             }
         }
@@ -892,11 +900,23 @@ mod tests {
     }
 
     #[test]
-    fn records_that_are_left_of_a_deleted_chat_are_said() {
+    fn everything_that_is_left_of_deleted_chats_is_said_until_it_is_read() {
         let mut state = started();
-        let why: Arc<str> = Arc::from("the folder is read-only");
-        assert_eq!(state.apply(Event::RecordsLeft(Arc::clone(&why))), vec![]);
-        assert_eq!(state.view().notice, Some(Notice::RecordsLeft(why)));
+        let left = |names: &[&str]| names.iter().copied().map(Arc::from).collect::<Vec<_>>();
+        state.apply(Event::Remains(left(&["the turns", "the copies"])));
+        state.apply(Event::Remains(Vec::new()));
+
+        // Neither another notice nor another chat takes its place.
+        state.apply(Event::DeleteRefused);
+        state.apply(Event::Remains(left(&["of another chat"])));
+        state.apply(Event::NoticeRead);
+        assert_eq!(
+            state.view().remains.to_vec(),
+            left(&["the turns", "the copies", "of another chat"])
+        );
+
+        assert_eq!(state.apply(Event::RemainsRead), vec![]);
+        assert!(state.view().remains.is_empty());
     }
 
     #[test]

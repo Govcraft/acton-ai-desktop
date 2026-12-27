@@ -68,7 +68,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
 | Start from nothing | `/clear` | **New chat** |
 | Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list` | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |
-| Delete an earlier chat | `acton-ai session delete NAME` | **Delete** on the chat's card |
+| Delete an earlier chat | `acton-ai session delete NAME`, which names everything of it that could not be removed | **Delete** on the chat's card. The sidebar names everything of it that could not be removed |
 | Read back what was said | `/history` | Scroll up |
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
 | See what you can do, and the keys | `/help` | **Help** in the side column, or F1 |

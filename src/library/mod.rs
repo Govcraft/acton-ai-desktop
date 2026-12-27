@@ -170,7 +170,8 @@ impl OpenChat {
     /// where the chats are kept nowhere.
     #[must_use]
     pub fn records(&self) -> Option<RecordsConfig> {
-        self.shelf.place.records()
+        let files = self.shelf.place.files()?;
+        Some(RecordsConfig::new(files.turns))
     }
 
     /// Where the copies of the files the chats change go. `None` where the
@@ -702,11 +703,10 @@ async fn run(
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
         Ok((store, told)) => {
-            if let (Some(records), Some(copies)) = (place.records(), place.copies()) {
-                // The copies of changed files are made in the runtime of
-                // the engine that answers, which hears of no deletion.
-                let both = records.with_kept_files(copies.folder);
-                RecordsRemover::start(&runtime, both).await;
+            if let Some(files) = place.files() {
+                // What is kept of a chat is written in the runtime of the
+                // engine that answers, which hears of no deletion.
+                RecordsRemover::start(&runtime, files.to_remove()).await;
             }
             let parts = Parts {
                 store,
@@ -943,6 +943,7 @@ async fn carry(
         match intent {
             LibraryIntent::Refresh => library.send(actor::Refresh).await,
             LibraryIntent::NoticeRead => library.send(actor::NoticeRead).await,
+            LibraryIntent::RemainsRead => library.send(actor::RemainsRead).await,
             // A title is not part of what was said, so no window has to
             // let go of the chat for it.
             LibraryIntent::Rename { chat, title } => {

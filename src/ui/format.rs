@@ -821,6 +821,23 @@ fn megabytes(bytes: u64) -> String {
     format!("0.{tenths} MB")
 }
 
+/// What the sidebar says over the list of what is left of deleted chats.
+/// It has the number, because a long list has to be scrolled.
+#[must_use]
+pub fn remains(left: usize) -> String {
+    if left == 1 {
+        return "1 thing that was kept of a deleted chat could not be removed. It holds what was \
+                said or what was in your files. Nothing in the app leads to it any more, so \
+                delete it yourself."
+            .to_owned();
+    }
+    format!(
+        "{left} things that were kept of deleted chats could not be removed. They hold what was \
+         said or what was in your files. Nothing in the app leads to them any more, so delete \
+         them yourself."
+    )
+}
+
 /// What the saved chats could not do, as the sidebar says it.
 #[must_use]
 pub fn library_notice(notice: &Notice) -> String {
@@ -838,10 +855,6 @@ pub fn library_notice(notice: &Notice) -> String {
         Notice::CopiedFirst(copy) => format!(
             "An older version of the app wrote your chats. Before this version changed how \
              they are kept, it copied them to {copy}"
-        ),
-        Notice::RecordsLeft(why) => format!(
-            "The chat is deleted, but something that was kept beside it is left: {why}. It \
-             holds what was said or what was in your files, so delete that folder yourself."
         ),
         Notice::Interrupted(1) => {
             "The saved chats had to be started again. One change may not have been saved."
@@ -2319,6 +2332,12 @@ mod tests {
     }
 
     #[test]
+    fn how_much_is_left_of_deleted_chats_is_said_over_the_list() {
+        assert!(remains(1).starts_with("1 thing that was kept of a deleted chat could not"));
+        assert!(remains(4).starts_with("4 things that were kept of deleted chats could not"));
+    }
+
+    #[test]
     fn what_the_saved_chats_went_through_is_said_in_words() {
         assert_eq!(
             library_notice(&Notice::NotRenamed(Arc::from("the file is busy"))),
@@ -2329,8 +2348,6 @@ mod tests {
         )));
         assert!(copied.contains("copied them to /home/dana/.local/share/acton-ai-desktop/"));
         assert!(copied.ends_with("chats.before-upgrade-from-9.db"));
-        let left = library_notice(&Notice::RecordsLeft(Arc::from("'x' is read-only")));
-        assert!(left.contains("'x' is read-only. It holds what was said"));
         assert!(library_notice(&Notice::Interrupted(1)).contains("One change may not"));
         assert!(library_notice(&Notice::Interrupted(3)).contains("3 changes may not"));
         // A file a newer version wrote is the store's own sentence, said

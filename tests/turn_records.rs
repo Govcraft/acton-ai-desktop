@@ -11,9 +11,7 @@ use acton_ai::types::TurnId;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
-use acton_ai_desktop::library::{
-    self, LibraryFeed, LibraryIntent, LibraryView, Notice, OpenChat, Place,
-};
+use acton_ai_desktop::library::{self, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place};
 use acton_ai_desktop::records::News;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
@@ -202,7 +200,14 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     let elsewhere = turns.join(other.conversation().to_string());
     assert_eq!(records_in(&elsewhere)?.len(), 1);
 
-    // A chat that is deleted takes its records with it, and only those.
+    // A chat that is deleted takes all that was kept of it along, and only
+    // that.
+    let typed = data
+        .path()
+        .join("typed")
+        .join(format!("{}.txt", chat.conversation()));
+    std::fs::create_dir_all(data.path().join("typed"))?;
+    std::fs::write(&typed, "the first question")?;
     let id = chat.id().clone();
     drop(chat);
     listed(&mut chats, |view| view.chats.len() == 2).await?;
@@ -210,7 +215,9 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     let view = listed(&mut chats, |view| view.chats.len() == 1).await?;
     assert_eq!(view.notice, None);
     closing.close().await;
+    assert!(chats.latest().remains.is_empty());
     assert!(!own.exists());
+    assert!(!typed.exists());
     assert_eq!(records_in(&elsewhere)?.len(), 1);
     Ok(())
 }
@@ -327,7 +334,7 @@ async fn a_record_that_cannot_be_kept_is_said_and_the_turn_goes_on() -> Outcome 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn records_that_cannot_be_removed_are_said_to_be_left() -> Outcome {
+async fn everything_that_cannot_be_removed_with_a_chat_is_named() -> Outcome {
     let data = tempfile::tempdir()?;
     let workers = tokio::runtime::Handle::current();
     let place = Place::File(data.path().join("chats.db"));
@@ -343,22 +350,36 @@ async fn records_that_cannot_be_removed_are_said_to_be_left() -> Outcome {
         .join(chat.conversation().to_string());
     listed(&mut chats, |view| view.chats.len() == 1).await?;
 
-    // Nothing can be taken out of a folder that cannot be written.
+    // Nothing can be taken out of a folder that cannot be written, and what
+    // is not what the engine would have put there is not its to remove.
     std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o500))?;
+    let of_the_chat = chat.conversation().to_string();
+    let runs = data.path().join("again").join(&of_the_chat);
+    let copies = data.path().join("kept").join(&of_the_chat);
+    for in_the_way in [&runs, &copies] {
+        std::fs::create_dir_all(in_the_way.parent().ok_or("it is in a folder")?)?;
+        std::fs::write(in_the_way, "in the way")?;
+    }
+    let typed = data.path().join("typed").join(format!("{of_the_chat}.txt"));
+    std::fs::create_dir_all(&typed)?;
     let id = chat.id().clone();
     drop(chat);
     library.intents.send(LibraryIntent::Delete(id));
     // The two are said by different actors, in no order.
     let view = listed(&mut chats, |view| {
-        view.notice.is_some() && view.chats.is_empty()
+        !view.remains.is_empty() && view.chats.is_empty()
     })
     .await?;
     std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700))?;
 
-    let Some(Notice::RecordsLeft(why)) = view.notice else {
-        return Err(format!("{:?}", view.notice).into());
-    };
-    assert!(why.contains(&*own.to_string_lossy()), "{why}");
+    assert_eq!(view.notice, None);
+    assert_eq!(view.remains.len(), 4, "{:?}", view.remains);
+    for (said, path) in view.remains.iter().zip([own, runs, copies, typed]) {
+        assert!(said.contains(&*path.to_string_lossy()), "{said}");
+    }
+
+    library.intents.send(LibraryIntent::RemainsRead);
+    listed(&mut chats, |view| view.remains.is_empty()).await?;
     closing.close().await;
     Ok(())
 }

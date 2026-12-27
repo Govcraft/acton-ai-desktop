@@ -5,13 +5,14 @@
 //! intent or to the shell as an event: the sidebar changes nothing itself.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use acton_ai::attention::Standing;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, Entity, SharedString, Stateful, div};
+use gpui_kit::{ClipboardItem, Context, Div, Entity, SharedString, Stateful, div};
 
 use super::window::ChatWindow;
 use super::{calling, format};
@@ -403,6 +404,61 @@ fn notice(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opti
     )
 }
 
+/// What is left of the chats the person deleted, every path of it, with a
+/// way to take the list along and one to put it away.
+fn remains(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option<Div> {
+    let left = &shown.saved.remains;
+    if left.is_empty() {
+        return None;
+    }
+    let copied = left.join("\n");
+    Some(
+        v_flex()
+            .px(space::S3)
+            .gap(space::S2)
+            .typeset(Type::SMALL)
+            .child(
+                div()
+                    .text_color(palette.warn)
+                    .child(format::remains(left.len())),
+            )
+            .child(
+                v_flex()
+                    .id("chat-remains")
+                    .max_h(size::REMAINS)
+                    .overflow_y_scroll()
+                    .gap(space::S2)
+                    .text_color(palette.text)
+                    .children(
+                        left.iter()
+                            .map(|said| div().child(SharedString::from(Arc::clone(said)))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(space::S2)
+                    .child(
+                        Button::new("chat-remains-copy")
+                            .label("Copy the list")
+                            .accessibility_label("Copy the list of what is left of deleted chats")
+                            .outline()
+                            .xsmall()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            }),
+                    )
+                    .child(
+                        Button::new("chat-remains-read")
+                            .label("OK")
+                            .accessibility_label("Put the list of what is left away")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, _| this.read_remains())),
+                    ),
+            ),
+    )
+}
+
 /// The chats, as they stand in the sidebar between the folder and the
 /// sign-in: a way to a new chat, the chat that is open, and the saved
 /// ones, the one used last first.
@@ -455,6 +511,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .child(note)
         }))
         .children(notice(shown, palette, cx))
+        .children(remains(shown, palette, cx))
         .children((!rows.is_empty()).then(|| {
             div()
                 .px(space::S3)
