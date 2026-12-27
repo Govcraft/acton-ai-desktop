@@ -15,7 +15,8 @@ use acton_ai::agreements::{Answer, FileShown};
 use acton_ai::approval::make_safe;
 use acton_ai::instructions::Standing;
 use acton_ai::skills::{
-    OfferedSkill, ProjectSkill, SkillRegistry, SkillSource, SkippedSkill, StartedSkill, Starts,
+    OfferedSkill, ProjectSkill, SkillRegistry, SkillSource, SkillsTold, SkippedSkill, StartedSkill,
+    Starts,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -696,6 +697,44 @@ fn change(at: usize, offered: &OfferedSkill<'_>, cx: &Context<ChatWindow>) -> Op
     })
 }
 
+/// What stands before an answer when the skills changed before its question:
+/// the same names the model was told.
+#[must_use]
+pub fn changed(told: &SkillsTold) -> String {
+    let named = [
+        ("New", &told.added),
+        ("Changed", &told.changed),
+        ("Gone", &told.gone),
+    ];
+    let mut parts: Vec<String> = named
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(what, names)| {
+            let names: Vec<String> = names.iter().map(|name| shown::name(name)).collect();
+            format!("{what}: {}.", names.join(", "))
+        })
+        .collect();
+    match told.not_shown {
+        0 => {}
+        1 => parts.push("1 more change did not fit.".to_owned()),
+        more => parts.push(format!("{more} more changes did not fit.")),
+    }
+    let what: String = parts.iter().map(|part| format!(" {part}")).collect();
+    format!("The skills changed.{what} The model was told.")
+}
+
+/// The line before an answer about the skills that changed.
+pub(super) fn line_before(told: Option<&SkillsTold>, palette: Palette) -> Option<Div> {
+    let says = changed(told?);
+    Some(
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(says),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +746,22 @@ mod tests {
             ..SkillsView::default()
         };
         Skills::new(view, Answers::to_nobody())
+    }
+
+    #[test]
+    fn what_changed_is_said_by_name_and_only_what_there_is() {
+        let says = |text: &str| changed(&SkillsTold::read(text));
+
+        assert_eq!(
+            says("- changed: `deploy`\n- new: `review` (Reads a change)\n- new: `notes`"),
+            "The skills changed. New: review, notes. Changed: deploy. The model was told."
+        );
+        assert_eq!(
+            says("- gone: `old`\n(2 more not shown here. list_skills has the rest.)"),
+            "The skills changed. Gone: old. 2 more changes did not fit. The model was told."
+        );
+        // A name comes from a file and stays on its line.
+        assert!(!says("- new: `a\u{202e}b`").contains('\u{202e}'));
     }
 
     #[test]

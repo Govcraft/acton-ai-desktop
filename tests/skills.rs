@@ -498,6 +498,51 @@ async fn a_chat_that_is_open_notices_what_is_added_changed_and_taken_away() -> O
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_model_and_the_person_are_told_which_skills_changed() -> Outcome {
+    let rig = Rig::start(vec![Round::text("Done.")]).await?;
+    let own = rig.config.path().join("own/review");
+    std::fs::create_dir_all(&own)?;
+    let Opened {
+        engine, mut bridge, ..
+    } = rig.open("").await.map_err(named)?;
+    let view = ask(&mut bridge).await?;
+    assert_eq!(view.settled[1].skills, None);
+
+    // Nobody typed a `/` or opened the settings: the question looks.
+    std::fs::write(own.join("SKILL.md"), REVIEW)?;
+    rig.keep(
+        THEIRS.replace("review", "theirs").as_str(),
+        &REVIEW.replace("review", "theirs"),
+    )?;
+    send(&bridge, "And now?");
+    let view = until(&mut bridge, at_rest(4)).await?;
+    let told = view.settled[3].skills.clone().ok_or("it is told")?;
+    assert_eq!(told.added, ["review"]);
+    let request = rig.model.requests().pop().ok_or("nothing was sent")?;
+    let sent = request["messages"].to_string();
+    assert!(
+        sent.contains("- new: `review` (Look a change over.)"),
+        "{sent}"
+    );
+    // One that waits for a yes is not spoken of.
+    assert!(!sent.contains("theirs"), "{sent}");
+
+    // It is said once.
+    send(&bridge, "And now?");
+    let view = until(&mut bridge, at_rest(6)).await?;
+    assert_eq!(view.settled[5].skills, None);
+
+    std::fs::remove_file(own.join("SKILL.md"))?;
+    send(&bridge, "And now?");
+    let view = until(&mut bridge, at_rest(8)).await?;
+    let told = view.settled[7].skills.clone().ok_or("it is told")?;
+    assert_eq!(told.gone, ["review"]);
+
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_projects_skill_that_comes_while_the_chat_is_open_asks_first_too() -> Outcome {
     let rig = Rig::start(vec![Round::text("Done.")]).await?;
     let Opened {

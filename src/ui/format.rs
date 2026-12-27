@@ -543,8 +543,8 @@ pub fn when_skills_are_read(tools: &Tools, skills: &SkillsView) -> Option<&'stat
     }
     Some(if skills.by_custom {
         "What you add, change or remove in one of the two .agents/skills folders counts from the \
-         next / you type, in this chat too. The skills the setup file names were read when this \
-         chat was opened."
+         next / you type, in this chat too, and the model is told with your next message. The \
+         skills the setup file names were read when this chat was opened."
     } else {
         "They were read when this chat was opened."
     })
@@ -627,6 +627,11 @@ pub fn went_without(without: &WentWithout) -> String {
         ),
         WentWithout::KeptFiles(why) => (
             "Files changed in this turn cannot be put back: no copies of them are kept",
+            why,
+        ),
+        WentWithout::Skills(why) => (
+            "Your question went out without a look at the skill folders: the model has the skills \
+             it knew of",
             why,
         ),
     };
@@ -3072,6 +3077,9 @@ mod tests {
         );
         let kept = went_without(&WentWithout::KeptFiles(" ".into()));
         assert!(kept.ends_with("no copies of them are kept."), "{kept}");
+        let skills = went_without(&WentWithout::Skills("it took too long".into()));
+        assert!(skills.contains("skill folders"), "{skills}");
+        assert!(skills.ends_with("(it took too long)."), "{skills}");
     }
 
     #[test]
@@ -3095,6 +3103,7 @@ mod tests {
             said: std::sync::Arc::default(),
             proposal: None,
             checked: None,
+            skills_changed: None,
             without: std::sync::Arc::default(),
             step: crate::chat::Step::Stopping,
             elapsed: Duration::ZERO,

@@ -47,6 +47,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
     let earlier = turn.earlier.iter().flat_map(|row| {
         [
             remembered::line_before(row.memory.checked.as_ref(), palette),
+            skills::line_before(row.skills.as_deref(), palette),
             without(&row.without, palette),
             drawn(row, turn.number, tooling, palette),
             sources(row, palette),
@@ -92,6 +93,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 )
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
+                .children(skills::line_before(turn.skills_changed(), palette))
                 .children(without(turn.without(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))

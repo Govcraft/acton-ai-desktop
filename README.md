@@ -432,7 +432,7 @@ Start with what changed for the reader.
 A folder with a `SKILL.md` is one skill, and the other files in it are not read as skills. `$ARGUMENTS` in the text becomes what you write behind the name, and `$0`, `$1` and so on its single words. Where the text has none of them, what you wrote stands at its end.
 
 - **Settings** lists the skills that were read, what each is for and its file. It looks again when you open it.
-- A skill you add, change or remove in one of the two `.agents/skills` folders while a chat is open counts from the next `/` you type. An answer that is arriving keeps the skills it began with. The skills of `[skills] paths` are read when the chat is opened.
+- A skill you add, change or remove in one of the two `.agents/skills` folders while a chat is open counts from the next `/` you type. The model is told with your next message, and a line before its answer names the skills that came, changed or went. A project's skill is only named once you have said yes to it. An answer that is arriving keeps the skills it began with. The skills of `[skills] paths` are read when the chat is opened.
 - Reading a skill changes nothing, so it runs without a question. What the model then does is asked about like anything else.
 - The model's file tools read `~/.agents/skills` and write nothing there, since every later chat reads it. To work on one of your skills with a model, choose that skill's own folder. A shell command can change them when the tools work in a folder around them, such as your home folder.
 - The model follows what a skill says, so name only places whose files you trust.

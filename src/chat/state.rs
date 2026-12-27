@@ -15,7 +15,7 @@ use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
-use acton_ai::skills::StartedSkill;
+use acton_ai::skills::{SkillsTold, StartedSkill};
 use acton_ai::types::TurnId;
 
 use super::Queue;
@@ -65,6 +65,7 @@ impl Row {
             receipt: None,
             ran: None,
             memory: Beside::default(),
+            skills: None,
             without: Arc::default(),
             attached: Attached::default(),
             skill: None,
@@ -187,6 +188,9 @@ pub struct Row {
     pub ran: Option<Arc<Ran>>,
     /// What there is to say about the project's memory, for an answer.
     pub memory: Beside,
+    /// Which skills came, changed or went before the question, as the model
+    /// was told it, for an answer.
+    pub skills: Option<Arc<SkillsTold>>,
     /// What else the question went to the model without, for an answer. It
     /// is not saved with the chat.
     pub without: Arc<[WentWithout]>,
@@ -251,6 +255,9 @@ pub enum WentWithout {
     Instructions(Arc<str>),
     /// Copies of the files the turn changes, so nobody can put those back.
     KeptFiles(Arc<str>),
+    /// A look at the skill folders. The model has the skills as they were
+    /// known before, and the next question looks again.
+    Skills(Arc<str>),
 }
 
 impl WentWithout {
@@ -260,6 +267,7 @@ impl WentWithout {
         match without {
             Without::Instructions(why) => Some(Self::Instructions(Arc::clone(why))),
             Without::KeptFiles(why) => Some(Self::KeptFiles(Arc::clone(why))),
+            Without::Skills(why) => Some(Self::Skills(Arc::clone(why))),
             _ => None,
         }
     }
@@ -285,6 +293,9 @@ pub struct LiveView {
     /// The look at the project's memory before the question went out,
     /// where there is something to say about it.
     pub checked: Option<Checked>,
+    /// Which skills came, changed or went, as the model was told it with the
+    /// question.
+    pub skills_changed: Option<Arc<SkillsTold>>,
     /// What else the question went to the model without.
     pub without: Arc<[WentWithout]>,
     /// What the turn is doing.

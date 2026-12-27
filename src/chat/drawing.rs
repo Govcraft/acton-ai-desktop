@@ -28,6 +28,7 @@ use acton_ai::session::asked::AskedCall;
 use acton_ai::session::note::{self, AgentCall, Cost, Dollars, Tool};
 use acton_ai::session::row::{self, Added, Answer, Question, What};
 use acton_ai::session::view::{self, RunningCommand, RunningTurn, View, Without};
+use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
 use serde_json::Value;
 
@@ -184,6 +185,8 @@ struct Noticed {
     facts: BTreeMap<usize, Arc<InQuestion>>,
     /// What was found of the project's memory before the question.
     checked: Option<Checked>,
+    /// Which skills changed before the question, as the model was told it.
+    skills: Option<Arc<SkillsTold>>,
     /// What else the question went without.
     without: Arc<[WentWithout]>,
 }
@@ -203,7 +206,8 @@ pub struct Drawing {
     /// The proposal that is up, and since when.
     proposed: Option<(ProposalId, EventTime)>,
     noticed: HashMap<EntryId, Noticed>,
-    /// The rows with news of the project's memory that were taken in.
+    /// The rows with news of the project's memory or of the skills that
+    /// were taken in.
     heard: HashSet<EntryId>,
     /// What the last question went without, as the engine listed it.
     without: Arc<[Without]>,
@@ -222,7 +226,7 @@ pub fn finished(said: &Arc<[row::Row]>) -> Arc<[Row]> {
     let mut view = View::default();
     view.rows = Arc::clone(said);
     let mut drawing = Drawing::default();
-    drawing.notice_memory(&view);
+    drawing.notice_news(&view);
     drawing.settled(&view.rows, &Known::default().rows)
 }
 
@@ -241,6 +245,7 @@ impl Drawing {
                 let noticed = Noticed {
                     facts,
                     checked: row.memory.checked.clone(),
+                    skills: row.skills.clone(),
                     without: Arc::clone(&row.without),
                 };
                 (noticed != Noticed::default()).then(|| (row.id.clone(), noticed))
@@ -336,7 +341,7 @@ impl Drawing {
 
         let up = proposal_of(&view.asked_settings);
         self.put_up(up.map(|proposal| proposal.id), now);
-        self.notice_memory(view);
+        self.notice_news(view);
         self.started = true;
     }
 
@@ -349,15 +354,15 @@ impl Drawing {
         self.proposed = up.map(|id| (id, since));
     }
 
-    /// Takes in what was found of the project's memory before a question,
-    /// each piece of news once, for the answer that was given after it, and
-    /// what the question went without.
-    fn notice_memory(&mut self, view: &View) {
+    /// Takes in what changed in the project's memory and of the skills before
+    /// a question, each piece of news once, for the answer that was given
+    /// after it, and what the question went without.
+    fn notice_news(&mut self, view: &View) {
         let turn = view.turn.as_ref().map(|turn| &turn.row);
         for (at, row) in view.rows.iter().enumerate() {
-            let What::MemoryChanged(changes) = &row.what else {
+            if !is_news(row) {
                 continue;
-            };
+            }
             if self.heard.contains(&row.id) {
                 continue;
             }
@@ -374,7 +379,15 @@ impl Drawing {
             if let Some(answer) = answer {
                 self.heard.insert(row.id.clone());
                 let noticed = self.noticed.entry(answer.clone()).or_default();
-                noticed.checked = Some(Checked::from(changes));
+                match &row.what {
+                    What::MemoryChanged(changes) => {
+                        noticed.checked = Some(Checked::from(changes));
+                    }
+                    What::SkillsChanged(changes) => {
+                        noticed.skills = Some(Arc::new(changes.clone()));
+                    }
+                    _ => {}
+                }
                 self.settled = None;
             }
         }
@@ -508,6 +521,7 @@ impl Drawing {
             for_agents: for_agents.into(),
             proposal,
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
+            skills_changed: noticed.and_then(|noticed| noticed.skills.clone()),
             without: noticed
                 .map(|noticed| Arc::clone(&noticed.without))
                 .unwrap_or_default(),
@@ -713,8 +727,14 @@ fn remedies(view: &View) -> Arc<[Remedy]> {
 fn was_told(rows: &[row::Row]) -> bool {
     matches!(
         rows.last().map(|row| &row.what),
-        Some(What::Noted(_) | What::MemoryChanged(_))
+        Some(What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_))
     )
+}
+
+/// Whether the row is something that changed before a question and that the
+/// person is told of, too.
+fn is_news(row: &row::Row) -> bool {
+    matches!(row.what, What::MemoryChanged(_) | What::SkillsChanged(_))
 }
 
 fn is_answer(row: &row::Row) -> bool {
@@ -733,8 +753,8 @@ pub fn known_of(rows: &[Row]) -> HashMap<EntryId, OfRow> {
 /// The finished rows.
 ///
 /// What the engine told the model gets no row. What changed in the
-/// project's memory stands with the answer that comes after it, and any
-/// other note is not drawn.
+/// project's memory or of the skills stands with the answer that comes
+/// after it, and any other note is not drawn.
 fn settled(
     rows: &[row::Row],
     known: &HashMap<EntryId, OfRow>,
@@ -844,6 +864,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
             unchanged: of.unchanged,
         },
+        skills: noticed.and_then(|noticed| noticed.skills.clone()),
         without: noticed
             .map(|noticed| Arc::clone(&noticed.without))
             .unwrap_or_default(),
@@ -933,10 +954,20 @@ mod tests {
     }
 
     fn prepared(rules: &mut Rules, turn: &TurnId, news: Option<&str>, without: Vec<Without>) {
+        hears(rules, turn, news, None, without);
+    }
+
+    fn hears(
+        rules: &mut Rules,
+        turn: &TurnId,
+        news: Option<&str>,
+        skills: Option<&str>,
+        without: Vec<Without>,
+    ) {
         rules.apply(Event::Prepared {
             turn: turn.clone(),
             memory: news.map(MemoryChanges::read),
-            skills: None,
+            skills: skills.map(SkillsTold::read),
             without,
         });
     }
@@ -1131,6 +1162,42 @@ mod tests {
             .collect();
         assert_eq!(checked, [None, one(1, 0), one(0, 1)]);
         assert!(!view.told);
+    }
+
+    #[test]
+    fn the_skills_that_changed_stand_with_the_answer_they_were_for() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        draw(&mut drawing, &rules, 1);
+        let skills = "- new: `review` (Reads a change)\n- gone: `old`";
+        hears(
+            &mut rules,
+            &turn,
+            Some("- new: a"),
+            Some(skills),
+            Vec::new(),
+        );
+
+        let drawn = draw(&mut drawing, &rules, 5);
+        // Both kinds of news stand before the one answer.
+        assert!(live(&drawn).checked.is_some());
+        let told = live(&drawn).skills_changed.clone().expect("skills changed");
+        assert_eq!(told.added, ["review"]);
+        assert_eq!(told.gone, ["old"]);
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 10);
+        let turn = send(&mut rules, "two", 20).expect("it goes");
+        prepared(&mut rules, &turn, None, Vec::new());
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 30);
+
+        // Somebody who opens the chat later reads the same, as does whoever
+        // goes on from what was drawn.
+        let first = draw(&mut drawing, &rules, 40);
+        let opened = draw(&mut Drawing::default(), &rules, 40);
+        let after = draw(&mut Drawing::after(&first.settled), &rules, 40);
+        for view in [first, opened, after] {
+            let skills: Vec<_> = view.settled.iter().map(|row| row.skills.clone()).collect();
+            assert_eq!(skills, [None, Some(Arc::clone(&told)), None, None]);
+        }
     }
 
     #[test]
@@ -1363,11 +1430,13 @@ mod tests {
             Without::Instructions("it is busy".into()),
             Without::Record("said elsewhere".into()),
             Without::KeptFiles("the disk is full".into()),
+            Without::Skills("it took too long".into()),
         ];
         prepared(&mut rules, &turn, None, missing);
         let expected = [
             WentWithout::Instructions("it is busy".into()),
             WentWithout::KeptFiles("the disk is full".into()),
+            WentWithout::Skills("it took too long".into()),
         ];
         assert_eq!(*live(&draw(&mut drawing, &rules, 5)).without, expected);
         ends(&mut rules, &turn, Outcome::answered("Yes."), 10);

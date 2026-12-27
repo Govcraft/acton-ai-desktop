@@ -484,6 +484,7 @@ mod tests {
                 open: true,
             }),
             checked: None,
+            skills_changed: None,
             without: Arc::default(),
             step: Step::Asking,
             elapsed: Duration::ZERO,

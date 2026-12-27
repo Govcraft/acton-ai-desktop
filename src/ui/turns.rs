@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use acton_ai::shell::MARK;
+use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
 
 use crate::chat::{
@@ -91,6 +92,17 @@ impl Turn {
         match &self.answer {
             Answer::Live(live) => live.checked.as_ref(),
             Answer::Settled(row) => row.memory.checked.as_ref(),
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
+        }
+    }
+
+    /// Which skills changed before this turn's question, as the model was
+    /// told it.
+    #[must_use]
+    pub fn skills_changed(&self) -> Option<&SkillsTold> {
+        match &self.answer {
+            Answer::Live(live) => live.skills_changed.as_deref(),
+            Answer::Settled(row) => row.skills.as_deref(),
             Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
         }
     }
@@ -201,7 +213,8 @@ impl Turn {
     /// What decides how tall the turn is drawn: how its answer stands, how
     /// much text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
-    /// it offers another or speaks of the project's memory, of pictures or
+    /// it offers another or speaks of the project's memory, of the skills
+    /// that changed, of pictures or
     /// of what the question went without.
     /// Of a command, how much it printed.
     fn shape(&self) -> Shape<'_> {
@@ -240,6 +253,7 @@ impl Turn {
             earlier: self.earlier.len(),
             offers: self.retry.is_some(),
             checked: self.checked().is_some(),
+            skills_changed: self.skills_changed().is_some(),
             without: self.without().len(),
             attached: self
                 .question
@@ -268,6 +282,7 @@ struct Shape<'a> {
     earlier: usize,
     offers: bool,
     checked: bool,
+    skills_changed: bool,
     without: usize,
     attached: usize,
     skill: bool,
@@ -461,6 +476,7 @@ mod tests {
                 for_agents: Arc::default(),
                 said: Arc::default(),
                 checked: None,
+                skills_changed: None,
                 without: Arc::default(),
                 proposal: None,
                 step: Step::Answering,
