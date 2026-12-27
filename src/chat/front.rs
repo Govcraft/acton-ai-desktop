@@ -730,9 +730,9 @@ fn propose_a_check(actor: &mut Running) {
         && let Some(ask) = check.and_then(Checking::propose)
     {
         let asking = Asking::default();
-        let before = actor.model.asking.replace(asking.clone());
+        actor.model.asking = Some(asking.clone());
         tell_the_front(actor, async move {
-            let answer = checker.propose(ask.turn.clone(), asking, before).await;
+            let answer = checker.propose(ask.turn.clone(), asking).await;
             CheckCame { ask, answer }
         });
     }

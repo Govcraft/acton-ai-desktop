@@ -45,7 +45,6 @@ const PROPOSE_WAIT: Duration = Duration::from_secs(600);
 #[derive(Clone, Debug, Default)]
 pub struct Asking {
     given_up: CancellationToken,
-    over: CancellationToken,
 }
 
 impl Asking {
@@ -244,36 +243,17 @@ impl Checker {
 
     /// Asks a model what a right answer to the question of `turn` must
     /// have. That is a request of its own, which counts as every other.
-    /// `asking` can give it up.
-    ///
-    /// The engine is told to skip whatever is asked for the conversation,
-    /// not which one. So one asking begins when the one `before` it is over,
-    /// and is not skipped in its place.
+    /// `asking` can give it up, which skips this request and no later one.
     ///
     /// # Errors
     ///
     /// When nothing was proposed, and why.
-    pub async fn propose(
-        &self,
-        turn: TurnId,
-        asking: Asking,
-        before: Option<Asking>,
-    ) -> Result<Proposal, Not> {
-        if let Some(before) = before {
-            before.give_up();
-            before.over.cancelled().await;
-        }
-        let proposed = self.propose_unless(turn, &asking).await;
-        asking.over.cancel();
-        proposed
-    }
-
-    /// Asks a model about `turn` until `asking` is given up.
-    async fn propose_unless(&self, turn: TurnId, asking: &Asking) -> Result<Proposal, Not> {
+    pub async fn propose(&self, turn: TurnId, asking: Asking) -> Result<Proposal, Not> {
         if asking.given_up.is_cancelled() {
             return Err(Not::Because(CasesErrorKind::Skipped));
         }
         let propose = ProposeCheck::for_turn(self.conversation.clone(), turn);
+        let skip = SkipCheck::new(self.conversation.clone()).only(propose.request.clone());
         let proposed = self.desk.cases.ask_with_timeout(propose, PROPOSE_WAIT);
         tokio::pin!(proposed);
         // The question is on its way before the skip can be: this looks at
@@ -282,7 +262,6 @@ impl Checker {
             biased;
             proposed = &mut proposed => proposed,
             () = asking.given_up.cancelled() => {
-                let skip = SkipCheck::new(self.conversation.clone());
                 self.desk.cases.send(skip).await;
                 tokio::time::timeout(READ_WAIT, proposed)
                     .await

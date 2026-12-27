@@ -537,6 +537,25 @@ async fn the_model_and_the_person_are_told_which_skills_changed() -> Outcome {
     let view = until(&mut bridge, at_rest(8)).await?;
     let told = view.settled[7].skills.clone().ok_or("it is told")?;
     assert_eq!(told.gone, ["review"]);
+    assert!(told.to_agree_again.is_empty());
+
+    // The project's own is told once the person agreed to it. When its text
+    // changes it waits for them again: gone for the model, and not for them.
+    let shown = kept(&engine)[0].shown.clone().ok_or("it is a project's")?;
+    say(&engine, &shown, Answer::Use).await?;
+    send(&bridge, "And now?");
+    let view = until(&mut bridge, at_rest(10)).await?;
+    let told = view.settled[9].skills.clone().ok_or("it is told")?;
+    assert_eq!(told.added, ["theirs"]);
+    rig.keep(
+        THEIRS.replace("review", "theirs").as_str(),
+        &REVIEW.replace("review", "theirs").replace("twice", "once"),
+    )?;
+    send(&bridge, "And now?");
+    let view = until(&mut bridge, at_rest(12)).await?;
+    let told = view.settled[11].skills.clone().ok_or("it is told")?;
+    assert_eq!(told.gone, ["theirs"]);
+    assert_eq!(told.to_agree_again, ["theirs"]);
 
     engine.shutdown().await?;
     Ok(())
