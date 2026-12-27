@@ -15,6 +15,7 @@ mod first_model;
 mod format;
 mod guidance;
 mod help;
+mod mentions;
 mod own_command;
 mod picker;
 mod proposal;

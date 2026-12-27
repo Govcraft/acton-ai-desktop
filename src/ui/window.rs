@@ -8,20 +8,22 @@ use std::time::Instant;
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::InstructionsView;
+use acton_ai::mention::FilesFound;
 use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
-    PathPromptOptions, SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
+    PathPromptOptions, SharedString, StyleRefinement, Subscription, Task, WeakEntity, Window,
+    actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -35,7 +37,9 @@ use super::remembered;
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, guidance, help, own_command, sent, settings, sidebar, transcript};
+use super::{
+    chrome, format, guidance, help, mentions, own_command, sent, settings, sidebar, transcript,
+};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
@@ -51,6 +55,7 @@ use crate::library::{
 };
 use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
+use crate::mention::{self, Picker};
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
@@ -184,6 +189,8 @@ pub struct Behind {
     pub memory: MemoryView,
     /// The window's ends of the project's facts, where it has any.
     pub facts: Option<FactsBridge>,
+    /// The window's ends of the project's files, where the model has any.
+    pub mentions: Option<mention::Bridge>,
     /// What the person's setup has the model told with every message.
     pub own_instructions: Option<Arc<str>>,
 }
@@ -258,6 +265,9 @@ pub struct ChatWindow {
     memory: MemoryView,
     /// Where the person goes through what is remembered.
     facts: Option<Entity<FactsPanel>>,
+    /// Where the window says what is typed behind an `@`, and the list of
+    /// files for it. `None` where the model has no files.
+    mentions: Option<(mention::Intents, Picker)>,
     /// The person's own instructions, as the model has them.
     own_instructions: Option<Arc<str>>,
     /// The file the window asks about, and since when. A question that has
@@ -353,6 +363,8 @@ pub struct ChatWindow {
     _signed: Option<Task<()>>,
     _saved: Task<()>,
     _composer_events: Subscription,
+    _composer_moves: Subscription,
+    _finding: Option<Task<()>>,
     _activation: Subscription,
 }
 
@@ -418,6 +430,7 @@ impl ChatWindow {
                 },
             memory,
             facts,
+            mentions,
             own_instructions,
         } = behind;
         here.is(calling::presence(window));
@@ -561,6 +574,22 @@ impl ChatWindow {
             },
         );
         composer.update(cx, |composer, cx| composer.focus(window, cx));
+        // Which mention the cursor is in changes with the text and with the
+        // cursor alone.
+        let composer_moves = cx.observe(&composer, |this, _, cx| this.follow_the_cursor(cx));
+        let (mentions, finding) = mentions.map_or((None, None), |mentions| {
+            let mention::Bridge { intents, mut feed } = mentions;
+            let finding = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                while feed.changed().await {
+                    let found = feed.latest();
+                    let shown = this.update(cx, |this, cx| this.show_files(found, cx));
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some((intents, Picker::default())), Some(finding))
+        });
         // The chat came from another engine, and its messages with it.
         if view.queue.is_paused() {
             intents.send(Intent::GoOn);
@@ -611,6 +640,7 @@ impl ChatWindow {
             calls: calls_now,
             memory,
             facts,
+            mentions,
             own_instructions,
             file_asked: None,
             reasons: HashMap::new(),
@@ -655,6 +685,8 @@ impl ChatWindow {
             _signed: signing,
             _saved: listing,
             _composer_events: composer_events,
+            _composer_moves: composer_moves,
+            _finding: finding,
             _activation: activation,
         };
         this.ask_about_the_next_file(cx);
@@ -1717,14 +1749,96 @@ impl ChatWindow {
     }
 
     /// Puts `text` in the message box, with the cursor behind it.
-    fn write(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn write(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = SharedString::from(text.to_owned());
         self.composer.update(cx, |composer, cx| {
             composer.set_value(text, window, cx);
             let end = composer.value().len();
             composer.set_selections(vec![(end..end, false)], cx);
         });
+        let composer = self.composer.read(cx);
+        if let Some((intents, picker)) = &mut self.mentions
+            && let Some(intent) = picker.rest(&composer.value(), composer.cursor())
+        {
+            intents.send(intent);
+        }
         cx.notify();
+    }
+
+    /// The text or the cursor of the message box may have changed: a list
+    /// of files opens, follows what is typed, or closes.
+    fn follow_the_cursor(&mut self, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx);
+        if let Some((intents, picker)) = &mut self.mentions
+            && let Some(intent) = picker.moved(&composer.value(), composer.cursor())
+        {
+            intents.send(intent);
+            cx.notify();
+        }
+    }
+
+    /// Shows the files that were found.
+    fn show_files(&mut self, found: Option<FilesFound>, cx: &mut Context<Self>) {
+        if let Some((_, picker)) = &mut self.mentions
+            && let Some(found) = found
+        {
+            picker.found(found);
+            cx.notify();
+        }
+    }
+
+    /// The list of files that is open and has one to pick.
+    fn picking(&mut self) -> Option<&mut Picker> {
+        self.mentions
+            .as_mut()
+            .map(|(_, picker)| picker)
+            .filter(|picker| picker.offers())
+    }
+
+    /// Enter or Tab was pressed in the message box, before the box has seen
+    /// it. While files are listed it picks one. Enter behind a file that is
+    /// written out already sends the message as it always does.
+    fn pick_by_key(&mut self, sends: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value();
+        let Some(picker) = self.picking() else {
+            return;
+        };
+        if sends && picker.is_written(&text) {
+            return;
+        }
+        cx.stop_propagation();
+        self.pick_file(None, window, cx);
+    }
+
+    /// Puts the file at `place` of the list in the message, or the chosen
+    /// one.
+    pub(super) fn pick_file(
+        &mut self,
+        place: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.composer.read(cx).value();
+        let Some(pick) = self.picking().and_then(|picker| picker.pick(&text, place)) else {
+            return;
+        };
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selections(vec![(pick.range, false)], cx);
+            composer.replace(pick.insert, window, cx);
+            composer.focus(window, cx);
+        });
+    }
+
+    /// Closes the list of files. Whether one was open.
+    fn leave_files(&mut self) -> bool {
+        let Some((intents, picker)) = &mut self.mentions else {
+            return false;
+        };
+        let shown = picker.list().is_some();
+        if let Some(intent) = picker.leave() {
+            intents.send(intent);
+        }
+        shown
     }
 
     /// What is typed and not sent.
@@ -1745,11 +1859,21 @@ impl ChatWindow {
 
     /// Up or Down was pressed in the message box, before the box has seen
     /// it. Up in an empty box takes the last message that waits back.
+    /// While files are listed it goes through them.
     /// Anything else is the box's, which moves its cursor. Where there is
     /// no line to move to, the key goes through the earlier messages.
     fn step(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
         if self.awaited.is_some() {
             cx.stop_propagation();
+            return;
+        }
+        if let Some(picker) = self.picking() {
+            picker.step(match way {
+                Way::Up => mention::Way::Up,
+                Way::Down => mention::Way::Down,
+            });
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let composer = self.composer.read(cx);
@@ -1989,6 +2113,8 @@ impl ChatWindow {
             self.back_to_the_chat(window, cx);
         } else if let Some(approval) = self.writing_no(window, cx) {
             self.leave_no(&approval, window, cx);
+        } else if self.leave_files() {
+            cx.notify();
         } else if self.is_working() {
             self.stop_answer();
         } else {
@@ -2401,6 +2527,11 @@ impl ChatWindow {
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         });
+        let files = self.mentions.as_ref().and_then(|(_, picker)| {
+            picker
+                .list()
+                .map(|found| mentions::list(found, picker.chosen(), palette, cx))
+        });
         v_flex()
             .flex_none()
             .px(space::S7)
@@ -2411,6 +2542,15 @@ impl ChatWindow {
             .children(queued::list(&self.queue, self.waits_for(), palette, cx))
             .child(
                 h_flex()
+                    .relative()
+                    .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                        if !enter.shift && !enter.secondary {
+                            this.pick_by_key(true, window, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        this.pick_by_key(false, window, cx);
+                    }))
                     .capture_action(
                         cx.listener(|this, _: &MoveUp, window, cx| this.step(Way::Up, window, cx)),
                     )
@@ -2442,7 +2582,8 @@ impl ChatWindow {
                         ),
                     )
                     .children(send)
-                    .children(stop),
+                    .children(stop)
+                    .children(files),
             )
             .children(command.map(|says| {
                 div()
@@ -2469,7 +2610,8 @@ impl ChatWindow {
         } else {
             self.turns
                 .last()
-                .map_or_else(turns::idle_hint, turns::Turn::status)
+                .and_then(turns::Turn::status)
+                .unwrap_or_else(|| turns::idle_hint(self.mentions.is_some()).to_owned())
         };
         // What is happening now takes a line of its own where both do not
         // fit on one. A model's name that is too long even then is cut short,

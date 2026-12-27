@@ -364,6 +364,16 @@ A folder with a `SKILL.md` is one skill, and the other files in it are not read 
 - Where the model has no tools, it is given no skills.
 - A path that is not there keeps the model from starting, and the window says which one. A file that is not a skill is passed over.
 
+#### Files and pictures in a message
+
+Type `@` in the message box to name a file or a folder of the project. A list opens above the box and follows what you type. `Up` and `Down` go through it, `Enter` or `Tab` picks, a click does too, and `Esc` closes it. After a folder the list goes on with what is in it. A name with a space in it is written in quotes, as in `@"my plan.png"`.
+
+- A file is only named. The model reads it with its tools if it needs to.
+- A picture goes along with the message: a JPEG, PNG, GIF or WebP file of up to 20 MiB. A line under the question says how many are part of it, and which are not and why.
+- The picture is sent to whoever runs the model, like the text of your message, and it is kept with the saved chat.
+- The list holds what the model's file tools can reach, so a picture has to be in the folder the header names.
+- Not every model takes pictures. The picture stays part of the chat, so a model that refuses it refuses the next message too: pick another model and try again, or start a new chat.
+
 #### Your own commands
 
 Type `!` and a command to run it yourself, without leaving the chat: `!cargo test`. The output comes in as it is printed, in its own colors. The model reads the command and its output with your next message, so you can go on with "why does the second one fail?".

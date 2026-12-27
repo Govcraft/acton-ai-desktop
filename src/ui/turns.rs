@@ -106,11 +106,12 @@ impl Turn {
 }
 
 impl Turn {
-    /// What is happening in this turn, for the status row.
+    /// What is happening in this turn, for the status row. `None` for one
+    /// that is over.
     #[must_use]
-    pub fn status(&self) -> String {
+    pub fn status(&self) -> Option<String> {
         self.progress()
-            .map_or_else(idle_hint, |progress| format!("{progress} · Esc stops"))
+            .map(|progress| format!("{progress} · Esc stops"))
     }
 
     /// Whether this turn waits for the person's yes or no, to a call or to
@@ -153,7 +154,8 @@ impl Turn {
     /// What decides how tall the turn is drawn: how its answer stands, how
     /// much text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
-    /// it offers another or speaks of the project's memory. Of a command, how much it printed.
+    /// it offers another or speaks of the project's memory or of pictures.
+    /// Of a command, how much it printed.
     fn shape(&self) -> Shape<'_> {
         let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
         let (stands, text, calls, proposal) = match &self.answer {
@@ -184,6 +186,10 @@ impl Turn {
             earlier: self.earlier.len(),
             offers: self.retry.is_some(),
             checked: self.checked().is_some(),
+            attached: self
+                .question
+                .as_ref()
+                .map_or(0, |question| question.attached.says()),
         }
     }
 }
@@ -199,6 +205,7 @@ struct Shape<'a> {
     earlier: usize,
     offers: bool,
     checked: bool,
+    attached: usize,
 }
 
 /// What a chat is named after: its first question, or the first command of
@@ -251,11 +258,16 @@ pub fn last_failure(turns: &[Turn]) -> Option<&str> {
     }
 }
 
-/// What the status row says when nothing is running.
+/// What the status row says when nothing is running. `files` is whether an
+/// `@` names one: not every model has the project's files.
 #[must_use]
-pub fn idle_hint() -> String {
-    "Enter sends · Shift Enter for a new line · Up for earlier messages · ! runs a command"
-        .to_owned()
+pub const fn idle_hint(files: bool) -> &'static str {
+    if files {
+        "Enter sends · Shift Enter for a new line · Up for earlier messages · @ names a file · \
+         ! runs a command"
+    } else {
+        "Enter sends · Shift Enter for a new line · Up for earlier messages · ! runs a command"
+    }
 }
 
 /// How the list of turns changed between two published views, in the terms
@@ -403,7 +415,10 @@ mod tests {
         assert_eq!(busy.len(), 3);
         assert!(busy[2].is_live());
         assert_eq!(busy[2].retry, None);
-        assert_eq!(busy[2].status(), "Running your command · 0:03 · Esc stops");
+        assert_eq!(
+            busy[2].status().as_deref(),
+            Some("Running your command · 0:03 · Esc stops")
+        );
     }
 
     #[test]
@@ -467,7 +482,10 @@ mod tests {
             last.progress().as_deref(),
             Some("Writing the answer · 0:01")
         );
-        assert_eq!(last.status(), "Writing the answer · 0:01 · Esc stops");
+        assert_eq!(
+            last.status().as_deref(),
+            Some("Writing the answer · 0:01 · Esc stops")
+        );
 
         if let Some(live) = running.live.as_mut() {
             live.step = Step::Asking;
@@ -656,7 +674,10 @@ mod tests {
     fn the_status_row_names_the_step_and_the_time() {
         let turns = turns(&view(&[(Role::User, "one")], Some("fir")));
 
-        assert_eq!(turns[0].status(), "Writing the answer · 0:01 · Esc stops");
+        assert_eq!(
+            turns[0].status().as_deref(),
+            Some("Writing the answer · 0:01 · Esc stops")
+        );
     }
 
     #[test]

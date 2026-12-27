@@ -18,6 +18,7 @@ use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div,
 
 use super::calls::{self, Part, Tooling};
 use super::format;
+use super::mentions;
 use super::own_command;
 use super::proposal;
 use super::remembered;
@@ -49,6 +50,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
         Answer::Settled(row) => Some(row),
         _ => None,
     };
+    let failed = settled.is_some_and(|row| matches!(row.ending, Ending::Failed(_)));
     h_flex()
         .w_full()
         .items_start()
@@ -63,6 +65,11 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                         .map(|command| own_command::command(command, palette)),
                 )
                 .children(turn.question.as_ref().map(|row| question(row, palette)))
+                .children(
+                    turn.question
+                        .as_ref()
+                        .and_then(|row| mentions::beside(&row.attached, failed, palette)),
+                )
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
                 .children(answer(turn, tooling, palette))

@@ -45,19 +45,7 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
     [
         Some(Section {
             name: "IN THE MESSAGE BOX",
-            entries: vec![
-                entry("Enter", "Sends the message."),
-                entry("Shift Enter", "Starts a new line."),
-                entry(
-                    "Up, Down",
-                    "Bring back what you sent earlier in this chat, and go the other way.",
-                ),
-                entry(
-                    "!git status",
-                    "Runs a command of your own, as you. The model reads it and its output with \
-                     your next message.",
-                ),
-            ],
+            entries: in_the_box(tools),
         }),
         Some(Section {
             name: "WHILE THE MODEL WORKS",
@@ -100,6 +88,33 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
                 entry("F1", "Opens this page, and closes it."),
             ],
         }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What the message box of a chat with these tools takes.
+fn in_the_box(tools: &Tools) -> Vec<Entry> {
+    // The files are the ones the model's tools reach.
+    let files = matches!(tools, Tools::On { .. });
+    [
+        Some(entry("Enter", "Sends the message.")),
+        Some(entry("Shift Enter", "Starts a new line.")),
+        Some(entry(
+            "Up, Down",
+            "Bring back what you sent earlier in this chat, and go the other way.",
+        )),
+        files.then_some(entry(
+            "@",
+            "Names a file or a folder of the project, from a list that follows what you type. A \
+             picture goes along with the message.",
+        )),
+        Some(entry(
+            "!git status",
+            "Runs a command of your own, as you. The model reads it and its output with your \
+             next message.",
+        )),
     ]
     .into_iter()
     .flatten()
@@ -305,6 +320,19 @@ mod tests {
             sections(&Tools::Off(NoFolder::Home), &remembering()).len(),
             sections(&on(Changes::Ask), &remembering()).len() - 1
         );
+    }
+
+    #[test]
+    fn naming_a_file_is_offered_only_where_there_are_files() {
+        let named = |tools| {
+            sections(&tools, &remembering())
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| entry.with == "@")
+        };
+
+        assert!(named(on(Changes::Ask)));
+        assert!(!named(Tools::Off(NoFolder::Home)));
     }
 
     #[test]

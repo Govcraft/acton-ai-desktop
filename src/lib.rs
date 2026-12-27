@@ -14,6 +14,8 @@
 //!   lists.
 //! - [`instructions`] says which `AGENTS.md` files steer the model: the
 //!   ones the person was shown and said yes to, and their own.
+//! - [`mention`] finds the files of the project for an `@` in a message, and
+//!   reads the pictures a message names as it is sent.
 //! - [`first_model`] is the choosing of a model where none is set up. The
 //!   engine's own actors keep it, look at the machine and write the setup
 //!   file. They run only while there is something to choose.
@@ -37,6 +39,7 @@ pub mod first_model;
 pub mod instructions;
 pub mod library;
 pub mod memory;
+pub mod mention;
 pub mod models;
 pub mod number;
 pub mod options;

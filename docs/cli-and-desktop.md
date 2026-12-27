@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `c68469c`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from the engine this app is built with, acton-ai's main branch at `a31df43`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -33,6 +33,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Be called back to a chat you looked away from | Ask for something that needs a yes and go to another window. After three seconds you are told. Also when an answer or a command of ten seconds or more is over. The terminal's title shows how the chat stands | The same, with a notification of the system. The window's title and the chat's card show how it stands |
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |
 | Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
+| Send a picture with a message | `acton-ai chat -m "What is this?" --image FILE` | Type `What is @` and pick the picture from the list. It has to be in the folder the tools work in. A line under the question says how many pictures are part of it, and which are not |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
 | Say why with a no, or what to do instead | Ask it to write `notes.txt`, press Tab on the question, type `call it todo.txt` and press Enter | The same request, then **Deny and say why**, type the same and press Enter |
@@ -69,23 +70,19 @@ These sections of the setup file count in both: `providers` and `default_provide
 
 The app follows edits to its own setup file while it runs, and **Settings** says what counts at once, what waits and what was not taken. It does not follow the command's file.
 
-## In the command, and only a screen away here
-
-The engine's library has what this needs.
-
-| What | How to see it in the command | What the app lacks |
-| --- | --- | --- |
-| A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
-
 ## Waiting for the library
 
-The library keeps the records of turns, and the app still needs two things of it: to remove the records of a chat that is deleted, and to keep a chat's records under the name the app gave it. Running a turn again and keeping it as a test case need its record. The library makes the test case. Running a turn again is in code that belongs to the command, and the app does not copy it.
+The library keeps the records of turns, and the app still needs one thing of it: to keep a chat's records under the name the app gave it. Running a turn again and keeping it as a test case need its record. The library does both once there is one.
 
 | What | How to see it in the command |
 | --- | --- |
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
 | A record of each turn | On by default. `/receipt` says where the last one is |
+
+## In the app first
+
+- **Naming a file with `@`.** Type `@` and a few letters of a file's name, and pick it from the list. The library does the looking, and the command does not use it yet.
 
 ## Different on purpose
 

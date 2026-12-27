@@ -1,0 +1,196 @@
+//! A message that names files of the project, through the real engine, the
+//! real actors and the real store, with no window. The model is a script.
+
+use std::time::Duration;
+
+use acton_ai::mention::{Coverage, MatchKind};
+use acton_ai::messages::Content;
+use acton_ai_desktop::account::Remembered;
+use acton_ai_desktop::bridge::Bridge;
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry, noted};
+use acton_ai_desktop::engine::{self, Carried, Opened};
+use acton_ai_desktop::library::{self, Place};
+use acton_ai_desktop::mention;
+use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
+use acton_ai_testkit::{MockServer, Round};
+use serde_json::Value;
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+type Outcome = Fallible<()>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The first bytes of a PNG picture, which is all that is looked at.
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";
+
+const ASKED: &str = "Is @plan.png like @fake.png?";
+
+/// Waits until the chat looks the way `seen` says.
+async fn shown(bridge: &mut Bridge, seen: impl Fn(&ChatView) -> bool) -> Fallible<ChatView> {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = bridge.feed.latest();
+            if seen(&view) {
+                return Ok(view);
+            }
+            if !bridge.feed.changed().await {
+                return Err("the chat stopped first".into());
+            }
+        }
+    })
+    .await?
+}
+
+/// For each message of the person's in a request: its text, and how many
+/// pictures it has.
+fn questions(request: &Value) -> Vec<(String, usize)> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "user")
+        .map(|message| match &message["content"] {
+            Value::Array(parts) => {
+                let texts = parts.iter().filter_map(|part| part["text"].as_str());
+                let pictures = parts.iter().filter(|part| part["type"] == "image_url");
+                (texts.collect(), pictures.count())
+            }
+            content => (content.as_str().unwrap_or_default().to_owned(), 0),
+        })
+        .collect()
+}
+
+fn ended(rows: usize) -> impl Fn(&ChatView) -> bool {
+    move |view| view.live.is_none() && view.settled.len() == rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Outcome {
+    let model = MockServer::start(vec![
+        Round::server_error(),
+        Round::text("It is a plan."),
+        Round::text("You are welcome."),
+    ])
+    .await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("plan.png"), PICTURE)?;
+    std::fs::write(folder.path().join("fake.png"), "only text")?;
+    let file = home.path().join("config.toml");
+    let text = format!(
+        "default_provider = \"local\"\n\n{}\n[sandbox]\nenabled = false\n",
+        model.provider_toml("local", "model-a"),
+    );
+    std::fs::write(&file, text)?;
+    let named = |problem: Problem| format!("{problem:?}");
+    let setup = setup::read(&[Candidate {
+        origin: Origin::Own,
+        file,
+    }])
+    .map_err(named)?;
+
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+    let carried = Carried {
+        saved: Some(chat.clone()),
+        ..Carried::default()
+    };
+    let Opened {
+        engine, mut bridge, ..
+    } = engine::open_signed(
+        Some(setup),
+        &Remembered::default(),
+        None,
+        Ok(folder.path().to_owned()),
+        Some(carried),
+    )
+    .await
+    .map_err(named)?;
+
+    // What is typed behind an `@` finds the files the model's tools reach.
+    let mut mentions = engine.mentions().ok_or("the model has files")?;
+    mentions.intents.send(mention::Intent::Find {
+        typed: "plan".into(),
+    });
+    let found = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(found) = mentions.feed.latest()
+                && found.coverage == Coverage::Whole
+            {
+                return Some(found);
+            }
+            if !mentions.feed.changed().await {
+                return None;
+            }
+        }
+    })
+    .await?
+    .ok_or("the files went away")?;
+    let [plan] = &found.matches[..] else {
+        return Err(format!("one file fits: {found:?}").into());
+    };
+    assert_eq!(plan.insert, "@plan.png");
+    assert_eq!(plan.kind, MatchKind::Picture);
+
+    // The first try fails. What went and what did not is said all the same.
+    bridge.intents.send(Intent::Submit {
+        text: ASKED.to_owned(),
+    });
+    let view = shown(&mut bridge, ended(2)).await?;
+    assert!(matches!(view.settled[1].ending, Ending::Failed(_)));
+    let attached = view.settled[0].attached.clone();
+    assert_eq!(attached.pictures, 1);
+    assert_eq!(attached.left_out.len(), 1);
+    assert_eq!(attached.left_out[0].shown, "fake.png");
+
+    // Another try sends what the first one sent, though the file is gone.
+    std::fs::remove_file(folder.path().join("plan.png"))?;
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+    bridge.intents.send(Intent::Retry);
+    let view = shown(&mut bridge, ended(3)).await?;
+    assert_eq!(&*view.settled[2].text, "It is a plan.");
+    assert_eq!(view.settled[0].attached, attached);
+
+    bridge.intents.send(Intent::Submit {
+        text: "Thanks".to_owned(),
+    });
+    let view = shown(&mut bridge, ended(5)).await?;
+    assert_eq!(view.settled[3].attached, mention::Attached::default());
+    let requests = model.requests();
+    let asked = [(ASKED.to_owned(), 1)];
+    assert_eq!(questions(&requests[0]), asked);
+    assert_eq!(questions(&requests[1]), asked);
+    let [asked] = asked;
+    assert_eq!(questions(&requests[2]), [asked, ("Thanks".to_owned(), 0)]);
+
+    // The saved chat has the picture, and says so when it is opened again.
+    let listing = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = chats.latest();
+            if view.chats.first().is_some_and(|chat| chat.messages == 4) {
+                return Some(view);
+            }
+            if !chats.changed().await {
+                return None;
+            }
+        }
+    })
+    .await?
+    .ok_or("the library went away")?;
+    let conversation = listing.chats[0].conversation.clone();
+    let said = library.shelf.said(&conversation).await?;
+    assert_eq!(said[0].content.images().count(), 1);
+    assert_ne!(said[0].content, Content::from(ASKED));
+    let notes = library.shelf.noted(&conversation).await?;
+    let again = noted::drawn(&said, &notes);
+    assert_eq!(&*again[0].text, ASKED);
+    assert_eq!(again[0].attached.pictures, 1);
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}

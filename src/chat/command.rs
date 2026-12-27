@@ -71,7 +71,7 @@ pub(super) async fn noted(
     let note = secrets
         .taken_out_of(note)
         .unwrap_or_else(|| note.to_owned());
-    let before = Before::found(&conversation.history(), &note, false);
+    let before = Before::found(&conversation.history(), note.as_str(), false);
     conversation.note(note).await;
     // The conversation takes the note in its own time. This is behind it
     // in its line.

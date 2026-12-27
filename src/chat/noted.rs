@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row};
 use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
+use crate::mention::Attached;
 
 /// What stands under the start of an answer when the rest of it was not
 /// kept and no message holds it.
@@ -40,8 +41,11 @@ pub(super) fn restored_rows(message: &Message) -> Vec<Row> {
         return Vec::new();
     };
     let question = note::is_question(message)
-        .then(|| said(Role::User, &read.words))
-        .flatten();
+        .then(|| Row {
+            attached: Attached::with(&message.content),
+            ..Row::complete(Role::User, &read.words)
+        })
+        .filter(|row| !row.text.trim().is_empty() || row.attached.pictures > 0);
     read.notes
         .iter()
         .filter_map(|noted| match noted {

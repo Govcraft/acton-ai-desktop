@@ -39,11 +39,12 @@ use super::noted::restored_rows;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
 use super::tools::{Answer, ApprovalId};
-use super::turn::{self, Asked, Ended, Ends, LookedAt, TurnFinished, TurnToken};
+use super::turn::{self, Asked, Ended, Ends, LookedAt, TurnFinished, TurnToken, WentAlong};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Counted, Prices, TokenCaps};
 use crate::memory::{InQuestion, Remembering};
+use crate::mention::Files;
 use crate::own_command::Line;
 use crate::trust::{self, Changes};
 
@@ -242,6 +243,9 @@ pub struct Start {
     pub guided: Option<Guided>,
     /// The project's memory. `None` for a chat that has none.
     pub memory: Option<Remembering>,
+    /// What reads the pictures a question names. `None` where the model
+    /// has no files.
+    pub pictures: Option<Files>,
     /// The engine's shell, which runs the person's own commands in the
     /// chat's folder. `None` where there is no way to run one.
     pub shell: Option<ActorHandle>,
@@ -386,6 +390,8 @@ pub struct Session {
     guided: Option<Guided>,
     /// The project's memory, for the task of each turn.
     memory: Option<Remembering>,
+    /// What reads the pictures a question names, for the task of each turn.
+    pictures: Option<Files>,
     /// The engine's shell.
     shell: Option<ActorHandle>,
     /// How many tokens each provider's model has room for in messages.
@@ -422,6 +428,7 @@ impl Default for Session {
             proposals: None,
             guided: None,
             memory: None,
+            pictures: None,
             shell: None,
             rooms: Arc::default(),
             command: None,
@@ -510,6 +517,7 @@ pub fn configure(
     session.model.proposals.clone_from(&start.proposals);
     session.model.guided.clone_from(&start.guided);
     session.model.memory.clone_from(&start.memory);
+    session.model.pictures.clone_from(&start.pictures);
     session.model.shell.clone_from(&start.shell);
     session.model.rooms = Arc::clone(&start.rooms);
 
@@ -794,6 +802,10 @@ pub fn configure(
             let LookedAt { answer, checked } = ctx.message().clone();
             note(actor, Event::Remembered { answer, checked });
         })
+        .mutate_on_sync::<WentAlong>(|actor, ctx| {
+            let WentAlong { answer, attached } = ctx.message().clone();
+            note(actor, Event::Attached { answer, attached });
+        })
         .mutate_on_sync::<Tick>(|actor, _| {
             let at = now(actor);
             note(actor, Event::Ticked { at });
@@ -1069,6 +1081,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 by,
                 shown: actor.model.feed.subscribe(),
                 memory: actor.model.memory.clone(),
+                pictures: actor.model.pictures.clone(),
                 recording: actor.model.recording.clone(),
                 keys: actor.model.keys.clone(),
             };

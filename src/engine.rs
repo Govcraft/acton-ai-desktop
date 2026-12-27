@@ -42,6 +42,7 @@ use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
+use crate::mention;
 use crate::models::{self, Capped, PlanCap, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
@@ -256,6 +257,22 @@ async fn facts_of(
         .ok()
 }
 
+/// Starts what finds the project's files for an `@`, and reads the pictures
+/// a message names. `None` where the model works in no folder: it could
+/// read none of them.
+async fn files_of(
+    runtime: &ActorRuntime,
+    workspace: &SupervisorHandle,
+    ai: &ActonAI,
+    folder: Option<&Path>,
+) -> Option<(mention::Files, mention::Bridge)> {
+    folder?;
+    mention::start(runtime, workspace, ai.project_files())
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "no file can be named with an @"))
+        .ok()
+}
+
 /// The root of the app's own actors. It starts each conversation's session
 /// and starts it again if it ever ends by accident.
 #[acton_actor]
@@ -307,6 +324,9 @@ pub struct Engine {
     memory: Result<Remembering, memory::Off>,
     /// The way to the project's facts, for the person to go through.
     facts: Option<FactsBridge>,
+    /// The way to the project's files, for the person to name one in a
+    /// message.
+    mentions: Option<mention::Bridge>,
     /// What the person's setup has the model told with every message.
     own_instructions: Option<Arc<str>>,
     /// The saved chat this engine writes to, held open for as long as the
@@ -904,6 +924,10 @@ impl Engine {
         )
         .await;
 
+        let (pictures, mentions) = files_of(&runtime, &workspace, &ai, folder.as_deref())
+            .await
+            .unzip();
+
         // The files that steer the model, which every question asks for.
         let steering = steer(
             &mut runtime,
@@ -1002,6 +1026,7 @@ impl Engine {
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
             guided: steering.guided,
             memory: remembering.cloned(),
+            pictures,
             shell: Some(shell),
             rooms: Arc::new(rooms),
         };
@@ -1141,6 +1166,7 @@ impl Engine {
                 skills,
                 memory,
                 facts,
+                mentions,
                 own_instructions,
                 saved,
                 spent,
@@ -1249,6 +1275,13 @@ impl Engine {
         self.facts.clone()
     }
 
+    /// The way to the project's files, for the person to name one in a
+    /// message with `@`. `None` where the model can read none.
+    #[must_use]
+    pub fn mentions(&self) -> Option<mention::Bridge> {
+        self.mentions.clone()
+    }
+
     /// The engine's configuration keeper: the actor that holds what the
     /// engine runs on and makes every change to it.
     #[must_use]
@@ -1334,6 +1367,9 @@ impl Engine {
         self.files_answered.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();
+        }
+        if let Some(mentions) = &self.mentions {
+            mentions.intents.close();
         }
         // The app's own actors stop while the engine still answers. The
         // session hangs up its turn and waits for the task that ran it,

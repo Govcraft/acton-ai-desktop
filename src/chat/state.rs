@@ -30,6 +30,7 @@ use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, s
 use crate::account::Effort;
 use crate::caps::TokenCaps;
 use crate::memory::{Beside, Checked, InQuestion};
+use crate::mention::Attached;
 use crate::own_command::{Line, Output, Ran};
 use crate::trust::{Changes, Refusal};
 
@@ -64,6 +65,7 @@ impl Row {
             receipt: None,
             ran: None,
             memory: Beside::default(),
+            attached: Attached::default(),
         }
     }
 
@@ -80,6 +82,7 @@ impl Row {
             receipt: None,
             ran: None,
             memory: Beside::default(),
+            attached: Attached::default(),
         }
     }
 
@@ -192,6 +195,8 @@ pub struct Row {
     pub ran: Option<Arc<Ran>>,
     /// What there is to say about the project's memory, for an answer.
     pub memory: Beside,
+    /// The pictures that went with a question, and the ones that did not.
+    pub attached: Attached,
 }
 
 /// What a running turn is doing right now.
@@ -590,6 +595,13 @@ pub enum Event {
         /// What came of it.
         checked: Checked,
     },
+    /// The question of the turn is on its way with these pictures.
+    Attached {
+        /// The row the answer will fill.
+        answer: EntryId,
+        /// What went along and what did not.
+        attached: Attached,
+    },
     /// The engine will not run a call until someone says it may.
     Asked {
         /// The name this question goes by from now on.
@@ -977,6 +989,7 @@ impl Arrived {
                 }),
                 ran: None,
                 memory: Beside { checked, unchanged },
+                attached: Attached::default(),
             },
             Outcome::Stopped => Row {
                 id: answer,
@@ -988,6 +1001,7 @@ impl Arrived {
                 receipt: None,
                 ran: None,
                 memory: beside(checked),
+                attached: Attached::default(),
             },
             Outcome::Failed { reason, reached: _ } => Row {
                 id: answer,
@@ -999,6 +1013,7 @@ impl Arrived {
                 receipt: None,
                 ran: None,
                 memory: beside(checked),
+                attached: Attached::default(),
             },
         }
     }
@@ -1342,6 +1357,12 @@ impl ChatState {
                 }
                 Vec::new()
             }
+            Event::Attached { answer, attached } => {
+                if self.live.as_ref().is_some_and(|live| live.answer == answer) {
+                    self.attach(attached);
+                }
+                Vec::new()
+            }
             Event::Asked {
                 approval,
                 call,
@@ -1545,6 +1566,21 @@ impl ChatState {
             ..Row::complete(Role::User, text)
         });
         self.begin(answer, text.to_owned(), false, at)
+    }
+
+    /// Says at the last question what went with it.
+    fn attach(&mut self, attached: Attached) {
+        let asked = self
+            .settled
+            .iter()
+            .rposition(|row| row.role == Role::User)
+            .filter(|at| self.settled[*at].attached != attached);
+        let Some(asked) = asked else {
+            return;
+        };
+        let mut rows = self.settled.to_vec();
+        rows[asked].attached = attached;
+        self.settled = rows.into();
     }
 
     /// Another try at the last question.
@@ -3055,6 +3091,34 @@ mod tests {
             finish(&mut state, &second, answered("Done."));
             assert_eq!(state.rows()[3].memory, Beside::default());
         }
+    }
+
+    #[test]
+    fn what_went_with_a_question_stands_at_that_question() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (first, _) = submit(&mut state, "Look at @a.png", at);
+        let one = Attached {
+            pictures: 1,
+            ..Attached::default()
+        };
+        let attach = |state: &mut ChatState, answer: &EntryId, attached: &Attached| {
+            state.apply(Event::Attached {
+                answer: answer.clone(),
+                attached: attached.clone(),
+            });
+        };
+        attach(&mut state, &first, &one);
+        assert_eq!(state.rows()[0].attached, one);
+        finish(&mut state, &first, answered("A cat."));
+
+        // The next question has its own, and a late word changes nothing.
+        let (second, _) = submit(&mut state, "Thanks", at);
+        attach(&mut state, &first, &Attached::unread());
+        assert_eq!(state.rows()[2].attached, Attached::default());
+        attach(&mut state, &second, &Attached::unread());
+        assert_eq!(state.rows()[0].attached, one);
+        assert_eq!(state.rows()[2].attached, Attached::unread());
     }
 
     #[test]

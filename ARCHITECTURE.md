@@ -45,6 +45,8 @@ flowchart TD
         IN["instructions, the engine's InstructionFiles<br/>owns which files are in force"]
         FA["facts<br/>owns FactsState"]
         CA["caller<br/>owns what was last seen"]
+        PF["project-files, the engine's ProjectFiles<br/>owns what is known of the folder"]
+        FF["files-found<br/>holds nothing"]
         R["token relay<br/>one per turn"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
@@ -68,6 +70,12 @@ flowchart TD
     WS -- supervises --> IN
     WS -- supervises --> FA
     WS -- supervises --> CA
+    WS -- supervises --> PF
+    WS -- supervises --> FF
+    W -- "mention Intent (queue)" --> PF
+    PF -- "FilesFound" --> FF
+    FF -- "FilesFound (latest value)" --> W
+    S -. "the turn's task asks PrepareMessage, with a deadline" .-> PF
     S -- "ChatView (latest value)" --> CA
     IN -- "InstructionsView (latest value)" --> CA
     W -- "whether the person is there (latest value)" --> CA
@@ -113,6 +121,7 @@ flowchart TD
 - **instructions** owns which `AGENTS.md` files are in force. It is the engine's actor (`acton_ai::instructions::InstructionFiles`), which `workspace` supervises here. See "A project's AGENTS.md" below.
 - **facts** owns what a person sees when they go through what is remembered. It runs where the chat has a project. See "What is remembered about a project" below.
 - **caller** tells the engine's attention actor what happens in the chat, and the window what the person is to be told. See "Calling the person back" below.
+- **project-files** finds the files an `@` may mean and reads the pictures a message names. It is the engine's actor (`acton_ai::mention::ProjectFiles`), and **files-found** passes what it finds on to the window. See "Files and pictures in a message" below.
 - **token relay** lives for one turn. The engine's `StreamToken` does not say which turn it belongs to, so each turn has its own relay that marks every piece with the turn's id. A piece still on its way when a turn is stopped arrives at a relay that has gone, and never at the next turn.
 - The **engine's** actors (kernel, provider and the rest) are `acton-ai`'s own. The session shares their runtime and their broker.
 
@@ -315,6 +324,17 @@ Two actors of the engine's do the work (`acton_ai::memory`). `FactStore` owns th
 - *The desk uses the chat's store, or opens one of its own at the first look.* A chat with memory turned off can still show the facts, and a chat nobody looks in opens nothing. A store it opened stops with it.
 - *A person's correction names the revision they saw.* The store refuses it when the fact has moved on, and the desk shows the fact as it is now. A change that was sent is seen through when the engine stops, since the person asked for it.
 - `tests/project_memory.rs` has all of it with the real engine, on facts of its own.
+
+### Files and pictures in a message
+
+The engine's `ProjectFiles` does the work (`acton_ai::mention`). It looks through the folder beside its mailbox, says what fits the letters behind an `@`, and reads the pictures a text names. It reaches what the model's file tools reach and no more. A chat whose model has no tools has no such actor. `mention` starts it under `workspace` and gives a window two ends outside the actors: a queue of `Intent`s and a feed of the engine's `FilesFound`.
+
+- *When a list is open is a pure state machine*, `mention::Picker`. It takes the text and the cursor and says what to ask for, goes through the list, and says what a pick changes in the text. It knows nothing of keys or of how a list is drawn. An answer to letters that have changed since is passed over.
+- *Pictures are read when the turn starts*, by the turn's task (`PrepareMessage`), and not when a file is picked. So a message that waited in line sends the picture as it is then. When the reading fails or takes too long, the text goes alone and the person is told.
+- *What went along is data.* `Attached` has how many pictures went and which stayed behind and why, `Event::Attached` puts it on the question's row, and `ui::mentions` has the words.
+- *Another try sends the same message.* The question that stands in the history is taken as it is, with its pictures, and no file is read again. The engine compares whole messages to see that it is the same question.
+- *A saved chat holds the pictures*, since they are part of the message. Which ones were left out is not saved, so a chat that is opened again says only how many went.
+- `tests/files_and_pictures.rs` follows a picture through the real engine: found, sent, sent again after a failure, saved and opened again.
 
 ## Calling the person back
 

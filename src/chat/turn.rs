@@ -23,7 +23,7 @@ use acton_ai::audit::ContextSource;
 use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::instructions::{InForce, InForceNow, LookNow};
 use acton_ai::memory::{CompactionRecord, MemoryNews, claims_a_change_it_did_not_make};
-use acton_ai::messages::{Message, Usage};
+use acton_ai::messages::{Content, Message, MessageRole, Usage};
 use acton_ai::record::ContextFigures;
 use acton_ai::secrets::Secrets;
 use acton_ai::session::note::{AnsweredBy, Bill, Cost};
@@ -41,6 +41,7 @@ use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Books, Counted};
 use crate::library::{Noted, OpenChat, TurnRecord};
 use crate::memory::{Checked, Remembering};
+use crate::mention::{Attached, Files};
 
 /// How long the session and the broker each get to answer the task that
 /// saves a turn. Neither waits for anything, so this is only ever used up
@@ -73,6 +74,16 @@ pub struct LookedAt {
     pub answer: EntryId,
     /// What came of it.
     pub checked: Checked,
+}
+
+/// The question went out with more than its text, or with less than the
+/// person may think.
+#[acton_message]
+pub struct WentAlong {
+    /// The answer row of the question.
+    pub answer: EntryId,
+    /// What went, and what did not.
+    pub attached: Attached,
 }
 
 /// What would the turn that fills `answer` leave on screen, ending in
@@ -214,7 +225,7 @@ impl Before {
     /// then takes the message for the one that is there, and otherwise
     /// adds it like any other.
     #[must_use]
-    pub fn found(history: &[Message], question: &str, again: bool) -> Self {
+    pub fn found(history: &[Message], question: impl Into<Content>, again: bool) -> Self {
         let saved = Saved::all_of(history);
         let question = Message::user(question);
         let again = (again && saved.awaits_answer(history, &question)).then_some(question);
@@ -377,6 +388,8 @@ pub struct Asked {
     pub shown: watch::Receiver<ChatView>,
     /// The project's memory, for a chat that has it.
     pub memory: Option<Remembering>,
+    /// What reads the pictures the question names.
+    pub pictures: Option<Files>,
     /// What writes down the requests the turn makes.
     pub recording: Option<Recording>,
     /// The keys and tokens to keep out of what is told and saved.
@@ -471,6 +484,37 @@ async fn tell_news(
     }
 }
 
+/// The question at the end of `history` that says `words` and has no answer
+/// yet, as it was sent. Another try sends the same, with the pictures as
+/// they were then: only so does the engine know it for the same question.
+fn standing(history: &[Message], words: &str) -> Option<Content> {
+    let last = history
+        .iter()
+        .rfind(|message| message.role == MessageRole::User && message.text() == words)?;
+    Saved::all_of(history)
+        .awaits_answer(history, last)
+        .then(|| last.content.clone())
+}
+
+/// The question as it is sent: what it says, with the pictures it names.
+async fn prepared(asked: &Asked, conversation: &Conversation, session: &ActorHandle) -> Content {
+    let words = asked.question.as_str();
+    if asked.again
+        && let Some(standing) = standing(&conversation.history(), words)
+    {
+        return standing;
+    }
+    // Only an `@` can name one.
+    let Some(files) = asked.pictures.as_ref().filter(|_| words.contains('@')) else {
+        return words.into();
+    };
+    let (content, attached) = files.prepare(words).await;
+    // Said also when it is nothing: an earlier try may have said something.
+    let answer = asked.answer.clone();
+    session.send(WentAlong { answer, attached }).await;
+    content
+}
+
 /// Runs one turn, hands what it left to the saved chats if the session is
 /// saved, and reports its outcome to the session.
 ///
@@ -493,9 +537,12 @@ pub async fn run(
     books: Option<Books>,
     guided: Option<Guided>,
 ) {
+    // Reading the pictures takes a moment at most, and stopping does not
+    // cut it short: the question would stand in the history without them,
+    // and another try would send it so.
+    let question = prepared(&asked, &conversation, &session).await;
     let Asked {
         answer,
-        question,
         again,
         stop,
         by,
@@ -503,6 +550,7 @@ pub async fn run(
         memory,
         recording,
         keys,
+        ..
     } = asked;
     let mut stop = std::pin::pin!(stop);
     let mut stopped = false;
@@ -536,7 +584,7 @@ pub async fn run(
         }
     });
     let relay = start_relay(&mut runtime, &session, &answer).await;
-    let before = Before::found(&conversation.history(), &question, again);
+    let before = Before::found(&conversation.history(), question.clone(), again);
     let options = TurnOptions::new()
         .stream_to(&relay)
         .context_sources(sources);
@@ -792,6 +840,31 @@ mod tests {
         assert!(!answered.again);
     }
 
+    fn picture() -> Content {
+        let image = acton_ai::messages::Image::from_bytes("image/png", b"dots");
+        Content::from("What is this?").image(image)
+    }
+
+    #[test]
+    fn another_try_sends_the_question_that_stands_with_its_pictures() {
+        let mut history = vec![Message::user("one"), Message::assistant("1")];
+        assert_eq!(standing(&history, "one"), None);
+        history.push(Message::user(picture()));
+        assert_eq!(standing(&history, "What is this?"), Some(picture()));
+        assert_eq!(standing(&history, "one"), None);
+
+        // It is the same question to the engine only with them.
+        assert!(Before::found(&history, picture(), true).again.is_some());
+        let without = Before::found(&history, "What is this?", true);
+        assert!(without.again.is_none());
+
+        // What the try before read with its tools does not answer it.
+        history.extend(read_a_file());
+        assert_eq!(standing(&history, "What is this?"), Some(picture()));
+        history.push(Message::assistant("A cat."));
+        assert_eq!(standing(&history, "What is this?"), None);
+    }
+
     fn read_a_file() -> [Message; 2] {
         let call = acton_ai::messages::ToolCall {
             id: "call_01h455vb4pex5vsknk084sn02q".to_owned(),
@@ -845,7 +918,7 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let before = Before::found(&history, &said, again);
+            let before = Before::found(&history, said.as_str(), again);
             if !again {
                 history.push(Message::user(&said));
             }
