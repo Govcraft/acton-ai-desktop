@@ -1,12 +1,16 @@
 //! The files of the project beside the message box, and the pictures under
 //! a question.
 //!
-//! What fits and what is chosen is decided in [`crate::mention`]. Here is
+//! When the list is open, what fits and what a pick does are the engine's
+//! to say ([`acton_ai::mention`]). Here is what the message box tells it,
 //! how it looks and what the window says about it.
 
 use std::ops::Range;
 
-use acton_ai::mention::{Coverage, FileMatch, FilesFound, LeftOut, MatchKind, WhyLeftOut};
+use acton_ai::mention::{
+    Coverage, FileMatch, FilesFound, LeftOut, Looking, MatchKind, Pick, Picker, WhyLeftOut,
+};
+use acton_ai::shell::command_in;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -15,8 +19,8 @@ use gpui_kit::{
 };
 
 use super::format;
-use super::window::ChatWindow;
-use crate::mention::Attached;
+use super::window::{ChatWindow, Way};
+use crate::mention::{Attached, Intents};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -26,11 +30,116 @@ const SAID_MAX: usize = 200;
 /// The keys that work while the list is open.
 const KEYS: &str = "Up and Down choose · Enter or Tab picks · Esc closes";
 
+/// The engine's list of files for one message box.
+///
+/// The box only says that something in it changed. Whether the person typed
+/// it is told from the text that was there before.
+#[derive(Debug)]
+pub(super) struct Files {
+    intents: Intents,
+    picker: Picker,
+    /// The text as the picker knows it.
+    heard: SharedString,
+    /// The next change of the text is what was pasted.
+    pasting: bool,
+    /// Whether the key that waits for the files sends the message when none
+    /// of them fits.
+    sends: bool,
+}
+
+impl Files {
+    pub(super) fn new(intents: Intents) -> Self {
+        Self {
+            intents,
+            picker: Picker::default(),
+            heard: SharedString::default(),
+            pasting: false,
+            sends: false,
+        }
+    }
+
+    /// The text or the cursor of the box may have changed. Whether the list
+    /// did.
+    pub(super) fn follow(&mut self, text: &SharedString, cursor: usize) -> bool {
+        let changed = *text != self.heard;
+        let typed = changed && !std::mem::take(&mut self.pasting);
+        self.heard = text.clone();
+        self.tell(typed, cursor)
+    }
+
+    /// A text was put in the box whole, such as an earlier message. It
+    /// opens no list.
+    pub(super) fn put_there(&mut self, text: &SharedString, cursor: usize) {
+        self.heard = text.clone();
+        self.tell(false, cursor);
+    }
+
+    /// What comes next is pasted, and opens no list either.
+    pub(super) const fn pasting(&mut self) {
+        self.pasting = true;
+    }
+
+    fn tell(&mut self, typed: bool, cursor: usize) -> bool {
+        let text = self.heard.as_str();
+        // A command names its files in the shell's way.
+        let looking = if command_in(text.trim()).is_some() {
+            self.picker.moved("", 0)
+        } else if typed {
+            self.picker.typed(text, cursor)
+        } else {
+            self.picker.moved(text, cursor)
+        };
+        let news = looking != Looking::AsBefore;
+        self.intents.send(looking);
+        news
+    }
+
+    /// The files that fit are here. Gives what became of a pick that
+    /// waited for them, and whether its key would send the message.
+    pub(super) fn found(&mut self, found: FilesFound) -> Option<(Pick, bool)> {
+        let pick = self.picker.found(&self.heard, found)?;
+        Some((pick, self.sends))
+    }
+
+    /// The list, while it is open.
+    pub(super) fn list(&self) -> Option<&Picker> {
+        self.picker.is_open().then_some(&self.picker)
+    }
+
+    /// Chooses the next file that `way`. Whether there is one.
+    pub(super) fn step(&mut self, way: Way) -> bool {
+        if self.picker.matches().is_empty() {
+            return false;
+        }
+        match way {
+            Way::Up => self.picker.previous(),
+            Way::Down => self.picker.next(),
+        }
+        true
+    }
+
+    /// Picks the file at `place` of the list, or the chosen one. `sends` is
+    /// whether the key for it sends the message where there is none.
+    pub(super) fn pick(&mut self, place: Option<usize>, sends: bool) -> Pick {
+        if let Some(place) = place {
+            self.picker.choose(place);
+        }
+        self.sends = sends;
+        self.picker.pick(&self.heard)
+    }
+
+    /// The person closed the list. Whether it was open.
+    pub(super) fn close(&mut self) -> bool {
+        let open = self.picker.is_open();
+        self.intents.send(self.picker.close());
+        open
+    }
+}
+
 /// What stands under the list: how much of the project it knows, or else
 /// the keys.
-fn foot(found: &FilesFound) -> String {
-    let none = found.matches.is_empty();
-    match found.coverage {
+fn foot(none: bool, coverage: Coverage) -> String {
+    match coverage {
         Coverage::Walking => "Still looking through the project.".to_owned(),
         Coverage::StoppedAt { entries } => format!(
             "Only the first {} files and folders of this project are looked at.",
@@ -102,7 +211,7 @@ fn file(
         .when(chosen, |row| row.bg(palette.wash(palette.ink)))
         .hover(|row| row.bg(palette.wash(palette.ink)))
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.pick_file(Some(place), window, cx);
+            this.pick_file(Some(place), false, window, cx);
         }))
         .child(
             div().min_w_0().truncate().typeset(Type::META).child(
@@ -120,17 +229,13 @@ fn file(
 
 /// The list, right above the message box and over what is there. The box
 /// is where it is placed from.
-pub(super) fn list(
-    found: &FilesFound,
-    chosen: usize,
-    palette: Palette,
-    cx: &Context<ChatWindow>,
-) -> AnyElement {
-    let files = found
-        .matches
+pub(super) fn list(picker: &Picker, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
+    let matches = picker.matches();
+    let chosen = picker.chosen();
+    let files = matches
         .iter()
         .enumerate()
-        .map(|(place, each)| file(each, place, place == chosen, palette, cx));
+        .map(|(place, each)| file(each, place, Some(place) == chosen, palette, cx));
     let rows = v_flex()
         .id("files")
         .role(Role::ListBox)
@@ -150,13 +255,13 @@ pub(super) fn list(
             .bg(palette.surf)
             .border_1()
             .border_color(palette.bar)
-            .children((!found.matches.is_empty()).then_some(rows))
+            .children((!matches.is_empty()).then_some(rows))
             .child(
                 div()
                     .px(space::S3)
                     .typeset(Type::SMALL)
                     .text_color(palette.mute)
-                    .child(foot(found)),
+                    .child(foot(matches.is_empty(), picker.coverage())),
             ),
     )
     .into_any_element()
@@ -236,11 +341,87 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_foot_says_when_nothing_fits_and_else_the_keys() {
         let mut project = Project::with(&[("notes.txt", b"hello")]).await;
-        assert_eq!(foot(&project.found("notes").await), KEYS);
-        assert_eq!(
-            foot(&project.found("zebra").await),
-            "No file of this project fits that."
-        );
+        let mut says = async |typed| {
+            let found = project.found(typed).await;
+            foot(found.matches.is_empty(), found.coverage)
+        };
+        assert_eq!(says("notes").await, KEYS);
+        assert_eq!(says("zebra").await, "No file of this project fits that.");
+        project.close().await;
+    }
+
+    /// A box with `text` in it and the cursor behind it.
+    fn typed(files: &mut Files, text: &'static str) {
+        files.follow(&SharedString::from(text), text.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_opens_for_what_is_typed_and_not_for_what_is_put_there() {
+        let project = Project::with(&[("notes.txt", b"hello")]).await;
+        let mut files = Files::new(project.bridge.intents.clone());
+        let text = SharedString::from("See @no");
+
+        // An earlier message comes back, and the box says that it changed.
+        files.put_there(&text, text.len());
+        assert!(!files.follow(&text, text.len()));
+        assert!(files.list().is_none());
+        // Going on with it opens the list.
+        typed(&mut files, "See @not");
+        assert!(files.list().is_some());
+        assert!(files.close());
+        assert!(!files.close());
+
+        typed(&mut files, "");
+        files.pasting();
+        typed(&mut files, "See @no");
+        assert!(files.list().is_none());
+        // Only the paste itself is one.
+        typed(&mut files, "See @not");
+        assert!(files.list().is_some());
+
+        // The person's own command is the shell's.
+        typed(&mut files, "!cat @not");
+        assert!(files.list().is_none());
+        project.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_was_faster_than_the_files_does_what_it_would_have_done() {
+        let mut project = Project::with(&[("notes.txt", b"hello")]).await;
+        let mut files = Files::new(project.bridge.intents.clone());
+
+        typed(&mut files, "See @not");
+        assert_eq!(files.pick(None, true), Pick::Waits);
+        let Some((Pick::Put(put), _)) = files.found(project.found("not").await) else {
+            panic!("the file that fits is picked");
+        };
+        assert_eq!(put.applied_to("See @not"), "See @notes.txt ");
+
+        // Nothing fits, so Enter sends the message and Tab does nothing.
+        for sends in [true, false] {
+            typed(&mut files, "Ask");
+            typed(&mut files, "Ask @zebra");
+            assert_eq!(files.pick(None, sends), Pick::Waits);
+            let found = project.found("zebra").await;
+            assert_eq!(files.found(found), Some((Pick::Nothing, sends)));
+        }
+        project.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_click_picks_the_file_it_is_on() {
+        let mut project = Project::with(&[("a.txt", b""), ("ab.txt", b"")]).await;
+        let mut files = Files::new(project.bridge.intents.clone());
+        typed(&mut files, "@a");
+        assert!(!files.step(Way::Down), "there is no file yet");
+        assert_eq!(files.found(project.found("a").await), None);
+        let second = files.list().expect("the list is open").matches()[1]
+            .insert
+            .clone();
+        let Pick::Put(put) = files.pick(Some(1), false) else {
+            panic!("there is a second file");
+        };
+        assert_eq!(put.text, format!("{second} "));
         project.close().await;
     }
 

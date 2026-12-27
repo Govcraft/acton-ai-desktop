@@ -8,22 +8,21 @@ use std::time::Instant;
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::InstructionsView;
-use acton_ai::mention::FilesFound;
+use acton_ai::mention::{FilesFound, Pick, Put};
 use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
-    PathPromptOptions, SharedString, StyleRefinement, Subscription, Task, WeakEntity, Window,
-    actions, div, px,
+    PathPromptOptions, SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -55,7 +54,7 @@ use crate::library::{
 };
 use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
-use crate::mention::{self, Picker};
+use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
@@ -214,7 +213,7 @@ struct Waiting {
 
 /// A way through the message box and the earlier messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Way {
+pub(super) enum Way {
     Up,
     Down,
 }
@@ -265,9 +264,9 @@ pub struct ChatWindow {
     memory: MemoryView,
     /// Where the person goes through what is remembered.
     facts: Option<Entity<FactsPanel>>,
-    /// Where the window says what is typed behind an `@`, and the list of
-    /// files for it. `None` where the model has no files.
-    mentions: Option<(mention::Intents, Picker)>,
+    /// The list of files for what is typed behind an `@`. `None` where the
+    /// model has no files.
+    picks: Option<mentions::Files>,
     /// The person's own instructions, as the model has them.
     own_instructions: Option<Arc<str>>,
     /// The file the window asks about, and since when. A question that has
@@ -577,19 +576,25 @@ impl ChatWindow {
         // Which mention the cursor is in changes with the text and with the
         // cursor alone.
         let composer_moves = cx.observe(&composer, |this, _, cx| this.follow_the_cursor(cx));
-        let (mentions, finding) = mentions.map_or((None, None), |mentions| {
-            let mention::Bridge { intents, mut feed } = mentions;
-            let finding = cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                while feed.changed().await {
-                    let found = feed.latest();
-                    let shown = this.update(cx, |this, cx| this.show_files(found, cx));
-                    if shown.is_err() {
-                        break;
+        let (picks, finding) = mentions
+            .map(|mentions| {
+                let mention::Bridge { intents, mut feed } = mentions;
+                let finding = cx.spawn_in(window, async move |this, cx| {
+                    while feed.changed().await {
+                        let Some(found) = feed.latest() else {
+                            continue;
+                        };
+                        let shown = this.update_in(cx, |this, window, cx| {
+                            this.show_files(found, window, cx);
+                        });
+                        if shown.is_err() {
+                            break;
+                        }
                     }
-                }
-            });
-            (Some((intents, Picker::default())), Some(finding))
-        });
+                });
+                (mentions::Files::new(intents), finding)
+            })
+            .unzip();
         // The chat came from another engine, and its messages with it.
         if view.queue.is_paused() {
             intents.send(Intent::GoOn);
@@ -640,7 +645,7 @@ impl ChatWindow {
             calls: calls_now,
             memory,
             facts,
-            mentions,
+            picks,
             own_instructions,
             file_asked: None,
             reasons: HashMap::new(),
@@ -1757,10 +1762,8 @@ impl ChatWindow {
             composer.set_selections(vec![(end..end, false)], cx);
         });
         let composer = self.composer.read(cx);
-        if let Some((intents, picker)) = &mut self.mentions
-            && let Some(intent) = picker.rest(&composer.value(), composer.cursor())
-        {
-            intents.send(intent);
+        if let Some(files) = &mut self.picks {
+            files.put_there(&composer.value(), composer.cursor());
         }
         cx.notify();
     }
@@ -1769,76 +1772,62 @@ impl ChatWindow {
     /// of files opens, follows what is typed, or closes.
     fn follow_the_cursor(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.read(cx);
-        if let Some((intents, picker)) = &mut self.mentions
-            && let Some(intent) = picker.moved(&composer.value(), composer.cursor())
+        if let Some(files) = &mut self.picks
+            && files.follow(&composer.value(), composer.cursor())
         {
-            intents.send(intent);
             cx.notify();
         }
     }
 
-    /// Shows the files that were found.
-    fn show_files(&mut self, found: Option<FilesFound>, cx: &mut Context<Self>) {
-        if let Some((_, picker)) = &mut self.mentions
-            && let Some(found) = found
-        {
-            picker.found(found);
-            cx.notify();
+    /// Shows the files that were found, and does what a key asked for that
+    /// was faster than they were.
+    fn show_files(&mut self, found: FilesFound, window: &mut Window, cx: &mut Context<Self>) {
+        match self.picks.as_mut().and_then(|files| files.found(found)) {
+            Some((Pick::Put(put), _)) => self.put_file(put, window, cx),
+            Some((Pick::Nothing, true)) => self.submit(window, cx),
+            _ => {}
         }
-    }
-
-    /// The list of files that is open and has one to pick.
-    fn picking(&mut self) -> Option<&mut Picker> {
-        self.mentions
-            .as_mut()
-            .map(|(_, picker)| picker)
-            .filter(|picker| picker.offers())
+        cx.notify();
     }
 
     /// Enter or Tab was pressed in the message box, before the box has seen
-    /// it. While files are listed it picks one. Enter behind a file that is
-    /// written out already sends the message as it always does.
+    /// it. While files are listed it picks one. Behind a file that is
+    /// written out already, and where none fits, it does what it always
+    /// does: Enter `sends` the message.
     fn pick_by_key(&mut self, sends: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).value();
-        let Some(picker) = self.picking() else {
-            return;
-        };
-        if sends && picker.is_written(&text) {
-            return;
+        if self.pick_file(None, sends, window, cx) {
+            cx.stop_propagation();
         }
-        cx.stop_propagation();
-        self.pick_file(None, window, cx);
     }
 
     /// Puts the file at `place` of the list in the message, or the chosen
-    /// one.
+    /// one. `sends` is whether the key for it sends the message where there
+    /// is none. Whether a file is picked, now or as soon as it is found.
     pub(super) fn pick_file(
         &mut self,
         place: Option<usize>,
+        sends: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let text = self.composer.read(cx).value();
-        let Some(pick) = self.picking().and_then(|picker| picker.pick(&text, place)) else {
-            return;
-        };
-        self.composer.update(cx, |composer, cx| {
-            composer.set_selections(vec![(pick.range, false)], cx);
-            composer.replace(pick.insert, window, cx);
-            composer.focus(window, cx);
-        });
+    ) -> bool {
+        let pick = self.picks.as_mut().map(|files| files.pick(place, sends));
+        match pick {
+            Some(Pick::Put(put)) => {
+                self.put_file(put, window, cx);
+                true
+            }
+            Some(Pick::Waits) => true,
+            _ => false,
+        }
     }
 
-    /// Closes the list of files. Whether one was open.
-    fn leave_files(&mut self) -> bool {
-        let Some((intents, picker)) = &mut self.mentions else {
-            return false;
-        };
-        let shown = picker.list().is_some();
-        if let Some(intent) = picker.leave() {
-            intents.send(intent);
-        }
-        shown
+    fn put_file(&self, put: Put, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selections(vec![(put.range, false)], cx);
+            composer.replace(put.text, window, cx);
+            composer.set_selections(vec![(put.cursor..put.cursor, false)], cx);
+            composer.focus(window, cx);
+        });
     }
 
     /// What is typed and not sent.
@@ -1867,11 +1856,7 @@ impl ChatWindow {
             cx.stop_propagation();
             return;
         }
-        if let Some(picker) = self.picking() {
-            picker.step(match way {
-                Way::Up => mention::Way::Up,
-                Way::Down => mention::Way::Down,
-            });
+        if self.picks.as_mut().is_some_and(|files| files.step(way)) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2113,7 +2098,7 @@ impl ChatWindow {
             self.back_to_the_chat(window, cx);
         } else if let Some(approval) = self.writing_no(window, cx) {
             self.leave_no(&approval, window, cx);
-        } else if self.leave_files() {
+        } else if self.picks.as_mut().is_some_and(mentions::Files::close) {
             cx.notify();
         } else if self.is_working() {
             self.stop_answer();
@@ -2527,11 +2512,11 @@ impl ChatWindow {
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         });
-        let files = self.mentions.as_ref().and_then(|(_, picker)| {
-            picker
-                .list()
-                .map(|found| mentions::list(found, picker.chosen(), palette, cx))
-        });
+        let files = self
+            .picks
+            .as_ref()
+            .and_then(mentions::Files::list)
+            .map(|picker| mentions::list(picker, palette, cx));
         v_flex()
             .flex_none()
             .px(space::S7)
@@ -2550,6 +2535,14 @@ impl ChatWindow {
                     }))
                     .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                         this.pick_by_key(false, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                        let text = cx.read_from_clipboard().and_then(|pasted| pasted.text());
+                        if let Some(files) = &mut this.picks
+                            && text.is_some_and(|text| !text.is_empty())
+                        {
+                            files.pasting();
+                        }
                     }))
                     .capture_action(
                         cx.listener(|this, _: &MoveUp, window, cx| this.step(Way::Up, window, cx)),
@@ -2611,7 +2604,7 @@ impl ChatWindow {
             self.turns
                 .last()
                 .and_then(turns::Turn::status)
-                .unwrap_or_else(|| turns::idle_hint(self.mentions.is_some()).to_owned())
+                .unwrap_or_else(|| turns::idle_hint(self.picks.is_some()).to_owned())
         };
         // What is happening now takes a line of its own where both do not
         // fit on one. A model's name that is too long even then is cut short,

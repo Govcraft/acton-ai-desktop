@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use acton_ai::mention::{Coverage, MatchKind};
+use acton_ai::mention::{Coverage, Looking, MatchKind};
 use acton_ai::messages::Content;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
@@ -112,9 +112,7 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
 
     // What is typed behind an `@` finds the files the model's tools reach.
     let mut mentions = engine.mentions().ok_or("the model has files")?;
-    mentions.intents.send(mention::Intent::Find {
-        typed: "plan".into(),
-    });
+    mentions.intents.send(Looking::For("plan".to_owned()));
     let found = tokio::time::timeout(PATIENCE, async {
         loop {
             if let Some(found) = mentions.feed.latest()

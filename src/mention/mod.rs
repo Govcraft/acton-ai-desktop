@@ -7,10 +7,10 @@
 //! ([`ProjectFiles`]). What is here connects that actor to a front end and
 //! to the turns:
 //!
-//! - A front end says with an [`Intent`] what is typed behind an `@`, and
-//!   reads the files that fit from a [`Feed`]. [`Picker`] knows, without
-//!   drawing anything, when a list of them is open, which one is chosen and
-//!   what a pick puts in the text.
+//! - A front end keeps the engine's [`Picker`](acton_ai::mention::Picker), which knows when a list of
+//!   files is open, which one is chosen and what a pick puts in the text.
+//!   It passes on what the picker is [`Looking`] for, and gives it the files
+//!   that fit from a [`Feed`].
 //! - A turn asks [`Files`] for the message as it is sent, with the pictures
 //!   the text names. [`Attached`] says what went along and what did not.
 //!
@@ -18,14 +18,12 @@
 //! nothing besides its text. The pictures are read when it goes out.
 
 mod attached;
-mod picker;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::mention::{
-    FilesFound, FindFiles, MessagePrepared, PrepareMessage, ProjectFiles, ProjectFilesConfig,
-    StopFinding,
+    FilesFound, FindFiles, Looking, MessagePrepared, PrepareMessage, ProjectFiles,
+    ProjectFilesConfig, StopFinding,
 };
 use acton_ai::messages::Content;
 use acton_reactive::prelude::*;
@@ -34,7 +32,6 @@ use runtime::mpsc;
 use runtime::sync::watch;
 
 pub use attached::Attached;
-pub use picker::{Pick, Picker, Way};
 
 /// How many files a list has at most. More of them are found by typing on.
 pub const LISTED: usize = 8;
@@ -43,33 +40,23 @@ pub const LISTED: usize = 8;
 /// without them.
 const READ_WAIT: Duration = Duration::from_secs(10);
 
-/// What a front end says about the mention that is being typed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Intent {
-    /// The files that fit what was `typed` after the `@` are wanted.
-    Find {
-        /// What was typed.
-        typed: Arc<str>,
-    },
-    /// No list is open any more.
-    Stop,
-}
-
 /// What travels to the actor.
 #[derive(Debug)]
 enum Inbound {
-    Intent(Intent),
+    Looking(Looking),
     Closed,
 }
 
-/// Where a front end says what is typed. Saying it never waits.
+/// Where a front end says what its picker looks for. Saying it never waits.
 #[derive(Clone, Debug)]
 pub struct Intents(mpsc::UnboundedSender<Inbound>);
 
 impl Intents {
-    /// Says it.
-    pub fn send(&self, intent: Intent) {
-        self.deliver(Inbound::Intent(intent));
+    /// Says it, where there is something new to say.
+    pub fn send(&self, looking: Looking) {
+        if looking != Looking::AsBefore {
+            self.deliver(Inbound::Looking(looking));
+        }
     }
 
     /// Nothing more will be said.
@@ -104,7 +91,7 @@ impl Feed {
 /// A front end's ends of the project's files.
 #[derive(Clone, Debug)]
 pub struct Bridge {
-    /// Where it says what is typed.
+    /// Where it says what it looks for.
     pub intents: Intents,
     /// Where it reads what fits.
     pub feed: Feed,
@@ -221,20 +208,18 @@ pub async fn start(
 /// Carries what is typed from the queue to the actor, until the queue is
 /// closed. It follows the actor across a restart.
 async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, files: SupervisedChild) {
-    while let Some(Inbound::Intent(intent)) = inlet.recv().await {
+    while let Some(Inbound::Looking(looking)) = inlet.recv().await {
         let Some(files) = files.current() else {
             tracing::warn!("no actor is running to find the project's files");
             continue;
         };
-        match intent {
-            Intent::Find { typed } => {
-                let find = FindFiles {
-                    typed: typed.to_string(),
-                    at_most: LISTED,
-                };
-                files.send(find).await;
+        match looking {
+            Looking::For(typed) => {
+                let at_most = LISTED;
+                files.send(FindFiles { typed, at_most }).await;
             }
-            Intent::Stop => files.send(StopFinding).await,
+            Looking::Over => files.send(StopFinding).await,
+            _ => {}
         }
     }
 }
@@ -286,9 +271,7 @@ pub(crate) mod testing {
 
         /// What fits `typed`, once the whole project was looked through.
         pub(crate) async fn found(&mut self, typed: &str) -> FilesFound {
-            self.bridge.intents.send(Intent::Find {
-                typed: Arc::from(typed),
-            });
+            self.bridge.intents.send(Looking::For(typed.to_owned()));
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let found = self.bridge.feed.latest().filter(|found| {

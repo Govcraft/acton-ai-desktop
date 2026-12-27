@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `a31df43`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from the engine this app is built with, acton-ai's main branch at `0263b6c`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -33,6 +33,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Be called back to a chat you looked away from | Ask for something that needs a yes and go to another window. After three seconds you are told. Also when an answer or a command of ten seconds or more is over. The terminal's title shows how the chat stands | The same, with a notification of the system. The window's title and the chat's card show how it stands |
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |
 | Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
+| Name a file of the project | Type `@` and a few letters of its name, and pick it from the list with Enter | The same, or click it |
 | Send a picture with a message | `acton-ai chat -m "What is this?" --image FILE` | Type `What is @` and pick the picture from the list. It has to be in the folder the tools work in. A line under the question says how many pictures are part of it, and which are not |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
@@ -79,10 +80,6 @@ The library keeps the records of turns, and the app still needs one thing of it:
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
 | A record of each turn | On by default. `/receipt` says where the last one is |
-
-## In the app first
-
-- **Naming a file with `@`.** Type `@` and a few letters of a file's name, and pick it from the list. The library does the looking, and the command does not use it yet.
 
 ## Different on purpose
 

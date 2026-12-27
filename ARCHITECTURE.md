@@ -72,7 +72,7 @@ flowchart TD
     WS -- supervises --> CA
     WS -- supervises --> PF
     WS -- supervises --> FF
-    W -- "mention Intent (queue)" --> PF
+    W -- "Looking (queue)" --> PF
     PF -- "FilesFound" --> FF
     FF -- "FilesFound (latest value)" --> W
     S -. "the turn's task asks PrepareMessage, with a deadline" .-> PF
@@ -327,9 +327,9 @@ Two actors of the engine's do the work (`acton_ai::memory`). `FactStore` owns th
 
 ### Files and pictures in a message
 
-The engine's `ProjectFiles` does the work (`acton_ai::mention`). It looks through the folder beside its mailbox, says what fits the letters behind an `@`, and reads the pictures a text names. It reaches what the model's file tools reach and no more. A chat whose model has no tools has no such actor. `mention` starts it under `workspace` and gives a window two ends outside the actors: a queue of `Intent`s and a feed of the engine's `FilesFound`.
+The engine's `ProjectFiles` does the work (`acton_ai::mention`). It looks through the folder beside its mailbox, says what fits the letters behind an `@`, and reads the pictures a text names. It reaches what the model's file tools reach and no more. A chat whose model has no tools has no such actor. `mention` starts it under `workspace` and gives a window two ends outside the actors: a queue of what its list is `Looking` for and a feed of the engine's `FilesFound`.
 
-- *When a list is open is a pure state machine*, `mention::Picker`. It takes the text and the cursor and says what to ask for, goes through the list, and says what a pick changes in the text. It knows nothing of keys or of how a list is drawn. An answer to letters that have changed since is passed over.
+- *When a list is open and what a pick does is the engine's*, `acton_ai::mention::Picker`, a plain value the window keeps. The message box only says that something in it changed, so `ui::mentions::Files` tells what was typed from what was put there or pasted, which opens no list. A pick that is faster than the files waits for them: then the file goes in, or, where none fits, Enter sends the message.
 - *Pictures are read when the turn starts*, by the turn's task (`PrepareMessage`), and not when a file is picked. So a message that waited in line sends the picture as it is then. When the reading fails or takes too long, the text goes alone and the person is told.
 - *What went along is data.* `Attached` has how many pictures went and which stayed behind and why, `Event::Attached` puts it on the question's row, and `ui::mentions` has the words.
 - *Another try sends the same message.* The question that stands in the history is taken as it is, with its pictures, and no file is read again. The engine compares whole messages to see that it is the same question.
