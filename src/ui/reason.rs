@@ -41,15 +41,65 @@ pub struct Written {
 /// The fields that are open, by the question each one answers.
 pub type Reasons = HashMap<ApprovalId, Written>;
 
-/// What the field says before anything is typed.
-pub(super) const PLACEHOLDER: &str = "Why not, or what to do instead";
+/// What a no with words is said to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum About {
+    /// A call of the tool of this name.
+    Call(String),
+    /// The plan the model shows before it changes anything.
+    Plan,
+}
+
+impl About {
+    /// What the field says before anything is typed.
+    pub(super) const fn placeholder(&self) -> &'static str {
+        match self {
+            Self::Call(_) => "Why not, or what to do instead",
+            Self::Plan => "What should be different",
+        }
+    }
+
+    /// The field by its name.
+    fn field(&self) -> String {
+        match self {
+            Self::Call(tool) => format!("What to say with a no to {tool}"),
+            Self::Plan => "What should be different in the plan".to_owned(),
+        }
+    }
+
+    /// What the button that sends the words says, and what it does.
+    fn sends(&self) -> (&'static str, String) {
+        match self {
+            Self::Call(tool) => (
+                "Deny and send",
+                format!("Deny {tool} and send what you wrote"),
+            ),
+            Self::Plan => (
+                "Send",
+                "Send what should be different in the plan".to_owned(),
+            ),
+        }
+    }
+
+    /// What comes of the words.
+    const fn note(&self) -> &'static str {
+        match self {
+            Self::Call(_) => {
+                "Nothing runs. The model reads your words and goes on from them, and may ask \
+                 about the same call again. Enter sends them. Esc goes back."
+            }
+            Self::Plan => {
+                "Nothing is changed. The model reads your words and shows you the plan again. \
+                 Enter sends them. Esc goes back."
+            }
+        }
+    }
+}
 
 /// What stands under the field.
-fn field_note(too_many: usize) -> String {
+fn field_note(about: &About, too_many: usize) -> String {
     if too_many == 0 {
-        "Nothing runs. The model reads your words and goes on from them, and may ask about the \
-         same call again. Enter sends them. Esc goes back."
-            .to_owned()
+        about.note().to_owned()
     } else {
         let count = format::count(u64::try_from(too_many).unwrap_or(u64::MAX));
         let characters = if too_many == 1 {
@@ -64,23 +114,24 @@ fn field_note(too_many: usize) -> String {
 /// The field with its two buttons.
 pub(super) fn field(
     approval: &ApprovalId,
-    tool: &str,
+    about: &About,
     written: &Written,
     window: &WeakEntity<ChatWindow>,
     palette: Palette,
 ) -> Div {
     let send = (window.clone(), approval.clone());
     let back = (window.clone(), approval.clone());
+    let (sends, does) = about.sends();
     v_flex()
         .gap(space::S3)
-        .child(Textarea::new(&written.input).aria_label(format!("What to say with a no to {tool}")))
+        .child(Textarea::new(&written.input).aria_label(about.field()))
         .child(
             h_flex()
                 .gap(space::S3)
                 .child(
                     Button::new(SharedString::from(format!("{approval}-say")))
-                        .label("Deny and send")
-                        .accessibility_label(format!("Deny {tool} and send what you wrote"))
+                        .label(sends)
+                        .accessibility_label(does)
                         .outline()
                         .small()
                         .disabled(written.too_many > 0)
@@ -109,7 +160,7 @@ pub(super) fn field(
                 } else {
                     palette.mute
                 })
-                .child(field_note(written.too_many)),
+                .child(field_note(about, written.too_many)),
         )
 }
 
@@ -143,7 +194,17 @@ mod tests {
         assert!(fits(&most));
         assert!(fits(&format!(" {most} ")), "space around it is not sent");
         assert!(!fits(&format!("{most}é")));
-        assert!(field_note(1).contains("1 character too long"));
-        assert!(field_note(1_200).contains("1,200 characters too long"));
+        let about = About::Plan;
+        assert!(field_note(&about, 1).contains("1 character too long"));
+        assert!(field_note(&about, 1_200).contains("1,200 characters too long"));
+    }
+
+    #[test]
+    fn words_about_a_plan_are_not_spoken_of_as_a_no() {
+        let call = About::Call("bash".to_owned());
+        assert!(call.sends().1.starts_with("Deny bash"));
+        assert!(!About::Plan.sends().1.contains("Deny"));
+        assert_ne!(call.placeholder(), About::Plan.placeholder());
+        assert!(field_note(&About::Plan, 0).starts_with("Nothing is changed"));
     }
 }

@@ -126,6 +126,11 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
              picture goes along with the message.",
         )),
         files.then_some(entry(
+            "/plan",
+            "Has the model show you a plan before it changes anything. You can write the message \
+             behind it. The same again turns it off, and so does the switch under the message box.",
+        )),
+        files.then_some(entry(
             "/name",
             "Starts the skill of that name, with what you write behind it. A list of the names \
              follows what you type.",
@@ -147,6 +152,7 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
 
 /// What the lines and the buttons of a chat with these tools do.
 fn in_the_chat(tools: &Tools, goes_back: GoesBack) -> Vec<Entry> {
+    let files = matches!(tools, Tools::On { .. });
     let asks = matches!(
         tools,
         Tools::On {
@@ -158,6 +164,11 @@ fn in_the_chat(tools: &Tools, goes_back: GoesBack) -> Vec<Entry> {
         Some(entry(
             "A line that names a tool",
             "Click it to see what the model asked for and what came back.",
+        )),
+        files.then_some(entry(
+            "Go ahead",
+            "On a plan, or under an answer that may be one: the model begins. You can have it ask \
+             before each change. /go and /go ask do the same.",
         )),
         asks.then_some(entry(
             "Deny and say why",

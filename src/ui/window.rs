@@ -17,6 +17,7 @@ use acton_ai::session::note::{Dollars, Sent};
 use acton_ai::session::row::Question;
 use acton_ai::session::view::Leaving;
 use acton_ai::shell;
+use acton_ai::tools::present_plan;
 use acton_ai::types::{ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
@@ -45,8 +46,9 @@ use super::more::More;
 use super::named::{self, Taken};
 use super::picker::{self, Shown};
 use super::pictures::Hanging;
+use super::plan;
 use super::queued::{self, Waits, WaitsFor};
-use super::reason::{self, Reason, Written};
+use super::reason::{self, About, Reason, Written};
 use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
@@ -82,6 +84,7 @@ use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
 use crate::opening;
 use crate::pictures::gallery::{Feed, Pictures};
+use crate::plan_first::{self, Guard, Typed as AboutPlan};
 use crate::records::News;
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
@@ -466,6 +469,13 @@ pub struct ChatWindow {
     not_made: Option<Arc<NotChosen>>,
     /// Which of the picks that were not taken the window has told of.
     not_taken: usize,
+    /// See [`ChatView::guard`].
+    guard: Guard,
+    /// How often the window has told that the chat could not be held to a
+    /// plan first.
+    not_held: usize,
+    /// The answer under which the person was told what a typed yes does.
+    told_of_yes: Option<EntryId>,
     /// The message the person wants back, until the session has taken it
     /// out of the queue or has sent it.
     awaited: Option<EntryId>,
@@ -938,6 +948,9 @@ impl ChatWindow {
             picking: view.choosing,
             not_made: view.not_made,
             not_taken: view.not_taken.map_or(0, |last| last.nth),
+            guard: view.guard,
+            not_held: view.not_held,
+            told_of_yes: None,
             awaited: None,
             recall: Recall::default(),
             typed: (typed, before),
@@ -986,6 +999,7 @@ impl ChatWindow {
             _hanging: hanging,
             _activation: activation,
         };
+        this.name_the_commands();
         this.ask_about_the_next_file(cx);
         this.say_that_it_joins(cx);
         this.write(&draft, window, cx);
@@ -2321,6 +2335,106 @@ impl ChatWindow {
         }
     }
 
+    /// Takes over what the chat is held to, and what can be typed about a
+    /// plan now.
+    fn follow_the_guard(&mut self, view: &ChatView) {
+        self.guard = view.guard;
+        if self.not_held != view.not_held {
+            self.not_held = view.not_held;
+            self.missed = Some(plan::NOT_HELD.to_owned());
+        }
+        self.name_the_commands();
+    }
+
+    /// Has the list of names say which commands do something now.
+    fn name_the_commands(&mut self) {
+        let held_to = self.can_plan().then_some(self.guard);
+        let commands = plan_first::commands(held_to, self.may_be_a_plan().is_some());
+        self.skills.beside_commands(commands);
+    }
+
+    /// Whether the model could change anything here, so that a plan first
+    /// means something.
+    const fn can_plan(&self) -> bool {
+        matches!(self.tools, Tools::On { .. })
+    }
+
+    /// The last answer, when it may be a plan the person can agree to.
+    fn may_be_a_plan(&self) -> Option<&EntryId> {
+        let last = self.turns.last().filter(|turn| turn.may_be_a_plan)?;
+        last.answer_id()
+    }
+
+    /// The person pressed the switch for a plan first.
+    pub(super) fn switch_plan_first(&self, cx: &mut Context<Self>) {
+        self.hold_to(plan_first::switched(self.guard));
+        cx.notify();
+    }
+
+    /// Asks for the chat to be held to `guard`. The window shows it once it
+    /// is.
+    fn hold_to(&self, guard: Guard) {
+        self.intents.send(Intent::Guard { guard });
+    }
+
+    /// The person agrees to the plan in the last answer. What is typed in
+    /// the message box stays there.
+    pub(super) fn go_ahead(&mut self, asks: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        self.has_read_about_models();
+        self.intents.send(Intent::GoAhead { asks });
+        // The note about a typed yes has said its thing.
+        self.not_sent = None;
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// Does what was typed about a plan, where no message goes with it.
+    /// What means nothing now stays in the box, with a note.
+    fn do_about_a_plan(
+        &mut self,
+        typed: AboutPlan<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let why_not = match typed {
+            AboutPlan::Turn | AboutPlan::First(_) if !self.can_plan() => Some(plan::NO_TOOLS),
+            AboutPlan::Turn | AboutPlan::First(_) => {
+                self.hold_to(plan_first::turned(self.guard));
+                None
+            }
+            AboutPlan::Unclear => Some(plan::UNCLEAR),
+            AboutPlan::GoAhead { .. } if self.may_be_a_plan().is_none() => Some(plan::NO_PLAN),
+            AboutPlan::GoAhead { asks } => {
+                self.go_ahead(asks, window, cx);
+                None
+            }
+        };
+        self.not_sent = why_not.map(str::to_owned);
+        if why_not.is_none() {
+            self.composer
+                .update(cx, |composer, cx| composer.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether `message` is only a yes under an answer that may be a plan,
+    /// and the person has not been told yet that it agrees to nothing.
+    fn doubts_a_yes(&mut self, message: &str) -> bool {
+        if !present_plan::is_bare_yes(message) || !self.beside.is_empty() {
+            return false;
+        }
+        let answer = self.may_be_a_plan().cloned();
+        if answer.is_none() || answer == self.told_of_yes {
+            return false;
+        }
+        self.told_of_yes = answer;
+        true
+    }
+
     /// Why a model that waited did not take over, with the way to put the
     /// line away.
     fn missed_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -2900,6 +3014,7 @@ impl ChatWindow {
         self.picking = view.choosing;
         self.not_made.clone_from(&view.not_made);
         self.hear_what_was_not_taken(view.not_taken.as_ref());
+        self.follow_the_guard(view);
         self.receive(window, cx);
         self.get_back(&view.returned, window, cx);
         self.drop_reasons(window, cx);
@@ -2949,8 +3064,9 @@ impl ChatWindow {
     }
 
     /// Sends what is typed: a question, or behind a `!` a command of the
-    /// person's own. While something runs it waits its turn. A `!` with no
-    /// command behind it stays where it is. With nothing typed, the next
+    /// person's own, or what they say about a plan. While something runs a
+    /// question or a command waits its turn. A `!` with no command behind it
+    /// stays where it is. With nothing typed, the next
     /// message that is held goes.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.leaving.is_some() {
@@ -2962,12 +3078,26 @@ impl ChatWindow {
             self.send_next(window, cx);
             return;
         }
-        let command = shell::command_in(sent);
+        let about_a_plan = plan_first::typed(sent);
+        let message = match about_a_plan {
+            Some(AboutPlan::First(message)) if self.can_plan() => message,
+            Some(typed) => {
+                self.do_about_a_plan(typed, window, cx);
+                return;
+            }
+            None => sent,
+        };
+        let command = shell::command_in(message);
         if command == Some("") {
             return;
         }
+        if command.is_none() && self.doubts_a_yes(message) {
+            self.not_sent = Some(plan::TYPED_YES.to_owned());
+            cx.notify();
+            return;
+        }
         // The person reads a project's skill before the model does.
-        if command.is_none() && self.skills.asks_first(sent) {
+        if command.is_none() && self.skills.asks_first(message) {
             self.not_sent = None;
             self.open_the_card_in_time(cx);
             return;
@@ -2984,7 +3114,13 @@ impl ChatWindow {
         self.not_sent = None;
         self.has_read_about_models();
         self.from = None;
-        let text = text.to_string();
+        let text = if about_a_plan.is_some() {
+            // The message is held to it, for it is sent behind this.
+            self.hold_to(Guard::PlanFirst);
+            message.to_owned()
+        } else {
+            text.to_string()
+        };
         self.intents.send(if pictures.is_empty() {
             Intent::Submit { text }
         } else {
@@ -3265,7 +3401,8 @@ impl ChatWindow {
         match self.skills.show(view) {
             Some(Then::Send(name)) => {
                 let typed = self.composer.read(cx).value();
-                if self.skills.starts(&typed, &name) {
+                let message = plan_first::message_in(&typed);
+                if self.skills.starts(message, &name) {
                     self.submit(window, cx);
                 }
             }
@@ -3834,6 +3971,7 @@ impl ChatWindow {
     pub(super) fn write_no(
         &mut self,
         approval: ApprovalId,
+        about: &About,
         turn: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3841,7 +3979,7 @@ impl ChatWindow {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder(reason::PLACEHOLDER)
+                .placeholder(about.placeholder())
                 .submit_on_enter(true)
         });
         let answers = approval.clone();
@@ -4366,6 +4504,7 @@ impl ChatWindow {
             whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
             servers: self.tools.servers().into(),
+            guard: self.guard,
             reasons: Rc::new(self.written(cx)),
             sent: self.sent.is_some(),
             checks: self.checks,
@@ -4668,6 +4807,11 @@ impl ChatWindow {
                             .flex_none()
                             .text_color(palette.ok)
                             .child(format::waiting(name))
+                    }))
+                    .children(self.can_plan().then(|| {
+                        div()
+                            .flex_none()
+                            .child(plan::switch(self.guard, palette, cx))
                     }))
                     // The setup file by its name, which is the way to
                     // everything else it sets.

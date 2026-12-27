@@ -28,6 +28,7 @@ use super::format;
 use super::guidance::{length, place};
 use super::window::{ChatWindow, Way};
 use crate::chat::state::OPENS_AFTER;
+use crate::plan_first::Command;
 use crate::skills::{Answers, Became, SkillsView, is_command};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -54,6 +55,8 @@ const HAS_COMMANDS: &str = "It has commands in it that some other apps run while
 /// The skills of one window, and what the person does about them there.
 pub(super) struct Skills {
     view: SkillsView,
+    /// The app's own commands that do something now. They come first.
+    commands: Vec<Command>,
     answers: Answers,
     /// The text of the message box as the list knows it.
     heard: SharedString,
@@ -90,10 +93,22 @@ impl From<OfferedSkill<'_>> for Fit {
     }
 }
 
-/// The skills whose name may stand in the box as `text`.
-fn fits(read: Option<&SkillRegistry>, text: &str) -> Vec<Fit> {
+impl From<&Command> for Fit {
+    fn from(command: &Command) -> Self {
+        Self {
+            call: format!("/{}", command.name),
+            purpose: command.does.to_owned(),
+            whose: "command",
+        }
+    }
+}
+
+/// The commands and the skills whose name may stand in the box as `text`.
+fn fits(commands: &[Command], read: Option<&SkillRegistry>, text: &str) -> Vec<Fit> {
+    let named = commands.iter().map(Fit::from);
+    let named = named.filter(|fit| text.starts_with('/') && fit.call.starts_with(text));
     let offered = read.map_or_else(Vec::new, |read| read.offered(text, is_command));
-    offered.into_iter().map(Fit::from).collect()
+    named.chain(offered.into_iter().map(Fit::from)).collect()
 }
 
 /// The project's skill the window asks about.
@@ -121,6 +136,7 @@ impl Skills {
     pub(super) fn new(view: SkillsView, answers: Answers) -> Self {
         Self {
             view,
+            commands: Vec::new(),
             answers,
             heard: SharedString::default(),
             list: None,
@@ -131,6 +147,14 @@ impl Skills {
 
     pub(super) const fn view(&self) -> &SkillsView {
         &self.view
+    }
+
+    /// The app's own commands are these now.
+    pub(super) fn beside_commands(&mut self, commands: Vec<Command>) {
+        if self.commands != commands {
+            self.commands = commands;
+            self.list_anew();
+        }
     }
 
     /// The text of the box may have changed. Whether the list did. With the
@@ -146,7 +170,7 @@ impl Skills {
         self.heard = text.clone();
         self.lists = true;
         let was_open = self.list.is_some();
-        let fits = fits(self.view.read.as_deref(), text);
+        let fits = fits(&self.commands, self.view.read.as_deref(), text);
         self.list = (!fits.is_empty()).then_some(List { fits, chosen: 0 });
         was_open || self.list.is_some()
     }
@@ -162,7 +186,7 @@ impl Skills {
         if !self.lists {
             return;
         }
-        let fits = fits(self.view.read.as_deref(), &self.heard);
+        let fits = fits(&self.commands, self.view.read.as_deref(), &self.heard);
         let was = self.list.take();
         let chosen = was
             .and_then(|list| list.fits.into_iter().nth(list.chosen))
@@ -338,7 +362,7 @@ impl Skills {
             row(fit, place, place == *chosen, palette, cx)
         });
         let foot = if fits.len() > LISTED {
-            format!("{} skills fit · {KEYS}", fits.len())
+            format!("{} names fit · {KEYS}", fits.len())
         } else {
             KEYS.to_owned()
         };
@@ -359,7 +383,7 @@ impl Skills {
                 v_flex()
                     .id("skills")
                     .role(Role::ListBox)
-                    .aria_label("Skills")
+                    .aria_label("Commands and skills")
                     .children(rows),
             )
             .child(small(foot, palette).px(space::S3));
@@ -752,6 +776,7 @@ pub(super) fn line_before(told: Option<&SkillsTold>, palette: Palette) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan_first::{self, Guard};
     use crate::skills::tests::read;
 
     fn skills(names: &[&str]) -> Skills {
@@ -805,6 +830,24 @@ mod tests {
             skills.pick(Some(1), false).as_deref(),
             Some("/release-notes ")
         );
+    }
+
+    #[test]
+    fn the_apps_own_commands_come_before_the_skills() {
+        let mut skills = skills(&["planning", "plan"]);
+        skills.beside_commands(plan_first::commands(Some(Guard::Nothing), true));
+        assert!(skills.follow(&"/pl".into()));
+        assert_eq!(skills.pick(None, true).as_deref(), Some("/plan "));
+        // A skill of the same name is still there, by its longer one.
+        assert!(skills.follow(&"/plan".into()));
+        assert_eq!(skills.pick(Some(1), false).as_deref(), Some("/skill:plan "));
+        assert!(skills.follow(&"/go".into()));
+        assert_eq!(skills.pick(None, true), None);
+
+        // There is nothing to agree to any more, and the list says so.
+        assert!(skills.follow(&"/g".into()));
+        skills.beside_commands(plan_first::commands(Some(Guard::Nothing), false));
+        assert!(!skills.close());
     }
 
     #[test]

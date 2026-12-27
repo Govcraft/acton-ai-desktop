@@ -139,7 +139,7 @@ output_per_mtok = 15.0
 - A service without a price never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it. **Set a price** on the settings page ends it.
 - Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
 - Where the file names other providers to try when the first cannot answer (`failover`), a receipt counts each request at the prices of the provider that took it. That comes from the record of the turn, so a chat without records shows no dollars there. When one of them has no price, or did not say what it used, the receipt names no figure, because the rest would be less than the answer cost. What agents used for the turn is in the tokens and the cost of its receipt, which names their part: "of that, agents 9,000 in, 400 out". Without a record, or when an agent was cut short, nobody can add it up, and the receipt says that it is without what its agents used.
-- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts. The figure from a record is not saved with the chat yet: with `failover` in the file, it is gone once you close the app.
+- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
 
 The app remembers the model and the effort for its next start.
 
@@ -371,6 +371,19 @@ Your setup can change this in two ways, and the header says so when it does:
 - A `[tool_policy]` section with an `allow` list is your standing yes. The tools it lists run without a question and every other tool is refused. Choosing deny on the Settings page refuses the listed ones as well. The header says "runs the tools your setup lists without asking".
 
 `approval = "auto"` does not switch the question off here: the app may be stricter than your setup, never looser. The setup's own sandbox and tool rules stay in force.
+
+#### A plan first
+
+Press **Plan first** under the message box, or type `/plan`, and the model shows you a plan before it changes anything. The button says "Plan first is on" for as long as that holds, and pressing it again ends it. `/plan` with a message behind it turns it on and sends the message.
+
+Until you agree, the model can look around: it reads files as before. It can write none, save nothing to the project's memory and propose no setting. You are asked about every command it wants to run and every tool of an MCP server. An "Always allow this tool" from before does not count while this is on.
+
+A model shows its plan in one of two ways:
+
+- **As a question.** The plan stands in a card, and the turn waits. "Go ahead" lets the model begin. "Go ahead, but ask before each change" lets it begin and has you asked about each change, without an "Always allow this tool". "No" turns the plan down, and "Say what to change" sends your words to the model, which can then show you another plan.
+- **As its answer.** Many smaller models do this. The app can't tell a plan from any other answer, so both "Go ahead" buttons are under the answer, and you decide. To have something changed, write a message. `/go` and `/go ask` do the same as the two buttons. A "yes" typed as a message lets nothing be changed, and the app says so before it sends one.
+
+"Asks before each change" stays on until you press it. All of this is for the open chat only: a new chat and one you open again start without it. It is there where the model has tools.
 
 #### Web search
 

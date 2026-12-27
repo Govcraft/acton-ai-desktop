@@ -53,6 +53,7 @@ use crate::missing::Missing;
 use crate::models::{self, Running};
 use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
 use crate::pictures;
+use crate::plan_first::Guard;
 use crate::records;
 use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
@@ -475,6 +476,9 @@ pub struct Carried {
     pub queue: Queue,
     /// What the last turn sent the model.
     pub context: Option<Arc<ContextAt>>,
+    /// What the chat is held to beside its approvals. It stays so behind
+    /// another engine.
+    pub guard: Guard,
     /// Which saved chat it is. `None` for a chat that is not saved.
     pub saved: Option<OpenChat>,
     /// The conversation the store had for it when an engine last took it.
@@ -1073,6 +1077,7 @@ impl Engine {
             rows,
             queue,
             context,
+            guard,
             saved,
             conversation: kept_before,
         } = carried.unwrap_or_default();
@@ -1188,6 +1193,7 @@ impl Engine {
             rows: said,
             queue: queue.clone(),
             settings,
+            guard,
             saved_as: kept_before,
         };
         let open = opener.open(0, taken.as_ref(), before).await?;
@@ -1257,6 +1263,9 @@ impl Engine {
             came: None,
             told: false,
             leaving: None,
+            guard,
+            plan_in_answer: false,
+            not_held: 0,
             always: Arc::default(),
             typed_elsewhere: None,
             check: None,
@@ -1582,13 +1591,15 @@ impl Engine {
             )
         };
         let open = self.standing.borrow().open.clone();
+        let view = open.session.view();
         Carried {
             messages: open.conversation.history(),
             added: open.conversation.added_while_it_worked(),
-            said: open.session.view().rows,
+            said: view.rows,
             rows,
             queue,
             context,
+            guard: view.guard,
             saved: self.saved.clone(),
             conversation: open.saved_as,
         }

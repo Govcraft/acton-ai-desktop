@@ -22,6 +22,7 @@ use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, ToolCall, WentW
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
+use crate::plan_first::Guard;
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
 use crate::skills::{self, SkillsView};
@@ -700,13 +701,36 @@ pub fn asked_by(agent: &str, alone: bool) -> String {
     }
 }
 
+/// Why the person is asked about every call of a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EachTime {
+    /// A command could reach the sign-ins.
+    SignIns,
+    /// They wanted a plan first and have not agreed to one.
+    PlanFirst,
+    /// They wanted to be asked before each change.
+    EachChange,
+}
+
+impl EachTime {
+    /// The reason in a chat that is held to `guard`.
+    #[must_use]
+    pub const fn under(guard: Guard) -> Self {
+        match guard {
+            Guard::PlanFirst => Self::PlanFirst,
+            Guard::EachChange => Self::EachChange,
+            _ => Self::SignIns,
+        }
+    }
+}
+
 /// What stands under the answers to a question about a call.
 ///
-/// `readable` says whether all of the call can be shown, `each_time`
-/// whether the person is asked about every call of the tool, and `alone`
-/// that no turn waits for the answer.
+/// `readable` says whether all of the call can be shown, `each_time` why
+/// the person is asked about every call of the tool where they are, and
+/// `alone` that no turn waits for the answer.
 #[must_use]
-pub fn answers_note(readable: bool, each_time: bool, alone: bool) -> String {
+pub fn answers_note(readable: bool, each_time: Option<EachTime>, alone: bool) -> String {
     if !readable {
         return "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
                 the model for something shorter."
@@ -717,10 +741,16 @@ pub fn answers_note(readable: bool, each_time: bool, alone: bool) -> String {
     } else {
         "Nothing runs until you answer. Esc stops the turn."
     };
-    let lasts = if each_time {
-        "Every command is asked about here, because ChatGPT sign-ins are kept inside this folder."
-    } else {
-        "\"Always\" lasts until the app closes."
+    let lasts = match each_time {
+        None => "\"Always\" lasts until the app closes.",
+        Some(EachTime::SignIns) => {
+            "Every command is asked about here, because ChatGPT sign-ins are kept inside this \
+             folder."
+        }
+        Some(EachTime::PlanFirst) => {
+            "You have not agreed to a plan yet. Until you do, you are asked about each of these."
+        }
+        Some(EachTime::EachChange) => "You wanted to be asked before each change.",
     };
     format!("{waits} {lasts}")
 }
@@ -2493,16 +2523,24 @@ mod tests {
 
     #[test]
     fn the_note_under_a_question_says_what_always_means_or_why_it_is_not_there() {
-        assert!(answers_note(true, false, false).contains("\"Always\" lasts until"));
-        let each_time = answers_note(true, true, false);
-        assert!(!each_time.contains("Always"));
-        assert!(each_time.contains("Every command is asked about"));
+        assert!(answers_note(true, None, false).contains("\"Always\" lasts until"));
+        let under = |guard| answers_note(true, Some(EachTime::under(guard)), false);
+        let reasons = [
+            (Guard::Nothing, "Every command is asked about"),
+            (Guard::PlanFirst, "not agreed to a plan yet"),
+            (Guard::EachChange, "before each change"),
+        ];
+        for (guard, reason) in reasons {
+            let note = under(guard);
+            assert!(!note.contains("Always"), "{note}");
+            assert!(note.contains(reason), "{note}");
+        }
         // A call that cannot be read is not allowed, either way.
         assert_eq!(
-            answers_note(false, false, false),
-            answers_note(false, true, true)
+            answers_note(false, None, false),
+            answers_note(false, Some(EachTime::SignIns), true)
         );
-        assert!(answers_note(false, true, false).contains("cannot be allowed"));
+        assert!(answers_note(false, None, false).contains("cannot be allowed"));
     }
 
     #[test]
@@ -3111,8 +3149,8 @@ mod tests {
 
     #[test]
     fn a_question_that_no_turn_waits_for_does_not_speak_of_one() {
-        let of_a_turn = answers_note(true, false, false);
-        let alone = answers_note(true, false, true);
+        let of_a_turn = answers_note(true, None, false);
+        let alone = answers_note(true, None, true);
         assert!(of_a_turn.contains("Esc stops the turn"));
         assert!(!alone.contains("the turn"));
         assert!(alone.contains("The chat goes on"));
