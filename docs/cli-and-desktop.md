@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `75c8d1f`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from the engine this app is built with, acton-ai's main branch at `c68469c`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -48,10 +48,11 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Correct or forget a fact | Ask for it, then answer the question, which shows what the fact says now | The same |
 | Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget**. Tags are shown and can't be set there |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
-| Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a cap, and approval |
+| Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. For now that covers a temperature, a price, a cap, and approval |
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
 | See what an answer took | `/receipt` | The line under each answer |
 | See what the model was sent, and what it no longer had | `/context`, and `/context summary` for the summary it read | **What the model was sent** under the last question. The page has the summary too, when there is one. For a chat you go on with, the command reads the last turn from its record, and the app has the page again after your next question |
+| Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | **Settings**, **price** under **Model**, with a field for each of the two amounts |
 | Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**. The count is in the list of models, on the page, and on each receipt. A message the cap refuses has **Change the cap** under it |
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
 | Start from nothing | `/clear` | **New chat** |
@@ -71,7 +72,6 @@ The engine's library has what this needs.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | **Settings**, **price** under **Model**, with a field for each of the two amounts |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 
 ## Waiting for the library
