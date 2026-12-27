@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use acton_ai::prelude::ListedModel;
 
+use crate::account::Further;
 use crate::roster::Grown;
 
 /// A model of a provider the engine may not have yet.
@@ -17,6 +18,15 @@ pub struct Wanted {
     pub provider: Arc<str>,
     /// The model, as the provider's service calls it.
     pub model: Arc<str>,
+}
+
+impl From<&Further> for Wanted {
+    fn from(further: &Further) -> Self {
+        Self {
+            provider: Arc::from(further.provider.as_str()),
+            model: Arc::from(further.model.as_str()),
+        }
+    }
 }
 
 /// What one provider's service said about its models.

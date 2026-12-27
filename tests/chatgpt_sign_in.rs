@@ -888,8 +888,14 @@ async fn a_chat_on_this_machine_moves_to_a_model_of_the_plan_and_keeps_its_turns
         .ok_or("the plan's model is not listed")?;
     assert_eq!(to.standing, Standing::Ready);
     // The window asks before the chat leaves this machine.
-    assert!(models::leaves_for(&from.offer, &to.offer).is_some());
-    assert_eq!(models::leaves_for(&to.offer, &from.offer), None);
+    assert!(models::is_new_place(
+        Some(&from.offer.place),
+        &to.offer.place
+    ));
+    assert!(!models::is_new_place(
+        Some(&to.offer.place),
+        &from.offer.place
+    ));
 
     let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
     intents.send(Intent::Submit {

@@ -451,10 +451,15 @@ pub struct ChatView {
 
 impl ChatView {
     /// How the last question can be put to the model again. `None` while
-    /// a turn or a command runs, and when nothing was asked yet.
+    /// a turn or a command runs, while the chat waits for another model,
+    /// and when nothing was asked yet.
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
-        if self.live.is_some() || self.running.is_some() || self.is_putting_back() {
+        if self.live.is_some()
+            || self.running.is_some()
+            || self.is_putting_back()
+            || self.queue.is_paused()
+        {
             return None;
         }
         retry_of(&self.settled, self.told).map(|(retry, _)| retry)
@@ -1564,7 +1569,11 @@ impl ChatState {
             }
             Event::Held => {
                 self.queue.resume();
-                self.queue.hold();
+                // With nothing in it there is nothing to hold, and what is
+                // sent next goes.
+                if !self.queue.is_empty() {
+                    self.queue.hold();
+                }
                 Vec::new()
             }
             Event::RetryRequested {
@@ -1996,7 +2005,9 @@ impl ChatState {
     /// wrote is written, whatever the next try does. Only the row that
     /// says no answer is on record makes way.
     fn retried(&mut self, question: EntryId, answer: EntryId, at: Instant) -> Vec<Effect> {
-        if self.is_busy() {
+        // While the chat waits for another model, nothing goes to the one
+        // that answers now.
+        if self.is_busy() || self.queue.is_paused() {
             return Vec::new();
         }
         let Some((retry, asked)) = retry_of(&self.settled, self.returning.has_told()) else {
@@ -2965,6 +2976,43 @@ mod tests {
         let effects = next.apply(Event::Resumed { at });
         assert!(matches!(effects.first(), Some(Effect::StartTurn { text, .. }) if text == "two"));
         assert_eq!(waiting(&next), ["three"]);
+    }
+
+    #[test]
+    fn nothing_is_put_again_to_a_model_that_answers_in_place_of_another() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        let (answer, _) = submit(&mut state, "one", at);
+        finish(&mut state, &answer, failed());
+        assert!(state.view().retry().is_some());
+
+        state.apply(Event::Paused);
+        assert_eq!(state.view().retry(), None);
+        assert_eq!(retry(&mut state, at).1, []);
+        assert!(state.view().live.is_none());
+
+        state.apply(Event::Resumed { at });
+        assert!(state.view().retry().is_some());
+        assert!(!retry(&mut state, at).1.is_empty());
+    }
+
+    #[test]
+    fn a_model_that_is_missing_holds_only_what_was_meant_for_it() {
+        let mut state = ChatState::new();
+        let at = Instant::now();
+        state.apply(Event::Paused);
+        // Nothing was sent meanwhile, so there is nothing to ask about.
+        state.apply(Event::Held);
+        assert!(!state.view().queue.is_held());
+
+        let (answer, _) = submit(&mut state, "one", at);
+        finish(&mut state, &answer, answered("yes"));
+        state.apply(Event::Paused);
+        submit(&mut state, "for the other", at);
+        assert!(state.view().live.is_none());
+        state.apply(Event::Held);
+        assert!(state.view().queue.is_held());
+        assert_eq!(waiting(&state), ["for the other"]);
     }
 
     #[test]

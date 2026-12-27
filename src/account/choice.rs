@@ -29,14 +29,28 @@ pub enum Choice {
     Setup,
     /// One provider of the setup files, by the name it has there.
     Provider {
-        /// The provider's name.
+        /// The engine's name for it. For a further model of a provider that
+        /// is a name of its own.
         name: String,
+        /// Which model of which provider that is, where it is a further
+        /// one. A setup that does not name the model can have it join
+        /// again by this; it cannot be read from the engine's name.
+        further: Option<Further>,
     },
     /// One of the models of the person's ChatGPT plan.
     Plan {
         /// The name a request for it is sent with.
         model: String,
     },
+}
+
+/// A model of a provider besides the one the provider is set up with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Further {
+    /// The provider, by its name in the setup.
+    pub provider: String,
+    /// The model, as the provider's service calls it.
+    pub model: String,
 }
 
 /// How much the model reasons before it answers. `None` leaves it to the
@@ -94,9 +108,17 @@ pub fn file_here() -> Option<PathBuf> {
 pub fn render(remembered: &Remembered) -> String {
     let mut value = match &remembered.choice {
         Choice::Setup => json!({ "answer_with": "setup" }),
-        Choice::Provider { name } => json!({ "answer_with": "provider", "provider": name }),
+        Choice::Provider { name, .. } => json!({ "answer_with": "provider", "provider": name }),
         Choice::Plan { model } => json!({ "answer_with": "plan", "model": model }),
     };
+    if let Choice::Provider {
+        further: Some(Further { provider, model }),
+        ..
+    } = &remembered.choice
+    {
+        value["of"] = json!(provider);
+        value["model"] = json!(model);
+    }
     if let Some(effort) = remembered.effort {
         value["effort"] = json!(effort);
     }
@@ -119,7 +141,12 @@ pub fn parse(text: &str) -> Remembered {
     };
     let choice = match value["answer_with"].as_str() {
         Some("plan") => named("model").map(|model| Choice::Plan { model }),
-        Some("provider") => named("provider").map(|name| Choice::Provider { name }),
+        Some("provider") => named("provider").map(|name| Choice::Provider {
+            name,
+            further: named("of")
+                .zip(named("model"))
+                .map(|(provider, model)| Further { provider, model }),
+        }),
         _ => None,
     };
     Remembered {
@@ -163,12 +190,28 @@ mod tests {
     fn provider(name: &str) -> Choice {
         Choice::Provider {
             name: name.to_owned(),
+            further: None,
+        }
+    }
+
+    fn further(name: &str, provider: &str, model: &str) -> Choice {
+        Choice::Provider {
+            name: name.to_owned(),
+            further: Some(Further {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+            }),
         }
     }
 
     #[test]
     fn a_choice_reads_back_as_it_was_written() {
-        for choice in [Choice::Setup, plan("gpt-stand-in"), provider("local")] {
+        for choice in [
+            Choice::Setup,
+            plan("gpt-stand-in"),
+            provider("local"),
+            further("local/vendor/big:2", "local", "vendor/big:2"),
+        ] {
             for effort in [
                 None,
                 Some(ReasoningEffort::None),
@@ -226,6 +269,15 @@ mod tests {
             r#"{"answer_with":"setup","effort":7}"#,
         ] {
             assert_eq!(parse(text), Remembered::default(), "{text}");
+        }
+        // Half of what a further model is known by is not enough to have
+        // it join again. The name is still the pick.
+        for text in [
+            r#"{"answer_with":"provider","provider":"local/big","of":"local"}"#,
+            r#"{"answer_with":"provider","provider":"local/big","model":"big"}"#,
+            r#"{"answer_with":"provider","provider":"local/big","of":" ","model":"big"}"#,
+        ] {
+            assert_eq!(parse(text), Remembered::from(provider("local/big")));
         }
         // An effort the app does not know costs only the effort.
         assert_eq!(

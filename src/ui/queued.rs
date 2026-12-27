@@ -29,6 +29,8 @@ pub(super) enum WaitsFor<'a> {
     Turn,
     /// This model to take over.
     Model(&'a str),
+    /// The person to say which model answers.
+    Choice,
     /// The person to send the next one.
     Person {
         /// Whether that is because the last answer failed.
@@ -71,6 +73,8 @@ fn note(waits_for: WaitsFor<'_>, count: usize) -> String {
         WaitsFor::Turn => "They go one after another, when this is done.".to_owned(),
         WaitsFor::Model(name) if count == 1 => format!("Goes to {name}, once it has taken over."),
         WaitsFor::Model(name) => format!("They go to {name}, once it has taken over."),
+        WaitsFor::Choice if count == 1 => "Goes once you have said which model answers.".to_owned(),
+        WaitsFor::Choice => "They go once you have said which model answers.".to_owned(),
         WaitsFor::Person { failed: true } => {
             format!(
                 "Not sent, because the last answer failed. Enter in the empty box sends {next}."
@@ -207,6 +211,10 @@ mod tests {
         assert_eq!(
             note(WaitsFor::Model("Gemma"), 2),
             "They go to Gemma, once it has taken over."
+        );
+        assert_eq!(
+            note(WaitsFor::Choice, 1),
+            "Goes once you have said which model answers."
         );
         assert_eq!(
             note(WaitsFor::Person { failed: true }, 1),

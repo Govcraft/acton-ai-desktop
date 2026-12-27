@@ -1604,6 +1604,10 @@ pub struct Opened {
     pub tools: Tools,
     /// What it can answer with, for the picker.
     pub running: Running,
+    /// The model that was picked and that the engine did not start with,
+    /// because the setup does not name it and is not the app's to write.
+    /// It is there once it is asked for again.
+    pub joins_again: Option<catalog::Wanted>,
 }
 
 /// Starts the engine on the scripted model.
@@ -1645,6 +1649,7 @@ pub async fn open_scripted(
         },
         tools,
         running,
+        joins_again: None,
     })
 }
 
@@ -1738,6 +1743,10 @@ pub async fn open_counting(
     let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp)
         .kept_from(&everywhere, trust::lists_tools(&config));
     let answering = setup::answering(&config, &picked.choice);
+    let joins_again = source
+        .as_ref()
+        .and_then(|source| setup::joins_again(source.origin, &config, &picked.choice))
+        .map(catalog::Wanted::from);
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
     let capped_in = file.clone().filter(|_| setup::plan_kept_out(&config));
@@ -1861,6 +1870,7 @@ pub async fn open_counting(
         using: Using { model, via },
         tools,
         running,
+        joins_again,
     })
 }
 
@@ -1923,7 +1933,7 @@ pub enum Source {
         /// Where the engine gets its client for the plan.
         account: Plan,
         /// What the model is given besides the chat.
-        background: Background,
+        background: Box<Background>,
     },
 }
 
@@ -2284,7 +2294,7 @@ fn start(
                 workers: workers.clone(),
             });
         }
-        Source::Files(files) => (files, Remembered::default(), None, Background::default()),
+        Source::Files(files) => (files, Remembered::default(), None, Box::default()),
         Source::Picked {
             files,
             answer_with,
@@ -2314,7 +2324,7 @@ fn start(
     let engine = workers.spawn(async move {
         let carried = first.await;
         let account = account.as_ref();
-        open_counting(setup, &picked, account, folder, carried, spent, background).await
+        open_counting(setup, &picked, account, folder, carried, spent, *background).await
     });
     Opening::Starting(Starting {
         source,

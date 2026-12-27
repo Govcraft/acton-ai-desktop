@@ -26,7 +26,7 @@ use acton_ai::config::{
 use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::record::DEFAULT_RECORDS_LIMIT_MB;
 
-use crate::account::Choice;
+use crate::account::{Choice, Further};
 use crate::models::plan_provider;
 use crate::trust::Changes;
 
@@ -480,13 +480,13 @@ pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String,
 /// The name of the provider that answers: the plan's model or the setup's
 /// provider the person picked, which can be a further model of one, and
 /// otherwise the one the setup makes the default. A provider they picked
-/// that the setup no longer has is no pick. `None` when the setup leaves the default open, which the engine
-/// refuses.
+/// that the setup no longer has is no pick. `None` when the setup leaves
+/// the default open, which the engine refuses.
 #[must_use]
 pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
     match choice {
         Choice::Plan { model } => return Some(plan_provider(model)),
-        Choice::Provider { name } if has_provider(config, name) => {
+        Choice::Provider { name, .. } if has_provider(config, name) => {
             return Some(name.clone());
         }
         Choice::Provider { .. } | Choice::Setup => {}
@@ -498,6 +498,33 @@ pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
             _ => None,
         }
     })
+}
+
+/// The model the engine has to take in once more after it has started: the
+/// one the person picked, where it is a further one of a provider of the
+/// command's setup and that file does not name it.
+///
+/// The app never writes to that file, so nothing else has the model there.
+/// A model that the app's own file does not name was taken out of it, or
+/// was never saved, and is no pick.
+#[must_use]
+pub fn joins_again<'a>(
+    origin: Origin,
+    config: &ActonAIConfig,
+    choice: &'a Choice,
+) -> Option<&'a Further> {
+    match (origin, choice) {
+        (
+            Origin::Shared,
+            Choice::Provider {
+                name,
+                further: Some(further),
+            },
+        ) if !has_provider(config, name) && config.providers.contains_key(&further.provider) => {
+            Some(further)
+        }
+        _ => None,
+    }
 }
 
 /// Whether a cap in the setup keeps the models of the plan's list out.
@@ -1271,6 +1298,7 @@ model = "gpt-from-the-file"
         );
         let pick = |name: &str| Choice::Provider {
             name: name.to_owned(),
+            further: None,
         };
         assert_eq!(
             answering(&config, &pick("local/big/one")).as_deref(),
@@ -1302,6 +1330,7 @@ model = "gpt-from-the-file"
         let config = acton_ai::config::from_str(TWO_PROVIDERS)?;
         let provider = |name: &str| Choice::Provider {
             name: name.to_owned(),
+            further: None,
         };
 
         assert_eq!(
@@ -1313,6 +1342,51 @@ model = "gpt-from-the-file"
             answering(&config, &provider("gone")).as_deref(),
             Some("local")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_further_model_joins_again_only_where_its_file_is_not_the_apps_to_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = acton_ai::config::from_str(&format!(
+            "{TWO_PROVIDERS}\n[providers.local.models.\"in/file\"]\n"
+        ))?;
+        let pick = |provider: &str, model: &str| Choice::Provider {
+            name: format!("{provider}/{model}"),
+            further: Some(Further {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+            }),
+        };
+        let big = pick("local", "vendor/big");
+        let again = |origin, choice: &Choice| joins_again(origin, &config, choice).is_some();
+
+        assert_eq!(
+            joins_again(Origin::Shared, &config, &big),
+            Some(&Further {
+                provider: "local".to_owned(),
+                model: "vendor/big".to_owned(),
+            })
+        );
+        // The engine starts with the setup's own model meanwhile.
+        assert_eq!(answering(&config, &big).as_deref(), Some("local"));
+
+        assert!(!again(Origin::Own, &big));
+        // The file has it, or has nothing of its provider any more.
+        assert!(!again(Origin::Shared, &pick("local", "in/file")));
+        assert!(!again(Origin::Shared, &pick("gone", "big")));
+        for other in [
+            Choice::Setup,
+            Choice::Plan {
+                model: "gpt-picked".to_owned(),
+            },
+            Choice::Provider {
+                name: "local/vendor/big".to_owned(),
+                further: None,
+            },
+        ] {
+            assert!(!again(Origin::Shared, &other));
+        }
         Ok(())
     }
 

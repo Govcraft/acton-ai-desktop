@@ -35,7 +35,7 @@ fn source(account: Option<&AccountBridge>, background: Background) -> Source {
             answer_with: remembered.choice,
             effort: remembered.effort,
             account: account.plan.clone(),
-            background,
+            background: Box::new(background),
         }
     })
 }

@@ -92,7 +92,7 @@ The list shows them after the main model, and **Settings** has a price and a tem
 
 You don't have to write such a table yourself. Each time you open the list, the app asks your providers which models they have, and says how many more there are than the list shows. **Show** beside a provider lists them, with a field to find one by name when there are many. **Use** gets the model ready and hands the chat to it, without a new start. The provider's address and key are used for it, as for the main model.
 
-- When your setup is the app's own file, a model you use is written to it, and is in the list at the next start. On the file of the `acton-ai` command, which the app only reads, the model is in the list until you open another chat or close the app. To keep it, add its table to that file yourself.
+- When your setup is the app's own file, a model you use is written to it, and is in the list at the next start. The app only reads the file of the `acton-ai` command. When that is your setup, the app remembers the last model you used and gets it ready again at each start and in each new chat. The window opens without waiting for it, and what you send meanwhile goes to it once it is there. If it can't be used, the window says why, and the model of your setup answers. If that one runs somewhere this chat has not been sent, you are asked first. To have more than one such model in the list, add their tables to that file yourself.
 - If a provider does not say which models it has, the list says why. A list it gave earlier stays, with its age.
 - If the engine can't use a model, the list says why and the chat stays with the model it has. Under a cap in dollars, for example, a model needs a price first.
 

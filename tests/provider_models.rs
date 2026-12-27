@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai_desktop::account::{Choice, Remembered};
+use acton_ai_desktop::account::{Choice, Further, Remembered};
 use acton_ai_desktop::bridge::{Bridge, Feed};
 use acton_ai_desktop::catalog::{self, Catalog, Keeping, Wanted};
 use acton_ai_desktop::chat::{ChatView, Intent};
@@ -195,6 +195,10 @@ async fn a_model_the_setup_does_not_name_answers_and_is_there_at_the_next_start(
         .open(&Remembered {
             choice: Choice::Provider {
                 name: name.to_string(),
+                further: Some(Further {
+                    provider: "local".to_owned(),
+                    model: "vendor/big:2".to_owned(),
+                }),
             },
             effort: None,
         })
@@ -209,6 +213,64 @@ async fn a_model_the_setup_does_not_name_answers_and_is_there_at_the_next_start(
     });
     answered(&mut turns).await?;
     assert_eq!(lab.server.requests()[1]["model"], "vendor/big:2");
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+/// A model that was picked is there again behind the next engine, although
+/// the `acton-ai` command's file does not name it. The start does not wait
+/// for it, and the file stays as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picked_model_joins_again_where_the_file_is_the_commands() -> Outcome {
+    let lab = Lab::start(Origin::Shared, &["From small."], &["main", "small"]).await?;
+    let before = read(&lab.file())?;
+    let picked = |model: &str| Remembered {
+        choice: Choice::Provider {
+            name: format!("local/{model}"),
+            further: Some(Further {
+                provider: "local".to_owned(),
+                model: model.to_owned(),
+            }),
+        },
+        effort: None,
+    };
+
+    let opened = lab.open(&picked("small")).await?;
+    assert_eq!(opened.using.model, "main");
+    let again = opened.joins_again.ok_or("nothing joins again")?;
+    assert_eq!(again, wanted("small"));
+
+    // What is sent before it is there waits for it.
+    let Bridge {
+        intents: chat,
+        feed: mut turns,
+    } = opened.bridge;
+    chat.send(Intent::Pause);
+    chat.send(Intent::Submit {
+        text: "first".to_owned(),
+    });
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+    intents.send(catalog::Intent::Add {
+        ask: 1,
+        wanted: again,
+    });
+    let view = shown(&mut feed, "the model", |view| view.came.is_some()).await?;
+    let came = view.came.as_ref().ok_or("nothing came")?;
+    let name = &came.outcome.as_ref().map_err(ToString::to_string)?.name;
+    assert_eq!(view.joined[name].1, Keeping::OnlyNow(None));
+    assert!(lab.server.requests().is_empty());
+    chat.send(Intent::AnswerWith {
+        provider: name.to_string(),
+    });
+    chat.send(Intent::GoOn);
+    answered(&mut turns).await?;
+    assert_eq!(lab.server.requests()[0]["model"], "small");
+    opened.engine.shutdown().await?;
+    assert_eq!(read(&lab.file())?, before);
+
+    // With no such pick, nothing is asked for.
+    let opened = lab.open(&Remembered::default()).await?;
+    assert_eq!(opened.joins_again, None);
     opened.engine.shutdown().await?;
     Ok(())
 }

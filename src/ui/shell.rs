@@ -189,6 +189,7 @@ impl Shell {
     fn another_chat(chat: &ChatWindow, cx: &App) -> Brought {
         Brought {
             draft: chat.unsent(cx),
+            at: chat.opens_at(),
             ..Brought::default()
         }
     }
@@ -199,6 +200,7 @@ impl Shell {
             draft: chat.draft(cx),
             typed: chat.sent_here(),
             came: None,
+            at: chat.stands_at(),
         }
     }
 
@@ -333,7 +335,9 @@ impl Shell {
                             this.go_on_with(&chat, reopened, window, cx);
                         }
                     }
-                    Err(why) => chat.update(cx, |chat, cx| chat.not_opened(&why, cx)),
+                    Err(why) => {
+                        chat.update(cx, |chat, cx| chat.not_opened(&why, window, cx));
+                    }
                 }
             });
         })
@@ -443,6 +447,7 @@ impl Shell {
                         bridge,
                         tools,
                         running,
+                        joins_again,
                         ..
                     }) => {
                         // The chat that was between two engines is in
@@ -467,6 +472,7 @@ impl Shell {
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,
+                            joins_again,
                         };
                         let account = this.start.account.clone();
                         let brought = std::mem::take(&mut this.brought);

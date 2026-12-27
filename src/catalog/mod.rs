@@ -8,18 +8,24 @@
 //! - [`state`] is what a window is shown: what each service said, the
 //!   model that is joining, and what came of the last one. It is a pure
 //!   function of what the person did and what the engine answered.
+//! - [`again`] is how a model stands that was picked in an earlier chat
+//!   and that this engine has to take in once more. It is pure as well.
 //! - [`actor`] is the one owner of that state. It asks the engine by
 //!   message, and publishes the view.
 //!
 //! A service is asked when the person opens the list, and at no other
 //! time. A model that joined is written to the app's own setup file once
 //! the person has it answer, and never to the file of the `acton-ai`
-//! command.
+//! command. Where that file is the setup, the app's own record of the last
+//! pick has the model join again in each engine
+//! ([`crate::setup::joins_again`]).
 
 pub mod actor;
+pub mod again;
 pub mod state;
 
 pub use actor::{Feed, Intent, Intents, Start, configure};
+pub use again::{Again, Stands};
 pub use state::{Came, Catalog, Joined, Keeping, Service, Told, Wanted};
 
 /// A window's ends of the catalog.

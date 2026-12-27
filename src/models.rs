@@ -22,7 +22,7 @@ use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
 use acton_ai::session::note::{Dollars, Sent, TokenCap};
 
-use crate::account::{AccountView, Choice, Effort, Models, Phase, PlanModel};
+use crate::account::{AccountView, Choice, Effort, Further, Models, Phase, PlanModel};
 use crate::caps::Caps;
 use crate::scripted;
 use crate::setup::further_models;
@@ -158,6 +158,10 @@ impl Offer {
             },
             Origin::Setup => Choice::Provider {
                 name: self.provider.clone(),
+                further: self.service.clone().map(|provider| Further {
+                    provider,
+                    model: self.model.clone(),
+                }),
             },
             Origin::Script => Choice::Setup,
         }
@@ -673,24 +677,21 @@ fn standing(
     }
 }
 
-/// The place a chat would be sent to that it has not been sent to by the
-/// model that answers now, if `to` takes over from `from`.
+/// Whether a chat that may go to `at` reaches somebody new at `to`.
 ///
 /// The whole chat goes to the model that answers next. A chat that moves
 /// to this machine, or between two models of one place, reaches nobody
 /// new. One that moves from this machine to a service does, and so does
-/// one that moves from one service to another.
+/// one that moves from one service to another. With no `at` it is not
+/// known where the chat may go, and any place but this machine is new.
 #[must_use]
-pub fn leaves_for<'a>(from: &Offer, to: &'a Offer) -> Option<&'a str> {
-    match &to.place {
-        Place::Away(place) if from.place != to.place => Some(place),
-        _ => None,
-    }
+pub fn is_new_place(at: Option<&Place>, to: &Place) -> bool {
+    !to.is_here() && at != Some(to)
 }
 
 /// What the window says for the place of a model it cannot find among
 /// the ones it lists.
-const UNLISTED: &str = "a place the app cannot name";
+pub const UNLISTED: &str = "a place the app cannot name";
 
 /// Where a turn that `offer` answers is sent, as a saved chat keeps it.
 ///
@@ -1368,7 +1369,8 @@ base_url = "http://127.0.0.1:11434"
         assert_eq!(
             local.choice(),
             Choice::Provider {
-                name: "local".to_owned()
+                name: "local".to_owned(),
+                further: None,
             }
         );
 
@@ -1757,16 +1759,30 @@ model = "gpt-stand-in"
             name: Arc::from("GPT stand-in"),
         }])[0];
 
-        assert_eq!(leaves_for(local, claude), Some("api.anthropic.com"));
-        assert_eq!(leaves_for(local, remote), Some("gpu-box.lan"));
-        assert_eq!(leaves_for(local, plan), Some(PLAN_PLACE));
-        assert_eq!(leaves_for(&scripted(), plan), Some(PLAN_PLACE));
-        // From one service to another is somewhere new too.
-        assert_eq!(leaves_for(claude, plan), Some(PLAN_PLACE));
+        let scripted = &scripted();
+        let moves = |from: &Offer, to: &Offer| is_new_place(Some(&from.place), &to.place);
+
+        for (from, to) in [
+            (local, claude),
+            (local, remote),
+            (local, plan),
+            (scripted, plan),
+            // From one service to another is somewhere new too.
+            (claude, plan),
+        ] {
+            assert!(moves(from, to), "{} to {}", from.name, to.name);
+        }
         // Coming home, staying, or another model of the same place is not.
-        assert_eq!(leaves_for(claude, local), None);
-        assert_eq!(leaves_for(local, local), None);
-        assert_eq!(leaves_for(plan, plan), None);
-        assert_eq!(leaves_for(local, &scripted()), None);
+        for (from, to) in [
+            (claude, local),
+            (local, local),
+            (plan, plan),
+            (local, scripted),
+        ] {
+            assert!(!moves(from, to), "{} to {}", from.name, to.name);
+        }
+        // Not knowing where the chat has been is not a yes.
+        assert!(is_new_place(None, &claude.place));
+        assert!(!is_new_place(None, &local.place));
     }
 }

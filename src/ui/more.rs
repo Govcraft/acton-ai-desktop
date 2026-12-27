@@ -103,11 +103,14 @@ impl More {
         self.goes_there = false;
     }
 
-    /// Takes in what the catalog published. Returns the model the chat is
-    /// to go to, by the engine's name for it, when the one the person
-    /// picked is there.
-    pub(super) fn follow(&mut self, catalog: Catalog) -> Option<Arc<str>> {
+    /// Takes in what the catalog published.
+    pub(super) fn follow(&mut self, catalog: Catalog) {
         self.catalog = catalog;
+    }
+
+    /// What became of the model the person picked, once: the engine's name
+    /// for it, which the chat is to go to, or why it is not there.
+    pub(super) fn came(&mut self) -> Option<Result<Arc<str>, Arc<str>>> {
         let came = self.catalog.came.as_ref()?;
         if !self.goes_there || came.ask != self.asked {
             return None;
@@ -117,10 +120,10 @@ impl More {
             // It stands among the engine's own models now, further up.
             self.open = None;
         }
-        came.outcome
-            .as_ref()
-            .ok()
-            .map(|joined| Arc::clone(&joined.name))
+        Some(match &came.outcome {
+            Ok(joined) => Ok(Arc::clone(&joined.name)),
+            Err(why) => Err(Arc::clone(why)),
+        })
     }
 
     /// Whether what the person types goes to the field that finds a model.

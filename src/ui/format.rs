@@ -1371,8 +1371,8 @@ pub fn keeping(keeping: &Keeping) -> Option<String> {
         Keeping::NotYet | Keeping::Writing => None,
         Keeping::Written => Some("The model that answers is saved in the app's setup file.".into()),
         Keeping::OnlyNow(None) => Some(
-            "The model that answers is in the list until you open another chat. Your setup is \
-             the command's file, and the app writes only to its own."
+            "The app gets the model that answers ready again at each start and in each new \
+             chat. Your setup is the command's file, and the app writes only to its own."
                 .into(),
         ),
         Keeping::OnlyNow(Some(why)) => Some(format!(
@@ -1385,6 +1385,33 @@ pub fn keeping(keeping: &Keeping) -> Option<String> {
 /// Why a model the person picked is not there.
 pub fn not_joined(model: &str, why: &str) -> String {
     format!("{model} can't be used. {why}")
+}
+
+/// What the chat says while the model that was picked last is not there yet
+/// in this engine.
+pub fn joins_again(model: &str) -> String {
+    format!("{model} is getting ready. What you send goes to it.")
+}
+
+/// What the chat says when that model is not there and `instead` answers.
+pub fn fell_back(model: &str, why: &str, instead: &str) -> String {
+    format!("{} {instead} answers instead.", not_joined(model, why))
+}
+
+/// What the window asks when that model is not there and the one that
+/// answers instead would be sent a chat that has not been where it runs.
+pub fn fall_back_question(
+    model: &str,
+    why: &str,
+    instead: &str,
+    place: &Place,
+    turns: usize,
+) -> String {
+    format!(
+        "{} {}",
+        not_joined(model, why),
+        leave_question(instead, place, turns)
+    )
 }
 
 /// How large a model is on disk, as model servers say it: in thousands.
@@ -2797,5 +2824,30 @@ mod tests {
         assert!(keeping(&Keeping::Written).is_some_and(|said| said.contains("saved in")));
         let only = keeping(&Keeping::OnlyNow(Some("It has no price.".into())));
         assert!(only.is_some_and(|said| said.ends_with("not saved: It has no price.")));
+        // The command's file is not written, and the model comes back.
+        assert!(
+            keeping(&Keeping::OnlyNow(None)).is_some_and(|said| said.contains("at each start"))
+        );
+    }
+
+    #[test]
+    fn a_model_that_does_not_join_again_leaves_the_reason_and_who_answers() {
+        assert_eq!(
+            fell_back("big", "It has no price.", "main"),
+            "big can't be used. It has no price. main answers instead."
+        );
+        let asks = fall_back_question(
+            "big",
+            "It has no price.",
+            "main",
+            &Place::Away("api.example.com".to_owned()),
+            3,
+        );
+        assert!(
+            asks.starts_with("big can't be used. It has no price. main answers from "),
+            "{asks}"
+        );
+        assert!(asks.contains("api.example.com"), "{asks}");
+        assert!(asks.contains("all 3 of its turns"), "{asks}");
     }
 }

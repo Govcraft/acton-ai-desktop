@@ -122,6 +122,7 @@ fn spoken(request: &Value) -> Vec<String> {
 fn provider(name: &str) -> Choice {
     Choice::Provider {
         name: name.to_owned(),
+        further: None,
     }
 }
 
