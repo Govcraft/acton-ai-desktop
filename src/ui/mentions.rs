@@ -8,7 +8,8 @@
 use std::ops::Range;
 
 use acton_ai::mention::{
-    Coverage, FileMatch, FilesFound, LeftOut, Looking, MatchKind, Pick, Picker, WhyLeftOut,
+    Coverage, FileMatch, FilesFound, LeftOut, Looking, MatchKind, PasteRead, Pick, Picker,
+    ReadPaste, WhyLeftOut,
 };
 use acton_ai::shell::command_in;
 use gpui_kit::component::{h_flex, v_flex};
@@ -18,6 +19,7 @@ use gpui_kit::{
     relative,
 };
 
+use super::drops::Drops;
 use super::format;
 use super::window::{ChatWindow, Way};
 use crate::mention::{Attached, Intents, Unseen};
@@ -30,7 +32,8 @@ const SAID_MAX: usize = 200;
 /// The keys that work while the list is open.
 const KEYS: &str = "Up and Down choose · Enter or Tab picks · Esc closes";
 
-/// The engine's list of files for one message box.
+/// The engine's list of files for one message box, and what it says about
+/// the pictures that were dropped there.
 ///
 /// The box only says that something in it changed. Whether the person typed
 /// it is told from the text that was there before.
@@ -45,6 +48,7 @@ pub(super) struct Files {
     /// Whether the key that waits for the files sends the message when none
     /// of them fits.
     sends: bool,
+    pub(super) drops: Drops,
 }
 
 impl Files {
@@ -55,7 +59,18 @@ impl Files {
             heard: SharedString::default(),
             pasting: false,
             sends: false,
+            drops: Drops::default(),
         }
+    }
+
+    /// Asks what `paste`, which stands at byte `at` of the text, is.
+    pub(super) fn ask_about(
+        &mut self,
+        at: Option<usize>,
+        paste: ReadPaste,
+    ) -> impl Future<Output = Option<PasteRead>> + use<> {
+        self.drops.asked(at, paste.clone());
+        self.intents.read(paste)
     }
 
     /// The text or the cursor of the box may have changed. Whether the list

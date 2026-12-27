@@ -405,7 +405,10 @@ Type `@` in the message box to name a file or a folder of the project. A list op
 - A file is only named. The model reads it with its tools if it needs to.
 - A picture goes along with the message: a JPEG, PNG, GIF or WebP file of up to 20 MiB. A line under the question says how many are part of it, and which are not and why.
 - The picture is sent to whoever runs the model, like the text of your message, and it is kept with the saved chat.
-- The list holds what the model's file tools can reach, so a picture has to be in the folder the header names.
+- The list holds what the model's file tools can reach, which is the folder the header names.
+- A picture from anywhere else goes along if you drop its file on the chat, or paste the file or its path into the message box. The path becomes a name behind an `@`, and a line under the box says that the picture goes along. `Ctrl+Z` puts the path back, which sends only the text. Any other file you drop stays a path in your message.
+- A picture you copied out of another app is no file yet. Save it first.
+- In a command of your own, behind a `!`, a dropped file is its path, in quotes where the shell needs them.
 - Not every model takes pictures. One that takes none answers without them, and a line under the answer says which ones it was not shown. They stay part of the chat, so a model that takes pictures is shown them once you pick it.
 
 #### Your own commands

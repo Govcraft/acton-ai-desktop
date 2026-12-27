@@ -11,6 +11,9 @@
 //!   files is open, which one is chosen and what a pick puts in the text.
 //!   It passes on what the picker is [`Looking`] for, and gives it the files
 //!   that fit from a [`Feed`].
+//! - It asks about a paste that may be the path of a picture
+//!   ([`Intents::read`]). Such a picture may be sent from then on, wherever
+//!   it is, because the person chose it.
 //! - A turn asks [`Files`] for the message as it is sent, with the pictures
 //!   the text names. [`Attached`] says what went along and what did not.
 //!
@@ -22,14 +25,14 @@ mod attached;
 use std::time::Duration;
 
 use acton_ai::mention::{
-    FilesFound, FindFiles, Looking, MessagePrepared, PrepareMessage, ProjectFiles,
-    ProjectFilesConfig, StopFinding,
+    FilesFound, FindFiles, Looking, MessagePrepared, PasteRead, PrepareMessage, ProjectFiles,
+    ProjectFilesConfig, ReadPaste, StopFinding,
 };
 use acton_ai::messages::Content;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::mpsc;
-use runtime::sync::watch;
+use runtime::sync::{oneshot, watch};
 
 pub use attached::{Attached, Unseen};
 
@@ -44,10 +47,12 @@ const READ_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 enum Inbound {
     Looking(Looking),
+    Read(ReadPaste, oneshot::Sender<PasteRead>),
     Closed,
 }
 
-/// Where a front end says what its picker looks for. Saying it never waits.
+/// Where a front end says what its picker looks for and asks about a paste.
+/// Saying either never waits.
 #[derive(Clone, Debug)]
 pub struct Intents(mpsc::UnboundedSender<Inbound>);
 
@@ -57,6 +62,17 @@ impl Intents {
         if looking != Looking::AsBefore {
             self.deliver(Inbound::Looking(looking));
         }
+    }
+
+    /// Asks what `paste` stands for. It is asked at once, and what comes
+    /// back is the answer, or `None` where nobody gives one.
+    ///
+    /// Ask only about what the person pasted or dropped: its pictures may be
+    /// sent from then on.
+    pub fn read(&self, paste: ReadPaste) -> impl Future<Output = Option<PasteRead>> + use<> {
+        let (answer, read) = oneshot::channel();
+        self.deliver(Inbound::Read(paste, answer));
+        read
     }
 
     /// Nothing more will be said.
@@ -195,7 +211,8 @@ pub async fn start(
 
     let (intents, inlet) = mpsc::unbounded_channel();
     // Tracked by the supervisor, so it is part of its shutdown.
-    drop(supervisor.tracker().spawn(carry(inlet, files.clone())));
+    let carrier = carry(inlet, files.clone(), supervisor.clone());
+    drop(supervisor.tracker().spawn(carrier));
     let bridge = Bridge {
         intents: Intents(intents),
         feed,
@@ -203,22 +220,44 @@ pub async fn start(
     Ok((Files(files), bridge))
 }
 
-/// Carries what is typed from the queue to the actor, until the queue is
-/// closed. It follows the actor across a restart.
-async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, files: SupervisedChild) {
-    while let Some(Inbound::Looking(looking)) = inlet.recv().await {
+/// Carries what is typed and pasted from the queue to the actor, until the
+/// queue is closed. It follows the actor across a restart. A paste is waited
+/// for beside the queue, in a task that `supervisor` tracks: its pictures may
+/// be on a slow disk.
+async fn carry(
+    mut inlet: mpsc::UnboundedReceiver<Inbound>,
+    files: SupervisedChild,
+    supervisor: SupervisorHandle,
+) {
+    while let Some(inbound) = inlet.recv().await {
+        if matches!(inbound, Inbound::Closed) {
+            break;
+        }
         let Some(files) = files.current() else {
             tracing::warn!("no actor is running to find the project's files");
             continue;
         };
-        match looking {
-            Looking::For(typed) => {
+        match inbound {
+            Inbound::Looking(Looking::For(typed)) => {
                 let at_most = LISTED;
                 files.send(FindFiles { typed, at_most }).await;
             }
-            Looking::Over => files.send(StopFinding).await,
-            _ => {}
+            Inbound::Looking(Looking::Over) => files.send(StopFinding).await,
+            Inbound::Read(paste, answer) => {
+                drop(supervisor.tracker().spawn(read(files, paste, answer)));
+            }
+            Inbound::Looking(_) | Inbound::Closed => {}
         }
+    }
+}
+
+/// Asks `files` what `paste` stands for. Without an answer it stays the text
+/// it is.
+async fn read(files: ActorHandle, paste: ReadPaste, answer: oneshot::Sender<PasteRead>) {
+    match files.ask_with_timeout(paste, READ_WAIT).await {
+        // Fails only when the window that asked is gone.
+        Ok(read) => drop(answer.send(read)),
+        Err(error) => tracing::warn!(%error, "it is not known whether a paste is a picture"),
     }
 }
 
@@ -226,6 +265,8 @@ async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, files: SupervisedChi
 /// what it reads can be made by nothing else.
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::path::Path;
+
     use super::*;
 
     /// The first bytes of a PNG picture, which is all that is looked at.
@@ -237,7 +278,7 @@ pub(crate) mod testing {
         pub(crate) bridge: Bridge,
         runtime: ActorRuntime,
         /// The folder goes away with this.
-        _folder: tempfile::TempDir,
+        folder: tempfile::TempDir,
     }
 
     impl Project {
@@ -263,8 +304,13 @@ pub(crate) mod testing {
                 files,
                 bridge,
                 runtime,
-                _folder: folder,
+                folder,
             }
+        }
+
+        /// Where its files are.
+        pub(crate) fn folder(&self) -> &Path {
+            self.folder.path()
         }
 
         /// What fits `typed`, once the whole project was looked through.
@@ -326,6 +372,33 @@ mod tests {
         assert_eq!(content, Content::from("See @notes.txt"));
         assert_eq!(attached, Attached::default());
         project.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_from_anywhere_may_be_sent_once_the_person_dropped_it() {
+        let elsewhere = tempfile::tempdir().expect("there is room for a folder");
+        let picture = elsewhere.path().join("my plan.png");
+        std::fs::write(&picture, PICTURE).expect("the picture is written");
+        let path = picture.to_str().expect("the path is text");
+        let project = Project::with(&[]).await;
+        let text = format!("Look at @\"{path}\"");
+        let (_, before) = project.files.prepare(&text).await;
+        assert_eq!(before.pictures, 0);
+        assert_eq!(before.left_out[0].why, WhyLeftOut::OutOfReach);
+
+        let paste = ReadPaste::new(path).expect("it is a path");
+        let read = project.bridge.intents.read(paste).await;
+        let read = read.expect("the paste is read");
+        assert_eq!(read.mentions, [format!("@\"{path}\"")]);
+        let (_, after) = project.files.prepare(&text).await;
+        assert_eq!(after.pictures, 1);
+        assert!(after.left_out.is_empty());
+
+        // Nobody answers any more, and nobody waits for it.
+        let intents = project.bridge.intents.clone();
+        project.close().await;
+        let paste = ReadPaste::new(path).expect("it is a path");
+        assert_eq!(intents.read(paste).await, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

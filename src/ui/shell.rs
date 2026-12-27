@@ -176,8 +176,10 @@ impl Shell {
 
     /// What a window brings along for another chat than the one it has.
     fn another_chat(chat: &ChatWindow, cx: &App) -> Brought {
+        let draft = chat.unsent(cx);
         Brought {
-            draft: chat.unsent(cx),
+            dropped: chat.dropped_in(&draft),
+            draft,
             at: chat.opens_at(),
             ..Brought::default()
         }
@@ -185,8 +187,10 @@ impl Shell {
 
     /// What a window brings along for the chat it has.
     fn the_same_chat(chat: &ChatWindow, cx: &App) -> Brought {
+        let draft = chat.draft(cx);
         Brought {
-            draft: chat.draft(cx),
+            dropped: chat.dropped_in(&draft),
+            draft,
             typed: chat.sent_here(),
             at: chat.stands_at(),
         }

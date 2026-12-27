@@ -10,7 +10,7 @@ use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::config::conversation::NotChosen;
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
-use acton_ai::mention::{FilesFound, Pick, Put};
+use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::prelude::Remedy;
 use acton_ai::session::note::{Dollars, Sent};
 use acton_ai::shell;
@@ -23,15 +23,16 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
-    PathPromptOptions, Pixels, SharedString, StyleRefinement, Subscription, Task, Window, actions,
-    div, px,
+    App, Context, Div, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable as _, KeyBinding, PathPromptOptions, Pixels, PlatformInput, SharedString,
+    StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
 use super::back::{self, GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
+use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
 use super::more::More;
 use super::picker::{self, Shown};
@@ -236,6 +237,8 @@ pub struct Chats {
 pub struct Brought {
     /// What was typed and not sent.
     pub draft: String,
+    /// What the person dropped or pasted of the pictures the draft names.
+    pub dropped: Vec<ReadPaste>,
     /// What the person sent in this chat until then, the oldest first, also
     /// what is not part of the chat any more. Empty for another chat.
     pub typed: Vec<Arc<str>>,
@@ -404,7 +407,8 @@ pub struct ChatWindow {
     /// Why a model that waited did not take over, until the person has
     /// read it or does something else about the model.
     missed: Option<String>,
-    /// Why the message that was put back in the box did not go.
+    /// Why the message that was put back in the box did not go, or what was
+    /// pasted can't.
     not_sent: Option<String>,
     /// How many of the messages the chat gave back are in the box, or were.
     given_back: usize,
@@ -645,7 +649,12 @@ impl ChatWindow {
         let view = feed.latest();
         let first: Rc<[Turn]> = turns::turns(&view).into();
         let (goes_back, going_back) = (goes_back(&view), view.is_putting_back());
-        let Brought { draft, typed, at } = brought;
+        let Brought {
+            draft,
+            dropped,
+            typed,
+            at,
+        } = brought;
         // Without a list from before, the turns say all there is.
         let before = if typed.is_empty() { 0 } else { first.len() };
 
@@ -824,6 +833,9 @@ impl ChatWindow {
         this.ask_about_the_next_file(cx);
         this.say_that_it_joins(cx);
         this.write(&draft, window, cx);
+        for paste in dropped {
+            this.ask_about(None, paste, window, cx);
+        }
         this
     }
 
@@ -2491,6 +2503,140 @@ impl ChatWindow {
         });
     }
 
+    /// Something is about to be pasted into the message box, before the box
+    /// has seen it. Text is put there by the box. Files that were copied are
+    /// what they would be if they were dropped.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        match Pasted::of(&item) {
+            Pasted::Text => {
+                if let Some(files) = &mut self.picks {
+                    files.pasting();
+                }
+                let [(selected, _)] = &self.composer.read(cx).selections()[..] else {
+                    return;
+                };
+                let at = selected.start;
+                cx.defer_in(window, move |this, window, cx| {
+                    this.look_at_paste(at, window, cx);
+                });
+            }
+            Pasted::Files(files) => {
+                cx.stop_propagation();
+                self.drop_files(&files, window, cx);
+            }
+            Pasted::Picture => {
+                if self.picks.is_some() {
+                    cx.stop_propagation();
+                    self.not_sent = Some(drops::NO_FILE.to_owned());
+                    cx.notify();
+                }
+            }
+            Pasted::Nothing => {}
+        }
+    }
+
+    /// Files are dragged over the window. After a key was pressed gpui takes
+    /// nothing to be under the pointer until it moves, and a drag from
+    /// another window doesn't count as that. A message that was just typed
+    /// could then be given no file, so the drag is made to count.
+    fn files_are_over(
+        &mut self,
+        dragged: &DragMoveEvent<ExternalPaths>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.last_input_was_keyboard() {
+            let moved = PlatformInput::MouseMove(dragged.event.clone());
+            window.defer(cx, move |window, cx| {
+                window.dispatch_event(moved, cx);
+            });
+        }
+    }
+
+    /// Puts the paths of `dropped` in the message box, where its cursor is.
+    fn drop_files(&mut self, dropped: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(files) = &mut self.picks {
+            files.pasting();
+        }
+        let at = self.composer.update(cx, |composer, cx| {
+            let text = composer.value();
+            let selected = composer.selections().into_iter().next();
+            let selected = selected.map_or(0..0, |(selected, _)| selected);
+            let before = text.get(..selected.start).unwrap_or_default();
+            let in_command = shell::command_in(text.trim()).is_some();
+            let written = drops::written(dropped, before, in_command);
+            let at = selected.start + written.len() - written.trim_start().len();
+            composer.set_selections(vec![(selected, false)], cx);
+            composer.replace(written, window, cx);
+            composer.focus(window, cx);
+            at
+        });
+        self.look_at_paste(at, window, cx);
+    }
+
+    /// What was pasted or dropped stands in the message box from byte `at` to
+    /// the cursor. Asks the engine about it if it may be pictures. In a
+    /// command a path is a path.
+    fn look_at_paste(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx);
+        let text = composer.value();
+        if shell::command_in(text.trim()).is_some() {
+            return;
+        }
+        let pasted = text.get(at..composer.cursor()).unwrap_or_default();
+        if let Some(paste) = ReadPaste::new(pasted) {
+            self.ask_about(Some(at), paste, window, cx);
+        }
+    }
+
+    /// Asks the engine whether `paste` is of pictures. They may be sent from
+    /// then on, and where the paste stands in the box a mention takes its
+    /// place.
+    fn ask_about(
+        &mut self,
+        at: Option<usize>,
+        paste: ReadPaste,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(files) = &mut self.picks else {
+            return;
+        };
+        let reading = files.ask_about(at, paste.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let read = reading.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let composer = this.composer.read(cx);
+                let (text, cursor) = (composer.value(), composer.cursor());
+                let Some(files) = &mut this.picks else {
+                    return;
+                };
+                let put = match read {
+                    Some(read) => files.drops.read(&read, &text, cursor),
+                    None => {
+                        files.drops.unanswered(&paste);
+                        None
+                    }
+                };
+                if let Some(put) = put {
+                    files.pasting();
+                    this.put_file(put, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What the person dropped or pasted of the pictures `text` names.
+    pub(super) fn dropped_in(&self, text: &str) -> Vec<ReadPaste> {
+        let files = self.picks.as_ref();
+        files.map_or_else(Vec::new, |files| files.drops.named_in(text))
+    }
+
     /// What is typed and not sent.
     pub(super) fn draft(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
@@ -3347,6 +3493,11 @@ impl ChatWindow {
         let working = self.is_working();
         let typed = self.composer.read(cx).value();
         let command = own_command::drafted(&typed, &self.folder, working);
+        let pictures = self
+            .picks
+            .as_ref()
+            .filter(|_| command.is_none())
+            .and_then(|files| files.drops.says(&typed));
         let send = match (working, command.is_some()) {
             (false, false) => "Send",
             (false, true) => "Run",
@@ -3396,14 +3547,9 @@ impl ChatWindow {
                     .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                         this.pick_by_key(false, window, cx);
                     }))
-                    .capture_action(cx.listener(|this, _: &Paste, _, cx| {
-                        let text = cx.read_from_clipboard().and_then(|pasted| pasted.text());
-                        if let Some(files) = &mut this.picks
-                            && text.is_some_and(|text| !text.is_empty())
-                        {
-                            files.pasting();
-                        }
-                    }))
+                    .capture_action(
+                        cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)),
+                    )
                     .capture_action(
                         cx.listener(|this, _: &MoveUp, window, cx| this.step(Way::Up, window, cx)),
                     )
@@ -3442,6 +3588,12 @@ impl ChatWindow {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
+                    .child(says)
+            }))
+            .children(pictures.map(|says| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.mute)
                     .child(says)
             }))
             .child(self.status(palette, cx))
@@ -3595,6 +3747,13 @@ impl Render for ChatWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .on_drag_move(cx.listener(Self::files_are_over))
+                            .drag_over::<ExternalPaths>(move |pane, _, _, _| {
+                                pane.bg(palette.wash(palette.ink))
+                            })
+                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                                this.drop_files(dropped.paths(), window, cx);
+                            }))
                             .child(self.header(palette, cx))
                             .children(self.chat_notes(palette))
                             .child(self.transcript(palette, cx))
