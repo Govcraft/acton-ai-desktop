@@ -305,10 +305,17 @@ async fn a_skill_of_the_persons_own_goes_with_the_line_that_starts_it() -> Outco
     assert_eq!(&*skill.text, "Read main.rs twice before you say anything.");
     assert_eq!(view.settled[1].skill, None);
 
+    // Asked again, it is the same message.
+    bridge.intents.send(Intent::Retry);
+    let more = |view: &ChatView| view.live.is_none() && view.settled.len() > 2;
+    let view = until(&mut bridge, more).await?;
+    assert_eq!(last_sent(&rig)?, sent);
+    let rows = view.settled.len();
+
     // A line that names no skill is a text like any other.
     send(&bridge, "/usr/bin/env is where?");
-    let view = until(&mut bridge, at_rest(4)).await?;
-    assert_eq!(view.settled[2].skill, None);
+    let view = until(&mut bridge, at_rest(rows + 2)).await?;
+    assert_eq!(view.settled[rows].skill, None);
     assert!(last_sent(&rig)?.contains("/usr/bin/env is where?"));
 
     engine.shutdown().await?;
