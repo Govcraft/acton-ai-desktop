@@ -68,6 +68,9 @@ pub enum Notice {
     /// A turn was not saved, and why. The chat on screen has it; the
     /// saved one does not.
     NotSaved(Arc<str>),
+    /// Another window went on with the chat that is open here. What is on
+    /// screen goes on as a chat of its own.
+    WentOnElsewhere,
     /// The saved chats could not be listed, and why.
     NotListed(Arc<str>),
     /// A chat was not deleted, and why.
@@ -174,6 +177,8 @@ pub enum Event {
     Started,
     /// What was said last in an open chat could not be saved, and why.
     NotSaved(Arc<str>),
+    /// Another window went on with a chat that is open here.
+    WentOnElsewhere,
     /// The person wants a chat deleted, and has said so twice. No window
     /// has it open, and none can open it until it is gone or
     /// [`Effect::LetGo`].
@@ -319,6 +324,10 @@ impl LibraryState {
             }
             Event::NotSaved(why) => {
                 self.notice = Some(Notice::NotSaved(why));
+                Vec::new()
+            }
+            Event::WentOnElsewhere => {
+                self.notice = Some(Notice::WentOnElsewhere);
                 Vec::new()
             }
             Event::DeleteAsked(chat) => self.want(Wanted::Delete(chat)),

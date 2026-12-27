@@ -11,7 +11,9 @@ use acton_ai::types::TurnId;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
-use acton_ai_desktop::library::{self, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place};
+use acton_ai_desktop::library::{
+    self, LibraryBridge, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place,
+};
 use acton_ai_desktop::records::News;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
@@ -80,6 +82,13 @@ async fn listed(
         }
     };
     tokio::time::timeout(PATIENCE, waiting).await?
+}
+
+/// The only chat there is, opened from the list as the window does it.
+async fn opened_again(library: &LibraryBridge) -> Fallible<Carried> {
+    let view = listed(&mut library.feed.clone(), |view| view.chats.len() == 1).await?;
+    let opened = library.shelf.open(&view.chats[0]).await;
+    Ok(Carried::from(opened.map_err(|why| format!("{why:?}"))?))
 }
 
 fn submit(bridge: &Bridge, text: &str) {
@@ -413,8 +422,9 @@ async fn a_turn_that_is_asked_another_way_than_the_last_one_says_so() -> Outcome
     let model = Model::Configured(Box::new(setup::chat_only(acton_ai::config::from_str(
         &text,
     )?)));
-    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
-    let said = made_with(&ask(&mut bridge, "three", 1).await?).ok_or("the model is another")?;
+    let again = opened_again(&library).await?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, Some(again))).await?;
+    let said = made_with(&ask(&mut bridge, "three", 3).await?).ok_or("the model is another")?;
     let change = said.change.as_ref().ok_or("the setup changed")?;
     let parts: Vec<SetupPart> = change.parts.iter().map(|changed| changed.part).collect();
     assert_eq!(parts, [SetupPart::Model]);
@@ -456,7 +466,8 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
     engine.shutdown().await?;
 
     // Another engine, which was told of no turn, has the last one at once.
-    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    let again = opened_again(&library).await?;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(again))).await?;
     let view = until(&mut bridge, |view| view.sent.is_some()).await?;
     let last = view.sent.ok_or("the last turn is on record")?.at;
     assert_eq!(last.turn, ran.turn);
@@ -499,7 +510,7 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
     assert_eq!(look(&mut bridge, None).await?.turn, last.turn);
     submit(&bridge, "four");
     let view = until(&mut bridge, |view| {
-        view.live.is_none() && view.settled.len() == 2
+        view.live.is_none() && view.settled.len() == 8
     })
     .await?;
     let newest = view.sent.ok_or("it asked the model")?.at;

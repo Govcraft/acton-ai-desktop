@@ -259,12 +259,14 @@ async fn a_turn_after_the_engine_was_replaced_adds_to_the_copies() -> Outcome {
     let chat = library.shelf.new_chat(None);
 
     // One engine after the other, each with the chat to itself.
-    for _ in 0..2 {
-        let (engine, mut bridge) =
-            started(&model, home.path(), folder.path(), Some(&chat), "").await?;
-        changed(&mut bridge).await?;
-        engine.shutdown().await?;
-    }
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    changed(&mut bridge).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+    let file = home.path().join("config.toml");
+    let (engine, mut bridge) = opened(file, folder.path(), carried).await?;
+    changed(&mut bridge).await?;
+    engine.shutdown().await?;
 
     let turns = changes(&home.path().join("kept"), chat.conversation()).await?;
     let was: Vec<_> = turns

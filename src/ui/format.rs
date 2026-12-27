@@ -846,6 +846,11 @@ pub fn library_notice(notice: &Notice) -> String {
         Notice::NotSaved(why) => {
             format!("The last turn was not saved. It is on screen and not in the saved chat: {why}")
         }
+        Notice::WentOnElsewhere => {
+            "This chat was gone on with in another window. What is on screen here goes on as a \
+             chat of its own, and the other one stays as that window has it."
+                .to_owned()
+        }
         Notice::NotListed(why) => format!("The saved chats could not be listed: {why}"),
         Notice::NotDeleted(why) => format!("The chat was not deleted: {why}"),
         Notice::StillOpen => {
@@ -2331,6 +2336,8 @@ mod tests {
         assert!(copied.contains("copied them to /home/dana/.local/share/acton-ai-desktop/"));
         assert!(copied.ends_with("chats.before-upgrade-from-9.db"));
         assert!(library_notice(&Notice::Interrupted(1)).contains("One change may not"));
+        let apart = library_notice(&Notice::WentOnElsewhere);
+        assert!(apart.contains("in another window") && apart.contains("a chat of its own"));
         assert!(library_notice(&Notice::Interrupted(3)).contains("3 changes may not"));
         // A file a newer version wrote is the store's own sentence, said
         // as the reason nothing is saved: the list is never just empty.

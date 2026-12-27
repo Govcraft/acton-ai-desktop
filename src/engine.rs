@@ -30,6 +30,7 @@ use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::session::row;
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::shell::ShellOptions;
+use acton_ai::types::ConversationId;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
@@ -46,7 +47,7 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row, WasSent};
 use crate::copies;
 use crate::instructions::{self, Wanted};
-use crate::library::{ChatId, NotOpened, OpenChat, Reopened, Shelf, Taken};
+use crate::library::{ChatId, NotOpened, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
@@ -347,6 +348,8 @@ pub struct Engine {
     /// Which of the saved chats this is. The store has it claimed for this
     /// engine until its session closes.
     saved: Option<OpenChat>,
+    /// The conversation the store has for it, as far as is known here.
+    saved_as: Option<ConversationId>,
     /// Where this run's count against the caps is kept between engines.
     /// It is told what this engine used when the engine stops.
     spent: Option<Keeper>,
@@ -516,6 +519,10 @@ pub struct Carried {
     pub context: Option<Arc<ContextAt>>,
     /// Which saved chat it is. `None` for a chat that is not saved.
     pub saved: Option<OpenChat>,
+    /// The conversation the store had for it when an engine last took it.
+    /// It has another one after somebody went back in the chat. `None`
+    /// where no engine could take it yet.
+    pub conversation: Option<ConversationId>,
 }
 
 impl Carried {
@@ -532,6 +539,7 @@ impl From<Reopened> for Carried {
     fn from(reopened: Reopened) -> Self {
         let Reopened { chat, taken, rows } = reopened;
         Self {
+            conversation: Some(taken.opened.session.conversation_id),
             messages: taken.opened.history,
             added: taken.opened.added,
             said: rows,
@@ -544,8 +552,51 @@ impl From<Reopened> for Carried {
 /// Takes the saved chat an engine is to go on with. `None` where it cannot
 /// be saved, and then the chat goes on all the same: the list of chats says
 /// why, and an engine after this one tries again.
-async fn taken(saved: Option<&OpenChat>) -> Option<Taken> {
-    let chat = saved?;
+///
+/// Nobody had the chat since the engine before, so another window may have
+/// gone on with it. What is carried knows nothing of that, and stays out of
+/// it: it goes on as a chat of its own, and the list says so.
+async fn taken(carried: Option<&mut Carried>) -> Option<Taken> {
+    let carried = carried?;
+    let chat = carried.saved.clone()?;
+    let taken = claimed(&chat).await?;
+    match went_on(&taken, carried).await {
+        Ok(false) => Some(taken),
+        Ok(true) => {
+            chat.leave().await;
+            chat.went_on_elsewhere().await;
+            let own = chat.another();
+            carried.saved = Some(own.clone());
+            carried.conversation = None;
+            claimed(&own).await
+        }
+        Err(why) => {
+            tracing::warn!(%why, chat = %chat.id(), "a chat goes on without being saved");
+            chat.leave().await;
+            chat.was_not_saved(why).await;
+            None
+        }
+    }
+}
+
+/// Whether somebody else went on with the chat `taken` for `carried`, or
+/// went back in it. A chat with nothing in it is one the store made anew.
+async fn went_on(taken: &Taken, carried: &Carried) -> Result<bool, Arc<str>> {
+    let Taken { opened, store } = taken;
+    if opened.history.is_empty() {
+        return Ok(false);
+    }
+    let now = &opened.session.conversation_id;
+    if carried.conversation.as_ref().is_some_and(|it| it != now) {
+        return Ok(true);
+    }
+    let kept = opened.rows(store).await;
+    let kept = kept.map_err(|error| Arc::<str>::from(error.to_string()))?;
+    Ok(holds_more(&kept, &carried.said))
+}
+
+/// Has the store open `chat` for this app, or says why it does not.
+async fn claimed(chat: &OpenChat) -> Option<Taken> {
     match chat.take().await {
         Ok(taken) => Some(taken),
         Err(why) => {
@@ -834,10 +885,10 @@ impl Engine {
     ///
     /// Fails if the engine or one of the actors cannot start.
     pub async fn launch(launch: impl Into<Launch>) -> anyhow::Result<(Self, Bridge)> {
-        let launch = launch.into();
+        let mut launch = launch.into();
+        let taken = taken(launch.carried.as_mut()).await;
         let saved = launch.carried.as_ref();
         let saved = saved.and_then(|carried| carried.saved.clone());
-        let taken = taken(saved.as_ref()).await;
         let holds = taken.is_some();
         let started = Self::with_chat(launch, taken).await;
         // No session has the chat then, so nobody else would let go of it.
@@ -980,7 +1031,10 @@ impl Engine {
             queue,
             context,
             saved,
+            conversation: kept_before,
         } = carried.unwrap_or_default();
+        let kept_now = taken.as_ref();
+        let kept_now = kept_now.map(|taken| taken.opened.session.conversation_id.clone());
         let rows = if rows.is_empty() {
             finished(&said)
         } else {
@@ -1317,6 +1371,7 @@ impl Engine {
                 mentions,
                 own_instructions,
                 saved,
+                saved_as: kept_now.or(kept_before),
                 spent,
             },
             bridge,
@@ -1479,6 +1534,7 @@ impl Engine {
             queue,
             context,
             saved: self.saved.clone(),
+            conversation: self.saved_as.clone(),
         }
     }
 

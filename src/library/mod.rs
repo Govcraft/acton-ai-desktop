@@ -29,6 +29,7 @@
 
 mod actor;
 pub mod id;
+mod more;
 mod owner;
 pub mod place;
 pub mod state;
@@ -55,6 +56,7 @@ pub use acton_ai::session::note::Kept;
 use acton_ai::session::note::{self, Sent};
 pub use actor::LibraryIntent;
 pub use id::ChatId;
+pub use more::holds_more;
 pub use place::{CopiesPlace, Place, Unsaved};
 pub use state::{Aside, Entry, Keeps, LibraryView, Listed, Notice, Shared, entries};
 
@@ -293,6 +295,14 @@ impl OpenChat {
         }
     }
 
+    /// Says that another window went on with the chat, and that this one
+    /// goes on as a chat of its own.
+    pub async fn went_on_elsewhere(&self) {
+        if let Some(library) = self.library().await {
+            library.send(actor::WentOn).await;
+        }
+    }
+
     async fn library(&self) -> Option<ActorHandle> {
         let current = match self.shelf.found().await {
             Ok((library, _)) => library.current(),
@@ -365,7 +375,11 @@ async fn clear(store: &ActorHandle, chat: &ChatId, holding: Holding) {
             _ => tracing::debug!(%chat, "an empty chat stays in the store"),
         }
     }
-    store.send(store::release(chat)).await;
+    // Another window may wait for the chat, so this ends once it is free.
+    let released = store.ask_with_timeout(store::release(chat), STORE_WAIT);
+    if let Err(error) = released.await {
+        tracing::warn!(%error, %chat, "it is not known whether a chat was let go of");
+    }
 }
 
 /// Claims a chat at the store, and says who has it now.

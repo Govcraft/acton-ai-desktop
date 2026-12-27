@@ -10,21 +10,22 @@ use std::time::Duration;
 
 use acton_ai::memory::persistence::connect;
 use acton_ai::memory::{
-    BranchSession, CreateSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig,
-    SCHEMA_VERSION, SaveSessionTurn, SchemaState, SessionBranch, SessionTurn, schema_state,
+    BranchSession, CreateSession, InitMemoryStore, ListSessions, LoadConversation, MemoryStore,
+    PersistenceConfig, SCHEMA_VERSION, SaveSessionTurn, SchemaState, SessionBranch, SessionTurn,
+    schema_state,
 };
 use acton_ai::messages::{Message, MessageRole};
 use acton_ai::prelude::ActorHost;
 use acton_ai::session::note::{self, Sent};
 use acton_ai::session::row;
 use acton_ai::types::{AgentId, ConversationId};
-use acton_ai_desktop::bridge::Feed;
+use acton_ai_desktop::bridge::{Bridge, Feed};
 use acton_ai_desktop::chat::drawing::finished;
 use acton_ai_desktop::chat::{ChatView, Consent, Ending, Intent, Progress, Retry, Role, Row, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{
-    self, Held, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
-    Unsaved,
+    self, Held, Keeps, LibraryBridge, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice,
+    OpenChat, Place, Reopened, Unsaved,
 };
 use acton_ai_desktop::models;
 use acton_ai_desktop::scripted::{self, Pace};
@@ -1444,6 +1445,226 @@ async fn a_turn_the_store_refused_stays_on_screen_when_another_engine_goes_on() 
     assert_eq!(questions, [0, 2]);
     drop(chat);
     closing.close().await;
+    Ok(())
+}
+
+/// Asks `text` in an engine whose chat has `before` rows, and waits until
+/// the answer is there. Gives what is on screen then.
+async fn answered(
+    bridge: &mut Bridge,
+    text: &str,
+    before: usize,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    bridge.intents.send(ask(text));
+    let view = shown(&mut bridge.feed, "the answer", |view| {
+        view.live.is_none() && view.settled.len() == before + 2
+    })
+    .await?;
+    let texts = view.settled.iter().map(|row| row.text.to_string());
+    Ok(texts.collect())
+}
+
+/// The only chat there is, as this window opens it now.
+async fn the_only_chat(window: &LibraryBridge) -> Result<Reopened, Box<dyn std::error::Error>> {
+    let mut feed = window.feed.clone();
+    window.intents.send(LibraryIntent::Refresh);
+    let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
+    let opened = window.shelf.open(&view.chats[0]).await;
+    Ok(opened.map_err(|why| format!("{why:?}"))?)
+}
+
+/// What was said in the chats of `file`, one text for each message, by the
+/// name of the chat. The library must be closed.
+async fn said_in(file: &Path) -> Result<Vec<(String, Vec<String>)>, Box<dyn std::error::Error>> {
+    with_store(file, |store| async move {
+        let sessions = store.ask(ListSessions).await?.result?;
+        let mut chats = Vec::new();
+        for session in sessions {
+            let conversation_id = session.conversation_id;
+            let said = store.ask(LoadConversation { conversation_id }).await?;
+            chats.push((session.name, texts(&said.result?)));
+        }
+        Ok(chats)
+    })
+    .await
+}
+
+/// The two chats that came of one: `first` as another window left it, and
+/// one of its own with `ours`. Neither has anything of the other.
+async fn are_apart(file: &Path, first: &OpenChat, theirs: &[String], ours: &[String]) -> Outcome {
+    let chats = said_in(file).await?;
+    assert_eq!(chats.len(), 2, "{chats:?}");
+    for (name, said) in chats {
+        let expected = if name == first.id().to_string() {
+            theirs
+        } else {
+            ours
+        };
+        assert_eq!(said, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_another_window_went_on_with_between_two_engines_is_not_written_into() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
+    let (there, there_closing) = library::begin(Place::File(file.clone()), &workers);
+
+    let chat = here.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    let first = answered(&mut bridge, "one", 0).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // The other window has it for a moment, and adds to it.
+    let theirs = the_only_chat(&there).await?.chat;
+    turn(&theirs, "two, from there", Some("Yes.")).await?;
+    theirs.leave().await;
+
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    let mut feed = here.feed.clone();
+    listed(&mut feed, "that they went apart", |view| {
+        view.notice == Some(Notice::WentOnElsewhere)
+    })
+    .await?;
+    assert!(engine.chat().is_some_and(|now| now != chat.id()));
+    let ours = answered(&mut bridge, "two", 2).await?;
+    assert_eq!(ours[0], "one");
+
+    // The engine after that goes on with the chat it is now.
+    let own = engine.chat().cloned();
+    let carried = engine.carried();
+    engine.shutdown().await?;
+    let (engine, mut bridge) = Engine::launch(Launch {
+        carried: Some(carried),
+        ..Launch::from(Model::Scripted(Pace::INSTANT))
+    })
+    .await?;
+    assert_eq!(engine.chat().cloned(), own);
+    let ours = answered(&mut bridge, "three", 4).await?;
+    engine.shutdown().await?;
+    here_closing.close().await;
+    there_closing.close().await;
+
+    let theirs = [first, vec!["two, from there".into(), "Yes.".into()]].concat();
+    are_apart(&file, &chat, &theirs, &ours).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_another_window_had_open_for_a_while_is_not_written_into_later() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
+    let (there, there_closing) = library::begin(Place::File(file.clone()), &workers);
+
+    let chat = here.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    answered(&mut bridge, "one", 0).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // The other window has it open as the next engine starts, which goes
+    // on without saving, and says why.
+    let theirs = the_only_chat(&there).await?;
+    let (window, mut said) = Engine::launch(Launch {
+        carried: Some(Carried::from(theirs)),
+        ..Launch::from(Model::Scripted(Pace::INSTANT))
+    })
+    .await?;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    let mut feed = here.feed.clone();
+    listed(&mut feed, "why nothing is saved", |view| {
+        matches!(view.notice, Some(Notice::NotSaved(_)))
+    })
+    .await?;
+    assert_eq!(engine.chat(), None);
+    answered(&mut bridge, "two", 2).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // Both have as many messages now. They are still not the same.
+    let theirs = answered(&mut said, "two, from there", 2).await?;
+    window.shutdown().await?;
+
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    listed(&mut feed, "that they went apart", |view| {
+        view.notice == Some(Notice::WentOnElsewhere)
+    })
+    .await?;
+    let ours = answered(&mut bridge, "three", 4).await?;
+    engine.shutdown().await?;
+    here_closing.close().await;
+    there_closing.close().await;
+
+    are_apart(&file, &chat, &theirs, &ours).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_another_window_only_looked_at_goes_on_as_the_chat_it_is() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
+    let (there, there_closing) = library::begin(Place::File(file.clone()), &workers);
+
+    let chat = here.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    answered(&mut bridge, "one", 0).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+    let theirs = the_only_chat(&there).await?.chat;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    answered(&mut bridge, "two", 2).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+    theirs.leave().await;
+
+    // What could not be saved then is saved now.
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    assert_eq!(engine.chat(), Some(chat.id()));
+    let on_screen = answered(&mut bridge, "three", 4).await?;
+    engine.shutdown().await?;
+    here_closing.close().await;
+    there_closing.close().await;
+    assert_eq!(said_in(&file).await?, [(chat.id().to_string(), on_screen)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_another_window_went_back_in_is_not_written_into() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
+    let (there, there_closing) = library::begin(Place::File(file.clone()), &workers);
+
+    let chat = here.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    let first = answered(&mut bridge, "one", 0).await?;
+    let both = answered(&mut bridge, "two", 2).await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // Nothing was added there. The chat is shorter, and all of what it has
+    // is known here.
+    let theirs = the_only_chat(&there).await?.chat;
+    go_back(&theirs, "two", 2).await?;
+
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    assert!(engine.chat().is_some_and(|now| now != chat.id()));
+    let ours = answered(&mut bridge, "three", 4).await?;
+    engine.shutdown().await?;
+    here_closing.close().await;
+    there_closing.close().await;
+
+    let mut said: Vec<_> = said_in(&file).await?;
+    said.sort_by_key(|(_, said)| said.len());
+    assert_eq!(said[0], (chat.id().to_string(), first));
+    assert_eq!((&said[1].1, &said[2].1), (&both, &ours));
     Ok(())
 }
 

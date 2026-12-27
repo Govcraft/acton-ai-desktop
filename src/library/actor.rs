@@ -83,6 +83,11 @@ pub(super) struct RemainsRead;
 #[acton_message]
 pub(super) struct NotSaved(pub(super) Arc<str>);
 
+/// Another window went on with a chat that is open here, which goes on as
+/// one of its own.
+#[acton_message]
+pub(super) struct WentOn;
+
 /// The app is closing. Everything the window sent is ahead of this in the
 /// mailbox.
 #[acton_message]
@@ -169,6 +174,9 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
         .mutate_on::<NotSaved>(|actor, ctx| {
             let NotSaved(why) = ctx.message().clone();
             Reply::pending(deliver(advance(actor, Event::NotSaved(why))))
+        })
+        .mutate_on::<WentOn>(|actor, _| {
+            Reply::pending(deliver(advance(actor, Event::WentOnElsewhere)))
         })
         .mutate_on::<Delete>(|actor, ctx| {
             let Delete(chat) = ctx.message().clone();
