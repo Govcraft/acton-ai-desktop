@@ -249,6 +249,30 @@ async fn what_the_person_picks_answers_the_next_message() -> Outcome {
 }
 
 #[tokio::test]
+async fn a_message_for_a_model_that_was_not_taken_waits_for_the_person() -> Outcome {
+    let script = vec![Round::text("One."), Round::text("Two.")];
+    let rig = Rig::start(script, Asked::default()).await?;
+    let provider = "nobody".to_owned();
+    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.says("hello").await?;
+    let held = |view: &ChatView| view.queue.is_held() && !view.queue.is_paused();
+    let view = rig.until(held).await?;
+    assert_eq!(&*view.queue.waiting()[0].text, "hello");
+    assert!(view.settled.is_empty() && view.live.is_none());
+    assert_eq!(rig.model.request_count(), 0);
+
+    // The model that is still there gets it once the person says so.
+    rig.does(Intent::SendNext).await?;
+    let view = rig.until(rests_with(2)).await?;
+    assert_eq!(&*view.settled[1].text, "One.");
+    assert_eq!(rig.model.models_requested(), ["small"]);
+    rig.says("and now?").await?;
+    let view = rig.until(rests_with(4)).await?;
+    assert_eq!(&*view.settled[3].text, "Two.");
+    rig.stop().await
+}
+
+#[tokio::test]
 async fn an_always_lets_the_next_call_of_the_tool_run_unasked() -> Outcome {
     let script = vec![change("call_1"), change("call_2"), Round::text("Done.")];
     let rig = Rig::start(script, Asked::default()).await?;

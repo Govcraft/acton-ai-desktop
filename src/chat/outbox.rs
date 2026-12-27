@@ -7,6 +7,10 @@
 //! more in that moment. The outbox keeps all of it in the order they did
 //! it, so that a short message does not overtake the one with a picture
 //! before it, and none goes to the model the person has just left.
+//!
+//! When a choice was not taken, the messages behind it were meant for a
+//! model that will not answer them. They go to the session all the same,
+//! and wait there until the person sends them.
 
 use std::collections::VecDeque;
 
@@ -36,8 +40,9 @@ pub(super) enum Parcel {
 pub(super) enum Errand {
     /// Read the pictures this message names.
     Read(String),
-    /// Have the session take this choice.
-    Choose(ConversationChoice),
+    /// Have the session take this choice. `None` is one that the engine
+    /// cannot offer it, which counts as not taken.
+    Choose(Option<ConversationChoice>),
 }
 
 /// A place in the outbox.
@@ -53,6 +58,11 @@ pub(super) struct Outbox {
     items: VecDeque<Item>,
     /// Whether the errand at the head is being run.
     running: bool,
+    /// Whether a choice was not taken, with the person's messages behind
+    /// it still to go.
+    refused: bool,
+    /// Whether the session was last told to pause, and not yet to go on.
+    paused: bool,
 }
 
 impl Outbox {
@@ -72,14 +82,36 @@ impl Outbox {
         let mut ready = Vec::new();
         while let Some(item) = self.items.pop_front() {
             match item {
-                Item::Ready(parcel) => ready.push(parcel),
+                Item::Ready(submit @ Parcel::Submit(_)) if self.refused => {
+                    self.hold_back(submit, &mut ready);
+                }
+                Item::Ready(parcel) => {
+                    match parcel {
+                        Parcel::Pause => self.paused = true,
+                        Parcel::Resume => self.paused = false,
+                        _ => {}
+                    }
+                    ready.push(parcel);
+                }
                 Item::First(_) => {
                     self.items.push_front(item);
-                    break;
+                    return ready;
                 }
             }
         }
+        // What the person sends from here on, they send knowing who answers.
+        self.refused = false;
         ready
+    }
+
+    /// Has the session keep a message until the person sends it. It holds
+    /// only what waits already, so it is paused until the message does.
+    fn hold_back(&self, submit: Parcel, ready: &mut Vec<Parcel>) {
+        if self.paused {
+            ready.extend([submit, Parcel::Hold]);
+        } else {
+            ready.extend([Parcel::Pause, submit, Parcel::Hold, Parcel::Resume]);
+        }
     }
 
     /// The errand to run now: the one at the head, unless it is being run
@@ -91,15 +123,27 @@ impl Outbox {
         (!std::mem::replace(&mut self.running, true)).then(|| errand.clone())
     }
 
-    /// The errand that ran is done, and leaves this to send, if anything.
-    pub(super) fn done(&mut self, left: Option<Parcel>) {
-        if !std::mem::take(&mut self.running) {
-            return;
+    /// The pictures are read, and this is the message.
+    pub(super) fn read(&mut self, message: Parcel) {
+        if self.end() {
+            self.items.push_front(Item::Ready(message));
         }
-        self.items.pop_front();
-        if let Some(parcel) = left {
-            self.items.push_front(Item::Ready(parcel));
+    }
+
+    /// The session took the choice, or did not.
+    pub(super) fn chosen(&mut self, taken: bool) {
+        if self.end() && !taken {
+            self.refused = true;
         }
+    }
+
+    /// Takes away the errand that ran. `false` when none did.
+    fn end(&mut self) -> bool {
+        let ran = std::mem::take(&mut self.running);
+        if ran {
+            self.items.pop_front();
+        }
+        ran
     }
 
     /// Whether everything the person did is on its way.
@@ -121,6 +165,8 @@ mod tests {
             .map(|parcel| match parcel {
                 Parcel::Submit(_) => "submit",
                 Parcel::Pause => "pause",
+                Parcel::Hold => "hold",
+                Parcel::Resume => "resume",
                 _ => "other",
             })
             .collect()
@@ -128,6 +174,10 @@ mod tests {
 
     fn read(text: &str) -> Errand {
         Errand::Read(text.to_owned())
+    }
+
+    fn effort() -> Errand {
+        Errand::Choose(Some(ConversationChoice::Effort(None)))
     }
 
     fn message() -> Parcel {
@@ -157,19 +207,19 @@ mod tests {
         // It is read once.
         assert_eq!(outbox.begin(), None);
 
-        outbox.done(Some(message()));
+        outbox.read(message());
         assert_eq!(names(&outbox.ready()), ["submit"]);
         assert_eq!(outbox.begin(), Some(read("and at @two.png")));
         assert!(!outbox.is_empty());
 
-        outbox.done(Some(message()));
+        outbox.read(message());
         assert_eq!(names(&outbox.ready()), ["submit", "pause"]);
         assert!(outbox.is_empty());
     }
 
     #[test]
     fn a_message_waits_for_the_choice_before_it() {
-        let choice = Errand::Choose(ConversationChoice::Effort(None));
+        let choice = effort();
         let mut outbox = Outbox::default();
         outbox.post(Parcel::Pause);
         outbox.post_errand(choice.clone());
@@ -178,13 +228,57 @@ mod tests {
         assert_eq!(names(&outbox.ready()), ["pause"]);
         assert_eq!(outbox.begin(), Some(choice));
         assert_eq!(names(&outbox.ready()), [""; 0]);
-        outbox.done(None);
+        outbox.chosen(true);
         assert_eq!(names(&outbox.ready()), ["submit"]);
         assert!(outbox.is_empty());
 
         // Something that says it is done when nothing ran changes nothing.
         outbox.post(message());
-        outbox.done(None);
+        outbox.chosen(false);
+        assert_eq!(names(&outbox.ready()), ["submit"]);
+    }
+
+    #[test]
+    fn a_message_behind_a_choice_that_was_not_taken_is_left_with_the_person() {
+        let mut outbox = Outbox::default();
+        outbox.post_errand(effort());
+        outbox.post(message());
+        outbox.post_errand(read("look at @one.png"));
+        assert!(outbox.begin().is_some());
+        outbox.chosen(false);
+        let held = ["pause", "submit", "hold", "resume"];
+        assert_eq!(names(&outbox.ready()), held);
+
+        // So is one whose pictures were still to be read.
+        assert!(outbox.begin().is_some());
+        outbox.read(message());
+        assert_eq!(names(&outbox.ready()), held);
+
+        // The next one is sent by somebody who sees which model answers.
+        outbox.post(message());
+        assert_eq!(names(&outbox.ready()), ["submit"]);
+    }
+
+    #[test]
+    fn a_chat_that_waits_for_a_model_goes_on_waiting() {
+        let mut outbox = Outbox::default();
+        outbox.post(Parcel::Pause);
+        outbox.post_errand(effort());
+        outbox.post(message());
+        assert_eq!(names(&outbox.ready()), ["pause"]);
+        assert!(outbox.begin().is_some());
+        outbox.chosen(false);
+        assert_eq!(names(&outbox.ready()), ["submit", "hold"]);
+    }
+
+    #[test]
+    fn a_choice_that_was_not_taken_with_nothing_behind_it_holds_nothing() {
+        let mut outbox = Outbox::default();
+        outbox.post_errand(effort());
+        assert!(outbox.begin().is_some());
+        outbox.chosen(false);
+        assert_eq!(names(&outbox.ready()), [""; 0]);
+        outbox.post(message());
         assert_eq!(names(&outbox.ready()), ["submit"]);
     }
 }

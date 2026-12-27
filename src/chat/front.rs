@@ -129,7 +129,9 @@ struct Read {
 
 /// The session has taken a choice, or will not.
 #[acton_message]
-struct Chosen;
+struct Chosen {
+    taken: bool,
+}
 
 /// Where the count stands.
 #[acton_message]
@@ -285,7 +287,7 @@ fn of_the_person(front: &mut ManagedActor<Idle, Front>) {
                 ..OfRow::default()
             };
             Arc::make_mut(&mut actor.model.known.rows).insert(submit.row().clone(), of_row);
-            actor.model.outbox.done(Some(Parcel::Submit(submit)));
+            actor.model.outbox.read(Parcel::Submit(submit));
             Reply::pending(send_on(actor).go())
         });
 }
@@ -303,8 +305,8 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             Reply::pending(take_in(actor).go())
         })
         // The window shows what counts, whatever was picked.
-        .mutate_on::<Chosen>(|actor, _| {
-            actor.model.outbox.done(None);
+        .mutate_on::<Chosen>(|actor, ctx| {
+            actor.model.outbox.chosen(ctx.message().taken);
             let more = send_on(actor);
             publish(actor);
             Reply::pending(more.go())
@@ -540,7 +542,7 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             None
         }
         Intent::Reason { effort } => {
-            let errand = Errand::Choose(ConversationChoice::Effort(*effort));
+            let errand = Errand::Choose(Some(ConversationChoice::Effort(*effort)));
             actor.model.outbox.post_errand(errand);
             None
         }
@@ -614,8 +616,11 @@ fn send_on(actor: &mut Running) -> Bundle {
                     front.send(Read { content, attached }).await;
                 }
                 Errand::Choose(choice) => {
-                    choose(session, choice).await;
-                    front.send(Chosen).await;
+                    let taken = match choice {
+                        Some(choice) => choose(session, choice).await,
+                        None => false,
+                    };
+                    front.send(Chosen { taken }).await;
                 }
             }
         }));
@@ -623,24 +628,31 @@ fn send_on(actor: &mut Running) -> Bundle {
     bundle(actor, parcels)
 }
 
-/// Has the session take `choice` for this chat. What counts from then on is
-/// in its view.
-async fn choose(session: Option<Session>, choice: ConversationChoice) {
+/// Has the session take `choice` for this chat, and says whether it is known
+/// to have done so. What counts from then on is in its view.
+async fn choose(session: Option<Session>, choice: ConversationChoice) -> bool {
     let chat = match &session {
         Some(session) => session.running().await,
         None => None,
     };
     let Some(chat) = chat else {
-        return;
+        return false;
     };
     let choose = ChooseForConversation::new(choice);
     match chat.ask_with_timeout(choose, CHOICE_WAIT).await {
-        Ok(ChoiceMade::Refused(why)) => tracing::warn!(?why, "the chat did not take a choice"),
+        Ok(ChoiceMade::Refused(why)) => {
+            tracing::warn!(?why, "the chat did not take a choice");
+            false
+        }
         Ok(ChoiceMade::UntilClosed { why: Some(why) }) => {
             tracing::warn!(%why, "a choice is not kept with the chat");
+            true
         }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "it is not known whether the chat took a choice"),
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "it is not known whether the chat took a choice");
+            false
+        }
     }
 }
 
@@ -652,14 +664,12 @@ fn pick(actor: &mut Running, provider: &str) {
         know_the_models(actor);
     }
     let info = start_of(actor).and_then(|start| start.ai.provider_info(provider));
-    match info {
-        Some(info) => {
-            let choice = ConversationChoice::provider(&info);
-            actor.model.outbox.post_errand(Errand::Choose(choice));
-        }
+    if info.is_none() {
         // Nothing is shown as answering that cannot answer.
-        None => tracing::warn!(%provider, "the engine has no such provider to answer with"),
+        tracing::warn!(%provider, "the engine has no such provider to answer with");
     }
+    let choice = info.as_ref().map(ConversationChoice::provider);
+    actor.model.outbox.post_errand(Errand::Choose(choice));
 }
 
 /// The row that runs, which is what a stop is for.
