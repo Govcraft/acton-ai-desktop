@@ -122,7 +122,7 @@ pub enum Consent {
     /// The person had said no to this very call earlier in the turn, so
     /// the engine refused it without asking them again.
     DeclinedAlready,
-    /// The turn ended before the person answered.
+    /// Nobody answered: the turn ended first, or there was nobody to ask.
     Unanswered,
 }
 

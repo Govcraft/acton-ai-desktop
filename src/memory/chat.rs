@@ -13,15 +13,14 @@ use std::time::Duration;
 use acton_ai::clock::TimeSource;
 use acton_ai::memory::persistence::BUSY_WAIT;
 use acton_ai::memory::{
-    ContextWindow, FactStore, FactStoreConfig, LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL,
-    MemoryNews, MemoryTold, NewsForTurn, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
+    ContextWindow, FactStore, FactStoreConfig, MemoryNews, MemoryTold, NewsForTurn, NewsTold,
+    ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
-use acton_ai::policy::ToolInvocation;
 use acton_ai::project::Project;
 use acton_ai::secrets::SecretSource;
 use acton_reactive::prelude::*;
 
-use super::{Given, InQuestion};
+use super::Given;
 use crate::setup::APP;
 
 /// How long the engine's actors get to answer. The store may wait for
@@ -171,42 +170,6 @@ impl Remembering {
     /// conversation.
     pub async fn has_heard(&self, news: MemoryNews) {
         self.chat.send(NewsTold { news }).await;
-    }
-
-    /// The fact a call would correct or forget, for the person who is
-    /// asked about it. `None` for any other call, and where the facts do
-    /// not say.
-    ///
-    /// # Errors
-    ///
-    /// Returns what the model is told when the call cannot go through as it
-    /// was made: the fact is gone, or was changed since the model read it.
-    /// Nobody needs to be asked about such a call.
-    pub async fn in_question(
-        &self,
-        invocation: &ToolInvocation,
-    ) -> Result<Option<InQuestion>, String> {
-        if ![MEMORY_UPDATE_TOOL, MEMORY_FORGET_TOOL].contains(&invocation.tool_name.as_str()) {
-            return Ok(None);
-        }
-        let asked = LookUpCall {
-            tool: invocation.tool_name.clone(),
-            arguments: invocation.arguments.clone(),
-        };
-        match self.chat.ask_with_timeout(asked, ANSWER_WAIT).await {
-            Ok(found) => match found.result {
-                Ok(fact) => Ok(fact.map(InQuestion::from)),
-                Err(error) if error.refuses_the_call() => Err(error.to_string()),
-                Err(error) => {
-                    tracing::warn!(%error, "the fact a call is about could not be read");
-                    Ok(None)
-                }
-            },
-            Err(error) => {
-                tracing::warn!(%error, "the project's memory did not say what a call is about");
-                Ok(None)
-            }
-        }
     }
 
     /// Stops the actors, the one that asks before the one it asks.

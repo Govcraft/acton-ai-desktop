@@ -3,8 +3,8 @@
 //!
 //! A model that is told no often sends the very same call again at once.
 //! The engine's turn remembers a call the person said a plain no to, and
-//! refuses the same call again without calling the hook. The window's gate
-//! is that hook, so the person is asked once. A no with words is another
+//! refuses the same call again without a word to its approval desk, so the
+//! person is asked once. A no with words is another
 //! matter: the model reads them and may do as they say, so the same call
 //! can come up again and is asked about.
 //!

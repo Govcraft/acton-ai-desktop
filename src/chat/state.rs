@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use acton_ai::approval::desk::DecidedBy;
 use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::{Goes, Waiting};
 use acton_ai::kept_files::TurnChanges;
@@ -38,7 +39,7 @@ use crate::memory::{Beside, Checked, InQuestion};
 use crate::mention::{Attached, Unseen};
 use crate::own_command::{Line, Output, Ran};
 use crate::records::{MadeWith, News};
-use crate::trust::{Changes, Refusal};
+use crate::trust::Changes;
 
 /// How long a question has to be on screen before an answer to it counts.
 ///
@@ -735,7 +736,8 @@ pub enum Event {
         /// The messages, by the engine's names for them.
         messages: Vec<MessageId>,
     },
-    /// The engine will not run a call until someone says it may.
+    /// The engine's approval desk will not let a call run until someone
+    /// says it may.
     Asked {
         /// The name this question goes by from now on.
         approval: ApprovalId,
@@ -758,6 +760,20 @@ pub enum Event {
         answer: Answer,
         /// When.
         at: Instant,
+    },
+    /// The engine gave a call up while its question was open.
+    LetGo {
+        /// The question.
+        approval: ApprovalId,
+    },
+    /// The engine's approval desk has ruled on a call.
+    CallRuled {
+        /// The engine's turn the call belongs to.
+        turn: Arc<str>,
+        /// The engine's name for the call.
+        call: Arc<str>,
+        /// Who or what settled it.
+        by: DecidedBy,
     },
     /// The model proposed a change to one of its settings, and the engine
     /// has found nothing against asking.
@@ -959,12 +975,10 @@ pub enum Effect {
     StartClock,
     /// Stop sending [`Event::Ticked`].
     StopClock,
-    /// Tell the engine whether a call may run.
+    /// Tell the engine's approval desk whether a call may run.
     Decide {
         /// The question this settles.
         approval: ApprovalId,
-        /// The tool, for the words a refusal gives the model.
-        tool: Arc<str>,
         /// What was decided.
         ruling: Ruling,
     },
@@ -977,17 +991,15 @@ pub enum Effect {
     },
 }
 
-/// Whether a call may run.
+/// Whether a call may run, in the words the engine's approval desk takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ruling {
     /// It may.
-    Approve,
-    /// It may, because the setup lists the tool. Nobody was asked.
-    AsListed,
+    Yes,
+    /// It may, and so may every later call of the tool in this chat.
+    Always,
     /// It may not: the person said no, with these words or none.
-    Decline(Option<Arc<str>>),
-    /// It may not though nobody said no, and why.
-    Refuse(Refusal),
+    No(Option<Arc<str>>),
 }
 
 /// A call of the turn in flight.
@@ -1011,6 +1023,12 @@ impl LiveTool {
             *open = *waited >= OPENS_AFTER;
         }
         call
+    }
+
+    /// Takes the question about it down: nobody will answer it.
+    fn unanswered(&mut self) {
+        self.call.consent = Consent::Unanswered;
+        self.asked = None;
     }
 
     /// The call as it stands when its turn ends.
@@ -1085,29 +1103,20 @@ impl Live {
         })
     }
 
-    /// Takes every open question down, with what to send for each: a
-    /// refusal for a call, and for a proposal that nobody answered it.
+    /// Takes every open question down, with what to send for a proposal:
+    /// that nobody answered it. For a call there is nothing to say. The
+    /// engine gives it up with its turn, and a no would be put down as the
+    /// person's.
     fn withdraw_questions(&mut self) -> Vec<Effect> {
-        let proposal = self
-            .proposal
+        for tool in &mut self.tools {
+            if tool.call.is_asking() {
+                tool.unanswered();
+            }
+        }
+        self.proposal
             .take()
-            .map(|(_, proposal)| withdrawn(proposal.id));
-        self.tools
-            .iter_mut()
-            .filter_map(|tool| {
-                let Consent::Asking { approval, .. } = &tool.call.consent else {
-                    return None;
-                };
-                let effect = Effect::Decide {
-                    approval: approval.clone(),
-                    tool: tool.call.name.clone(),
-                    ruling: Ruling::Refuse(Refusal::Unanswered),
-                };
-                tool.call.consent = Consent::Unanswered;
-                tool.asked = None;
-                Some(effect)
-            })
-            .chain(proposal)
+            .map(|(_, proposal)| withdrawn(proposal.id))
+            .into_iter()
             .collect()
     }
 }
@@ -1332,8 +1341,9 @@ pub struct ChatState {
     running: Option<Running>,
     /// What the person sent while something ran.
     queue: Queue,
-    /// The tools the person answered "always" for. It lasts as long as this
-    /// state does: until the app closes, or its session is started again.
+    /// The tools the person answered "always" for. The engine's approval
+    /// desk remembers them too and does not ask again. They are kept here
+    /// for a chat that goes on in another engine, whose desk knows of none.
     always: Arc<BTreeSet<Arc<str>>>,
     /// The tools the person is asked about every time. "Always" is no
     /// answer for one of them.
@@ -1348,9 +1358,9 @@ pub struct ChatState {
     unpriced: Arc<[String]>,
     /// What the person can do about the last turn, where it failed.
     remedies: Arc<[Remedy]>,
-    /// What happens to a call that can change something, where the
-    /// engine asks the window about one. The engine's approval setting
-    /// can change it while the engine runs.
+    /// What happens to a call that can change something, for the window
+    /// to say. The engine goes by its approval setting, which can change
+    /// while it runs. `None` where the model has no tools.
     changes: Option<Changes>,
     /// What the turns sent the model, and which of them is looked at.
     look: Look,
@@ -1495,7 +1505,7 @@ impl ChatState {
     }
 
     /// The same conversation, with this rule for a call that can change
-    /// something. `None` where the engine asks the window about no call.
+    /// something. `None` where the model has no tools.
     #[must_use]
     pub const fn ruled(mut self, changes: Option<Changes>) -> Self {
         self.changes = changes;
@@ -1631,7 +1641,10 @@ impl ChatState {
                 summary,
                 output,
                 refused,
-            } => self.tool_finished(&turn, &call, success, summary, output, refused),
+            } => {
+                self.tool_finished(&turn, &call, success, summary, output, refused);
+                Vec::new()
+            }
             Event::Remembered { answer, checked } => {
                 if let Some(live) = self.live.as_mut().filter(|live| live.answer == answer) {
                     live.checked = Some(checked);
@@ -1680,6 +1693,17 @@ impl ChatState {
                 answer,
                 at,
             } => self.answered(&approval, answer, at),
+            Event::LetGo { approval } => {
+                let asked = self.live.as_mut().and_then(|live| live.asking(&approval));
+                if let Some(tool) = asked {
+                    tool.unanswered();
+                }
+                Vec::new()
+            }
+            Event::CallRuled { turn, call, by } => {
+                self.call_ruled(&turn, &call, by);
+                Vec::new()
+            }
             Event::Proposed { proposal, at } => self.proposed(proposal, at),
             Event::Judged { id, verdict, at } => self.judged(&id, verdict, at),
             Event::ProposalWithdrawn { id } => {
@@ -2073,8 +2097,7 @@ impl ChatState {
         match self.live.as_mut() {
             Some(live) if live.step != Step::Stopping => {
                 live.step = Step::Stopping;
-                // Stopping is a no to every call that waits: each one is
-                // refused before the turn is hung up.
+                // A call that waits for a yes ends with the turn.
                 let mut effects = live.withdraw_questions();
                 effects.push(Effect::CancelTurn {
                     answer: live.answer.clone(),
@@ -2149,15 +2172,15 @@ impl ChatState {
         summary: Arc<str>,
         output: Option<Arc<Value>>,
         refused: Option<Refused>,
-    ) -> Vec<Effect> {
+    ) {
         let Some(live) = self.live.as_mut() else {
-            return Vec::new();
+            return;
         };
         if live.engine.as_ref() != Some(turn) {
-            return Vec::new();
+            return;
         }
         let Some(tool) = live.running(call) else {
-            return Vec::new();
+            return;
         };
         tool.call.progress = Progress::Finished {
             success,
@@ -2166,44 +2189,52 @@ impl ChatState {
         };
         // A call that ended while its question was still up was settled
         // without the person. The question comes down.
-        let Consent::Asking { approval, .. } = &tool.call.consent else {
-            // A no of theirs is what refused it, also where the engine
-            // did not ask twice about the same call.
-            match refused {
-                Some(Refused::Declined { words }) => {
-                    let words = words.map(Arc::from);
-                    tool.call.consent = Consent::Declined { words };
-                }
-                Some(Refused::DeclinedAlready) => tool.call.consent = Consent::DeclinedAlready,
-                _ => {}
+        if tool.call.is_asking() {
+            tool.unanswered();
+            return;
+        }
+        // A no of theirs is what refused it, also where the engine did not
+        // ask twice about the same call.
+        match refused {
+            Some(Refused::Declined { words }) => {
+                let words = words.map(Arc::from);
+                tool.call.consent = Consent::Declined { words };
             }
-            return Vec::new();
+            Some(Refused::DeclinedAlready) => tool.call.consent = Consent::DeclinedAlready,
+            _ => {}
+        }
+    }
+
+    /// The engine's approval desk has ruled on a call. What the person
+    /// answered here is known already, so this is news only of a call
+    /// nobody was asked about: an "always" from before let it run, or
+    /// there was nobody to ask.
+    fn call_ruled(&mut self, turn: &Arc<str>, call: &str, by: DecidedBy) {
+        let consent = match by {
+            DecidedBy::PersonAlways => Consent::AlwaysAllowed,
+            DecidedBy::Unanswered => Consent::Unanswered,
+            _ => return,
         };
-        let effect = Effect::Decide {
-            approval: approval.clone(),
-            tool: tool.call.name.clone(),
-            ruling: Ruling::Refuse(Refusal::Unanswered),
-        };
-        tool.call.consent = Consent::Unanswered;
-        tool.asked = None;
-        vec![effect]
+        let known = self
+            .live
+            .as_mut()
+            .filter(|live| live.engine.as_ref() == Some(turn))
+            .and_then(|live| live.running(call));
+        if let Some(tool) = known
+            && tool.call.consent == Consent::NotAsked
+        {
+            // The desk outlives a session that is started again, which
+            // learns here what the person told the one before it.
+            if consent == Consent::AlwaysAllowed {
+                Arc::make_mut(&mut self.always).insert(Arc::clone(&tool.call.name));
+            }
+            tool.call.consent = consent;
+        }
     }
 
     /// The engine asks about a call. `question` is the call as it will run.
     fn asked(&mut self, approval: ApprovalId, question: LiveTool, at: Instant) -> Vec<Effect> {
         let tool = question.call.name.clone();
-        let decide = |tool: &Arc<str>, ruling| {
-            vec![Effect::Decide {
-                approval: approval.clone(),
-                tool: tool.clone(),
-                ruling,
-            }]
-        };
-        // Changes are refused: nobody is asked, whatever was answered
-        // "always" before.
-        if self.changes == Some(Changes::Refuse) {
-            return decide(&tool, Ruling::Refuse(Refusal::NotAllowed));
-        }
         // No turn to ask in, or one that is being stopped: nobody is asked
         // and nothing runs.
         let Some(live) = self
@@ -2211,15 +2242,16 @@ impl ChatState {
             .as_mut()
             .filter(|live| live.step != Step::Stopping)
         else {
-            return decide(&tool, Ruling::Refuse(Refusal::Unanswered));
+            return vec![Effect::Decide {
+                approval,
+                ruling: Ruling::No(None),
+            }];
         };
-        // The engine asks only about a call that its own rules admit, so
-        // this tool is on the setup's list.
-        if self.changes == Some(Changes::AsListed) {
-            return decide(&tool, Ruling::AsListed);
-        }
         let each_time = self.each_time.contains(&tool);
-        // An "always" from before the tool was one of these does not count.
+        // The desk does not ask about a tool it was told "always" for. This
+        // chat was told in another engine, and now its desk is told too. An
+        // "always" from before the tool was asked about every time does not
+        // count.
         let always = !each_time && self.always.contains(&tool);
         let consent = if always {
             Consent::AlwaysAllowed
@@ -2257,7 +2289,10 @@ impl ChatState {
         // it is.
         live.now = live.now.max(at);
         if always {
-            decide(&tool, Ruling::Approve)
+            vec![Effect::Decide {
+                approval,
+                ruling: Ruling::Always,
+            }]
         } else {
             Vec::new()
         }
@@ -2290,21 +2325,20 @@ impl ChatState {
             (answer, _) => answer,
         };
         let (consent, ruling) = match &answer {
-            Answer::Yes => (Consent::Allowed, Ruling::Approve),
-            Answer::Always => (Consent::AlwaysAllowed, Ruling::Approve),
-            Answer::No => (Consent::Declined { words: None }, Ruling::Decline(None)),
+            Answer::Yes => (Consent::Allowed, Ruling::Yes),
+            Answer::Always => (Consent::AlwaysAllowed, Ruling::Always),
+            Answer::No => (Consent::Declined { words: None }, Ruling::No(None)),
             Answer::NoSaying(words) => (
                 Consent::Declined {
                     words: Some(Arc::clone(words)),
                 },
-                Ruling::Decline(Some(Arc::clone(words))),
+                Ruling::No(Some(Arc::clone(words))),
             ),
         };
         tool.call.consent = consent;
         tool.asked = None;
         let mut effects = vec![Effect::Decide {
             approval: approval.clone(),
-            tool: name.clone(),
             ruling,
         }];
         if answer == Answer::Always {
@@ -2318,8 +2352,7 @@ impl ChatState {
                 }
                 effects.push(Effect::Decide {
                     approval: approval.clone(),
-                    tool: name.clone(),
-                    ruling: Ruling::Approve,
+                    ruling: Ruling::Always,
                 });
                 other.call.consent = Consent::AlwaysAllowed;
                 other.asked = None;
@@ -3785,10 +3818,9 @@ mod tests {
         })
     }
 
-    fn decide(approval: &ApprovalId, tool: &str, ruling: Ruling) -> Effect {
+    fn decide(approval: &ApprovalId, ruling: Ruling) -> Effect {
         Effect::Decide {
             approval: approval.clone(),
-            tool: Arc::from(tool),
             ruling,
         }
     }
@@ -4156,7 +4188,7 @@ mod tests {
 
         let effects = answer(&mut state, &approval, Answer::Yes, start + LATER);
 
-        assert_eq!(effects, [decide(&approval, "bash", Ruling::Approve)]);
+        assert_eq!(effects, [decide(&approval, Ruling::Yes)]);
         assert_eq!(tools(&state)[0].consent, Consent::Allowed);
         assert_eq!(step(&state), Step::Working);
 
@@ -4173,7 +4205,7 @@ mod tests {
 
         let effects = answer(&mut state, &approval, Answer::No, start + LATER);
 
-        assert_eq!(effects, [decide(&approval, "bash", Ruling::Decline(None))]);
+        assert_eq!(effects, [decide(&approval, Ruling::No(None))]);
         assert_eq!(tools(&state)[0].consent, Consent::Declined { words: None });
     }
 
@@ -4231,10 +4263,7 @@ mod tests {
         );
 
         let words: Option<Arc<str>> = Some(Arc::from("use spaces, not tabs"));
-        assert_eq!(
-            effects,
-            [decide(&approval, "bash", Ruling::Decline(words.clone()))]
-        );
+        assert_eq!(effects, [decide(&approval, Ruling::No(words.clone()))]);
         assert_eq!(tools(&state)[0].consent, Consent::Declined { words });
         // The same call may come up again, and is a question like any other.
         refused(
@@ -4292,17 +4321,14 @@ mod tests {
 
         let effects = answer(&mut state, &second, Answer::Yes, start + LATER);
 
-        assert_eq!(effects, [decide(&second, "bash", Ruling::Approve)]);
+        assert_eq!(effects, [decide(&second, Ruling::Yes)]);
         let shown = tools(&state);
         assert!(shown[0].is_asking(), "the other call still waits");
         assert_eq!(shown[1].consent, Consent::Allowed);
         assert_eq!(step(&state), Step::Asking);
 
         let effects = answer(&mut state, &first, Answer::No, start + LATER);
-        assert_eq!(
-            effects,
-            [decide(&first, "write_file", Ruling::Decline(None))]
-        );
+        assert_eq!(effects, [decide(&first, Ruling::No(None))]);
     }
 
     #[test]
@@ -4319,8 +4345,8 @@ mod tests {
         assert_eq!(
             effects,
             [
-                decide(&first, "write_file", Ruling::Approve),
-                decide(&second, "write_file", Ruling::Approve),
+                decide(&first, Ruling::Always),
+                decide(&second, Ruling::Always),
             ]
         );
         let shown = tools(&state);
@@ -4337,31 +4363,23 @@ mod tests {
     }
 
     #[test]
-    fn a_call_is_refused_without_a_question_once_changes_are_refused() {
+    fn the_window_says_what_happens_to_changes_now() {
         let mut state = ChatState::new().ruled(Some(Changes::Ask));
-        let start = Instant::now();
-        running(&mut state, start);
         ruled(&mut state, Changes::Refuse);
         assert_eq!(state.view().changes, Some(Changes::Refuse));
-
-        let (approval, effects) = ask(&mut state, "call_1", "write_file", Value::Null, start);
-
-        assert_eq!(
-            effects,
-            [decide(
-                &approval,
-                "write_file",
-                Ruling::Refuse(Refusal::NotAllowed)
-            )]
-        );
-        assert!(tools(&state).is_empty(), "nothing is put to the person");
-        assert_ne!(step(&state), Step::Asking);
-
-        // Asking again from the next call on.
         ruled(&mut state, Changes::Ask);
-        let (_, effects) = ask(&mut state, "call_2", "write_file", Value::Null, start);
-        assert_eq!(effects, []);
-        assert!(tools(&state)[0].is_asking());
+        assert_eq!(state.view().changes, Some(Changes::Ask));
+
+        // Where the setup lists tools, those run once changes are no
+        // longer refused.
+        let mut state = ChatState::new().ruled(Some(Changes::Refuse)).listing(true);
+        ruled(&mut state, Changes::Ask);
+        assert_eq!(state.view().changes, Some(Changes::AsListed));
+
+        // Without tools there is no rule to change.
+        let mut state = ChatState::new();
+        ruled(&mut state, Changes::Refuse);
+        assert_eq!(state.view().changes, None);
     }
 
     #[test]
@@ -4379,11 +4397,11 @@ mod tests {
         assert_eq!(step(&state), Step::Asking);
         assert_eq!(
             answer(&mut state, &first, Answer::Yes, start + LATER),
-            [decide(&first, "write_file", Ruling::Approve)]
+            [decide(&first, Ruling::Yes)]
         );
         assert_eq!(
             answer(&mut state, &second, Answer::No, start + LATER),
-            [decide(&second, "bash", Ruling::Decline(None))]
+            [decide(&second, Ruling::No(None))]
         );
     }
 
@@ -4398,25 +4416,10 @@ mod tests {
 
         // The same rule again changes nothing.
         ruled(&mut state, Changes::Ask);
-        let (_, effects) = ask(&mut state, "call_2", "write_file", Value::Null, start);
-        assert!(matches!(
-            effects[..],
-            [Effect::Decide {
-                ruling: Ruling::Approve,
-                ..
-            }]
-        ));
+        assert!(state.view().always.contains("write_file"));
 
         ruled(&mut state, Changes::Refuse);
-        let (refused, effects) = ask(&mut state, "call_3", "write_file", Value::Null, start);
-        assert_eq!(
-            effects,
-            [decide(
-                &refused,
-                "write_file",
-                Ruling::Refuse(Refusal::NotAllowed)
-            )]
-        );
+        assert!(state.view().always.is_empty());
 
         // Back to asking: the person is asked, and the old "always" is
         // not an answer any more.
@@ -4427,65 +4430,91 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_holds_for_listed_tools_and_the_list_comes_back_after_it() {
-        let mut state = ChatState::new()
-            .ruled(Some(Changes::AsListed))
-            .listing(true);
+    fn an_always_from_another_engine_is_told_to_the_desk_of_this_one() {
+        let always = Arc::new(BTreeSet::from([Arc::from("write_file")]));
+        let mut state = ChatState::new().allowing(always);
         let start = Instant::now();
         running(&mut state, start);
-        let write = |state: &mut ChatState, call: &str| {
-            let (approval, effects) = ask(state, call, "write_file", Value::Null, start);
-            (effects, approval)
-        };
 
-        let (effects, approval) = write(&mut state, "call_1");
-        assert_eq!(effects, [decide(&approval, "write_file", Ruling::AsListed)]);
+        let (approval, effects) = ask(&mut state, "call_1", "write_file", Value::Null, start);
+        assert_eq!(effects, [decide(&approval, Ruling::Always)]);
+        assert_eq!(tools(&state)[0].consent, Consent::AlwaysAllowed);
 
-        ruled(&mut state, Changes::Refuse);
-        assert_eq!(state.view().changes, Some(Changes::Refuse));
-        let (effects, approval) = write(&mut state, "call_2");
-        let refused = Ruling::Refuse(Refusal::NotAllowed);
-        assert_eq!(effects, [decide(&approval, "write_file", refused)]);
-
-        ruled(&mut state, Changes::Ask);
-        assert_eq!(state.view().changes, Some(Changes::AsListed));
-        let (effects, approval) = write(&mut state, "call_3");
-        assert_eq!(effects, [decide(&approval, "write_file", Ruling::AsListed)]);
-        assert!(!tools(&state).iter().any(ToolCall::is_asking));
-
-        // A session that is asked about no call has no rule to change.
-        let mut state = ChatState::new();
-        ruled(&mut state, Changes::Refuse);
-        assert_eq!(state.view().changes, None);
+        let (_, effects) = ask(&mut state, "call_2", "bash", Value::Null, start);
+        assert!(effects.is_empty(), "another tool still asks");
     }
 
     #[test]
-    fn always_lasts_into_later_turns_and_is_for_one_tool() {
+    fn a_call_the_desk_ruled_on_by_itself_says_so() {
+        let ruled = |state: &mut ChatState, turn: &str, call: &str, by| {
+            let event = Event::CallRuled {
+                turn: Arc::from(turn),
+                call: Arc::from(call),
+                by,
+            };
+            assert_eq!(state.apply(event), []);
+        };
         let mut state = ChatState::new();
         let start = Instant::now();
-        let first_turn = running(&mut state, start);
-        let (approval, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
-        answer(&mut state, &approval, Answer::Always, start + LATER);
-        ended(&mut state, "call_1", true);
-        state.apply(Event::Finished {
-            answer: first_turn,
-            outcome: answered("done"),
-            at: start + LATER,
-        });
+        running(&mut state, start);
+        for (call, turn, by, consent) in [
+            (
+                "call_1",
+                TURN,
+                DecidedBy::PersonAlways,
+                Consent::AlwaysAllowed,
+            ),
+            ("call_2", TURN, DecidedBy::Unanswered, Consent::Unanswered),
+            ("call_3", TURN, DecidedBy::Listed, Consent::NotAsked),
+            ("call_4", TURN, DecidedBy::Mode, Consent::NotAsked),
+            // A turn of somebody else's says nothing about this one.
+            (
+                "call_5",
+                "another",
+                DecidedBy::PersonAlways,
+                Consent::NotAsked,
+            ),
+        ] {
+            started(&mut state, call, "write_file", Value::Null);
+            ruled(&mut state, turn, call, by);
+            let shown = tools(&state);
+            assert_eq!(
+                shown.last().map(|tool| &tool.consent),
+                Some(&consent),
+                "{call}"
+            );
+        }
 
-        running(&mut state, start + LATER);
-        let (again, effects) = ask(
-            &mut state,
-            "call_2",
-            "write_file",
-            Value::Null,
-            start + LATER,
-        );
-        assert_eq!(effects, [decide(&again, "write_file", Ruling::Approve)]);
-        assert_eq!(tools(&state)[0].consent, Consent::AlwaysAllowed);
+        // The tool is known to be allowed, for the next engine to hear.
+        assert!(state.view().always.contains("write_file"));
 
-        let (_, effects) = ask(&mut state, "call_3", "bash", Value::Null, start + LATER);
-        assert!(effects.is_empty(), "another tool still asks");
+        // What the person answered here stays as they said it.
+        let (approval, _) = ask(&mut state, "call_6", "bash", Value::Null, start);
+        answer(&mut state, &approval, Answer::Yes, start + LATER);
+        ruled(&mut state, TURN, "call_6", DecidedBy::Person);
+        ruled(&mut state, TURN, "call_6", DecidedBy::Unanswered);
+        assert_eq!(tools(&state)[5].consent, Consent::Allowed);
+    }
+
+    #[test]
+    fn a_call_the_engine_gives_up_takes_its_question_down() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+        let let_go = |approval: &ApprovalId| Event::LetGo {
+            approval: approval.clone(),
+        };
+
+        assert_eq!(state.apply(let_go(&approval)), []);
+        assert_eq!(tools(&state)[0].consent, Consent::Unanswered);
+        assert!(answer(&mut state, &approval, Answer::Yes, start + LATER).is_empty());
+
+        // One the person has answered stays answered.
+        let (approval, _) = ask(&mut state, "call_2", "bash", Value::Null, start);
+        answer(&mut state, &approval, Answer::Yes, start + LATER);
+        assert_eq!(state.apply(let_go(&approval)), []);
+        assert_eq!(tools(&state)[1].consent, Consent::Allowed);
     }
 
     #[test]
@@ -4517,7 +4546,7 @@ mod tests {
 
         // An "always" that arrives anyway is a yes to that call alone.
         let effects = answer(&mut state, &first, Answer::Always, start + LATER);
-        assert_eq!(effects, [decide(&first, "bash", Ruling::Approve)]);
+        assert_eq!(effects, [decide(&first, Ruling::Yes)]);
         let shown = tools(&state);
         assert_eq!(shown[0].consent, Consent::Allowed);
         assert!(
@@ -4527,7 +4556,7 @@ mod tests {
 
         // Another tool keeps its "always".
         let effects = answer(&mut state, &write, Answer::Always, start + LATER);
-        assert_eq!(effects, [decide(&write, "write_file", Ruling::Approve)]);
+        assert_eq!(effects, [decide(&write, Ruling::Always)]);
         answer(&mut state, &second, Answer::No, start + LATER);
         for call in ["call_1", "call_2", "call_3"] {
             ended(&mut state, call, true);
@@ -4549,26 +4578,24 @@ mod tests {
             Value::Null,
             start + LATER,
         );
-        assert_eq!(effects, [decide(&again, "write_file", Ruling::Approve)]);
+        assert_eq!(effects, [decide(&again, Ruling::Always)]);
     }
 
     #[test]
-    fn stopping_refuses_every_waiting_call_before_it_hangs_up() {
+    fn stopping_takes_every_question_down_and_hangs_up() {
         let mut state = ChatState::new();
         let start = Instant::now();
         let turn = running(&mut state, start);
         let (first, _) = ask(&mut state, "call_1", "write_file", Value::Null, start);
-        let (second, _) = ask(&mut state, "call_2", "bash", Value::Null, start);
+        ask(&mut state, "call_2", "bash", Value::Null, start);
 
         let effects = state.apply(Event::StopRequested);
 
         assert_eq!(
             effects,
-            [
-                decide(&first, "write_file", Ruling::Refuse(Refusal::Unanswered)),
-                decide(&second, "bash", Ruling::Refuse(Refusal::Unanswered)),
-                Effect::CancelTurn { answer: turn },
-            ]
+            // The engine gives the calls up with the turn. A no would say
+            // that the person refused them.
+            [Effect::CancelTurn { answer: turn }]
         );
         let shown = tools(&state);
         assert_eq!(shown[0].consent, Consent::Unanswered);
@@ -4813,14 +4840,7 @@ mod tests {
 
         let (approval, effects) = ask(&mut state, "call_1", "bash", Value::Null, start);
 
-        assert_eq!(
-            effects,
-            [decide(
-                &approval,
-                "bash",
-                Ruling::Refuse(Refusal::Unanswered)
-            )]
-        );
+        assert_eq!(effects, [decide(&approval, Ruling::No(None))]);
         assert!(tools(&state).is_empty());
     }
 
@@ -4830,23 +4850,16 @@ mod tests {
 
         let (approval, effects) = ask(&mut state, "call_1", "bash", Value::Null, Instant::now());
 
-        assert_eq!(
-            effects,
-            [decide(
-                &approval,
-                "bash",
-                Ruling::Refuse(Refusal::Unanswered)
-            )]
-        );
+        assert_eq!(effects, [decide(&approval, Ruling::No(None))]);
     }
 
     #[test]
-    fn a_turn_that_ends_refuses_what_still_waits_and_says_so_in_the_record() {
+    fn a_turn_that_ends_says_in_the_record_what_nobody_answered() {
         let mut state = ChatState::new();
         let start = Instant::now();
         let turn = running(&mut state, start);
         started(&mut state, "call_0", "read_file", Value::Null);
-        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+        ask(&mut state, "call_1", "bash", Value::Null, start);
 
         let effects = state.apply(Event::Finished {
             answer: turn,
@@ -4857,13 +4870,7 @@ mod tests {
             at: start + LATER,
         });
 
-        assert_eq!(
-            effects,
-            [
-                decide(&approval, "bash", Ruling::Refuse(Refusal::Unanswered)),
-                Effect::StopClock,
-            ]
-        );
+        assert_eq!(effects, [Effect::StopClock]);
         let view = state.view();
         let row = view.settled.last().expect("the answer row");
         assert_eq!(row.tools.len(), 2);
@@ -4882,14 +4889,7 @@ mod tests {
 
         let effects = ended(&mut state, "call_1", false);
 
-        assert_eq!(
-            effects,
-            [decide(
-                &approval,
-                "bash",
-                Ruling::Refuse(Refusal::Unanswered)
-            )]
-        );
+        assert_eq!(effects, []);
         assert_eq!(tools(&state)[0].consent, Consent::Unanswered);
         assert!(answer(&mut state, &approval, Answer::Yes, start + LATER).is_empty());
     }

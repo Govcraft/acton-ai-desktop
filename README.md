@@ -192,7 +192,7 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 - A changed rule ends every "Always allow this tool" you gave before, so `ask` asks again.
 - Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. Used for now, the line says what the next start will have.
 - The choice is not offered when the model has no tools in this chat.
-- Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. If the file itself said deny when the chat was opened, the window asks about each change until the next start instead.
+- Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. That also holds for a chat that was opened with deny in the file.
 
 A cap or a price is not taken away here. That is done in the setup file.
 

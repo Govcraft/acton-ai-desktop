@@ -440,7 +440,7 @@ async fn a_setup_that_came_with_the_folder_loosens_nothing() -> anyhow::Result<(
 
     assert_eq!(opened.using.model, "qwen3:8b");
     assert!(
-        opened.engine.gate().is_some(),
+        opened.engine.approvals().is_some(),
         "nothing asks before a call that can change something"
     );
     assert!(

@@ -17,7 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
-use acton_ai::memory::{FactInQuestion, FactStoreConfig, MemoryNews, MemoryTold};
+use acton_ai::memory::{
+    FactStoreConfig, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL, MemoryNews, MemoryTold,
+};
+use serde_json::Value;
 
 pub use chat::{ForChat, Remembering, open};
 
@@ -196,18 +199,101 @@ pub struct InQuestion {
     pub becomes: Option<Arc<str>>,
 }
 
-impl From<FactInQuestion> for InQuestion {
-    fn from(found: FactInQuestion) -> Self {
-        Self {
-            now: Arc::from(found.now.content),
-            becomes: found.becomes.map(Arc::from),
-        }
+/// The names the engine's approval desk shows a fact's text under among the
+/// arguments of a call: what it says, where the call leaves the text alone
+/// or forgets it.
+const FACT: &str = "fact";
+/// What it says before a correction.
+const FACT_WAS: &str = "fact was";
+/// What it says after one. The desk shows it in the place of the argument
+/// that the model gave the new text in.
+const FACT_WILL_BE: &str = "fact will be";
+/// That argument.
+const NEW_TEXT: &str = "content";
+
+/// Splits what the engine's approval desk shows of a call into the
+/// arguments the model gave and the fact the call is about.
+///
+/// The desk takes arguments of these names out of a call before it adds its
+/// own, so what is found here is what the store says and never what a model
+/// wrote. That holds for the two tools that change a fact. The arguments of
+/// any other call are left as they are, and so are those of a call whose
+/// fact the store did not say in time.
+#[must_use]
+pub fn lifted_fact(tool: &str, mut arguments: Value) -> (Value, Option<InQuestion>) {
+    if ![MEMORY_UPDATE_TOOL, MEMORY_FORGET_TOOL].contains(&tool) {
+        return (arguments, None);
     }
+    let Some(shown) = arguments.as_object_mut() else {
+        return (arguments, None);
+    };
+    let mut taken = |name: &str| match shown.remove(name) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    let (says, was, will_be) = (taken(FACT), taken(FACT_WAS), taken(FACT_WILL_BE));
+    let becomes = will_be.as_deref().map(Arc::from);
+    if let Some(text) = will_be {
+        shown.insert(NEW_TEXT.to_owned(), Value::String(text));
+    }
+    let fact = was.or(says).map(|now| InQuestion {
+        now: Arc::from(now),
+        becomes,
+    });
+    (arguments, fact)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_fact_is_lifted_out_of_what_the_desk_shows() {
+        let fact = |becomes: Option<&str>| {
+            Some(InQuestion {
+                now: Arc::from("It is grey."),
+                becomes: becomes.map(Arc::from),
+            })
+        };
+        // A correction: the new text goes back to where the model gave it.
+        assert_eq!(
+            lifted_fact(
+                MEMORY_UPDATE_TOOL,
+                json!({ "id": "a", "fact was": "It is grey.", "fact will be": "It is pied." })
+            ),
+            (
+                json!({ "id": "a", "content": "It is pied." }),
+                fact(Some("It is pied."))
+            )
+        );
+        // One of the tags alone, and a fact that goes.
+        for (tool, given) in [
+            (MEMORY_UPDATE_TOOL, json!({ "id": "a", "tags": ["cat"] })),
+            (MEMORY_FORGET_TOOL, json!({ "id": "a" })),
+        ] {
+            let mut shown = given.clone();
+            shown["fact"] = json!("It is grey.");
+            assert_eq!(lifted_fact(tool, shown), (given, fact(None)), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_call_with_no_fact_to_show_stays_as_it_is() {
+        for (tool, given) in [
+            // The store did not answer in time.
+            (
+                MEMORY_UPDATE_TOOL,
+                json!({ "id": "a", "content": "It is pied." }),
+            ),
+            (MEMORY_FORGET_TOOL, Value::Null),
+            // Another tool may have an argument of that name.
+            ("add_note", json!({ "fact": "It is grey." })),
+        ] {
+            assert_eq!(lifted_fact(tool, given.clone()), (given, None), "{tool}");
+        }
+    }
 
     fn at(file: &str) -> Wanted {
         Wanted::On(FactStoreConfig::at(file))

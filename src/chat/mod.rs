@@ -2,11 +2,11 @@
 
 mod back;
 pub(crate) mod command;
-pub mod gate;
 mod keys;
 mod look;
 pub mod noted;
 pub mod proposal;
+mod questions;
 pub mod session;
 pub mod state;
 pub mod tools;

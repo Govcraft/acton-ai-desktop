@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::agreements::Agreements;
+use acton_ai::approval::desk::Approvals;
 use acton_ai::attention::Attention;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
@@ -37,7 +38,6 @@ use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::calling::{self, Caller};
 use crate::caps::{Books, Counted};
 use crate::catalog::{self, Catalog};
-use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
@@ -324,9 +324,9 @@ pub struct Engine {
     settings_tool: Option<StartedSettingsTool>,
     /// The root of the app's own actors, which stops before the engine.
     workspace: ActorHandle,
-    /// What every call that can change something has to pass, when the
-    /// window is the one that decides.
-    gate: Option<Gate>,
+    /// The engine's approval desk, which every call that can change
+    /// something has to pass. `None` when the model has no tools.
+    approvals: Option<Approvals>,
     /// What the setup said about changes.
     changes: Option<Changes>,
     /// Why the model has no tools, when it has none.
@@ -469,12 +469,14 @@ impl ToolSetup {
     /// person agreed to, and their settings in the usual places. The app
     /// names what is its own.
     ///
-    /// Nobody is named here to ask. The engine refuses every call that
-    /// could change something until it is given the app's [`Gate`], and
-    /// that is given to the builder itself: the engine leaves out the one
-    /// a start names where a setup lists tools, and a setup that lists
-    /// tools and refuses changes would then run what it lists.
-    fn start(&self, closed: &Closed, file: Option<&Path>) -> SafeStart {
+    /// Every call that could change something goes to `approvals`, the
+    /// engine's desk for that, which refuses it until somebody staffs it.
+    fn start(
+        &self,
+        closed: &Closed,
+        file: Option<&Path>,
+        approvals: Option<&Approvals>,
+    ) -> SafeStart {
         let start = match self {
             Self::In { folder, .. } => closed
                 .own
@@ -483,6 +485,7 @@ impl ToolSetup {
             // Without tools there is nothing to keep out of them.
             Self::Off(_) => SafeStart::without_tools(),
         };
+        let start = approvals.into_iter().fold(start, SafeStart::ask_through);
         let start = closed.sign_ins.iter().fold(start, SafeStart::sign_in);
         file.into_iter().fold(start, SafeStart::settings_file)
     }
@@ -778,9 +781,9 @@ fn configured(
             sandbox,
         } => {
             // The engine is told the window's own rule about changes, the
-            // one the gate starts with, so that the settings page can
-            // change it while the engine runs. It is never told what the
-            // file says.
+            // one its approval desk starts with, so that the settings page
+            // can change it while the engine runs. It is never told what
+            // the file says.
             let config = setup::with_approval(config, *changes);
             let config = servers::started_in(config, folder);
             let config = skills::looked_for_in(config, folder);
@@ -800,30 +803,6 @@ fn configured(
     builder
         .safe_start(config, start)
         .context("the setup could not be applied")
-}
-
-/// Gives the builder the gate every call that can change something has to
-/// pass, where the model has tools.
-fn with_gate(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Option<Gate>) {
-    let ToolSetup::In { changes, .. } = tools else {
-        return (builder, None);
-    };
-    // A setup that lists the tools that may run has approved them in
-    // writing. The engine's own rules refuse every other call, and nobody
-    // is asked. The gate is there all the same, for the person can refuse
-    // changes on the settings page, and that comes before the list.
-    //
-    // In any other chat every command waits for the person, or is refused.
-    // The engine's safe start counts on that: where nothing else keeps a
-    // command from a sign-in saved inside the folder, it says so once it
-    // has started, and the session then takes no "always" for the shell.
-    let gate = Gate::new(*changes);
-    let asked = gate.clone();
-    let builder = builder.on_tool_approval(move |invocation| {
-        let gate = asked.clone();
-        async move { gate.decide(invocation).await }
-    });
-    (builder, Some(gate))
 }
 
 impl Engine {
@@ -873,6 +852,13 @@ impl Engine {
         });
         let tools = tools.kept_from(&closed, lists_tools);
         let folder = tools.folder().map(Path::to_path_buf);
+        // A setup may let every call run unasked. The app never does, and a
+        // person is always there to ask. Where the setup lists the tools
+        // that may run, the desk lets those run, unless changes are
+        // refused: that comes before the list.
+        let approvals = tools
+            .folder()
+            .map(|_| Approvals::as_configured().never_unasked());
         // Nor do the file tools reach into the file of the facts. That is
         // no reason to take them away: the memory tools change the same
         // facts. So it is closed to them here, and not above.
@@ -882,6 +868,7 @@ impl Engine {
                 ..Closed::default()
             }),
             source.as_ref().map(|source| source.file.as_path()),
+            approvals.as_ref(),
         );
         let builder = ActonAI::builder().app_name(setup::APP);
         // The models of the setup, for saying where each provider's turns
@@ -932,7 +919,6 @@ impl Engine {
             Some(file) => builder.config_file(file),
             None => builder,
         };
-        let (builder, gate) = with_gate(builder, &tools);
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
             .start_without_what_failed()
@@ -1116,6 +1102,10 @@ impl Engine {
             }
             None => Arc::default(),
         };
+        // A question about a remembered fact shows what the fact says.
+        if let (Some(desk), Some(memory)) = (&approvals, remembering) {
+            desk.show_facts_of(memory.handle());
+        }
         let start = session::Start {
             answers: Answers {
                 provider: Arc::from(answering),
@@ -1125,6 +1115,7 @@ impl Engine {
             roster: Some(roster.clone()),
             carried,
             saving,
+            approvals: approvals.clone(),
             each_time: if safeguards.shell_each_time {
                 Arc::from([Arc::from(trust::SHELL)])
             } else {
@@ -1138,6 +1129,7 @@ impl Engine {
             spend,
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
+            by_list: lists_tools,
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
             guided: steering.guided,
             memory: remembering.cloned(),
@@ -1185,14 +1177,7 @@ impl Engine {
             })
             .await
             .context("the session did not start")?;
-        // From here on a call that can change something has someone to ask.
-        if let Some(gate) = &gate {
-            gate.staff(session.clone());
-            if let Some(memory) = remembering {
-                gate.remember(memory.clone());
-            }
-        }
-        // And a proposal has someone to be put to.
+        // A proposal has someone to be put to from here on.
         if let Some(asker) = asker.current() {
             asker
                 .send(proposal::Staffed {
@@ -1315,7 +1300,7 @@ impl Engine {
                 listing: listed,
                 settings_tool,
                 workspace: (*workspace).clone(),
-                gate,
+                approvals,
                 changes,
                 no_tools,
                 safeguards,
@@ -1336,8 +1321,8 @@ impl Engine {
     /// What the engine asks before a call that can change something runs.
     /// `None` when the model has no tools.
     #[must_use]
-    pub fn gate(&self) -> Option<Gate> {
-        self.gate.clone()
+    pub const fn approvals(&self) -> Option<&Approvals> {
+        self.approvals.as_ref()
     }
 
     /// The tools the model has, as the engine itself reports them: the

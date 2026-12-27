@@ -13,19 +13,18 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use acton_ai::approval::desk::Approvals;
+use acton_ai::approval::refusal;
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_ai::types::{CorrelationId, TurnId};
 use acton_ai_desktop::bridge::{Bridge, Feed};
-use acton_ai_desktop::chat::gate::Gate;
 use acton_ai_desktop::chat::{
     Answer, ApprovalId, ChatView, Consent, Ending, Intent, Progress, Step, ToolCall,
 };
 use acton_ai_desktop::engine::{self, Engine, Launch, Model, Opening, Shutdown, Source, ToolSetup};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{Candidate, Origin};
-use acton_ai_desktop::trust::{
-    self, Changes, Closed, Confinement, NoFolder, Refusal, Safeguards, Sandbox, Tools,
-};
+use acton_ai_desktop::trust::{Changes, Closed, Confinement, NoFolder, Safeguards, Sandbox, Tools};
 use acton_reactive::prelude::*;
 use serde_json::json;
 
@@ -233,7 +232,7 @@ async fn the_engine_reports_the_folder_and_the_rule() -> anyhow::Result<()> {
 async fn a_model_with_no_folder_has_no_tools() -> anyhow::Result<()> {
     let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
     assert!(matches!(engine.tools(), Tools::Off(_)));
-    assert!(engine.gate().is_none());
+    assert!(engine.approvals().is_none());
 
     // The scripted model calls a tool only when it is offered one.
     ask(&bridge, "write notes.txt");
@@ -760,13 +759,19 @@ async fn a_setup_that_refuses_changes_never_asks_and_never_runs_them() -> anyhow
     engine.shutdown().await
 }
 
-/// Puts a question to the engine's own gate while a turn runs, as the engine
-/// does, and gives back the wait for its decision.
-async fn asked_at_the_gate(
+/// The engine's approval desk, which its tool calls go through.
+fn desk(engine: &Engine) -> Approvals {
+    let desk = engine.approvals();
+    desk.expect("the model has tools in this setup").clone()
+}
+
+/// Puts a question to the engine's own approval desk while a turn runs, as
+/// the engine does, and gives back the wait for its decision.
+async fn asked_at_the_desk(
     engine: &Engine,
     bridge: &mut Bridge,
-) -> anyhow::Result<tokio::task::JoinHandle<ApprovalDecision>> {
-    let gate = engine.gate().expect("the window decides in this setup");
+) -> tokio::task::JoinHandle<ApprovalDecision> {
+    let desk = desk(engine);
     ask(bridge, "never answered");
     until(&mut bridge.feed, "the model had the question", |view| {
         view.live
@@ -774,97 +779,123 @@ async fn asked_at_the_gate(
             .is_some_and(|live| live.step == Step::Thinking)
     })
     .await;
-    let decision = tokio::spawn(async move { gate.decide(a_write()).await });
-    until(&mut bridge.feed, "the question was up", |view| {
-        view.live
-            .as_ref()
-            .is_some_and(|live| live.tools.iter().any(ToolCall::is_asking))
-    })
-    .await;
-    Ok(decision)
+    let decision = tokio::spawn(async move { desk.decide(a_write()).await });
+    questions(&mut bridge.feed, 1).await;
+    decision
 }
 
-fn declined() -> ApprovalDecision {
-    ApprovalDecision::Declined { words: None }
-}
-
-fn no_answer() -> ApprovalDecision {
-    trust::refuse("write_file", Refusal::Unanswered)
+/// The decision, which has to come soon and must not let the call run.
+async fn a_no(waiting: tokio::task::JoinHandle<ApprovalDecision>) -> anyhow::Result<()> {
+    let decision = tokio::time::timeout(PATIENCE, waiting).await??;
+    assert!(
+        matches!(
+            decision,
+            ApprovalDecision::Declined { .. } | ApprovalDecision::Deny { .. }
+        ),
+        "{decision:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn calls_that_wait_at_once_are_each_answered_by_name() -> anyhow::Result<()> {
+async fn calls_that_wait_at_once_are_asked_about_one_after_the_other() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
-    let first = asked_at_the_gate(&engine, &mut bridge).await?;
+    let first = asked_at_the_desk(&engine, &mut bridge).await;
     // A second call asks while the first still waits.
-    let gate = engine.gate().expect("the window decides in this setup");
+    let desk = desk(&engine);
     let second = tokio::spawn(async move {
         let mut call = a_write();
         call.tool_call_id = "another_call_from_the_test".to_owned();
         call.arguments = json!({ "path": "other.txt", "content": "no" });
-        gate.decide(call).await
+        desk.decide(call).await
     });
-    let asked = questions(&mut bridge.feed, 2).await;
-    let approval = |file: &str| {
-        asked
-            .iter()
-            .find(|(path, _)| path == file)
-            .map(|(_, approval)| approval.clone())
-            .unwrap_or_else(|| panic!("no question about {file}: {asked:?}"))
-    };
 
-    // The second one first, so an answer that went to "the question that is
-    // up" and not to the one it names would be told apart.
-    reply(&bridge, &approval("other.txt"), Answer::Yes);
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked[0].0, "never.txt");
+    reply(&bridge, &asked[0].1, Answer::No);
+    a_no(first).await?;
+
+    let view = until(&mut bridge.feed, "the second question was up", |view| {
+        open_questions(view)
+            .iter()
+            .any(|(path, _)| path == "other.txt")
+    })
+    .await;
+    assert!(!second.is_finished(), "the other call still waits");
+    reply(&bridge, &open_questions(&view)[0].1, Answer::Yes);
     assert_eq!(
         tokio::time::timeout(PATIENCE, second).await??,
         ApprovalDecision::Approve
     );
-    assert!(!first.is_finished(), "the other call still waits");
-
-    reply(&bridge, &approval("never.txt"), Answer::No);
-    assert_eq!(tokio::time::timeout(PATIENCE, first).await??, declined());
     engine.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_turn_tells_the_engine_no() -> anyhow::Result<()> {
+async fn a_question_after_a_stopped_one_is_asked() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
-    let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
-    let decision = asked_at_the_gate(&engine, &mut bridge).await?;
-
+    let (engine, mut bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
+    ask(&bridge, "write first.txt");
+    questions(&mut bridge.feed, 1).await;
     bridge.intents.send(Intent::Stop);
+    until(&mut bridge.feed, "the turn was stopped", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
 
-    assert_eq!(
-        tokio::time::timeout(PATIENCE, decision).await??,
-        no_answer()
-    );
+    // The desk asks one question at a time, so it has to have let go of
+    // the one the stopped turn left open.
+    ask(&bridge, "write second.txt");
+    let asked = questions(&mut bridge.feed, 1).await;
+    assert_eq!(asked[0].0, "second.txt");
+    reply(&bridge, &asked[0].1, Answer::Yes);
+    let view = until(&mut bridge.feed, "the second turn ended", |view| {
+        settled_turns(view, 2)
+    })
+    .await;
+
+    assert_eq!(view.settled[3].tools[0].consent, Consent::Allowed);
+    assert!(!folder.path().join("first.txt").exists());
+    assert!(folder.path().join("second.txt").exists());
     engine.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_that_ends_tells_the_engine_no() -> anyhow::Result<()> {
+async fn a_question_the_engine_gives_up_goes_from_the_window() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
-    let decision = asked_at_the_gate(&engine, &mut bridge).await?;
+    let decision = asked_at_the_desk(&engine, &mut bridge).await;
+
+    decision.abort();
+
+    let view = until(&mut bridge.feed, "the question was gone", |view| {
+        open_questions(view).is_empty()
+    })
+    .await;
+    let live = view.live.expect("the turn goes on");
+    assert_eq!(live.tools[0].consent, Consent::Unanswered);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_leaves_its_question_a_no() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
+    let decision = asked_at_the_desk(&engine, &mut bridge).await;
 
     // The session ends with the question open, and its supervisor starts
-    // another. Nothing answered, so the reply the engine waits for is
-    // dropped, and a dropped reply is a no.
+    // another. The desk puts the question to that one, which has no turn
+    // to ask it in.
     let mut session = engine.session();
     let previous = session.wait_running().await?;
     let next = session.status().generation().next();
     previous.stop().await?;
     tokio::time::timeout(PATIENCE, session.wait_generation(next)).await??;
 
-    assert_eq!(
-        tokio::time::timeout(PATIENCE, decision).await??,
-        no_answer()
-    );
-    // The new session knows of no question, and asks nobody about it. The
-    // session that ended may have shown its call as ended first, so this
-    // waits for what the new one rebuilds from the history.
+    a_no(decision).await?;
+    // The new session asks nobody about it. The session that ended may
+    // have shown its call as ended first, so this waits for what the new
+    // one rebuilds from the history.
     let view = until(
         &mut bridge.feed,
         "the new session showed the history without the call",
@@ -876,57 +907,45 @@ async fn a_session_that_ends_tells_the_engine_no() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn closing_the_app_tells_the_engine_no() -> anyhow::Result<()> {
+async fn closing_the_app_leaves_an_open_question_a_no() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
-    let decision = asked_at_the_gate(&engine, &mut bridge).await?;
+    let decision = asked_at_the_desk(&engine, &mut bridge).await;
 
     engine.shutdown().await?;
 
-    assert_eq!(
-        tokio::time::timeout(PATIENCE, decision).await??,
-        no_answer()
-    );
-    Ok(())
+    a_no(decision).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_with_no_turn_running_is_a_no() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, _bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
-    let gate = engine.gate().expect("the window decides in this setup");
+    let desk = desk(&engine);
 
-    let decision = tokio::time::timeout(PATIENCE, gate.decide(a_write())).await?;
+    a_no(tokio::spawn(async move { desk.decide(a_write()).await })).await?;
 
-    assert_eq!(decision, no_answer());
     engine.shutdown().await
 }
 
-#[tokio::test]
-async fn a_gate_with_nobody_to_ask_refuses_changes_and_lets_reading_through() {
-    let gate = Gate::new(Changes::Ask);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_refuses_changes_lets_reading_through() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (engine, _bridge) = launch(Pace::INSTANT, folder.path(), Changes::Refuse).await?;
+    let desk = desk(&engine);
 
-    assert_eq!(gate.decide(a_write()).await, no_answer());
     assert_eq!(
-        gate.decide(invocation("read_file", json!({ "path": "a.txt" })))
+        desk.decide(a_write()).await,
+        ApprovalDecision::Deny {
+            reason: refusal::by_mode("write_file")
+        }
+    );
+    assert_eq!(
+        desk.decide(invocation("grep", json!({ "pattern": "x" })))
             .await,
         ApprovalDecision::Approve
     );
-}
-
-#[tokio::test]
-async fn a_gate_that_refuses_changes_says_the_setup_does_not_allow_them() {
-    let gate = Gate::new(Changes::Refuse);
-
-    assert_eq!(
-        gate.decide(a_write()).await,
-        trust::refuse("write_file", Refusal::NotAllowed)
-    );
-    assert_eq!(
-        gate.decide(invocation("grep", json!({ "pattern": "x" })))
-            .await,
-        ApprovalDecision::Approve
-    );
+    engine.shutdown().await
 }
 
 /// A setup with one model on this machine and the sandbox switched off.

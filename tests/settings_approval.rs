@@ -35,7 +35,7 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What the model is told about a call the rule refused.
-const NOT_APPROVED: &str = "Changes are refused in this app";
+const BY_MODE: &str = "the approval mode refuses every tool that can change something";
 
 /// Waits until the settings look the way `seen` says.
 async fn shown(
@@ -430,7 +430,7 @@ async fn deny_from_the_page_refuses_the_next_call_and_asks_nobody() -> Outcome {
     assert!(!rig.note().exists(), "a refused call wrote the file");
     let results = last_results(&rig.model);
     assert!(
-        results.iter().any(|result| result.contains(NOT_APPROVED)),
+        results.iter().any(|result| result.contains(BY_MODE)),
         "{results:?}"
     );
     // For this chat only: the file is as it was, and the page says what
@@ -594,7 +594,7 @@ async fn a_setup_that_refuses_changes_refuses_the_tools_it_lists_too() -> Outcom
     assert!(!rig.note().exists(), "a refused call wrote the file");
     let told = last_results(&rig.model);
     assert!(
-        told.iter().any(|result| result.contains(NOT_APPROVED)),
+        told.iter().any(|result| result.contains(BY_MODE)),
         "{told:?}"
     );
     page.engine.shutdown().await?;
@@ -605,6 +605,27 @@ async fn a_setup_that_refuses_changes_refuses_the_tools_it_lists_too() -> Outcom
     assert_eq!(page.said.latest().changes, Some(Changes::AsListed));
     page.ask_unasked("Write the note.").await?;
     assert!(rig.note().exists(), "a listed tool did not run");
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_began_with_a_refusal_goes_over_to_the_setups_list() -> Outcome {
+    let rig = Rig::start().await?;
+    rig.write("[tool_policy]\nallow = [\"write_file\"]\n\n[cli]\napproval = \"deny\"\n")?;
+    let mut page = rig.open(Origin::Own).await?;
+    let held = page.held("ask", Keep::ThisRun).await?;
+    assert_eq!(page.go_ahead(&held).await?, Standing::Made { note: None });
+
+    // The window says what the engine does now: the list is the person's
+    // yes in writing.
+    said(&mut page.said, "the changed rule", |view| {
+        view.changes == Some(Changes::AsListed)
+    })
+    .await?;
+    page.ask_unasked("Write the note.").await?;
+    assert_eq!(std::fs::read_to_string(rig.note())?, "written");
+
     page.engine.shutdown().await?;
     Ok(())
 }

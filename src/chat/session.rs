@@ -6,17 +6,17 @@
 //! [`ChatState`], carries out the effects and publishes the new
 //! [`ChatView`]. It never waits for anything inside a handler.
 //!
-//! It also answers the engine's question "may this call run?". The engine
-//! asks with a request, and the session keeps the request's reply address
-//! until the person has answered in the window. A reply address that is
-//! dropped instead, because the turn was stopped or the session ended, is a
-//! no: the engine hears that no answer is coming and refuses the call.
+//! It also staffs the engine's approval desk. The desk decides which call
+//! needs a yes and puts the question to the session as a message. The
+//! session keeps the way back until the person has answered in the window,
+//! and takes the question down when the engine gives the call up.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use acton_ai::approval::desk::{Answered, Approvals, CallAnswered, Question};
 use acton_ai::config::tool::{
     ConversationOn, PersonSpoke, ProposalAnswer, ProposalAnswered, ProposalStillOpen,
     ProposalWithdrawn, ProposeSetting,
@@ -27,7 +27,7 @@ use acton_ai::input::Waiting;
 use acton_ai::kept_files::TurnChanges;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
-use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+use acton_ai::policy::ToolInvocation;
 use acton_ai::prelude::LimitsChanged;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{AnsweredBy, Dollars};
@@ -40,6 +40,7 @@ use super::command::{self, Over, WentBack};
 pub use super::keys::Keys;
 use super::noted::{ends_in_a_note, restored_rows};
 use super::proposal::{Proposal, Verdict, chat_on};
+use super::questions::{LetGo, OpenCall};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, take_out};
 use super::tools::{Answer, ApprovalId};
 use super::turn::{
@@ -49,12 +50,12 @@ pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
 use crate::copies::Copies;
-use crate::memory::{InQuestion, Remembering};
+use crate::memory::{Remembering, lifted_fact};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
 use crate::records::Recording;
 use crate::roster::{Known, Roster};
-use crate::trust::{self, Changes};
+use crate::trust::Changes;
 
 /// How often the elapsed time of a running turn is refreshed.
 const TICK: Duration = Duration::from_millis(100);
@@ -268,8 +269,11 @@ pub struct Start {
     /// Where each turn is saved when it ends. `None` for a session that
     /// is not saved.
     pub saving: Option<Saving>,
-    /// The tools the person is asked about every time, by name: the
-    /// shell, where nothing else keeps a command from a saved sign-in.
+    /// The engine's approval desk, which asks the session before a call
+    /// that can change something runs. `None` where the model has no tools.
+    pub approvals: Option<Approvals>,
+    /// The tools the desk has the person asked about every time, by name:
+    /// the shell, where nothing else keeps a command from a saved sign-in.
     pub each_time: Arc<[Arc<str>]>,
     /// The engine's books, where it keeps a count: each turn's task asks
     /// them what the answer cost and where the count stands.
@@ -294,6 +298,9 @@ pub struct Start {
     /// What happens to a call that can change something, as the engine
     /// starts. `None` where the model has no tools.
     pub changes: Option<Changes>,
+    /// Whether the setup lists the tools that may run, which then need no
+    /// yes unless changes are refused.
+    pub by_list: bool,
     /// The engine's actor that holds the rules for a model's proposals to
     /// change a setting. `None` where the model has no way to make one.
     pub proposals: Option<ActorHandle>,
@@ -310,27 +317,11 @@ pub struct Start {
     pub shell: Option<ActorHandle>,
 }
 
-/// The engine asks whether a tool call may run. The reply is the decision.
-#[acton_message]
-pub(crate) struct MayRun {
-    /// The call.
-    pub(crate) invocation: ToolInvocation,
-    /// The remembered fact it would correct or forget.
-    pub(crate) about: Option<Arc<InQuestion>>,
-}
-
-impl Request for MayRun {
-    type Response = ApprovalDecision;
-}
-
-/// A decision on its way back to the engine.
-type Decided = (OutboundEnvelope, ApprovalDecision);
-
 /// Something the session hands to the engine before it takes its next
 /// message: a decision on a call, or a change to the turns from here on.
 enum Handed {
-    /// Whether a call may run, to the request that asked.
-    Decision(Decided),
+    /// Whether a call may run, on its way to the desk that asked.
+    Decision(OutboundEnvelope, Answered),
     /// The provider that answers from here on.
     Provider(Conversation, Arc<str>),
     /// How much reasoning the turns from here on ask for.
@@ -455,9 +446,10 @@ pub struct Session {
     stop: Option<oneshot::Sender<()>>,
     /// The repeating tick, while a turn runs.
     clock: Option<ScheduledSend>,
-    /// Where the engine waits for each open question's answer. Dropping an
-    /// entry tells the engine that no answer is coming.
-    waiting: HashMap<ApprovalId, OutboundEnvelope>,
+    /// The engine's approval desk, which the session staffs.
+    approvals: Option<Approvals>,
+    /// The questions the desk waits to have answered.
+    waiting: HashMap<ApprovalId, OpenCall>,
     /// What the engine can answer with, for asking it again.
     roster: Option<Roster>,
     /// What it last said it has.
@@ -506,6 +498,7 @@ impl Default for Session {
             conversation: None,
             stop: None,
             clock: None,
+            approvals: None,
             waiting: HashMap::new(),
             roster: None,
             known: Known::default(),
@@ -602,10 +595,11 @@ pub fn configure(
         .missing_prices(unpriced.unwrap_or_default())
         .put_right_by(remedies)
         .ruled(changes)
-        .listing(start.changes == Some(Changes::AsListed))
+        .listing(start.by_list)
         .keeping_files(start.copies.is_some(), ends_in_a_note(&history))
         .being_saved(start.saving.is_some())
         .allowing(always);
+    session.model.approvals.clone_from(&start.approvals);
     session.model.books.clone_from(&start.books);
     session.model.recording.clone_from(&start.recording);
     session.model.copies.clone_from(&start.copies);
@@ -749,21 +743,27 @@ pub fn configure(
                 .unwrap_or_default();
             Reply::pending(deliver(handed))
         })
-        .mutate_on::<MayRun>(|actor, ctx| {
+        .mutate_on::<Question>(|actor, ctx| {
+            let question = ctx.message();
+            // The question gets a name of its own, and the way back to the
+            // desk waits under that name for the person's answer.
+            let approval = ApprovalId::new();
+            let open = OpenCall::new(
+                question,
+                ctx.reply_envelope(),
+                approval.clone(),
+                actor.handle(),
+            );
+            actor.model.waiting.insert(approval.clone(), open);
             let ToolInvocation {
                 tool_name,
                 arguments,
                 tool_call_id,
                 ..
-            } = ctx.message().invocation.clone();
-            let fact = ctx.message().about.clone();
-            // The question gets a name of its own, and the engine's reply
-            // address waits under that name for the person's answer.
-            let approval = ApprovalId::new();
-            actor
-                .model
-                .waiting
-                .insert(approval.clone(), ctx.reply_envelope());
+            } = question.invocation.clone();
+            // The desk shows what a fact says among the arguments, and the
+            // window has a place of its own for it.
+            let (arguments, fact) = lifted_fact(&tool_name, arguments);
             let at = now(actor);
             Reply::pending(deliver(advance(
                 actor,
@@ -772,10 +772,37 @@ pub fn configure(
                     call: Arc::from(tool_call_id),
                     tool: Arc::from(tool_name),
                     arguments: Arc::new(arguments),
-                    fact,
+                    fact: fact.map(Arc::new),
                     at,
                 },
             )))
+        })
+        .mutate_on_sync::<LetGo>(|actor, ctx| {
+            let approval = ctx.message().approval.clone();
+            // The person may have answered first. Otherwise there is nobody
+            // to answer: the desk drops the question by itself.
+            if actor.model.waiting.remove(&approval).is_some() {
+                note(actor, Event::LetGo { approval });
+            }
+        })
+        .mutate_on_sync::<CallAnswered>(|actor, ctx| {
+            let CallAnswered {
+                conversation,
+                turn,
+                call,
+                by,
+                ..
+            } = ctx.message();
+            let own = actor.model.conversation.as_ref().map(Conversation::id);
+            if own.is_none() || conversation.as_ref() != own {
+                return;
+            }
+            let event = Event::CallRuled {
+                turn: Arc::from(turn.to_string()),
+                call: Arc::from(call.as_str()),
+                by: *by,
+            };
+            note(actor, event);
         })
         .mutate_on::<LLMStreamToolResult>(|actor, ctx| {
             let result = ctx.message().clone();
@@ -1002,6 +1029,10 @@ pub fn configure(
             .keeper
             .as_ref()
             .map(|keeper| handle.create_envelope(Some(keeper.reply_address())));
+        // From here on a call that can change something has someone to be
+        // put to. A question that was open when the last session went is
+        // put to this one, and refused, for its turn is not here.
+        let staffing = actor.model.approvals.clone();
         // The engine starts out assuming that the chat holds no effort of
         // its own, and a session that was started again may be on another
         // provider than the engine started with.
@@ -1016,6 +1047,10 @@ pub fn configure(
             handle.subscribe::<LLMStreamToolResult>().await;
             handle.subscribe::<ConfigChanged>().await;
             handle.subscribe::<LimitsChanged>().await;
+            handle.subscribe::<CallAnswered>().await;
+            if let Some(desk) = staffing {
+                desk.staff(&handle).await;
+            }
             if let Some(asked) = asked {
                 asked.send(ListSettings).await;
             }
@@ -1024,11 +1059,13 @@ pub fn configure(
 
     // A session that stops hangs up its turn, so the task that waits on the
     // engine ends and the stop does not wait for the model. Every question
-    // still open goes with it, twice over: the engine lets go of a call
-    // whose turn was hung up, and the reply addresses kept here are dropped
-    // with the session, which tells the engine that no answer is coming.
+    // still open goes with it, for the engine lets go of a call whose turn
+    // was hung up. The stop does not wait for that either.
     session.before_stop(|actor| {
         hang_up(actor.model.stop.as_ref());
+        for open in actor.model.waiting.values() {
+            open.stop_watching();
+        }
         if let Some(clock) = actor.model.clock.as_ref() {
             clock.cancel();
         }
@@ -1151,25 +1188,38 @@ fn proposal_answered(
 
 /// [`advance`] for an event that settles no question.
 ///
-/// If one ever did, its decision would be dropped here, and a dropped
-/// decision is a refusal.
+/// If one ever did, its answer would be dropped here, and the call would
+/// wait on until its turn is stopped.
 fn note(actor: &mut ManagedActor<Started, Session>, event: Event) {
     drop(advance(actor, event));
 }
 
+/// Answers the desk with a no and what the person said with it. The desk
+/// takes the keys of the setup out of the words. It does not know the
+/// tokens of a sign-in, so those are taken out here. That looks at the
+/// disk, so it is not the session that waits for it.
+async fn decline_saying(keys: Option<Keys>, words: Arc<str>, open: OpenCall) {
+    let words = Keys::known(keys.as_ref())
+        .await
+        .taken_out_of(&words)
+        .map_or(words, Arc::from);
+    let (desk, answered) = open.answered(Ruling::No(Some(words)));
+    desk.send(answered).await;
+}
+
 /// Hands the engine what the session decided, in order.
 ///
-/// The one thing a handler of the session waits for. A decision goes into
-/// a channel whose other end is a request that is waiting for exactly
-/// this. A change of provider or of sampling is put in the conversation's
-/// queue, and nothing waits for it to be carried out. What the engine's
-/// rules about proposals are told is a message like any other. Because the session
-/// takes its next message only after this, the question that follows a
-/// pick is queued behind it and is answered by what was picked.
+/// The one thing a handler of the session waits for. An answer goes to the
+/// engine's approval desk, which never waits for the session. A change of
+/// provider or of sampling is put in the conversation's queue, and nothing
+/// waits for it to be carried out. What the engine's rules about proposals
+/// are told is a message like any other. Because the session takes its
+/// next message only after this, the question that follows a pick is
+/// queued behind it and is answered by what was picked.
 async fn deliver(handed: Vec<Handed>) {
     for handed in handed {
         match handed {
-            Handed::Decision((reply, decision)) => reply.send(decision).await,
+            Handed::Decision(desk, answered) => desk.send(answered).await,
             Handed::Provider(conversation, provider) => {
                 if let Err(error) = conversation.set_provider(&*provider).await {
                     tracing::warn!(%error, %provider, "the engine did not take the provider");
@@ -1184,19 +1234,6 @@ async fn deliver(handed: Vec<Handed>) {
             Handed::Command(command) => command.send().await,
         }
     }
-}
-
-/// Answers the engine's question with a no and what the person said with
-/// it. The engine takes the words as they are, for the model and for its
-/// own records, so what is a key is taken out of them first. That looks at
-/// the disk, so it is not the session that waits for it.
-async fn decline_saying(keys: Option<Keys>, words: Arc<str>, reply: OutboundEnvelope) {
-    let words = Keys::known(keys.as_ref())
-        .await
-        .taken_out_of(&words)
-        .unwrap_or_else(|| words.to_string());
-    let words = Some(words);
-    reply.send(ApprovalDecision::Declined { words }).await;
 }
 
 /// Has the shell run the person's command. `command` is what they typed
@@ -1236,26 +1273,17 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             let conversation = actor.model.conversation.clone()?;
             return Some(Handed::Sampling(conversation, effort));
         }
-        Effect::Decide {
-            approval,
-            tool,
-            ruling,
-        } => {
-            let reply = actor.model.waiting.remove(&approval)?;
-            let decision = match ruling {
-                Ruling::Approve => ApprovalDecision::Approve,
-                Ruling::AsListed => ApprovalDecision::AsListed,
-                Ruling::Decline(None) => ApprovalDecision::Declined { words: None },
-                Ruling::Decline(Some(words)) => {
-                    // Tracked, so stopping the session waits until the
-                    // engine has its answer.
-                    let told = decline_saying(actor.model.keys.clone(), words, reply);
-                    drop(actor.handle().tracker().spawn(told));
-                    return None;
-                }
-                Ruling::Refuse(why) => trust::refuse(&tool, why),
-            };
-            return Some(Handed::Decision((reply, decision)));
+        Effect::Decide { approval, ruling } => {
+            let open = actor.model.waiting.remove(&approval)?;
+            if let Ruling::No(Some(words)) = ruling {
+                // Tracked, so stopping the session waits until the desk
+                // has its answer.
+                let told = decline_saying(actor.model.keys.clone(), words, open);
+                drop(actor.handle().tracker().spawn(told));
+                return None;
+            }
+            let (desk, answered) = open.answered(ruling);
+            return Some(Handed::Decision(desk, answered));
         }
         Effect::AnswerProposal { id, answer } => return proposal_answered(actor, &id, answer),
         Effect::StartTurn {
