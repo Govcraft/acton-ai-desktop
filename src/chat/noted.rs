@@ -57,6 +57,17 @@ pub(super) fn restored_rows(message: &Message) -> Vec<Row> {
         .collect()
 }
 
+/// Whether the last thing the model was given is a note that is not drawn:
+/// it was told something after the last question or answer.
+pub(super) fn ends_in_a_note(history: &[Message]) -> bool {
+    history
+        .last()
+        .and_then(memory::note::read)
+        .is_some_and(|read| {
+            read.words.trim().is_empty() && matches!(read.notes.last(), Some(Noted::Other(_)))
+        })
+}
+
 /// The answer the messages of one turn give when they are drawn again:
 /// every piece the model wrote, a blank line between two. What the person
 /// said between them is no part of it.
@@ -274,6 +285,7 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
         cap: receipt.cap,
         bill: receipt.bill,
     });
+    row.turn = Some(kept.turn_id.clone());
     row
 }
 

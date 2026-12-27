@@ -33,6 +33,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
 use serde_json::Value;
 
+use super::back::Returns;
 use super::came::{self, Seen};
 use super::format;
 use super::reason::{self, Reasons};
@@ -84,6 +85,8 @@ pub struct Tooling {
     /// Whether the last turn was refused for a cap that the settings page
     /// can change.
     pub cap: bool,
+    /// What going back shows. `None` in a chat whose files have no copies.
+    pub returns: Option<Returns>,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
 }

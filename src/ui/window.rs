@@ -1,6 +1,7 @@
 //! The chat window.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +26,7 @@ use gpui_kit::{
 };
 
 use super::account::{AccountPanel, Lists};
+use super::back::Returns;
 use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
@@ -43,7 +45,9 @@ use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
 use crate::chat::state::{Answers, OPENS_AFTER};
-use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict, WasSent};
+use crate::chat::{
+    Answer, ApprovalId, Back, ChatView, EntryId, Intent, Queue, Stands, Verdict, WasSent,
+};
 use crate::engine::Shutdown;
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
@@ -218,6 +222,16 @@ pub(super) enum Way {
     Down,
 }
 
+/// What a change of the card about going back means for the list of turns,
+/// which are counted from 0.
+#[derive(Default)]
+struct CardMoved {
+    /// The turns that are drawn taller or shorter for it.
+    resized: Vec<usize>,
+    /// The turn whose card has something new to say.
+    shown: Option<usize>,
+}
+
 /// The chat window.
 ///
 /// It holds what the session last published, grouped into turns, and the
@@ -297,6 +311,13 @@ pub struct ChatWindow {
     sent: Option<WasSent>,
     /// What there is to say about the records of the turns.
     records: Option<News>,
+    /// Whether files can go back in this chat.
+    goes_back: bool,
+    /// The message the person thinks of going back to.
+    back: Option<Rc<Back>>,
+    /// The files the person marked to go back although somebody else
+    /// changed them.
+    marked: Vec<PathBuf>,
     /// What has the keyboard while the settings are open, so that the
     /// window's shortcuts go on working with the message box away.
     settings_focus: FocusHandle,
@@ -661,6 +682,9 @@ impl ChatWindow {
             sent_focus: cx.focus_handle(),
             sent: view.sent,
             records: view.records,
+            goes_back: view.goes_back,
+            back: view.back.map(Rc::new),
+            marked: Vec::new(),
             settings_focus,
             queued: None,
             pausing: false,
@@ -1606,7 +1630,13 @@ impl ChatWindow {
     }
 
     fn is_working(&self) -> bool {
-        self.turns.last().is_some_and(Turn::is_live)
+        self.turns.last().is_some_and(Turn::is_live) || self.is_putting_back()
+    }
+
+    fn is_putting_back(&self) -> bool {
+        self.back
+            .as_ref()
+            .is_some_and(|back| back.stands == Stands::Going)
     }
 
     /// Marks how the chat stands, and tells the person what there is to
@@ -1638,6 +1668,7 @@ impl ChatWindow {
         self.reached.clone_from(&view.reached);
         self.sent.clone_from(&view.sent);
         self.records.clone_from(&view.records);
+        let card = self.follow_back(view);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
         if let Some(changes) = view.changes {
@@ -1671,8 +1702,13 @@ impl ChatWindow {
                 if added > 0 {
                     let _ = scroller.append(added, cx);
                 }
-                if let Some(index) = resized {
+                for index in resized.into_iter().chain(card.resized) {
                     let _ = scroller.remeasure_items(index..index + 1, cx);
+                }
+                // What the card has to say may be out of sight: below the
+                // window as it opens, above it once it is shorter.
+                if let Some(index) = card.shown {
+                    let _ = scroller.scroll_to_item(index, cx);
                 }
             }
         });
@@ -1936,6 +1972,82 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    /// Takes over what the session says of going back.
+    fn follow_back(&mut self, view: &ChatView) -> CardMoved {
+        self.goes_back = view.goes_back;
+        if self.back.as_deref() == view.back.as_ref() {
+            return CardMoved::default();
+        }
+        let next = view.back.clone().map(Rc::new);
+        let before = std::mem::replace(&mut self.back, next);
+        // A mark is about the list it was made on.
+        self.marked.clear();
+        let turn = |back: &Rc<Back>| {
+            self.turns
+                .iter()
+                .position(|turn| turn.question.as_ref().is_some_and(|row| row.id == back.at))
+        };
+        let changed = [before.as_ref(), self.back.as_ref()];
+        CardMoved {
+            resized: changed.into_iter().flatten().filter_map(turn).collect(),
+            shown: self
+                .back
+                .as_ref()
+                .filter(|back| !matches!(back.stands, Stands::Looking | Stands::Going))
+                .and_then(turn),
+        }
+    }
+
+    /// Shows what going back to before a message would do to the files.
+    pub(super) fn go_back(&mut self, at: EntryId, _: &mut Window, _: &mut Context<Self>) {
+        if !self.is_working() && self.leaving.is_none() {
+            self.intents.send(Intent::GoBack { at });
+        }
+    }
+
+    /// Marks a file that somebody else changed to go back too, or takes the
+    /// mark away.
+    pub(super) fn mark(&mut self, path: &Path, turn: usize, cx: &mut Context<Self>) {
+        let before = self.marked.len();
+        self.marked.retain(|marked| marked != path);
+        if self.marked.len() == before {
+            self.marked.push(path.to_owned());
+        }
+        self.resized(turn, cx);
+    }
+
+    /// Puts the files back, as the card says. Only its own button gets
+    /// here.
+    pub(super) fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        let also = self.marked.clone();
+        self.intents.send(Intent::PutBack { also });
+        self.focus_the_box(window, cx);
+    }
+
+    /// Undoes the last going back.
+    pub(super) fn undo_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        self.intents.send(Intent::Undo);
+        self.focus_the_box(window, cx);
+    }
+
+    /// Closes the card about going back.
+    pub(super) fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.intents.send(Intent::Stay);
+        self.focus_the_box(window, cx);
+    }
+
+    /// The button that was pressed goes away with the press.
+    fn focus_the_box(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     /// Opens a tool call, or closes it again.
     pub(super) fn toggle(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
         if !self.opened.remove(&call) {
@@ -2131,6 +2243,8 @@ impl ChatWindow {
             cx.notify();
         } else if self.is_working() {
             self.stop_answer();
+        } else if self.back.is_some() {
+            self.stay(window, cx);
         } else {
             cx.propagate();
         }
@@ -2288,7 +2402,7 @@ impl ChatWindow {
     /// What a person can do, in the place of the chat.
     fn help_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         help::pane(
-            &help::sections(&self.tools, &self.memory),
+            &help::sections(&self.tools, &self.memory, self.goes_back),
             self.behind().as_ref(),
             &self.help_focus,
             palette,
@@ -2487,6 +2601,16 @@ impl ChatWindow {
                 .as_ref()
                 .map(|news| format::records_news(news).into()),
             cap: self.cap_to_change().is_some(),
+            returns: self.goes_back.then(|| Returns {
+                open: self.back.clone(),
+                marked: self.marked.as_slice().into(),
+                folder: match &self.tools {
+                    Tools::On { folder, .. } => Some(folder.as_path().into()),
+                    Tools::Off(_) => None,
+                },
+                home: chrome::home().map(Into::into),
+                busy: self.is_working() || self.leaving.is_some(),
+            }),
             window: cx.weak_entity(),
         };
         body.child(

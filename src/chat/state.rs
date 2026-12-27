@@ -11,11 +11,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::{Goes, Waiting};
+use acton_ai::kept_files::TurnChanges;
 use acton_ai::policy::Refused;
 use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
@@ -25,6 +27,7 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::Queue;
+use super::back::{Back, Done, Going, Returning, Stands};
 use super::look::{Look, WasSent};
 use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
@@ -70,6 +73,7 @@ impl Row {
             attached: Attached::default(),
             unseen: None,
             said: Arc::default(),
+            turn: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl Row {
             attached: Attached::default(),
             unseen: None,
             said: Arc::default(),
+            turn: None,
         }
     }
 
@@ -238,6 +243,10 @@ pub struct Row {
     /// What the person said while an answer was on its way, in the order
     /// it went in.
     pub said: Arc<[Said]>,
+    /// The engine's own name for the turn an answer is from, however it
+    /// ended. `None` where it is not known, as for a chat that was saved
+    /// without one.
+    pub turn: Option<TurnId>,
 }
 
 /// What a running turn is doing right now.
@@ -358,15 +367,16 @@ pub(super) fn take_out(queue: &mut Queue, messages: &[MessageId]) -> Vec<Waiting
 ///
 /// A question a command was run after is asked as a new one, answered or
 /// not: what the command printed stands after it, and the model is to read
-/// that before it answers.
-fn retry_of(settled: &[Row]) -> Option<(Retry, &Row)> {
+/// that before it answers. So is one after which the model was `told`
+/// something else.
+fn retry_of(settled: &[Row], told: bool) -> Option<(Retry, &Row)> {
     let question = settled.iter().rfind(|row| row.role == Role::User)?;
     let settles = settled.last().is_some_and(|last| match last.role {
         Role::Assistant => last.ending == Ending::Complete,
         Role::Command => true,
         Role::User => false,
     });
-    let retry = if settles {
+    let retry = if settles || told {
         Retry::AskAgain
     } else {
         Retry::TryAgain
@@ -418,6 +428,14 @@ pub struct ChatView {
     /// What the person should know about the records of the turns. `None`
     /// once another turn was started.
     pub records: Option<News>,
+    /// Whether files can go back in this chat: copies are made of those
+    /// its turns change.
+    pub goes_back: bool,
+    /// The message the person thinks of going back to.
+    pub back: Option<Back>,
+    /// Whether the model was told after the last question that files were
+    /// put back.
+    pub told: bool,
 }
 
 impl ChatView {
@@ -425,10 +443,18 @@ impl ChatView {
     /// a turn or a command runs, and when nothing was asked yet.
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
-        if self.live.is_some() || self.running.is_some() {
+        if self.live.is_some() || self.running.is_some() || self.is_putting_back() {
             return None;
         }
-        retry_of(&self.settled).map(|(retry, _)| retry)
+        retry_of(&self.settled, self.told).map(|(retry, _)| retry)
+    }
+
+    /// Whether files are being put back. Nothing else runs meanwhile.
+    #[must_use]
+    pub fn is_putting_back(&self) -> bool {
+        self.back
+            .as_ref()
+            .is_some_and(|back| back.stands == Stands::Going)
     }
 }
 
@@ -782,6 +808,36 @@ pub enum Event {
     /// A turn's record was written, or was not, and there is something to
     /// say about it.
     OfTheRecords(News),
+    /// The person wants to see what going back to before a message would
+    /// do to the files.
+    GoingBack {
+        /// The message.
+        at: EntryId,
+    },
+    /// The engine said what the turns of the chat changed, or why it can't.
+    ChangesListed {
+        /// The message the person looked at then.
+        at: EntryId,
+        /// What each turn changed, the oldest first.
+        changes: Result<Vec<TurnChanges>, Arc<str>>,
+    },
+    /// The person picked: the files go back.
+    PutBack {
+        /// The files that go back although somebody else changed them.
+        also: Vec<PathBuf>,
+    },
+    /// The person wants the last going back undone.
+    UndoRequested,
+    /// The files are back, or why they are not. The engine's history has
+    /// what the model is told about it.
+    FilesPutBack {
+        /// What came of it.
+        result: Result<Done, Arc<str>>,
+        /// When.
+        at: Instant,
+    },
+    /// The person does not want to go back, or has read what came of it.
+    BackClosed,
     /// The person picked what answers from the next message on. Only a
     /// provider the engine has gets here.
     Picked {
@@ -852,6 +908,14 @@ pub enum Effect {
         /// The turn.
         turn: TurnId,
     },
+    /// Have the engine say what the turns changed, for
+    /// [`Event::ChangesListed`].
+    ListChanges {
+        /// The message it is asked for.
+        at: EntryId,
+    },
+    /// Put files back and tell the model, for [`Event::FilesPutBack`].
+    PutBack(Going),
     /// Start sending [`Event::Ticked`].
     StartClock,
     /// Stop sending [`Event::Ticked`].
@@ -1050,6 +1114,8 @@ struct Arrived {
     elapsed: Duration,
     /// The model the question went to.
     model: Arc<str>,
+    /// The engine's name for the turn, once it has said so.
+    engine: Option<Arc<str>>,
 }
 
 impl Arrived {
@@ -1063,8 +1129,14 @@ impl Arrived {
             checked,
             elapsed,
             model,
+            engine,
         } = self;
         let sources = Arc::new(sources(&tools));
+        let named = match (&engine, &outcome) {
+            (None, Outcome::Answered { turn, .. }) => Some(&**turn),
+            (engine, _) => engine.as_deref(),
+        };
+        let named = named.and_then(|name| TurnId::parse(name).ok());
         match outcome {
             Outcome::Answered {
                 text,
@@ -1104,6 +1176,7 @@ impl Arrived {
                 attached: Attached::default(),
                 unseen: unseen.map(Arc::new),
                 said,
+                turn: named,
             },
             Outcome::Stopped => Row {
                 id: answer,
@@ -1118,6 +1191,7 @@ impl Arrived {
                 attached: Attached::default(),
                 unseen: None,
                 said,
+                turn: named,
             },
             Outcome::Failed { reason, reached: _ } => Row {
                 id: answer,
@@ -1132,6 +1206,7 @@ impl Arrived {
                 attached: Attached::default(),
                 unseen: None,
                 said,
+                turn: named,
             },
         }
     }
@@ -1153,6 +1228,7 @@ pub fn cut_off(live: &LiveView, outcome: Outcome, model: Arc<str>) -> Row {
         checked: live.checked.clone(),
         elapsed: live.elapsed,
         model,
+        engine: None,
     }
     .ended(outcome)
 }
@@ -1228,6 +1304,8 @@ pub struct ChatState {
     /// What the turns sent the model, and which of them is looked at.
     look: Look,
     records: Option<News>,
+    /// Going back to before a message.
+    returning: Returning,
     /// Whether the setup's list of tools stands in for the question, so
     /// that a rule that stops refusing goes back to the list.
     by_list: bool,
@@ -1376,6 +1454,15 @@ impl ChatState {
     #[must_use]
     pub const fn listing(mut self, by_list: bool) -> Self {
         self.by_list = by_list;
+        self
+    }
+
+    /// The same where copies are made of the files its turns change, if
+    /// `kept` says so: those can go back. `told` is whether the model was
+    /// told after the last question that some did.
+    #[must_use]
+    pub fn keeping_files(mut self, kept: bool, told: bool) -> Self {
+        self.returning = Returning::of(kept, told);
         self
     }
 
@@ -1582,6 +1669,30 @@ impl ChatState {
                 self.records = Some(news);
                 Vec::new()
             }
+            Event::GoingBack { at } => {
+                let looks = !self.is_busy() && self.returning.look_at(at.clone(), &self.settled);
+                looks
+                    .then_some(Effect::ListChanges { at })
+                    .into_iter()
+                    .collect()
+            }
+            Event::ChangesListed { at, changes } => {
+                self.returning.listed(&at, changes, &self.settled);
+                Vec::new()
+            }
+            Event::PutBack { also } => self.goes(|returning, rows| returning.pick(&also, rows)),
+            Event::UndoRequested => self.goes(Returning::undo),
+            Event::FilesPutBack { result, at } => {
+                if self.returning.came(result) {
+                    self.go_on(at)
+                } else {
+                    Vec::new()
+                }
+            }
+            Event::BackClosed => {
+                self.returning.close();
+                Vec::new()
+            }
             Event::Picked { provider, model } => {
                 if self.answers.provider == provider {
                     return Vec::new();
@@ -1634,7 +1745,22 @@ impl ChatState {
                 .look
                 .shown(self.live.as_ref().and_then(|live| live.engine.as_deref())),
             records: self.records.clone(),
+            goes_back: self.returning.is_kept(),
+            back: self.returning.open().cloned(),
+            told: self.returning.has_told(),
         }
+    }
+
+    /// Has files put back, as `pick` says. Not while something runs: a
+    /// turn or a command may be changing the same files.
+    fn goes(&mut self, pick: impl FnOnce(&mut Returning, &[Row]) -> Option<Going>) -> Vec<Effect> {
+        if self.is_busy() {
+            return Vec::new();
+        }
+        pick(&mut self.returning, &self.settled)
+            .map(Effect::PutBack)
+            .into_iter()
+            .collect()
     }
 
     fn submitted(
@@ -1694,13 +1820,14 @@ impl ChatState {
 
     /// Whether something runs that has to end before the next thing starts.
     const fn is_busy(&self) -> bool {
-        self.live.is_some() || self.running.is_some()
+        self.live.is_some() || self.running.is_some() || self.returning.is_going()
     }
 
     /// Runs the person's own command.
     fn run(&mut self, id: EntryId, command: &str, at: Instant) -> Vec<Effect> {
         let command: Arc<str> = Arc::from(command);
         self.reached = None;
+        self.returning.started();
         self.running = Some(Running {
             id: id.clone(),
             command: Arc::clone(&command),
@@ -1793,7 +1920,7 @@ impl ChatState {
         if self.is_busy() {
             return Vec::new();
         }
-        let Some((retry, asked)) = retry_of(&self.settled) else {
+        let Some((retry, asked)) = retry_of(&self.settled, self.returning.has_told()) else {
             return Vec::new();
         };
         let text = asked.text.to_string();
@@ -1818,6 +1945,7 @@ impl ChatState {
     fn begin(&mut self, answer: EntryId, text: String, again: bool, at: Instant) -> Vec<Effect> {
         self.reached = None;
         self.records = None;
+        self.returning.started();
         self.live = Some(Live {
             answer: answer.clone(),
             text: String::new(),
@@ -2212,6 +2340,7 @@ impl ChatState {
             checked: live.checked,
             elapsed,
             model: live.model,
+            engine: live.engine,
         };
         self.settle(arrived.ended(outcome));
         self.queue.answered(failed);
@@ -2263,6 +2392,7 @@ impl ChatState {
             changes: self.changes,
             look: Look::default(),
             records: None,
+            returning: Returning::default(),
             by_list: self.by_list,
         };
         // What the end would ask of the session is not carried out. The
@@ -2280,6 +2410,7 @@ impl ChatState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::back::{Did, PutFile};
     use acton_ai::config::KeepSetting;
     use acton_ai::llm::ReasoningEffort;
 
@@ -2456,6 +2587,142 @@ mod tests {
         assert_eq!(effects.first(), Some(&Effect::StopClock));
         assert!(matches!(effects.get(1), Some(Effect::StartTurn { text, .. }) if text == "two"));
         assert_eq!(waiting(&state), Vec::<String>::new());
+    }
+
+    /// A chat of one answered question, in the middle of a going back.
+    fn returning(stands: Stands) -> ChatState {
+        let mut state = ChatState::new().keeping_files(true, false);
+        let (answer, _) = submit(&mut state, "one", Instant::now());
+        finish(&mut state, &answer, answered("first"));
+        let at = state.rows()[0].id.clone();
+        state.returning = Returning::standing(at, stands);
+        state
+    }
+
+    fn put_back(files: Vec<PutFile>) -> Done {
+        Done {
+            did: Did::PutBack,
+            undo: (!files.is_empty()).then(TurnId::new),
+            files,
+            left: Vec::new(),
+        }
+    }
+
+    fn a_file() -> Vec<PutFile> {
+        vec![PutFile {
+            path: PathBuf::from("/work/notes.txt"),
+            there: true,
+        }]
+    }
+
+    #[test]
+    fn looking_at_what_would_go_back_does_nothing_to_the_files() {
+        let mut state = ChatState::new().keeping_files(true, false);
+        let (answer, _) = submit(&mut state, "one", Instant::now());
+        // Nobody goes back while the model may be changing files.
+        assert_eq!(state.view().settled.len(), 1);
+        let at = state.rows()[0].id.clone();
+        assert_eq!(state.apply(Event::GoingBack { at: at.clone() }), []);
+        finish(&mut state, &answer, answered("first"));
+
+        let looks = state.apply(Event::GoingBack { at: at.clone() });
+        assert_eq!(looks, [Effect::ListChanges { at }]);
+        // Before the list is there, there is nothing to pick from.
+        assert_eq!(state.apply(Event::PutBack { also: Vec::new() }), []);
+        assert_eq!(state.apply(Event::UndoRequested), []);
+        assert!(!state.view().is_putting_back());
+        state.apply(Event::BackClosed);
+        assert_eq!(state.view().back, None);
+    }
+
+    #[test]
+    fn what_is_sent_while_files_go_back_waits_until_they_are() {
+        let at = Instant::now();
+        let mut state = returning(Stands::Going);
+        assert!(state.view().is_putting_back());
+        assert_eq!(state.view().retry(), None);
+        assert_eq!(submit(&mut state, "two", at).1, []);
+        assert_eq!(retry(&mut state, at).1, []);
+        // Putting the card away does not stop it.
+        state.apply(Event::BackClosed);
+        assert_eq!(waiting(&state), ["two"]);
+
+        let effects = state.apply(Event::FilesPutBack {
+            result: Ok(put_back(a_file())),
+            at,
+        });
+        assert!(matches!(effects.first(), Some(Effect::StartTurn { text, .. }) if text == "two"));
+        assert_eq!(waiting(&state), Vec::<String>::new());
+        // What the card showed was before this turn.
+        assert_eq!(state.view().back, None);
+    }
+
+    #[test]
+    fn a_question_after_files_went_back_is_asked_anew() {
+        let at = Instant::now();
+        let mut state = returning(Stands::Going);
+        // The answer was stopped, so it would be tried again.
+        state.settled = state
+            .settled
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                if row.role == Role::Assistant {
+                    row.ending = Ending::Stopped;
+                }
+                row
+            })
+            .collect();
+        state.returning = Returning::standing(state.rows()[0].id.clone(), Stands::Going);
+        state.apply(Event::FilesPutBack {
+            result: Ok(put_back(Vec::new())),
+            at,
+        });
+        assert_eq!(state.view().retry(), Some(Retry::TryAgain));
+
+        state.returning = Returning::standing(state.rows()[0].id.clone(), Stands::Going);
+        state.apply(Event::FilesPutBack {
+            result: Ok(put_back(a_file())),
+            at,
+        });
+        // The model was told something since.
+        assert_eq!(state.view().retry(), Some(Retry::AskAgain));
+        retry(&mut state, at);
+        assert!(!state.view().told);
+    }
+
+    #[test]
+    fn a_going_back_can_be_undone_once_it_is_done() {
+        let done = put_back(a_file());
+        let name = done.undo.clone().expect("it can be undone");
+        let mut state = returning(Stands::Done(done));
+        let effects = state.apply(Event::UndoRequested);
+        let [Effect::PutBack(going)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!((going.did, &going.before), (Did::Undid, &name));
+        assert!(state.view().is_putting_back());
+        // Once is enough.
+        assert_eq!(state.apply(Event::UndoRequested), []);
+
+        // One that put nothing back leaves nothing to undo.
+        let mut state = returning(Stands::Done(put_back(Vec::new())));
+        assert_eq!(state.apply(Event::UndoRequested), []);
+    }
+
+    #[test]
+    fn a_going_back_that_fails_says_why_and_lets_the_chat_go_on() {
+        let mut state = returning(Stands::Going);
+        let why: Arc<str> = Arc::from("the disk is gone");
+        let result = Err(Arc::clone(&why));
+        state.apply(Event::FilesPutBack {
+            result,
+            at: Instant::now(),
+        });
+        let back = state.view().back.expect("the card says why");
+        assert_eq!(back.stands, Stands::Failed(why));
+        assert!(!state.view().told);
+        assert!(!submit(&mut state, "two", Instant::now()).1.is_empty());
     }
 
     fn waiting(state: &ChatState) -> Vec<String> {

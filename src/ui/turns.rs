@@ -402,6 +402,9 @@ mod tests {
             context: None,
             sent: None,
             records: None,
+            goes_back: false,
+            back: None,
+            told: false,
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))

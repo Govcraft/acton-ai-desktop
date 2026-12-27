@@ -13,6 +13,7 @@
 //! no: the engine hears that no answer is coming and refuses the call.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use acton_ai::config::tool::{
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::conversation::{Added, Addition, AnythingToAdd, Conversation};
 use acton_ai::input::Waiting;
+use acton_ai::kept_files::TurnChanges;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
@@ -33,9 +35,9 @@ use acton_ai::types::{CommandId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
-use super::command::{self, Over};
+use super::command::{self, Over, WentBack};
 pub use super::keys::Keys;
-use super::noted::restored_rows;
+use super::noted::{ends_in_a_note, restored_rows};
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, take_out};
 use super::tools::{Answer, ApprovalId};
@@ -125,6 +127,24 @@ pub enum Intent {
         /// The turn, or `None` for the last one.
         turn: Option<TurnId>,
     },
+    /// Look at what going back to before a message would do to the files.
+    /// Nothing goes back yet. Does nothing while something runs, and in a
+    /// chat without copies of its files.
+    GoBack {
+        /// The message.
+        at: EntryId,
+    },
+    /// Put the files back as the view offers it. What is sent meanwhile
+    /// waits.
+    PutBack {
+        /// The files that go back although somebody else changed or
+        /// removed them. Any other stays as it is then.
+        also: Vec<PathBuf>,
+    },
+    /// Undo the last going back.
+    Undo,
+    /// Leave the files as they are, or put away what came of a going back.
+    Stay,
 }
 
 /// The sampling settings a turn is sent with: the effort the person
@@ -388,6 +408,13 @@ async fn with_pictures(
 #[acton_message]
 struct Tick;
 
+/// What the turns of the chat changed, for the message the person looks at.
+#[acton_message]
+struct Changed {
+    at: EntryId,
+    changes: Result<Vec<TurnChanges>, Arc<str>>,
+}
+
 /// Where the count stands, read again after a cap or a price was changed.
 #[acton_message]
 struct Recounted {
@@ -555,7 +582,8 @@ pub fn configure(
         .missing_prices(unpriced.unwrap_or_default())
         .refused_for(reached)
         .ruled(changes)
-        .listing(start.changes == Some(Changes::AsListed));
+        .listing(start.changes == Some(Changes::AsListed))
+        .keeping_files(start.copies.is_some(), ends_in_a_note(&history));
     session.model.books.clone_from(&start.books);
     session.model.prices.clone_from(&start.prices);
     session.model.recording.clone_from(&start.recording);
@@ -623,6 +651,10 @@ pub fn configure(
                     at,
                 },
                 Intent::Look { turn } => Event::Look { turn: turn.clone() },
+                Intent::GoBack { at } => Event::GoingBack { at: at.clone() },
+                Intent::PutBack { also } => Event::PutBack { also: also.clone() },
+                Intent::Undo => Event::UndoRequested,
+                Intent::Stay => Event::BackClosed,
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -776,6 +808,15 @@ pub fn configure(
             let FromTheRecords { asked, on_record } = ctx.message().clone();
             let event = Event::RecordsRead { asked, on_record };
             Reply::pending(deliver(advance(actor, event)))
+        })
+        .mutate_on_sync::<Changed>(|actor, ctx| {
+            let Changed { at, changes } = ctx.message().clone();
+            note(actor, Event::ChangesListed { at, changes });
+        })
+        .mutate_on::<WentBack>(|actor, ctx| {
+            let result = ctx.message().result.clone();
+            let at = now(actor);
+            Reply::pending(deliver(advance(actor, Event::FilesPutBack { result, at })))
         })
         // What the turn in flight leaves on screen, ending now, for the
         // task that saves it. Everything that arrived before the question
@@ -1247,6 +1288,28 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
         // whatever else the person sends.
         Effect::PersonSpoke => {}
         Effect::ReadRecord { turn } => read_the_records(actor, Some(turn)),
+        Effect::ListChanges { at } => {
+            let copies = actor.model.copies.clone()?;
+            let session = actor.handle().clone();
+            drop(actor.handle().tracker().spawn(async move {
+                let changes = copies.changes().await;
+                session.send(Changed { at, changes }).await;
+            }));
+        }
+        Effect::PutBack(going) => {
+            let copies = actor.model.copies.clone()?;
+            // Tracked, so stopping the session waits until the files are
+            // back and the chat says so.
+            drop(actor.handle().tracker().spawn(command::put_back(
+                actor.handle().clone(),
+                copies,
+                going,
+                actor.model.conversation.clone(),
+                actor.model.saving.clone(),
+                actor.model.keys.clone(),
+                actor.model.guided.clone(),
+            )));
+        }
         Effect::StopCommand { id } => {
             let (_, running) = actor.model.command.as_ref()?;
             let told = Told::Stop(running.clone());

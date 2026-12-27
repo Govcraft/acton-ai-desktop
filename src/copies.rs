@@ -18,17 +18,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::kept_files::{
-    KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, LetGoOfFiles, TurnFiles,
+    KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, LetGoOfFiles, ListChanges, PutBack,
+    Restored, TurnChanges, TurnFiles,
 };
 use acton_ai::prelude::ActonAI;
 use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
 
+use crate::chat::Going;
 use crate::library::{CopiesPlace, OpenChat};
 
 /// How long the engine gets to answer about the copies. A question waits
 /// for it, so it may not be long.
 const WAIT: Duration = Duration::from_secs(5);
+
+/// How long it gets to read or write many files, which the person waits
+/// for.
+const WAIT_FOR_FILES: Duration = Duration::from_mins(1);
 
 /// The copies of the files one chat's tools change.
 #[derive(Clone, Debug)]
@@ -91,6 +97,42 @@ impl Copies {
         let begins = KeepTurnFiles::new(self.chat.conversation().clone(), turn.clone());
         self.kept
             .ask_with_timeout(begins, WAIT)
+            .await
+            .map_err(|error| Arc::from(error.to_string()))?
+            .result
+            .map_err(|error| Arc::from(error.to_string()))
+    }
+
+    /// What the turns of the chat changed, the oldest first, and how each
+    /// file is now. A turn that is not there is one nobody kept: what it
+    /// changed is not known.
+    ///
+    /// # Errors
+    ///
+    /// Says why when the engine cannot read its list, or does not answer
+    /// in time.
+    pub async fn changes(&self) -> Result<Vec<TurnChanges>, Arc<str>> {
+        let list = ListChanges::new(self.chat.conversation().clone());
+        self.kept
+            .ask_with_timeout(list, WAIT_FOR_FILES)
+            .await
+            .map_err(|error| Arc::from(error.to_string()))?
+            .result
+            .map_err(|error| Arc::from(error.to_string()))
+    }
+
+    /// Puts files back, as the person picked it.
+    ///
+    /// # Errors
+    ///
+    /// Says why when nothing was tried, and when the engine does not say
+    /// in time what came of it. Files may have gone back then, and looking
+    /// at the changes once more shows it.
+    pub async fn put_back(&self, going: &Going) -> Result<Restored, Arc<str>> {
+        let back = PutBack::new(self.chat.conversation().clone(), going.before.clone());
+        let back = going.also.iter().fold(back, PutBack::and);
+        self.kept
+            .ask_with_timeout(back, WAIT_FOR_FILES)
             .await
             .map_err(|error| Arc::from(error.to_string()))?
             .result

@@ -38,9 +38,10 @@ const fn entry(with: &'static str, does: &'static str) -> Entry {
     Entry { with, does }
 }
 
-/// The page for a chat with these tools and this memory.
+/// The page for a chat with these tools and this memory. `goes_back` says
+/// whether there are copies of the files its turns change.
 #[must_use]
-pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
+pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: bool) -> Vec<Section> {
     let asking = asking(tools, memory);
     [
         Some(Section {
@@ -68,7 +69,7 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
         }),
         Some(Section {
             name: "IN THE CHAT",
-            entries: in_the_chat(tools),
+            entries: in_the_chat(tools, goes_back),
         }),
         Some(Section {
             name: "AROUND THE CHAT",
@@ -123,7 +124,7 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
 }
 
 /// What the lines and the buttons of a chat with these tools do.
-fn in_the_chat(tools: &Tools) -> Vec<Entry> {
+fn in_the_chat(tools: &Tools, goes_back: bool) -> Vec<Entry> {
     let asks = matches!(
         tools,
         Tools::On {
@@ -150,6 +151,11 @@ fn in_the_chat(tools: &Tools) -> Vec<Entry> {
             "What the model was sent",
             "Under the last question: what the request carried, and what of the chat the \
              model no longer had. Earlier turns are there too when they are on record.",
+        )),
+        goes_back.then_some(entry(
+            "Go back",
+            "At a message: shows the files the model changed from there on, and puts them back \
+             when you say so. That can be undone. What a command changed is not put back.",
         )),
         Some(entry(
             "Sources",
@@ -308,7 +314,7 @@ mod tests {
 
     /// What the page suggests to ask for.
     fn suggested(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
-        sections(tools, memory)
+        sections(tools, memory, true)
             .into_iter()
             .find(|section| section.name == "THINGS TO ASK FOR")
             .map(|section| section.entries)
@@ -320,15 +326,15 @@ mod tests {
         assert!(suggested(&Tools::Off(NoFolder::Home), &remembering()).is_empty());
         // The keys and the buttons are there all the same.
         assert_eq!(
-            sections(&Tools::Off(NoFolder::Home), &remembering()).len(),
-            sections(&on(Changes::Ask), &remembering()).len() - 1
+            sections(&Tools::Off(NoFolder::Home), &remembering(), false).len(),
+            sections(&on(Changes::Ask), &remembering(), false).len() - 1
         );
     }
 
     #[test]
     fn naming_a_file_is_offered_only_where_there_are_files() {
         let named = |tools| {
-            sections(&tools, &remembering())
+            sections(&tools, &remembering(), true)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "@")
@@ -341,7 +347,7 @@ mod tests {
     #[test]
     fn a_no_with_words_is_named_only_where_the_person_is_asked() {
         let named = |changes| {
-            sections(&on(changes), &remembering())
+            sections(&on(changes), &remembering(), true)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "Deny and say why")
@@ -350,6 +356,19 @@ mod tests {
         assert!(named(Changes::Ask));
         assert!(!named(Changes::Refuse));
         assert!(!named(Changes::AsListed));
+    }
+
+    #[test]
+    fn going_back_is_named_only_where_there_are_copies() {
+        let named = |goes_back| {
+            sections(&on(Changes::Ask), &remembering(), goes_back)
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| entry.with == "Go back")
+        };
+
+        assert!(named(true));
+        assert!(!named(false));
     }
 
     #[test]

@@ -1143,6 +1143,9 @@ impl Engine {
             sent: context.as_ref().map(WasSent::last),
             context,
             records: None,
+            goes_back: start.copies.is_some(),
+            back: None,
+            told: false,
         });
 
         let config = ActorConfig::for_supervised_child(

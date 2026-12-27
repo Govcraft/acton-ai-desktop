@@ -18,6 +18,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div, px};
 
+use super::back;
 use super::calls::{self, Part, Tooling};
 use super::format;
 use super::mentions;
@@ -60,7 +61,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .flex_1()
                 .min_w_0()
                 .gap(space::S4)
-                .child(header(turn, palette))
+                .child(header(turn, tooling, palette))
                 .children(
                     turn.command()
                         .map(|command| own_command::command(command, palette)),
@@ -74,6 +75,11 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                     turn.question
                         .as_ref()
                         .and_then(|row| mentions::beside(&row.attached, palette)),
+                )
+                .children(
+                    turn.question
+                        .as_ref()
+                        .and_then(|row| back::card(&row.id, turn.number, tooling, palette)),
                 )
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
@@ -102,8 +108,9 @@ fn of_the_records(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Di
 }
 
 /// `TURN 14`, then a hairline to the edge of the column. A command says
-/// that it is the person's own.
-fn header(turn: &Turn, palette: Palette) -> Div {
+/// that it is the person's own. A message whose files can go back has the
+/// button for that at the end.
+fn header(turn: &Turn, tooling: &Tooling, palette: Palette) -> Div {
     let whose = if turn.command().is_some() {
         " · YOUR COMMAND"
     } else {
@@ -119,6 +126,11 @@ fn header(turn: &Turn, palette: Palette) -> Div {
                 .child(format!("TURN {}{whose}", turn.number)),
         )
         .child(div().flex_1().h(px(1.0)).bg(palette.line))
+        .children(
+            turn.question
+                .as_ref()
+                .and_then(|row| back::button(&row.id, turn.number, tooling)),
+        )
 }
 
 /// What the person asked, or said while the model worked, behind the
