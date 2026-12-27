@@ -122,10 +122,6 @@ pub struct OfRow {
     /// Of an answer: how its turn was asked, where there is something to
     /// say about it.
     pub made_with: Option<Arc<MadeWith>>,
-    /// Of an answer: what it cost by the record of its turn. It is for a
-    /// receipt that says nothing of it, as the engine's does where another
-    /// provider may have answered.
-    pub cost: Option<Cost>,
     /// Of a command: what it printed, as it was shown. The engine's row has
     /// what the model reads of it, which can be less and has no looks.
     pub output: Option<Output>,
@@ -142,11 +138,6 @@ impl OfRow {
             unseen: row.unseen.clone(),
             unchanged: row.memory.unchanged,
             made_with: row.made_with.clone(),
-            cost: row
-                .receipt
-                .as_ref()
-                .map(|receipt| receipt.bill.cost)
-                .filter(|cost| !cost.is_not_shown()),
             output: row.ran.as_ref().map(|ran| ran.output.clone()),
         };
         (found != Self::default()).then_some(found)
@@ -162,6 +153,21 @@ pub struct Printed {
     pub output: Output,
     /// The line it is still writing, if there is anything on it.
     pub partial: Option<Arc<Line>>,
+}
+
+/// The row of `command`, which the person just started: the one that runs, or
+/// else the last one that is over and that nobody noted any output of.
+#[must_use]
+pub fn row_of(view: &View, command: &str, rows: &HashMap<EntryId, OfRow>) -> Option<EntryId> {
+    let runs = view.command.as_ref();
+    if let Some(runs) = runs.filter(|runs| &*runs.command == command) {
+        return Some(runs.row.clone());
+    }
+    let noted = |row: &EntryId| rows.get(row).is_some_and(|of| of.output.is_some());
+    let over = view.rows.iter().rev().find(|row| {
+        matches!(&row.what, What::Command(over) if &*over.command == command) && !noted(&row.id)
+    });
+    over.map(|row| row.id.clone())
 }
 
 /// A question about a call, for as long as it is open.
@@ -777,11 +783,6 @@ fn settled(
                 What::Answer(answer) => {
                     let noticed = noticed.get(&row.id);
                     let mut drawn = answered(&row.id, answer, of, noticed);
-                    if let (Some(receipt), Some(cost)) = (&mut drawn.receipt, of.cost)
-                        && receipt.bill.cost.is_not_shown()
-                    {
-                        receipt.bill.cost = cost;
-                    }
                     if let Some(receipt) = &mut drawn.receipt
                         && receipt.bill.cost == Cost::NoPrice
                         && std::mem::replace(&mut priceless, true)
@@ -1239,6 +1240,9 @@ mod tests {
         let view = drawing.draw(&rules.view(), &known, at(700));
         let running = view.running.expect("it is drawn");
         assert_eq!((&running.id, &*running.command), (&row, "make"));
+        let none = HashMap::new();
+        assert_eq!(row_of(&rules.view(), "make", &none), Some(row.clone()));
+        assert_eq!(row_of(&rules.view(), "ls", &none), None);
         assert_eq!(running.output, printed.output);
         assert_eq!(running.elapsed, Duration::from_millis(700));
 
@@ -1263,6 +1267,9 @@ mod tests {
             ran,
             at: at(900),
         });
+        // It can still be found, unless its output is known.
+        assert_eq!(row_of(&rules.view(), "make", &none), Some(row.clone()));
+        assert_eq!(row_of(&rules.view(), "ls", &none), None);
         let known = Known {
             rows: Arc::new(HashMap::from([(
                 row,
@@ -1275,6 +1282,7 @@ mod tests {
         };
         let view = drawing.draw(&rules.view(), &known, at(1000));
         assert_eq!(view.settled[0].role, Role::Command);
+        assert_eq!(row_of(&rules.view(), "make", &known.rows), None);
         let ran = view.settled[0].ran.clone().expect("it ran");
         assert_eq!(ran.output, printed.output);
     }

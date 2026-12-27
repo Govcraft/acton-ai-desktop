@@ -230,11 +230,6 @@ async fn what_is_said_meanwhile_is_read_at_the_next_step_and_stays_there() -> Ou
     assert_eq!(waiting, ["!echo done"]);
     assert!(view.queue.is_held());
 
-    // The engine drops a try that comes while the failed turn is still on
-    // its way to the store, so this waits until it is there: the question,
-    // two of tool work, and the two that went in.
-    saved(&mut chats, |messages| messages >= 5).await?;
-
     // Another try takes all of it up. Then the command goes.
     assert_eq!(view.retry(), Some(Retry::TryAgain));
     bridge.intents.send(Intent::Retry);

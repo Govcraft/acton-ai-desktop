@@ -123,17 +123,9 @@ async fn the_model_takes_up_from_the_tool_work_of_the_try_before() -> Outcome {
     assert!(matches!(view.settled[1].ending, Ending::Failed(_)));
     assert_eq!(view.retry(), Some(Retry::TryAgain));
 
-    // The engine drops a try that comes while the failed turn is still on
-    // its way to the store. The chat has the list read again when a turn is
-    // there: the first one with its three messages, and the second one with
-    // nothing more, so that it only shows as a change.
-    listed(&mut chats, |view| {
-        view.chats.first().is_some_and(|chat| chat.messages == 3)
-    })
-    .await?;
+    // At once, while the failed turn may still be on its way to the store.
     bridge.intents.send(Intent::Retry);
     shown(&mut bridge, ended(3)).await?;
-    assert!(tokio::time::timeout(PATIENCE, chats.changed()).await?);
     bridge.intents.send(Intent::Retry);
     let view = shown(&mut bridge, ended(4)).await?;
     assert_eq!(&*view.settled[3].text, "It says hello.");

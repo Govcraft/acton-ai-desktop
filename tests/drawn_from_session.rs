@@ -18,6 +18,7 @@ use acton_ai::prelude::*;
 use acton_ai::safe_defaults::SafeDefaults;
 use acton_ai::session::asked::{AnswerCall, AnswerSetting, SettingAnswer};
 use acton_ai::session::chat::{CLOSE_LIMIT, Submit};
+use acton_ai::session::note::Agents;
 use acton_ai::session::row::{Question, Row, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::session::view::View;
@@ -249,6 +250,9 @@ async fn what_an_agent_asks_is_drawn_in_the_answer_it_works_for() -> Outcome {
     assert_eq!(answer.for_agents[0].consent, Consent::Allowed);
     // Its own call is the one that sent the agent.
     assert_eq!(&*answer.tools[0].name, "ask_scout");
+    // This chat keeps no records, so nobody can add up what the agent used.
+    let receipt = answer.receipt.as_ref().ok_or("it has a receipt")?;
+    assert_eq!(receipt.agents, Agents::LeftOut);
     rig.stop().await
 }
 
