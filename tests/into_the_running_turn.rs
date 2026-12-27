@@ -51,6 +51,25 @@ fn at_rest(rows: usize) -> impl Fn(&ChatView) -> bool {
     move |view| view.live.is_none() && view.running.is_none() && view.settled.len() == rows
 }
 
+/// Waits until the newest saved chat has as many messages as `enough` wants.
+async fn saved(
+    chats: &mut library::LibraryFeed,
+    enough: impl Fn(usize) -> bool,
+) -> Fallible<library::LibraryView> {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = chats.latest();
+            if view.chats.first().is_some_and(|chat| enough(chat.messages)) {
+                return Ok(view);
+            }
+            if !chats.changed().await {
+                return Err("the library went away".into());
+            }
+        }
+    })
+    .await?
+}
+
 fn send(bridge: &Bridge, text: &str) {
     bridge.intents.send(Intent::Submit {
         text: text.to_owned(),
@@ -211,6 +230,11 @@ async fn what_is_said_meanwhile_is_read_at_the_next_step_and_stays_there() -> Ou
     assert_eq!(waiting, ["!echo done"]);
     assert!(view.queue.is_held());
 
+    // The engine drops a try that comes while the failed turn is still on
+    // its way to the store, so this waits until it is there: the question,
+    // two of tool work, and the two that went in.
+    saved(&mut chats, |messages| messages >= 5).await?;
+
     // Another try takes all of it up. Then the command goes.
     assert_eq!(view.retry(), Some(Retry::TryAgain));
     bridge.intents.send(Intent::Retry);
@@ -235,22 +259,9 @@ async fn what_is_said_meanwhile_is_read_at_the_next_step_and_stays_there() -> Ou
     assert_eq!(messages(&requests[2]), with_both);
 
     // Opened again, the chat shows it as the window did.
-    let listing = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let view = chats.latest();
-            // The question, two of tool work, the two that went in, the
-            // answer, the command's note, and the last question with its
-            // answer.
-            if view.chats.first().is_some_and(|chat| chat.messages == 9) {
-                return Some(view);
-            }
-            if !chats.changed().await {
-                return None;
-            }
-        }
-    })
-    .await?
-    .ok_or("the library went away")?;
+    // It has the question, two of tool work, the two that went in, the
+    // answer, the command's note, and the last question with its answer.
+    let listing = saved(&mut chats, |messages| messages == 9).await?;
     let conversation = listing.chats[0].conversation.clone();
     let said = library.shelf.said(&conversation).await?;
     let notes = library.shelf.noted(&conversation).await?;
@@ -309,19 +320,7 @@ async fn a_question_that_took_more_in_is_tried_again_after_the_chat_was_opened_a
     drop(bridge);
 
     // The question, two of tool work, and what went in.
-    let listing = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let view = chats.latest();
-            if view.chats.first().is_some_and(|chat| chat.messages == 4) {
-                return Some(view);
-            }
-            if !chats.changed().await {
-                return None;
-            }
-        }
-    })
-    .await?
-    .ok_or("the library went away")?;
+    let listing = saved(&mut chats, |messages| messages == 4).await?;
     let reopened = library.shelf.open(&listing.chats[0]).await;
     let carried = Carried::from(reopened.map_err(|why| format!("{why:?}"))?);
 
