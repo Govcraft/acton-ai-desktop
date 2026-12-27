@@ -106,9 +106,7 @@ impl Files {
     /// `text` as it is sent: the pictures it names, then the text. The text
     /// always goes, whatever becomes of the pictures.
     pub async fn prepare(&self, text: &str) -> (Content, Attached) {
-        let request = PrepareMessage {
-            text: text.to_owned(),
-        };
+        let request = PrepareMessage::new(text);
         let asked = match self.0.current() {
             Some(files) => files
                 .ask_with_timeout(request, READ_WAIT)
