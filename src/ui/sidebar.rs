@@ -16,7 +16,7 @@ use gpui_kit::{ClipboardItem, Context, Div, Entity, SharedString, Stateful, div}
 
 use super::window::ChatWindow;
 use super::{calling, format};
-use crate::library::{ChatId, Entry, LibraryView, Listed, entries};
+use crate::library::{ChatId, LibraryView, Listed};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Everything the list shows.
@@ -214,13 +214,12 @@ fn confirm(
 /// One saved chat. The whole row opens it for a pointer, and the buttons
 /// do the same for the keyboard and for a screen reader.
 fn row(
-    entry: Entry<'_>,
+    chat: &Listed,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> Stateful<Div> {
-    let chat = entry.chat;
-    let name = format::entry_name(entry);
+    let name = format::entry_name(chat);
     let row = v_flex()
         .id(SharedString::from(format!("chat-{}", chat.id)))
         .px(space::S4)
@@ -255,7 +254,7 @@ fn row(
                 .truncate()
                 .typeset(Type::META)
                 .text_color(palette.mute)
-                .child(format::entry_meta(entry, shown.now)),
+                .child(format::entry_meta(chat, shown.now)),
         )
         .child(
             h_flex()
@@ -318,9 +317,9 @@ fn stays(shown: &Shown<'_>, chat: &Listed) -> Option<String> {
         .shared
         .as_ref()
         .filter(|shared| shared.chat == chat.id)?;
-    let names: Vec<String> = entries(&shown.saved.chats)
-        .into_iter()
-        .filter(|entry| shared.also_in.contains(&entry.chat.id))
+    let chats = shown.saved.chats.iter();
+    let names: Vec<String> = chats
+        .filter(|chat| shared.also_in.contains(&chat.id))
         .map(format::entry_name)
         .collect();
     format::stays(&names)
@@ -330,17 +329,15 @@ fn stays(shown: &Shown<'_>, chat: &Listed) -> Option<String> {
 /// there are. `None` for a chat without any.
 fn versions(
     of: &ChatId,
-    all: &[Entry<'_>],
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
-    let earlier: Vec<Entry<'_>> = all
-        .iter()
-        .filter(|entry| entry.under == Some(of))
+    let chats = shown.saved.chats.iter();
+    let earlier: Vec<&Listed> = chats
+        .filter(|chat| chat.under.as_ref() == Some(of))
         // The one that is open has its card.
-        .filter(|entry| shown.open.map(|open| &open.id) != Some(&entry.chat.id))
-        .copied()
+        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id))
         .collect();
     if earlier.is_empty() {
         return None;
@@ -367,7 +364,7 @@ fn versions(
                 earlier
                     .into_iter()
                     .filter(|_| open)
-                    .map(|entry| row(entry, shown, palette, cx)),
+                    .map(|chat| row(chat, shown, palette, cx)),
             ),
     )
 }
@@ -465,20 +462,19 @@ fn remains(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opt
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A chat in which nothing was said is a new chat already.
     let fresh = shown.turns == 0;
-    let all = entries(&shown.saved.chats);
-    let rows: Vec<Div> = all
-        .iter()
-        .filter(|entry| entry.under.is_none())
-        .filter(|entry| shown.open.map(|open| &open.id) != Some(&entry.chat.id))
-        .map(|entry| {
+    let chats = shown.saved.chats.iter();
+    let rows: Vec<Div> = chats
+        .filter(|chat| chat.under.is_none())
+        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id))
+        .map(|chat| {
             v_flex()
-                .child(row(*entry, shown, palette, cx))
-                .children(versions(&entry.chat.id, &all, shown, palette, cx))
+                .child(row(chat, shown, palette, cx))
+                .children(versions(&chat.id, shown, palette, cx))
         })
         .collect();
     let of_the_open = shown
         .open
-        .and_then(|open| versions(&open.id, &all, shown, palette, cx));
+        .and_then(|open| versions(&open.id, shown, palette, cx));
     v_flex()
         .flex_1()
         .min_h_0()

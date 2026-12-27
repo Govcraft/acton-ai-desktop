@@ -1319,7 +1319,8 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
     let mark = aside[0].set_aside.as_ref().ok_or("it is not marked")?;
     assert_eq!(mark.by, own[0].conversation);
     assert_eq!(&*mark.before, "two");
-    assert!(mark.folded);
+    assert_eq!(aside[0].under.as_ref(), Some(chat.id()));
+    assert_eq!(own[0].under, None);
 
     // Before either is deleted, the person hears that the other one has
     // some of the same messages.

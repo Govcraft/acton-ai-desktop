@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::memory::{
-    FactStoreConfig, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL, MemoryNews, MemoryTold,
+    FactStoreConfig, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL, MemoryChanges, MemoryTold,
 };
 use serde_json::Value;
 
@@ -163,21 +163,21 @@ pub enum Checked {
         corrected: usize,
         /// How many are gone.
         forgotten: usize,
+        /// How many more changes the model was not shown, only told of.
+        not_shown: usize,
     },
-    /// The model was told that something changed, in these words of the
-    /// engine's, which are for the model. How much changed is not known.
-    Told(Arc<str>),
     /// It could not be found out, for the reason given. The question went
     /// out all the same.
     Failed(Arc<str>),
 }
 
-impl From<&MemoryNews> for Checked {
-    fn from(news: &MemoryNews) -> Self {
+impl From<&MemoryChanges> for Checked {
+    fn from(changes: &MemoryChanges) -> Self {
         Self::News {
-            saved: news.saved.len(),
-            corrected: news.changed.len(),
-            forgotten: news.forgotten.len(),
+            saved: changes.saved,
+            corrected: changes.corrected,
+            forgotten: changes.forgotten,
+            not_shown: changes.not_shown,
         }
     }
 }

@@ -55,6 +55,7 @@ impl Rig {
         let defaults = SafeDefaults::new(folder.path()).ask_through(&Approvals::as_configured());
         let ai = ActonAI::builder()
             .app_name("drawn-from-session")
+            .config_records_in(folder.path().join("records"))
             .with_safe_defaults(config, defaults)?
             .launch()
             .await?;

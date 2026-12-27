@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
-use acton_ai::config::conversation::{ConversationChoice, OpensOn};
+use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, Content, LimitsChanged};
@@ -50,11 +50,10 @@ use runtime::sync::{CancellationToken, watch};
 use super::back::{Back, Offer, Outcome, Stands};
 use super::drawing::{self, Drawing, OfRow, Printed};
 use super::intent::Intent;
-use super::keys::Keys;
 use super::look::Look;
 use super::outbox::{Errand, Outbox, Parcel};
 use super::proposal::{About, Proposal, Verdict};
-use super::state::{Answers, ChatView, EntryId, NotSent, Returned};
+use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
@@ -112,9 +111,6 @@ pub struct Start {
     pub each_time: Arc<[Arc<str>]>,
     /// The engine's books, where it keeps a count.
     pub books: Option<Books>,
-    /// The engine's keys and tokens, which are kept out of what the person
-    /// tells the model with a no.
-    pub keys: Option<Keys>,
     /// Where the setup's caps stand as the engine starts.
     pub caps: Arc<Caps>,
     /// What was spent as the engine starts, where the engine can say.
@@ -172,10 +168,11 @@ struct IsDue {
     row: EntryId,
 }
 
-/// The session has taken a choice, or will not.
+/// The session has taken a choice, or will not. `None` when it is not known,
+/// which is not to have taken it.
 #[acton_message]
 struct Chosen {
-    taken: bool,
+    made: Option<ChoiceMade>,
 }
 
 /// Where the count stands, or `None` when the engine did not say.
@@ -318,6 +315,7 @@ pub fn configure(
         again,
         always: before.always,
         returned: before.returned,
+        not_taken: before.not_taken,
         rows: Arc::new(drawing::known_of(&before.settled)),
         ..drawing::Known::default()
     };
@@ -423,9 +421,22 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             publish(actor);
             Reply::pending(news.go())
         })
-        // The window shows what counts, whatever was picked.
+        // What counts from then on is in the session's view.
         .mutate_on::<Chosen>(|actor, ctx| {
-            actor.model.outbox.chosen(ctx.message().taken);
+            let refused = match &ctx.message().made {
+                Some(ChoiceMade::Refused(why)) => Some(why.clone()),
+                Some(_) => None,
+                None => Some(NotChosen::NoAnswer),
+            };
+            actor.model.outbox.chosen(refused.is_none());
+            if let Some(why) = refused {
+                tracing::warn!(%why, "the chat did not take a choice");
+                let not_taken = &mut actor.model.known.not_taken;
+                *not_taken = Some(NotTaken {
+                    nth: not_taken.as_ref().map_or(1, |last| last.nth + 1),
+                    why: Arc::new(why),
+                });
+            }
             let more = send_on(actor);
             publish(actor);
             Reply::pending(more.go())
@@ -892,11 +903,13 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
         }
         Intent::Retry => post(actor, Parcel::TryAgain),
         Intent::AnswerWith { provider } => {
-            pick(actor, provider);
+            if let Some(choice) = pick(actor, provider) {
+                actor.model.outbox.post_errand(Errand::Choose(choice));
+            }
             None
         }
         Intent::Reason { effort } => {
-            let errand = Errand::Choose(Some(ConversationChoice::Effort(*effort)));
+            let errand = Errand::Choose(ConversationChoice::Effort(*effort));
             actor.model.outbox.post_errand(errand);
             None
         }
@@ -1059,11 +1072,8 @@ fn send_on(actor: &mut Running) -> Bundle {
                     front.send(read).await;
                 }
                 Errand::Choose(choice) => {
-                    let taken = match choice {
-                        Some(choice) => choose(session, choice).await,
-                        None => false,
-                    };
-                    front.send(Chosen { taken }).await;
+                    let made = choose(session, choice).await;
+                    front.send(Chosen { made }).await;
                 }
             }
         }));
@@ -1102,43 +1112,43 @@ async fn asked_of<R: Request>(
     answer.map_err(NoAnswer::Asked)
 }
 
-/// Has the session take `choice` for this chat, and says whether it is known
-/// to have done so. What counts from then on is in its view.
-async fn choose(session: Option<Session>, choice: ConversationChoice) -> bool {
+/// Has the session take `choice` for this chat, and says what came of it.
+/// `None` when it did not say.
+async fn choose(session: Option<Session>, choice: ConversationChoice) -> Option<ChoiceMade> {
     // The app keeps the person's pick for every chat, so this one has none
     // of its own to keep.
     let choose = ChooseForConversation::as_configured(choice);
-    match asked_of(session, choose, CHOICE_WAIT).await {
-        Ok(ChoiceMade::Refused(why)) => {
-            tracing::warn!(?why, "the chat did not take a choice");
-            false
-        }
+    let made = asked_of(session, choose, CHOICE_WAIT).await;
+    match &made {
         Ok(ChoiceMade::UntilClosed { why: Some(why) }) => {
             tracing::warn!(%why, "a choice is not kept with the chat");
-            true
         }
-        Ok(_) => true,
         Err(error) => {
             tracing::warn!(%error, "it is not known whether the chat took a choice");
-            false
         }
+        Ok(_) => {}
     }
+    made.ok()
 }
 
-/// Has `provider` answer from the next message on. The engine has a model
-/// that joined before it says so, so a name the front does not know is
-/// looked up in what the engine has now.
-fn pick(actor: &mut Running, provider: &str) {
+/// The choice that has `provider` answer from the next message on. The
+/// engine has a model that joined before it says so, so a name the front does
+/// not know is looked up in what the engine has now.
+///
+/// A name the engine does not have goes to the session all the same. It
+/// refuses that, and holds the messages that were meant for it. `None` where
+/// the engine has no provider at all.
+fn pick(actor: &mut Running, provider: &str) -> Option<ConversationChoice> {
     if !actor.model.models.models.contains_key(provider) {
         know_the_models(actor);
     }
-    let info = start_of(actor).and_then(|start| start.ai.provider_info(provider));
-    if info.is_none() {
-        // Nothing is shown as answering that cannot answer.
-        tracing::warn!(%provider, "the engine has no such provider to answer with");
-    }
-    let choice = info.as_ref().map(ConversationChoice::provider);
-    actor.model.outbox.post_errand(Errand::Choose(choice));
+    let ai = &start_of(actor)?.ai;
+    let info = ai.provider_info(provider).or_else(|| {
+        let mut unknown = ai.providers().into_iter().next()?;
+        provider.clone_into(&mut unknown.name);
+        Some(unknown)
+    })?;
+    Some(ConversationChoice::provider(&info))
 }
 
 /// The row that runs, which is what a stop is for.
@@ -1148,8 +1158,9 @@ fn what_runs(view: &View) -> Option<EntryId> {
 }
 
 /// The person answered a question about a call. `None` when it is not open
-/// any more, or was there too short a time to be read, and for a no with
-/// words, which goes once the words are clean.
+/// any more, or was there too short a time to be read.
+///
+/// The desk takes keys and tokens out of what the person says with a no.
 fn answered(actor: &mut Running, approval: &ApprovalId, answer: &Answer) -> Option<Parcel> {
     let now = start_of(actor)?.ai.now();
     let ticket = actor.model.drawing.ticket(approval, now)?;
@@ -1175,31 +1186,9 @@ fn answered(actor: &mut Running, approval: &ApprovalId, answer: &Answer) -> Opti
             AnswerCall::new(ticket, desk::Answer::Always)
         }
         Answer::No => AnswerCall::new(ticket, desk::Answer::No),
-        Answer::NoSaying(words) => {
-            decline_saying(actor, ticket, Arc::clone(words));
-            return None;
-        }
+        Answer::NoSaying(words) => AnswerCall::new(ticket, desk::Answer::No).saying(&**words),
     };
     Some(Parcel::Answer(said))
-}
-
-/// Answers with a no and what the person said with it. The desk takes the
-/// keys of the setup out of the words. It does not know the tokens of a
-/// sign-in, so those are taken out here. That looks at the disk, so it is
-/// not the front that waits for it.
-fn decline_saying(actor: &Running, ticket: u64, words: Arc<str>) {
-    let keys = start_of(actor).and_then(|start| start.keys.clone());
-    let mut no = bundle(actor, Vec::new());
-    // Tracked, so stopping the front waits until the answer is given.
-    drop(actor.handle().tracker().spawn(async move {
-        let words = Keys::known(keys.as_ref())
-            .await
-            .taken_out_of(&words)
-            .map_or(words, Arc::from);
-        let answer = AnswerCall::new(ticket, desk::Answer::No).saying(&*words);
-        no.parcels.push(Parcel::Answer(answer));
-        no.go().await;
-    }));
 }
 
 /// The person answered a proposal to change a setting.

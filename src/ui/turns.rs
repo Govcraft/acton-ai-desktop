@@ -395,6 +395,9 @@ mod tests {
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
             caps: Arc::default(),
+            choosing: false,
+            not_made: None,
+            not_taken: None,
             spend: None,
             unpriced: Arc::default(),
             remedies: Arc::default(),

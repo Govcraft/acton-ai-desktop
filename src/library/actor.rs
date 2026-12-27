@@ -226,7 +226,7 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
                 .message()
                 .result
                 .clone()
-                .map(|sessions| sessions.into_iter().filter_map(store::listed).collect())
+                .map(store::listed)
                 .map_err(|error| store::why(&error));
             Reply::pending(deliver(advance(actor, Event::Listed(listed))))
         })

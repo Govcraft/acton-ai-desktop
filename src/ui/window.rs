@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
+use acton_ai::config::conversation::NotChosen;
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put};
@@ -33,7 +34,7 @@ use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
 use super::more::More;
 use super::picker::{self, Shown};
-use super::queued::{self, WaitsFor};
+use super::queued::{self, Waits, WaitsFor};
 use super::reason::{self, Reason, Written};
 use super::remedy::{self, Fix};
 use super::remembered;
@@ -50,8 +51,8 @@ use crate::caps::Caps;
 use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, Queue, Returned, Stands, Verdict,
-    WasSent, Went,
+    Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, NotTaken, Queue, Returned, Stands,
+    Verdict, WasSent, Went,
 };
 use crate::engine::Shutdown;
 use crate::instructions::{
@@ -382,6 +383,12 @@ pub struct ChatWindow {
     /// The messages that wait for their turn, as the session last
     /// published them.
     queue: Queue,
+    /// See [`ChatView::choosing`].
+    picking: bool,
+    /// See [`ChatView::not_made`].
+    not_made: Option<Arc<NotChosen>>,
+    /// Which of the picks that were not taken the window has told of.
+    not_taken: usize,
     /// The message the person wants back, until the session has taken it
     /// out of the queue or has sent it.
     awaited: Option<EntryId>,
@@ -769,6 +776,9 @@ impl ChatWindow {
             again,
             leaving: None,
             queue: view.queue,
+            picking: view.choosing,
+            not_made: view.not_made,
+            not_taken: view.not_taken.map_or(0, |last| last.nth),
             awaited: None,
             recall: Recall::default(),
             typed: (typed, before),
@@ -1905,6 +1915,22 @@ impl ChatWindow {
         }
     }
 
+    /// The chat did not take what the person picked last, so what answered
+    /// goes on answering. The window says why, unless that stands with the
+    /// messages that were meant for the model.
+    fn hear_what_was_not_taken(&mut self, last: Option<&NotTaken>) {
+        if let Some(last) = last.filter(|last| last.nth != self.not_taken) {
+            self.not_taken = last.nth;
+            let of_a_model = format::refuses_a_model(&last.why);
+            let handed = of_a_model.then(|| self.handed.take()).flatten();
+            let name = handed.as_ref().map(|handed| handed.name.as_str());
+            self.missed = Some(format::not_taken(name, &last.why));
+        }
+        if self.not_made.is_some() {
+            self.missed = None;
+        }
+    }
+
     /// Why a model that waited did not take over, with the way to put the
     /// line away.
     fn missed_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -2224,6 +2250,9 @@ impl ChatWindow {
             self.handed = None;
         }
         self.queue = view.queue.clone();
+        self.picking = view.choosing;
+        self.not_made.clone_from(&view.not_made);
+        self.hear_what_was_not_taken(view.not_taken.as_ref());
         self.receive(window, cx);
         self.get_back(&view.returned, window, cx);
         self.drop_reasons(window, cx);
@@ -3262,10 +3291,25 @@ impl ChatWindow {
             .turns
             .last()
             .is_some_and(|turn| turn.command().is_some());
-        if self.queue.is_held() && (running || !self.is_working()) {
-            return WaitsFor::Person {
-                failed: turns::last_failure(&self.turns).is_some(),
+        let now = !self.is_working();
+        // What is held on purpose stays held, whatever is answered meanwhile.
+        if self.queue.is_kept() {
+            let why = self.not_made.as_deref();
+            let why = why.map_or(Waits::Otherwise, |why| Waits::NotMoved {
+                why,
+                instead: &self.answers.model,
+            });
+            return WaitsFor::Person { why, now };
+        }
+        if self.queue.is_held() && (running || now) {
+            let why = match turns::last_failure(&self.turns) {
+                Some(_) => Waits::Failed,
+                None => Waits::Otherwise,
             };
+            return WaitsFor::Person { why, now };
+        }
+        if self.picking {
+            return WaitsFor::Pick;
         }
         queued::while_running(&self.queue, !running)
     }

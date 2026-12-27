@@ -36,8 +36,8 @@ use super::look::WasSent;
 use super::noted::{CUT_SHORT, receipt, restored_call, within};
 use super::proposal::Proposal;
 use super::state::{
-    Answers, ChatView, Ending, EntryId, LiveView, OPENS_AFTER, Returned, Role, Row, RunningView,
-    Said, Step,
+    Answers, ChatView, Ending, EntryId, LiveView, NotTaken, OPENS_AFTER, Returned, Role, Row,
+    RunningView, Said, Step,
 };
 use super::tools::{ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::caps::Caps;
@@ -63,6 +63,8 @@ pub struct Known {
     pub each_time: Arc<[Arc<str>]>,
     /// See [`ChatView::returned`].
     pub returned: Arc<[Returned]>,
+    /// See [`ChatView::not_taken`].
+    pub not_taken: Option<NotTaken>,
     /// What answers the next message.
     pub answers: Answers,
     /// See [`ChatView::caps`].
@@ -244,6 +246,9 @@ impl Drawing {
                 .as_ref()
                 .map(|command| running(command, known.printed.as_ref(), now)),
             queue: view.queue.clone(),
+            choosing: view.settings.choosing,
+            not_made: view.settings.not_made.clone(),
+            not_taken: known.not_taken.clone(),
             returned: Arc::clone(&known.returned),
             answers: known.answers.clone(),
             caps: Arc::clone(&known.caps),
@@ -329,8 +334,8 @@ impl Drawing {
                 continue;
             }
             // News that comes while the chat is open is for the turn that
-            // runs. It stands before the question, and so before the
-            // earlier tries at it.
+            // runs. Before another try at a question it stands before the
+            // earlier tries too.
             let after = view.rows[at..].iter().find(|row| is_answer(row));
             let after = after.map(|row| &row.id);
             let answer = if self.started {
@@ -341,7 +346,7 @@ impl Drawing {
             if let Some(answer) = answer {
                 self.heard.insert(row.id.clone());
                 let noticed = self.noticed.entry(answer.clone()).or_default();
-                noticed.checked = Some(Checked::Told(Arc::clone(changes)));
+                noticed.checked = Some(Checked::from(changes));
                 self.settled = None;
             }
         }
@@ -447,7 +452,7 @@ impl Drawing {
         LiveView {
             id: turn.row.clone(),
             text: Arc::clone(&turn.text),
-            said: added(&turn.added, &turn.text, &tools),
+            said: added(&turn.added, &turn.text),
             tools: tools.into(),
             proposal,
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
@@ -542,21 +547,14 @@ const fn step(step: view::Step, asks: bool) -> Step {
 }
 
 /// What the person said while an answer was on its way.
-///
-/// The engine says how much of the text stands before each. Of two calls
-/// with no text between them it does not say which came first, so a message
-/// that went in between them stands behind both.
-fn added(added: &[Added], text: &str, tools: &[ToolCall]) -> Arc<[Said]> {
+fn added(added: &[Added], text: &str) -> Arc<[Said]> {
     added
         .iter()
-        .map(|added| {
-            let at = within(text, added.at);
-            Said {
-                text: Arc::clone(&added.said.text),
-                at,
-                after: tools.iter().filter(|tool| tool.at <= at).count(),
-                attached: pictures_of(&added.said),
-            }
+        .map(|added| Said {
+            text: Arc::clone(&added.said.text),
+            at: within(text, added.at),
+            after: added.calls,
+            attached: pictures_of(&added.said),
         })
         .collect()
 }
@@ -701,7 +699,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         id: id.clone(),
         role: Role::Assistant,
         text,
-        said: added(&answer.added, &answer.text, &tools),
+        said: added(&answer.added, &answer.text),
         tools: tools.into(),
         sources: Arc::clone(&answer.sources),
         ending: match answer.ending {
@@ -729,6 +727,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
 #[cfg(test)]
 mod tests {
     use acton_ai::input::Goes;
+    use acton_ai::memory::MemoryChanges;
     use acton_ai::session::note::{AnsweredBy, Receipt, Returned, Sent};
     use acton_ai::session::rules::{Effect, Event, Outcome, Rules};
     use acton_ai::shell;
@@ -803,7 +802,7 @@ mod tests {
     fn prepared(rules: &mut Rules, turn: &TurnId, news: Option<&str>, without: Vec<Without>) {
         rules.apply(Event::Prepared {
             turn: turn.clone(),
-            memory: news.map(Arc::from),
+            memory: news.map(MemoryChanges::read),
             without,
         });
     }
@@ -964,29 +963,30 @@ mod tests {
     #[test]
     fn news_of_the_projects_memory_stands_with_the_answer_it_was_for() {
         let (mut rules, mut drawing) = (chat(), Drawing::default());
-        let told = |news: &str| Some(Checked::Told(Arc::from(news)));
+        let one = |saved, forgotten| {
+            Some(Checked::News {
+                saved,
+                corrected: 0,
+                forgotten,
+                not_shown: 0,
+            })
+        };
         draw(&mut drawing, &rules, 0);
         let turn = send(&mut rules, "one", 0).expect("it goes");
         prepared(&mut rules, &turn, Some("- new: a"), Vec::new());
-        assert_eq!(
-            live(&draw(&mut drawing, &rules, 5)).checked,
-            told("- new: a")
-        );
+        assert_eq!(live(&draw(&mut drawing, &rules, 5)).checked, one(1, 0));
         ends(&mut rules, &turn, Outcome::failed("no route"), 10);
 
-        // Another try has news of its own, which the engine puts before the
-        // question and so before the first try.
+        // The engine puts any news of another try before the question, and
+        // so before the first try.
         let again = rules.apply(Event::Retried {
             row: EntryId::new(),
             at: at(20),
         });
         let turn = turn_of(&again).expect("it goes");
         assert_eq!(live(&draw(&mut drawing, &rules, 21)).checked, None);
-        prepared(&mut rules, &turn, Some("- new: b"), Vec::new());
-        assert_eq!(
-            live(&draw(&mut drawing, &rules, 25)).checked,
-            told("- new: b")
-        );
+        prepared(&mut rules, &turn, Some("- forgotten: b"), Vec::new());
+        assert_eq!(live(&draw(&mut drawing, &rules, 25)).checked, one(0, 1));
         ends(&mut rules, &turn, Outcome::answered("Yes."), 30);
 
         let view = draw(&mut drawing, &rules, 40);
@@ -995,7 +995,7 @@ mod tests {
             .iter()
             .map(|row| row.memory.checked.clone())
             .collect();
-        assert_eq!(checked, [None, told("- new: a"), told("- new: b")]);
+        assert_eq!(checked, [None, one(1, 0), one(0, 1)]);
         assert!(!view.told);
     }
 
@@ -1103,19 +1103,12 @@ mod tests {
     #[test]
     fn what_was_said_meanwhile_is_drawn_behind_what_stood_there() {
         let text = "Lé fin.";
-        let tool = |at: usize| ToolCall {
-            at,
-            ..restored_call(
-                &Tool::new("call", "read_file", json!({}), note::Consent::NotAsked),
-                text,
-            )
-        };
         // The second stands inside a character.
         let said = [
-            Added::new(Question::new("one"), 0),
-            Added::new(Question::new("two"), 2),
+            Added::new(Question::new("one"), 0).after_calls(1),
+            Added::new(Question::new("two"), 2).after_calls(2),
         ];
-        let drawn = added(&said, text, &[tool(0), tool(1), tool(4)]);
+        let drawn = added(&said, text);
         assert_eq!((drawn[0].at, drawn[0].after), (0, 1));
         assert_eq!((drawn[1].at, drawn[1].after), (1, 2));
     }

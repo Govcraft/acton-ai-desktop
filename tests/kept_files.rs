@@ -699,9 +699,10 @@ async fn the_chat_goes_back_and_leaves_the_files() -> Outcome {
         view.chats.len() == 2 && view.chats.iter().any(|one| one.id == *chat.id())
     })
     .await?;
-    let under: Vec<_> = library::entries(&view.chats)
-        .into_iter()
-        .filter_map(|entry| entry.under)
+    let under: Vec<_> = view
+        .chats
+        .iter()
+        .filter_map(|listed| listed.under.as_ref())
         .collect();
     assert_eq!(under, [chat.id()]);
 
@@ -844,10 +845,12 @@ async fn the_model_can_propose_a_setting_after_the_chat_went_back() -> Outcome {
     let came = view.came.ok_or("it came back")?;
     assert_eq!(&*came.message, "hello");
     // Nothing is said in the chat yet, so only the earlier one is listed.
-    let list = listed(&mut chats, |view| !view.chats.is_empty()).await?;
-    let ids: Vec<_> = list.chats.iter().map(|chat| chat.id.clone()).collect();
-    assert_eq!(came.went, Went::Back(ids.first().cloned()));
-    assert_ne!(ids[0], *chat.id());
+    let own = chat.id();
+    let without_it = |view: &LibraryView| {
+        !view.chats.is_empty() && view.chats.iter().all(|listed| listed.id != *own)
+    };
+    let list = listed(&mut chats, without_it).await?;
+    assert_eq!(came.went, Went::Back(Some(list.chats[0].id.clone())));
 
     bridge.intents.send(say("be steady"));
     let proposed = |view: &ChatView| {

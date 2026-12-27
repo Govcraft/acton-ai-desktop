@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::config::conversation::NotChosen;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
@@ -334,6 +335,16 @@ pub enum NotSent {
     Refused,
 }
 
+/// A model or an effort the person picked that the chat did not take. What
+/// answered before goes on answering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotTaken {
+    /// Tells two of them apart that say the same.
+    pub nth: usize,
+    /// The engine's reason.
+    pub why: Arc<NotChosen>,
+}
+
 /// Everything the window needs to draw the conversation.
 ///
 /// Cheap to clone: the finished rows and the lines of a command are shared,
@@ -349,6 +360,15 @@ pub struct ChatView {
     pub running: Option<RunningView>,
     /// What the person sent meanwhile, which waits for its turn.
     pub queue: Queue,
+    /// Whether the engine still looks up if a model or an effort the person
+    /// picked can be had in this chat. Until then nothing goes to a model.
+    pub choosing: bool,
+    /// Why the chat did not move to the model the person picked, while
+    /// messages are held that were meant for it.
+    pub not_made: Option<Arc<NotChosen>>,
+    /// The last model or effort the person picked that the chat did not
+    /// take.
+    pub not_taken: Option<NotTaken>,
     /// The messages the chat did not take, oldest first. It only grows, so
     /// a reader takes up what is behind the ones it knows.
     pub returned: Arc<[Returned]>,

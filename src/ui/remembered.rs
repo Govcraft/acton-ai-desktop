@@ -41,7 +41,13 @@ pub fn before(checked: &Checked) -> String {
             saved,
             corrected,
             forgotten,
+            not_shown,
         } => {
+            let more = match not_shown {
+                0 => None,
+                1 => Some("1 more change that did not fit".to_owned()),
+                more => Some(format!("{} more changes that did not fit", count(*more))),
+            };
             let parts: Vec<String> = [
                 (*saved, "saved"),
                 (*corrected, "corrected"),
@@ -50,14 +56,14 @@ pub fn before(checked: &Checked) -> String {
             .into_iter()
             .filter(|(number, _)| *number > 0)
             .map(|(number, what)| format!("{} {what}", facts(number)))
+            .chain(more)
             .collect();
-            format!(
-                "Project memory changed outside this chat: {}. The model was told.",
-                parts.join(", ")
-            )
-        }
-        Checked::Told(_) => {
-            "Project memory changed outside this chat. The model was told.".to_owned()
+            let what = if parts.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", parts.join(", "))
+            };
+            format!("Project memory changed outside this chat{what}. The model was told.")
         }
         Checked::Failed(why) => format!(
             "Your question went out without a look at what changed in project memory: {}",
@@ -74,7 +80,7 @@ pub const UNCHANGED: &str =
 pub(super) fn line_before(beside: Option<&Checked>, palette: Palette) -> Option<Div> {
     let checked = beside?;
     let color = match checked {
-        Checked::News { .. } | Checked::Told(_) => palette.mute,
+        Checked::News { .. } => palette.mute,
         Checked::Failed(_) => palette.warn,
     };
     Some(line(before(checked), color))
@@ -254,23 +260,24 @@ mod tests {
 
     #[test]
     fn news_names_only_what_there_is() {
-        let news = |saved, corrected, forgotten| {
+        let news = |saved, corrected, forgotten, not_shown| {
             before(&Checked::News {
                 saved,
                 corrected,
                 forgotten,
+                not_shown,
             })
         };
 
         assert_eq!(
-            news(1, 0, 2),
+            news(1, 0, 2, 0),
             "Project memory changed outside this chat: 1 fact saved, 2 facts forgotten. The \
              model was told."
         );
-        assert!(news(0, 1, 0).contains(": 1 fact corrected."));
-        // The engine's words for the model are not for the person.
+        assert!(news(0, 1, 0, 0).contains(": 1 fact corrected."));
+        assert!(news(3, 0, 0, 2).contains(": 3 facts saved, 2 more changes that did not fit."));
         assert_eq!(
-            before(&Checked::Told(Arc::from("- new: [mem_1] It is grey."))),
+            news(0, 0, 0, 0),
             "Project memory changed outside this chat. The model was told."
         );
     }

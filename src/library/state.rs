@@ -13,7 +13,7 @@
 //! next one goes out when the last one was answered, so an answer from the
 //! store always belongs to the one change that is out.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use acton_ai::types::ConversationId;
@@ -43,6 +43,11 @@ pub struct Listed {
     pub messages: usize,
     /// Which chat goes on from an earlier message of this one, if one does.
     pub set_aside: Option<Aside>,
+    /// Under which chat it can be shown: the one that goes on from an
+    /// earlier message of it, however many times the person went back
+    /// since. `None` for a chat that stands by itself, and for one that was
+    /// used again after it was set aside.
+    pub under: Option<ChatId>,
 }
 
 /// What says that a chat was set aside: the person went back to an earlier
@@ -55,9 +60,6 @@ pub struct Aside {
     pub at: Arc<str>,
     /// How the message begins that was gone back to.
     pub before: Arc<str>,
-    /// Whether it may be shown under the chat that goes on. Not once it
-    /// was used again, and not when that chat is gone.
-    pub folded: bool,
 }
 
 /// Something the store said no to, or could not do.
@@ -124,50 +126,6 @@ pub struct Shared {
     pub chat: ChatId,
     /// The others, the one used last first.
     pub also_in: Vec<ChatId>,
-}
-
-/// A chat in the list, with the chats it goes on from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Entry<'a> {
-    /// The chat.
-    pub chat: &'a Listed,
-    /// Under which chat it can be shown: the one that goes on from an
-    /// earlier message of it, however many times the person went back
-    /// since. `None` for a chat that stands by itself.
-    pub under: Option<&'a ChatId>,
-}
-
-/// The saved chats, and for each that was set aside the chat it can be
-/// shown under. A chat is under another only while that one is in the list
-/// and nobody has used the earlier one since.
-#[must_use]
-pub fn entries(chats: &[Listed]) -> Vec<Entry<'_>> {
-    let goes_on: HashMap<&ConversationId, &Listed> = chats
-        .iter()
-        .map(|chat| (&chat.conversation, chat))
-        .collect();
-    let next = |chat: &Listed| {
-        chat.set_aside
-            .as_ref()
-            .filter(|aside| aside.folded)
-            .and_then(|aside| goes_on.get(&aside.by).copied())
-    };
-    chats
-        .iter()
-        .map(|chat| {
-            // As many steps as there are chats, so that this ends for chats
-            // that go on from each other in a circle too. Those stand by
-            // themselves.
-            let last = std::iter::successors(next(chat), |later| next(later))
-                .take(chats.len())
-                .last()
-                .filter(|last| next(last).is_none());
-            Entry {
-                chat,
-                under: last.map(|last| &last.id),
-            }
-        })
-        .collect()
 }
 
 /// Something that happened.
@@ -422,60 +380,8 @@ mod tests {
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
             set_aside: None,
+            under: None,
         }
-    }
-
-    /// A chat that was set aside when `by` went on from an earlier message.
-    fn set_aside(by: &Listed, folded: bool) -> Listed {
-        Listed {
-            set_aside: Some(Aside {
-                by: by.conversation.clone(),
-                at: Arc::from("2026-12-25 10:05:00"),
-                before: Arc::from("two"),
-                folded,
-            }),
-            ..listed(&ChatId::new())
-        }
-    }
-
-    fn under(chats: &[Listed]) -> Vec<Option<ChatId>> {
-        entries(chats)
-            .into_iter()
-            .map(|entry| entry.under.cloned())
-            .collect()
-    }
-
-    #[test]
-    fn every_earlier_version_is_under_the_chat_that_is_used() {
-        let now = listed(&ChatId::new());
-        let before = set_aside(&now, true);
-        let first = set_aside(&before, true);
-        let top = Some(now.id.clone());
-
-        assert_eq!(under(&[now, first, before]), [None, top.clone(), top]);
-    }
-
-    #[test]
-    fn an_earlier_version_somebody_used_or_that_is_alone_stands_by_itself() {
-        let now = listed(&ChatId::new());
-        let used = set_aside(&now, false);
-        let older = set_aside(&used, true);
-        let gone = set_aside(&listed(&ChatId::new()), true);
-        let its_own = Some(used.id.clone());
-
-        assert_eq!(
-            under(&[now, used, older, gone]),
-            [None, None, its_own, None]
-        );
-    }
-
-    #[test]
-    fn chats_that_name_each_other_are_all_listed() {
-        let mut one = listed(&ChatId::new());
-        let other = set_aside(&one, true);
-        one.set_aside = set_aside(&other, true).set_aside;
-
-        assert_eq!(under(&[one, other]), [None, None]);
     }
 
     fn started() -> LibraryState {

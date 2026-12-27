@@ -67,6 +67,7 @@ impl Rig {
         let defaults = SafeDefaults::new(folder.path()).ask_through(&Approvals::as_configured());
         let ai = ActonAI::builder()
             .app_name("front-of-session")
+            .config_records_in(folder.path().join("records"))
             .with_safe_defaults(toml_of(&model)?, defaults)?
             .launch()
             .await?;
@@ -103,7 +104,6 @@ impl Rig {
             roster: Roster::of(&ai, Vec::new()),
             each_time: asked.each_time.into_iter().map(Arc::from).collect(),
             books: None,
-            keys: None,
             caps: Arc::default(),
             spend: None,
             keeper: None,
@@ -293,8 +293,10 @@ async fn a_message_for_a_model_that_was_not_taken_waits_for_the_person() -> Outc
     let provider = "nobody".to_owned();
     rig.does(Intent::AnswerWith { provider }).await?;
     rig.says("hello").await?;
-    let held = |view: &ChatView| view.queue.is_held() && !view.queue.is_paused();
-    let view = rig.until(held).await?;
+    let view = rig
+        .until(|view| view.queue.is_kept() && view.not_taken.is_some())
+        .await?;
+    assert!(!view.choosing);
     assert_eq!(&*view.queue.waiting()[0].text, "hello");
     assert!(view.settled.is_empty() && view.live.is_none());
     assert_eq!(rig.model.request_count(), 0);
@@ -303,10 +305,56 @@ async fn a_message_for_a_model_that_was_not_taken_waits_for_the_person() -> Outc
     rig.does(Intent::SendNext).await?;
     let view = rig.until(rests_with(2)).await?;
     assert_eq!(&*view.settled[1].text, "One.");
+    assert_eq!(view.not_made, None);
     assert_eq!(rig.model.models_requested(), ["small"]);
     rig.says("and now?").await?;
     let view = rig.until(rests_with(4)).await?;
     assert_eq!(&*view.settled[3].text, "Two.");
+    rig.stop().await
+}
+
+/// A message that waits in the session, and what is to be sent by itself
+/// behind the pick, go to no other model.
+#[tokio::test]
+async fn nothing_goes_by_itself_after_a_model_was_not_taken() -> Outcome {
+    let script = vec![Round::text("One."), Round::text("Two.")];
+    let rig = Rig::start(script, Asked::default()).await?;
+    rig.says("hello").await?;
+    rig.until(rests_with(2)).await?;
+    rig.does(Intent::Pause).await?;
+    rig.says("one that waits").await?;
+    rig.until(|view| view.queue.waiting().len() == 1).await?;
+    let provider = "nobody".to_owned();
+    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::Retry).await?;
+    rig.does(Intent::SendNext).await?;
+    rig.does(Intent::GoOn).await?;
+    let view = rig
+        .until(|view| view.not_made.is_some() && !view.queue.is_paused())
+        .await?;
+    assert!(view.queue.is_kept() && view.live.is_none());
+    assert_eq!(view.settled.len(), 2);
+
+    // What the person does now, they do about the model that is there.
+    rig.does(Intent::SendNext).await?;
+    let view = rig.until(rests_with(4)).await?;
+    assert_eq!(&*view.settled[2].text, "one that waits");
+    assert_eq!(rig.model.models_requested(), ["small", "small"]);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn another_try_behind_a_pick_is_made_by_what_was_picked() -> Outcome {
+    let script = vec![Round::text("One."), Round::text("Two.")];
+    let rig = Rig::start(script, Asked::default()).await?;
+    rig.says("hello").await?;
+    rig.until(rests_with(2)).await?;
+    let provider = "other".to_owned();
+    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::Retry).await?;
+    let view = rig.until(rests_with(4)).await?;
+    assert_eq!(&*view.settled[3].text, "Two.");
+    assert_eq!(rig.model.models_requested(), ["small", "large"]);
     rig.stop().await
 }
 

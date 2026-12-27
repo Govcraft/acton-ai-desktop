@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::approval::make_safe;
+use acton_ai::config::conversation::NotChosen;
 use acton_ai::prelude::ListedModel;
 use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
 use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
@@ -18,7 +19,7 @@ use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
 use crate::chat::{NotSent, Receipt, ToolCall};
 use crate::engine::StartsFrom;
-use crate::library::{Entry, Keeps, Listed, NotOpened, Notice, Unsaved};
+use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
@@ -901,29 +902,28 @@ pub fn chat_meta(chat: &Listed, now_seconds: u64) -> String {
 /// The name of a chat in the list. An earlier version of another chat is
 /// named by the message that one went back to, unless it has a title.
 #[must_use]
-pub fn entry_name(entry: Entry<'_>) -> String {
-    let titled = entry
-        .chat
+pub fn entry_name(chat: &Listed) -> String {
+    let titled = chat
         .title
         .as_deref()
         .is_some_and(|title| !title.trim().is_empty());
-    match &entry.chat.set_aside {
-        Some(aside) if entry.under.is_some() && !titled => {
+    match &chat.set_aside {
+        Some(aside) if chat.under.is_some() && !titled => {
             format!("Before \"{}\"", chat_title(Some(aside.before.trim())))
         }
-        _ => chat_name(entry.chat),
+        _ => chat_name(chat),
     }
 }
 
 /// The line under a chat's name in the list. For an earlier version it
 /// says when the chat went back.
 #[must_use]
-pub fn entry_meta(entry: Entry<'_>, now_seconds: u64) -> String {
-    match &entry.chat.set_aside {
-        Some(aside) if entry.under.is_some() => {
+pub fn entry_meta(chat: &Listed, now_seconds: u64) -> String {
+    match &chat.set_aside {
+        Some(aside) if chat.under.is_some() => {
             format!("until {}", ago(&aside.at, now_seconds))
         }
-        _ => chat_meta(entry.chat, now_seconds),
+        _ => chat_meta(chat, now_seconds),
     }
 }
 
@@ -1107,6 +1107,32 @@ pub fn missed(name: &str, why: &Missed) -> String {
         Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
     };
     format!("{name} did not take over: {why}.")
+}
+
+/// Whether it was a model the chat did not take. Of any other setting the
+/// engine says what it takes or why it stays.
+pub const fn refuses_a_model(why: &NotChosen) -> bool {
+    !matches!(why, NotChosen::Takes { .. } | NotChosen::Fixed { .. })
+}
+
+/// What the window says when the chat did not take a pick: of the model
+/// `name`, or of an effort.
+pub fn not_taken(name: Option<&str>, why: &NotChosen) -> String {
+    let why = not_chosen(why);
+    name.map_or_else(
+        || format!("What you picked was not taken: {why}."),
+        |name| format!("{name} did not take over: {why}."),
+    )
+}
+
+/// Why the engine did not take a pick, as the end of a sentence.
+pub fn not_chosen(why: &NotChosen) -> String {
+    match why {
+        NotChosen::NotListed => "the setup does not have it".to_owned(),
+        NotChosen::NoAnswer => "the setup did not say in time whether it can".to_owned(),
+        NotChosen::Closed => "the chat has ended".to_owned(),
+        why => shown::one_line(&why.to_string(), WHY_MAX),
+    }
 }
 
 /// What the window says when it puts a message back in the box that the chat
@@ -1532,30 +1558,41 @@ mod tests {
     use crate::models::Standing;
 
     #[test]
+    fn a_pick_that_was_not_taken_is_named_with_the_reason() {
+        assert_eq!(
+            not_taken(Some("Stand-in"), &NotChosen::NoAnswer),
+            "Stand-in did not take over: the setup did not say in time whether it can."
+        );
+        let effort = NotChosen::Takes {
+            setting: "reasoning_effort",
+            takes: "low\nor high".to_owned(),
+        };
+        assert_eq!(
+            not_taken(None, &effort),
+            "What you picked was not taken: reasoning_effort takes low or high."
+        );
+        assert!(!refuses_a_model(&effort) && refuses_a_model(&NotChosen::NotListed));
+    }
+
+    #[test]
     fn an_earlier_version_is_named_by_the_message_the_chat_went_back_to() {
         let top = crate::library::ChatId::new();
-        let aside = |title| Listed {
+        let aside = |title, under: Option<&crate::library::ChatId>| Listed {
+            under: under.cloned(),
             set_aside: Some(crate::library::Aside {
                 by: acton_ai::types::ConversationId::new(),
                 at: Arc::from("2026-12-25 10:05:00"),
                 before: Arc::from("Write the plan"),
-                folded: true,
             }),
             ..listed(title, Some("Hello"))
         };
-        let untitled = aside(None);
-        let entry = Entry {
-            chat: &untitled,
-            under: Some(&top),
-        };
-        assert_eq!(entry_name(entry), "Before \"Write the plan\"");
-        assert!(entry_meta(entry, 0).starts_with("until "));
+        let untitled = aside(None, Some(&top));
+        assert_eq!(entry_name(&untitled), "Before \"Write the plan\"");
+        assert!(entry_meta(&untitled, 0).starts_with("until "));
 
-        let titled = aside(Some("Plans"));
-        let name = |chat, under| entry_name(Entry { chat, under });
-        assert_eq!(name(&titled, Some(&top)), "Plans");
+        assert_eq!(entry_name(&aside(Some("Plans"), Some(&top))), "Plans");
         // By itself in the list it is a chat like the others.
-        assert_eq!(name(&untitled, None), "Hello");
+        assert_eq!(entry_name(&aside(None, None)), "Hello");
     }
 
     #[test]
@@ -1577,6 +1614,7 @@ mod tests {
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
             set_aside: None,
+            under: None,
         }
     }
 

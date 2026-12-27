@@ -16,7 +16,7 @@ use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
     AlsoIn, ClaimSession, CreateSession, DeleteSession, ListSessionSummaries, PersistenceConfig,
     PersistenceError, ReleaseSession, ResolveSession, SchemaState, SessionInfo, SessionSummary,
-    SessionSummaryList, SetSessionTitle, schema_state,
+    SessionSummaryList, SetSessionTitle, schema_state, session_entries,
 };
 use acton_ai::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
@@ -109,29 +109,46 @@ pub(super) const fn says_nothing(session: &SessionInfo) -> bool {
     is_empty(session.message_count, session.title.as_ref())
 }
 
-/// A session of the store as a chat in the list. `None` for a session the
-/// app did not make: it is not shown, and so it can never be deleted here.
-/// `None` for a chat with nothing in it as well.
-pub(super) fn listed(session: SessionSummary) -> Option<Listed> {
-    if is_empty(session.message_count, session.title.as_ref()) {
-        return None;
-    }
-    let id = ChatId::of_session(&session.name)?;
+/// The sessions of the store as the chats in the list. One the app did not
+/// make is not among them, so it can never be deleted here, and neither is
+/// a chat with nothing in it.
+pub(super) fn listed(mut sessions: Vec<SessionSummary>) -> Vec<Listed> {
+    // A chat is only under one that is listed itself, so the others go first.
+    sessions.retain(|session| {
+        !is_empty(session.message_count, session.title.as_ref())
+            && ChatId::of_session(&session.name).is_some()
+    });
+    session_entries(&sessions)
+        .into_iter()
+        .filter_map(|entry| {
+            let under = entry.under.map(|now| now.name.as_str());
+            Some(Listed {
+                under: under.and_then(ChatId::of_session),
+                ..chat_of(entry.session)?
+            })
+        })
+        .collect()
+}
+
+/// A session as a chat that stands by itself. `None` when the app did not
+/// make it.
+fn chat_of(session: &SessionSummary) -> Option<Listed> {
+    let text = |text: &String| Arc::from(text.as_str());
     Some(Listed {
-        id,
-        conversation: session.conversation_id,
-        title: session.title.map(Arc::from),
-        opening: session.opening.map(Arc::from),
-        folder: session.project.map(Arc::from),
-        created: Arc::from(session.created_at),
-        last_active: Arc::from(session.last_active),
+        id: ChatId::of_session(&session.name)?,
+        conversation: session.conversation_id.clone(),
+        title: session.title.as_ref().map(text),
+        opening: session.opening.as_ref().map(text),
+        folder: session.project.as_ref().map(text),
+        created: text(&session.created_at),
+        last_active: text(&session.last_active),
         messages: session.message_count,
-        set_aside: session.set_aside.map(|mark| Aside {
-            by: mark.by,
-            at: Arc::from(mark.at),
-            before: Arc::from(mark.before),
-            folded: mark.folded,
+        set_aside: session.set_aside.as_ref().map(|mark| Aside {
+            by: mark.by.clone(),
+            at: text(&mark.at),
+            before: text(&mark.before),
         }),
+        under: None,
     })
 }
 
@@ -250,7 +267,11 @@ mod tests {
         let own = session(&chat.to_string());
         let conversation = own.conversation_id.clone();
 
-        let listed_chat = listed(own).expect("the app's own session is a chat");
+        // A session of the command line tool in the same file.
+        let chats = listed(vec![session("main"), own]);
+        let [listed_chat] = &chats[..] else {
+            panic!("only the app's own session is a chat: {chats:?}");
+        };
         assert_eq!(listed_chat.id, chat);
         assert_eq!(listed_chat.conversation, conversation);
         assert_eq!(listed_chat.messages, 4);
@@ -260,9 +281,47 @@ mod tests {
             Some("How do I get to Lisbon")
         );
         assert_eq!(listed_chat.folder.as_deref(), Some("/home/dana/project"));
+        assert_eq!(listed_chat.under, None);
+    }
 
-        // A session of the command line tool in the same file.
-        assert_eq!(listed(session("main")), None);
+    /// What `session` holds is an earlier version of `now`.
+    fn set_aside(mut session: SessionSummary, now: &SessionSummary) -> SessionSummary {
+        session.set_aside = Some(
+            serde_json::from_value(serde_json::json!({
+                "by": now.conversation_id,
+                "at": "2026-12-25 10:05:00",
+                "before": "And back?",
+                "folded": true,
+            }))
+            .expect("a mark as the engine writes it"),
+        );
+        session
+    }
+
+    #[test]
+    fn an_earlier_version_is_under_the_chat_that_goes_on_if_that_is_listed() {
+        let [first, second, now, alone] = std::array::from_fn(|_| ChatId::new());
+        let going_on = session(&now.to_string());
+        let before = set_aside(session(&second.to_string()), &going_on);
+        let earliest = set_aside(session(&first.to_string()), &before);
+        // Of the command line tool, so it is no chat here.
+        let elsewhere = session("main");
+        let of_elsewhere = set_aside(session(&alone.to_string()), &elsewhere);
+
+        let chats = listed(vec![going_on, before, earliest, elsewhere, of_elsewhere]);
+        let under: Vec<_> = chats.iter().map(|chat| (&chat.id, &chat.under)).collect();
+        let top = Some(now.clone());
+        assert_eq!(
+            under,
+            [
+                (&now, &None),
+                (&second, &top),
+                (&first, &top),
+                (&alone, &None)
+            ]
+        );
+        let mark = chats[1].set_aside.as_ref().expect("it was set aside");
+        assert_eq!(&*mark.before, "And back?");
     }
 
     #[test]
@@ -274,8 +333,8 @@ mod tests {
             session.title = title.map(str::to_owned);
             session
         };
-        assert_eq!(listed(empty_one(None)), None);
-        assert!(listed(empty_one(Some("Trip to Lisbon"))).is_some());
+        assert_eq!(listed(vec![empty_one(None)]), []);
+        assert_eq!(listed(vec![empty_one(Some("Trip to Lisbon"))]).len(), 1);
 
         let mut of_the_command = session("main");
         of_the_command.message_count = 0;

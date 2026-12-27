@@ -40,7 +40,6 @@ use crate::caps::{Books, Counted};
 use crate::catalog::{self, Catalog};
 use crate::chat::drawing::finished;
 use crate::chat::front::{self, Front};
-use crate::chat::keys::Keys;
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row, WasSent};
 use crate::copies;
@@ -1119,7 +1118,6 @@ impl Engine {
                 Arc::default()
             },
             books,
-            keys: Some(Keys::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
             keeper: Some(ai.config_keeper().clone()),
@@ -1137,6 +1135,9 @@ impl Engine {
             live: None,
             running: None,
             queue,
+            choosing: false,
+            not_made: None,
+            not_taken: None,
             returned: Arc::default(),
             answers,
             caps,

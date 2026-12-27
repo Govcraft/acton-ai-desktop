@@ -3,13 +3,14 @@
 //! Which message goes when is decided by [`crate::chat::Queue`]. This says
 //! it in words and draws the list.
 
+use acton_ai::config::conversation::NotChosen;
 use acton_ai::input::Goes;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div, px};
 
-use super::ChatWindow;
+use super::{ChatWindow, format};
 use crate::chat::Queue;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -31,11 +32,31 @@ pub(super) enum WaitsFor<'a> {
     Model(&'a str),
     /// The person to say which model answers.
     Choice,
+    /// The engine to say whether this chat can have what the person picked.
+    Pick,
     /// The person to send the next one.
     Person {
-        /// Whether that is because the last answer failed.
-        failed: bool,
+        /// Why it does not go by itself.
+        why: Waits<'a>,
+        /// Whether they can send it now. Nothing goes while something runs.
+        now: bool,
     },
+}
+
+/// Why the messages do not go by themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waits<'a> {
+    /// The last answer failed.
+    Failed,
+    /// The chat did not move to the model they were meant for.
+    NotMoved {
+        /// The engine's reason.
+        why: &'a NotChosen,
+        /// The model that answers instead.
+        instead: &'a str,
+    },
+    /// Something else, which the window says in a place of its own.
+    Otherwise,
 }
 
 /// What the messages in `queue` wait for while something runs. `asked` is
@@ -75,13 +96,23 @@ fn note(waits_for: WaitsFor<'_>, count: usize) -> String {
         WaitsFor::Model(name) => format!("They go to {name}, once it has taken over."),
         WaitsFor::Choice if count == 1 => "Goes once you have said which model answers.".to_owned(),
         WaitsFor::Choice => "They go once you have said which model answers.".to_owned(),
-        WaitsFor::Person { failed: true } => {
-            format!(
-                "Not sent, because the last answer failed. Enter in the empty box sends {next}."
-            )
-        }
-        WaitsFor::Person { failed: false } => {
-            format!("Not sent. Enter in the empty box sends {next}.")
+        WaitsFor::Pick if count == 1 => "Goes once your pick is taken.".to_owned(),
+        WaitsFor::Pick => "They go once your pick is taken.".to_owned(),
+        WaitsFor::Person { why, now } => {
+            let held = match why {
+                Waits::Failed => "Not sent, because the last answer failed.".to_owned(),
+                Waits::NotMoved { why, instead } => format!(
+                    "Not sent, because the model you picked did not take over: {}. {instead} \
+                     still answers.",
+                    format::not_chosen(why)
+                ),
+                Waits::Otherwise => "Not sent.".to_owned(),
+            };
+            if now {
+                format!("{held} Enter in the empty box sends {next}.")
+            } else {
+                format!("{held} You can send {next} when this is done.")
+            }
         }
     }
 }
@@ -117,7 +148,10 @@ pub(super) fn list(
     if queue.is_empty() {
         return None;
     }
-    let held = matches!(waits_for, WaitsFor::Person { .. });
+    let (held, sends) = match waits_for {
+        WaitsFor::Person { now, .. } => (true, now),
+        _ => (false, false),
+    };
     let rows = queue.waiting().iter().enumerate().map(|(place, message)| {
         let line: SharedString = in_a_line(&message.text).into();
         let id = message.id.clone();
@@ -178,7 +212,7 @@ pub(super) fn list(
                             .min_w_0()
                             .child(note(waits_for, queue.waiting().len())),
                     )
-                    .children(held.then(|| {
+                    .children(sends.then(|| {
                         div().flex_none().child(
                             Button::new("send-next")
                                 .label("Send")
@@ -216,13 +250,24 @@ mod tests {
             note(WaitsFor::Choice, 1),
             "Goes once you have said which model answers."
         );
+        assert_eq!(note(WaitsFor::Pick, 1), "Goes once your pick is taken.");
+        let person = |why, now| WaitsFor::Person { why, now };
         assert_eq!(
-            note(WaitsFor::Person { failed: true }, 1),
+            note(person(Waits::Failed, true), 1),
             "Not sent, because the last answer failed. Enter in the empty box sends it."
         );
         assert_eq!(
-            note(WaitsFor::Person { failed: false }, 3),
+            note(person(Waits::Otherwise, true), 3),
             "Not sent. Enter in the empty box sends the first."
+        );
+        let not_moved = Waits::NotMoved {
+            why: &NotChosen::NotListed,
+            instead: "small",
+        };
+        assert_eq!(
+            note(person(not_moved, false), 1),
+            "Not sent, because the model you picked did not take over: the setup does not have \
+             it. small still answers. You can send it when this is done."
         );
     }
 

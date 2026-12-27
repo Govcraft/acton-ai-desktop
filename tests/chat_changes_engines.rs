@@ -44,6 +44,7 @@ async fn engine_for(model: &MockServer, folder: &Path) -> Outcome<(ActonAI, Acto
     let defaults = SafeDefaults::new(folder).ask_through(&Approvals::as_configured());
     let ai = ActonAI::builder()
         .app_name("chat-changes-engines")
+        .config_records_in(folder.join("records"))
         .with_safe_defaults(config, defaults)?
         .launch()
         .await?;
