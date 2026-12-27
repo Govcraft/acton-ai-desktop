@@ -67,7 +67,7 @@ fn front(server: &str) -> String {
 }
 
 /// The host of an address, without a name or password in front of it.
-pub(crate) fn host(url: &str) -> &str {
+fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];

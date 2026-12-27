@@ -12,8 +12,6 @@ use std::sync::Arc;
 
 use acton_ai::launch::LaunchEvent;
 
-use crate::servers;
-
 /// An MCP server that did not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server {
@@ -46,10 +44,7 @@ impl Missing {
     /// knows out of a text, and gives nothing where there are none.
     #[must_use]
     pub fn told_by(events: &[LaunchEvent], clean: impl Fn(&str) -> Option<String>) -> Self {
-        let why = |reason: &str| {
-            let reason = without_paths(reason);
-            Arc::from(clean(&reason).unwrap_or(reason))
-        };
+        let why = |reason: &str| Arc::from(clean(reason).unwrap_or_else(|| reason.to_owned()));
         Self {
             servers: events
                 .iter()
@@ -73,25 +68,6 @@ impl Missing {
                 .collect(),
         }
     }
-}
-
-/// `text` with every address in it cut down to its host. A setup may have a
-/// key in the rest of a server's address, and an error about a connection
-/// that failed names all of it.
-fn without_paths(text: &str) -> String {
-    const MARK: &str = "://";
-    let mut kept = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(MARK) {
-        let (before, address) = rest.split_at(at + MARK.len());
-        let ends = |character: char| character.is_whitespace() || "()<>\"'`".contains(character);
-        let (address, after) = address.split_at(address.find(ends).unwrap_or(address.len()));
-        kept.push_str(before);
-        kept.push_str(servers::host(address));
-        rest = after;
-    }
-    kept.push_str(rest);
-    kept
 }
 
 #[cfg(test)]
@@ -143,22 +119,14 @@ mod tests {
 
     #[test]
     fn a_reason_holds_no_key() {
-        let reason = "no route for url (https://dana:pw@mcp.example.com:8443/sse?token=abc) \
-                      nor http://localhost/x, and sk-known";
+        let reason = "the server at mcp.example.com did not take sk-known";
         let clean = |text: &str| Some(text.replace("sk-known", "[key]"));
 
         let missing = Missing::told_by(&[failed("docs", reason)], clean);
 
         assert_eq!(
             &*missing.servers[0].why,
-            "no route for url (https://mcp.example.com:8443) nor http://localhost and [key]"
+            "the server at mcp.example.com did not take [key]"
         );
-    }
-
-    #[test]
-    fn a_reason_without_an_address_stays_as_it_is() {
-        for reason in ["", "No such file or directory (os error 2)", "a: b/c"] {
-            assert_eq!(without_paths(reason), reason);
-        }
     }
 }
