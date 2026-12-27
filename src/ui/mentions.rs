@@ -309,7 +309,8 @@ fn said(attached: &Attached) -> Vec<(String, bool)> {
         more => Some(format!("{more} pictures are part of this message")),
     };
     let unread = attached.unread.then(|| {
-        "Only the text went to the model: the project's files could not be read just then"
+        "What the text names did not go to the model: the project's files could not be read just \
+         then"
             .to_owned()
     });
     went.map(|says| (says, false))
@@ -378,6 +379,8 @@ pub(super) fn after(pictures: Option<&Unseen>, palette: Palette) -> Option<Div> 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use acton_ai::session::row::Question;
 
     use super::*;
     use crate::mention::testing::{PICTURE, Project};
@@ -480,7 +483,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn each_picture_is_accounted_for_under_the_question() {
         let project = Project::with(&[("plan.png", PICTURE), ("fake.png", b"only text")]).await;
-        let (_, attached) = project.files.prepare("@plan.png and @fake.png").await;
+        let (_, attached) = project
+            .files
+            .prepare(&Question::new("@plan.png and @fake.png"))
+            .await;
         assert_eq!(
             said(&attached),
             [
@@ -498,10 +504,10 @@ mod tests {
     #[test]
     fn a_question_without_pictures_has_nothing_under_it() {
         assert_eq!(said(&Attached::default()), []);
-        let [(says, true)] = &said(&Attached::unread())[..] else {
+        let [(says, true)] = &said(&Attached::unread(&Question::new("@plan.png")))[..] else {
             panic!("the text went alone, and that is a warning");
         };
-        assert!(says.starts_with("Only the text"), "{says}");
+        assert!(says.starts_with("What the text names did not go"), "{says}");
     }
 
     #[test]

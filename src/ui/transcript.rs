@@ -72,7 +72,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(
                     turn.question
                         .as_ref()
-                        .map(|row| question(&row.text, palette)),
+                        .and_then(|row| question(&row.text, palette)),
                 )
                 .children(
                     turn.question
@@ -167,9 +167,13 @@ fn header(turn: &Turn, tooling: &Tooling, palette: Palette) -> Div {
 }
 
 /// What the person asked, or said while the model worked, behind the
-/// prompt mark.
-fn question(text: &Arc<str>, palette: Palette) -> Div {
-    h_flex()
+/// prompt mark. `None` where they only gave a picture, which has a line of
+/// its own.
+fn question(text: &Arc<str>, palette: Palette) -> Option<Div> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let question = h_flex()
         .items_start()
         .typeset(Type::PROMPT)
         .child(
@@ -184,7 +188,8 @@ fn question(text: &Arc<str>, palette: Palette) -> Div {
                 .flex_1()
                 .min_w_0()
                 .child(SharedString::from(Arc::clone(text))),
-        )
+        );
+    Some(question)
 }
 
 /// What the button that puts the question to the model again says. Under a
@@ -446,7 +451,7 @@ impl Pieces<'_> {
 fn meanwhile(said: &Said, palette: Palette) -> Div {
     v_flex()
         .gap(space::S4)
-        .child(question(&said.text, palette))
+        .children(question(&said.text, palette))
         .children(mentions::beside(&said.attached, palette))
 }
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::config::conversation::NotChosen;
+use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
@@ -351,6 +352,8 @@ pub struct Returned {
     pub id: EntryId,
     /// What they typed.
     pub text: Arc<str>,
+    /// The pictures they gave with it that the text does not name.
+    pub pictures: Vec<Image>,
     /// Why it did not go.
     pub why: NotSent,
 }

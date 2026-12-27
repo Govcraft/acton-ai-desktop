@@ -205,6 +205,41 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     Ok(())
 }
 
+/// A picture that was copied and is no file goes before the ones the text
+/// names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_picture_goes_along_with_the_ones_the_text_names() -> Outcome {
+    let model = MockServer::start(vec![Round::text("They are alike.")]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("plan.png"), PICTURE)?;
+    std::fs::write(folder.path().join("fake.png"), "only text")?;
+    let Opened {
+        engine, mut bridge, ..
+    } = opened(
+        &providers(&model),
+        home.path(),
+        folder.path(),
+        Carried::default(),
+    )
+    .await?;
+
+    let copied =
+        mention::copied(&[PICTURE, b", another one"].concat()).map_err(|why| format!("{why:?}"))?;
+    bridge.intents.send(Intent::SubmitWith {
+        text: ASKED.to_owned(),
+        pictures: vec![copied],
+    });
+    let view = shown(&mut bridge, ended(2)).await?;
+    assert_eq!(&*view.settled[0].text, ASKED);
+    assert_eq!(view.settled[0].attached.pictures, 2);
+    assert_eq!(view.settled[0].attached.left_out.len(), 1);
+    assert_eq!(questions(&model.requests()[0]), [(ASKED.to_owned(), 2)]);
+
+    engine.shutdown().await?;
+    Ok(())
+}
+
 /// A model that takes no pictures answers all the same. The person is told
 /// once, the chat keeps the picture, and a model that takes them gets it.
 #[tokio::test(flavor = "multi_thread")]

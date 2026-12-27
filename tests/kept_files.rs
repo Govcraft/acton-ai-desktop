@@ -20,6 +20,7 @@ use acton_ai_desktop::chat::{
 };
 use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
 use acton_ai_desktop::library::{self, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place};
+use acton_ai_desktop::mention;
 use acton_ai_desktop::opening::Again;
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
@@ -31,6 +32,9 @@ type Outcome = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The first bytes of a PNG picture, which is all that is looked at.
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";
 
 const BEFORE: &str = "what the person wrote\n";
 const AFTER: &str = "what the model wrote\n";
@@ -836,7 +840,11 @@ async fn the_model_can_propose_a_setting_after_the_chat_went_back() -> Outcome {
     let say = |text: &str| Intent::Submit {
         text: text.to_owned(),
     };
-    bridge.intents.send(say("hello"));
+    let picture = mention::copied(PICTURE).map_err(|why| format!("{why:?}"))?;
+    bridge.intents.send(Intent::SubmitWith {
+        text: "hello".to_owned(),
+        pictures: vec![picture.clone()],
+    });
     let answered = |view: &ChatView| view.live.is_none() && view.settled.len() == 2;
     until(&mut bridge, answered).await?;
     offered(&mut bridge, 0).await?;
@@ -844,6 +852,7 @@ async fn the_model_can_propose_a_setting_after_the_chat_went_back() -> Outcome {
     let view = earlier(&mut bridge).await?;
     let came = view.came.ok_or("it came back")?;
     assert_eq!(&*came.message, "hello");
+    assert_eq!(came.pictures, [picture]);
     // Nothing is said in the chat yet, so only the earlier one is listed.
     let own = chat.id();
     let without_it = |view: &LibraryView| {

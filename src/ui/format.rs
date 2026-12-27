@@ -699,6 +699,15 @@ pub fn turn_count(turns: usize) -> String {
     }
 }
 
+/// So many pictures, in words.
+#[must_use]
+pub fn pictures(number: usize) -> String {
+    match number {
+        1 => "1 picture".to_owned(),
+        more => format!("{more} pictures"),
+    }
+}
+
 /// The name of a chat: the start of its first question, on one line.
 #[must_use]
 pub fn chat_title(first_question: Option<&str>) -> String {

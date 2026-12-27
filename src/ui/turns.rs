@@ -281,7 +281,8 @@ pub fn opening(turns: &[Turn]) -> Option<String> {
 }
 
 /// What the person sent in these turns, oldest first, the way they would
-/// type it: a command has its mark in front.
+/// type it: a command has its mark in front. A picture that was sent without
+/// a word is nothing they typed.
 pub fn sent(turns: &[Turn]) -> impl Iterator<Item = Arc<str>> + '_ {
     turns.iter().flat_map(|turn| {
         let first = turn
@@ -292,6 +293,7 @@ pub fn sent(turns: &[Turn]) -> impl Iterator<Item = Arc<str>> + '_ {
         first
             .into_iter()
             .chain(turn.meanwhile().map(|said| Arc::clone(&said.text)))
+            .filter(|text| !text.trim().is_empty())
     })
 }
 

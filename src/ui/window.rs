@@ -11,8 +11,10 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
+use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
 use acton_ai::session::note::{Dollars, Sent};
+use acton_ai::session::row::Question;
 use acton_ai::session::view::Leaving;
 use acton_ai::shell;
 use acton_ai::types::{ProposalId, TurnId};
@@ -33,6 +35,7 @@ use super::account::{AccountPanel, Lists};
 use super::back::{self, GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
+use super::copied::{self, Beside, Looked, Unsent};
 use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
 use super::found::{self, Finding, Found};
@@ -255,6 +258,8 @@ pub struct Brought {
     /// What the person dropped or pasted of the pictures the draft names,
     /// with where it stands in the draft when it stands there as a path.
     pub dropped: Vec<(Option<usize>, ReadPaste)>,
+    /// The pictures beside the draft.
+    pub pictures: Vec<Unsent>,
     /// What the draft names behind an `@` as it was in another folder.
     pub names: Vec<String>,
     /// Where the window worked before the chat was opened in the folder it
@@ -450,6 +455,8 @@ pub struct ChatWindow {
     /// Why the message that was put back in the box did not go, or what was
     /// pasted can't.
     not_sent: Option<String>,
+    /// The pictures beside the message box.
+    beside: Beside,
     /// How many of the messages the chat gave back are in the box, or were.
     given_back: usize,
     /// The tools the model has.
@@ -708,6 +715,7 @@ impl ChatWindow {
         let Brought {
             draft,
             dropped,
+            pictures,
             names,
             from,
             typed,
@@ -735,6 +743,7 @@ impl ChatWindow {
                     // and an earlier message that is changed is a new one.
                     InputEvent::Change => {
                         this.recall.forget();
+                        this.beside.goes_on();
                         // A name that is typed here is meant for here.
                         let text = this.composer.read(cx).value();
                         if !named::names_any(&text, &this.names) {
@@ -860,6 +869,7 @@ impl ChatWindow {
             typed: (typed, before),
             missed: None,
             not_sent: None,
+            beside: Beside::default(),
             given_back: 0,
             unfolded: HashSet::new(),
             finding: Self::finding(window, cx),
@@ -904,6 +914,11 @@ impl ChatWindow {
         for (at, paste) in dropped {
             this.ask_about(at, paste, window, cx);
         }
+        this.put_pictures(pictures, false, window, cx);
+        cx.on_release(|this, cx| {
+            this.take_pictures(cx);
+        })
+        .detach();
         this
     }
 
@@ -2747,19 +2762,31 @@ impl ChatWindow {
         }
         let text = self.composer.read(cx).value();
         let sent = text.trim();
-        if sent.is_empty() {
+        if sent.is_empty() && self.beside.is_empty() {
             self.send_next(window, cx);
             return;
         }
-        if shell::command_in(sent) == Some("") {
+        let command = shell::command_in(sent);
+        if command == Some("") {
             return;
         }
+        if command.is_none() && self.beside.has_to_wait() {
+            cx.notify();
+            return;
+        }
+        let pictures = match command {
+            Some(_) => Vec::new(),
+            None => self.take_pictures(cx),
+        };
         self.recall.forget();
         self.not_sent = None;
         self.has_read_about_models();
         self.from = None;
-        self.intents.send(Intent::Submit {
-            text: text.to_string(),
+        let text = text.to_string();
+        self.intents.send(if pictures.is_empty() {
+            Intent::Submit { text }
+        } else {
+            Intent::SubmitWith { text, pictures }
         });
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
@@ -2808,12 +2835,13 @@ impl ChatWindow {
             .queue
             .taken()
             .filter(|message| &message.id == awaited)
-            .map(|message| Arc::clone(&message.text));
-        if let Some(text) = taken {
+            .cloned();
+        if let Some(message) = taken {
             self.awaited = None;
             self.recall.forget();
             let typed = self.composer.read(cx).value();
-            self.write(&queued::joined(&text, &typed), window, cx);
+            self.write(&queued::joined(&message.text, &typed), window, cx);
+            self.put_beside(Question::from(message).attached(), window, cx);
         } else if self
             .queue
             .waiting()
@@ -2841,6 +2869,102 @@ impl ChatWindow {
             queued::joined(&returned.text, &behind)
         });
         self.write(&text, window, cx);
+        let pictures = news.iter().flat_map(|returned| returned.pictures.clone());
+        self.put_beside(pictures.collect(), window, cx);
+    }
+
+    /// Puts the pictures of messages that came back before the others.
+    fn put_beside(&mut self, pictures: Vec<Image>, window: &Window, cx: &mut Context<Self>) {
+        let pictures = pictures.into_iter().map(Unsent::Ready).collect();
+        self.put_pictures(pictures, true, window, cx);
+    }
+
+    /// Puts pictures beside the message box and has them looked at, which
+    /// takes a while for a large one.
+    fn put_pictures(
+        &mut self,
+        pictures: Vec<Unsent>,
+        first: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (id, picture) in self.beside.put(pictures, first) {
+            let looking = cx.background_spawn(async move { picture.look() });
+            cx.spawn_in(window, async move |this, cx| {
+                let looked = looking.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.has_looked(id, looked, window, cx);
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// The picture `id` beside the message box was looked at. A message
+    /// that waited for it goes.
+    fn has_looked(
+        &mut self,
+        id: usize,
+        looked: Result<Looked, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let looked = match looked {
+            Ok(looked) => Some(looked),
+            Err(why) => {
+                self.not_sent = Some(why);
+                None
+            }
+        };
+        if let Some(small) = looked.as_ref().and_then(|looked| looked.small.as_ref()) {
+            small.claim_asset(cx);
+        }
+        let (goes, gone) = self.beside.looked(id, looked);
+        if let Some(gone) = gone {
+            gone.release_asset(cx);
+        }
+        if goes {
+            self.submit(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes the pictures from beside the message box, to be sent.
+    fn take_pictures(&mut self, cx: &mut App) -> Vec<Image> {
+        let (pictures, drawn) = self.beside.take();
+        for drawn in drawn {
+            drawn.release_asset(cx);
+        }
+        pictures
+    }
+
+    /// The person takes a picture away again.
+    pub(super) fn remove_picture(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(drawn) = self.beside.remove(id) {
+            drawn.release_asset(cx);
+        }
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The pictures beside the message box, for the window after this one.
+    pub(super) fn pictures_beside(&self) -> Vec<Unsent> {
+        self.beside.unsent().collect()
+    }
+
+    /// The pictures of everything that was not sent: of the messages that
+    /// wait, and the ones beside the message box.
+    pub(super) fn unsent_pictures(&self) -> Vec<Unsent> {
+        let waiting = queued::pictures(self.queue.waiting()).map(Unsent::Ready);
+        waiting.chain(self.beside.unsent()).collect()
     }
 
     /// Puts `text` in the message box, with the cursor behind it.
@@ -2927,7 +3051,7 @@ impl ChatWindow {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        match Pasted::of(&item) {
+        match Pasted::of(item) {
             Pasted::Text => {
                 if let Some(files) = &mut self.picks {
                     files.pasting();
@@ -2944,12 +3068,11 @@ impl ChatWindow {
                 cx.stop_propagation();
                 self.drop_files(&files, window, cx);
             }
-            Pasted::Picture => {
-                if self.picks.is_some() {
-                    cx.stop_propagation();
-                    self.not_sent = Some(drops::NO_FILE.to_owned());
-                    cx.notify();
-                }
+            Pasted::Pictures(pictures) => {
+                cx.stop_propagation();
+                self.not_sent = None;
+                let pictures = pictures.into_iter().map(|it| Unsent::Raw(Arc::new(it)));
+                self.put_pictures(pictures.collect(), false, window, cx);
             }
             Pasted::Nothing => {}
         }
@@ -3177,6 +3300,7 @@ impl ChatWindow {
             let text = queued::joined(&came.message, &typed);
             self.recall.forget();
             self.write(&text, window, cx);
+            self.put_beside(came.pictures.clone(), window, cx);
         }
         self.came.clone_from(&view.came);
         if self.back.as_deref() == view.back.as_ref() {
@@ -3942,6 +4066,7 @@ impl ChatWindow {
             .as_ref()
             .filter(|_| command.is_none())
             .and_then(|files| files.drops.says(&typed));
+        let copies = self.beside.says(command.is_some()).map(str::to_owned);
         let names = (command.is_none() && named::names_any(&typed, &self.names))
             .then(|| moved::names(&self.tools, chrome::home().as_deref()));
         let send = match (working, command.is_some()) {
@@ -3960,7 +4085,8 @@ impl ChatWindow {
         });
         // While something runs there is one more button only when there is
         // something to queue.
-        let send = (!working || !typed.trim().is_empty()).then(|| {
+        let writes = !typed.trim().is_empty() || !self.beside.is_empty();
+        let send = (!working || writes).then(|| {
             Button::new("send")
                 .icon(IconName::ArrowUp)
                 .accessibility_label(send)
@@ -3982,6 +4108,7 @@ impl ChatWindow {
             .border_t_1()
             .border_color(palette.line)
             .children(queued::list(&self.queue, self.waits_for(), palette, cx))
+            .children(copied::row(&self.beside, palette, cx))
             .child(
                 h_flex()
                     .relative()
@@ -4042,7 +4169,7 @@ impl ChatWindow {
                     .text_color(palette.warn)
                     .child(says)
             }))
-            .children(pictures.map(|says| {
+            .children(pictures.into_iter().chain(copies).map(|says| {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.mute)

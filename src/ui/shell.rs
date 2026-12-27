@@ -185,6 +185,7 @@ impl Shell {
         Brought {
             dropped: chat.dropped_in(&draft),
             draft,
+            pictures: chat.unsent_pictures(),
             names: chat.names_from_before(),
             at: chat.opens_at(),
             ..Brought::default()
@@ -216,6 +217,7 @@ impl Shell {
         Brought {
             dropped: chat.dropped_in(&draft),
             draft,
+            pictures: chat.pictures_beside(),
             names: chat.names_from_before(),
             from: chat.came_from(),
             typed: chat.sent_here(),

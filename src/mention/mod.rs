@@ -17,24 +17,28 @@
 //! - A turn asks [`Files`] for the message as it is sent, with the pictures
 //!   the text names. [`Attached`] says what went along and what did not.
 //!
-//! A mention is ordinary text, so a message that waits or is saved needs
-//! nothing besides its text. The pictures are read when it goes out.
+//! A mention is ordinary text, and the pictures it names are read when the
+//! message goes out. A picture that was copied and is no file has nothing to
+//! name it by. A front end reads it when it is pasted ([`copied`]), shows it
+//! beside the text ([`small`]) and sends it with the text.
 
 mod attached;
+mod copied;
 
 use std::time::Duration;
 
 use acton_ai::mention::{
-    FilesFound, FindFiles, Looking, MessagePrepared, PasteRead, PrepareMessage, ProjectFiles,
-    ProjectFilesConfig, ReadPaste, StopFinding,
+    self as engine, FilesFound, FindFiles, Looking, MessagePrepared, PasteRead, PrepareMessage,
+    ProjectFiles, ProjectFilesConfig, ReadPaste, StopFinding,
 };
-use acton_ai::messages::Content;
+use acton_ai::session::row::Question;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::mpsc;
 use runtime::sync::{oneshot, watch};
 
 pub use attached::{Attached, Unseen};
+pub use copied::{COPIED, NotCopied, copied, small};
 
 /// How many files a list has at most. More of them are found by typing on.
 pub const LISTED: usize = 8;
@@ -119,10 +123,14 @@ pub struct Bridge {
 pub struct Files(SupervisedChild);
 
 impl Files {
-    /// `text` as it is sent: the pictures it names, then the text. The text
-    /// always goes, whatever becomes of the pictures.
-    pub async fn prepare(&self, text: &str) -> (Content, Attached) {
-        let request = PrepareMessage::new(text);
+    /// `said` as it is sent: with the pictures it has, and behind them the
+    /// ones its text names. The text always goes, whatever becomes of the
+    /// pictures.
+    pub async fn prepare(&self, said: &Question) -> (Question, Attached) {
+        let pictures = said.images.iter().cloned();
+        let request = pictures
+            .map(engine::Attached::Image)
+            .fold(PrepareMessage::new(&*said.text), PrepareMessage::attach);
         let asked = match self.0.current() {
             Some(files) => files
                 .ask_with_timeout(request, READ_WAIT)
@@ -138,11 +146,12 @@ impl Files {
                     left_out: left_out.into(),
                     ..Attached::with(&content)
                 };
-                (content, attached)
+                let images: Vec<_> = content.images().cloned().collect();
+                (said.clone().with_images(images), attached)
             }
             Err(why) => {
                 tracing::warn!(%why, "the question goes out without the pictures it may name");
-                (text.into(), Attached::unread())
+                (said.clone(), Attached::unread(said))
             }
         }
     }
@@ -356,9 +365,9 @@ mod tests {
         ])
         .await;
         let text = "Is @plan.png like @fake.png and @notes.txt?";
-        let (content, attached) = project.files.prepare(text).await;
-        assert_eq!(content.images().count(), 1);
-        assert_eq!(content.to_text(), text);
+        let (said, attached) = project.files.prepare(&Question::new(text)).await;
+        assert_eq!(said.images.len(), 1);
+        assert_eq!(&*said.text, text);
         assert_eq!(attached.pictures, 1);
         assert!(!attached.unread);
         let [left] = &attached.left_out[..] else {
@@ -368,8 +377,9 @@ mod tests {
         assert_eq!(left.why, WhyLeftOut::NotAPicture);
 
         // A text with no picture goes as it is, and nothing is said.
-        let (content, attached) = project.files.prepare("See @notes.txt").await;
-        assert_eq!(content, Content::from("See @notes.txt"));
+        let see = Question::new("See @notes.txt");
+        let (said, attached) = project.files.prepare(&see).await;
+        assert_eq!(said, see);
         assert_eq!(attached, Attached::default());
         project.close().await;
     }
@@ -381,8 +391,8 @@ mod tests {
         std::fs::write(&picture, PICTURE).expect("the picture is written");
         let path = picture.to_str().expect("the path is text");
         let project = Project::with(&[]).await;
-        let text = format!("Look at @\"{path}\"");
-        let (_, before) = project.files.prepare(&text).await;
+        let look = Question::new(format!("Look at @\"{path}\""));
+        let (_, before) = project.files.prepare(&look).await;
         assert_eq!(before.pictures, 0);
         assert_eq!(before.left_out[0].why, WhyLeftOut::OutOfReach);
 
@@ -390,7 +400,7 @@ mod tests {
         let read = project.bridge.intents.read(paste).await;
         let read = read.expect("the paste is read");
         assert_eq!(read.mentions, [format!("@\"{path}\"")]);
-        let (_, after) = project.files.prepare(&text).await;
+        let (_, after) = project.files.prepare(&look).await;
         assert_eq!(after.pictures, 1);
         assert!(after.left_out.is_empty());
 
@@ -406,8 +416,31 @@ mod tests {
         let project = Project::with(&[("plan.png", PICTURE)]).await;
         let files = project.files.clone();
         project.close().await;
-        let (content, attached) = files.prepare("Look at @plan.png").await;
-        assert_eq!(content, Content::from("Look at @plan.png"));
-        assert_eq!(attached, Attached::unread());
+        let copied = copied(PICTURE).expect("it can go");
+        let look = Question::new("Look at @plan.png").with_images([copied]);
+        let (said, attached) = files.prepare(&look).await;
+        assert_eq!(said, look);
+        assert!(attached.unread);
+        // The one that was copied needs no file.
+        assert_eq!(attached.pictures, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copied_picture_goes_before_the_ones_the_text_names() {
+        let project = Project::with(&[("plan.png", PICTURE)]).await;
+        let copied = copied(&[PICTURE, b", another one"].concat()).expect("it can go");
+        let look = Question::new("Is it the one in @plan.png?").with_images([copied.clone()]);
+        let (said, attached) = project.files.prepare(&look).await;
+        assert_eq!(attached.pictures, 2);
+        let names: Vec<_> = said.images.iter().map(|it| it.name.as_deref()).collect();
+        assert_eq!(names, [Some(COPIED), Some("plan.png")]);
+        // The named one is read again by its name.
+        assert_eq!(said.attached(), [copied]);
+
+        // The same picture goes once.
+        let look =
+            Question::new("@plan.png").with_images([super::copied(PICTURE).expect("it can go")]);
+        assert_eq!(project.files.prepare(&look).await.1.pictures, 1);
+        project.close().await;
     }
 }

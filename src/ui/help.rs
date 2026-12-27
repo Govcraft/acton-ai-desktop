@@ -120,6 +120,10 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
              picture goes along with the message.",
         )),
         Some(entry(
+            "Paste",
+            "Takes a picture you copied, too. It goes along with the message.",
+        )),
+        Some(entry(
             "!git status",
             "Runs a command of your own, as you. The model reads it and its output with your \
              next message.",

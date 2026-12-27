@@ -5,6 +5,7 @@ use std::sync::Arc;
 use acton_ai::mention::LeftOut;
 use acton_ai::messages::Content;
 use acton_ai::prompt::ImagesLeftOut;
+use acton_ai::session::row::Question;
 
 /// The pictures of one question.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -13,8 +14,8 @@ pub struct Attached {
     pub pictures: usize,
     /// The ones the text names that did not, and why.
     pub left_out: Arc<[LeftOut]>,
-    /// Whether the files could not be looked at, so that only the text
-    /// went, whatever it names.
+    /// Whether the files could not be looked at, so that none went that the
+    /// text names.
     pub unread: bool,
 }
 
@@ -29,10 +30,11 @@ impl Attached {
         }
     }
 
-    /// The text went without a look at what it names.
+    /// `said` went without a look at what its text names.
     #[must_use]
-    pub fn unread() -> Self {
+    pub fn unread(said: &Question) -> Self {
         Self {
+            pictures: said.images.len(),
             unread: true,
             ..Self::default()
         }

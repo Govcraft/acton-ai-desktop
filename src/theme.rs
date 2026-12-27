@@ -350,6 +350,10 @@ pub mod size {
     /// The most height the list of what is left of deleted chats takes from
     /// the saved ones. A longer one scrolls.
     pub const REMAINS: Pixels = px(160.0);
+    /// The height of a picture beside the message box.
+    pub const PICTURE: Pixels = px(56.0);
+    /// The most width it takes there.
+    pub const PICTURE_WIDEST: Pixels = px(112.0);
     /// The width of the keys and names on the help page.
     pub const HELP_WITH: Pixels = px(210.0);
     /// The most width a page of figures takes, so that a figure stays near

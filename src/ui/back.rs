@@ -266,11 +266,16 @@ pub fn refused(why: &NotBack) -> String {
 #[must_use]
 pub fn came(came: &Came) -> String {
     let chat = match &came.went {
-        Went::Back(_) => format!(
-            "The chat goes on from before \"{}\". What came from there on is kept as an earlier \
-             version.",
-            make_safe(&format::chat_title(Some(came.message.trim())))
-        ),
+        Went::Back(_) => {
+            let message = match came.message.trim() {
+                "" => format!("a message of {}", format::pictures(came.pictures.len())),
+                text => format!("\"{}\"", make_safe(&format::chat_title(Some(text)))),
+            };
+            format!(
+                "The chat goes on from before {message}. What came from there on is kept as an \
+                 earlier version."
+            )
+        }
         Went::Stayed(Some(why)) => format!(
             "The chat did not go back: {}. It goes on as it was.",
             reason(why)
@@ -580,6 +585,8 @@ fn row(buttons: impl IntoIterator<Item = Button>) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::messages::Image;
+
     use super::*;
 
     #[test]
@@ -653,14 +660,16 @@ mod tests {
 
     #[test]
     fn what_came_of_going_back_is_said() {
-        let said = |went, files| {
+        let of = |message: &str, pictures, went, files| {
             came(&Came {
                 at: EntryId::new(),
-                message: Arc::from("make it blue\nand green"),
+                message: Arc::from(message),
+                pictures,
                 went,
                 files,
             })
         };
+        let said = |went, files| of("make it blue\nand green", Vec::new(), went, files);
         assert_eq!(
             said(Went::Back(None), Some((1, 2))),
             "The chat goes on from before \"make it blue\". What came from there on is kept as \
@@ -670,6 +679,11 @@ mod tests {
         assert_eq!(
             stayed,
             "The chat did not go back: no room. Sorry. It goes on as it was."
+        );
+        let picture = Image::from_url("https://example.com/a.png");
+        assert!(
+            of("", vec![picture], Went::Back(None), None)
+                .starts_with("The chat goes on from before a message of 1 picture. What")
         );
         assert!(said(Went::Stayed(None), None).contains("not known which files"));
         assert!(said(Went::Unknown(Arc::from("no answer")), None).contains("opened again"));

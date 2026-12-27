@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use acton_ai::messages::Image;
 use acton_ai::types::{ProposalId, TurnId};
 use acton_reactive::prelude::*;
 
@@ -22,6 +23,15 @@ pub enum Intent {
     Submit {
         /// What they wrote.
         text: String,
+    },
+    /// Send a question with pictures that its text does not name, as ones
+    /// that were copied and are no files. This is never a command, whatever
+    /// the text starts with.
+    SubmitWith {
+        /// What they wrote. It may be nothing.
+        text: String,
+        /// The pictures, in order.
+        pictures: Vec<Image>,
     },
     /// Take a message back that waits. The view then has it as the one
     /// that was taken, unless it had gone already.

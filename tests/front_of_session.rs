@@ -13,12 +13,14 @@ use acton_ai::config::ActonAIConfig;
 use acton_ai::prelude::*;
 use acton_ai::safe_defaults::SafeDefaults;
 use acton_ai::session::chat::CLOSE_LIMIT;
+use acton_ai::session::row::Question;
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::shell::ShellOptions;
 use acton_ai_desktop::chat::front::{self, Front, Start};
 use acton_ai_desktop::chat::{
     Answer, ApprovalId, ChatView, Consent, Ending, Intent, NotSent, Role,
 };
+use acton_ai_desktop::mention;
 use acton_ai_desktop::opening::{Again, Open, Standing};
 use acton_ai_desktop::records::Recording;
 use acton_ai_desktop::roster::Roster;
@@ -30,6 +32,9 @@ type Outcome = Result<(), Box<dyn std::error::Error>>;
 
 /// Long enough for any machine, short enough to fail a hung test.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The first bytes of a PNG picture, which is all that is looked at.
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";
 
 #[acton_actor]
 struct Above;
@@ -149,6 +154,13 @@ impl Rig {
     async fn says(&self, text: &str) -> Outcome {
         let text = text.to_owned();
         self.does(Intent::Submit { text }).await
+    }
+
+    /// Sends `text` with a picture that was copied and is no file.
+    async fn says_with_a_picture(&self, text: &str) -> Outcome {
+        let pictures = vec![mention::copied(PICTURE).map_err(|why| format!("{why:?}"))?];
+        let text = text.to_owned();
+        self.does(Intent::SubmitWith { text, pictures }).await
     }
 
     async fn until(&self, wanted: impl Fn(&ChatView) -> bool + Sync) -> Result<ChatView, String> {
@@ -527,6 +539,40 @@ async fn a_message_for_a_chat_that_is_closed_comes_back_and_keeps_nobody_waiting
     let view = rig.until(|view| view.queue.is_handed_over()).await?;
     assert!(view.queue.is_empty());
     assert_eq!(rig.model.request_count(), 1);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn a_copied_picture_goes_with_a_message_and_comes_back_with_it() -> Outcome {
+    let slowly = Round::text_by_word("It is a plan.").paced(Duration::from_millis(80));
+    let rig = Rig::start(vec![slowly, Round::text("Two.")], Asked::default()).await?;
+    // It needs no words.
+    rig.says_with_a_picture("").await?;
+    rig.until(|view| view.live.is_some()).await?;
+    // What goes with a picture is no command.
+    rig.says_with_a_picture("!true").await?;
+    let view = rig.until(|view| !view.queue.waiting().is_empty()).await?;
+    let waiting = Question::from(view.queue.waiting()[0].clone());
+    assert_eq!(waiting.attached().len(), 1);
+
+    let view = rig.until(rests_with(4)).await?;
+    let said: Vec<_> = view
+        .settled
+        .iter()
+        .map(|entry| (&*entry.text, entry.attached.pictures))
+        .collect();
+    assert_eq!(
+        said,
+        [("", 1), ("It is a plan.", 0), ("!true", 1), ("Two.", 0)]
+    );
+    let sent = serde_json::to_string(&rig.model.requests()[1]["messages"])?;
+    assert_eq!(sent.matches("data:image/png").count(), 2, "{sent}");
+
+    rig.session.close(CLOSE_LIMIT).await;
+    rig.says_with_a_picture("and this?").await?;
+    let view = rig.until(|view| !view.returned.is_empty()).await?;
+    assert_eq!(&*view.returned[0].text, "and this?");
+    assert_eq!(view.returned[0].pictures, waiting.attached());
     rig.stop().await
 }
 

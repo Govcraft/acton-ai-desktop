@@ -8,11 +8,7 @@
 use std::path::PathBuf;
 
 use acton_ai::mention::{PasteRead, Put, ReadPaste};
-use gpui_kit::{ClipboardEntry, ClipboardItem};
-
-/// What stands in the note about a copied picture that is no file.
-pub(super) const NO_FILE: &str = "A copied picture that is no file can't go with a message. \
-     Save it, and drop the file here or paste it.";
+use gpui_kit::{ClipboardEntry, ClipboardItem, Image};
 
 /// What was pasted, as far as the message box has to know.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,31 +17,31 @@ pub(super) enum Pasted {
     Text,
     /// Files that were copied.
     Files(Vec<PathBuf>),
-    /// A picture that is no file.
-    Picture,
+    /// Pictures that are no files.
+    Pictures(Vec<Image>),
     /// Nothing the box could take.
     Nothing,
 }
 
 impl Pasted {
     /// What `item` is. Its text counts first, as it does for the box.
-    pub(super) fn of(item: &ClipboardItem) -> Self {
+    pub(super) fn of(item: ClipboardItem) -> Self {
         let mut files = Vec::new();
-        let mut picture = false;
-        for entry in item.entries() {
+        let mut pictures = Vec::new();
+        for entry in item.into_entries() {
             match entry {
                 ClipboardEntry::String(text) if !text.text().is_empty() => return Self::Text,
                 ClipboardEntry::String(_) => {}
                 ClipboardEntry::ExternalPaths(paths) => files.extend_from_slice(paths.paths()),
-                ClipboardEntry::Image(_) => picture = true,
+                ClipboardEntry::Image(picture) => pictures.push(picture),
             }
         }
         if !files.is_empty() {
             Self::Files(files)
-        } else if picture {
-            Self::Picture
-        } else {
+        } else if pictures.is_empty() {
             Self::Nothing
+        } else {
+            Self::Pictures(pictures)
         }
     }
 }
@@ -166,7 +162,7 @@ impl Drops {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{ExternalPaths, Image, ImageFormat};
+    use gpui_kit::{ExternalPaths, ImageFormat};
 
     use super::*;
     use crate::mention::testing::{PICTURE, Project};
@@ -179,17 +175,15 @@ mod tests {
     fn copied_files_count_only_where_there_is_no_text() {
         let paths = || ClipboardEntry::ExternalPaths(ExternalPaths(files(&["/a", "/b"]).into()));
         let text = |text: &str| ClipboardEntry::String(text.to_owned().into());
-        let picture = || {
-            let image = Image::from_bytes(ImageFormat::Png, PICTURE.to_vec());
-            ClipboardEntry::Image(image)
-        };
-        let of = |entries: Vec<ClipboardEntry>| Pasted::of(&ClipboardItem { entries });
+        let image = Image::from_bytes(ImageFormat::Png, PICTURE.to_vec());
+        let picture = || ClipboardEntry::Image(image.clone());
+        let of = |entries: Vec<ClipboardEntry>| Pasted::of(ClipboardItem { entries });
         assert_eq!(of(vec![paths(), text("/a")]), Pasted::Text);
         assert_eq!(
             of(vec![picture(), paths()]),
             Pasted::Files(files(&["/a", "/b"]))
         );
-        assert_eq!(of(vec![picture()]), Pasted::Picture);
+        assert_eq!(of(vec![picture()]), Pasted::Pictures(vec![image.clone()]));
         assert_eq!(of(vec![text("")]), Pasted::Nothing);
     }
 

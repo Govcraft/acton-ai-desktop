@@ -5,6 +5,8 @@
 
 use acton_ai::config::conversation::NotChosen;
 use acton_ai::input::{Goes, Waiting};
+use acton_ai::messages::Image;
+use acton_ai::session::row::Question;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -117,14 +119,20 @@ fn note(waits_for: WaitsFor<'_>, count: usize) -> String {
     }
 }
 
-/// A message in one line: its first one with something in it.
-fn in_a_line(text: &str) -> String {
+/// A message in one line: its first one with something in it, and how many
+/// `pictures` it has.
+fn in_a_line(text: &str, pictures: usize) -> String {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let first = lines.next().unwrap_or_default();
-    if lines.next().is_some() {
+    let line = if lines.next().is_some() {
         format!("{first} …")
     } else {
         first.to_owned()
+    };
+    match (line.is_empty(), pictures) {
+        (_, 0) => line,
+        (true, _) => format::pictures(pictures),
+        (false, _) => format!("{line} · {}", format::pictures(pictures)),
     }
 }
 
@@ -147,6 +155,12 @@ pub(super) fn unsent(waiting: &[Waiting<EntryId>], typed: String) -> String {
         .rfold(typed, |after, message| joined(&message.text, &after))
 }
 
+/// The pictures that go with these messages and that no text names.
+pub(super) fn pictures(waiting: &[Waiting<EntryId>]) -> impl Iterator<Item = Image> + '_ {
+    let said = waiting.iter().cloned().map(Question::from);
+    said.flat_map(|said| said.attached())
+}
+
 /// The messages that wait, each with the way to take it back.
 pub(super) fn list(
     queue: &Queue,
@@ -162,7 +176,7 @@ pub(super) fn list(
         _ => (false, false),
     };
     let rows = queue.waiting().iter().enumerate().map(|(place, message)| {
-        let line: SharedString = in_a_line(&message.text).into();
+        let line: SharedString = in_a_line(&message.text, message.images.len()).into();
         let id = message.id.clone();
         // The turn has it, or is about to say so.
         let on_the_way = queue.is_on_the_way(&id);
@@ -312,8 +326,11 @@ mod tests {
 
     #[test]
     fn a_message_of_several_lines_says_that_there_is_more() {
-        assert_eq!(in_a_line("one"), "one");
-        assert_eq!(in_a_line("\n  one\n\ntwo"), "one …");
+        assert_eq!(in_a_line("one", 0), "one");
+        assert_eq!(in_a_line("\n  one\n\ntwo", 0), "one …");
+        assert_eq!(in_a_line("one\ntwo", 1), "one … · 1 picture");
+        assert_eq!(in_a_line("", 1), "1 picture");
+        assert_eq!(in_a_line(" \n", 2), "2 pictures");
     }
 
     #[test]

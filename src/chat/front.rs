@@ -29,7 +29,7 @@ use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::memory::claims_a_change_it_did_not_make;
-use acton_ai::prelude::{ActonAI, Content, LimitsChanged};
+use acton_ai::prelude::{ActonAI, LimitsChanged};
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::{AnswerCall, AnswerSetting, AskedCall, SettingAnswer};
 use acton_ai::session::back::{GoBack, GoneBack, NotBack, Places, WhereTo};
@@ -147,9 +147,8 @@ struct Tick;
 /// The files that the message at the head of the outbox names are read.
 #[acton_message]
 struct Read {
-    /// What the person typed.
-    text: Arc<str>,
-    content: Content,
+    /// What the person sent, with the pictures.
+    said: Question,
     attached: Attached,
 }
 
@@ -252,8 +251,9 @@ pub struct Front {
     /// What is on its way to the session, in the order the person did it.
     outbox: Outbox,
     /// The messages the session has not answered about yet, in the order
-    /// they were sent, with what the person typed.
-    unanswered: Vec<(EntryId, Arc<str>)>,
+    /// they were sent, with what the person gets back if it does not take
+    /// them.
+    unanswered: Vec<(EntryId, Question)>,
     /// Whether the chat is about to go on in another engine.
     leaving: bool,
     /// Whether the session is closed, and so says nothing any more.
@@ -367,12 +367,8 @@ fn of_the_person(front: &mut ManagedActor<Idle, Front>) {
             Reply::pending(bundle.go())
         })
         .mutate_on::<Read>(|actor, ctx| {
-            let Read {
-                text,
-                content,
-                attached,
-            } = ctx.message().clone();
-            let submit = submit(actor, Question::from(&content), text);
+            let Read { said, attached } = ctx.message().clone();
+            let submit = submit(actor, said);
             let of_row = OfRow {
                 attached: Some(attached),
                 ..OfRow::default()
@@ -873,14 +869,19 @@ fn bundle(actor: &Running, parcels: Vec<Parcel>) -> Bundle {
 fn did(actor: &mut Running, intent: &Intent) -> Bundle {
     let goes_on = matches!(
         intent,
-        Intent::Submit { .. } | Intent::SendNext | Intent::Retry
+        Intent::Submit { .. } | Intent::SubmitWith { .. } | Intent::SendNext | Intent::Retry
     );
     if goes_on && !goes(actor) {
         put_away(actor);
     }
     let at_once = match intent {
         Intent::Submit { text } => {
-            say(actor, text);
+            say(actor, Question::new(text.as_str()));
+            None
+        }
+        Intent::SubmitWith { text, pictures } => {
+            let said = Question::new(text.as_str());
+            say(actor, said.with_images(pictures.clone()));
             None
         }
         Intent::TakeBack { id } => {
@@ -987,25 +988,24 @@ fn post(actor: &mut Running, parcel: Parcel) -> Option<Parcel> {
     None
 }
 
-/// The person sent `text`. Only an `@` can name a picture.
-fn say(actor: &mut Running, text: &str) {
+/// The person sent this. Only an `@` can name a picture.
+fn say(actor: &mut Running, said: Question) {
     let reads = start_of(actor).is_some_and(|start| start.pictures.is_some());
-    if reads && text.contains('@') {
-        actor
-            .model
-            .outbox
-            .post_errand(Errand::Read(text.to_owned()));
+    if reads && said.text.contains('@') {
+        actor.model.outbox.post_errand(Errand::Read(said));
     } else {
-        let submit = submit(actor, Question::new(text), Arc::from(text));
+        let submit = submit(actor, said);
         actor.model.outbox.post(Parcel::Submit(submit));
     }
 }
 
 /// `said` as a message to the session, which answers that it has it. The
-/// person typed `text`, and gets that back if it does not.
-fn submit(actor: &mut Running, said: Question, text: Arc<str>) -> Submit {
+/// person gets it back if it does not. The pictures its text names are read
+/// again when it is sent again.
+fn submit(actor: &mut Running, said: Question) -> Submit {
+    let returns = Question::new(Arc::clone(&said.text)).with_images(said.attached());
     let submit = Submit::new(said).printing_to(actor.handle(), ROOM);
-    actor.model.unanswered.push((submit.row().clone(), text));
+    actor.model.unanswered.push((submit.row().clone(), returns));
     submit
 }
 
@@ -1016,10 +1016,11 @@ fn give_back(actor: &mut Running, row: &EntryId, why: NotSent) {
     let Some(at) = unanswered.iter().position(|(it, _)| it == row) else {
         return;
     };
-    let (_, text) = unanswered.remove(at);
+    let (_, said) = unanswered.remove(at);
     let returned = Returned {
         id: row.clone(),
-        text,
+        text: said.text,
+        pictures: said.images.to_vec(),
         why,
     };
     let known = &mut actor.model.known;
@@ -1058,18 +1059,15 @@ fn send_on(actor: &mut Running) -> Bundle {
         // itself.
         drop(actor.handle().tracker().spawn(async move {
             match errand {
-                Errand::Read(text) => {
-                    let typed = Arc::from(text.as_str());
-                    let (content, attached) = match files {
-                        Some(files) => files.prepare(&text).await,
-                        None => (text.into(), Attached::unread()),
+                Errand::Read(said) => {
+                    let (said, attached) = match files {
+                        Some(files) => files.prepare(&said).await,
+                        None => {
+                            let attached = Attached::unread(&said);
+                            (said, attached)
+                        }
                     };
-                    let read = Read {
-                        text: typed,
-                        content,
-                        attached,
-                    };
-                    front.send(read).await;
+                    front.send(Read { said, attached }).await;
                 }
                 Errand::Choose(choice) => {
                     let made = choose(session, choice).await;

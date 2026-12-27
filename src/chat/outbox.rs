@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 use acton_ai::config::conversation::ConversationChoice;
 use acton_ai::session::asked::{AnswerCall, AnswerSetting};
 use acton_ai::session::chat::Submit;
+use acton_ai::session::row::Question;
 
 use super::state::EntryId;
 
@@ -46,7 +47,7 @@ pub(super) enum Parcel {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Errand {
     /// Read the pictures this message names.
-    Read(String),
+    Read(Question),
     /// Have the session take this choice.
     Choose(ConversationChoice),
 }
@@ -180,8 +181,6 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::session::row::Question;
-
     use super::*;
 
     /// The parcels by what they are.
@@ -201,7 +200,7 @@ mod tests {
     }
 
     fn read(text: &str) -> Errand {
-        Errand::Read(text.to_owned())
+        Errand::Read(Question::new(text))
     }
 
     fn effort() -> Errand {

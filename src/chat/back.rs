@@ -14,9 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::kept_files::FileChange;
+use acton_ai::messages::Image;
 use acton_ai::session::back::{
     ConversationBack, Done, FilesBack, GoBack, GoneBack, NotBack, Places, Work,
 };
+use acton_ai::session::row::Question;
 use acton_ai::types::TurnId;
 
 use super::state::EntryId;
@@ -123,6 +125,8 @@ pub struct Came {
     /// What the message said. After the chat went back it is the person's
     /// to change and send again.
     pub message: Arc<str>,
+    /// The pictures the person gave with it that the text does not name.
+    pub pictures: Vec<Image>,
     /// Whether the chat went back.
     pub went: Went,
     /// How many files went back and how many stayed as they are. `None`
@@ -193,6 +197,7 @@ impl Outcome {
             stands: stands.filter(|_| !ended),
             came: Some(Came {
                 at: at.clone(),
+                pictures: message.as_ref().map(Question::attached).unwrap_or_default(),
                 message: message.map(|said| said.text).unwrap_or_default(),
                 went,
                 files: counted,
