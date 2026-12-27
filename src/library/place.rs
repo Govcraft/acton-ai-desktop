@@ -183,9 +183,15 @@ pub fn answers_here(scripted: bool) -> Option<PathBuf> {
     )
 }
 
+/// The file in the command's folder that held the answers about projects'
+/// setup files before there was one for all of them.
+const AGREED_BEFORE: &str = "agreed-project-configs";
+
 /// The folders of the app's own files and of what the person agreed to,
 /// whatever this run uses: the app's folder in `data_dir`, the one that was
-/// `named` instead, and the one of the file `shared` with the command.
+/// `named` instead, the one of the file `shared` with the command, and the
+/// file in the command's own folder `config` where it kept such answers
+/// before. The command still reads that one.
 ///
 /// The chats are there, and what the person answered about a project's
 /// files. An answer counts in every later chat, so no chat's file tools may
@@ -195,12 +201,14 @@ pub fn folders(
     data_dir: Option<&Path>,
     named: Option<&Path>,
     shared: Option<&Path>,
+    config: Option<&Path>,
 ) -> Vec<PathBuf> {
     data_dir
         .map(|dir| dir.join(APP))
         .into_iter()
         .chain(named.map(Path::to_path_buf))
         .chain(shared.and_then(Path::parent).map(Path::to_path_buf))
+        .chain(config.map(|dir| dir.join(AGREED_BEFORE)))
         .collect()
 }
 
@@ -212,6 +220,7 @@ pub fn folders_here() -> Vec<PathBuf> {
         dirs::data_dir().as_deref(),
         named_here().as_deref(),
         shared_file().as_deref(),
+        acton_ai::config::xdg_config_dir().as_deref(),
     )
 }
 
@@ -339,18 +348,24 @@ mod tests {
         let named = Path::new("/trial");
 
         assert_eq!(
-            folders(Some(Path::new(DATA)), None, None),
+            folders(Some(Path::new(DATA)), None, None, None),
             std::slice::from_ref(&own)
         );
         assert_eq!(
             folders(
                 Some(Path::new(DATA)),
                 Some(named),
-                Some(Path::new("/config/agreed/files.jsonl"))
+                Some(Path::new("/config/agreed/files.jsonl")),
+                Some(Path::new("/config")),
             ),
-            [own, named.to_path_buf(), PathBuf::from("/config/agreed")]
+            [
+                own,
+                named.to_path_buf(),
+                PathBuf::from("/config/agreed"),
+                PathBuf::from("/config/agreed-project-configs"),
+            ]
         );
-        assert!(folders(None, None, None).is_empty());
+        assert!(folders(None, None, None, None).is_empty());
     }
 
     #[test]
