@@ -20,7 +20,6 @@ use acton_ai_desktop::chat::front::{self, Front, Start};
 use acton_ai_desktop::chat::{
     Answer, ApprovalId, ChatView, Consent, Ending, Intent, NotSent, Role,
 };
-use acton_ai_desktop::mention;
 use acton_ai_desktop::opening::{Again, Open, Standing};
 use acton_ai_desktop::records::Recording;
 use acton_ai_desktop::roster::Roster;
@@ -160,7 +159,7 @@ impl Rig {
 
     /// Sends `text` with a picture that was copied and is no file.
     async fn says_with_a_picture(&self, text: &str) -> Outcome {
-        let pictures = vec![mention::copied(PICTURE).map_err(|why| format!("{why:?}"))?];
+        let pictures = vec![acton_ai::mention::copied(PICTURE).map_err(|why| format!("{why:?}"))?];
         let text = text.to_owned();
         self.does(Intent::SubmitWith { text, pictures }).await
     }

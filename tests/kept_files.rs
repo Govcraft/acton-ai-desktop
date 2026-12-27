@@ -20,7 +20,6 @@ use acton_ai_desktop::chat::{
 };
 use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
 use acton_ai_desktop::library::{self, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place};
-use acton_ai_desktop::mention;
 use acton_ai_desktop::opening::Again;
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
@@ -894,7 +893,7 @@ async fn the_model_can_propose_a_setting_after_the_chat_went_back() -> Outcome {
     let say = |text: &str| Intent::Submit {
         text: text.to_owned(),
     };
-    let picture = mention::copied(PICTURE).map_err(|why| format!("{why:?}"))?;
+    let picture = acton_ai::mention::copied(PICTURE).map_err(|why| format!("{why:?}"))?;
     bridge.intents.send(Intent::SubmitWith {
         text: "hello".to_owned(),
         pictures: vec![picture.clone()],

@@ -19,11 +19,10 @@
 //!
 //! A mention is ordinary text, and the pictures it names are read when the
 //! message goes out. A picture that was copied and is no file has nothing to
-//! name it by. A front end reads it when it is pasted ([`copied`]), shows it
-//! beside the text ([`small`]) and sends it with the text.
+//! name it by. A front end reads it when it is pasted ([`acton_ai::mention::copied`]), shows it
+//! beside the text ([`acton_ai::mention::small`]) and sends it with the text.
 
 mod attached;
-mod copied;
 
 use std::time::Duration;
 
@@ -38,7 +37,6 @@ use runtime::mpsc;
 use runtime::sync::{oneshot, watch};
 
 pub use attached::{Attached, Unseen};
-pub use copied::{COPIED, NotCopied, copied, small};
 
 /// How many files a list has at most. More of them are found by typing on.
 pub const LISTED: usize = 8;
@@ -351,7 +349,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::mention::WhyLeftOut;
+    use acton_ai::mention::{COPIED, WhyLeftOut, copied};
 
     use super::testing::{PICTURE, Project};
     use super::*;
@@ -438,8 +436,8 @@ mod tests {
         assert_eq!(said.attached(), [copied]);
 
         // The same picture goes once.
-        let look =
-            Question::new("@plan.png").with_images([super::copied(PICTURE).expect("it can go")]);
+        let look = Question::new("@plan.png")
+            .with_images([acton_ai::mention::copied(PICTURE).expect("it can go")]);
         assert_eq!(project.files.prepare(&look).await.1.pictures, 1);
         project.close().await;
     }

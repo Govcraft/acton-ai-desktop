@@ -2,12 +2,12 @@
 //! no files, and ones that came back with a message.
 //!
 //! Nothing stands in the text for them. They go before the words, in the
-//! order they were put there ([`crate::mention::copied`] says which can).
+//! order they were put there ([`mention::copied`] says which can).
 
 use std::fmt;
 use std::sync::Arc;
 
-use acton_ai::mention::MAX_PICTURE_BYTES;
+use acton_ai::mention::{self, MAX_PICTURE_BYTES, NotCopied};
 use acton_ai::messages::{Image, ImageSource};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex};
@@ -15,7 +15,6 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, ImageFormat, ObjectFit, ScrollHandle, SharedString, div, img, px};
 
 use super::ChatWindow;
-use crate::mention::{self, NotCopied};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -93,14 +92,12 @@ fn refused(format: ImageFormat, why: NotCopied) -> String {
         NotCopied::Kind => format!(
             "{kind} can't go with a message. PNG, JPEG, GIF, WebP, BMP and TIFF pictures can."
         ),
-        NotCopied::Unreadable => {
-            "The copied picture can't go with a message: it could not be read.".to_owned()
-        }
         NotCopied::TooLarge { bytes } => format!(
             "The copied picture can't go with a message: it has {} MB, and the most is {} MB.",
             bytes.div_ceil(1024 * 1024),
             MAX_PICTURE_BYTES / (1024 * 1024)
         ),
+        _ => "The copied picture can't go with a message: it could not be read.".to_owned(),
     }
 }
 

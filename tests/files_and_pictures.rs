@@ -224,8 +224,8 @@ async fn a_copied_picture_goes_along_with_the_ones_the_text_names() -> Outcome {
     )
     .await?;
 
-    let copied =
-        mention::copied(&[PICTURE, b", another one"].concat()).map_err(|why| format!("{why:?}"))?;
+    let copied = acton_ai::mention::copied(&[PICTURE, b", another one"].concat())
+        .map_err(|why| format!("{why:?}"))?;
     bridge.intents.send(Intent::SubmitWith {
         text: ASKED.to_owned(),
         pictures: vec![copied],
