@@ -7,9 +7,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use acton_ai::first_model::{CreateError, Provider, ServerAnswer};
+use acton_ai::first_model::{Asked, CreateError, Provider, ServerAnswer, Writing};
 use acton_ai_desktop::engine::{self, Opening, Source};
-use acton_ai_desktop::first_model::{self, Asked, Bridge, Feed, Intent, View, Writing};
+use acton_ai_desktop::first_model::{self, Bridge, Feed, View};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_desktop::trust::NoFolder;
 
@@ -65,15 +65,15 @@ async fn until(feed: &mut Feed, what: &str, wanted: impl Fn(&View) -> bool) -> V
 
 /// Asks the server at `address` and says who serves the models it lists.
 async fn listed(bridge: &mut Bridge, address: &str) -> anyhow::Result<(Provider, Vec<String>)> {
-    bridge.intents.send(Intent::Ask(address.to_owned()));
+    bridge.intents.ask(address.to_owned());
     let view = until(&mut bridge.feed, "the server answered", |view| {
-        matches!(view.server, Asked::Answered { .. })
+        matches!(view.choosing.server, Asked::Answered { .. })
     })
     .await;
     let Asked::Answered {
         server,
         answer: ServerAnswer::Models(models),
-    } = view.server
+    } = view.choosing.server
     else {
         anyhow::bail!("the server gave no list");
     };
@@ -93,18 +93,15 @@ async fn a_chosen_model_becomes_the_setup_the_app_starts_from() -> anyhow::Resul
 
     let mut bridge = first_model::begin(own, &workers);
     until(&mut bridge.feed, "the machine was looked at", |view| {
-        view.machine.is_some() && !view.looking
+        view.choosing.machine.is_some() && !view.choosing.looking
     })
     .await;
     let (provider, models) = listed(&mut bridge, &listing()?).await?;
     assert_eq!(models, ["first-model", "second-model"]);
     assert!(!file.exists(), "asking a server writes nothing");
-    bridge.intents.send(Intent::Use {
-        provider,
-        model: "second-model".to_owned(),
-    });
+    bridge.intents.choose(provider, "second-model".to_owned());
     until(&mut bridge.feed, "the setup was written", |view| {
-        view.writing == Writing::Done
+        view.choosing.writing == Writing::Done(file.clone())
     })
     .await;
 
@@ -136,17 +133,14 @@ async fn a_file_that_appeared_meanwhile_is_not_written_over() -> anyhow::Result<
 
     std::fs::create_dir_all(folder.path().join("acton-ai-desktop"))?;
     std::fs::write(&file, "# mine\n")?;
-    bridge.intents.send(Intent::Use {
-        provider,
-        model: "first-model".to_owned(),
-    });
+    bridge.intents.choose(provider, "first-model".to_owned());
 
     let view = until(&mut bridge.feed, "the choice was refused", |view| {
-        matches!(view.writing, Writing::Failed(_))
+        matches!(view.choosing.writing, Writing::Failed(_))
     })
     .await;
     assert_eq!(
-        view.writing,
+        view.choosing.writing,
         Writing::Failed(CreateError::AlreadyThere(file.clone()))
     );
     assert_eq!(std::fs::read_to_string(&file)?, "# mine\n");
