@@ -352,11 +352,12 @@ impl Books {
     /// as one that is closing.
     pub async fn count(&self) -> Option<Counted> {
         let usage = usage(&self.ai).await?;
-        let plans: Vec<&str> = self
+        let plans: Vec<String> = self
             .ai
             .provider_names()
             .filter(|provider| self.ai.uses_chatgpt_plan(provider))
             .collect();
+        let plans: Vec<&str> = plans.iter().map(String::as_str).collect();
         Some(Counted::of(&usage, &plans))
     }
 

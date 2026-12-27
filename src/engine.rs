@@ -1075,8 +1075,8 @@ impl Engine {
         let providers: BTreeMap<String, String> = ai
             .provider_names()
             .map(|name| {
-                let model = ai.provider_model(name).unwrap_or_default();
-                (name.to_owned(), model.to_owned())
+                let model = ai.provider_model(&name).unwrap_or_default();
+                (name, model)
             })
             .collect();
         let rooms = providers
@@ -1360,7 +1360,7 @@ impl Engine {
     }
 
     /// The names of the providers this engine can answer with.
-    pub fn providers(&self) -> impl Iterator<Item = &str> {
+    pub fn providers(&self) -> impl Iterator<Item = String> {
         self.ai.provider_names()
     }
 
@@ -1600,7 +1600,7 @@ pub async fn open_scripted(
     let tools = engine.tools();
     let running = Running {
         offers: models::as_running(vec![models::scripted()], &engine.listed()),
-        providers: engine.providers().map(str::to_owned).collect(),
+        providers: engine.providers().collect(),
         capped_in: None,
         ledger: None,
         signs_in: false,
@@ -1811,7 +1811,7 @@ pub async fn open_counting(
     let tools = engine.tools();
     // The engine that runs has the last word on its own providers.
     let offers = models::as_running(offers, &engine.listed());
-    let providers: BTreeSet<String> = engine.providers().map(str::to_owned).collect();
+    let providers: BTreeSet<String> = engine.providers().collect();
     let running = Running {
         offers,
         providers,
