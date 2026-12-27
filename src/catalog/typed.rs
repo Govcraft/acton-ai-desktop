@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use acton_ai::approval::make_safe;
+use acton_ai::input::only_visible;
 
 use super::{Catalog, Service, Wanted};
 
@@ -34,19 +34,8 @@ pub enum Typed {
 /// characters nobody can see, which a paste can bring along.
 #[must_use]
 pub fn name(typed: &str) -> String {
-    let seen: String = typed.chars().filter(|c| is_seen(*c)).collect();
-    let cut: String = seen.trim().chars().take(LONGEST).collect();
-    cut.trim_end().to_owned()
-}
-
-/// Whether the engine shows `c` to a person as it is.
-fn is_seen(c: char) -> bool {
-    if c.is_control() {
-        return false;
-    }
-    let mut buffer = [0; 4];
-    let one = &*c.encode_utf8(&mut buffer);
-    make_safe(one) == one
+    // What cannot be seen goes first: it can stand outside the space.
+    only_visible(typed).trim().chars().take(LONGEST).collect()
 }
 
 impl Catalog {
