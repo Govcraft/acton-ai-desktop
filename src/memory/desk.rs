@@ -19,6 +19,7 @@ use acton_ai::memory::{
     FactWatch, ForgetFact, ListFacts, NewFact, ProjectMemoryChanged, SaveFact, UpdateFact,
 };
 use acton_ai::project::Project;
+use acton_ai::secrets::SecretSource;
 use acton_ai::types::MemoryId;
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
@@ -107,7 +108,7 @@ pub enum Store {
     Held(ActorHandle),
     /// None yet, because the chat has no memory. This says where the facts
     /// are. They are opened when the person first looks at them.
-    At(FactStoreConfig, TimeSource),
+    At(FactStoreConfig, SecretSource, TimeSource),
 }
 
 /// What every incarnation of the actor is started with.
@@ -288,11 +289,11 @@ fn follow(actor: &mut ManagedActor<Started, Desk>) {
         return;
     };
     let Some(store) = actor.model.store.clone() else {
-        if let Store::At(facts, time) = start.store.clone()
+        if let Store::At(facts, secrets, time) = start.store.clone()
             && !actor.model.opening
         {
             actor.model.opening = true;
-            open_store(actor, facts, time);
+            open_store(actor, facts, secrets, time);
         }
         return;
     };
@@ -323,12 +324,17 @@ fn follow(actor: &mut ManagedActor<Started, Desk>) {
 }
 
 /// Starts the task that opens the store and stops it with this actor.
-fn open_store(actor: &ManagedActor<Started, Desk>, facts: FactStoreConfig, time: TimeSource) {
+fn open_store(
+    actor: &ManagedActor<Started, Desk>,
+    facts: FactStoreConfig,
+    secrets: SecretSource,
+    time: TimeSource,
+) {
     let stopping = actor.model.stopping.clone();
     let mut runtime = actor.runtime().clone();
     let back = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        match FactStore::start_with_time_source(&mut runtime, &facts, time).await {
+        match FactStore::start_with_time_source(&mut runtime, &facts, secrets, time).await {
             Ok(store) => {
                 back.send(StoreOpened {
                     result: Ok(store.clone()),

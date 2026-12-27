@@ -17,8 +17,8 @@ use gpui_kit::{AnyElement, Context, Div, SharedString, div, px};
 use super::account::plan_notice;
 use super::format;
 use super::window::ChatWindow;
-use crate::account::{EFFORTS, Effort};
-use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing};
+use crate::account::Effort;
+use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing, levels};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// How tall the list gets before it scrolls.
@@ -201,19 +201,28 @@ fn level(effort: Effort, chosen: Effort, own: Effort, cx: &Context<ChatWindow>) 
 }
 
 fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
-    let levels = std::iter::once(None).chain(EFFORTS.into_iter().map(Some));
     let answering = shown.menu.answering().map(|line| &line.offer);
+    let refused = answering.is_some_and(|offer| offer.lacks(shown.effort));
+    let said = format::effort_note(answering, shown.effort);
     let own = answering.and_then(|offer| offer.own_effort);
     v_flex()
         .gap(space::S3)
         .child(label("REASONING EFFORT", palette))
         .child(
-            h_flex()
-                .flex_wrap()
-                .gap(space::S3)
-                .children(levels.map(|effort| level(effort, shown.effort, own, cx))),
+            h_flex().flex_wrap().gap(space::S3).children(
+                levels(answering, shown.effort)
+                    .into_iter()
+                    .map(|effort| level(effort, shown.effort, own, cx)),
+            ),
         )
-        .child(note(format::effort_note(answering), palette))
+        .child(if refused {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(said)
+        } else {
+            note(said, palette)
+        })
         .children(shown.failed.map(|why| {
             div()
                 .typeset(Type::SMALL)

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use acton_ai_desktop::account::EFFORTS;
+use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::engine::{self, Opening, Source, StartsFrom};
 use acton_ai_desktop::models::{self, Place};
 use acton_ai_desktop::scripted::{self, Pace};
@@ -200,7 +200,7 @@ async fn the_engine_starts_on_the_provider_the_setup_names() -> anyhow::Result<(
     };
     assert_eq!(local.provider, "local");
     assert_eq!(local.place, Place::Here);
-    assert_eq!(local.efforts, EFFORTS);
+    assert_eq!(local.efforts, ReasoningEffort::ALL);
 
     // Whatever was worked out before the engine ran, its word wins.
     let mut guessed = local.clone();

@@ -2461,11 +2461,7 @@ impl ChatWindow {
             || self.answers.model.to_string(),
             |offer| offer.name.clone(),
         );
-        let effort = format::effort_next(
-            self.answers.effort,
-            answering.and_then(|offer| offer.own_effort),
-            answering.is_none_or(|offer| !offer.efforts.is_empty()),
-        );
+        let effort = format::effort_next(self.answers.effort, answering);
         let place = answering.map(|offer| format::whereabouts(&offer.place));
         let now = if self.shutdown.is_none() {
             "Closing".to_owned()

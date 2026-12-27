@@ -220,12 +220,19 @@ async fn remember(
         },
         window,
     };
-    memory::open(runtime, &facts, ai.time_source().clone(), folder, chat)
-        .await
-        .map_err(|why| {
-            tracing::warn!(%why, "the chat goes on without project memory");
-            memory::Off::Unopened(Arc::from(why))
-        })
+    memory::open(
+        runtime,
+        &facts,
+        ai.secret_source(),
+        ai.time_source().clone(),
+        folder,
+        chat,
+    )
+    .await
+    .map_err(|why| {
+        tracing::warn!(%why, "the chat goes on without project memory");
+        memory::Off::Unopened(Arc::from(why))
+    })
 }
 
 /// Starts what the person goes through the project's facts with. `None`
@@ -241,7 +248,7 @@ async fn facts_of(
 ) -> Option<FactsBridge> {
     let store = match remembering {
         Some(memory) => desk::Store::Held(memory.store().clone()),
-        None => desk::Store::At(kept?, ai.time_source().clone()),
+        None => desk::Store::At(kept?, ai.secret_source(), ai.time_source().clone()),
     };
     desk::start(runtime, workspace, folder?, store)
         .await

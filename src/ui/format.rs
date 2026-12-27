@@ -775,17 +775,23 @@ pub fn own_effort(own: Effort) -> String {
 }
 
 /// What the status row says after the model that answers the next message:
-/// the effort it is asked for, or that it is sent none. `own` is the effort
-/// the setup file sets for the model, which goes out when none is picked.
+/// the effort it is asked for, that it lacks that one, or that it is sent
+/// none. The effort the setup file sets for the model goes out when none is
+/// picked.
 ///
 /// It stands apart from the model's name, because a long name is cut short
 /// in a narrow window and the effort is not.
-pub fn effort_next(asked: Effort, own: Effort, takes_effort: bool) -> String {
-    match (takes_effort, asked, own) {
-        (false, ..) => "no effort setting".to_owned(),
-        (true, Some(asked), _) => format!("effort: {asked}"),
-        (true, None, Some(own)) => format!("effort: {own}, from the setup file"),
-        (true, None, None) => format!("effort: {}", effort(None)),
+pub fn effort_next(asked: Effort, answering: Option<&Offer>) -> String {
+    if answering.is_some_and(|offer| !offer.takes_an_effort()) {
+        return "no effort setting".to_owned();
+    }
+    match (asked, answering.and_then(|offer| offer.own_effort)) {
+        (Some(asked), _) if answering.is_some_and(|offer| offer.lacks(Some(asked))) => {
+            format!("effort: {asked}, which it lacks")
+        }
+        (Some(asked), _) => format!("effort: {asked}"),
+        (None, Some(own)) => format!("effort: {own}, from the setup file"),
+        (None, None) => format!("effort: {}", effort(None)),
     }
 }
 
@@ -923,19 +929,26 @@ pub const fn cap_set_here(cap: PlanCap) -> &'static str {
 
 /// What the picker says under the effort levels.
 ///
-/// The engine does not know which levels a model takes, and the app does
-/// not guess: the provider refuses a level it does not take, and the
-/// answer then fails with the provider's own reason.
-pub fn effort_note(answering: Option<&Offer>) -> String {
-    match answering {
-        Some(offer) if offer.efforts.is_empty() => format!(
-            "{} is not sent an effort: requests to its provider have no place for one. What \
-             you pick here is kept for a model that is.",
+/// The levels are the engine's word for the model. For some models it has
+/// none and offers them all, so no level is promised to work: a service can
+/// refuse one, and the answer then fails with its reason.
+pub fn effort_note(answering: Option<&Offer>, picked: Effort) -> String {
+    match (answering, picked) {
+        (Some(offer), None) if !offer.takes_an_effort() => format!(
+            "{} takes no reasoning effort, so there is none to pick.",
             offer.name
         ),
-        _ => "Sent from your next message. Which levels a model takes is not known here: if \
-              it refuses one, the answer fails with the provider's reason, and you can pick \
-              another."
+        (Some(offer), Some(_)) if !offer.takes_an_effort() => format!(
+            "{} takes no reasoning effort, so none is sent. Your pick is kept for a model that \
+             takes one.",
+            offer.name
+        ),
+        (Some(offer), Some(level)) if offer.lacks(picked) => format!(
+            "{} has no \"{level}\", so your next message would be refused. Pick another level.",
+            offer.name
+        ),
+        _ => "Sent from your next message. If the model refuses a level, the answer fails with \
+              the reason, and you can pick another."
             .to_owned(),
     }
 }
@@ -1131,6 +1144,8 @@ mod tests {
     use acton_ai::session::note::Bill;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    use acton_ai::llm::ReasoningEffort;
 
     use super::*;
 
@@ -1866,7 +1881,7 @@ mod tests {
             name: model.to_owned(),
             origin,
             place,
-            efforts: crate::account::EFFORTS.to_vec(),
+            efforts: ReasoningEffort::ALL.to_vec(),
             own_effort: None,
             signed: origin == Origin::Plan,
         }
@@ -1921,36 +1936,42 @@ mod tests {
 
     #[test]
     fn the_status_row_says_with_what_effort_the_next_message_is_answered() {
-        use acton_ai::llm::ReasoningEffort;
-
-        assert_eq!(effort_next(None, None, true), "effort: the model's own");
-        assert_eq!(
-            effort_next(Some(ReasoningEffort::High), None, true),
-            "effort: high"
-        );
+        let local = offer(Origin::Setup, "local", "gemma3", Place::Here);
+        let high = Some(ReasoningEffort::High);
+        assert_eq!(effort_next(None, Some(&local)), "effort: the model's own");
+        assert_eq!(effort_next(high, Some(&local)), "effort: high");
+        assert_eq!(effort_next(high, None), "effort: high");
         // An effort the setup file sets goes out when none is picked, so
         // it is named. A pick in the window wins over it.
         let files = Some(ReasoningEffort::Medium);
+        let mut set = Offer {
+            own_effort: files,
+            ..local
+        };
         assert_eq!(
-            effort_next(None, files, true),
+            effort_next(None, Some(&set)),
             "effort: medium, from the setup file"
         );
-        assert_eq!(
-            effort_next(Some(ReasoningEffort::Low), files, true),
-            "effort: low"
-        );
+        assert_eq!(effort_next(high, Some(&set)), "effort: high");
         assert_eq!(own_effort(files), "the setup file's: medium");
         assert_eq!(own_effort(None), "the model's own");
-        // A provider that is sent none says so, whatever was picked.
+        // A pick from another model that this one lacks is no quiet one.
+        set.efforts = vec![ReasoningEffort::Medium];
         assert_eq!(
-            effort_next(Some(ReasoningEffort::High), files, false),
-            "no effort setting"
+            effort_next(high, Some(&set)),
+            "effort: high, which it lacks"
         );
-        let named: Vec<String> = crate::account::EFFORTS
+        // A model that is sent none says so, whatever was picked.
+        set.efforts.clear();
+        assert_eq!(effort_next(high, Some(&set)), "no effort setting");
+        let named: Vec<String> = ReasoningEffort::ALL
             .iter()
             .map(|level| effort(Some(*level)))
             .collect();
-        assert_eq!(named, ["none", "minimal", "low", "medium", "high"]);
+        assert_eq!(
+            named,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 
     #[test]
@@ -2136,14 +2157,22 @@ mod tests {
             "claude-sonnet",
             Place::Away("api.anthropic.com".to_owned()),
         );
+        let high = Some(ReasoningEffort::High);
         claude.efforts.clear();
-        assert!(effort_note(Some(&claude)).starts_with("claude-sonnet is not sent an effort"));
+        assert!(effort_note(Some(&claude), None).ends_with("there is none to pick."));
+        assert!(effort_note(Some(&claude), high).contains("kept for a model that takes one"));
 
         // No model is claimed to take a level.
         let local = offer(Origin::Setup, "local", "gemma3", Place::Here);
-        let note = effort_note(Some(&local));
-        assert!(note.contains("Which levels a model takes is not known here"));
-        assert!(note.contains("the provider's reason"));
+        assert!(effort_note(Some(&local), high).contains("If the model refuses a level"));
+
+        // A level it is known to lack is said before a message is lost.
+        claude.efforts = vec![ReasoningEffort::Low];
+        assert_eq!(
+            effort_note(Some(&claude), high),
+            "claude-sonnet has no \"high\", so your next message would be refused. Pick \
+             another level."
+        );
     }
 
     #[test]

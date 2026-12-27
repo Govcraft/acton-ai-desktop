@@ -43,15 +43,6 @@ pub enum Choice {
 /// model and to what the setup file says for its provider.
 pub type Effort = Option<ReasoningEffort>;
 
-/// Every effort the engine can ask for, least first.
-pub const EFFORTS: [ReasoningEffort; 5] = [
-    ReasoningEffort::None,
-    ReasoningEffort::Minimal,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-];
-
 /// What the app remembers of what the person picked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remembered {
@@ -202,7 +193,7 @@ mod tests {
 
     #[test]
     fn every_level_is_written_the_way_a_setup_file_spells_it() {
-        let spelled: Vec<String> = EFFORTS
+        let spelled: Vec<String> = ReasoningEffort::ALL
             .iter()
             .map(|effort| {
                 let text = render(&Remembered {
@@ -214,7 +205,10 @@ mod tests {
                     .map_or_else(String::new, |level| level.to_string())
             })
             .collect();
-        assert_eq!(spelled, ["none", "minimal", "low", "medium", "high"]);
+        assert_eq!(
+            spelled,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 
     #[test]

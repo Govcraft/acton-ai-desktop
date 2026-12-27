@@ -18,6 +18,7 @@ use acton_ai::memory::{
 };
 use acton_ai::policy::ToolInvocation;
 use acton_ai::project::Project;
+use acton_ai::secrets::SecretSource;
 use acton_reactive::prelude::*;
 
 use super::{Given, InQuestion};
@@ -65,13 +66,14 @@ pub struct Remembering {
 pub async fn open(
     runtime: &mut ActorRuntime,
     facts: &FactStoreConfig,
+    secrets: SecretSource,
     time: TimeSource,
     folder: &Path,
     chat: ForChat,
 ) -> Result<Remembering, String> {
     let project = Project::of_folder(folder)
         .map_err(|error| format!("the project's folder could not be found: {error}"))?;
-    let store = FactStore::start_with_time_source(runtime, facts, time)
+    let store = FactStore::start_with_time_source(runtime, facts, secrets, time)
         .await
         .map_err(|error| error.to_string())?;
     match told(runtime, &store, &project, chat).await {

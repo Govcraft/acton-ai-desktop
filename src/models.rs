@@ -19,10 +19,10 @@ use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
-use acton_ai::providers::{ProviderInfo, ProviderLocation, reasoning_efforts};
+use acton_ai::providers::{ProviderInfo, ProviderLocation};
 use acton_ai::session::note::{Sent, TokenCap};
 
-use crate::account::{AccountView, Choice, Models, Phase, PlanModel};
+use crate::account::{AccountView, Choice, Effort, Models, Phase, PlanModel};
 use crate::scripted;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
@@ -126,8 +126,9 @@ pub struct Offer {
     pub origin: Origin,
     /// Where its requests go.
     pub place: Place,
-    /// The reasoning efforts a request to it can carry, least first. Empty
-    /// when its provider is sent none.
+    /// The reasoning efforts to offer for it, least first, as the engine
+    /// knows them: the model's own where they are known, and every level
+    /// there is where only the server can say. Empty when it takes none.
     pub efforts: Vec<ReasoningEffort>,
     /// The effort the setup file sets for it, which goes out when the
     /// person picks none.
@@ -150,14 +151,56 @@ impl Offer {
             Origin::Script => Choice::Setup,
         }
     }
+
+    /// Whether the model reasons with an effort that can be picked. One
+    /// that only takes "none" has nothing to pick from.
+    #[must_use]
+    pub fn takes_an_effort(&self) -> bool {
+        self.efforts
+            .iter()
+            .any(|level| *level != ReasoningEffort::None)
+    }
+
+    /// Whether a message sent with `effort` is refused by the engine or
+    /// the service, as far as the levels are known. No effort asked for
+    /// always fits, and a model without levels is sent none.
+    #[must_use]
+    pub fn lacks(&self, effort: Effort) -> bool {
+        self.takes_an_effort() && effort.is_some_and(|level| !self.efforts.contains(&level))
+    }
+}
+
+/// The efforts to offer for the model that answers, least first, after the
+/// one that leaves it to the model.
+///
+/// The effort in force is always among them, also when the model has no
+/// such level: a pick the person cannot see is one they cannot undo. For a
+/// model that is not among the offers every level is offered.
+#[must_use]
+pub fn levels(answering: Option<&Offer>, picked: Effort) -> Vec<Effort> {
+    let taken = answering.map_or(&ReasoningEffort::ALL[..], |offer| {
+        if offer.takes_an_effort() {
+            &offer.efforts
+        } else {
+            &[]
+        }
+    });
+    std::iter::once(None)
+        .chain(
+            ReasoningEffort::ALL
+                .into_iter()
+                .filter(|level| taken.contains(level) || picked == Some(*level))
+                .map(Some),
+        )
+        .collect()
 }
 
 /// A provider of a setup, with the facts the engine gives a provider that
 /// is configured this way.
 ///
-/// The efforts are the ones a request to it can carry. Which of them a
-/// given model accepts is not known to the engine: the provider refuses
-/// the ones it does not take, and the window shows that refusal.
+/// The efforts are the engine's for the model by its name. An Ollama
+/// server says itself which levels a model has, so the engine that runs
+/// can know better: see [`as_running`].
 fn of_provider(
     name: &str,
     provider: &ProviderConfig,
@@ -174,7 +217,7 @@ fn of_provider(
         } else {
             Place::of(&ProviderLocation::of(provider))
         },
-        efforts: reasoning_efforts(&provider.provider_type),
+        efforts: provider.reasoning_efforts(),
         own_effort,
         signed,
     }
@@ -221,7 +264,7 @@ pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
             name: model.name.to_string(),
             origin: Origin::Plan,
             place: Place::Away(PLAN_PLACE.to_owned()),
-            efforts: reasoning_efforts(&ProviderConfig::chatgpt_plan(&*model.slug).provider_type),
+            efforts: ProviderConfig::chatgpt_plan(&*model.slug).reasoning_efforts(),
             own_effort: None,
             signed: true,
         })
@@ -732,7 +775,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::account::{EFFORTS, Who};
+    use crate::account::Who;
 
     fn offered(name: &str, place: Place) -> Offer {
         Offer {
@@ -1186,6 +1229,38 @@ reasoning_effort = "medium"
 type = "ollama"
 model = "qwen"
 base_url = "http://127.0.0.1:11434"
+    #[test]
+    fn only_the_levels_a_model_has_are_offered() {
+        use ReasoningEffort::{High, Low, Minimal};
+
+        let with = |efforts: &[ReasoningEffort]| Offer {
+            efforts: efforts.to_vec(),
+            ..offered("one", Place::Here)
+        };
+        let two = with(&[Low, High]);
+        assert_eq!(levels(Some(&two), None), [None, Some(Low), Some(High)]);
+        assert!(!two.lacks(None));
+        assert!(!two.lacks(Some(High)));
+
+        // A pick from another model stays in view, so it can be undone.
+        assert!(two.lacks(Some(Minimal)));
+        assert_eq!(
+            levels(Some(&two), Some(Minimal)),
+            [None, Some(Minimal), Some(Low), Some(High)]
+        );
+
+        // Nothing to pick from: none is sent, so nothing is refused.
+        for bare in [with(&[]), with(&[ReasoningEffort::None])] {
+            assert!(!bare.takes_an_effort());
+            assert!(!bare.lacks(Some(High)));
+            assert_eq!(levels(Some(&bare), None), [None]);
+            assert_eq!(levels(Some(&bare), Some(High)), [None, Some(High)]);
+        }
+
+        // Nothing is known of a model that is not listed.
+        assert_eq!(levels(None, None).len(), 1 + ReasoningEffort::ALL.len());
+    }
+
 "#,
         );
         let offers = of_setup(&config);
@@ -1204,7 +1279,7 @@ base_url = "http://127.0.0.1:11434"
         let local = &offers[0];
         assert_eq!(local.model, "gemma3");
         assert_eq!(local.place, Place::Here);
-        assert_eq!(local.efforts, EFFORTS);
+        assert_eq!(local.efforts, ReasoningEffort::ALL);
         assert_eq!(
             local.choice(),
             Choice::Provider {
@@ -1212,10 +1287,11 @@ base_url = "http://127.0.0.1:11434"
             }
         );
 
-        // An Anthropic provider is sent no effort, and its service is not
-        // this machine.
+        // The levels are the model's own where its name says them, and a
+        // hosted service is not this machine.
         let claude = &offers[2];
-        assert!(claude.efforts.is_empty());
+        assert!(claude.efforts.contains(&ReasoningEffort::High));
+        assert!(!claude.efforts.contains(&ReasoningEffort::Minimal));
         assert_eq!(claude.place, Place::Away("api.anthropic.com".to_owned()));
 
         // A machine on the same network is another machine.
