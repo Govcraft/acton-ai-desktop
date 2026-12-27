@@ -5,10 +5,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::session::row;
 use acton_ai::shell::Ending;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Intent, Retry, Role, Row, noted};
+use acton_ai_desktop::chat::drawing::finished;
+use acton_ai_desktop::chat::{ChatView, Intent, Retry, Role, Row};
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, LibraryFeed, LibraryView, OpenChat, Place};
 use acton_ai_desktop::own_command::{LINES_MAX, Ran};
@@ -129,7 +131,7 @@ async fn a_key_of_the_setup_stays_out_of_what_a_command_leaves_and_of_the_saved_
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let Opened {
         engine, mut bridge, ..
     } = open(&model, home.path(), folder.path(), Some(chat)).await?;
@@ -172,7 +174,7 @@ async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it(
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let Opened {
         engine, mut bridge, ..
     } = open(&model, home.path(), folder.path(), Some(chat.clone())).await?;
@@ -221,7 +223,7 @@ async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it(
     let conversation = listing.chats[0].conversation.clone();
     let said = library.shelf.said(&conversation).await?;
     let notes = library.shelf.noted(&conversation).await?;
-    let again = noted::drawn(&said, &notes);
+    let again = finished(&row::rows(&said, &notes));
     let drawn = |rows: &[Row]| -> Vec<(Role, String)> {
         rows.iter()
             .map(|row| (row.role, row.text.to_string()))

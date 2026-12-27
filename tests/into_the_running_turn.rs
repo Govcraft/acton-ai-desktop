@@ -5,11 +5,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use acton_ai::session::note;
+use acton_ai::session::{note, row};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
+use acton_ai_desktop::chat::drawing::finished;
 use acton_ai_desktop::chat::{
-    Answer, ApprovalId, ChatView, Consent, Ending, Intent, Retry, Role, Row, noted,
+    Answer, ApprovalId, ChatView, Consent, Ending, Intent, Retry, Role, Row,
 };
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, Place};
@@ -173,7 +174,7 @@ async fn what_is_said_meanwhile_is_read_at_the_next_step_and_stays_there() -> Ou
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let carried = Carried {
         saved: Some(chat.clone()),
         ..Carried::default()
@@ -253,7 +254,7 @@ async fn what_is_said_meanwhile_is_read_at_the_next_step_and_stays_there() -> Ou
     let conversation = listing.chats[0].conversation.clone();
     let said = library.shelf.said(&conversation).await?;
     let notes = library.shelf.noted(&conversation).await?;
-    let again = noted::drawn(&said, &notes);
+    let again = finished(&row::rows(&said, &notes));
     assert_eq!(drawn(&again), drawn(&view.settled));
     // The last question's note was not taken for one of the two.
     let turn = |rows: &[Row]| rows[5].receipt.as_ref().map(|receipt| receipt.turn.clone());
@@ -287,7 +288,7 @@ async fn a_question_that_took_more_in_is_tried_again_after_the_chat_was_opened_a
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
     let carried = Carried {
-        saved: Some(library.shelf.new_chat(None).await),
+        saved: Some(library.shelf.new_chat(None)),
         ..Carried::default()
     };
     let Opened {

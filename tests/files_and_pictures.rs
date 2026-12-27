@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use acton_ai::mention::{Coverage, Looking, MatchKind};
 use acton_ai::messages::Content;
+use acton_ai::session::row;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry, noted};
+use acton_ai_desktop::chat::drawing::finished;
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry};
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, Place};
 use acton_ai_desktop::mention;
@@ -111,7 +113,7 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let carried = Carried {
         saved: Some(chat.clone()),
         ..Carried::default()
@@ -193,7 +195,7 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     assert_eq!(said[0].content.images().count(), 1);
     assert_ne!(said[0].content, Content::from(ASKED));
     let notes = library.shelf.noted(&conversation).await?;
-    let again = noted::drawn(&said, &notes);
+    let again = finished(&row::rows(&said, &notes));
     assert_eq!(&*again[0].text, ASKED);
     assert_eq!(again[0].attached.pictures, 1);
 

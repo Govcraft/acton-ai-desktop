@@ -248,7 +248,7 @@ async fn a_further_model_of_a_provider_is_picked_like_any_other() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_name_the_engine_does_not_have_changes_nothing() -> Outcome {
+async fn a_message_for_a_model_the_engine_does_not_have_waits_for_the_person() -> Outcome {
     let two = Two::start().await?;
     let opened = two.open(&Remembered::default()).await?;
     let Bridge { intents, mut feed } = opened.bridge;
@@ -257,6 +257,14 @@ async fn a_name_the_engine_does_not_have_changes_nothing() -> Outcome {
         provider: "nobody".to_owned(),
     });
     ask(&intents, "first");
+    said(&mut feed, "the message that waits", |view| {
+        view.queue.is_held() && !view.queue.is_empty()
+    })
+    .await?;
+    assert_eq!(two.a.request_count(), 0);
+
+    // It goes to the model that answers once they send it all the same.
+    intents.send(Intent::SendNext);
     let view = answered(&mut feed, 1).await?;
 
     // Nothing is shown as answering that cannot answer.

@@ -9,6 +9,7 @@ use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Intent, Step};
 use acton_ai_desktop::engine::{self, Background, Carried, Engine, Model, Opened};
+use acton_ai_desktop::library::{self, Closing, OpenChat, Place};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_testkit::{MockServer, Round};
@@ -28,8 +29,52 @@ fn figures(at: Option<&ContextAt>) -> Option<&ContextFigures> {
     }
 }
 
-/// An engine on `model`, in `project`, with these keys in its setup file.
-async fn open(model: &MockServer, project: &Path, context: &str) -> Fallible<Opened> {
+/// A new chat of a library of its own. What a turn sent is read from the
+/// record that is kept of it, and only a saved chat keeps any.
+struct Saved {
+    chat: OpenChat,
+    closing: Closing,
+    _data: tempfile::TempDir,
+}
+
+impl Saved {
+    fn new() -> Fallible<Self> {
+        let data = tempfile::tempdir()?;
+        let workers = tokio::runtime::Handle::current();
+        let place = Place::File(data.path().join("chats.db"));
+        let (library, closing) = library::begin(place, &workers);
+        Ok(Self {
+            chat: library.shelf.new_chat(None),
+            closing,
+            _data: data,
+        })
+    }
+
+    fn carried(&self) -> Carried {
+        Carried {
+            saved: Some(self.chat.clone()),
+            ..Carried::default()
+        }
+    }
+
+    /// An engine on the built-in model that goes on with the chat.
+    async fn launch(&self, pace: Pace) -> anyhow::Result<(Engine, Bridge)> {
+        Engine::launch(engine::Launch {
+            carried: Some(self.carried()),
+            ..engine::Launch::from(Model::Scripted(pace))
+        })
+        .await
+    }
+
+    async fn close(self) {
+        drop(self.chat);
+        self.closing.close().await;
+    }
+}
+
+/// An engine on `model`, in `project`, that goes on with `chat` and has
+/// these keys in its setup file.
+async fn open(model: &MockServer, project: &Path, context: &str, chat: &Saved) -> Fallible<Opened> {
     let data = tempfile::tempdir()?;
     let file = data.path().join("config.toml");
     std::fs::write(
@@ -49,7 +94,7 @@ async fn open(model: &MockServer, project: &Path, context: &str) -> Fallible<Ope
         &Remembered::default(),
         None,
         Ok(project.to_owned()),
-        None,
+        Some(chat.carried()),
         None,
         Background::default(),
     )
@@ -96,9 +141,10 @@ async fn a_turn_says_what_its_last_request_carried() -> Outcome {
     let project = tempfile::tempdir()?;
     std::fs::write(project.path().join("notes.txt"), "hello\n")?;
     let model = MockServer::start(reads_then_answers()).await;
+    let chat = Saved::new()?;
     let Opened {
         engine, mut bridge, ..
-    } = open(&model, project.path(), "").await?;
+    } = open(&model, project.path(), "", &chat).await?;
     assert!(bridge.feed.latest().context.is_none());
 
     let view = ask(&mut bridge, "What do the notes say?", 1).await?;
@@ -117,6 +163,7 @@ async fn a_turn_says_what_its_last_request_carried() -> Outcome {
     assert!(second.carried.messages.count > first.carried.messages.count);
 
     engine.shutdown().await?;
+    chat.close().await;
     Ok(())
 }
 
@@ -129,9 +176,10 @@ async fn tool_work_is_said_to_be_gone_only_where_the_setup_drops_it() -> Outcome
         ("keep_tool_rounds = true", 0),
     ] {
         let model = MockServer::start(reads_then_answers()).await;
+        let chat = Saved::new()?;
         let Opened {
             engine, mut bridge, ..
-        } = open(&model, project.path(), setting).await?;
+        } = open(&model, project.path(), setting, &chat).await?;
 
         ask(&mut bridge, "What do the notes say?", 1).await?;
         let view = ask(&mut bridge, "Is that all?", 2).await?;
@@ -141,13 +189,15 @@ async fn tool_work_is_said_to_be_gone_only_where_the_setup_drops_it() -> Outcome
         let results = sent.carried.tool_results.count;
         assert_eq!(results, 1 - gone, "{setting}");
         engine.shutdown().await?;
+        chat.close().await;
     }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_that_never_used_a_tool_lost_no_tool_work() -> Outcome {
-    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
+    let chat = Saved::new()?;
+    let (engine, mut bridge) = chat.launch(Pace::INSTANT).await?;
 
     ask(&mut bridge, "one", 1).await?;
     let view = ask(&mut bridge, "two", 2).await?;
@@ -155,6 +205,7 @@ async fn a_chat_that_never_used_a_tool_lost_no_tool_work() -> Outcome {
     let sent = figures(view.context.as_deref()).ok_or("the turn says what it sent")?;
     assert_eq!(sent.lost.turns_without_tool_work, 0);
     engine.shutdown().await?;
+    chat.close().await;
     Ok(())
 }
 
@@ -164,7 +215,8 @@ async fn a_stopped_turn_says_what_it_had_sent() -> Outcome {
         first: Duration::from_secs(600),
         between: Duration::ZERO,
     };
-    let (engine, mut bridge) = Engine::launch(Model::Scripted(slow)).await?;
+    let chat = Saved::new()?;
+    let (engine, mut bridge) = chat.launch(slow).await?;
 
     bridge.intents.send(Intent::Submit {
         text: "one".to_owned(),
@@ -186,12 +238,14 @@ async fn a_stopped_turn_says_what_it_had_sent() -> Outcome {
     // Nobody counted it, and that is not a zero.
     assert_eq!(sent.carried.counted, None);
     engine.shutdown().await?;
+    chat.close().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn it_goes_along_to_the_engine_that_takes_the_chat_over() -> Outcome {
-    let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
+    let chat = Saved::new()?;
+    let (engine, mut bridge) = chat.launch(Pace::INSTANT).await?;
     let sent = ask(&mut bridge, "one", 1).await?.context;
     assert!(sent.is_some());
     let carried: Carried = engine.carried();
@@ -206,5 +260,6 @@ async fn it_goes_along_to_the_engine_that_takes_the_chat_over() -> Outcome {
     let view = ask(&mut bridge, "two", 2).await?;
     assert_ne!(view.context, sent);
     engine.shutdown().await?;
+    chat.close().await;
     Ok(())
 }

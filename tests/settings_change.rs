@@ -773,7 +773,7 @@ async fn a_session_that_starts_again_goes_on_with_the_changed_temperature() -> O
 
     // The session ends and its supervisor starts another, which has
     // heard of no change.
-    let mut session = page.engine.session();
+    let mut session = page.engine.front();
     let previous = session.wait_running().await?;
     let next = session.status().generation().next();
     previous.stop().await?;

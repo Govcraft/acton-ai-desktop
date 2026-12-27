@@ -10,22 +10,23 @@ use std::time::Duration;
 
 use acton_ai::memory::persistence::connect;
 use acton_ai::memory::{
-    CreateSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig, SCHEMA_VERSION,
-    SchemaState, schema_state,
+    BranchSession, CreateSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig,
+    SCHEMA_VERSION, SaveSessionTurn, SchemaState, SessionBranch, SessionTurn, schema_state,
 };
 use acton_ai::messages::{Message, MessageRole};
 use acton_ai::prelude::ActorHost;
 use acton_ai::session::note::{self, Sent};
-use acton_ai::types::AgentId;
+use acton_ai::session::row;
+use acton_ai::types::{AgentId, ConversationId};
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::chat::{
-    ChatView, Consent, Ending, Intent, Progress, Retry, Role, Row, Step, noted,
-};
+use acton_ai_desktop::chat::drawing::finished;
+use acton_ai_desktop::chat::{ChatView, Consent, Ending, Intent, Progress, Retry, Role, Row, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{
-    self, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
-    TurnRecord, Unsaved,
+    self, Held, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
+    Unsaved,
 };
+use acton_ai_desktop::models;
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::trust::{Changes, Sandbox};
 use acton_reactive::prelude::*;
@@ -60,17 +61,46 @@ async fn listed(
     }
 }
 
-/// Reports a turn of `chat` the way a session does when one ends.
-async fn turn(chat: &OpenChat, asked: &str, answered: Option<&str>) {
-    chat.turn_ended(
-        "Be brief.".into(),
-        TurnRecord {
-            asked: vec![Message::user(asked)],
-            answered: answered.map(Message::assistant).into_iter().collect(),
-            ..TurnRecord::default()
-        },
+/// Saves a turn of `chat` the way the engine's session does when one ends,
+/// and says so. The chat is open from then on, until it is left.
+///
+/// Where there is no store, nothing is saved and nothing waits.
+async fn turn(chat: &OpenChat, asked: &str, answered: Option<&str>) -> Outcome {
+    let taken = match chat.take().await {
+        Ok(taken) => taken,
+        Err(NotOpened::Unread(_)) => return Ok(()),
+        Err(why) => return Err(format!("{why:?}").into()),
+    };
+    let turn = SessionTurn::new(
+        chat.id().to_string(),
+        taken.opened.session.conversation_id,
+        vec![Message::user(asked)],
+        answered.map(Message::assistant).into_iter().collect(),
+    );
+    taken.store.ask(SaveSessionTurn { turn }).await?.result?;
+    chat.was_saved().await;
+    Ok(())
+}
+
+/// Has the store go on with `chat` from before the message `before`, which
+/// has `keep` messages before it, and keep what it held as a chat of its
+/// own. Nobody has either of them open afterwards.
+async fn go_back(chat: &OpenChat, before: &str, keep: usize) -> Outcome {
+    let taken = chat.take().await.map_err(|why| format!("{why:?}"))?;
+    let aside = chat.another();
+    let branch = SessionBranch::new(
+        chat.id().to_string(),
+        ConversationId::new(),
+        keep,
+        taken.opened.session.message_count,
+        aside.id().to_string(),
     )
-    .await;
+    .before_message(before);
+    taken.store.ask(BranchSession { branch }).await?.result?;
+    chat.leave().await;
+    aside.leave().await;
+    chat.was_saved().await;
+    Ok(())
 }
 
 fn texts(messages: &[Message]) -> Vec<String> {
@@ -122,16 +152,16 @@ async fn a_turn_that_ended_is_in_the_file_when_the_app_starts_again() -> Outcome
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut feed = bridge.feed.clone();
     assert_eq!(feed.latest().keeps, Keeps::Saved);
-    let chat = bridge.shelf.new_chat(None).await;
+    let chat = bridge.shelf.new_chat(None);
 
-    turn(&chat, "hello", Some("Hi.")).await;
+    turn(&chat, "hello", Some("Hi.")).await?;
     let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
     assert_eq!(&view.chats[0].id, chat.id());
     assert_eq!(view.chats[0].messages, 2);
     assert_eq!(view.notice, None);
 
     // A turn that was stopped is a question with no answer.
-    turn(&chat, "and then?", None).await;
+    turn(&chat, "and then?", None).await?;
     let view = listed(&mut feed, "the second turn", |view| {
         view.chats.first().is_some_and(|chat| chat.messages == 3)
     })
@@ -180,10 +210,10 @@ async fn only_the_apps_own_chats_are_listed_and_only_they_can_be_deleted() -> Ou
 
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut feed = bridge.feed.clone();
-    let chat = bridge.shelf.new_chat(None).await;
-    let other = bridge.shelf.new_chat(None).await;
-    turn(&chat, "one", Some("1")).await;
-    turn(&other, "two", Some("2")).await;
+    let chat = bridge.shelf.new_chat(None);
+    let other = bridge.shelf.new_chat(None);
+    turn(&chat, "one", Some("1")).await?;
+    turn(&other, "two", Some("2")).await?;
     let view = listed(&mut feed, "both chats", |view| view.chats.len() == 2).await?;
     // The session something else made is not a chat.
     let ids: Vec<_> = view.chats.iter().map(|chat| &chat.id).collect();
@@ -204,19 +234,12 @@ async fn only_the_apps_own_chats_are_listed_and_only_they_can_be_deleted() -> Ou
 
     // Closed, it can go.
     let (closed, other) = (chat.id().clone(), other.id().clone());
-    drop(chat);
+    chat.leave().await;
     bridge.intents.send(LibraryIntent::Delete(closed));
     let view = listed(&mut feed, "one chat fewer", |view| view.chats.len() == 1).await?;
     assert_eq!(view.chats[0].id, other);
     assert_eq!(view.notice, None);
     closing.close().await;
-
-    // Its lock file went with it. The other chat's stays for next time.
-    let locks: Vec<String> = std::fs::read_dir(folder.path().join("chat-locks"))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(locks, [format!("{other}.lock")]);
 
     // The store agrees, and what the app did not make is still there.
     let mut names = sessions_in(&file).await?;
@@ -236,8 +259,8 @@ async fn two_apps_on_the_same_chats_do_not_delete_what_the_other_has_open() -> O
     // Two libraries on one file stand for two windows of the app.
     let (first, closing_first) = library::begin(Place::File(file.clone()), &workers);
     let mut first_feed = first.feed.clone();
-    let chat = first.shelf.new_chat(None).await;
-    turn(&chat, "hello", Some("Hi.")).await;
+    let chat = first.shelf.new_chat(None);
+    turn(&chat, "hello", Some("Hi.")).await?;
     listed(&mut first_feed, "the chat", |view| view.chats.len() == 1).await?;
 
     let (second, closing_second) = library::begin(Place::File(file), &workers);
@@ -253,7 +276,7 @@ async fn two_apps_on_the_same_chats_do_not_delete_what_the_other_has_open() -> O
     assert_eq!(view.notice, Some(Notice::StillOpen));
 
     // The first window still has all of it, and goes on.
-    turn(&chat, "still there?", Some("Yes.")).await;
+    turn(&chat, "still there?", Some("Yes.")).await?;
     let view = listed(&mut first_feed, "the second turn", |view| {
         view.chats.first().is_some_and(|chat| chat.messages == 4)
     })
@@ -272,8 +295,8 @@ async fn a_run_that_keeps_nothing_lists_its_chats_while_it_runs() -> Outcome {
     let mut feed = bridge.feed.clone();
     assert_eq!(feed.latest().keeps, Keeps::WhileOpen(Unsaved::Driven));
 
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "hello", Some("Hi.")).await;
+    let chat = bridge.shelf.new_chat(None);
+    turn(&chat, "hello", Some("Hi.")).await?;
     let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
     let saved = bridge.shelf.saved(&view.chats[0].conversation).await?;
     assert_eq!(texts(&saved), ["hello", "Hi."]);
@@ -296,8 +319,8 @@ async fn a_file_that_cannot_be_opened_is_said_and_nothing_is_saved() -> Outcome 
     assert!(view.chats.is_empty());
 
     // A turn that ends is not saved, and nothing waits for that.
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "hello", Some("Hi.")).await;
+    let chat = bridge.shelf.new_chat(None);
+    turn(&chat, "hello", Some("Hi.")).await?;
     let nothing = acton_ai::types::ConversationId::new();
     assert!(bridge.shelf.saved(&nothing).await.is_err());
     closing.close().await;
@@ -312,13 +335,10 @@ async fn a_chat_is_listed_with_how_it_begins_its_folder_and_its_title() -> Outco
 
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut feed = bridge.feed.clone();
-    let older = bridge
-        .shelf
-        .new_chat(Some("/home/dana/project".into()))
-        .await;
-    turn(&older, "How do I get to Lisbon?", Some("By train.")).await;
-    let newer = bridge.shelf.new_chat(None).await;
-    turn(&newer, "And to Porto?", Some("Also by train.")).await;
+    let older = bridge.shelf.new_chat(Some("/home/dana/project".into()));
+    turn(&older, "How do I get to Lisbon?", Some("By train.")).await?;
+    let newer = bridge.shelf.new_chat(None);
+    turn(&newer, "And to Porto?", Some("Also by train.")).await?;
 
     let view = listed(&mut feed, "both chats", |view| view.chats.len() == 2).await?;
     let of = |view: &LibraryView, chat: &OpenChat| {
@@ -409,8 +429,8 @@ async fn chats_an_older_version_wrote_are_copied_before_they_are_changed() -> Ou
 
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut feed = bridge.feed.clone();
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "keep this", Some("Kept.")).await;
+    let chat = bridge.shelf.new_chat(None);
+    turn(&chat, "keep this", Some("Kept.")).await?;
     let view = listed(&mut feed, "the chat", |view| view.chats.len() == 1).await?;
     // This version wrote the file, so there was nothing to copy.
     assert_eq!(view.notice, None);
@@ -494,8 +514,8 @@ async fn chats_a_newer_version_wrote_are_not_opened_and_the_window_is_told() -> 
     assert!(view.chats.is_empty());
 
     // A turn that ends now is not saved, and nothing waits for it.
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "is this kept?", Some("No.")).await;
+    let chat = bridge.shelf.new_chat(None);
+    turn(&chat, "is this kept?", Some("No.")).await?;
     closing.close().await;
 
     // Nothing was changed, and nothing was copied: there was no change to
@@ -524,18 +544,15 @@ async fn messages_in(file: &Path) -> Result<Vec<(String, usize)>, Box<dyn std::e
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turns_that_ended_just_before_the_app_closed_are_all_saved() -> Outcome {
+async fn what_was_asked_for_just_before_the_app_closed_is_done() -> Outcome {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("chats.db");
     let workers = tokio::runtime::Handle::current();
 
     let (bridge, closing) = library::begin(Place::File(file.clone()), &workers);
-    // A chat the store has never heard of: its first turn needs a session
-    // made, the store's answer, and only then the turn itself. The second
-    // turn and the title wait behind that.
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "one", Some("1")).await;
-    turn(&chat, "two", Some("2")).await;
+    let chat = bridge.shelf.new_chat(None);
+    turn(&chat, "one", Some("1")).await?;
+    turn(&chat, "two", Some("2")).await?;
     bridge.intents.send(LibraryIntent::Rename {
         chat: chat.id().clone(),
         title: Some("Counting".into()),
@@ -606,7 +623,7 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
 
     // Nothing is saved for a chat in which nothing was said.
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
@@ -617,7 +634,6 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
         view.live.is_none() && view.settled.len() == 2
     })
     .await?;
-    // The turn was handed over before the window heard that it ended.
     let view = listed(&mut chats, "the chat", |view| view.chats.len() == 1).await?;
     assert_eq!(&view.chats[0].id, chat.id());
     assert_eq!(view.chats[0].messages, 2);
@@ -677,13 +693,11 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
         let by = kept.note.answered_by.as_ref().ok_or("nothing says who")?;
         assert_eq!(by.provider, scripted::PROVIDER);
         assert_eq!(by.model, scripted::MODEL);
-        // The app's own model sends nothing anywhere.
-        assert_eq!(by.place, Sent::BuiltIn);
+        // The app's own model sends nothing anywhere. The engine has no
+        // word for that, so the app says it when it reads the chat back.
+        assert_eq!(by.place, Sent::Unknown);
+        assert_eq!(models::went_to(by), Sent::BuiltIn);
     }
-    assert_eq!(
-        note::latest(&library.shelf.said(&conversation).await?, &notes),
-        Some(Sent::BuiltIn)
-    );
     closing.close().await;
     Ok(())
 }
@@ -698,7 +712,7 @@ async fn a_question_that_is_tried_again_is_saved_once_with_every_try() -> Outcom
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(file), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
 
     let slow = Pace {
         first: Duration::from_secs(600),
@@ -745,7 +759,7 @@ async fn a_question_that_is_tried_again_is_saved_once_with_every_try() -> Outcom
     let notes = library.shelf.noted(&conversation).await?;
     let turns: Vec<usize> = notes.iter().map(|kept| kept.question).collect();
     assert_eq!(turns, [0, 0]);
-    let again = noted::drawn(&said, &notes);
+    let again = finished(&row::rows(&said, &notes));
     assert_eq!(
         again.iter().map(showing).collect::<Vec<_>>(),
         view.settled.iter().map(showing).collect::<Vec<_>>()
@@ -802,7 +816,7 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
 
     // A turn that calls a tool, one that only answers, and one whose
     // change the person declines.
@@ -889,8 +903,7 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
         .open(&listed_chat)
         .await
         .map_err(|why| format!("{why:?}"))?;
-    assert_eq!(reopened.notes.len(), 3);
-    let again = noted::drawn(&reopened.said, &reopened.notes);
+    let again = finished(&reopened.rows);
     assert_eq!(again.len(), before.settled.len());
     for (again, before) in again.iter().zip(before.settled.iter()) {
         assert_eq!(showing(again), showing(before));
@@ -907,7 +920,8 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
             .cloned()
             .collect()
     };
-    let kept = tool_work(&reopened.said);
+    let said = library.shelf.said(&listed_chat.conversation).await?;
+    let kept = tool_work(&said);
     assert_eq!(
         kept.iter()
             .filter(|message| message.role == MessageRole::Tool)
@@ -915,11 +929,11 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
         2,
         "the listing and the declined write each left a result"
     );
-    assert_eq!(note::questions(&reopened.said), 3);
+    assert_eq!(note::questions(&said), 3);
     // The model gets it back when the chat goes on.
-    assert_eq!(tool_work(&reopened.history), kept);
-    let history = reopened.history.clone();
-    let stored = reopened.said.len();
+    assert_eq!(tool_work(&reopened.taken.opened.history), kept);
+    let history = reopened.taken.opened.history.clone();
+    let stored = said.len();
     let chats_file = library.feed.clone();
     let (engine, mut bridge) = Engine::launch(Launch {
         carried: Some(Carried::from(reopened)),
@@ -965,7 +979,7 @@ async fn a_turn_that_ends_as_the_app_closes_is_still_saved() -> Outcome {
     let file = folder.path().join("chats.db");
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(file.clone()), &workers);
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
 
     bridge.intents.send(ask("one"));
@@ -992,7 +1006,7 @@ async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> O
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let slow = Pace {
         first: Duration::from_secs(600),
         between: Duration::ZERO,
@@ -1006,9 +1020,8 @@ async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> O
             .is_some_and(|live| live.step == Step::Thinking)
     })
     .await?;
-    // The app closes while the model is still thinking. The session
-    // hangs up the turn and takes no more questions, so what is kept of
-    // the turn is what its last view showed.
+    // The app closes while the model is still thinking. The session stops
+    // the turn and saves what there is of it.
     engine.shutdown().await?;
     let view = listed(&mut chats, "the question", |view| view.chats.len() == 1).await?;
     let conversation = view.chats[0].conversation.clone();
@@ -1028,55 +1041,63 @@ async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> O
         notes[0].note
     );
     assert_eq!(
-        notes[0].note.answered_by.as_ref().map(|by| &by.place),
-        Some(&Sent::BuiltIn)
+        notes[0].note.answered_by.as_ref().map(models::went_to),
+        Some(Sent::BuiltIn)
     );
     // Opened again, it says that it was stopped, not that nothing is on
     // record.
-    let rows = noted::drawn(&said, &notes);
+    let rows = finished(&row::rows(&said, &notes));
     assert_eq!(rows[1].ending, Ending::Stopped);
     closing.close().await;
     Ok(())
 }
 
-/// The names of the lock files beside the chats, in order.
-fn lock_files(folder: &Path) -> std::io::Result<Vec<String>> {
-    let mut names: Vec<String> = std::fs::read_dir(folder.join("chat-locks"))?
-        .filter_map(Result::ok)
-        .map(|file| file.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    Ok(names)
-}
-
+/// A chat is in the store from the moment an engine opens it. One in which
+/// nothing was said goes when it is left, or at the next start when the app
+/// did not get to that. One that another window has open stays.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_chat_in_which_nothing_was_said_leaves_no_lock_file_behind() -> Outcome {
+async fn a_chat_in_which_nothing_was_said_leaves_nothing_behind() -> Outcome {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("chats.db");
     let workers = tokio::runtime::Handle::current();
+    let took = |why| format!("{why:?}");
 
-    // A run in which one chat is saved, and another is opened and left.
     let (library, closing) = library::begin(Place::File(file.clone()), &workers);
     let mut list = library.feed.clone();
-    let said = library.shelf.new_chat(None).await;
-    let unsaid = library.shelf.new_chat(None).await;
-    turn(&said, "one", Some("uno")).await;
-    listed(&mut list, "the chat", |view| view.chats.len() == 1).await?;
-    let (kept, left) = (
-        format!("{}.lock", said.id()),
-        format!("{}.lock", unsaid.id()),
-    );
-    drop((said, unsaid));
+    let said = library.shelf.new_chat(None);
+    let unsaid = library.shelf.new_chat(None);
+    let left = library.shelf.new_chat(None);
+    turn(&said, "one", Some("uno")).await?;
+    unsaid.take().await.map_err(took)?;
+    left.take().await.map_err(took)?;
+    left.leave().await;
+    library.intents.send(LibraryIntent::Refresh);
+    let view = listed(&mut list, "the chat", |view| view.chats.len() == 1).await?;
+    assert_eq!(view.chats[0].id, *said.id());
+    // The app closes with two of them open, as when it is killed.
     closing.close().await;
-    let mut both = vec![kept.clone(), left];
+    let mut names = sessions_in(&file).await?;
+    names.sort();
+    let mut both = vec![said.id().to_string(), unsaid.id().to_string()];
     both.sort();
-    assert_eq!(lock_files(folder.path())?, both);
+    assert_eq!(names, both);
 
-    // The next run clears the file of the chat that was never saved, as
-    // it starts. Closing waits for the start to be over.
-    let (_library, closing) = library::begin(Place::File(file), &workers);
+    // Another window has an empty chat open as this one starts.
+    let (other, other_closing) = library::begin(Place::File(file.clone()), &workers);
+    let new = other.shelf.new_chat(None);
+    new.take().await.map_err(took)?;
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut list = library.feed.clone();
+    listed(&mut list, "the chat", |view| view.chats.len() == 1).await?;
     closing.close().await;
-    assert_eq!(lock_files(folder.path())?, [kept]);
+    turn(&new, "two", Some("dos")).await?;
+    other_closing.close().await;
+
+    let mut names = sessions_in(&file).await?;
+    names.sort();
+    let mut both = vec![said.id().to_string(), new.id().to_string()];
+    both.sort();
+    assert_eq!(names, both);
     Ok(())
 }
 
@@ -1090,7 +1111,7 @@ async fn a_saved_chat_is_opened_again_and_goes_on_as_the_chat_it_is() -> Outcome
 
     // Two chats, each with a turn, and the app closes.
     for question in ["one", "another"] {
-        let chat = library.shelf.new_chat(None).await;
+        let chat = library.shelf.new_chat(None);
         let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
         bridge.intents.send(ask(question));
         shown(&mut bridge.feed, "the answer", |view| {
@@ -1179,8 +1200,8 @@ async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
     let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
     let (there, there_closing) = library::begin(Place::File(file), &workers);
 
-    let chat = here.shelf.new_chat(None).await;
-    turn(&chat, "hello", Some("Hi.")).await;
+    let chat = here.shelf.new_chat(None);
+    turn(&chat, "hello", Some("Hi.")).await?;
     // The other window reads the list when it is asked to, so it is asked
     // once the turn is in the file.
     let mut seen_here = here.feed.clone();
@@ -1203,21 +1224,20 @@ async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
     }
 
     // The first window lets it go, and the second one has it.
-    drop(chat);
+    chat.leave().await;
     let reopened = there
         .shelf
         .open(&listed_there)
         .await
         .map_err(|why| format!("{why:?}"))?;
-    assert_eq!(texts(&reopened.said), ["hello", "Hi."]);
-    assert_eq!(texts(&reopened.history), ["hello", "Hi."]);
+    assert_eq!(texts(&reopened.taken.opened.history), ["hello", "Hi."]);
     // Now the first one is refused.
     assert_eq!(
         here.shelf.open(&listed_there).await.map(|_| ()),
         Err(NotOpened::Elsewhere)
     );
 
-    drop(reopened);
+    reopened.chat.leave().await;
     here_closing.close().await;
     there_closing.close().await;
     Ok(())
@@ -1231,12 +1251,12 @@ async fn a_chat_that_was_deleted_since_it_was_listed_is_said_to_be_gone() -> Out
     let (here, here_closing) = library::begin(Place::File(file.clone()), &workers);
     let (there, there_closing) = library::begin(Place::File(file), &workers);
 
-    let chat = here.shelf.new_chat(None).await;
-    turn(&chat, "hello", Some("Hi.")).await;
+    let chat = here.shelf.new_chat(None);
+    turn(&chat, "hello", Some("Hi.")).await?;
     let mut seen_here = here.feed.clone();
     let view = listed(&mut seen_here, "the chat", |view| view.chats.len() == 1).await?;
     let stale = view.chats[0].clone();
-    drop(chat);
+    chat.leave().await;
 
     // The other window deletes it. This one still lists it.
     let mut seen_there = there.feed.clone();
@@ -1270,29 +1290,20 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
     let place = Place::File(folder.path().join("chats.db"));
     let (bridge, closing) = library::begin(place, &tokio::runtime::Handle::current());
     let mut feed = bridge.feed.clone();
-    let chat = bridge.shelf.new_chat(None).await;
+    let chat = bridge.shelf.new_chat(None);
     for (asked, answered) in [("one", "1"), ("two", "2"), ("three", "3")] {
-        turn(&chat, asked, Some(answered)).await;
+        turn(&chat, asked, Some(answered)).await?;
     }
     bridge.intents.send(LibraryIntent::Rename {
         chat: chat.id().clone(),
         title: Some("Counting".into()),
     });
 
-    // Asked right after the turns: it waits until they are saved.
-    let back = chat
-        .go_back("two".into(), |said, notes| {
-            assert_eq!(texts(said), ["one", "1", "two", "2", "three", "3"]);
-            noted::places(said, notes).get(1).copied()
-        })
-        .await?;
-    assert_eq!(back.chat.id(), chat.id());
-    assert_ne!(back.chat.conversation(), chat.conversation());
-    assert_eq!(texts(&back.said), ["one", "1"]);
-    assert_eq!(texts(&back.history), ["one", "1"]);
+    go_back(&chat, "two", 2).await?;
 
     // It goes on as the shorter one, under its own name.
-    turn(&back.chat, "zwei", Some("2")).await;
+    turn(&chat, "zwei", Some("2")).await?;
+    chat.leave().await;
     let view = listed(&mut feed, "both chats", |view| {
         view.chats.len() == 2 && view.chats.iter().any(|chat| chat.messages == 4)
     })
@@ -1305,7 +1316,7 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
     assert_eq!(own[0].set_aside, None);
     assert_eq!(aside[0].messages, 6);
     let mark = aside[0].set_aside.as_ref().ok_or("it is not marked")?;
-    assert_eq!(mark.by, *back.chat.conversation());
+    assert_eq!(mark.by, own[0].conversation);
     assert_eq!(&*mark.before, "two");
     assert!(mark.folded);
 
@@ -1331,16 +1342,10 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
         .open(aside[0])
         .await
         .map_err(|why| format!("{why:?}"))?;
-    assert_eq!(texts(&earlier.said), ["one", "1", "two", "2", "three", "3"]);
-
-    // Back to the very start leaves a chat with nothing in it.
-    let empty = back
-        .chat
-        .go_back("one".into(), |said, notes| {
-            noted::places(said, notes).first().copied()
-        })
-        .await?;
-    assert_eq!(empty.said, []);
+    assert_eq!(
+        texts(&earlier.taken.opened.history),
+        ["one", "1", "two", "2", "three", "3"]
+    );
     closing.close().await;
     Ok(())
 }
@@ -1351,60 +1356,130 @@ async fn a_chat_picked_from_an_older_list_is_opened_as_it_is_saved_now() -> Outc
     let place = Place::File(folder.path().join("chats.db"));
     let (bridge, closing) = library::begin(place, &tokio::runtime::Handle::current());
     let mut feed = bridge.feed.clone();
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "one", Some("1")).await;
-    turn(&chat, "two", Some("2")).await;
+    let chat = bridge.shelf.new_chat(None);
+    turn(&chat, "one", Some("1")).await?;
+    turn(&chat, "two", Some("2")).await?;
     let older = listed(&mut feed, "both turns", |view| {
         view.chats.first().is_some_and(|chat| chat.messages == 4)
     })
     .await?;
-    let back = chat
-        .go_back("two".into(), |said, notes| {
-            noted::places(said, notes).get(1).copied()
-        })
-        .await?;
-    let now = back.chat.conversation().clone();
-    drop((chat, back));
+    go_back(&chat, "two", 2).await?;
 
     let opened = bridge
         .shelf
         .open(&older.chats[0])
         .await
         .map_err(|why| format!("{why:?}"))?;
-    assert_eq!(*opened.chat.conversation(), now);
-    assert_eq!(texts(&opened.said), ["one", "1"]);
-    drop(opened);
+    assert_ne!(*opened.chat.conversation(), older.chats[0].conversation);
+    assert_eq!(texts(&opened.taken.opened.history), ["one", "1"]);
+    closing.close().await;
+    Ok(())
+}
+
+/// Has the store refuse what is said in any chat, or take it again.
+async fn refuse_messages(file: &Path, refuse: bool) -> Outcome {
+    let (database, connection) = connect(&PersistenceConfig::new(file.to_string_lossy())).await?;
+    let change = if refuse {
+        "CREATE TRIGGER full BEFORE INSERT ON messages \
+         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+    } else {
+        "DROP TRIGGER full"
+    };
+    connection.execute(change, ()).await?;
+    drop((connection, database));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_store_refused_stays_on_screen_when_another_engine_goes_on() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    bridge.intents.send(ask("one"));
+    shown(&mut bridge.feed, "the first answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    listed(&mut chats, "the chat", |view| view.chats.len() == 1).await?;
+
+    refuse_messages(&file, true).await?;
+    bridge.intents.send(ask("two"));
+    shown(&mut bridge.feed, "the second answer", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    listed(&mut chats, "why it is not saved", |view| {
+        matches!(view.notice, Some(Notice::NotSaved(_)))
+    })
+    .await?;
+    let carried = engine.carried();
+    engine.shutdown().await?;
+    refuse_messages(&file, false).await?;
+
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
+    bridge.intents.send(ask("three"));
+    let view = shown(&mut bridge.feed, "the third answer", |view| {
+        view.live.is_none() && view.settled.len() == 6
+    })
+    .await?;
+    let on_screen: Vec<&str> = view.settled.iter().map(|row| &*row.text).collect();
+    assert_eq!(
+        (on_screen[0], on_screen[2], on_screen[4]),
+        ("one", "two", "three")
+    );
+    let conversation = chat.conversation().clone();
+    engine.shutdown().await?;
+
+    // What was said went into the file with the next turn. What the window
+    // showed beside it did not, so that turn has no receipt when the chat is
+    // opened again, and the notes of the others are still where they belong.
+    let said = library.shelf.said(&conversation).await?;
+    assert_eq!(texts(&said), on_screen);
+    let notes = library.shelf.noted(&conversation).await?;
+    let questions: Vec<usize> = notes.iter().map(|kept| kept.question).collect();
+    assert_eq!(questions, [0, 2]);
+    drop(chat);
     closing.close().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_chat_that_cannot_go_back_says_why_and_stays_as_it_is() -> Outcome {
+async fn a_chat_held_for_a_question_is_let_go_when_nobody_goes_on_with_it() -> Outcome {
     let folder = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
     let place = Place::File(folder.path().join("chats.db"));
-    let (bridge, closing) = library::begin(place, &tokio::runtime::Handle::current());
-    let mut feed = bridge.feed.clone();
-    let chat = bridge.shelf.new_chat(None).await;
-    turn(&chat, "one", Some("1")).await;
-
-    // The message is not among those that are saved.
-    let why = chat.go_back("two".into(), |_, _| None).await;
-    let as_it_was = library::NotBack::AsItWas("not all of this chat is saved".into());
-    assert_eq!(why.err(), Some(as_it_was));
-    // The store looks at the place too, and changes nothing for a wrong one.
-    let wrong = library::Point {
-        keep: 1,
-        questions: 1,
+    let (library, closing) = library::begin(place, &workers);
+    let mut feed = library.feed.clone();
+    let chat = library.shelf.new_chat(None);
+    turn(&chat, "hello", Some("Hi.")).await?;
+    chat.leave().await;
+    let only = listed(&mut feed, "the chat", |view| view.chats.len() == 1)
+        .await?
+        .chats[0]
+        .clone();
+    let open = async || {
+        let opened = library.shelf.open(&only).await;
+        let reopened = opened.map_err(|why| format!("{why:?}"))?;
+        Ok::<_, String>(Held::new(reopened, library.intents.clone()))
     };
-    assert!(chat.go_back("1".into(), |_, _| Some(wrong)).await.is_err());
 
-    turn(&chat, "two", Some("2")).await;
-    let view = listed(&mut feed, "both turns", |view| {
-        view.chats.first().is_some_and(|chat| chat.messages == 4)
-    })
-    .await?;
-    assert_eq!(view.chats.len(), 1);
-    assert_eq!(view.chats[0].conversation, *chat.conversation());
+    // Somebody goes on with it, so it stays theirs and cannot be deleted.
+    let taken = open().await?.go_on().ok_or("it was held")?;
+    library.intents.send(LibraryIntent::Delete(only.id.clone()));
+    let view = listed(&mut feed, "the refusal", |view| view.notice.is_some()).await?;
+    assert_eq!(view.notice, Some(Notice::StillOpen));
+    library.intents.send(LibraryIntent::NoticeRead);
+    taken.chat.leave().await;
+
+    // Nobody does, and what the window sends next finds it free.
+    drop(open().await?);
+    library.intents.send(LibraryIntent::Delete(only.id.clone()));
+    let view = listed(&mut feed, "an empty list", |view| view.chats.is_empty()).await?;
+    assert_eq!(view.notice, None);
     closing.close().await;
     Ok(())
 }

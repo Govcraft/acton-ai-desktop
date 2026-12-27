@@ -5,9 +5,11 @@
 use std::time::Duration;
 
 use acton_ai::messages::MessageRole;
+use acton_ai::session::row;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry, noted};
+use acton_ai_desktop::chat::drawing::finished;
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry};
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, LibraryFeed, LibraryView, Place};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
@@ -94,7 +96,7 @@ async fn the_model_takes_up_from_the_tool_work_of_the_try_before() -> Outcome {
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let carried = Carried {
         saved: Some(chat.clone()),
         ..Carried::default()
@@ -160,7 +162,7 @@ async fn the_model_takes_up_from_the_tool_work_of_the_try_before() -> Outcome {
 
     // Opened again, the chat shows all three tries as the window did.
     let notes = library.shelf.noted(&conversation).await?;
-    let again = noted::drawn(&said, &notes);
+    let again = finished(&row::rows(&said, &notes));
     let drawn = |rows: &[acton_ai_desktop::chat::Row]| -> Vec<(String, usize, Ending)> {
         rows.iter()
             .map(|row| (row.text.to_string(), row.tools.len(), row.ending.clone()))

@@ -640,7 +640,7 @@ async fn a_session_that_starts_again_goes_on_refusing() -> Outcome {
     page.goes_by(Changes::Refuse, "\"deny\"").await?;
 
     // The session ends, and its supervisor starts another.
-    let mut session = page.engine.session();
+    let mut session = page.engine.front();
     let previous = session.wait_running().await?;
     let next = session.status().generation().next();
     previous.stop().await?;

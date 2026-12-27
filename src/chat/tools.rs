@@ -1,7 +1,7 @@
 //! The tool calls of a turn, as the conversation holds them.
 //!
-//! Plain data: the session's state machine decides what happens to a call,
-//! and the window draws it.
+//! Plain data: the engine's session decides what happens to a call, and the
+//! window draws it.
 
 use std::fmt;
 use std::sync::Arc;

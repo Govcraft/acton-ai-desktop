@@ -270,7 +270,7 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 - A chat keeps the folder its tools worked in when it was started.
 - Closing the app right after an answer loses nothing: the app finishes saving before it quits, and gives up only after five seconds if something else keeps the file busy.
 - When a newer version of the app changes how the chats are kept, it first copies them to a file beside `chats.db`, such as `chats.before-upgrade-from-9.db`, and tells you where the copy is. If the copy cannot be made, the chats are left as they are and nothing is saved until that is fixed. An older version of the app does not open chats that a newer one wrote: it says so and changes nothing.
-- Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The folder `chat-locks` beside the file is how the windows know. It holds an empty file for each chat, and the app clears out the ones no chat needs when it starts.
+- Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The engine's store keeps track of that. An older version of the app kept a folder `chat-locks` beside the file for it, which nothing uses any more.
 - A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`, their records in `turns-stand-in` and their copies of files in `kept-stand-in`.
 - `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone. What such a run remembers about projects is kept there too.
 
@@ -470,7 +470,7 @@ Linux needs the usual GPUI build packages (Wayland, X11, xkbcommon, fontconfig, 
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the actor tree, follows one streamed turn from the key press to the receipt, and lists where each feature of acton-reactive is used.
 
-In short: one session actor owns each conversation, and what it decides is a pure state machine. The window draws what the session publishes and sends back what the person does. One bridge joins the two.
+In short: the engine's own session owns each conversation. One actor of the app stands between it and the window: it carries what the person does, in order, and publishes what the window draws. One bridge joins the two.
 
 ## Check it
 

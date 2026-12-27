@@ -12,6 +12,7 @@ use acton_ai::approval::desk::Approvals;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::prelude::*;
 use acton_ai::safe_defaults::SafeDefaults;
+use acton_ai::session::asked::Presence;
 use acton_ai::session::chat::CLOSE_LIMIT;
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::shell::ShellOptions;
@@ -47,6 +48,8 @@ struct Rig {
     shown: watch::Receiver<ChatView>,
     /// It answers for as long as it is held.
     model: MockServer,
+    /// Somebody sits at the window for as long as it is held.
+    _somebody: Presence,
     _folder: tempfile::TempDir,
 }
 
@@ -79,10 +82,12 @@ impl Rig {
             .with_commands(ShellOptions::new().dir(folder.path()))
             .ask(&sessions)
             .await?;
+        let somebody = session.attend().await;
 
         let start = Start {
             ai: ai.clone(),
             session: session.clone(),
+            chat: None,
             roster: Roster::of(&ai, Vec::new()),
             each_time: asked.each_time.into_iter().map(Arc::from).collect(),
             books: None,
@@ -117,6 +122,7 @@ impl Rig {
             front,
             shown,
             model,
+            _somebody: somebody,
             _folder: folder,
         })
     }
@@ -377,13 +383,19 @@ async fn a_front_that_is_started_again_goes_on_with_the_turn() -> Outcome {
     let script = vec![change("call_1"), Round::text("Done.")];
     let mut rig = Rig::start(script, Asked::default()).await?;
     rig.says("make it blue").await?;
-    rig.until(|view| question(view).is_some()).await?;
+    let before = rig.until(|view| question(view).is_some()).await?;
+    let before = question(&before);
     rig.restart().await?;
 
-    // Nobody was there to be asked for a moment. The turn says so and goes
-    // on, and the new front is there for what comes after.
+    // The person is still there, so the new front asks what is open.
+    let asks = |view: &ChatView| question(view).is_some() && question(view) != before;
+    let view = rig.until(asks).await?;
+    let approval = question(&view).ok_or("nobody is asked")?;
+    let answer = Answer::Yes;
+    rig.does(Intent::Answer { approval, answer }).await?;
     let view = rig.until(rests_with(2)).await?;
     assert_eq!(&*view.settled[0].text, "make it blue");
+    assert_eq!(consents(&view, 1), [Consent::Allowed]);
     rig.stop().await
 }
 

@@ -1,25 +1,21 @@
 //! The actor that owns the list of saved chats.
 //!
-//! It is the only thing that asks the store to change anything. A session
-//! tells it that a turn ended, the window tells it what the person wants,
-//! and the store's answers come back to it as messages. What to do about
-//! each is decided in [`super::state`]; this file carries the decisions
-//! out.
+//! It lists the chats, gives them titles and deletes them. What is said in
+//! a chat is saved by the engine's own session of it, which goes to the
+//! store itself: this actor hears that something was saved and reads the
+//! list again. The window tells it what the person wants, and the store's
+//! answers come back to it as messages. What to do about each is decided in
+//! [`super::state`]; this file carries the decisions out.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use acton_ai::memory::{
-    ConversationLoaded, OperationCompleted, SessionBranched, SessionCreated, SessionSummaryList,
-    SessionTurnSaved,
-};
+use acton_ai::memory::{OperationCompleted, SessionSummaryList};
 use acton_ai::record::RecordsRemoved;
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 
-use super::hold::Hold;
 use super::id::ChatId;
-use super::state::{Branch, Effect, Event, Keeps, LibraryState, LibraryView, Notice, Shared, Turn};
+use super::state::{Effect, Event, Keeps, LibraryState, LibraryView, Notice, Shared};
 use super::store;
 
 /// What the person does about the saved chats.
@@ -37,6 +33,8 @@ pub enum LibraryIntent {
         /// The title.
         title: Option<Arc<str>>,
     },
+    /// Let go of this chat, which was read to go on with it: nobody does.
+    LetGo(ChatId),
     /// Read the list again.
     Refresh,
     /// The notice has been read.
@@ -45,13 +43,10 @@ pub enum LibraryIntent {
     RemainsRead,
 }
 
-/// Delete this chat. No window has it open, and `hold` keeps it that way
-/// until the store has answered. `None` where chats cannot be locked.
+/// Delete this chat. The store has claimed it for this, so no window has it
+/// open and none can open it until the store has answered.
 #[acton_message]
-pub(super) struct Delete {
-    pub(super) chat: ChatId,
-    pub(super) hold: Option<Arc<Hold>>,
-}
+pub(super) struct Delete(pub(super) ChatId);
 
 /// A chat the person wants deleted is open in a window, so it stays.
 #[acton_message]
@@ -84,39 +79,12 @@ pub(super) struct NoticeRead;
 #[acton_message]
 pub(super) struct RemainsRead;
 
-/// A turn of a chat ended, however it ended. Sent by the chat's session.
+/// Something that was said in an open chat could not be saved, and why.
 #[acton_message]
-pub struct TurnEnded(pub Turn);
+pub(super) struct NotSaved(pub(super) Arc<str>);
 
-/// Asks for word once everything that was sent before this is saved.
-#[acton_message]
-pub(super) struct CatchUp;
-
-/// Everything that was sent before the question is saved, or was refused.
-#[acton_message]
-pub(super) struct CaughtUp;
-
-impl Request for CatchUp {
-    type Response = CaughtUp;
-}
-
-/// Has a chat go on from an earlier message. Sent by whoever has the chat
-/// open, once nothing writes to it any more.
-#[acton_message]
-pub(super) struct GoBack(pub(super) Branch);
-
-/// What became of a [`GoBack`].
-#[acton_message]
-pub(super) struct WentBack {
-    pub(super) result: Result<(), Arc<str>>,
-}
-
-impl Request for GoBack {
-    type Response = WentBack;
-}
-
-/// The app is closing. Everything the window and the sessions sent is
-/// ahead of this in the mailbox.
+/// The app is closing. Everything the window sent is ahead of this in the
+/// mailbox.
 #[acton_message]
 pub(super) struct Closing;
 
@@ -159,14 +127,6 @@ pub(super) struct Library {
     /// Whether the app is closing.
     closing: bool,
     store: Option<ActorHandle>,
-    /// The chats being deleted, each held so that no window opens one
-    /// before the store has answered.
-    deleting: HashMap<ChatId, Arc<Hold>>,
-    /// Who waits for word that everything is saved, in the order they
-    /// asked, which is the order they are answered in.
-    catching_up: VecDeque<OutboundEnvelope>,
-    /// The same for who asked for a going back.
-    going_back: VecDeque<OutboundEnvelope>,
 }
 
 impl Default for Library {
@@ -177,15 +137,12 @@ impl Default for Library {
             left: watch::Sender::new(Left::default()),
             closing: false,
             store: None,
-            deleting: HashMap::new(),
-            catching_up: VecDeque::new(),
-            going_back: VecDeque::new(),
         }
     }
 }
 
 /// A request on its way to the store, with this actor as the place its
-/// answer comes back to, or an answer on its way to who asked.
+/// answer comes back to.
 type Asked = (OutboundEnvelope, Effect);
 
 /// Sets up a library: its state, its handlers and its hooks.
@@ -209,15 +166,12 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
     // an answer.
     library
         .mutate_on::<Up>(|actor, _| Reply::pending(deliver(advance(actor, Event::Started))))
-        .mutate_on::<TurnEnded>(|actor, ctx| {
-            let TurnEnded(turn) = ctx.message().clone();
-            Reply::pending(deliver(advance(actor, Event::TurnEnded(turn))))
+        .mutate_on::<NotSaved>(|actor, ctx| {
+            let NotSaved(why) = ctx.message().clone();
+            Reply::pending(deliver(advance(actor, Event::NotSaved(why))))
         })
         .mutate_on::<Delete>(|actor, ctx| {
-            let Delete { chat, hold } = ctx.message().clone();
-            if let Some(hold) = hold {
-                actor.model.deleting.insert(chat.clone(), hold);
-            }
+            let Delete(chat) = ctx.message().clone();
             Reply::pending(deliver(advance(actor, Event::DeleteAsked(chat))))
         })
         .mutate_on::<DeleteRefused>(|actor, _| {
@@ -248,22 +202,6 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
             Reply::pending(deliver(advance(actor, Event::RenameAsked { chat, title })))
         })
         .mutate_on::<Refresh>(|actor, _| Reply::pending(deliver(advance(actor, Event::Refresh))))
-        .mutate_on::<CatchUp>(|actor, ctx| {
-            actor.model.catching_up.push_back(ctx.reply_envelope());
-            Reply::pending(deliver(advance(actor, Event::CatchUpAsked)))
-        })
-        .mutate_on::<GoBack>(|actor, ctx| {
-            let GoBack(branch) = ctx.message().clone();
-            actor.model.going_back.push_back(ctx.reply_envelope());
-            Reply::pending(deliver(advance(actor, Event::BranchAsked(branch))))
-        })
-        .mutate_on::<SessionBranched>(|actor, ctx| {
-            let branched = match &ctx.message().result {
-                Ok(_) => Ok(()),
-                Err(error) => Err(store::why(error)),
-            };
-            Reply::pending(deliver(advance(actor, Event::Done(branched))))
-        })
         .mutate_on::<Closing>(|actor, _| {
             actor.model.closing = true;
             tell_left(actor);
@@ -283,29 +221,6 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
                 .map(|sessions| sessions.into_iter().filter_map(store::listed).collect())
                 .map_err(|error| store::why(&error));
             Reply::pending(deliver(advance(actor, Event::Listed(listed))))
-        })
-        .mutate_on::<SessionCreated>(|actor, ctx| {
-            let created = ctx
-                .message()
-                .result
-                .clone()
-                .map_err(|error| store::why(&error));
-            Reply::pending(deliver(advance(actor, Event::Created(created))))
-        })
-        // Only the library's own count comes back here. A window that
-        // reads a chat asks the store itself and gets its own answer.
-        .mutate_on::<ConversationLoaded>(|actor, ctx| {
-            let counted = store::questions(ctx.message());
-            Reply::pending(deliver(advance(actor, Event::Counted(counted))))
-        })
-        .mutate_on::<SessionTurnSaved>(|actor, ctx| {
-            let saved = ctx
-                .message()
-                .result
-                .clone()
-                .map(drop)
-                .map_err(|error| store::why(&error));
-            Reply::pending(deliver(advance(actor, Event::Done(saved))))
         })
         // The store answers a deletion and a title with this. One change
         // is out at a time, so the answer is always that one's.
@@ -375,47 +290,12 @@ fn advance(actor: &mut ManagedActor<Started, Library>, event: Event) -> Vec<Aske
     };
     effects
         .into_iter()
-        .filter_map(|effect| match effect {
-            Effect::LetGo { chat, gone } => {
-                let_go(actor, &chat, gone);
-                None
-            }
-            // An answer goes to whoever asked first.
-            effect @ Effect::CaughtUp => {
-                let asked = actor.model.catching_up.pop_front()?;
-                Some((asked, effect))
-            }
-            effect @ Effect::Branched(_) => {
-                let asked = actor.model.going_back.pop_front()?;
-                Some((asked, effect))
-            }
-            effect => {
-                // The answer comes back to this actor's own mailbox.
-                let envelope = actor.handle().create_envelope(Some(store.reply_address()));
-                Some((envelope, effect))
-            }
+        .map(|effect| {
+            // The answer comes back to this actor's own mailbox.
+            let envelope = actor.handle().create_envelope(Some(store.reply_address()));
+            (envelope, effect)
         })
         .collect()
-}
-
-/// Lets go of a chat whose deletion was answered. One that is gone takes
-/// its lock file with it, which is work on the disk: a tracked task does
-/// it, while the chat is still held, so nobody takes the chat in between.
-fn let_go(actor: &mut ManagedActor<Started, Library>, chat: &ChatId, gone: bool) {
-    let Some(hold) = actor.model.deleting.remove(chat) else {
-        return;
-    };
-    if !gone {
-        return;
-    }
-    let Ok(hold) = Arc::try_unwrap(hold) else {
-        return;
-    };
-    drop(actor.handle().tracker().spawn(async move {
-        if let Err(error) = runtime::task::spawn_blocking(move || hold.retire()).await {
-            tracing::debug!(?error, "a deleted chat's lock file stays");
-        }
-    }));
 }
 
 /// Hands the store its requests, in order.
@@ -427,41 +307,11 @@ async fn deliver(asked: Vec<Asked>) {
     for (envelope, effect) in asked {
         match effect {
             Effect::List => envelope.send(store::list()).await,
-            Effect::Create {
-                chat,
-                conversation,
-                prompt,
-                folder,
-            } => {
-                envelope
-                    .send(store::create(
-                        &chat,
-                        conversation,
-                        &prompt,
-                        folder.as_deref(),
-                    ))
-                    .await;
-            }
             Effect::Title { chat, title } => {
                 envelope.send(store::title(&chat, title.as_deref())).await;
             }
-            Effect::Count(conversation) => envelope.send(store::said(conversation)).await,
-            Effect::Save {
-                conversation,
-                turn,
-                question,
-            } => {
-                envelope
-                    .send(store::save(conversation, turn, question))
-                    .await;
-            }
-            Effect::Branch(branch) => envelope.send(store::branch(branch)).await,
-            Effect::Release(chat) => envelope.send(store::release(&chat)).await,
-            Effect::CaughtUp => envelope.send(CaughtUp).await,
-            Effect::Branched(result) => envelope.send(WentBack { result }).await,
             Effect::Delete(chat) => envelope.send(store::delete(&chat)).await,
-            // Carried out before anything was handed over.
-            Effect::LetGo { .. } => {}
+            Effect::LetGo(chat) => envelope.send(store::release(&chat)).await,
         }
     }
 }

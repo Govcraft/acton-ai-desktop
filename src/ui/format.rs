@@ -16,9 +16,9 @@ use acton_ai::tools::{HowRead, Source};
 use crate::account::Effort;
 use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
-use crate::chat::{Leaving, Receipt, ToolCall};
+use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
-use crate::library::{Entry, Keeps, Listed, NotBack, NotOpened, Notice, Unsaved};
+use crate::library::{Entry, Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
@@ -949,54 +949,6 @@ pub fn stays(names: &[String]) -> Option<String> {
     }
 }
 
-/// What the window says of a model that was to take over while the chat
-/// went back to an earlier message.
-#[must_use]
-pub fn missed_going_back(name: &str) -> String {
-    format!("{name} did not take over: the chat went back. Pick it again if you want it.")
-}
-
-/// What came of taking a chat back to an earlier message, and of the files
-/// if they went first.
-#[must_use]
-pub fn came_back(leaving: &Leaving, went: &Result<(), NotBack>) -> String {
-    let on_a_line = |why: &str| {
-        make_safe(why)
-            .replace('\n', " ")
-            .trim_end_matches('.')
-            .to_owned()
-    };
-    let chat = match went {
-        Ok(()) => {
-            format!(
-                "The chat goes on from before \"{}\". What came from there on is kept as an \
-                 earlier version.",
-                chat_title(Some(leaving.message.trim()))
-            )
-        }
-        Err(NotBack::AsItWas(why)) => format!(
-            "The chat did not go back: {}. It goes on as it was.",
-            on_a_line(why)
-        ),
-        Err(NotBack::NotKnown(why)) => format!(
-            "It is not known whether the chat went back: {}. Open it again from the list to see \
-             how it is saved. This is a new chat.",
-            on_a_line(why)
-        ),
-    };
-    let files = |count: usize, one: &str, more: &str| match count {
-        0 => None,
-        1 => Some(format!("1 file {one}")),
-        _ => Some(format!("{count} files {more}")),
-    };
-    let done = leaving.files.as_ref();
-    let back = done.and_then(|done| files(done.files.len(), "went back.", "went back."));
-    let left =
-        done.and_then(|done| files(done.left.len(), "stayed as it is.", "stayed as they are."));
-    let said: Vec<String> = [Some(chat), back, left].into_iter().flatten().collect();
-    said.join(" ")
-}
-
 /// Why a saved chat was not opened, as the sidebar says it.
 #[must_use]
 pub fn not_opened(why: &NotOpened) -> String {
@@ -1585,27 +1537,6 @@ mod tests {
         let names = ["Plans".to_owned(), "Hello".to_owned()];
         assert!(stays(&names[..1]).is_some_and(|said| said.contains("Plans")));
         assert!(stays(&names).is_some_and(|said| said.contains("in 2 other chats")));
-    }
-
-    #[test]
-    fn what_came_of_going_back_is_said() {
-        let leaving = Leaving {
-            before: 0,
-            of: 1,
-            message: Arc::from("Write the plan"),
-            files: None,
-            note: None,
-        };
-        let went = came_back(&leaving, &Ok(()));
-        assert!(went.contains("from before \"Write the plan\""), "{went}");
-        assert!(!went.contains("file"), "{went}");
-        let unknown = came_back(&leaving, &Err(NotBack::NotKnown("no answer".into())));
-        assert!(unknown.contains("This is a new chat"), "{unknown}");
-        let stayed = came_back(&leaving, &Err(NotBack::AsItWas("the disk is full.".into())));
-        assert!(
-            stayed.contains("did not go back: the disk is full. It"),
-            "{stayed}"
-        );
     }
 
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {

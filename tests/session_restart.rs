@@ -1,27 +1,21 @@
-//! A session that ends is started again by its supervisor, and the new one
-//! shows the conversation the engine still holds.
+//! A front that ends is started again by its supervisor, and the new one
+//! shows the conversation the engine's session still holds.
 //!
 //! The test stands where the window stands, as in `streamed_turn`: it sends
 //! intents into the bridge and reads the conversation from the feed. It also
-//! holds the supervisor's view of the session, to end one incarnation and to
+//! holds the supervisor's view of the front, to end one incarnation and to
 //! know when the next one runs.
 
 use std::time::Duration;
 
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Role, Step};
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
 use acton_ai_desktop::engine::{Engine, Model};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_reactive::prelude::*;
 
 /// Long enough for any machine, short enough to fail a hung test.
 const PATIENCE: Duration = Duration::from_secs(20);
-
-/// A model that takes a long time before its first word.
-const SLOW: Pace = Pace {
-    first: Duration::from_secs(600),
-    between: Duration::ZERO,
-};
 
 /// Waits until the published conversation satisfies `wanted`.
 async fn until(feed: &mut Feed, what: &str, wanted: impl Fn(&ChatView) -> bool) -> ChatView {
@@ -43,18 +37,18 @@ fn settled_turns(view: &ChatView, turns: usize) -> bool {
     view.live.is_none() && view.settled.len() == turns * 2
 }
 
-/// Ends the running incarnation of the session and waits for the next one.
-async fn restart(session: &mut SupervisedChild) -> anyhow::Result<()> {
-    let previous = session.wait_running().await?;
-    let next = session.status().generation().next();
+/// Ends the running incarnation of the front and waits for the next one.
+async fn restart(front: &mut SupervisedChild) -> anyhow::Result<()> {
+    let previous = front.wait_running().await?;
+    let next = front.status().generation().next();
     previous.stop().await?;
-    tokio::time::timeout(PATIENCE, session.wait_generation(next)).await??;
-    assert!(session.status().generation() >= next);
+    tokio::time::timeout(PATIENCE, front.wait_generation(next)).await??;
+    assert!(front.status().generation() >= next);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_session_shows_the_conversation_the_engine_holds() -> anyhow::Result<()> {
+async fn a_restarted_front_shows_the_chat_the_engine_holds() -> anyhow::Result<()> {
     let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
     bridge.intents.send(Intent::Submit {
         text: "first".to_owned(),
@@ -63,34 +57,27 @@ async fn a_restarted_session_shows_the_conversation_the_engine_holds() -> anyhow
         settled_turns(view, 1)
     })
     .await;
-    let answered = before.settled[1].text.clone();
-    // A receipt belongs to the incarnation that ran the turn. Its absence
-    // below is how the test knows the rows were rebuilt and not left over.
     assert!(before.settled[1].receipt.is_some());
 
-    restart(&mut engine.session()).await?;
+    // The feed is the window's, and what a front publishes last stays on it.
+    // So the test waits for a front to publish, not for the rows alone.
+    let _ = bridge.feed.latest();
+    restart(&mut engine.front()).await?;
+    assert!(tokio::time::timeout(PATIENCE, bridge.feed.changed()).await?);
 
-    let after = until(
-        &mut bridge.feed,
-        "the new session showed the history",
-        |view| settled_turns(view, 1) && view.settled[1].receipt.is_none(),
-    )
+    // The chat is the engine's, so nothing of it was lost: not what the
+    // turn took, and not the names of its rows.
+    let after = until(&mut bridge.feed, "the new front showed the chat", |view| {
+        settled_turns(view, 1)
+    })
     .await;
-    let [question, answer] = after.settled.as_ref() else {
-        panic!("expected a question and an answer, got {after:?}");
-    };
-    assert_eq!(question.role, Role::User);
-    assert_eq!(question.text.as_ref(), "first");
-    assert_eq!(answer.role, Role::Assistant);
-    assert_eq!(answer.text, answered);
-    assert_eq!(answer.ending, Ending::Complete);
-    assert_ne!(answer.id, before.settled[1].id);
+    assert_eq!(after.settled, before.settled);
 
     engine.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_session_takes_the_next_question() -> anyhow::Result<()> {
+async fn a_restarted_front_takes_the_next_question() -> anyhow::Result<()> {
     let (engine, mut bridge) = Engine::launch(Model::Scripted(Pace::INSTANT)).await?;
     bridge.intents.send(Intent::Submit {
         text: "first".to_owned(),
@@ -100,7 +87,7 @@ async fn a_restarted_session_takes_the_next_question() -> anyhow::Result<()> {
     })
     .await;
 
-    restart(&mut engine.session()).await?;
+    restart(&mut engine.front()).await?;
     bridge.intents.send(Intent::Submit {
         text: "second".to_owned(),
     });
@@ -119,12 +106,15 @@ async fn a_restarted_session_takes_the_next_question() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_restarted_mid_turn_shows_the_question_as_unanswered() -> anyhow::Result<()> {
-    let (engine, mut bridge) = Engine::launch(Model::Scripted(SLOW)).await?;
+async fn a_turn_goes_on_while_its_front_is_restarted() -> anyhow::Result<()> {
+    let pace = Pace {
+        first: Duration::from_millis(300),
+        between: Duration::ZERO,
+    };
+    let (engine, mut bridge) = Engine::launch(Model::Scripted(pace)).await?;
     bridge.intents.send(Intent::Submit {
-        text: "never answered".to_owned(),
+        text: "first".to_owned(),
     });
-    // From here on the engine holds the question: it has sent it.
     until(&mut bridge.feed, "the model had the question", |view| {
         view.live
             .as_ref()
@@ -132,43 +122,16 @@ async fn a_session_restarted_mid_turn_shows_the_question_as_unanswered() -> anyh
     })
     .await;
 
-    // Stopping the session hangs up its turn. The engine keeps the question
-    // and has no answer for it.
-    restart(&mut engine.session()).await?;
-
-    // Only a session that restored the conversation writes this ending. The
-    // one that was stopped could at most have written `Stopped`.
-    let view = until(
-        &mut bridge.feed,
-        "the new session showed the turn",
-        |view| {
-            view.settled
-                .last()
-                .is_some_and(|row| row.ending == Ending::Unanswered)
-        },
-    )
-    .await;
-    assert!(
-        view.live.is_none(),
-        "a restored session has no turn in flight"
-    );
-    let [question, answer] = view.settled.as_ref() else {
-        panic!("expected the question and its missing answer, got {view:?}");
-    };
-    assert_eq!(question.text.as_ref(), "never answered");
-    assert_eq!(answer.role, Role::Assistant);
-    assert!(answer.text.is_empty());
-
-    // The new session is ready: it takes the next question.
-    bridge.intents.send(Intent::Submit {
-        text: "asked again".to_owned(),
-    });
-    let view = until(&mut bridge.feed, "the next question was taken", |view| {
-        view.live.is_some()
+    // The turn is the engine's. A front that dies takes nothing with it.
+    restart(&mut engine.front()).await?;
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
     })
     .await;
-    assert_eq!(view.settled.len(), 3);
-    assert_eq!(view.settled[2].text.as_ref(), "asked again");
+    assert_eq!(view.settled[0].text.as_ref(), "first");
+    assert_eq!(view.settled[1].ending, Ending::Complete);
+    assert_eq!(view.settled[1].text.as_ref(), scripted::reply_for(1));
+    assert!(view.settled[1].receipt.is_some());
 
     engine.shutdown().await
 }

@@ -25,7 +25,6 @@ pub mod shown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acton_ai::approval::needs_approval;
 use acton_ai::config::{ActonAIConfig, ApprovalMode};
 pub use acton_ai::safe_defaults::Confinement;
 use acton_ai::safe_defaults::WorkFolder;
@@ -122,12 +121,6 @@ pub fn lists_tools(config: &ActonAIConfig) -> bool {
         .tool_policy
         .as_ref()
         .is_some_and(|policy| policy.allow.is_some())
-}
-
-/// Whether a tool can change something, and so waits for a yes.
-#[must_use]
-pub fn can_change(tool: &str) -> bool {
-    needs_approval(tool)
 }
 
 /// The tool that runs a shell command, by the engine's name for it.
@@ -501,6 +494,8 @@ impl Tools {
 #[cfg(test)]
 mod tests {
 
+    use acton_ai::approval::needs_approval;
+
     use super::*;
 
     fn setup(text: &str) -> ActonAIConfig {
@@ -603,7 +598,7 @@ mod tests {
     #[test]
     fn reading_never_waits_and_changing_always_does() {
         for tool in ["read_file", "list_directory", "glob", "grep"] {
-            assert!(!can_change(tool), "{tool} only reads");
+            assert!(!needs_approval(tool), "{tool} only reads");
         }
         for tool in [
             "bash",
@@ -612,7 +607,7 @@ mod tests {
             "web_fetch",
             "mcp__any__thing",
         ] {
-            assert!(can_change(tool), "{tool} waits for a yes");
+            assert!(needs_approval(tool), "{tool} waits for a yes");
         }
     }
 

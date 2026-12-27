@@ -32,7 +32,7 @@ use acton_ai::session::chat::{
 };
 use acton_ai::session::choices::{ChatSettings, ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Dollars;
-use acton_ai::session::row::Question;
+use acton_ai::session::row::{Question, What};
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
 use acton_ai::shell::{CommandEnded, CommandPrinted, CommandStarted, OutputShown};
@@ -41,15 +41,16 @@ use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
 use super::drawing::{self, Drawing, OfRow, Printed};
+use super::intent::Intent;
 use super::keys::Keys;
 use super::look::Look;
 use super::outbox::{Errand, Outbox, Parcel};
 use super::proposal::{About, Proposal, Verdict};
-use super::session::Intent;
 use super::state::{Answers, ChatView, EntryId};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
+use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
 use crate::own_command::{Line, Output};
 use crate::records::{MadeWith, News, Recording};
@@ -77,6 +78,9 @@ pub struct Start {
     pub ai: ActonAI,
     /// The open chat.
     pub session: Session,
+    /// Which of the saved chats it is, for the list of them. `None` for a
+    /// chat that is not saved.
+    pub chat: Option<OpenChat>,
     /// What the engine can answer with. The front asks it when it starts,
     /// and again when the chat is handed to a model that joined since.
     pub roster: Roster,
@@ -133,10 +137,12 @@ struct Chosen {
     taken: bool,
 }
 
-/// Where the count stands.
+/// Where the count stands, or `None` when the engine did not say.
 #[acton_message]
 struct Recounted {
-    counted: Counted,
+    counted: Option<Counted>,
+    /// The turn it was asked for, or `None` when the settings changed.
+    after: Option<TurnId>,
 }
 
 /// What the chat's records say of a turn, for the front that asked.
@@ -188,6 +194,10 @@ pub struct Front {
     unanswered: HashSet<EntryId>,
     /// Whether the chat is about to go on in another engine.
     leaving: bool,
+    /// The turn that ended and is not counted yet. The window is shown its
+    /// end together with its count, so an answer never stands beside the
+    /// count from before it.
+    uncounted: Option<TurnId>,
     /// The questions that were answered with the "always" from another
     /// engine, by the session's names for them.
     settled: BTreeSet<u64>,
@@ -407,9 +417,14 @@ fn of_the_engine(front: &mut ManagedActor<Idle, Front>) {
             }
         })
         .mutate_on_sync::<Recounted>(|actor, ctx| {
-            let Counted { caps, spend } = ctx.message().counted.clone();
-            actor.model.known.caps = caps;
-            actor.model.known.spend = spend;
+            let Recounted { counted, after } = ctx.message().clone();
+            if let Some(Counted { caps, spend }) = counted {
+                actor.model.known.caps = caps;
+                actor.model.known.spend = spend;
+            }
+            if after.is_some() && actor.model.uncounted == after {
+                actor.model.uncounted = None;
+            }
             publish(actor);
         });
 }
@@ -433,8 +448,7 @@ fn start_of(actor: &Running) -> Option<&Start> {
     actor.model.start.as_ref()
 }
 
-/// Starts the task that says when the session has something new. For as
-/// long as it runs, a person is there who can be asked.
+/// Starts the task that says when the session has something new.
 fn follow(actor: &Running) {
     let Some(session) = start_of(actor).map(|start| start.session.clone()) else {
         return;
@@ -444,7 +458,6 @@ fn follow(actor: &Running) {
     drop(actor.handle().tracker().spawn(async move {
         let mut view = session.watch();
         let following = async {
-            let _somebody = session.attend().await;
             while view.changed().await.is_ok() {
                 front.send(Moved).await;
             }
@@ -638,7 +651,9 @@ async fn choose(session: Option<Session>, choice: ConversationChoice) -> bool {
     let Some(chat) = chat else {
         return false;
     };
-    let choose = ChooseForConversation::new(choice);
+    // The app keeps the person's pick for every chat, so this one has none
+    // of its own to keep.
+    let choose = ChooseForConversation::as_configured(choice);
     match chat.ask_with_timeout(choose, CHOICE_WAIT).await {
         Ok(ChoiceMade::Refused(why)) => {
             tracing::warn!(?why, "the chat did not take a choice");
@@ -768,9 +783,19 @@ fn take_in(actor: &mut Running) -> Bundle {
     }
     let last = actor.model.view.last_turn.clone();
     if let Some(last) = last
-        && !before.last_turn.is_some_and(|it| Arc::ptr_eq(&it, &last))
+        && !before
+            .last_turn
+            .as_ref()
+            .is_some_and(|it| Arc::ptr_eq(it, &last))
     {
         ended(actor, &last);
+    }
+    let why = actor.model.view.unsaved.why.clone();
+    if let Some(why) = why.filter(|why| before.unsaved.why.as_ref() != Some(why)) {
+        tell_the_library(actor, |chat| async move { chat.was_not_saved(why).await });
+    }
+    if last_saved(&actor.model.view) != last_saved(&before) {
+        tell_the_library(actor, |chat| async move { chat.was_saved().await });
     }
     find_the_row(actor);
     keep_time(actor);
@@ -788,6 +813,28 @@ fn take_in(actor: &mut Running) -> Bundle {
     actor.model.settled = told;
     publish(actor);
     bundle(actor, news)
+}
+
+/// Tells the list of chats something of this one, if it is saved at all.
+///
+/// The list shows when each chat was last used and what it is called once
+/// something was said in it, and it says why something is not saved. The
+/// session tries that again with the next turn.
+fn tell_the_library<F>(actor: &Running, tell: impl FnOnce(OpenChat) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if let Some(chat) = start_of(actor).and_then(|start| start.chat.clone()) {
+        drop(actor.handle().tracker().spawn(tell(chat)));
+    }
+}
+
+/// The last turn or command that ended and is saved, by its row.
+fn last_saved(view: &View) -> Option<&EntryId> {
+    let ended = |what: &What| matches!(what, What::Answer(_) | What::Command(_));
+    let mut rows = view.rows.iter().rev();
+    let saved = rows.find(|row| ended(&row.what) && !view.unsaved.rows.contains(&row.id));
+    saved.map(|row| &row.id)
 }
 
 /// The questions the person has answered already, with an "always" that the
@@ -838,7 +885,10 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
     } else {
         actor.model.known.records = not_kept(&actor.model.view.went_without);
     }
-    count_again(actor);
+    if start_of(actor).is_some_and(|start| start.books.is_some()) {
+        actor.model.uncounted = Some(last.turn.clone());
+        count(actor, Some(last.turn.clone()));
+    }
 }
 
 /// Why a turn has no record, where it should have one.
@@ -873,9 +923,13 @@ fn keep_time(actor: &mut Running) {
     }
 }
 
-/// Shows the window the chat as it stands.
+/// Shows the window the chat as it stands. A turn that has just ended waits
+/// for its count.
 fn publish(actor: &mut Running) {
     let model = &mut actor.model;
+    if model.uncounted.is_some() {
+        return;
+    }
     let (Some(start), Some(feed)) = (&model.start, &model.feed) else {
         return;
     };
@@ -976,19 +1030,23 @@ pub fn recapped(changes: &[(String, Option<String>)]) -> bool {
     changes.iter().any(|(key, _)| key.starts_with("budget."))
 }
 
+/// Has the count read again, for settings that changed.
+fn count_again(actor: &Running) {
+    count(actor, None);
+}
+
 /// Starts a task that asks the engine where its count stands and tells the
-/// front. The engine's accountant hears of a change before the question
+/// front, which hears back also when the engine does not say. The engine's accountant hears of a change before the question
 /// reaches it: the task asks the broker first, which has handed the change
 /// on by the time it answers.
-fn count_again(actor: &Running) {
+fn count(actor: &Running, after: Option<TurnId>) {
     let Some(books) = start_of(actor).and_then(|start| start.books.clone()) else {
         return;
     };
     let front = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        if let Some(counted) = books.count().await {
-            front.send(Recounted { counted }).await;
-        }
+        let counted = books.count().await;
+        front.send(Recounted { counted, after }).await;
     }));
 }
 
@@ -1043,4 +1101,42 @@ fn hear_of_the_record(actor: &Running, turn: TurnId) {
 fn kept_records(actor: &Running) -> Option<Recording> {
     let recording = start_of(actor)?.recording.clone()?;
     recording.is_kept().then_some(recording)
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_ai::session::row::{Answer, Command, Printed, Row, RowId};
+    use acton_ai::shell::Ending;
+
+    use super::*;
+
+    fn unsaved(view: &View, rows: &[RowId]) -> View {
+        let mut view = view.clone();
+        view.unsaved.rows = Arc::from(rows);
+        view
+    }
+
+    #[test]
+    fn what_was_saved_last_is_a_turn_or_a_command_the_store_has() {
+        let rows = [
+            Row::new(What::Question(Question::new("one"))),
+            Row::new(What::Answer(Arc::new(Answer::default()))),
+            Row::new(What::Command(Command::new(
+                "true",
+                Printed::default(),
+                Ending::Exited(Some(0)),
+            ))),
+            Row::new(What::Question(Question::new("two"))),
+        ];
+        let (answer, command) = (rows[1].id.clone(), rows[2].id.clone());
+        let mut view = View::default();
+        assert_eq!(last_saved(&view), None);
+        view.rows = Arc::from(rows);
+
+        // A question alone is not a sign that something was saved.
+        assert_eq!(last_saved(&view), Some(&command));
+        let waits = unsaved(&view, std::slice::from_ref(&command));
+        assert_eq!(last_saved(&waits), Some(&answer));
+        assert_eq!(last_saved(&unsaved(&view, &[answer, command])), None);
+    }
 }

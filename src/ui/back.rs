@@ -278,7 +278,6 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
     let body = match &open.stands {
         Stands::Looking => vec![note("Looking at what was changed…", palette)],
         Stands::Going => vec![note("Putting files back…", palette)],
-        Stands::Leaving(_) => vec![note("Taking the chat back…", palette)],
         Stands::Failed(why) => vec![
             note(format!("Not done: {}", make_safe(why)), palette),
             row([close("Close")]),

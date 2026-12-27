@@ -9,32 +9,28 @@
 //! in the person's files, so only their owner can read them and no tool
 //! reaches their folder.
 //!
-//! What the window shows of a turn's requests is read from its record
-//! ([`ContextAt`]). So a turn whose record is not kept has one all the
-//! same, in memory and for as long as the turn runs: in a chat that is not
-//! saved, under a setup that wants no records, and when the engine could
-//! not begin one. In the last case the person is told ([`News`]).
+//! The engine's session of the chat has each of them written
+//! ([`acton_ai::session`]). What is here starts the records for it, reads
+//! them for the window ([`ContextAt`]) and says what the person should know
+//! about them ([`News`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::audit::ContextSource;
-use acton_ai::conversation::TurnOptions;
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
-    ContextAt, KeepConversation, LetGo, MemoryUse, ReadContext, RecordKept, RunRecord, RunRecorder,
-    Setup, SetupChange, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
+    ContextAt, KeepConversation, MemoryUse, ReadContext, RecordKept, Setup, SetupChange,
+    TurnRecords, WhenKept,
 };
-use acton_ai::types::TurnId;
+use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 
 use crate::library::OpenChat;
 
-/// How long the engine gets to begin a record, to say what one holds and to
-/// write it. A question waits for the first, and a window that closes for
-/// the last, so neither may take long. A write that takes longer goes on,
-/// and only the word about it is missed.
+/// How long the engine gets to say what a record holds and that one is
+/// written. A write that takes longer goes on, and only the word about it is
+/// missed.
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Something about the records that the person should know.
@@ -92,18 +88,6 @@ impl MadeWith {
     }
 }
 
-/// What a turn that is over leaves.
-#[derive(Debug)]
-pub struct Left {
-    /// What it sent the model. `None` when nothing was written down.
-    pub sent: Option<Arc<ContextAt>>,
-    /// What there is to say of how it was asked. Only a record that is kept
-    /// says so, because it is held against the one before it.
-    pub made_with: Option<Arc<MadeWith>>,
-    /// The record, on its way to the disk.
-    pub written: Written,
-}
-
 /// What a chat's records say of the chat.
 #[derive(Clone, Debug)]
 pub struct About {
@@ -115,10 +99,9 @@ pub struct About {
     pub keeps_tool_work: bool,
 }
 
-/// An engine that is asked to write down what its turns send.
-#[derive(Clone, Debug)]
+/// The records of one chat's turns, for whoever reads them.
+#[derive(Clone, Debug, Default)]
 pub struct Recording {
-    ai: ActonAI,
     keeping: Option<Keeping>,
 }
 
@@ -126,39 +109,29 @@ pub struct Recording {
 #[derive(Clone, Debug)]
 struct Keeping {
     records: ActorHandle,
-    /// Held for as long as its records may be written, so that no other
-    /// window deletes the chat and leaves the last of them behind.
-    chat: OpenChat,
+    /// The conversation the chat is saved as.
+    conversation: ConversationId,
     /// The most all records may take, in MB. 0 for no limit.
     limit_mb: u64,
 }
 
 impl Recording {
-    /// For the turns of this engine, each in memory while it runs.
-    #[must_use]
-    pub fn in_memory(ai: &ActonAI) -> Self {
-        Self {
-            ai: ai.clone(),
-            keeping: None,
-        }
-    }
-
     /// For the turns of this engine, each kept with the others of `chat`.
     ///
     /// `limit_mb` is the most all records may take, 0 for no limit. `None`
     /// keeps none, and neither does a chat that is saved nowhere.
     pub async fn kept(
         ai: &ActonAI,
-        chat: Option<&OpenChat>,
+        chat: Option<(&OpenChat, &ConversationId)>,
         limit_mb: Option<u64>,
         about: About,
     ) -> Self {
-        let place = chat.and_then(|chat| Some((chat, chat.records()?)));
-        let (Some((chat, place)), Some(limit_mb)) = (place, limit_mb) else {
-            return Self::in_memory(ai);
+        let place = chat.and_then(|(chat, saved_as)| Some((chat, saved_as, chat.records()?)));
+        let (Some((chat, conversation, place)), Some(limit_mb)) = (place, limit_mb) else {
+            return Self::default();
         };
         let records = TurnRecords::start(ai, place.with_limit_mb(limit_mb)).await;
-        let keep = KeepConversation::new(chat.conversation().clone(), about.workspace)
+        let keep = KeepConversation::new(conversation.clone(), about.workspace)
             .in_session(chat.id().to_string())
             .told(about.memory)
             .keeps_tool_history(about.keeps_tool_work);
@@ -168,52 +141,19 @@ impl Recording {
             tracing::warn!(%error, "the records of the chat's turns are not kept");
         }
         Self {
-            ai: ai.clone(),
             keeping: Some(Keeping {
                 records,
-                chat: chat.clone(),
+                conversation: conversation.clone(),
                 limit_mb,
             }),
         }
     }
 
-    /// Begins the record of one turn, before its first request.
-    ///
-    /// `message` is what the person wrote, `provider` is the one that is
-    /// asked, and `sources` are the files that steer the model in it.
-    pub async fn begin(
-        &self,
-        message: &str,
-        provider: &str,
-        sources: Vec<ContextSource>,
-    ) -> Recorded {
-        let turn = TurnId::new();
-        let mut news = None;
-        if let Some(keeping) = &self.keeping {
-            let began = TurnBegan::new(keeping.chat.conversation().clone(), turn.clone(), message)
-                .asking((!provider.is_empty()).then(|| provider.to_owned()))
-                .context_sources(sources);
-            match keeping.begin(began).await {
-                Ok(recorder) => {
-                    return Recorded {
-                        turn,
-                        recorder,
-                        keeping: Some(keeping.clone()),
-                        news,
-                    };
-                }
-                Err(why) => {
-                    tracing::warn!(%why, "a turn's record is not kept");
-                    news = Some(News::NotKept(why));
-                }
-            }
-        }
-        Recorded {
-            turn,
-            recorder: self.ai.record_run().await,
-            keeping: None,
-            news,
-        }
+    /// The engine's actor that writes them, for the session of the chat.
+    /// `None` where none are kept.
+    #[must_use]
+    pub fn records(&self) -> Option<&ActorHandle> {
+        self.keeping.as_ref().map(|keeping| &keeping.records)
     }
 
     /// Whether the turns of this chat leave a record.
@@ -231,15 +171,16 @@ impl Recording {
     /// Says why when the engine does not answer. A record that is gone or
     /// cannot be read is an answer.
     pub async fn read(&self, turn: Option<TurnId>) -> Result<Option<ContextAt>, Arc<str>> {
-        let Some(Keeping { records, chat, .. }) = &self.keeping else {
+        let Some(keeping) = &self.keeping else {
             return Ok(None);
         };
-        let conversation = chat.conversation().clone();
+        let conversation = keeping.conversation.clone();
         let read = match turn {
             Some(turn) => ReadContext::of(conversation, turn),
             None => ReadContext::last(conversation),
         };
-        records
+        keeping
+            .records
             .ask_with_timeout(read, WAIT)
             .await
             .map(|read| read.at)
@@ -254,35 +195,13 @@ impl Recording {
     pub async fn news_of(&self, turn: TurnId) -> Option<News> {
         self.keeping.as_ref()?.news_of(turn).await
     }
-
-    /// Lets go of the chat once the last of its records is written, for the
-    /// engine that is about to stop. No turn of it runs any more.
-    pub async fn let_go(self) {
-        let Some(Keeping { records, chat, .. }) = self.keeping else {
-            return;
-        };
-        let let_go = LetGo::new(chat.conversation().clone());
-        if let Err(error) = records.ask_with_timeout(let_go, WAIT).await {
-            tracing::warn!(%error, "the last record of a chat may not be whole");
-        }
-    }
 }
 
 impl Keeping {
-    /// The recorder of a turn, or why its record is not kept.
-    async fn begin(&self, began: TurnBegan) -> Result<RunRecorder, Arc<str>> {
-        self.records
-            .ask_with_timeout(began, WAIT)
-            .await
-            .map_err(|error| Arc::from(error.to_string()))?
-            .recorder
-            .map_err(|error| Arc::from(error.to_string()))
-    }
-
     /// Waits until the record of `turn` is on the disk, and says what the
     /// person should know about it.
     async fn news_of(&self, turn: TurnId) -> Option<News> {
-        let when = WhenKept::new(self.chat.conversation().clone(), turn);
+        let when = WhenKept::new(self.conversation.clone(), turn);
         match self.records.ask_with_timeout(when, WAIT).await {
             Ok(kept) => News::of(&kept, self.limit_mb),
             Err(error) => {
@@ -291,113 +210,12 @@ impl Keeping {
             }
         }
     }
-
-    /// What the record of a turn holds, which is known before it is
-    /// written.
-    async fn over(
-        &self,
-        turn: &TurnId,
-        ending: TurnEnding,
-    ) -> Result<(Arc<RunRecord>, Option<MadeWith>), String> {
-        let over = TurnOver::new(self.chat.conversation().clone(), turn.clone(), ending);
-        self.records
-            .ask_with_timeout(over, WAIT)
-            .await
-            .map_err(|error| error.to_string())?
-            .result
-            .map(|kept| {
-                let made_with = MadeWith::of(kept.earlier_setup.as_ref(), &kept.receipt.setups);
-                (kept.record, made_with)
-            })
-            .map_err(|error| error.to_string())
-    }
-}
-
-/// The record of one turn, while the turn runs.
-#[derive(Debug)]
-pub struct Recorded {
-    turn: TurnId,
-    recorder: RunRecorder,
-    /// Where the record is kept. `None` for one in memory.
-    keeping: Option<Keeping>,
-    /// Why the record is not kept, where it should have been.
-    news: Option<News>,
-}
-
-impl Recorded {
-    /// The engine's name for the turn.
-    #[must_use]
-    pub const fn turn(&self) -> &TurnId {
-        &self.turn
-    }
-
-    /// The options of the turn it is the record of.
-    #[must_use]
-    pub fn on(&self, options: TurnOptions) -> TurnOptions {
-        options.turn_id(self.turn.clone()).record(&self.recorder)
-    }
-
-    /// Ends the record of a turn that is over and has settled in its
-    /// conversation. Says what it leaves.
-    pub async fn over(self, ending: TurnEnding) -> Left {
-        let Self {
-            turn,
-            recorder,
-            keeping,
-            news,
-        } = self;
-        let record = match &keeping {
-            Some(keeping) => keeping.over(&turn, ending).await,
-            None => recorder
-                .finish()
-                .await
-                .map(|record| (Arc::new(record), None))
-                .map_err(|error| error.to_string()),
-        };
-        let (sent, made_with) = match record {
-            Ok((record, made_with)) => (
-                Some(Arc::new(ContextAt::of(&turn, &record))),
-                made_with.map(Arc::new),
-            ),
-            Err(why) => {
-                tracing::warn!(%why, "what the model was sent is not known");
-                (None, None)
-            }
-        };
-        let written = Written {
-            turn,
-            keeping,
-            news,
-        };
-        Left {
-            sent,
-            made_with,
-            written,
-        }
-    }
-}
-
-/// The record of a turn that is over, on its way to the disk.
-#[derive(Debug)]
-pub struct Written {
-    turn: TurnId,
-    keeping: Option<Keeping>,
-    news: Option<News>,
-}
-
-impl Written {
-    /// Waits until the record is on the disk, and says what the person
-    /// should know about it.
-    pub async fn news(self) -> Option<News> {
-        match self.keeping {
-            Some(keeping) => keeping.news_of(self.turn).await,
-            None => self.news,
-        }
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use acton_ai::record::RunRecord;
+
     use super::*;
 
     /// What `turn` sent in a turn that asked the model once.

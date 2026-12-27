@@ -3,11 +3,13 @@
 //! The crate has two halves and one bridge between them.
 //!
 //! - Behind the window, [`engine`] starts the `acton-ai` engine and the app's
-//!   own actors. One [`chat::session`] actor owns each conversation and is the
-//!   only thing that changes it. What it decides is written as a pure state
-//!   machine in [`chat::state`].
-//! - In front, [`ui`] draws exactly what the session publishes and sends back
-//!   what the person does.
+//!   own actors. The engine's own session ([`acton_ai::session`]) owns each
+//!   conversation and is the only thing that changes it. One [`chat::front`]
+//!   actor stands between it and the window: it carries what the person does,
+//!   in order, and publishes what [`chat::drawing`] makes of the session's
+//!   view.
+//! - In front, [`ui`] draws exactly what is published and sends back what the
+//!   person does.
 //! - [`bridge`] is the only connection between the two.
 //! - [`settings`] shows what the engine runs on: one actor asks the engine's
 //!   configuration keeper, hears each change, and publishes what the window

@@ -403,7 +403,7 @@ async fn a_session_that_was_started_again_is_asked_and_told_like_the_first() -> 
     })
     .await?;
 
-    let mut session = page.engine.session();
+    let mut session = page.engine.front();
     let previous = session.wait_running().await?;
     let next = session.status().generation().next();
     previous.stop().await?;

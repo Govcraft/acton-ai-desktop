@@ -78,8 +78,8 @@ impl Scene {
 }
 
 /// How the work that filled the row `id` ended, going by the finished
-/// `rows`. A row that is not there was lost with a session that had to be
-/// started again.
+/// `rows`. A row that is not there was lost when the session had to
+/// be started again.
 #[must_use]
 pub fn how_it_ended(rows: &[Row], id: &EntryId) -> WorkEnd {
     let Some(row) = rows.iter().rfind(|row| row.id == *id) else {
@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(command(Some(Ended::Stopped)), WorkEnd::Stopped);
         assert_eq!(command(None), WorkEnd::Failed);
 
-        // A row that is gone went with the session that had it.
+        // A row that is gone is one nobody can say more about.
         assert_eq!(how_it_ended(&[], &id), WorkEnd::Failed);
     }
 

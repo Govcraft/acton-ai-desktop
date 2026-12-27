@@ -290,12 +290,10 @@ async fn an_open_chat_is_told_once_what_another_one_saved() -> Outcome {
     chat.ask(Answer::No).await?;
 
     assert!(told(&model)?.contains(FACT));
-    let news = Checked::News {
-        saved: 1,
-        corrected: 0,
-        forgotten: 0,
+    let Some(Checked::Told(news)) = chat.last()?.memory.checked else {
+        return Err("the answer does not say what the model was told".into());
     };
-    assert_eq!(chat.last()?.memory.checked, Some(news));
+    assert!(news.starts_with("- new: ") && news.contains(FACT), "{news}");
     // The person said nothing of it, so no question of theirs is on screen.
     assert_eq!(chat.bridge.feed.latest().settled.len(), 4);
 

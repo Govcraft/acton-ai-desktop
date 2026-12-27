@@ -183,6 +183,17 @@ pub struct Drawing {
     calls: Vec<(Arc<Tool>, ToolCall)>,
 }
 
+/// The rows of a chat as it is read from the store, before any view of it:
+/// what its window shows first.
+#[must_use]
+pub fn finished(said: &Arc<[row::Row]>) -> Arc<[Row]> {
+    let mut view = View::default();
+    view.rows = Arc::clone(said);
+    let mut drawing = Drawing::default();
+    drawing.notice_memory(&view);
+    drawing.settled(&view.rows, &Known::default().rows)
+}
+
 impl Drawing {
     /// One that goes on from rows another drew, with what that one noticed
     /// of them while their turns ran.

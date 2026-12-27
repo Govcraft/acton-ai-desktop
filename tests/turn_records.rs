@@ -134,7 +134,7 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let own = turns.join(chat.conversation().to_string());
 
     // One turn that is answered.
@@ -193,7 +193,7 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     }
 
     // Another chat has records of its own.
-    let other = library.shelf.new_chat(None).await;
+    let other = library.shelf.new_chat(None);
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &other, None)).await?;
     ask(&mut bridge, "elsewhere", 1).await?;
     engine.shutdown().await?;
@@ -228,7 +228,7 @@ async fn a_chat_in_which_nothing_was_said_leaves_no_folder() -> Outcome {
     let workers = tokio::runtime::Handle::current();
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
 
     let (engine, _bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
     engine.shutdown().await?;
@@ -245,7 +245,7 @@ async fn a_setup_can_do_without_the_records() -> Outcome {
     let workers = tokio::runtime::Handle::current();
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let server = MockServer::start(vec![Round::text("Yes.")]).await;
 
     let model = set_up(&server, "record_chat = false")?;
@@ -253,8 +253,9 @@ async fn a_setup_can_do_without_the_records() -> Outcome {
     let view = ask(&mut bridge, "one", 1).await?;
     engine.shutdown().await?;
 
-    // What the model was sent is known all the same.
-    assert!(view.context.is_some());
+    // It is read from the record, so without one it is not known what the
+    // model was sent.
+    assert_eq!(view.context, None);
     assert_eq!(view.records, None);
     assert!(!data.path().join("turns").exists());
     drop(chat);
@@ -271,7 +272,7 @@ async fn the_oldest_records_make_room_and_the_person_is_told() -> Outcome {
     let server = MockServer::start(vec![Round::text("Yes."), Round::text("Yes.")]).await;
 
     // A chat with a record of more than the 1 MB all may take.
-    let earlier = library.shelf.new_chat(None).await;
+    let earlier = library.shelf.new_chat(None);
     let model = set_up(&server, "record_chat_max_mb = 1")?;
     let (engine, mut bridge) = Engine::launch(of(model, &earlier, None)).await?;
     ask(&mut bridge, &"long ".repeat(300_000), 1).await?;
@@ -283,7 +284,7 @@ async fn the_oldest_records_make_room_and_the_person_is_told() -> Outcome {
     // A chat that is open keeps its own.
     assert_eq!(records_in(&of_the_earlier)?.len(), 1);
 
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let model = set_up(&server, "record_chat_max_mb = 1")?;
     let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
     ask(&mut bridge, "short", 1).await?;
@@ -314,7 +315,7 @@ async fn a_record_that_cannot_be_kept_is_said_and_the_turn_goes_on() -> Outcome 
     let workers = tokio::runtime::Handle::current();
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
 
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
     let view = ask(&mut bridge, "one", 1).await?;
@@ -340,7 +341,7 @@ async fn everything_that_cannot_be_removed_with_a_chat_is_named() -> Outcome {
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
     ask(&mut bridge, "one", 1).await?;
     engine.shutdown().await?;
@@ -390,7 +391,7 @@ async fn a_turn_that_is_asked_another_way_than_the_last_one_says_so() -> Outcome
     let workers = tokio::runtime::Handle::current();
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let server = MockServer::start(vec![Round::text("Yes."); 3]).await;
     let made_with = |view: &ChatView| view.settled.last().and_then(|row| row.made_with.clone());
 
@@ -446,7 +447,7 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
     let workers = tokio::runtime::Handle::current();
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &workers);
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
     for (turns, question) in ["one", "two", "three"].into_iter().enumerate() {
         ask(&mut bridge, question, turns + 1).await?;

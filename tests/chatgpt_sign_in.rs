@@ -966,12 +966,19 @@ async fn a_spend_cap_keeps_the_plans_models_out_and_the_setups_model_still_start
         Some(&Standing::Blocked(Blocked::Capped(capped)))
     );
 
-    // A pick that got past the window all the same changes nothing.
+    // A pick that got past the window all the same changes nothing, and
+    // what was meant for that model waits until the person sends it.
     let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
     intents.send(Intent::AnswerWith { provider: on_plan });
     intents.send(Intent::Submit {
         text: "Hello?".to_owned(),
     });
+    said(&mut feed, "the message that waits", |view| {
+        view.queue.is_held() && !view.queue.is_empty()
+    })
+    .await?;
+    assert_eq!(local.request_count(), 0);
+    intents.send(Intent::SendNext);
     let view = said(&mut feed, "an answer", |view| {
         view.live.is_none() && view.settled.len() == 2
     })
@@ -1249,7 +1256,7 @@ async fn a_token_of_the_sign_in_never_reaches_a_saved_chat() -> Outcome {
         Kept::File(rig.folder.path().join("data").join("chats.db")),
         &workers,
     );
-    let chat = chats.shelf.new_chat(None).await;
+    let chat = chats.shelf.new_chat(None);
 
     let opened = engine::open_signed(
         Some(setup_file(rig.folder.path(), &with_local(&local))?),

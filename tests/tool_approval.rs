@@ -765,6 +765,12 @@ fn desk(engine: &Engine) -> Approvals {
     desk.expect("the model has tools in this setup").clone()
 }
 
+/// `call` as one of the chat that `engine` holds.
+fn of_the_chat(engine: &Engine, mut call: ToolInvocation) -> ToolInvocation {
+    call.conversation = Some(engine.session().conversation().clone());
+    call
+}
+
 /// Puts a question to the engine's own approval desk while a turn runs, as
 /// the engine does, and gives back the wait for its decision.
 async fn asked_at_the_desk(
@@ -779,7 +785,8 @@ async fn asked_at_the_desk(
             .is_some_and(|live| live.step == Step::Thinking)
     })
     .await;
-    let decision = tokio::spawn(async move { desk.decide(a_write()).await });
+    let call = of_the_chat(engine, a_write());
+    let decision = tokio::spawn(async move { desk.decide(call).await });
     questions(&mut bridge.feed, 1).await;
     decision
 }
@@ -804,12 +811,10 @@ async fn calls_that_wait_at_once_are_asked_about_one_after_the_other() -> anyhow
     let first = asked_at_the_desk(&engine, &mut bridge).await;
     // A second call asks while the first still waits.
     let desk = desk(&engine);
-    let second = tokio::spawn(async move {
-        let mut call = a_write();
-        call.tool_call_id = "another_call_from_the_test".to_owned();
-        call.arguments = json!({ "path": "other.txt", "content": "no" });
-        desk.decide(call).await
-    });
+    let mut call = of_the_chat(&engine, a_write());
+    call.tool_call_id = "another_call_from_the_test".to_owned();
+    call.arguments = json!({ "path": "other.txt", "content": "no" });
+    let second = tokio::spawn(async move { desk.decide(call).await });
 
     let asked = questions(&mut bridge.feed, 1).await;
     assert_eq!(asked[0].0, "never.txt");
@@ -872,37 +877,37 @@ async fn a_question_the_engine_gives_up_goes_from_the_window() -> anyhow::Result
         open_questions(view).is_empty()
     })
     .await;
-    let live = view.live.expect("the turn goes on");
-    assert_eq!(live.tools[0].consent, Consent::Unanswered);
+    assert!(view.live.is_some(), "the turn goes on");
     engine.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_that_ends_leaves_its_question_a_no() -> anyhow::Result<()> {
+async fn a_front_that_restarts_asks_the_open_question_again() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, mut bridge) = launch(SLOW, folder.path(), Changes::Ask).await?;
     let decision = asked_at_the_desk(&engine, &mut bridge).await;
+    let before = open_questions(&bridge.feed.latest());
 
-    // The session ends with the question open, and its supervisor starts
-    // another. The desk puts the question to that one, which has no turn
-    // to ask it in.
-    let mut session = engine.session();
-    let previous = session.wait_running().await?;
-    let next = session.status().generation().next();
+    // The engine's session has the question, and it does not end with what
+    // stands between it and the window.
+    let mut front = engine.front();
+    let previous = front.wait_running().await?;
+    let next = front.status().generation().next();
     previous.stop().await?;
-    tokio::time::timeout(PATIENCE, session.wait_generation(next)).await??;
+    tokio::time::timeout(PATIENCE, front.wait_generation(next)).await??;
 
-    a_no(decision).await?;
-    // The new session asks nobody about it. The session that ended may
-    // have shown its call as ended first, so this waits for what the new
-    // one rebuilds from the history.
-    let view = until(
-        &mut bridge.feed,
-        "the new session showed the history without the call",
-        |view| view.live.is_none() && view.settled.iter().all(|row| row.tools.is_empty()),
-    )
+    let view = until(&mut bridge.feed, "the question was up again", |view| {
+        let open = open_questions(view);
+        !open.is_empty() && open != before
+    })
     .await;
-    assert!(!view.settled.is_empty());
+    assert!(!decision.is_finished(), "the call still waits");
+    let again = open_questions(&view);
+    assert_eq!(again[0].0, "never.txt");
+    // An answer to what the window showed before counts for nothing.
+    reply(&bridge, &before[0].1, Answer::Yes);
+    reply(&bridge, &again[0].1, Answer::No);
+    a_no(decision).await?;
     engine.shutdown().await
 }
 
@@ -918,14 +923,15 @@ async fn closing_the_app_leaves_an_open_question_a_no() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_question_with_no_turn_running_is_a_no() -> anyhow::Result<()> {
+async fn a_question_with_no_turn_running_is_a_no_once_the_chat_closes() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let (engine, _bridge) = launch(Pace::INSTANT, folder.path(), Changes::Ask).await?;
     let desk = desk(&engine);
 
-    a_no(tokio::spawn(async move { desk.decide(a_write()).await })).await?;
-
-    engine.shutdown().await
+    let call = of_the_chat(&engine, a_write());
+    let decision = tokio::spawn(async move { desk.decide(call).await });
+    engine.shutdown().await?;
+    a_no(decision).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

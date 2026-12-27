@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
-use acton_ai::session::note::{Dollars, Sent, TokenCap};
+use acton_ai::session::note::{AnsweredBy, Dollars, Sent, TokenCap};
 
 use crate::account::{AccountView, Choice, Effort, Further, Models, Phase, PlanModel};
 use crate::caps::Caps;
@@ -40,13 +40,6 @@ const PLAN_PREFIX: &str = "chatgpt plan: ";
 #[must_use]
 pub fn plan_provider(model: &str) -> String {
     format!("{PLAN_PREFIX}{model}")
-}
-
-/// Whether `provider` is a model picked from the plan's list, by the
-/// engine's name for it.
-#[must_use]
-pub fn is_from_plan(provider: &str) -> bool {
-    provider.starts_with(PLAN_PREFIX)
 }
 
 /// Where a model's requests go.
@@ -773,6 +766,17 @@ fn placed<'a>(
         places.insert(name.to_owned(), place);
     }
     places
+}
+
+/// Where an answer's question went. The engine does not know where a client
+/// of the app's own sends anything, and the app does: the built-in model
+/// sends nothing anywhere.
+#[must_use]
+pub fn went_to(by: &AnsweredBy) -> Sent {
+    match &by.place {
+        Sent::Unknown if by.provider == scripted::PROVIDER => Sent::BuiltIn,
+        place => place.clone(),
+    }
 }
 
 /// The place a saved chat says it was sent to, as the window names

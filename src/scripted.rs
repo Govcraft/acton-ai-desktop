@@ -45,7 +45,7 @@ Ask again for a longer answer.",
 Streaming has to stay smooth while the text grows, so here is a table and some code to grow it.\n\n\
 | Piece | Owner | Travels as |\n\
 | --- | --- | --- |\n\
-| The conversation on screen | one session actor | a snapshot |\n\
+| The conversation on screen | the engine's session | a snapshot |\n\
 | A click or a key | the window | an intent |\n\
 | A piece of the answer | the engine | a message |\n\n\
 ```rust\n\
