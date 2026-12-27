@@ -269,7 +269,7 @@ A model with tools has the engine's settings tool (`acton_ai::config::tool`). Re
 
 **No answer changes nothing.** `tests/settings_proposals.rs` checks a yes, a no, a stop, closing the app and a session that was started again against the real engine, by what the next request carries and what the setup file says.
 
-**The model's words stay apart.** The question on the card is the window's own and is made from the setting and the two values (`ui::proposal::question`). The reason the model gave stands under a label that says whose words they are.
+**The model's words stay apart.** The question on the card is the window's own and is made from the setting and the two values (`ui::proposal::question`). The reason the model gave stands under a label that says whose words they are. The engine's `config::tool::proposal_parts` shortens a long one, and "Show all" draws it whole.
 
 A setup that lists the tools that may run is left as it is. The engine does not offer the settings tool to a model whose setup lists others and not this one.
 
