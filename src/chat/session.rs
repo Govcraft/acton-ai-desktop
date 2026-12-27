@@ -21,7 +21,8 @@ use acton_ai::config::tool::{
     ProposalWithdrawn, ProposeSetting,
 };
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
-use acton_ai::conversation::Conversation;
+use acton_ai::conversation::{Added, Addition, AnythingToAdd, Conversation};
+use acton_ai::input::Waiting;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
@@ -37,14 +38,14 @@ use super::context::Recording;
 pub use super::keys::Keys;
 use super::noted::restored_rows;
 use super::proposal::{Proposal, Verdict, chat_on};
-use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
+use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, take_out};
 use super::tools::{Answer, ApprovalId};
-use super::turn::{self, Asked, Ended, Ends, LookedAt, TurnFinished, TurnToken, WentAlong};
+use super::turn::{self, Asked, Ended, Ends, LookedAt, TookIn, TurnFinished, TurnToken, WentAlong};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Counted, Prices, TokenCaps};
 use crate::memory::{InQuestion, Remembering};
-use crate::mention::Files;
+use crate::mention::{Attached, Files};
 use crate::own_command::Line;
 use crate::trust::{self, Changes};
 
@@ -341,6 +342,36 @@ fn not_run(session: &ActorHandle, id: EntryId, at: Instant) {
     }));
 }
 
+/// A message that waits is on its way into the turn with these pictures.
+#[acton_message]
+struct MadeReady {
+    id: EntryId,
+    attached: Attached,
+}
+
+/// The messages as they go into a turn, with the pictures they name. The
+/// session hears what goes along before the turn has them.
+async fn with_pictures(
+    files: &Files,
+    waiting: Vec<Waiting<EntryId>>,
+    session: &ActorHandle,
+) -> Vec<Addition> {
+    let mut additions = Vec::with_capacity(waiting.len());
+    for Waiting { id, text, .. } in waiting {
+        let Some(name) = id.as_message() else {
+            continue;
+        };
+        if text.contains('@') {
+            let (content, attached) = files.prepare(&text).await;
+            session.send(MadeReady { id, attached }).await;
+            additions.push(Addition::new(name, content));
+        } else {
+            additions.push(Addition::new(name, &*text));
+        }
+    }
+    additions
+}
+
 /// The clock, while a turn runs.
 #[acton_message]
 struct Tick;
@@ -484,7 +515,10 @@ pub fn configure(
     let queue = {
         let view = feed.borrow();
         let interrupted = view.live.is_some() || view.running.is_some();
-        let queue = view.queue.clone();
+        let mut queue = view.queue.clone();
+        // The turn may have taken some of them in and nobody was there to
+        // hear of it. The engine's conversation knows.
+        take_out(&mut queue, &conversation.ids_added_while_it_worked());
         if interrupted { queue.held() } else { queue }
     };
     // What the last turn sent is known to nobody else.
@@ -806,6 +840,54 @@ pub fn configure(
             let WentAlong { answer, attached } = ctx.message().clone();
             note(actor, Event::Attached { answer, attached });
         })
+        // The turn is between two steps, and takes in what the person sent
+        // meanwhile. It waits a moment for the answer. One that comes
+        // later is dropped, and the turn asks again at its next pause.
+        .mutate_on::<AnythingToAdd>(|actor, ctx| {
+            let question = ctx.message().clone();
+            let reply = ctx.reply_envelope();
+            let waiting = actor.model.state.hand_in(&question.turn_id.to_string());
+            if !waiting.is_empty() {
+                // They can no longer be taken back, and the view says so.
+                actor.model.feed.send_replace(actor.model.state.view());
+            }
+            // Only an `@` can name a picture.
+            let pictures = actor
+                .model
+                .pictures
+                .clone()
+                .filter(|_| waiting.iter().any(|message| message.text.contains('@')));
+            let Some(files) = pictures else {
+                let additions = waiting.into_iter().filter_map(|message| {
+                    Some(Addition::new(message.id.as_message()?, &*message.text))
+                });
+                let answer = question.answer(additions);
+                return Reply::pending(async move { reply.send(answer).await });
+            };
+            let session = actor.handle().clone();
+            // Tracked, so stopping the session waits for it. Reading the
+            // pictures ends by itself.
+            drop(actor.handle().tracker().spawn(async move {
+                let additions = with_pictures(&files, waiting, &session).await;
+                reply.send(question.answer(additions)).await;
+            }));
+            Reply::ready()
+        })
+        .mutate_on_sync::<MadeReady>(|actor, ctx| {
+            let MadeReady { id, attached } = ctx.message().clone();
+            note(actor, Event::Prepared { id, attached });
+        })
+        // The turn says what it took before the model reads it, and once
+        // more when it ends: it may have been stopped in between.
+        .mutate_on::<Added>(|actor, ctx| {
+            let taken = &ctx.message().messages;
+            let messages = taken.iter().map(|message| message.id.clone()).collect();
+            Reply::pending(deliver(advance(actor, Event::WentIn { messages })))
+        })
+        .mutate_on::<TookIn>(|actor, ctx| {
+            let messages = ctx.message().messages.clone();
+            Reply::pending(deliver(advance(actor, Event::WentIn { messages })))
+        })
         .mutate_on_sync::<Tick>(|actor, _| {
             let at = now(actor);
             note(actor, Event::Ticked { at });
@@ -910,7 +992,10 @@ fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Hand
         .into_iter()
         .chain(effects.into_iter().flat_map(|effect| {
             // A command of the person's own is something they said, too.
-            let spoke = matches!(effect, Effect::StartTurn { .. } | Effect::RunCommand { .. });
+            let spoke = matches!(
+                effect,
+                Effect::StartTurn { .. } | Effect::RunCommand { .. } | Effect::PersonSpoke
+            );
             let spoke = spoke.then(|| actor.model.proposals.clone()).flatten();
             spoke
                 .map(Handed::Spoke)
@@ -1100,6 +1185,9 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
         Effect::RunCommand { id, command } => {
             return run(actor, id, &command);
         }
+        // `advance` tells the rules about proposals, for this and for
+        // whatever else the person sends.
+        Effect::PersonSpoke => {}
         Effect::StopCommand { id } => {
             let (_, running) = actor.model.command.as_ref()?;
             let told = Told::Stop(running.clone());

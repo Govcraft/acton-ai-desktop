@@ -52,7 +52,8 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
             entries: vec![
                 entry(
                     "Enter",
-                    "Queues the next message. It goes when the answer has ended.",
+                    "Queues the next message. The model reads it at its next step, or when the \
+                     answer has ended. A command with ! in front waits for the end.",
                 ),
                 entry(
                     "Up in the empty box",

@@ -18,9 +18,9 @@ Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stop
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
-You can type the next message while the model works. `Enter` puts it in line above the message box, and it goes when the answer has ended or you have stopped it. Several go one after another, in the order you wrote them, and a command with `!` can be one of them.
+You can type the next message while the model works. `Enter` puts it in line above the message box. The model reads it at its next step: once the tools it called have returned, before it goes on. It then stands in the answer at the place where the model got it. If the model calls no more tools, the message goes when the answer has ended or you have stopped it. Several keep the order you wrote them in. A command with `!` can be one of them. It waits for the end of the answer, and so does what you send after it.
 
-- **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one.
+- **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one. One that is on its way to the model can no longer be taken back.
 - After an answer that failed, the messages stay where they are, since the next one would likely fail too. **Send**, or `Enter` in the empty box, sends the first, and the rest follow once it is answered.
 - If you pick another model meanwhile, they go to that model, after it has taken over.
 - Messages that wait are not saved. Open another chat, and their text is in the message box there. Close the app, and they are gone.

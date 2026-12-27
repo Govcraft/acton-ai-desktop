@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use acton_ai::memory::{self, note::Noted};
 use acton_ai::messages::{Message, MessageRole};
-use acton_ai::session::note::{self, AnsweredBy, Kept, Note};
+use acton_ai::session::note::{self, AnsweredBy, Kept, Note, Sent};
 use serde_json::Value;
 
-use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row};
+use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row, Said};
 use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
 use crate::mention::Attached;
 
@@ -112,7 +112,9 @@ fn kept_call(tool: &ToolCall) -> note::Tool {
 /// answer that called tools is there in pieces, while each call says
 /// where in the text as it arrived it was made. A turn that did not run to
 /// its end keeps it either way: the question can be tried again, and the
-/// messages of both tries then read back as one answer.
+/// messages of both tries then read back as one answer. So does one that
+/// took in what the person said meanwhile, which stands at its place in the
+/// text.
 ///
 /// Nothing is cleaned or cut here. Whoever saves the note does both, in
 /// that order.
@@ -124,7 +126,9 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
         Ending::Failed(why) => (note::Ending::Failed, Some(why.to_string())),
         Ending::Unanswered => (note::Ending::Unanswered, None),
     };
-    let reads_back = row.ending == Ending::Complete && *row.text == *answer_text(answered);
+    let reads_back = row.ending == Ending::Complete
+        && row.said.is_empty()
+        && *row.text == *answer_text(answered);
     let shown = (!row.text.is_empty() && !reads_back).then(|| row.text.to_string());
     let mut kept = Note::ended(ending);
     kept.why = why;
@@ -244,6 +248,134 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
     row
 }
 
+/// What the person said while the model worked on a question, as the
+/// messages of a saved chat have it.
+struct Meanwhile {
+    /// Which question it was, counted over all of them.
+    question: usize,
+    /// The call whose result it came after, by the engine's name for it,
+    /// and how many calls of that name the question had by then. A model
+    /// server may use a name again in a later round.
+    after: Option<(String, usize)>,
+    text: Arc<str>,
+    attached: Attached,
+}
+
+/// Which messages of a chat are what the person said while the model
+/// worked, by their place in `said`. `placed` are the notes of the chat by
+/// their question.
+///
+/// Such a message reads like a question, and the engine counts it as one.
+/// It has no note of its own, for it was part of the turn before it: the
+/// question that turn answered has one. And it stands where no question
+/// that is asked by itself does after a turn that ran to its end, which
+/// is behind what a tool returned, or behind another such message.
+fn meanwhile(said: &[Message], placed: &[Vec<Kept>]) -> Vec<(usize, Meanwhile)> {
+    let mut found = Vec::new();
+    // The latest question with a note, and the calls the model made since.
+    let mut asked: Option<usize> = None;
+    let mut calls: Vec<&str> = Vec::new();
+    let mut inside = false;
+    let mut number = 0;
+    for (place, message) in said.iter().enumerate() {
+        if message.role == MessageRole::Assistant {
+            calls.extend(message.tool_calls.iter().flatten().map(|call| &*call.id));
+            inside = false;
+        } else if message.role == MessageRole::Tool {
+            inside = true;
+        } else if note::is_question(message) {
+            let noted = placed.get(number).is_some_and(|notes| !notes.is_empty());
+            match asked {
+                Some(question) if inside && !noted => {
+                    let after = calls.last().map(|last| {
+                        let same = calls.iter().filter(|call| *call == last).count();
+                        ((*last).to_owned(), same)
+                    });
+                    found.push((
+                        place,
+                        Meanwhile {
+                            question,
+                            after,
+                            text: said_in(message),
+                            attached: Attached::with(&message.content),
+                        },
+                    ));
+                }
+                _ => {
+                    asked = noted.then_some(number);
+                    calls.clear();
+                    inside = false;
+                }
+            }
+            number += 1;
+        }
+    }
+    found
+}
+
+/// What the person wrote in a message, without the notes that go with it.
+fn said_in(message: &Message) -> Arc<str> {
+    memory::note::read(message).map_or_else(|| Arc::from(""), |read| Arc::from(&*read.words))
+}
+
+/// Puts what the person said while the model worked at its place in the
+/// tries at their question. It stands behind the call whose result it came
+/// after. Where no try is known to have made that call, it stands at the
+/// end of the last one.
+fn put_in<'a>(tries: &mut [Row], said: impl Iterator<Item = &'a Meanwhile>) {
+    for message in said {
+        let place = message.after.as_ref().and_then(|(call, nth)| {
+            tries
+                .iter()
+                .enumerate()
+                .flat_map(|(row, answer)| (0..answer.tools.len()).map(move |tool| (row, tool)))
+                .filter(|(row, tool)| *tries[*row].tools[*tool].call == **call)
+                .nth(nth.saturating_sub(1))
+        });
+        let Some(last) = tries.len().checked_sub(1) else {
+            return;
+        };
+        let (row, at, after) = match place {
+            Some((row, tool)) => (row, tries[row].tools[tool].at, tool + 1),
+            None => (last, tries[last].text.len(), tries[last].tools.len()),
+        };
+        let put = Said {
+            id: EntryId::new(),
+            text: Arc::clone(&message.text),
+            at,
+            after,
+            attached: message.attached.clone(),
+        };
+        tries[row].said = tries[row].said.iter().cloned().chain([put]).collect();
+    }
+}
+
+/// Where a saved chat's latest question was sent, from everything the
+/// store holds of the chat and the notes it holds.
+///
+/// This is the engine's [`note::latest`] for the latest question that was
+/// asked by itself. What the person said while the model worked on it was
+/// sent to the same place, and has no note to say so.
+#[must_use]
+pub fn latest(said: &[Message], notes: &[Kept]) -> Option<Sent> {
+    let mut placed = note::by_question(notes.iter().cloned(), note::questions(said));
+    let own = placed.len().checked_sub(
+        meanwhile(said, &placed)
+            .iter()
+            .rev()
+            .zip(
+                said.iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, message)| note::is_question(message)),
+            )
+            .take_while(|((place, _), (question, _))| place == question)
+            .count(),
+    )?;
+    placed.truncate(own);
+    note::last_sent(&placed).cloned()
+}
+
 /// The rows a saved chat is drawn as when it is opened again.
 ///
 /// `said` is everything the store holds of the chat and `notes` are the
@@ -256,15 +388,24 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
 /// A question that was tried more than once has a note for each try, in
 /// the order they were made, and gets a row for each. What its messages
 /// hold is the last try's: what an earlier one showed is in its note.
+///
+/// What the person said while the model worked stands inside the answer, at
+/// the place where it went in, and gets no answer row of its own.
 #[must_use]
 pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
     // Which question each question row is. A note names its question by
     // that number, counted over all of them, shown or not.
+    let placed = note::by_question(notes.iter().cloned(), note::questions(said));
+    let meanwhile = meanwhile(said, &placed);
     let mut numbers = Vec::new();
     let mut rows = Vec::new();
     let mut questions = 0;
-    for message in said {
+    for (place, message) in said.iter().enumerate() {
         let asked = note::is_question(message);
+        if meanwhile.iter().any(|(there, _)| *there == place) {
+            questions += 1;
+            continue;
+        }
         for row in restored_rows(message) {
             if row.role == Role::User {
                 numbers.push(questions);
@@ -273,29 +414,37 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
         }
         questions += usize::from(asked);
     }
-    let placed = note::by_question(notes.iter().cloned(), questions);
     let mut numbers = numbers.into_iter();
-    // The notes of the question whose answer comes next.
-    let mut due: &[Kept] = &[];
+    // The question whose answer comes next.
+    let mut due = None;
     ChatState::restored(rows)
         .rows()
         .iter()
         .flat_map(|row| match row.role {
             Role::User => {
-                due = numbers
-                    .next()
-                    .and_then(|number| placed.get(number))
-                    .map_or(&[], Vec::as_slice);
+                due = numbers.next();
                 vec![row.clone()]
             }
-            Role::Assistant => match std::mem::take(&mut due).split_last() {
-                Some((last, earlier)) => earlier
+            Role::Assistant => {
+                let question = due.take();
+                let notes = question
+                    .and_then(|number| placed.get(number))
+                    .and_then(|notes| notes.split_last());
+                let Some((last, earlier)) = notes else {
+                    return vec![row.clone()];
+                };
+                let mut tries: Vec<Row> = earlier
                     .iter()
                     .map(|kept| noted(Row::unanswered(), kept))
                     .chain([noted(row.clone(), last)])
-                    .collect(),
-                None => vec![row.clone()],
-            },
+                    .collect();
+                let said = meanwhile
+                    .iter()
+                    .map(|(_, message)| message)
+                    .filter(|message| Some(message.question) == question);
+                put_in(&mut tries, said);
+                tries
+            }
             Role::Command => vec![row.clone()],
         })
         .collect()
@@ -425,6 +574,79 @@ mod tests {
 
         assert!(again[1].tools[1].shortened.output.is_some());
         assert_eq!(again[1].sources, row.sources);
+    }
+
+    /// A turn that called a tool, took in what the person said, and then
+    /// answered: its messages, and the row the window showed.
+    fn took_in() -> ([Message; 5], Row) {
+        let asked = acton_ai::messages::ToolCall {
+            id: "call_read_file".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({ "path": "notes.txt" }),
+        };
+        let said = [
+            Message::user("read it"),
+            Message::assistant_with_tools("I will look.", vec![asked]),
+            Message::tool("call_read_file", "hello"),
+            Message::user("all of it"),
+            Message::assistant("It says hello."),
+        ];
+        let row = Row {
+            text: Arc::from("I will look.It says hello."),
+            tools: [call(
+                "read_file",
+                12,
+                Consent::NotAsked,
+                returned(json!("hello")),
+            )]
+            .into(),
+            said: [Said {
+                id: EntryId::new(),
+                text: Arc::from("all of it"),
+                at: 12,
+                after: 1,
+                attached: Attached::default(),
+            }]
+            .into(),
+            ..Row::complete(Role::Assistant, "")
+        };
+        (said, row)
+    }
+
+    #[test]
+    fn what_was_said_meanwhile_is_drawn_inside_the_answer() {
+        let (said, row) = took_in();
+        let sent = Sent::Here;
+        let note = of(&row, by("model-a", sent.clone()), &said[1..]).clipped();
+        let notes = [kept(0, &note)];
+
+        let again = drawn(&said, &notes);
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[1].text, row.text);
+        let places: Vec<_> = again[1]
+            .said
+            .iter()
+            .map(|said| (&*said.text, said.at, said.after))
+            .collect();
+        assert_eq!(places, [("all of it", 12, 1)]);
+        // The latest question is the one that was asked by itself.
+        assert_eq!(latest(&said, &notes), Some(sent));
+
+        // A question after it that has no note was sent who knows where.
+        let mut more = said.to_vec();
+        more.extend([Message::user("thanks"), Message::assistant("Sure.")]);
+        assert_eq!(latest(&more, &notes), None);
+        assert_eq!(drawn(&more, &notes).len(), 4);
+    }
+
+    #[test]
+    fn with_no_note_what_was_said_meanwhile_is_drawn_as_a_question() {
+        let (said, _) = took_in();
+        let rows = drawn(&said, &[]);
+        let questions = rows.iter().filter(|row| row.role == Role::User);
+        let texts: Vec<_> = questions.map(|row| &*row.text).collect();
+        assert_eq!(texts, ["read it", "all of it"]);
+        assert_eq!(latest(&said, &[]), None);
     }
 
     #[test]

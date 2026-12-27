@@ -470,6 +470,7 @@ mod tests {
             id: EntryId::new(),
             text: Arc::default(),
             tools: Arc::default(),
+            said: Arc::default(),
             proposal: Some(Proposal {
                 id: ProposalId::new(),
                 about: Setting::Temperature,

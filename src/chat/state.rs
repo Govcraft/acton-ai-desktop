@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
-use acton_ai::input::Waiting;
+use acton_ai::input::{Goes, Waiting};
 use acton_ai::policy::Refused;
 use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
-use acton_ai::types::ProposalId;
+use acton_ai::types::{MessageId, ProposalId};
 use mti::prelude::*;
 use serde_json::Value;
 
@@ -66,6 +66,7 @@ impl Row {
             ran: None,
             memory: Beside::default(),
             attached: Attached::default(),
+            said: Arc::default(),
         }
     }
 
@@ -83,6 +84,7 @@ impl Row {
             ran: None,
             memory: Beside::default(),
             attached: Attached::default(),
+            said: Arc::default(),
         }
     }
 
@@ -105,6 +107,19 @@ impl EntryId {
     #[must_use]
     pub fn new() -> Self {
         Self(Self::PREFIX.create_type_id::<V7>())
+    }
+
+    /// The name the engine knows a message by that goes into a running
+    /// turn, which is this one behind the engine's own prefix.
+    ///
+    /// Nothing has to remember which name stands for which: a message the
+    /// engine names is found again by asking each one that waits. `None`
+    /// never happens, for the two kinds of name differ only in front.
+    #[must_use]
+    pub fn as_message(&self) -> Option<MessageId> {
+        let name = self.to_string();
+        let (_, suffix) = name.rsplit_once('_')?;
+        MessageId::parse(&format!("{}_{suffix}", MessageId::PREFIX)).ok()
     }
 }
 
@@ -173,6 +188,22 @@ pub struct Receipt {
     pub bill: Bill,
 }
 
+/// Something the person said while the model worked on their question. It
+/// went in between two steps of the turn, and the answer goes on after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    /// Its name while it waited, and here.
+    pub id: EntryId,
+    /// What they wrote.
+    pub text: Arc<str>,
+    /// How much of the answer's text stands before it, in bytes.
+    pub at: usize,
+    /// How many of the answer's calls stand before it.
+    pub after: usize,
+    /// The pictures that went with it, and the ones that did not.
+    pub attached: Attached,
+}
+
 /// One finished row of the conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -197,6 +228,9 @@ pub struct Row {
     pub memory: Beside,
     /// The pictures that went with a question, and the ones that did not.
     pub attached: Attached,
+    /// What the person said while an answer was on its way, in the order
+    /// it went in.
+    pub said: Arc<[Said]>,
 }
 
 /// What a running turn is doing right now.
@@ -241,6 +275,8 @@ pub struct LiveView {
     pub text: Arc<str>,
     /// The tools called so far, in order.
     pub tools: Arc<[ToolCall]>,
+    /// What the person said meanwhile that has gone in, in order.
+    pub said: Arc<[Said]>,
     /// The change to one of its settings the model proposed, while it
     /// waits for the person. There is never more than one.
     pub proposal: Option<Proposal>,
@@ -295,6 +331,19 @@ pub enum Retry {
     /// It was answered, or the person ran a command after it. It is asked
     /// once more, as a question of its own.
     AskAgain,
+}
+
+/// Takes the messages a turn took in out of `queue`, by the engine's names
+/// for them. One that is not there is passed over.
+pub(super) fn take_out(queue: &mut Queue, messages: &[MessageId]) -> Vec<Waiting<EntryId>> {
+    let names: Vec<EntryId> = queue
+        .waiting()
+        .iter()
+        .map(|waiting| &waiting.id)
+        .filter(|id| id.as_message().is_some_and(|id| messages.contains(&id)))
+        .cloned()
+        .collect();
+    queue.went_in(&names)
 }
 
 /// What another try at the last question among `settled` would be, and
@@ -602,6 +651,19 @@ pub enum Event {
         /// What went along and what did not.
         attached: Attached,
     },
+    /// A message that waits was made ready to go into the turn.
+    Prepared {
+        /// The message.
+        id: EntryId,
+        /// The pictures that are to go along, and the ones that are not.
+        attached: Attached,
+    },
+    /// The turn took these messages in: the model reads them with its next
+    /// step. One that was told of before changes nothing.
+    WentIn {
+        /// The messages, by the engine's names for them.
+        messages: Vec<MessageId>,
+    },
     /// The engine will not run a call until someone says it may.
     Asked {
         /// The name this question goes by from now on.
@@ -743,6 +805,9 @@ pub enum Effect {
         /// The command.
         command: Arc<str>,
     },
+    /// Say that something the person sent is with the model now. The
+    /// start of a turn and of a command say it by themselves.
+    PersonSpoke,
     /// Stop that command.
     StopCommand {
         /// The command to stop.
@@ -826,6 +891,10 @@ struct Live {
     /// is for the next one, so this is fixed when the turn starts.
     model: Arc<str>,
     tools: Vec<LiveTool>,
+    /// What the person said meanwhile that has gone in.
+    said: Vec<Said>,
+    /// What each message that was made ready to go in takes along.
+    prepared: Vec<(EntryId, Attached)>,
     /// What came of the look at the project's memory.
     checked: Option<Checked>,
     /// The proposal in front of the person, and since when.
@@ -934,6 +1003,8 @@ struct Arrived {
     text: String,
     /// The calls, as they stand at the end of a turn.
     tools: Arc<[ToolCall]>,
+    /// What the person said meanwhile.
+    said: Arc<[Said]>,
     /// The look at the project's memory before the question.
     checked: Option<Checked>,
     /// Since the question was sent.
@@ -949,6 +1020,7 @@ impl Arrived {
             answer,
             text: streamed,
             tools,
+            said,
             checked,
             elapsed,
             model,
@@ -990,6 +1062,7 @@ impl Arrived {
                 ran: None,
                 memory: Beside { checked, unchanged },
                 attached: Attached::default(),
+                said,
             },
             Outcome::Stopped => Row {
                 id: answer,
@@ -1002,6 +1075,7 @@ impl Arrived {
                 ran: None,
                 memory: beside(checked),
                 attached: Attached::default(),
+                said,
             },
             Outcome::Failed { reason, reached: _ } => Row {
                 id: answer,
@@ -1014,6 +1088,7 @@ impl Arrived {
                 ran: None,
                 memory: beside(checked),
                 attached: Attached::default(),
+                said,
             },
         }
     }
@@ -1031,6 +1106,7 @@ pub fn cut_off(live: &LiveView, outcome: Outcome, model: Arc<str>) -> Row {
         answer: live.id.clone(),
         text: live.text.to_string(),
         tools: live.tools.iter().cloned().map(ToolCall::settled).collect(),
+        said: Arc::clone(&live.said),
         checked: live.checked.clone(),
         elapsed: live.elapsed,
         model,
@@ -1363,6 +1439,13 @@ impl ChatState {
                 }
                 Vec::new()
             }
+            Event::Prepared { id, attached } => {
+                if let Some(live) = self.live.as_mut() {
+                    live.prepared.push((id, attached));
+                }
+                Vec::new()
+            }
+            Event::WentIn { messages } => self.went_in(&messages),
             Event::Asked {
                 approval,
                 call,
@@ -1472,6 +1555,7 @@ impl ChatState {
                 id: live.answer.clone(),
                 text: Arc::from(live.text.as_str()),
                 tools: live.tools.iter().map(|tool| tool.shown(live.now)).collect(),
+                said: live.said.as_slice().into(),
                 proposal: live.proposal(),
                 checked: live.checked.clone(),
                 step: live.step(),
@@ -1505,7 +1589,13 @@ impl ChatState {
         // One thing at a time: what is sent meanwhile waits its turn. So
         // does what is sent while another model is about to take over.
         if self.is_busy() || self.queue.is_paused() {
-            self.queue.push(Waiting::new(question, text));
+            // A question goes in at the model's next step. A command runs
+            // by itself, so it waits for the end.
+            let goes = match command_in(text) {
+                Some(_) => Goes::AfterTheTurn,
+                None => Goes::AtTheNextPause,
+            };
+            self.queue.push(Waiting::new(question, text).going(goes));
             return Vec::new();
         }
         self.send(question, answer, text, at)
@@ -1568,6 +1658,52 @@ impl ChatState {
         self.begin(answer, text.to_owned(), false, at)
     }
 
+    /// The messages that may go into the running turn at the pause it is
+    /// at, for the engine's turn that asks. Until the turn says that it
+    /// took them they are on their way, and cannot be taken back.
+    ///
+    /// None once the person has stopped the turn: what they sent then
+    /// waits for the next one.
+    pub fn hand_in(&mut self, turn: &str) -> Vec<Waiting<EntryId>> {
+        let takes = self.live.as_ref().is_some_and(|live| {
+            live.step != Step::Stopping
+                && live.engine.as_deref().is_none_or(|engine| engine == turn)
+        });
+        if takes {
+            self.queue.hand_in()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Takes the messages the turn took in out of the queue and shows them
+    /// at the place in the answer where they went in.
+    fn went_in(&mut self, messages: &[MessageId]) -> Vec<Effect> {
+        let went = take_out(&mut self.queue, messages);
+        if went.is_empty() {
+            return Vec::new();
+        }
+        if let Some(live) = self.live.as_mut() {
+            let (at, after) = (live.text.len(), live.tools.len());
+            for message in went {
+                let attached = live
+                    .prepared
+                    .iter()
+                    .rfind(|(id, _)| *id == message.id)
+                    .map(|(_, attached)| attached.clone())
+                    .unwrap_or_default();
+                live.said.push(Said {
+                    text: message.text,
+                    id: message.id,
+                    at,
+                    after,
+                    attached,
+                });
+            }
+        }
+        vec![Effect::PersonSpoke]
+    }
+
     /// Says at the last question what went with it.
     fn attach(&mut self, attached: Attached) {
         let asked = self
@@ -1626,6 +1762,8 @@ impl ChatState {
             engine: None,
             model: self.answers.model.clone(),
             tools: Vec::new(),
+            said: Vec::new(),
+            prepared: Vec::new(),
             checked: None,
             proposal: None,
         });
@@ -2005,6 +2143,7 @@ impl ChatState {
             answer: live.answer,
             text: live.text,
             tools,
+            said: live.said.into(),
             checked: live.checked,
             elapsed,
             model: live.model,
@@ -2959,6 +3098,116 @@ mod tests {
 
     fn ended(state: &mut ChatState, call: &str, success: bool) -> Vec<Effect> {
         came_back(state, call, success, None)
+    }
+
+    /// The engine's name for a message that waits.
+    fn named(waiting: &Waiting<EntryId>) -> MessageId {
+        waiting.id.as_message().expect("only the prefix changes")
+    }
+
+    #[test]
+    fn a_message_keeps_its_name_under_the_engines_prefix() {
+        let id = EntryId::new();
+        let name = id.as_message().expect("only the prefix changes");
+        assert_eq!(
+            name.to_string().trim_start_matches("msg"),
+            id.to_string().trim_start_matches("entry")
+        );
+        assert_ne!(EntryId::new().as_message(), Some(name));
+    }
+
+    #[test]
+    fn what_is_sent_meanwhile_stands_in_the_answer_where_it_went_in() {
+        let at = Instant::now();
+        let mut state = ChatState::new();
+        let answer = running(&mut state, at);
+        started(&mut state, "call_1", "read_file", Value::Null);
+        submit(&mut state, "and the tests", at);
+        submit(&mut state, "!ls", at);
+        submit(&mut state, "and the docs", at);
+        ended(&mut state, "call_1", true);
+
+        // Another turn is not given it. This one gets what is before the
+        // command, which then cannot be taken back.
+        assert!(state.hand_in("turn_of_someone_else").is_empty());
+        let handed = state.hand_in(TURN);
+        let [tests] = &handed[..] else {
+            panic!("one goes in: {handed:?}");
+        };
+        assert_eq!(&*tests.text, "and the tests");
+        state.apply(Event::TakenBack {
+            id: tests.id.clone(),
+        });
+        assert_eq!(waiting(&state).len(), 3);
+
+        let attached = Attached::unread();
+        state.apply(Event::Prepared {
+            id: tests.id.clone(),
+            attached: attached.clone(),
+        });
+        let went_in = Event::WentIn {
+            messages: vec![named(tests)],
+        };
+        assert_eq!(state.apply(went_in.clone()), [Effect::PersonSpoke]);
+        // The turn says it once more when it ends.
+        assert!(state.apply(went_in).is_empty());
+        assert_eq!(waiting(&state), ["!ls", "and the docs"]);
+        state.apply(Event::Token {
+            answer: answer.clone(),
+            text: "Done.".to_owned(),
+        });
+        let said = Said {
+            id: tests.id.clone(),
+            text: Arc::from("and the tests"),
+            at: "On it.".len(),
+            after: 1,
+            attached,
+        };
+        let live = state.view().live.expect("the turn runs");
+        assert_eq!(&*live.said, std::slice::from_ref(&said));
+
+        // The engine's text is that of its last step. What was written
+        // before the message is kept, for its place is counted in it.
+        finish(&mut state, &answer, answered("Done."));
+        let row = &state.rows()[1];
+        assert_eq!(&*row.text, "On it.Done.");
+        assert_eq!(*row.said, [said]);
+        assert_eq!(&*state.view().running.expect("it was next").command, "ls");
+    }
+
+    #[test]
+    fn what_a_stopped_turn_did_not_take_is_sent_next() {
+        let at = Instant::now();
+        let mut state = ChatState::new();
+        let answer = running(&mut state, at);
+        submit(&mut state, "and the tests", at);
+        assert_eq!(state.hand_in(TURN).len(), 1);
+        state.apply(Event::StopRequested);
+        // Stopped, it is given nothing more.
+        assert!(state.hand_in(TURN).is_empty());
+
+        finish(&mut state, &answer, Outcome::Stopped);
+        assert!(state.rows()[1].said.is_empty());
+        assert_eq!(&*state.rows()[2].text, "and the tests");
+        assert!(waiting(&state).is_empty());
+    }
+
+    #[test]
+    fn what_a_stopped_turn_took_in_is_not_sent_again() {
+        let at = Instant::now();
+        let mut state = ChatState::new();
+        let answer = running(&mut state, at);
+        submit(&mut state, "and the tests", at);
+        let handed = state.hand_in(TURN);
+        state.apply(Event::StopRequested);
+        state.apply(Event::WentIn {
+            messages: handed.iter().map(named).collect(),
+        });
+        finish(&mut state, &answer, Outcome::Stopped);
+
+        assert_eq!(state.rows().len(), 2);
+        assert_eq!(&*state.rows()[1].said[0].text, "and the tests");
+        assert!(waiting(&state).is_empty());
     }
 
     /// The engine refused a call, and says why.

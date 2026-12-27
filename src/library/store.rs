@@ -192,6 +192,7 @@ pub(super) fn save(
             TurnRecord {
                 asked,
                 again: _,
+                earlier: _,
                 compactions,
                 answered,
                 note,

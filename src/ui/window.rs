@@ -10,7 +10,7 @@ use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::InstructionsView;
 use acton_ai::mention::{FilesFound, Pick, Put};
 use acton_ai::record::ContextFigures;
-use acton_ai::session::note::{self, Dollars, Sent};
+use acton_ai::session::note::{Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -43,6 +43,7 @@ use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, 
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::TokenCaps;
+use crate::chat::noted::latest;
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
 use crate::engine::Shutdown;
@@ -795,7 +796,7 @@ impl ChatWindow {
     ) -> Option<Reopened> {
         self.fetching = false;
         cx.notify();
-        let last = note::latest(&reopened.said, &reopened.notes);
+        let last = latest(&reopened.said, &reopened.notes);
         let Some(leaves) = self.opens_away(last.as_ref()) else {
             return Some(reopened);
         };
@@ -1747,8 +1748,9 @@ impl ChatWindow {
             .waiting()
             .iter()
             .all(|message| &message.id != awaited)
+            || self.queue.is_on_the_way(awaited)
         {
-            // It has been sent.
+            // It has been sent, or is on its way into the answer.
             self.awaited = None;
         }
     }
@@ -1865,6 +1867,7 @@ impl ChatWindow {
         if way == Way::Up
             && composer.value().is_empty()
             && let Some(last) = self.queue.waiting().last().map(|last| last.id.clone())
+            && !self.queue.is_on_the_way(&last)
         {
             cx.stop_propagation();
             self.take_back(&last, window, cx);
@@ -2481,7 +2484,7 @@ impl ChatWindow {
                 failed: turns::last_failure(&self.turns).is_some(),
             };
         }
-        WaitsFor::Turn
+        queued::while_running(&self.queue, !running)
     }
 
     fn composer(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -2491,6 +2494,7 @@ impl ChatWindow {
         let send = match (working, command.is_some()) {
             (false, false) => "Send",
             (false, true) => "Run",
+            (true, false) if self.waits_for() == WaitsFor::Step => "Send at the model's next step",
             (true, false) => "Send when this is done",
             (true, true) => "Run when this is done",
         };

@@ -14,7 +14,7 @@ mod turn;
 pub use proposal::{About, Proposal, Verdict};
 pub use session::Intent;
 pub use state::{
-    ChatView, Ending, EntryId, LiveView, Receipt, Retry, Role, Row, RunningView, Step,
+    ChatView, Ending, EntryId, LiveView, Receipt, Retry, Role, Row, RunningView, Said, Step,
 };
 pub use tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 

@@ -73,6 +73,10 @@ pub struct TurnRecord {
     /// with no answer. `asked` is then that question, and the store has it
     /// already unless that turn could not be saved.
     pub again: bool,
+    /// How many messages the person sent while the earlier tries at the
+    /// question ran. Each reads like a question, and stands after the one
+    /// that is tried again.
+    pub earlier: usize,
     /// The summaries the engine made during the turn.
     pub compactions: Vec<CompactionRecord>,
     /// What came back. Empty when nothing did.
@@ -101,12 +105,31 @@ pub struct Turn {
 /// holds `count` questions of the chat before the turn is saved.
 ///
 /// A turn that adds a question is the next one. A turn that adds none is
-/// another try at the last one there is.
+/// another try at the last one that was asked by itself: what the person
+/// said while the earlier tries ran is counted too, and stands after it.
 fn number(record: &TurnRecord, count: usize) -> Option<usize> {
     if note::questions(&record.asked) == 0 {
-        count.checked_sub(1)
+        count.checked_sub(1 + record.earlier)
     } else {
         Some(count)
+    }
+}
+
+/// How many of the messages a turn adds to the store read like a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Adds {
+    /// What the turn was sent.
+    asked: usize,
+    /// What the person said while the model worked on it.
+    meanwhile: usize,
+}
+
+impl Adds {
+    fn of(record: &TurnRecord) -> Self {
+        Self {
+            asked: note::questions(&record.asked),
+            meanwhile: note::questions(&record.answered),
+        }
     }
 }
 
@@ -246,9 +269,8 @@ enum Out {
     /// The questions of this turn's chat are being counted, so that its
     /// note can say which one it is. The turn follows.
     Counting(ConversationId, Turn),
-    /// A turn of this chat is being saved, with this many questions in
-    /// it.
-    Saving(ChatId, usize),
+    /// A turn of this chat is being saved, which adds these.
+    Saving(ChatId, Adds),
     /// This chat is being deleted.
     Deleting(ChatId),
     /// A chat is being given a title.
@@ -424,7 +446,7 @@ impl LibraryState {
             let effect = Effect::Count(conversation.clone());
             return (Out::Counting(conversation, turn), effect);
         }
-        let out = Out::Saving(turn.chat.clone(), note::questions(&turn.record.asked));
+        let out = Out::Saving(turn.chat.clone(), Adds::of(&turn.record));
         let question = known
             .filter(|_| turn.record.note.is_some())
             .and_then(|count| number(&turn.record, count));
@@ -455,8 +477,8 @@ impl LibraryState {
             self.questions.insert(turn.chat.clone(), count);
         }
         let question = count.and_then(|count| number(&turn.record, count));
-        let asked = note::questions(&turn.record.asked);
-        self.out = Some(Out::Saving(turn.chat.clone(), asked));
+        let adds = Adds::of(&turn.record);
+        self.out = Some(Out::Saving(turn.chat.clone(), adds));
         vec![Effect::Save {
             conversation,
             turn,
@@ -495,22 +517,22 @@ impl LibraryState {
     fn done(&mut self, result: Result<(), Arc<str>>) -> Vec<Effect> {
         let mut effects = Vec::new();
         match (self.out.take(), result) {
-            (Some(Out::Saving(chat, asked)), Ok(())) => {
+            (Some(Out::Saving(chat, adds)), Ok(())) => {
                 // The store has the turn, so the chat's next question is
                 // that much further on.
                 self.lost.remove(&chat);
                 if let Some(count) = self.questions.get_mut(&chat) {
-                    *count += asked;
+                    *count += adds.asked + adds.meanwhile;
                 }
                 effects.push(Effect::List);
             }
-            (Some(Out::Saving(chat, asked)), Err(why)) => {
+            (Some(Out::Saving(chat, adds)), Err(why)) => {
                 // What the store holds of the chat is not what was
                 // counted on any more. It is asked before the next note.
                 self.questions.remove(&chat);
                 // Another try whose question the store has loses only
                 // itself.
-                if asked > 0 {
+                if adds.asked > 0 {
                     self.lost.insert(chat);
                 }
                 self.notice = Some(Notice::NotSaved(why));
@@ -855,6 +877,41 @@ mod tests {
         assert_eq!(
             state.apply(Event::TurnEnded(next.clone())),
             [numbered(&conversation, next, Some(3))]
+        );
+    }
+
+    #[test]
+    fn what_was_said_meanwhile_is_counted_and_moves_no_note() {
+        let chat = ChatId::new();
+        let (mut state, conversation) = listing(&chat);
+        state.questions.insert(chat.clone(), 2);
+        let took_in = |mut turn: Turn, said: &[&str]| {
+            let said = said.iter().map(|text| Message::user(*text));
+            turn.record.answered.splice(0..0, said);
+            turn
+        };
+
+        // The third question took in two messages and was stopped.
+        let stopped = took_in(noted(&chat, "three", None), &["also", "and"]);
+        assert_eq!(
+            state.apply(Event::TurnEnded(stopped.clone())),
+            [numbered(&conversation, stopped, Some(2))]
+        );
+        state.apply(Event::Done(Ok(())));
+
+        // Another try at it took in one more.
+        let mut tried = took_in(again(&chat, "three", Some("3")), &["so"]);
+        tried.record.earlier = 2;
+        let effects = state.apply(Event::TurnEnded(tried.clone()));
+        tried.record.asked.clear();
+        assert_eq!(effects, [numbered(&conversation, tried, Some(2))]);
+        state.apply(Event::Done(Ok(())));
+
+        // All of them read like questions to whoever counts the store.
+        let next = noted(&chat, "four", Some("4"));
+        assert_eq!(
+            state.apply(Event::TurnEnded(next.clone())),
+            [numbered(&conversation, next, Some(6))]
         );
     }
 

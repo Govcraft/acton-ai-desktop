@@ -10,7 +10,8 @@ use acton_ai::shell::MARK;
 use acton_ai::types::ProposalId;
 
 use crate::chat::{
-    ApprovalId, ChatView, Consent, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall,
+    ApprovalId, ChatView, Consent, Ending, LiveView, Retry, Role, Row, RunningView, Said, Step,
+    ToolCall,
 };
 use crate::memory::Checked;
 
@@ -92,6 +93,17 @@ impl Turn {
             Answer::Settled(row) => row.memory.checked.as_ref(),
             Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
         }
+    }
+
+    /// What the person said while the model worked on the question, over
+    /// all the tries at it, in the order it went in.
+    pub fn meanwhile(&self) -> impl Iterator<Item = &Said> {
+        let answer = match &self.answer {
+            Answer::Live(live) => &live.said[..],
+            Answer::Settled(row) => &row.said[..],
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => &[],
+        };
+        self.earlier.iter().flat_map(|row| &*row.said).chain(answer)
     }
 
     /// The command the person ran, if the turn is one.
@@ -190,6 +202,10 @@ impl Turn {
                 .question
                 .as_ref()
                 .map_or(0, |question| question.attached.says()),
+            meanwhile: self
+                .meanwhile()
+                .map(|said| (said.text.len(), said.attached.says()))
+                .collect(),
         }
     }
 }
@@ -206,6 +222,7 @@ struct Shape<'a> {
     offers: bool,
     checked: bool,
     attached: usize,
+    meanwhile: Vec<(usize, usize)>,
 }
 
 /// What a chat is named after: its first question, or the first command of
@@ -222,11 +239,15 @@ pub fn opening(turns: &[Turn]) -> Option<String> {
 /// What the person sent in these turns, oldest first, the way they would
 /// type it: a command has its mark in front.
 pub fn sent(turns: &[Turn]) -> impl Iterator<Item = Arc<str>> + '_ {
-    turns.iter().filter_map(|turn| {
-        turn.question
+    turns.iter().flat_map(|turn| {
+        let first = turn
+            .question
             .as_ref()
             .map(|row| Arc::clone(&row.text))
-            .or_else(|| Some(Arc::from(format!("{MARK}{}", turn.command()?))))
+            .or_else(|| Some(Arc::from(format!("{MARK}{}", turn.command()?))));
+        first
+            .into_iter()
+            .chain(turn.meanwhile().map(|said| Arc::clone(&said.text)))
     })
 }
 
@@ -370,6 +391,7 @@ mod tests {
                 id: EntryId::new(),
                 text: Arc::from(text),
                 tools: Arc::default(),
+                said: Arc::default(),
                 checked: None,
                 proposal: None,
                 step: Step::Answering,
@@ -706,6 +728,34 @@ mod tests {
             .collect();
         assert_eq!(last_failure(&turns(&said)), None);
         assert_eq!(last_failure(&[]), None);
+    }
+
+    #[test]
+    fn what_was_said_meanwhile_comes_after_its_question_among_what_was_sent() {
+        let mut said = view(&[(Role::User, "one"), (Role::Assistant, "first")], None);
+        let first = Row {
+            said: [Said {
+                id: EntryId::new(),
+                text: Arc::from("and also"),
+                at: 0,
+                after: 1,
+                attached: crate::mention::Attached::default(),
+            }]
+            .into(),
+            ..Row::complete(Role::Assistant, "first")
+        };
+        said.settled = [
+            Row::complete(Role::User, "one"),
+            first,
+            Row::complete(Role::User, "two"),
+        ]
+        .into();
+
+        let texts: Vec<_> = sent(&turns(&said)).collect();
+        assert_eq!(
+            texts.iter().map(|text| &**text).collect::<Vec<_>>(),
+            ["one", "and also", "two"]
+        );
     }
 
     #[test]

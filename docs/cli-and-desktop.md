@@ -28,7 +28,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Ask, and read the answer as it arrives | Type and press Enter | The same |
 | More than one line | Alt+Enter or Ctrl+J | Shift+Enter |
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
-| Queue a message while the model works | Type and press Enter during an answer. Up in the empty box takes the last one back | The same, and each message that waits has **Take back** beside it. After an answer that failed they wait until you press Enter in the empty box, or **Send** |
+| Say something while the model works | Type and press Enter during an answer that uses tools. The model reads it at its next step, or after the answer when there is no other step. Up in the empty box takes the last one back | The same, and each message that waits has **Take back** beside it. After an answer that failed they wait until you press Enter in the empty box, or **Send** |
 | Earlier messages in the box | Up and Down. The list goes on from one chat to the next | Up and Down, for the messages of the chat that is open |
 | Be called back to a chat you looked away from | Ask for something that needs a yes and go to another window. After three seconds you are told. Also when an answer or a command of ten seconds or more is over. The terminal's title shows how the chat stands | The same, with a notification of the system. The window's title and the chat's card show how it stands |
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |

@@ -3,8 +3,9 @@
 //! Which message goes when is decided by [`crate::chat::Queue`]. This says
 //! it in words and draws the list.
 
+use acton_ai::input::Goes;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div, px};
 
@@ -18,6 +19,12 @@ const TALLEST: f32 = 132.0;
 /// What the messages wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WaitsFor<'a> {
+    /// The model's next step: what waits goes into the answer that is on
+    /// its way.
+    Step,
+    /// The model's next step for the messages before a command of the
+    /// person's own, and the end of the answer for that and the rest.
+    StepThenTurn,
     /// What runs now to end.
     Turn,
     /// This model to take over.
@@ -29,10 +36,37 @@ pub(super) enum WaitsFor<'a> {
     },
 }
 
+/// What the messages in `queue` wait for while something runs. `asked` is
+/// whether that is the model, and not a command of the person's own.
+///
+/// They go into the model's work up to the first command. That runs
+/// after it, and everything behind the command goes later still.
+pub(super) fn while_running(queue: &Queue, asked: bool) -> WaitsFor<'static> {
+    if !asked || queue.is_held() || queue.is_paused() {
+        return WaitsFor::Turn;
+    }
+    let waiting = queue.waiting();
+    let first = waiting
+        .iter()
+        .position(|message| message.goes == Goes::AfterTheTurn);
+    match first {
+        None => WaitsFor::Step,
+        Some(0) => WaitsFor::Turn,
+        Some(_) => WaitsFor::StepThenTurn,
+    }
+}
+
 /// The line under the list.
 fn note(waits_for: WaitsFor<'_>, count: usize) -> String {
     let next = if count == 1 { "it" } else { "the first" };
     match waits_for {
+        WaitsFor::Step if count == 1 => {
+            "Goes to the model at its next step, or when this is done.".to_owned()
+        }
+        WaitsFor::Step => "They go to the model at its next step, or when this is done.".to_owned(),
+        WaitsFor::StepThenTurn => "What is above the command goes to the model at its next step. \
+                                   The rest waits until this is done."
+            .to_owned(),
         WaitsFor::Turn if count == 1 => "Sends when this is done.".to_owned(),
         WaitsFor::Turn => "They go one after another, when this is done.".to_owned(),
         WaitsFor::Model(name) if count == 1 => format!("Goes to {name}, once it has taken over."),
@@ -83,6 +117,8 @@ pub(super) fn list(
     let rows = queue.waiting().iter().enumerate().map(|(place, message)| {
         let line: SharedString = in_a_line(&message.text).into();
         let id = message.id.clone();
+        // The turn has it, or is about to say so.
+        let on_the_way = queue.is_on_the_way(&id);
         h_flex()
             .gap(space::S4)
             .justify_between()
@@ -97,8 +133,13 @@ pub(super) fn list(
                 div().flex_none().child(
                     Button::new(("take-back", place))
                         .label("Take back")
+                        .disabled(on_the_way)
                         .accessibility_label(format!("Take back: {line}"))
-                        .tooltip("Puts it in the message box and does not send it")
+                        .tooltip(if on_the_way {
+                            "It is on its way to the model"
+                        } else {
+                            "Puts it in the message box and does not send it"
+                        })
                         .ghost()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -151,10 +192,17 @@ pub(super) fn list(
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::input::Waiting;
+
     use super::*;
+    use crate::chat::EntryId;
 
     #[test]
     fn the_note_says_what_the_messages_wait_for() {
+        assert_eq!(
+            note(WaitsFor::Step, 1),
+            "Goes to the model at its next step, or when this is done."
+        );
         assert_eq!(note(WaitsFor::Turn, 1), "Sends when this is done.");
         assert_eq!(
             note(WaitsFor::Model("Gemma"), 2),
@@ -168,6 +216,28 @@ mod tests {
             note(WaitsFor::Person { failed: false }, 3),
             "Not sent. Enter in the empty box sends the first."
         );
+    }
+
+    #[test]
+    fn a_message_goes_into_the_work_of_a_model_and_not_of_a_command() {
+        let message = |text: &str| Waiting::new(EntryId::new(), text);
+        let mut queue = Queue::default();
+        assert_eq!(while_running(&queue, true), WaitsFor::Step);
+        assert_eq!(while_running(&queue, false), WaitsFor::Turn);
+
+        queue.push(message("And the tests."));
+        assert_eq!(while_running(&queue, true), WaitsFor::Step);
+        assert_eq!(while_running(&queue.clone().held(), true), WaitsFor::Turn);
+
+        let command = message("!cargo test").going(Goes::AfterTheTurn);
+        queue.push(command.clone());
+        queue.push(message("And the docs."));
+        assert_eq!(while_running(&queue, true), WaitsFor::StepThenTurn);
+
+        let mut behind = Queue::default();
+        behind.push(command);
+        behind.push(message("And the docs."));
+        assert_eq!(while_running(&behind, true), WaitsFor::Turn);
     }
 
     #[test]

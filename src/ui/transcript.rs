@@ -8,6 +8,8 @@
 //! Everything here is a function of a [`Turn`] and the palette, so a turn
 //! looks the same wherever it is drawn.
 
+use std::sync::Arc;
+
 use acton_ai::approval::make_safe;
 use acton_ai::tools::{HowRead, Source};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,7 +26,7 @@ use super::proposal;
 use super::remembered;
 use super::sent;
 use super::turns::{self, Answer, Turn};
-use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Step, ToolCall};
+use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Whether a window this wide has room for the margin column. In a narrow
@@ -64,7 +66,11 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                     turn.command()
                         .map(|command| own_command::command(command, palette)),
                 )
-                .children(turn.question.as_ref().map(|row| question(row, palette)))
+                .children(
+                    turn.question
+                        .as_ref()
+                        .map(|row| question(&row.text, palette)),
+                )
                 .children(
                     turn.question
                         .as_ref()
@@ -102,8 +108,9 @@ fn header(turn: &Turn, palette: Palette) -> Div {
         .child(div().flex_1().h(px(1.0)).bg(palette.line))
 }
 
-/// What the person asked, behind the prompt mark.
-fn question(row: &Row, palette: Palette) -> Div {
+/// What the person asked, or said while the model worked, behind the
+/// prompt mark.
+fn question(text: &Arc<str>, palette: Palette) -> Div {
     h_flex()
         .items_start()
         .typeset(Type::PROMPT)
@@ -118,7 +125,7 @@ fn question(row: &Row, palette: Palette) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(SharedString::from(row.text.clone())),
+                .child(SharedString::from(Arc::clone(text))),
         )
 }
 
@@ -198,12 +205,21 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         }
         Answer::Live(live) => live,
     };
-    let parts = calls::parts(&live.text, &live.tools);
+    let pieces = Pieces {
+        id: &live.id,
+        turn: turn.number,
+        text: &live.text,
+        tools: &live.tools,
+        said: &live.said,
+        streaming: true,
+        failed: false,
+    }
+    .drawn(tooling, palette);
     let asked = live
         .proposal
         .as_ref()
         .map(|asked| proposal::card(asked, turn.number, tooling, palette));
-    if parts.is_empty() && asked.is_none() {
+    if pieces.is_empty() && asked.is_none() {
         return Some(
             div()
                 .pl(size::INDENT)
@@ -212,27 +228,23 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
                 .child(format!("{}…", live.step.label())),
         );
     }
-    let pieces = written(
-        &live.id,
-        turn.number,
-        &parts,
-        &live.tools,
-        true,
-        tooling,
-        palette,
-    );
     Some(v_flex().gap(space::S4).children(pieces).children(asked))
 }
 
 /// An answer that has ended, or what a try that was stopped or failed left
 /// of one. Nothing when nothing had arrived.
 fn drawn(row: &Row, turn: usize, tooling: &Tooling, palette: Palette) -> Option<Div> {
-    let parts = calls::parts(&row.text, &row.tools);
-    (!parts.is_empty()).then(|| {
-        v_flex().gap(space::S4).children(written(
-            &row.id, turn, &parts, &row.tools, false, tooling, palette,
-        ))
-    })
+    let pieces = Pieces {
+        id: &row.id,
+        turn,
+        text: &row.text,
+        tools: &row.tools,
+        said: &row.said,
+        streaming: false,
+        failed: matches!(row.ending, Ending::Failed(_)),
+    }
+    .drawn(tooling, palette);
+    (!pieces.is_empty()).then(|| v_flex().gap(space::S4).children(pieces))
 }
 
 /// The web pages a finished answer drew on: those the turn opened, how far
@@ -306,52 +318,76 @@ fn source(id: &EntryId, place: usize, page: &Source, palette: Palette) -> Div {
         .children(open)
 }
 
-/// The parts of an answer, drawn in order.
+/// What an answer is made of: the text, the calls, and what the person
+/// said meanwhile.
+struct Pieces<'a> {
+    id: &'a EntryId,
+    turn: usize,
+    text: &'a str,
+    tools: &'a [ToolCall],
+    said: &'a [Said],
+    /// Whether it is still arriving.
+    streaming: bool,
+    /// Whether the turn failed, which can be because of a picture.
+    failed: bool,
+}
+
+/// Draws the parts of an answer in order.
 ///
 /// The row's id names the first text view, so the view an answer streamed
 /// into is the one that shows it once it has finished: nothing is drawn
 /// twice and nothing that was shown changes. Only the last piece of text of
 /// an answer that is still arriving fades in.
-fn written(
-    id: &EntryId,
-    turn: usize,
-    parts: &[Part<'_>],
-    tools: &[ToolCall],
-    streaming: bool,
-    tooling: &Tooling,
-    palette: Palette,
-) -> Vec<AnyElement> {
-    let last = parts.len().saturating_sub(1);
-    let mut pieces = 0_usize;
-    parts
-        .iter()
-        .enumerate()
-        .filter_map(|(place, part)| match part {
-            Part::Text(piece) => {
-                let name = if pieces == 0 {
-                    id.to_string()
-                } else {
-                    format!("{id}-text-{pieces}")
-                };
-                pieces += 1;
-                Some(
-                    div()
-                        .pl(size::INDENT)
-                        .typeset(Type::BODY)
-                        .child(text(
-                            name,
-                            (*piece).to_owned(),
-                            streaming && place == last,
-                            palette,
-                        ))
-                        .into_any_element(),
-                )
-            }
-            Part::Call(index) => tools
-                .get(*index)
-                .map(|tool| calls::call(id, *index, turn, tool, tooling, palette)),
-        })
-        .collect()
+impl Pieces<'_> {
+    fn drawn(&self, tooling: &Tooling, palette: Palette) -> Vec<AnyElement> {
+        let id = self.id;
+        let parts = calls::parts(self.text, self.tools, self.said);
+        let last = parts.len().saturating_sub(1);
+        let mut pieces = 0_usize;
+        parts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(place, part)| match part {
+                Part::Text(piece) => {
+                    let name = if pieces == 0 {
+                        id.to_string()
+                    } else {
+                        format!("{id}-text-{pieces}")
+                    };
+                    pieces += 1;
+                    Some(
+                        div()
+                            .pl(size::INDENT)
+                            .typeset(Type::BODY)
+                            .child(text(
+                                name,
+                                piece.to_owned(),
+                                self.streaming && place == last,
+                                palette,
+                            ))
+                            .into_any_element(),
+                    )
+                }
+                Part::Call(index) => self
+                    .tools
+                    .get(index)
+                    .map(|tool| calls::call(id, index, self.turn, tool, tooling, palette)),
+                Part::Said(index) => self
+                    .said
+                    .get(index)
+                    .map(|said| meanwhile(said, self.failed, palette).into_any_element()),
+            })
+            .collect()
+    }
+}
+
+/// What the person said while the model worked, and what is known of its
+/// pictures. It looks like a question, for that is how the model reads it.
+fn meanwhile(said: &Said, failed: bool, palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S4)
+        .child(question(&said.text, palette))
+        .children(mentions::beside(&said.attached, failed, palette))
 }
 
 /// Formatted text that can be selected and copied.

@@ -39,7 +39,7 @@ use super::reason::{self, Reasons};
 use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
-use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
+use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, Said, ToolCall};
 use crate::servers::{self, Server};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -207,15 +207,19 @@ pub enum Part<'a> {
     Text(&'a str),
     /// The call at this place in the answer's list of calls.
     Call(usize),
+    /// What the person said meanwhile, by its place in the answer's list.
+    Said(usize),
 }
 
-/// An answer's text and its calls in the order they happened.
+/// An answer's text, its calls and what the person said meanwhile, in the
+/// order they happened.
 ///
-/// Each call says how much text had arrived when it was made. The text is
-/// cut there. Text that is only white space is left out: it is the gap the
+/// Each call says how much text had arrived when it was made, and so does
+/// what the person said, which also knows how many calls came before it.
+/// The text is cut there. Text that is only white space is left out: it is the gap the
 /// model left around its call.
 #[must_use]
-pub fn parts<'a>(text: &'a str, tools: &[ToolCall]) -> Vec<Part<'a>> {
+pub fn parts<'a>(text: &'a str, tools: &[ToolCall], said: &[Said]) -> Vec<Part<'a>> {
     let mut parts = Vec::new();
     let mut from = 0;
     let push_text = |parts: &mut Vec<Part<'a>>, piece: &'a str| {
@@ -223,19 +227,34 @@ pub fn parts<'a>(text: &'a str, tools: &[ToolCall]) -> Vec<Part<'a>> {
             parts.push(Part::Text(piece));
         }
     };
-    for (index, tool) in tools.iter().enumerate() {
+    for (at, part) in places(tools, said) {
         // Never backwards, never past the end, and never inside a character.
-        let mut at = tool.at.clamp(from, text.len());
+        let mut at = at.clamp(from, text.len());
         while !text.is_char_boundary(at) {
             at -= 1;
         }
         let at = at.max(from);
         push_text(&mut parts, &text[from..at]);
-        parts.push(Part::Call(index));
+        parts.push(part);
         from = at;
     }
     push_text(&mut parts, &text[from..]);
     parts
+}
+
+/// The calls and what the person said between them, in order, each with
+/// how much of the text stands before it.
+fn places<'a>(tools: &[ToolCall], said: &[Said]) -> Vec<(usize, Part<'a>)> {
+    let mut said = said.iter().enumerate().peekable();
+    let mut places = Vec::new();
+    for (index, tool) in tools.iter().enumerate() {
+        while let Some((place, said)) = said.next_if(|(_, said)| said.after <= index) {
+            places.push((said.at, Part::Said(place)));
+        }
+        places.push((tool.at, Part::Call(index)));
+    }
+    places.extend(said.map(|(place, said)| (said.at, Part::Said(place))));
+    places
 }
 
 /// What decides how tall a call is drawn, apart from whether it is open.
@@ -802,6 +821,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::mention::Attached;
 
     fn tool(at: usize, consent: Consent, progress: Progress) -> ToolCall {
         ToolCall {
@@ -877,7 +897,7 @@ mod tests {
         let tools = [tool(14, Consent::NotAsked, Progress::Running)];
 
         assert_eq!(
-            parts(text, &tools),
+            parts(text, &tools, &[]),
             [
                 Part::Text("I will look.\n\n"),
                 Part::Call(0),
@@ -894,10 +914,48 @@ mod tests {
         ];
 
         assert_eq!(
-            parts("First", &tools),
+            parts("First", &tools, &[]),
             [Part::Text("First"), Part::Call(0), Part::Call(1)]
         );
-        assert_eq!(parts("", &tools), [Part::Call(0), Part::Call(1)]);
+        assert_eq!(parts("", &tools, &[]), [Part::Call(0), Part::Call(1)]);
+    }
+
+    /// What the person said after `after` calls and `at` bytes of text.
+    fn said(at: usize, after: usize) -> Said {
+        Said {
+            id: EntryId::new(),
+            text: Arc::from("And the tests."),
+            at,
+            after,
+            attached: Attached::default(),
+        }
+    }
+
+    #[test]
+    fn what_the_person_said_meanwhile_sits_where_it_went_in() {
+        let text = "I will look.Two files.";
+        let tools = [
+            tool(12, Consent::NotAsked, Progress::Running),
+            tool(12, Consent::NotAsked, Progress::Running),
+        ];
+
+        assert_eq!(
+            parts(text, &tools, &[said(12, 1), said(12, 2), said(12, 2)]),
+            [
+                Part::Text("I will look."),
+                Part::Call(0),
+                Part::Said(0),
+                Part::Call(1),
+                Part::Said(1),
+                Part::Said(2),
+                Part::Text("Two files."),
+            ]
+        );
+        // More calls than there are, and past the end of the text.
+        assert_eq!(
+            parts(text, &[], &[said(99, 7)]),
+            [Part::Text(text), Part::Said(0)]
+        );
     }
 
     #[test]
@@ -910,13 +968,13 @@ mod tests {
             tool(999, Consent::NotAsked, Progress::Running),
         ];
 
-        let parts = parts(text, &tools);
+        let parts = parts(text, &tools, &[]);
 
         let written: String = parts
             .iter()
             .filter_map(|part| match part {
                 Part::Text(text) => Some(*text),
-                Part::Call(_) => None,
+                Part::Call(_) | Part::Said(_) => None,
             })
             .collect();
         assert_eq!(written, text);

@@ -29,6 +29,7 @@ use acton_ai::secrets::Secrets;
 use acton_ai::session::note::{AnsweredBy, Bill, Cost};
 use acton_ai::session::turn::{Added, Attempt, Saved};
 use acton_ai::stream::CollectedResponse;
+use acton_ai::types::MessageId;
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
 use runtime::sync::{oneshot, watch};
@@ -84,6 +85,15 @@ pub struct WentAlong {
     pub answer: EntryId,
     /// What went, and what did not.
     pub attached: Attached,
+}
+
+/// The turn has these messages, which the person sent while it ran. Said
+/// at the end of a turn: the engine says so of each one as it goes in, but
+/// a turn that is stopped right then may never get to that.
+#[acton_message]
+pub struct TookIn {
+    /// The messages, by the engine's names for them.
+    pub messages: Vec<MessageId>,
 }
 
 /// What would the turn that fills `answer` leave on screen, ending in
@@ -215,7 +225,16 @@ pub struct Before {
     /// How far it went.
     saved: Saved,
     /// The question at its end, when the turn is another try at it.
-    again: Option<Message>,
+    again: Option<Again>,
+}
+
+/// Another try at a question.
+#[derive(Clone, Debug)]
+struct Again {
+    question: Message,
+    /// How many messages the person sent while the earlier tries ran. They
+    /// stand after the question.
+    earlier: usize,
 }
 
 impl Before {
@@ -224,11 +243,22 @@ impl Before {
     /// where the question stands at the end with no answer: the engine
     /// then takes the message for the one that is there, and otherwise
     /// adds it like any other.
+    ///
+    /// `meanwhile` is what the person said while the last turn worked,
+    /// which stands after its question and is no answer to it.
     #[must_use]
-    pub fn found(history: &[Message], question: impl Into<Content>, again: bool) -> Self {
+    pub fn found(
+        history: &[Message],
+        meanwhile: &[Message],
+        question: impl Into<Content>,
+        again: bool,
+    ) -> Self {
         let saved = Saved::all_of(history);
         let question = Message::user(question);
-        let again = (again && saved.awaits_answer(history, &[], &question)).then_some(question);
+        let again = (again && saved.awaits_answer(history, meanwhile, &question)).then(|| Again {
+            question,
+            earlier: meanwhile.len(),
+        });
         Self { saved, again }
     }
 
@@ -236,28 +266,36 @@ impl Before {
     /// `None` for a turn that left nothing: one that was stopped before the
     /// engine had taken the question. Another try always leaves something,
     /// for how it ended is news about a question that is there.
-    fn added(&self, history: &[Message], compactions: &[CompactionRecord]) -> Option<Added> {
+    fn added(
+        &self,
+        history: &[Message],
+        meanwhile: &[Message],
+        compactions: &[CompactionRecord],
+    ) -> Option<Added> {
         let attempt = match self.again {
             Some(_) => Attempt::Again,
             None => Attempt::First,
         };
-        let added = self.saved.added(history, &[], attempt, compactions);
+        let added = self.saved.added(history, meanwhile, attempt, compactions);
         (self.again.is_some() || !added.is_empty()).then_some(added)
     }
 
     /// What the turn left, as the saved chats take it, with nothing in it
     /// that `secrets` knows. `None` for a turn that left nothing.
     ///
-    /// `shown` is what the window showed of it, and what answered.
+    /// `meanwhile` is what the person said while the model worked on the
+    /// question, earlier tries at it included. `shown` is what the window
+    /// showed of the turn, and what answered.
     #[must_use]
     pub fn left(
         &self,
         history: &[Message],
+        meanwhile: &[Message],
         compactions: &[CompactionRecord],
         shown: Option<(Finishing, AnsweredBy)>,
         secrets: &Secrets,
     ) -> Option<TurnRecord> {
-        let added = self.added(history, compactions)?;
+        let added = self.added(history, meanwhile, compactions)?;
         // The messages of two tries at a question read back as one answer,
         // so what each of them showed is kept in its own note.
         let read_back: &[Message] = match self.again {
@@ -270,10 +308,11 @@ impl Before {
             // The store has the question of another try, unless the turn
             // before it could not be saved.
             asked: match &self.again {
-                Some(question) => vec![secrets.clean(question)],
+                Some(again) => vec![secrets.clean(&again.question)],
                 None => added.asked,
             },
             again: self.again.is_some(),
+            earlier: self.again.as_ref().map_or(0, |again| again.earlier),
             compactions: added.compactions,
             answered: added.answered,
             note,
@@ -355,14 +394,14 @@ async fn report(
     compactions: Vec<CompactionRecord>,
     shown: Option<(Finishing, AnsweredBy)>,
 ) {
-    // A turn that was stopped is still being put away by the conversation.
-    // This is behind that in its line, so the history read next says what
-    // the turn left.
-    if let Err(error) = conversation.sync().await {
-        tracing::warn!(%error, "the history was read before the turn had settled");
-    }
     let secrets = Keys::known(keys).await;
-    let left = before.left(&conversation.history(), &compactions, shown, &secrets);
+    let left = before.left(
+        &conversation.history(),
+        &conversation.added_while_it_worked(),
+        &compactions,
+        shown,
+        &secrets,
+    );
     if let Some(record) = left {
         saving
             .chat
@@ -487,12 +526,12 @@ async fn tell_news(
 /// The question at the end of `history` that says `words` and has no answer
 /// yet, as it was sent. Another try sends the same, with the pictures as
 /// they were then: only so does the engine know it for the same question.
-fn standing(history: &[Message], words: &str) -> Option<Content> {
+fn standing(history: &[Message], meanwhile: &[Message], words: &str) -> Option<Content> {
     let last = history
         .iter()
         .rfind(|message| message.role == MessageRole::User && message.text() == words)?;
     Saved::all_of(history)
-        .awaits_answer(history, &[], last)
+        .awaits_answer(history, meanwhile, last)
         .then(|| last.content.clone())
 }
 
@@ -500,7 +539,11 @@ fn standing(history: &[Message], words: &str) -> Option<Content> {
 async fn prepared(asked: &Asked, conversation: &Conversation, session: &ActorHandle) -> Content {
     let words = asked.question.as_str();
     if asked.again
-        && let Some(standing) = standing(&conversation.history(), words)
+        && let Some(standing) = standing(
+            &conversation.history(),
+            &conversation.added_while_it_worked(),
+            words,
+        )
     {
         return standing;
     }
@@ -584,9 +627,17 @@ pub async fn run(
         }
     });
     let relay = start_relay(&mut runtime, &session, &answer).await;
-    let before = Before::found(&conversation.history(), question.clone(), again);
+    let before = Before::found(
+        &conversation.history(),
+        &conversation.added_while_it_worked(),
+        question.clone(),
+        again,
+    );
     let options = TurnOptions::new()
         .stream_to(&relay)
+        // What the person sends while the model works goes in at its next
+        // step. The session has the messages.
+        .add_from(&session)
         .context_sources(sources);
     let options = if again { options.again() } else { options };
     let recorded = match &recording {
@@ -612,6 +663,16 @@ pub async fn run(
     // the session before the outcome does.
     if let Err(error) = relay.stop().await {
         tracing::warn!(%error, %answer, "the token relay did not stop cleanly");
+    }
+    // A turn that was stopped is still being put away by the conversation.
+    // This is behind that in its line, so what is read of the conversation
+    // from here on is what the turn left.
+    if let Err(error) = conversation.sync().await {
+        tracing::warn!(%error, "the conversation was read before the turn had settled");
+    }
+    let messages = conversation.ids_added_while_it_worked();
+    if !messages.is_empty() {
+        session.send(TookIn { messages }).await;
     }
     let context = match recorded {
         Some(recorded) => recorded.figures(conversation.keeps_tool_rounds()).await,
@@ -817,13 +878,13 @@ mod tests {
 
     /// What a turn left that found `before` and ended with `history`.
     fn left(before: &Before, history: &[Message]) -> Option<TurnRecord> {
-        before.left(history, &[], None, &Secrets::default())
+        before.left(history, &[], &[], None, &Secrets::default())
     }
 
     #[test]
     fn a_turn_leaves_its_question_and_what_came_back() {
         let mut history = vec![Message::user("one"), Message::assistant("1")];
-        let before = Before::found(&history, "two", false);
+        let before = Before::found(&history, &[], "two", false);
         // Stopped before the engine took it.
         assert_eq!(left(&before, &history), None);
 
@@ -848,21 +909,25 @@ mod tests {
     #[test]
     fn another_try_sends_the_question_that_stands_with_its_pictures() {
         let mut history = vec![Message::user("one"), Message::assistant("1")];
-        assert_eq!(standing(&history, "one"), None);
+        assert_eq!(standing(&history, &[], "one"), None);
         history.push(Message::user(picture()));
-        assert_eq!(standing(&history, "What is this?"), Some(picture()));
-        assert_eq!(standing(&history, "one"), None);
+        assert_eq!(standing(&history, &[], "What is this?"), Some(picture()));
+        assert_eq!(standing(&history, &[], "one"), None);
 
         // It is the same question to the engine only with them.
-        assert!(Before::found(&history, picture(), true).again.is_some());
-        let without = Before::found(&history, "What is this?", true);
+        assert!(
+            Before::found(&history, &[], picture(), true)
+                .again
+                .is_some()
+        );
+        let without = Before::found(&history, &[], "What is this?", true);
         assert!(without.again.is_none());
 
         // What the try before read with its tools does not answer it.
         history.extend(read_a_file());
-        assert_eq!(standing(&history, "What is this?"), Some(picture()));
+        assert_eq!(standing(&history, &[], "What is this?"), Some(picture()));
         history.push(Message::assistant("A cat."));
-        assert_eq!(standing(&history, "What is this?"), None);
+        assert_eq!(standing(&history, &[], "What is this?"), None);
     }
 
     fn read_a_file() -> [Message; 2] {
@@ -881,7 +946,7 @@ mod tests {
     fn another_try_leaves_its_question_and_only_what_came_back_this_time() {
         let mut history = vec![Message::user("read it")];
         history.extend(read_a_file());
-        let before = Before::found(&history, "read it", true);
+        let before = Before::found(&history, &[], "read it", true);
 
         // It failed before anything came back. That is news all the same.
         let failed = left(&before, &history).expect("the try left something");
@@ -896,9 +961,31 @@ mod tests {
     }
 
     #[test]
+    fn what_was_said_during_the_first_try_is_no_answer_to_the_question() {
+        let mut history = vec![Message::user("read it"), Message::user("all of it")];
+        let first = [Message::user("all of it")];
+        let before = Before::found(&history, &first, "read it", true);
+        assert_eq!(
+            standing(&history, &first, "read it"),
+            Some(Content::from("read it"))
+        );
+
+        let later = Message::user("and the end");
+        history.extend([later.clone(), Message::assistant("It says hello.")]);
+        let meanwhile = [first[0].clone(), later];
+        let left = before
+            .left(&history, &meanwhile, &[], None, &Secrets::default())
+            .expect("the try left something");
+        assert!(left.again);
+        assert_eq!(left.earlier, 1);
+        assert_eq!(texts(&left.asked), ["read it"]);
+        assert_eq!(texts(&left.answered), ["and the end", "It says hello."]);
+    }
+
+    #[test]
     fn a_question_that_has_its_answer_is_asked_like_any_other() {
         let mut history = vec![Message::user("one"), Message::assistant("1")];
-        let before = Before::found(&history, "one", true);
+        let before = Before::found(&history, &[], "one", true);
         history.extend([Message::user("one"), Message::assistant("1 again")]);
 
         let asked = left(&before, &history).expect("the turn left something");
@@ -918,14 +1005,14 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let before = Before::found(&history, said.as_str(), again);
+            let before = Before::found(&history, &[], said.as_str(), again);
             if !again {
                 history.push(Message::user(&said));
             }
             history.push(Message::assistant(&said));
 
             let record = before
-                .left(&history, &[], None, &secrets)
+                .left(&history, &[], &[], None, &secrets)
                 .expect("the turn left something");
             assert_eq!(record.again, again);
             assert_eq!(texts(&record.asked), ["is [redacted] good?"]);
