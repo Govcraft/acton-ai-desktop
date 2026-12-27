@@ -29,6 +29,7 @@ mod named;
 mod own_command;
 mod picker;
 mod pictures;
+mod plan;
 mod proposal;
 mod queued;
 mod reason;

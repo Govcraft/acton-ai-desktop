@@ -25,6 +25,7 @@ use super::format;
 use super::mentions;
 use super::own_command;
 use super::pictures;
+use super::plan;
 use super::proposal;
 use super::remembered;
 use super::sent;
@@ -109,6 +110,10 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(settled.and_then(|row| receipt(row, palette)))
                 .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
                 .children(of_the_records(turn, tooling, palette))
+                .children(
+                    turn.may_be_a_plan
+                        .then(|| plan::offer(turn.number, tooling, palette)),
+                )
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
@@ -490,7 +495,7 @@ fn meanwhile(said: &Said, palette: Palette) -> Div {
 
 /// Formatted text that can be selected and copied. It shows no pictures:
 /// an answer brings its own.
-fn text(
+pub(super) fn text(
     id: impl Into<SharedString>,
     text: impl Into<SharedString>,
     streaming: bool,

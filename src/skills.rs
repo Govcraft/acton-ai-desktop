@@ -20,6 +20,8 @@ use acton_ai::prelude::ActonAI;
 use acton_ai::skills::{ProjectSkill, SkillFolders, SkillRegistry};
 use tokio::sync::{mpsc, watch};
 
+use crate::plan_first;
+
 /// The person's own skills, in their home folder.
 const OWN: [&str; 2] = [".agents", "skills"];
 
@@ -64,11 +66,12 @@ pub fn wanted(answers: Option<PathBuf>, home: Option<&Path>) -> Option<Places> {
 }
 
 /// Whether the app has a command of its own by this name, which a skill of
-/// the same name would have to stand behind. It has none: what is a command
-/// in a terminal is a button here.
+/// the same name would have to stand behind. Only what is said about a plan
+/// is typed. Everything else that is a command in a terminal is a button
+/// here.
 #[must_use]
-pub const fn is_command(_name: &str) -> bool {
-    false
+pub fn is_command(name: &str) -> bool {
+    matches!(name, plan_first::PLAN | plan_first::GO)
 }
 
 /// The skills as a front end reads them.

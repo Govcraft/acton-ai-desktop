@@ -35,14 +35,16 @@ use serde_json::Value;
 
 use super::back::Returns;
 use super::came::{self, Seen};
-use super::format;
+use super::format::{self, EachTime};
 use super::pictures::Albums;
-use super::reason::{self, Reasons};
+use super::plan;
+use super::reason::{self, About, Reasons};
 use super::remedy::Fix;
 use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, Said, ToolCall};
+use crate::plan_first::{self, Guard};
 use crate::servers::{self, Server};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -96,6 +98,8 @@ pub struct Tooling {
     /// The MCP servers whose tools the model has. Neither the folder nor
     /// the sandbox holds a call to one of those.
     pub servers: Arc<[Server]>,
+    /// What the chat is held to beside its approvals.
+    pub guard: Guard,
     /// What the person is writing to go with a no.
     pub reasons: Rc<Reasons>,
     /// Whether there is anything to show of what the last turn sent.
@@ -165,6 +169,9 @@ fn marked(tool: &ToolCall) -> Standing {
     }
 }
 
+/// The longest a call's line says how a plan begins.
+const HEADLINE_MAX: usize = 200;
+
 /// The longest a call's line says what came of it.
 const SUMMARY_MAX: usize = 72;
 
@@ -199,6 +206,13 @@ pub fn note(tool: &ToolCall) -> String {
             success,
             summary,
             output,
+        } if plan_first::shows_a_plan(&tool.name) && *success => {
+            return allowed.map_or("shown", |_| "you agreed").to_owned();
+        }
+        Progress::Finished {
+            success,
+            summary,
+            output,
         } => settings_note(tool, output.as_deref()).map_or_else(
             || {
                 let ended = outcome(&tool.arguments, *success, summary, output.as_deref());
@@ -218,10 +232,22 @@ fn settings_note(tool: &ToolCall, output: Option<&Value>) -> Option<&'static str
     asked.then_some(if changed { "changed" } else { "not changed" })
 }
 
+/// A call, as a screen reader names it.
+fn spoken(tool: &str) -> String {
+    if plan_first::shows_a_plan(tool) {
+        "the plan".to_owned()
+    } else {
+        format!("the {} call", shown::name(tool))
+    }
+}
+
 /// What a call was asked to do, for its line. A proposal to change a
-/// setting names the setting and the value.
+/// setting names the setting and the value, and a plan says how it begins.
 #[must_use]
 pub fn headline(tool: &ToolCall) -> String {
+    if let Some(plan) = plan_first::plan_in(&tool.name, &tool.arguments) {
+        return shown::one_line(plan_first::first_line(plan), HEADLINE_MAX);
+    }
     let proposed = (&*tool.name == SETTINGS_TOOL)
         .then(|| tool.arguments.get("propose"))
         .flatten()
@@ -555,7 +581,11 @@ fn details(
             Extent::Short
         }
     };
-    let (given, seen) = given(key, tool, extent(key), palette);
+    let plan = plan::shown_by(tool);
+    let (given, seen) = plan.map_or_else(
+        || given(key, tool, extent(key), palette),
+        |plan| (vec![plan::text(key, plan, palette)], Seen::All),
+    );
     // What came back of a no with words is those words once more.
     let said = match &tool.consent {
         Consent::Declined { words: Some(words) } => Some(
@@ -567,6 +597,8 @@ fn details(
         _ => None,
     };
     let returned = match &tool.progress {
+        // What comes back of a plan is a word to the model.
+        Progress::Finished { success: true, .. } if plan.is_some() => None,
         Progress::Finished {
             summary, output, ..
         } if said.is_none() => {
@@ -705,13 +737,14 @@ fn answers(
     if let Some(written) = tooling.reasons.get(approval) {
         return card.child(reason::field(
             approval,
-            &name,
+            &About::Call(name.to_string()),
             written,
             &tooling.window,
             palette,
         ));
     }
     let say = (tooling.window.clone(), approval.clone());
+    let about = About::Call(name.to_string());
     card.child(
         h_flex()
             .flex_wrap()
@@ -735,7 +768,7 @@ fn answers(
                     .on_click(move |_, view, cx| {
                         let (window, approval) = &say;
                         let _ = window.update(cx, |this, cx| {
-                            this.write_no(approval.clone(), turn, view, cx);
+                            this.write_no(approval.clone(), &about, turn, view, cx);
                         });
                     }),
             ),
@@ -744,7 +777,11 @@ fn answers(
         div()
             .typeset(Type::SMALL)
             .text_color(palette.mute)
-            .child(format::answers_note(readable, each_time, turn.is_none())),
+            .child(format::answers_note(
+                readable,
+                each_time.then(|| EachTime::under(tooling.guard)),
+                turn.is_none(),
+            )),
     )
 }
 
@@ -796,7 +833,11 @@ pub fn call(
             div()
                 .flex_none()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(shown::name(&tool.name)),
+                .child(if plan_first::shows_a_plan(&tool.name) {
+                    "plan".into()
+                } else {
+                    shown::name(&tool.name)
+                }),
         )
         .children(tool.agent.as_deref().map(|agent| {
             div()
@@ -840,7 +881,7 @@ pub fn call(
             .child(
                 Button::new(SharedString::from(format!("{key}-toggle")))
                     .label(pressed)
-                    .accessibility_label(format!("{verb} the {} call", shown::name(&tool.name)))
+                    .accessibility_label(format!("{verb} {}", spoken(&tool.name)))
                     .ghost()
                     .xsmall()
                     .on_click(move |_, _, cx| {
@@ -857,27 +898,30 @@ pub fn call(
             })
     };
 
-    let body =
-        opened.then(|| {
-            let border = if asking.is_some() {
-                palette.warn
-            } else {
-                palette.line
-            };
-            let (details, seen) = details(&key, tool, turn, tooling, palette);
-            v_flex()
-                .ml(size::INDENT)
-                .mt(space::S3)
-                .p(space::S4)
-                .gap(space::S4)
-                .rounded(size::RADIUS)
-                .border_1()
-                .border_color(border)
-                .child(details)
-                .children(asking.map(|question| {
+    let body = opened.then(|| {
+        let border = if asking.is_some() {
+            palette.warn
+        } else {
+            palette.line
+        };
+        let (details, seen) = details(&key, tool, turn, tooling, palette);
+        v_flex()
+            .ml(size::INDENT)
+            .mt(space::S3)
+            .p(space::S4)
+            .gap(space::S4)
+            .rounded(size::RADIUS)
+            .border_1()
+            .border_color(border)
+            .child(details)
+            .children(asking.map(|question| {
+                if plan::shown_by(tool).is_some() {
+                    plan::answers(question.approval, question.open, turn, tooling, palette)
+                } else {
                     answers(question, tool, turn, seen.readable(), tooling, palette)
-                }))
-        });
+                }
+            }))
+    });
 
     // Said without opening the call: the search did not happen, and only
     // the person can change that.
@@ -908,6 +952,27 @@ mod tests {
 
     use super::*;
     use crate::mention::Attached;
+
+    #[test]
+    fn a_plan_is_named_by_how_it_begins_and_by_what_the_person_said() {
+        let finished = Progress::Finished {
+            success: true,
+            summary: Arc::from("Carry it out."),
+            output: None,
+        };
+        let plan = |consent, progress| ToolCall {
+            name: Arc::from("present_plan"),
+            arguments: Arc::new(json!({ "plan": "# Tidy up\n\n1. Write the list." })),
+            ..tool(0, consent, progress)
+        };
+        let agreed = plan(Consent::Allowed, finished.clone());
+        assert_eq!(headline(&agreed), "Tidy up");
+        assert_eq!(note(&agreed), "you agreed");
+        // The engine asks nobody where no plan was wanted.
+        assert_eq!(note(&plan(Consent::NotAsked, finished)), "shown");
+        assert_eq!(spoken("present_plan"), "the plan");
+        assert_eq!(spoken("bash"), "the bash call");
+    }
 
     fn tool(at: usize, consent: Consent, progress: Progress) -> ToolCall {
         ToolCall {

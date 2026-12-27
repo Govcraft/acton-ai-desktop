@@ -30,6 +30,7 @@ use crate::memory::{Beside, Checked};
 use crate::mention::{Attached, Unseen};
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
+use crate::plan_first::Guard;
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
 use crate::typed::Elsewhere;
@@ -497,6 +498,14 @@ pub struct ChatView {
     /// What leaving the chat now would cut short or leave undone. `None`
     /// when it is nothing.
     pub leaving: Option<Leaving>,
+    /// What the chat is held to beside its approvals: a plan first, or a
+    /// question before each change.
+    pub guard: Guard,
+    /// Whether the last answer was to be a plan, and the model wrote it
+    /// there and did not ask with it. Nobody can tell whether it is one.
+    pub plan_in_answer: bool,
+    /// How often the chat could not be held to what the person asked for.
+    pub not_held: usize,
     /// The tools the person answered "always" for.
     pub always: Arc<BTreeSet<Arc<str>>>,
     /// What the person typed in the other chats they look for a message in.
@@ -522,6 +531,13 @@ impl ChatView {
             return None;
         }
         retry_of(&self.settled, self.told).map(|(retry, _)| retry)
+    }
+
+    /// Whether the person can have the model begin with the plan in its last
+    /// answer.
+    #[must_use]
+    pub fn can_go_ahead(&self) -> bool {
+        self.plan_in_answer && self.retry().is_some()
     }
 
     /// Whether files or the chat are on their way back. Nothing else runs

@@ -55,6 +55,9 @@ impl fmt::Display for ApprovalId {
 pub enum Answer {
     /// Run this call.
     Yes,
+    /// Begin with the plan this call shows, and ask before each change of
+    /// it. For any other call it is a yes.
+    YesAskingEach,
     /// Run this call, and stop asking about this tool until the app closes.
     /// For a tool the person is asked about every time, it runs this call
     /// and no more.
@@ -105,8 +108,8 @@ pub enum Consent {
         /// appeared is not answered by a click that was aimed at whatever
         /// was there before it.
         open: bool,
-        /// Whether the person is asked about every call of this tool, so
-        /// that "always" is not one of the answers.
+        /// Whether the person is asked about every call of this tool now,
+        /// so that "always" is not one of the answers.
         each_time: bool,
     },
     /// The person said yes to this call.

@@ -47,6 +47,7 @@ use crate::memory::{Beside, Checked, InQuestion, lifted_fact};
 use crate::mention::{Attached, Unseen};
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
+use crate::plan_first;
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
 use crate::typed::Elsewhere;
@@ -96,6 +97,8 @@ pub struct Known {
     pub opening: usize,
     /// See [`ChatView::again`].
     pub again: Again,
+    /// See [`ChatView::not_held`].
+    pub not_held: usize,
     /// See [`ChatView::always`].
     pub always: Arc<BTreeSet<Arc<str>>>,
     /// The questions that were answered for the person, by an "always" they
@@ -302,6 +305,9 @@ impl Drawing {
             again: known.again.clone(),
             told: was_told(&view.rows),
             leaving: view.leaving(),
+            guard: view.guard,
+            plan_in_answer: view.plan_in_answer(),
+            not_held: known.not_held,
             always: Arc::clone(&known.always),
             typed_elsewhere: known.typed_elsewhere.clone(),
             check: known.check.clone(),
@@ -546,6 +552,8 @@ impl Drawing {
     ) -> impl Iterator<Item = (&'a AskedCall, ToolCall)> {
         view.asked_calls.iter().filter_map(move |asked| {
             let open = self.open_as(asked.ticket)?;
+            let each_time = each_time.iter().any(|tool| **tool == *asked.tool)
+                || plan_first::asks_each_time(view.guard, &asked.tool);
             Some((asked, in_question(asked, open, each_time, now)))
         })
     }
@@ -647,7 +655,7 @@ fn place_of(asked: &AskedCall, turn: &RunningTurn) -> Option<usize> {
 
 /// The call a question is about, as the question shows it: what will run,
 /// name and arguments both.
-fn in_question(asked: &AskedCall, open: &Open, each_time: &[Arc<str>], now: EventTime) -> ToolCall {
+fn in_question(asked: &AskedCall, open: &Open, each_time: bool, now: EventTime) -> ToolCall {
     ToolCall {
         call: Arc::from(asked.call.as_str()),
         name: Arc::from(asked.tool.as_str()),
@@ -657,7 +665,7 @@ fn in_question(asked: &AskedCall, open: &Open, each_time: &[Arc<str>], now: Even
             approval: open.approval.clone(),
             waited: elapsed(open.since, now),
             open: has_been_read(open.since, now),
-            each_time: each_time.iter().any(|tool| **tool == *asked.tool),
+            each_time,
         },
         progress: Progress::Running,
         shortened: Shortened::default(),

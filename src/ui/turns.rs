@@ -48,6 +48,9 @@ pub struct Turn {
     /// How the question can be put to the model again. Only the last turn
     /// offers that, and only when nothing runs.
     pub retry: Option<Retry>,
+    /// Whether the answer may be the plan the person asked for, and they
+    /// can have the model begin with it. Only the last turn's can.
+    pub may_be_a_plan: bool,
 }
 
 impl Turn {
@@ -58,6 +61,7 @@ impl Turn {
             earlier: Vec::new(),
             answer: Answer::Missing,
             retry: None,
+            may_be_a_plan: false,
         }
     }
 
@@ -68,6 +72,7 @@ impl Turn {
             earlier: Vec::new(),
             answer,
             retry: None,
+            may_be_a_plan: false,
         }
     }
 
@@ -268,7 +273,7 @@ impl Turn {
             calls,
             proposal,
             earlier: self.earlier.len(),
-            offers: self.retry.is_some(),
+            offers: (self.retry.is_some(), self.may_be_a_plan),
             checked: self.checked().is_some(),
             skills_changed: self.skills_changed().is_some(),
             without: self.without().len(),
@@ -297,7 +302,7 @@ struct Shape<'a> {
     calls: Vec<u8>,
     proposal: Option<&'a ProposalId>,
     earlier: usize,
-    offers: bool,
+    offers: (bool, bool),
     checked: bool,
     skills_changed: bool,
     without: usize,
@@ -445,6 +450,7 @@ pub fn turns(view: &ChatView) -> Vec<Turn> {
     }
     if let Some(last) = turns.last_mut() {
         last.retry = view.retry();
+        last.may_be_a_plan = view.can_go_ahead();
     }
     turns
 }
@@ -457,6 +463,7 @@ mod tests {
     use super::*;
     use crate::chat::EntryId;
     use crate::own_command::{Line, Output};
+    use crate::plan_first::Guard;
 
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
@@ -479,6 +486,9 @@ mod tests {
             told: false,
             leaving: None,
             saved: false,
+            guard: Guard::Nothing,
+            plan_in_answer: false,
+            not_held: 0,
             always: Arc::default(),
             typed_elsewhere: None,
             check: None,
@@ -545,6 +555,27 @@ mod tests {
             busy[2].status().as_deref(),
             Some("Running your command · 0:03 · Esc stops")
         );
+    }
+
+    #[test]
+    fn only_the_last_answer_may_be_a_plan_and_only_while_nothing_runs() {
+        let rows = [
+            (Role::User, "one"),
+            (Role::Assistant, "first"),
+            (Role::User, "two"),
+            (Role::Assistant, "a plan"),
+        ];
+        let mut said = view(&rows, None);
+        let before = turns(&said);
+        said.plan_in_answer = true;
+        let after = turns(&said);
+        let offered: Vec<bool> = after.iter().map(|turn| turn.may_be_a_plan).collect();
+        assert_eq!(offered, [false, true]);
+        // The buttons make the turn taller, so it is measured again.
+        assert!(before[1].shape() != after[1].shape());
+
+        said.running = Some(running("ls", &[], None));
+        assert!(turns(&said).iter().all(|turn| !turn.may_be_a_plan));
     }
 
     #[test]

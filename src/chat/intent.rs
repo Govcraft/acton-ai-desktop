@@ -15,6 +15,7 @@ use super::state::ChatView;
 use super::state::EntryId;
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
+use crate::plan_first::Guard;
 
 /// Something the person did in the window.
 #[acton_message]
@@ -80,6 +81,19 @@ pub enum Intent {
     Reason {
         /// How much. `None` leaves it to the model.
         effort: Effort,
+    },
+    /// Hold the chat to this from the next call on: a plan first, a question
+    /// before each change, or neither. What was sent before it goes first.
+    Guard {
+        /// What to hold it to.
+        guard: Guard,
+    },
+    /// Let the model begin with the plan that the last answer has in it.
+    /// Does nothing where that answer was not to be a plan, or something
+    /// was sent since.
+    GoAhead {
+        /// Whether to ask before each change of it.
+        asks: bool,
     },
     /// Answer the model's proposal to change one of its settings.
     Judge {

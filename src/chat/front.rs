@@ -34,7 +34,9 @@ use acton_ai::input::{KeepTyped, ReadTyped, TypedRead};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
 use acton_ai::record::ContextAt;
-use acton_ai::session::asked::{AnswerCall, AnswerSetting, AskedCall, SettingAnswer};
+use acton_ai::session::asked::{
+    AnswerCall, AnswerSetting, AskedCall, ChatGuarded, GuardChat, SettingAnswer,
+};
 use acton_ai::session::back::{GoBack, GoneBack, NotBack, Places, WhereTo};
 use acton_ai::session::chat::{
     Hold, Pause, Resume, SendNext, Stop, Submit, Submitted, TakeBack, TryAgain,
@@ -68,6 +70,7 @@ use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
 use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
+use crate::plan_first::{self, Guard};
 use crate::records::{MadeWith, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills;
@@ -318,6 +321,9 @@ pub struct Front {
     /// The questions that were answered with the "always" from another
     /// engine, by the session's names for them.
     settled: BTreeSet<u64>,
+    /// The questions no earlier "always" answers, because they came up
+    /// while the person was to be asked about each change.
+    theirs: BTreeSet<u64>,
     /// The last time a model was asked for a check.
     asking: Option<Asking>,
     /// Says to this incarnation's tasks that it is stopping.
@@ -372,6 +378,7 @@ pub fn configure(
         came: before.came,
         opening: open.nth,
         again,
+        not_held: before.not_held,
         always: before.always,
         returned: before.returned,
         not_taken: before.not_taken,
@@ -515,6 +522,13 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             let more = send_on(actor);
             publish(actor);
             Reply::pending(more.go())
+        })
+        .mutate_on_sync::<ChatGuarded>(|actor, ctx| {
+            if !ctx.message().held {
+                tracing::warn!("the chat is not held to a plan first");
+                actor.model.known.not_held += 1;
+                publish(actor);
+            }
         })
         .mutate_on_sync::<Tick>(|actor, _| publish(actor))
         .mutate_on_sync::<CommandStarted>(|actor, ctx| {
@@ -994,6 +1008,7 @@ fn turn_over(actor: &mut Running) {
         model.printing = None;
         model.uncounted = None;
         model.settled = BTreeSet::new();
+        model.theirs = BTreeSet::new();
         model.closed = false;
         model.outbox.begin_anew();
         read_the_records(actor, None);
@@ -1106,6 +1121,13 @@ impl Bundle {
                 Parcel::TryAgain => to.send(TryAgain).await,
                 Parcel::Stop(row) => to.send(Stop { row }).await,
                 Parcel::Answer(answer) => to.send(answer).await,
+                Parcel::AnswerAndAsk(answer) => {
+                    // First what the chat is held to, so that no call of the
+                    // plan runs in between.
+                    to.send(GuardChat(Guard::EachChange)).await;
+                    to.send(answer).await;
+                }
+                Parcel::Guard(guard) => to.send(GuardChat(guard)).await,
                 Parcel::Judge(answer) => to.send(answer).await,
             }
         }
@@ -1129,7 +1151,11 @@ fn bundle(actor: &mut Running, parcels: Vec<Parcel>) -> Bundle {
 fn did(actor: &mut Running, intent: &Intent) -> Bundle {
     let goes_on = matches!(
         intent,
-        Intent::Submit { .. } | Intent::SubmitWith { .. } | Intent::SendNext | Intent::Retry
+        Intent::Submit { .. }
+            | Intent::SubmitWith { .. }
+            | Intent::SendNext
+            | Intent::Retry
+            | Intent::GoAhead { .. }
     );
     if goes_on && !goes(actor) {
         put_away(actor);
@@ -1172,6 +1198,11 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
         Intent::Reason { effort } => {
             let errand = Errand::Choose(ConversationChoice::Effort(*effort));
             actor.model.outbox.post_errand(errand);
+            None
+        }
+        Intent::Guard { guard } => post(actor, Parcel::Guard(*guard)),
+        Intent::GoAhead { asks } => {
+            go_ahead(actor, *asks);
             None
         }
         Intent::Stop => what_runs(&actor.model.view).map(Parcel::Stop),
@@ -1539,6 +1570,23 @@ fn what_runs(view: &View) -> Option<EntryId> {
     turn.or_else(|| view.command.as_ref().map(|command| command.row.clone()))
 }
 
+/// The person agrees to the plan in the last answer: nothing is held back
+/// for it any more, or each change is asked about, and the model hears it as
+/// their next message.
+///
+/// The engine's newest view decides, not the one that is drawn. A second
+/// press comes too late there, and does nothing.
+fn go_ahead(actor: &mut Running, asks: bool) {
+    let all_there = actor.model.outbox.is_empty() && actor.model.unanswered.is_empty();
+    let there = session_of(actor).is_some_and(|session| session.view().plan_in_answer());
+    if !(all_there && there) || goes(actor) {
+        return;
+    }
+    let guard = plan_first::after_a_yes(asks);
+    actor.model.outbox.post(Parcel::Guard(guard));
+    say(actor, Question::new(plan_first::AGREED));
+}
+
 /// The person answered a question about a call. `None` when it is not open
 /// any more, or was there too short a time to be read.
 ///
@@ -1556,13 +1604,18 @@ fn answered(actor: &mut Running, approval: &ApprovalId, answer: &Answer) -> Opti
                 .as_str(),
         )
     };
+    // The window offers no "always" for a question that is put every time.
+    // One that arrives anyway is a yes to this call alone.
+    let once = actor.model.known.each_time.contains(&tool)
+        || plan_first::asks_each_time(actor.model.view.guard, &tool)
+        || plan_first::shows_a_plan(&tool);
     let said = match answer {
-        Answer::Yes => AnswerCall::new(ticket, desk::Answer::Yes),
-        // The window offers no "always" for a question that is put every
-        // time. One that arrives anyway is a yes to this call alone.
-        Answer::Always if actor.model.known.each_time.contains(&tool) => {
-            AnswerCall::new(ticket, desk::Answer::Yes)
+        Answer::YesAskingEach if plan_first::shows_a_plan(&tool) => {
+            let yes = AnswerCall::new(ticket, desk::Answer::Yes);
+            return Some(Parcel::AnswerAndAsk(yes));
         }
+        Answer::Yes | Answer::YesAskingEach => AnswerCall::new(ticket, desk::Answer::Yes),
+        Answer::Always if once => AnswerCall::new(ticket, desk::Answer::Yes),
         Answer::Always => {
             Arc::make_mut(&mut actor.model.known.always).insert(tool);
             AnswerCall::new(ticket, desk::Answer::Always)
@@ -1631,17 +1684,20 @@ fn take_in(actor: &mut Running) -> Bundle {
     hand_over_output(&mut actor.model);
     keep_time(actor);
     let known = &actor.model.known;
-    let told = told_before(
-        &actor.model.view.asked_calls,
-        &known.always,
-        &known.each_time,
+    let asked = &actor.model.view.asked_calls;
+    let theirs = plan_first::left_to_the_person(
+        actor.model.view.guard,
+        asked.iter().map(|asked| (asked.ticket, &*asked.tool)),
+        &actor.model.theirs,
     );
+    let told = told_before(asked, &known.always, &known.each_time, &theirs);
     let news: Vec<_> = told
         .iter()
         .filter(|ticket| !actor.model.settled.contains(ticket))
         .map(|ticket| Parcel::Answer(AnswerCall::new(*ticket, desk::Answer::Always)))
         .collect();
     actor.model.settled = told;
+    actor.model.theirs = theirs;
     let mut on_its_way = send_on(actor);
     on_its_way.parcels.splice(0..0, news);
     publish(actor);
@@ -1672,14 +1728,17 @@ fn last_saved(view: &View) -> Option<&EntryId> {
 
 /// The questions the person has answered already, with an "always" that the
 /// desk does not know of: they gave it in the engine before this one. One
-/// from before the tool was asked about every time does not count.
+/// from before the tool was asked about every time does not count, and none
+/// answers a question that is `theirs`.
 fn told_before(
     asked: &[AskedCall],
     always: &BTreeSet<Arc<str>>,
     each_time: &[Arc<str>],
+    theirs: &BTreeSet<u64>,
 ) -> BTreeSet<u64> {
     asked
         .iter()
+        .filter(|asked| !theirs.contains(&asked.ticket))
         .filter(|asked| always.contains(asked.tool.as_str()))
         .filter(|asked| each_time.iter().all(|tool| **tool != *asked.tool))
         .map(|asked| asked.ticket)

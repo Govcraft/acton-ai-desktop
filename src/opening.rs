@@ -31,6 +31,7 @@ use acton_ai::session::chat::{CLOSE_LIMIT, SessionClosed};
 use acton_ai::session::row;
 use acton_ai::session::sessions::{OpenSession, Session};
 use acton_ai::shell::ShellOptions;
+use acton_ai::tools::present_plan::PresentPlan;
 use acton_ai::types::ConversationId;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
@@ -39,6 +40,7 @@ use runtime::sync::{CancellationToken, watch};
 use crate::chat::Queue;
 use crate::library::{NotOpened, OpenChat, Taken};
 use crate::memory::Remembering;
+use crate::plan_first::Guard;
 use crate::records::{self, Recording};
 use crate::typed::Typing;
 
@@ -135,6 +137,8 @@ pub(crate) struct Before {
     pub(crate) rows: Arc<[row::Row]>,
     pub(crate) queue: Queue,
     pub(crate) settings: ConversationSettings,
+    /// What the chat was held to where it was open last.
+    pub(crate) guard: Guard,
     /// The conversation the store had for the chat when it was last taken.
     pub(crate) saved_as: Option<ConversationId>,
 }
@@ -185,7 +189,25 @@ impl Opener {
                 .context("the model could not be given its memory")?,
             None => conversation,
         };
+        // It stays with the model whether a plan is wanted or not: a list of
+        // tools that changes costs the provider's cache of the chat.
+        let conversation = if self.tools {
+            PresentPlan::install(conversation)
+                .context("the model could not be given a way to show its plan")?
+        } else {
+            conversation
+        };
         let conversation = conversation.build().await;
+        // The session asks the desk about this as it opens. Within an engine
+        // the desk knows it already.
+        if let Some(desk) = self
+            .ai
+            .approvals()
+            .filter(|_| before.guard != Guard::Nothing)
+            && !desk.guard(conversation.id(), before.guard).await
+        {
+            anyhow::bail!("the chat could not be held to a plan first any more");
+        }
         let recording = match (&self.records, &self.chat, &saved_as) {
             (Some(records), Some(chat), Some(id)) => {
                 let keeps_tool_work = conversation.keeps_tool_rounds();

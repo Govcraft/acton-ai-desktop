@@ -28,6 +28,7 @@ use acton_ai::session::chat::Submit;
 use acton_ai::session::row::Question;
 
 use super::state::EntryId;
+use crate::plan_first::Guard;
 
 /// One message to the session that needs nothing more.
 #[derive(Clone, Debug)]
@@ -41,6 +42,9 @@ pub(super) enum Parcel {
     TryAgain,
     Stop(EntryId),
     Answer(AnswerCall),
+    /// A yes to a plan, with a question before each change of it.
+    AnswerAndAsk(AnswerCall),
+    Guard(Guard),
     Judge(AnswerSetting),
 }
 
