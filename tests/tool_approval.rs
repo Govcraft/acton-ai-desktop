@@ -561,19 +561,21 @@ async fn every_command_is_asked_about_where_a_sign_in_is_kept_inside_the_folder(
 async fn a_sign_in_that_would_be_inside_the_folder_counts_before_it_is_made() -> anyhow::Result<()>
 {
     let folder = tempfile::tempdir()?;
-    // Nobody has signed in: the folder is not there, and the engine finds
-    // nothing to say when it starts.
+    // Nobody has signed in: the folder is not there. The engine says where
+    // it would be, because an "always" given now would outlive that.
     let kept = folder.path().canonicalize()?.join("sign-in");
     let (engine, mut bridge) = launch_knowing(folder.path(), kept).await?;
 
     let held = safeguards(&engine);
     assert!(held.shell_each_time);
-    // Nothing about the sign-in that is not there yet.
+    let Some((to_come, rest)) = held.notices.split_last() else {
+        panic!("the engine said nothing");
+    };
     assert!(
-        as_the_sandbox_being_off_calls_for(&held.notices),
-        "{:?}",
-        held.notices
+        to_come.starts_with("A sign-in would be kept in"),
+        "{to_come}"
     );
+    assert!(as_the_sandbox_being_off_calls_for(rest), "{rest:?}");
     ask(&bridge, "run touch ran.txt");
     let asked = questions(&mut bridge.feed, 1).await;
     assert_eq!(asked_each_time(&bridge.feed.latest()), [true]);
@@ -626,6 +628,80 @@ async fn a_folder_inside_a_sign_in_gets_no_tools() -> anyhow::Result<()> {
         engine.shutdown().await?;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_tools_takes_them_from_a_folder_around_a_sign_in_also_while_changes_are_refused()
+-> anyhow::Result<()> {
+    // The settings page can take the refusal back while the engine runs,
+    // and the list then runs its tools with nobody reading a command.
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    let launched = |list: &str| -> anyhow::Result<Launch> {
+        let setup = acton_ai::config::from_str(&format!(
+            "[providers.local]\ntype = \"ollama\"\nmodel = \"a-model\"\n{list}"
+        ))?;
+        Ok(Launch {
+            closed: Closed {
+                sign_ins: vec![home.join("sign-in")],
+                ..Closed::default()
+            },
+            ..Launch::new(
+                Model::Configured(Box::new(setup)),
+                ToolSetup::In {
+                    folder: home.clone(),
+                    changes: Changes::Refuse,
+                    sandbox: Sandbox::Off,
+                },
+            )
+        })
+    };
+
+    let (engine, _bridge) =
+        Engine::launch(launched("[tool_policy]\nallow = [\"bash\"]\n")?).await?;
+    assert_eq!(engine.tools(), Tools::Off(NoFolder::SignInUnasked));
+    engine.shutdown().await?;
+
+    // Without a list, what is not refused is asked about.
+    let (engine, _bridge) = Engine::launch(launched("")?).await?;
+    assert!(safeguards(&engine).shell_each_time);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_tools_leave_the_setup_file_as_it_is() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let folder = folder.path().canonicalize()?;
+    let file = folder.join("setup.toml");
+    std::fs::write(&file, "")?;
+    let (engine, mut bridge) = Engine::launch(Launch {
+        source: Some(Candidate {
+            origin: Origin::Shared,
+            file: file.clone(),
+        }),
+        ..Launch::new(
+            Model::Scripted(Pace::INSTANT),
+            ToolSetup::In {
+                folder: folder.clone(),
+                changes: Changes::Ask,
+                sandbox: Sandbox::Off,
+            },
+        )
+    })
+    .await?;
+
+    ask(&bridge, "write setup.toml");
+    let asked = questions(&mut bridge.feed, 1).await;
+    reply(&bridge, &asked[0].1, Answer::Yes);
+    let view = until(&mut bridge.feed, "the turn ended", |view| {
+        settled_turns(view, 1)
+    })
+    .await;
+
+    let call = &view.settled[1].tools[0];
+    assert!(refused(call), "{:?}", call.progress);
+    assert_eq!(std::fs::read_to_string(&file)?, "");
+    engine.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread")]

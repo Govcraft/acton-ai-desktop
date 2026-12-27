@@ -289,7 +289,7 @@ mod tests {
     fn on(changes: Changes) -> Tools {
         Tools::On {
             folder: PathBuf::from("/home/dana/work"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers: [].into(),

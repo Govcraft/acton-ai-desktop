@@ -20,7 +20,7 @@ use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Runni
 use crate::records::News;
 use crate::servers::{Server, Whereabouts};
 use crate::skills::Skill;
-use crate::trust::{Changes, Tools, shown};
+use crate::trust::{self, Changes, Tools, shown};
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
@@ -383,7 +383,7 @@ pub fn place(tools: &Tools, home: Option<&Path>) -> String {
         } => format!(
             "Runs in {} · {}",
             folder(place, home),
-            confinement.meaning()
+            trust::holds(*confinement)
         ),
     }
 }
@@ -1789,7 +1789,7 @@ mod tests {
 
         let tools = |changes, servers: Arc<[Server]>| Tools::On {
             folder: PathBuf::from("/home/dana"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers,
@@ -1835,7 +1835,7 @@ mod tests {
 
         let tools = |changes, skills: Option<Arc<[Skill]>>| Tools::On {
             folder: PathBuf::from("/home/dana"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
@@ -1859,7 +1859,7 @@ mod tests {
 
         let tools = |servers: &[&str], paths: &[&str]| Tools::On {
             folder: PathBuf::from("/home/dana"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes: Changes::Ask,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
@@ -1953,7 +1953,7 @@ mod tests {
     fn a_chat_started_in_another_folder_says_where_the_tools_work_now() {
         let tools = |folder: &str| Tools::On {
             folder: PathBuf::from(folder),
-            confinement: crate::trust::Confinement::Kernel,
+            confinement: crate::trust::Confinement::System,
             changes: crate::trust::Changes::Ask,
             safeguards: crate::trust::Safeguards::default(),
             servers: Arc::default(),

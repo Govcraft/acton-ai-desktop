@@ -68,7 +68,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat` and `record_chat_max_mb` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds`, `tool_timeout_secs` and `date_in_prompt` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat` and `record_chat_max_mb` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 The app follows edits to its own setup file while it runs, and **Settings** says what counts at once, what waits and what was not taken. It does not follow the command's file.
 
@@ -86,7 +86,6 @@ Both of these work from the record of a turn, which the app now keeps. The parts
 - **`notify = false`.** The command then shows nothing in the terminal's title either. The app sends no notification, and goes on marking the chat's card and the window's title: a mark calls nobody.
 - **A folder's `acton-ai.toml`.** The command reads one after asking whether you trust the folder. The app leaves it unread and says so: what comes with a folder must not decide where a chat is sent.
 - **`approval = "auto"`.** The window asks all the same.
-- **Today's date.** The app always tells the model. In the command, `date_in_prompt` under `[defaults]` decides.
 - **Options for one run**, such as `--seed`, `--top-p`, `--extra-body` or `--set`. A window is not started once for each question. What is worth changing belongs on the settings page.
 - **Output for scripts**, such as `--json`, `-m`, `--no-stream` and `--render`.
 - **`[persistence]`, `[audit]`, `[telemetry]`, `[introspection]` and `[checkpoint]`.** They name files, sockets and services that are the command's. The app does not write to them. `[jobs]` is for `acton-ai run-job`.

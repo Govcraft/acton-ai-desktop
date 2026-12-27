@@ -13,7 +13,7 @@ mod chat;
 pub mod desk;
 pub mod facts;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
@@ -22,7 +22,6 @@ use acton_ai::memory::{FactInQuestion, FactStoreConfig, MemoryNews, MemoryTold};
 pub use chat::{ForChat, Remembering, open};
 
 use crate::library::place::Facts;
-use crate::trust::{self, Reach};
 
 /// Why a chat has no project memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,13 +82,11 @@ impl Wanted {
     /// only through the memory tools, where the person sees what it says.
     /// That holds in a chat that uses none of the facts too.
     ///
-    /// `None` where the tools work inside that folder: closing it would
-    /// leave them nothing to work on.
+    /// `None` for facts that are in no file.
     #[must_use]
-    pub fn closed_to(&self, tools: Option<&Path>) -> Option<PathBuf> {
-        let kept = self.kept()?.file()?.parent()?.to_path_buf();
-        let inside = trust::reach(tools?, std::slice::from_ref(&kept)) == Reach::Inside;
-        (!kept.as_os_str().is_empty() && !inside).then_some(kept)
+    pub fn kept_in(&self) -> Option<PathBuf> {
+        let folder = self.kept()?.file()?.parent()?;
+        (!folder.as_os_str().is_empty()).then(|| folder.to_path_buf())
     }
 }
 
@@ -222,33 +219,20 @@ mod tests {
         let barred = at("/data/m.db").allowed_by(false);
         assert_eq!(barred, Wanted::Barred(facts));
         // The tools stay out of the facts all the same.
-        assert_eq!(
-            barred.closed_to(Some(Path::new("/work"))),
-            Some(PathBuf::from("/data"))
-        );
+        assert_eq!(barred.kept_in(), Some(PathBuf::from("/data")));
         assert_eq!(at("/data/m.db").allowed_by(true), at("/data/m.db"));
         // A run without it says so, whatever the setup has.
         assert_eq!(Wanted::default().allowed_by(false), Wanted::default());
     }
 
     #[test]
-    fn the_folder_of_the_facts_is_closed_to_the_tools() {
-        let closed = |tools: Option<&str>| at("/data/m.db").closed_to(tools.map(Path::new));
-
-        assert_eq!(closed(Some("/work")), Some(PathBuf::from("/data")));
-        // The facts lie inside the folder the tools work in.
-        assert_eq!(closed(Some("/")), Some(PathBuf::from("/data")));
-        assert_eq!(closed(Some("/data")), None);
-        assert_eq!(closed(Some("/data/project")), None);
-        assert_eq!(closed(None), None);
-    }
-
-    #[test]
     fn facts_that_are_in_no_file_close_no_folder() {
         let unsaved = Wanted::On(FactStoreConfig::in_memory());
 
-        assert_eq!(unsaved.closed_to(Some(Path::new("/work"))), None);
-        assert_eq!(Wanted::default().closed_to(Some(Path::new("/work"))), None);
+        assert_eq!(at("/data/m.db").kept_in(), Some(PathBuf::from("/data")));
+        assert_eq!(at("m.db").kept_in(), None);
+        assert_eq!(unsaved.kept_in(), None);
+        assert_eq!(Wanted::default().kept_in(), None);
     }
 
     #[test]
@@ -260,7 +244,10 @@ mod tests {
         let Wanted::On(facts) = wanted(Facts::Shared, || Ok(Some(config))) else {
             panic!("the run has memory");
         };
-        assert_eq!(facts.file(), Some(Path::new("/elsewhere/facts.db")));
+        assert_eq!(
+            facts.file(),
+            Some(std::path::Path::new("/elsewhere/facts.db"))
+        );
     }
 
     #[test]

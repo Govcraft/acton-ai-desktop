@@ -65,7 +65,7 @@ When nothing is set up, the first screen lists what you can use, and **Use** bes
 
 The choice goes to the app's own file and never to the one of the `acton-ai` command. A file that is there is never written over.
 
-The engine tells the model today's date, so a question about dates is answered from the day you ask it.
+The engine tells the model today's date, so a question about dates is answered from the day you ask it. `date_in_prompt = false` under `[defaults]` in your setup keeps the date out, as it does for the `acton-ai` command.
 
 ### Change the model and the effort
 
@@ -136,7 +136,7 @@ The model can propose nothing else. For any other setting it is told where in th
 
 - The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
 - The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the config file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
-- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
+- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
 Four kinds of setting can be changed on the page so far: a model's temperature, what a provider's tokens cost, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
@@ -186,7 +186,7 @@ You can edit the app's own file while the app runs. It is looked at every two se
 
 The `acton-ai` command's file is read when a chat is opened, and edits to it are not followed.
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and the limits of a turn. Those are three keys under `[defaults]`: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and four keys under `[defaults]`. One is whether the model is told the date (`date_in_prompt`). The others are the limits of a turn: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
 
 ### Sign in with ChatGPT
 

@@ -24,7 +24,7 @@
 
 use super::state::{Entry, Takes};
 use crate::chat::state::Answers;
-use crate::trust::{Changes, Tools};
+use crate::trust::{self, Changes, Tools};
 
 /// What the window does where it does not go by the engine's setting,
 /// in a sentence. `None` for a setting the window goes by as listed.
@@ -38,11 +38,10 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         "cli.approval" => Some(asks(tools).to_owned()),
         "sandbox.enabled" => Some(match tools {
             Tools::Off(_) => NO_TOOLS_RUN.to_owned(),
-            Tools::On { confinement, .. } => format!("In this chat: {}.", confinement.meaning()),
+            Tools::On { confinement, .. } => {
+                format!("In this chat: {}.", trust::holds(*confinement))
+            }
         }),
-        // The app starts every engine with the date on, over the file. The
-        // engine's list reads the file, so it may say otherwise.
-        "defaults.date_in_prompt" => (*entry.shown != *"on").then(|| TELLS_THE_DATE.to_owned()),
         "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
         "cli.notify" => Some(OF_THE_CALLS.to_owned()),
         "cli.record_chat_max_mb" => Some(OF_THE_RECORDS.to_owned()),
@@ -206,10 +205,6 @@ const fn asks(tools: &Tools) -> &'static str {
 
 const NO_TOOLS_RUN: &str = "The model has no tools in this chat, so nothing runs.";
 
-/// The app's own way with today's date, where the list says otherwise.
-pub const TELLS_THE_DATE: &str =
-    "This window always tells the model today's date, whatever this says.";
-
 /// The engine is not told what the file says about this: the app reads the
 /// files itself, after asking.
 const OF_THE_FILES: &str = "In this window you are asked before a project's file is used. The files \
@@ -283,29 +278,6 @@ mod tests {
     /// What the page offers in a chat whose model has no tools.
     fn offered(entry: &Entry, answers: &Answers) -> Offer {
         offer(entry, answers, &no_tools())
-    }
-
-    #[test]
-    fn the_date_line_says_what_the_window_does_where_the_list_reads_off() {
-        let answers = Answers::default();
-        assert_eq!(
-            here(
-                &entry("defaults.date_in_prompt", "off"),
-                &answers,
-                &no_tools()
-            )
-            .as_deref(),
-            Some(TELLS_THE_DATE)
-        );
-        // A list that agrees with the window needs no sentence.
-        assert_eq!(
-            here(
-                &entry("defaults.date_in_prompt", "on"),
-                &answers,
-                &no_tools()
-            ),
-            None
-        );
     }
 
     /// A provider's setting as the engine lists it, with its key in parts.
@@ -406,7 +378,7 @@ mod tests {
         // A refusal comes before the setup's list too.
         for changes in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
             assert_eq!(
-                offer(&rule, &answers, &tools(changes, Confinement::Kernel)),
+                offer(&rule, &answers, &tools(changes, Confinement::System)),
                 Offer::Choose,
                 "{changes:?}"
             );
@@ -418,7 +390,7 @@ mod tests {
             at_once: false,
             ..the_rule(&["ask", "deny"])
         };
-        let asks = tools(Changes::Ask, Confinement::Kernel);
+        let asks = tools(Changes::Ask, Confinement::System);
         assert_eq!(offer(&at_the_start, &answers, &asks), Offer::Nothing);
         // Nothing to choose between.
         assert_eq!(offer(&the_rule(&[]), &answers, &asks), Offer::Nothing);
@@ -465,7 +437,7 @@ mod tests {
         let answers = Answers::default();
         let rule = the_rule(&["ask", "deny"]);
         let said = |changes| {
-            here(&rule, &answers, &tools(changes, Confinement::Kernel)).unwrap_or_default()
+            here(&rule, &answers, &tools(changes, Confinement::System)).unwrap_or_default()
         };
         assert!(said(Changes::Ask).contains("asked before each change"));
         assert!(said(Changes::Ask).contains("auto is not followed here"));
@@ -670,13 +642,13 @@ mod tests {
         let answers = Answers::default();
         let said = |tools: &Tools| here(&approval, &answers, tools).expect("a sentence");
 
-        let asks = said(&tools(Changes::Ask, Confinement::Kernel));
+        let asks = said(&tools(Changes::Ask, Confinement::System));
         assert!(asks.contains("you are asked before each change"), "{asks}");
         // A file that says auto is shown and plainly not followed.
         assert!(asks.contains("auto is not followed here"), "{asks}");
-        assert!(said(&tools(Changes::Refuse, Confinement::Kernel)).contains("refused"));
+        assert!(said(&tools(Changes::Refuse, Confinement::System)).contains("refused"));
         assert!(
-            said(&tools(Changes::AsListed, Confinement::Kernel)).contains("the setup file lists")
+            said(&tools(Changes::AsListed, Confinement::System)).contains("the setup file lists")
         );
         assert!(said(&no_tools()).contains("no tools"));
     }
@@ -687,9 +659,9 @@ mod tests {
         let answers = Answers::default();
         let said = |tools: &Tools| here(&sandbox, &answers, tools).expect("a sentence");
 
-        assert!(said(&tools(Changes::Ask, Confinement::Kernel)).contains("sandbox on"));
+        assert!(said(&tools(Changes::Ask, Confinement::System)).contains("sandbox on"));
         // The engine's list can say on where the system gives less.
-        assert!(said(&tools(Changes::Ask, Confinement::Apart)).contains("sandbox partial"));
+        assert!(said(&tools(Changes::Ask, Confinement::Process)).contains("sandbox partial"));
         assert!(said(&tools(Changes::Ask, Confinement::None)).contains("sandbox off"));
         assert!(said(&no_tools()).contains("nothing runs"));
     }

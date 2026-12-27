@@ -152,8 +152,9 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 ///
 /// The limits of a turn are kept too: how many times it may call tools, how
 /// often it may repeat itself, and how long one tool may take. Someone who
-/// set one expects it to count. The rest of `[defaults]` is left out: the
-/// window always tells the model the date and always counts what is used.
+/// set one expects it to count. So is whether the model is told the date.
+/// The rest of `[defaults]` is left out: the window always counts what is
+/// used.
 ///
 /// Of the `acton-ai` command's own settings, `[cli]`, what the person said
 /// about chats of any kind is kept: whether they are called back to one,
@@ -180,7 +181,7 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         mcp_servers: config.mcp_servers,
         web_search: config.web_search,
         skills: config.skills,
-        defaults: config.defaults.and_then(|defaults| turn_limits(&defaults)),
+        defaults: config.defaults.and_then(|defaults| of_a_turn(&defaults)),
         cli: config.cli.and_then(|cli| of_chats(&cli)),
         ..ActonAIConfig::default()
     }
@@ -228,21 +229,25 @@ pub fn calls_back(config: &ActonAIConfig) -> bool {
         .unwrap_or(true)
 }
 
-/// The limits of a turn, and nothing else of `[defaults]`. `None` when the
-/// setup sets none of them.
-fn turn_limits(defaults: &ActonAIDefaults) -> Option<ActonAIDefaults> {
+/// The limits of a turn and whether it carries the date, and nothing else
+/// of `[defaults]`. `None` when the setup sets none of them.
+fn of_a_turn(defaults: &ActonAIDefaults) -> Option<ActonAIDefaults> {
     let &ActonAIDefaults {
         max_tool_rounds,
         max_repeated_rounds,
         tool_timeout_secs,
+        date_in_prompt,
         ..
     } = defaults;
-    let any =
-        max_tool_rounds.is_some() || max_repeated_rounds.is_some() || tool_timeout_secs.is_some();
+    let any = max_tool_rounds.is_some()
+        || max_repeated_rounds.is_some()
+        || tool_timeout_secs.is_some()
+        || date_in_prompt.is_some();
     any.then(|| ActonAIDefaults {
         max_tool_rounds,
         max_repeated_rounds,
         tool_timeout_secs,
+        date_in_prompt,
         ..ActonAIDefaults::default()
     })
 }
@@ -339,11 +344,13 @@ const KEPT_WHOLE: [&str; 9] = [
     "skills",
 ];
 
-/// The keys of `[defaults]` that [`chat_only`] keeps: the limits of a turn.
-const KEPT_DEFAULTS: [&str; 3] = [
+/// The keys of `[defaults]` that [`chat_only`] keeps: the limits of a turn,
+/// and whether the model is told the date.
+const KEPT_DEFAULTS: [&str; 4] = [
     "max_tool_rounds",
     "max_repeated_rounds",
     "tool_timeout_secs",
+    "date_in_prompt",
 ];
 
 /// The keys of `[cli]` that [`chat_only`] keeps: what is said about chats
@@ -948,7 +955,7 @@ paths = ["skills"]
         for key in KEPT_DEFAULTS {
             assert!(handed_on(&["defaults", key]), "{key}");
         }
-        assert!(!handed_on(&["defaults", "date_in_prompt"]));
+        assert!(!handed_on(&["defaults", "usage_tracking"]));
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
         for key in KEPT_OF_THE_COMMAND {
@@ -970,7 +977,7 @@ paths = ["skills"]
     }
 
     #[test]
-    fn of_the_defaults_only_the_limits_of_a_turn_are_kept() -> Result<(), Box<dyn std::error::Error>>
+    fn of_the_defaults_only_what_a_turn_goes_by_is_kept() -> Result<(), Box<dyn std::error::Error>>
     {
         let full = acton_ai::config::from_str(
             r#"
@@ -993,12 +1000,12 @@ usage_tracking = false
         // Zero is an answer of its own: it turns the check off.
         assert_eq!(kept.max_repeated_rounds, Some(0));
         assert_eq!(kept.tool_timeout_secs, Some(45));
-        assert_eq!(kept.date_in_prompt, None);
+        assert_eq!(kept.date_in_prompt, Some(true));
         assert_eq!(kept.usage_tracking, None);
 
         // A file that says nothing about them hands the engine no section.
         let plain = acton_ai::config::from_str(
-            "[providers.local]\ntype = \"ollama\"\nmodel = \"qwen3:8b\"\n\n[defaults]\ndate_in_prompt = true\n",
+            "[providers.local]\ntype = \"ollama\"\nmodel = \"qwen3:8b\"\n\n[defaults]\nusage_tracking = false\n",
         )?;
         assert!(chat_only(plain).defaults.is_none());
         Ok(())
