@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use super::format;
 use super::window::{ChatWindow, Way};
-use crate::mention::{Attached, Intents};
+use crate::mention::{Attached, Intents, Unseen};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -285,13 +285,9 @@ fn left_out(picture: &LeftOut) -> String {
     format!("{name} is not part of it: {why}")
 }
 
-/// What is said where a question with pictures has a failed answer. The
-/// app does not know which models take pictures: a provider says so itself.
-const PERHAPS_NONE: &str = "If this model takes no pictures, pick another one below and try again. The picture stays in this chat.";
-
 /// What there is to say about the pictures of a question, and whether it
-/// is a warning. `failed` is whether its answer failed.
-fn said(attached: &Attached, failed: bool) -> Vec<(String, bool)> {
+/// is a warning.
+fn said(attached: &Attached) -> Vec<(String, bool)> {
     let went = match attached.pictures {
         0 => None,
         1 => Some("1 picture is part of this message".to_owned()),
@@ -301,18 +297,16 @@ fn said(attached: &Attached, failed: bool) -> Vec<(String, bool)> {
         "Only the text went to the model: the project's files could not be read just then"
             .to_owned()
     });
-    let perhaps = (failed && attached.pictures > 0).then(|| PERHAPS_NONE.to_owned());
     went.map(|says| (says, false))
         .into_iter()
         .chain(attached.left_out.iter().map(|one| (left_out(one), true)))
         .chain(unread.map(|says| (says, true)))
-        .chain(perhaps.map(|says| (says, true)))
         .collect()
 }
 
 /// The lines under a question about its pictures.
-pub(super) fn beside(attached: &Attached, failed: bool, palette: Palette) -> Option<Div> {
-    let lines = said(attached, failed);
+pub(super) fn beside(attached: &Attached, palette: Palette) -> Option<Div> {
+    let lines = said(attached);
     (!lines.is_empty()).then(|| {
         v_flex()
             .pl(size::INDENT)
@@ -325,8 +319,51 @@ pub(super) fn beside(attached: &Attached, failed: bool, palette: Palette) -> Opt
     })
 }
 
+/// How many names of pictures one line has room for.
+const NAMED_MAX: usize = 4;
+
+/// What stands under an answer that was given without some pictures.
+fn unseen(pictures: &Unseen) -> String {
+    let some = |count: usize, what: &str| (count > 0).then(|| format!("{count} {what}"));
+    let named = pictures.names.iter().take(NAMED_MAX);
+    let which: Vec<String> = named
+        .map(|name| shown::one_line(name, SAID_MAX))
+        .chain(some(
+            pictures.names.len().saturating_sub(NAMED_MAX),
+            "more by name",
+        ))
+        .chain(some(pictures.unnamed, "from a tool"))
+        .chain(some(pictures.earlier, "from earlier in the chat"))
+        .collect();
+    let which = which.join(", ");
+    if pictures.takes_none {
+        format!(
+            "This model takes no pictures. It answered without seeing: {which}. Pick a model \
+             that takes them, and it is shown them with your next message."
+        )
+    } else {
+        format!(
+            "The model's service refused the message with these pictures, so the answer was \
+             given without them: {which}."
+        )
+    }
+}
+
+/// The line under an answer that was given without some pictures.
+pub(super) fn after(pictures: Option<&Unseen>, palette: Palette) -> Option<Div> {
+    pictures.map(|pictures| {
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::SMALL)
+            .text_color(palette.warn)
+            .child(unseen(pictures))
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::mention::testing::{PICTURE, Project};
 
@@ -430,7 +467,7 @@ mod tests {
         let project = Project::with(&[("plan.png", PICTURE), ("fake.png", b"only text")]).await;
         let (_, attached) = project.files.prepare("@plan.png and @fake.png").await;
         assert_eq!(
-            said(&attached, false),
+            said(&attached),
             [
                 ("1 picture is part of this message".to_owned(), false),
                 (
@@ -440,17 +477,44 @@ mod tests {
                 ),
             ]
         );
-        let after = said(&attached, true);
-        assert_eq!(after.last(), Some(&(PERHAPS_NONE.to_owned(), true)));
         project.close().await;
     }
 
     #[test]
     fn a_question_without_pictures_has_nothing_under_it() {
-        assert_eq!(said(&Attached::default(), true), []);
-        let [(says, true)] = &said(&Attached::unread(), true)[..] else {
+        assert_eq!(said(&Attached::default()), []);
+        let [(says, true)] = &said(&Attached::unread())[..] else {
             panic!("the text went alone, and that is a warning");
         };
         assert!(says.starts_with("Only the text"), "{says}");
+    }
+
+    #[test]
+    fn an_answer_given_without_pictures_says_which_and_what_to_do() {
+        let named = |names: &[&str]| names.iter().map(|name| Arc::from(*name)).collect();
+        let blind = Unseen {
+            takes_none: true,
+            names: named(&["plan.png", "a.png", "b.png", "c.png", "d.png"]),
+            unnamed: 1,
+            earlier: 2,
+        };
+        let says = unseen(&blind);
+        assert!(
+            says.contains(
+                "without seeing: plan.png, a.png, b.png, c.png, 1 more by name, 1 from a tool, \
+                 2 from earlier in the chat."
+            ),
+            "{says}"
+        );
+        assert!(says.contains("Pick a model that takes them"), "{says}");
+
+        // Another picture may be taken, so no other model is called for.
+        let refused = Unseen {
+            names: named(&["plan.png"]),
+            ..Unseen::default()
+        };
+        let says = unseen(&refused);
+        assert!(says.ends_with("without them: plan.png."), "{says}");
+        assert!(!says.contains("Pick a model"), "{says}");
     }
 }

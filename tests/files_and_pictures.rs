@@ -1,6 +1,7 @@
 //! A message that names files of the project, through the real engine, the
 //! real actors and the real store, with no window. The model is a script.
 
+use std::path::Path;
 use std::time::Duration;
 
 use acton_ai::mention::{Coverage, Looking, MatchKind};
@@ -61,6 +62,36 @@ fn questions(request: &Value) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// A setup with `model` as its one provider.
+fn providers(model: &MockServer) -> String {
+    model.provider_toml("local", "model-a")
+}
+
+/// A chat about `folder` whose setup, kept in `home`, has these
+/// `providers`. The one called "local" answers.
+async fn opened(providers: &str, home: &Path, folder: &Path, carried: Carried) -> Fallible<Opened> {
+    let file = home.join("config.toml");
+    std::fs::write(
+        &file,
+        format!("default_provider = \"local\"\n\n{providers}\n[sandbox]\nenabled = false\n"),
+    )?;
+    let named = |problem: Problem| format!("{problem:?}");
+    let setup = setup::read(&[Candidate {
+        origin: Origin::Own,
+        file,
+    }])
+    .map_err(named)?;
+    Ok(engine::open_signed(
+        Some(setup),
+        &Remembered::default(),
+        None,
+        Ok(folder.to_owned()),
+        Some(carried),
+    )
+    .await
+    .map_err(named)?)
+}
+
 fn ended(rows: usize) -> impl Fn(&ChatView) -> bool {
     move |view| view.live.is_none() && view.settled.len() == rows
 }
@@ -77,19 +108,6 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     let folder = tempfile::tempdir()?;
     std::fs::write(folder.path().join("plan.png"), PICTURE)?;
     std::fs::write(folder.path().join("fake.png"), "only text")?;
-    let file = home.path().join("config.toml");
-    let text = format!(
-        "default_provider = \"local\"\n\n{}\n[sandbox]\nenabled = false\n",
-        model.provider_toml("local", "model-a"),
-    );
-    std::fs::write(&file, text)?;
-    let named = |problem: Problem| format!("{problem:?}");
-    let setup = setup::read(&[Candidate {
-        origin: Origin::Own,
-        file,
-    }])
-    .map_err(named)?;
-
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
@@ -100,15 +118,7 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     };
     let Opened {
         engine, mut bridge, ..
-    } = engine::open_signed(
-        Some(setup),
-        &Remembered::default(),
-        None,
-        Ok(folder.path().to_owned()),
-        Some(carried),
-    )
-    .await
-    .map_err(named)?;
+    } = opened(&providers(&model), home.path(), folder.path(), carried).await?;
 
     // What is typed behind an `@` finds the files the model's tools reach.
     let mut mentions = engine.mentions().ok_or("the model has files")?;
@@ -190,5 +200,71 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     engine.shutdown().await?;
     drop(chat);
     closing.close().await;
+    Ok(())
+}
+
+/// A model that takes no pictures answers all the same. The person is told
+/// once, the chat keeps the picture, and a model that takes them gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_goes_on_after_a_picture_its_model_refuses() -> Outcome {
+    let blind = MockServer::start(vec![
+        Round::refused(500, "image input is not supported"),
+        Round::text("I was shown none."),
+        Round::text("Four."),
+    ])
+    .await;
+    let seeing = MockServer::start(vec![Round::text("It is a plan.")]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("plan.png"), PICTURE)?;
+    let providers = format!(
+        "{}\n{}",
+        blind.provider_toml("local", "model-a"),
+        seeing.provider_toml("other", "model-b"),
+    );
+    let Opened {
+        engine, mut bridge, ..
+    } = opened(&providers, home.path(), folder.path(), Carried::default()).await?;
+    let ask = |bridge: &Bridge, text: &str| {
+        bridge.intents.send(Intent::Submit {
+            text: text.to_owned(),
+        });
+    };
+
+    ask(&bridge, "What is @plan.png?");
+    let view = shown(&mut bridge, ended(2)).await?;
+    assert_eq!(&*view.settled[1].text, "I was shown none.");
+    assert_eq!(view.settled[0].attached.pictures, 1);
+    let unseen = view.settled[1].unseen.as_deref().ok_or("it is told")?;
+    assert!(unseen.takes_none);
+    assert_eq!(unseen.names.len(), 1);
+    assert_eq!(&*unseen.names[0], "plan.png");
+
+    ask(&bridge, "What is 2 + 2?");
+    let view = shown(&mut bridge, ended(4)).await?;
+    assert_eq!(&*view.settled[3].text, "Four.");
+    assert_eq!(view.settled[3].unseen, None, "it was told already");
+    let sent: Vec<usize> = blind
+        .requests()
+        .iter()
+        .map(|request| {
+            questions(request)
+                .iter()
+                .map(|(_, pictures)| pictures)
+                .sum()
+        })
+        .collect();
+    assert_eq!(sent, [1, 0, 0]);
+
+    bridge.intents.send(Intent::AnswerWith {
+        provider: "other".to_owned(),
+    });
+    ask(&bridge, "And you?");
+    let view = shown(&mut bridge, ended(6)).await?;
+    assert_eq!(&*view.settled[5].text, "It is a plan.");
+    assert_eq!(view.settled[5].unseen, None);
+    assert_eq!(questions(&seeing.requests()[0])[0].1, 1);
+
+    engine.shutdown().await?;
     Ok(())
 }

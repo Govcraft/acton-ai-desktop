@@ -30,7 +30,7 @@ use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, s
 use crate::account::Effort;
 use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion};
-use crate::mention::Attached;
+use crate::mention::{Attached, Unseen};
 use crate::own_command::{Line, Output, Ran};
 use crate::trust::{Changes, Refusal};
 
@@ -66,6 +66,7 @@ impl Row {
             ran: None,
             memory: Beside::default(),
             attached: Attached::default(),
+            unseen: None,
             said: Arc::default(),
         }
     }
@@ -84,6 +85,7 @@ impl Row {
             ran: None,
             memory: Beside::default(),
             attached: Attached::default(),
+            unseen: None,
             said: Arc::default(),
         }
     }
@@ -228,6 +230,9 @@ pub struct Row {
     pub memory: Beside,
     /// The pictures that went with a question, and the ones that did not.
     pub attached: Attached,
+    /// The pictures an answer was given without. It is not saved with the
+    /// chat.
+    pub unseen: Option<Arc<Unseen>>,
     /// What the person said while an answer was on its way, in the order
     /// it went in.
     pub said: Arc<[Said]>,
@@ -442,6 +447,9 @@ pub enum Outcome {
         /// Whether the answer speaks of a change to the project's memory
         /// that the turn did not make.
         unchanged: bool,
+        /// The pictures the model was not shown, where there is something
+        /// to say about them.
+        unseen: Option<Unseen>,
     },
     /// The turn was stopped before it finished.
     Stopped,
@@ -472,6 +480,7 @@ impl Outcome {
                 cap: _,
                 bill,
                 unchanged,
+                unseen,
             } => Self::Answered {
                 text,
                 input_tokens,
@@ -481,6 +490,7 @@ impl Outcome {
                 cap: standing,
                 bill: Bill::of(bill.cost, spend),
                 unchanged,
+                unseen,
             },
             other @ (Self::Stopped | Self::Failed { .. }) => other,
         }
@@ -1036,6 +1046,7 @@ impl Arrived {
                 cap,
                 bill,
                 unchanged,
+                unseen,
             } => Row {
                 id: answer,
                 role: Role::Assistant,
@@ -1062,6 +1073,7 @@ impl Arrived {
                 ran: None,
                 memory: Beside { checked, unchanged },
                 attached: Attached::default(),
+                unseen: unseen.map(Arc::new),
                 said,
             },
             Outcome::Stopped => Row {
@@ -1075,6 +1087,7 @@ impl Arrived {
                 ran: None,
                 memory: beside(checked),
                 attached: Attached::default(),
+                unseen: None,
                 said,
             },
             Outcome::Failed { reason, reached: _ } => Row {
@@ -1088,6 +1101,7 @@ impl Arrived {
                 ran: None,
                 memory: beside(checked),
                 attached: Attached::default(),
+                unseen: None,
                 said,
             },
         }
@@ -2240,6 +2254,7 @@ mod tests {
             cap: None,
             bill: Bill::default(),
             unchanged: false,
+            unseen: None,
         }
     }
 
@@ -3300,6 +3315,7 @@ mod tests {
                     cap: None,
                     bill: Bill::default(),
                     unchanged: true,
+                    unseen: None,
                 },
                 true,
             ),
@@ -4519,6 +4535,7 @@ mod tests {
                 cap: None,
                 bill: Bill::default(),
                 unchanged: false,
+                unseen: None,
             },
             at: start,
         });

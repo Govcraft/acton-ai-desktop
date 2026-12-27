@@ -31,7 +31,7 @@ use anyhow::Context as _;
 use runtime::mpsc;
 use runtime::sync::watch;
 
-pub use attached::Attached;
+pub use attached::{Attached, Unseen};
 
 /// How many files a list has at most. More of them are found by typing on.
 pub const LISTED: usize = 8;

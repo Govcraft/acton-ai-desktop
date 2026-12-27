@@ -52,7 +52,6 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
         Answer::Settled(row) => Some(row),
         _ => None,
     };
-    let failed = settled.is_some_and(|row| matches!(row.ending, Ending::Failed(_)));
     h_flex()
         .w_full()
         .items_start()
@@ -74,12 +73,13 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(
                     turn.question
                         .as_ref()
-                        .and_then(|row| mentions::beside(&row.attached, failed, palette)),
+                        .and_then(|row| mentions::beside(&row.attached, palette)),
                 )
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
+                .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
@@ -212,7 +212,6 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         tools: &live.tools,
         said: &live.said,
         streaming: true,
-        failed: false,
     }
     .drawn(tooling, palette);
     let asked = live
@@ -241,7 +240,6 @@ fn drawn(row: &Row, turn: usize, tooling: &Tooling, palette: Palette) -> Option<
         tools: &row.tools,
         said: &row.said,
         streaming: false,
-        failed: matches!(row.ending, Ending::Failed(_)),
     }
     .drawn(tooling, palette);
     (!pieces.is_empty()).then(|| v_flex().gap(space::S4).children(pieces))
@@ -328,8 +326,6 @@ struct Pieces<'a> {
     said: &'a [Said],
     /// Whether it is still arriving.
     streaming: bool,
-    /// Whether the turn failed, which can be because of a picture.
-    failed: bool,
 }
 
 /// Draws the parts of an answer in order.
@@ -375,7 +371,7 @@ impl Pieces<'_> {
                 Part::Said(index) => self
                     .said
                     .get(index)
-                    .map(|said| meanwhile(said, self.failed, palette).into_any_element()),
+                    .map(|said| meanwhile(said, palette).into_any_element()),
             })
             .collect()
     }
@@ -383,11 +379,11 @@ impl Pieces<'_> {
 
 /// What the person said while the model worked, and what is known of its
 /// pictures. It looks like a question, for that is how the model reads it.
-fn meanwhile(said: &Said, failed: bool, palette: Palette) -> Div {
+fn meanwhile(said: &Said, palette: Palette) -> Div {
     v_flex()
         .gap(space::S4)
         .child(question(&said.text, palette))
-        .children(mentions::beside(&said.attached, failed, palette))
+        .children(mentions::beside(&said.attached, palette))
 }
 
 /// Formatted text that can be selected and copied.

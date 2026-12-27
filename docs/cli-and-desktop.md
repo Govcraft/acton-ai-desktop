@@ -34,7 +34,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |
 | Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
 | Name a file of the project | Type `@` and a few letters of its name, and pick it from the list with Enter | The same, or click it |
-| Send a picture with a message | `acton-ai chat -m "What is this?" --image FILE` | Type `What is @` and pick the picture from the list. It has to be in the folder the tools work in. A line under the question says how many pictures are part of it, and which are not |
+| Send a picture with a message | `acton-ai chat -m "What is this?" --image FILE` | Type `What is @` and pick the picture from the list. It has to be in the folder the tools work in. A line under the question says how many pictures are part of it, and which are not. A line under the answer says which ones the model was not shown, because it takes none |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
 | Say why with a no, or what to do instead | Ask it to write `notes.txt`, press Tab on the question, type `call it todo.txt` and press Enter | The same request, then **Deny and say why**, type the same and press Enter |

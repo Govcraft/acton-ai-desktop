@@ -42,7 +42,7 @@ use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Books, Counted};
 use crate::library::{Noted, OpenChat, TurnRecord};
 use crate::memory::{Checked, Remembering};
-use crate::mention::{Attached, Files};
+use crate::mention::{Attached, Files, Unseen};
 
 /// How long the session and the broker each get to answer the task that
 /// saves a turn. Neither waits for anything, so this is only ever used up
@@ -196,6 +196,7 @@ fn outcome_of(
         Ok(response) => (
             Outcome::Answered {
                 unchanged: remembers && claims_a_change_it_did_not_make(&response),
+                unseen: response.images_left_out.as_ref().and_then(Unseen::of),
                 text: response.text,
                 input_tokens: sent(&response.usage),
                 cached_tokens: response.usage.cache_read_tokens,
@@ -638,6 +639,9 @@ pub async fn run(
         // What the person sends while the model works goes in at its next
         // step. The session has the messages.
         .add_from(&session)
+        // The picture a model refuses would be refused with every later
+        // message too, so the answer is asked for without it.
+        .leave_out_refused_images()
         .context_sources(sources);
     let options = if again { options.again() } else { options };
     let recorded = match &recording {

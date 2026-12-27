@@ -371,7 +371,7 @@ Type `@` in the message box to name a file or a folder of the project. A list op
 - A picture goes along with the message: a JPEG, PNG, GIF or WebP file of up to 20 MiB. A line under the question says how many are part of it, and which are not and why.
 - The picture is sent to whoever runs the model, like the text of your message, and it is kept with the saved chat.
 - The list holds what the model's file tools can reach, so a picture has to be in the folder the header names.
-- Not every model takes pictures. The picture stays part of the chat, so a model that refuses it refuses the next message too: pick another model and try again, or start a new chat.
+- Not every model takes pictures. One that takes none answers without them, and a line under the answer says which ones it was not shown. They stay part of the chat, so a model that takes pictures is shown them once you pick it.
 
 #### Your own commands
 
