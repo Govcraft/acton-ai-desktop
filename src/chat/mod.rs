@@ -3,6 +3,7 @@
 mod command;
 pub mod context;
 pub mod gate;
+mod keys;
 pub mod noted;
 pub mod proposal;
 pub mod session;

@@ -744,12 +744,6 @@ impl Engine {
         // The model is told today's date with every question. Without it a
         // model takes the end of its training data for the present.
         let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
-        // The app's sign-in, whichever model answers: its tokens are taken
-        // out of every turn that is saved.
-        let sign_in = match &model {
-            Model::Signed(signed) => Some(signed.service.clone()),
-            Model::Configured(_) | Model::Scripted(_) => None,
-        };
         // The models of the setup, for saying where each provider's turns
         // are sent.
         let offers = match &model {
@@ -837,7 +831,6 @@ impl Engine {
         let saving = saved.clone().map(|chat| session::Saving {
             chat,
             prompt: Arc::from(prompt.as_str()),
-            sign_in,
         });
 
         let mut runtime = ai.runtime().clone();
@@ -972,6 +965,7 @@ impl Engine {
             },
             books,
             recording: Some(Recording::of(&ai)),
+            keys: Some(session::Keys::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
             keeper: Some(ai.config_keeper().clone()),

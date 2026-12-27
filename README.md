@@ -201,7 +201,7 @@ A few things to know:
 Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn you stopped, or one that failed, is saved as your question with no answer. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.
 
 - The chats are in `acton-ai-desktop/chats.db` in your data folder (`~/.local/share` on Linux), a file only you can read. It is the engine's own session store, opened on a file of the app's: the `acton-ai` command's sessions are in another file and are never touched.
-- A token of your ChatGPT sign-in that turns up in a question or an answer is taken out before the turn is saved.
+- A key the app uses for a model or for web search, and a token of your ChatGPT sign-in, is taken out of a turn before it is saved: `[redacted]` stands in its place. It is also taken out of what the model reads about a command you ran, and of what you write with a no. Any other secret stays as it is, because the app does not know it.
 - A chat keeps the folder its tools worked in when it was started.
 - Closing the app right after an answer loses nothing: the app finishes saving before it quits, and gives up only after five seconds if something else keeps the file busy.
 - When a newer version of the app changes how the chats are kept, it first copies them to a file beside `chats.db`, such as `chats.before-upgrade-from-9.db`, and tells you where the copy is. If the copy cannot be made, the chats are left as they are and nothing is saved until that is fixed. An older version of the app does not open chats that a newer one wrote: it says so and changes nothing.

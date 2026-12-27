@@ -33,6 +33,7 @@ use runtime::sync::{oneshot, watch};
 
 use super::command::{self, Over};
 use super::context::Recording;
+pub use super::keys::Keys;
 use super::noted::restored_rows;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling};
@@ -215,6 +216,9 @@ pub struct Start {
     /// What writes down the requests of each turn. `None` for a session
     /// that says nothing of what the model was sent.
     pub recording: Option<Recording>,
+    /// The engine's keys and tokens, which are kept out of what is saved
+    /// and of what the person tells the model with a no.
+    pub keys: Option<Keys>,
     /// Where the setup's caps in tokens stand as the engine starts.
     pub caps: TokenCaps,
     /// What was spent as the engine starts, where the engine can say.
@@ -364,6 +368,8 @@ pub struct Session {
     books: Option<Books>,
     /// What writes down the requests of each turn.
     recording: Option<Recording>,
+    /// The engine's keys and tokens, for the tasks that save or tell.
+    keys: Option<Keys>,
     /// The engine's configuration keeper, asked what it holds when the
     /// session starts.
     keeper: Option<ActorHandle>,
@@ -404,6 +410,7 @@ impl Default for Session {
             places: Arc::default(),
             books: None,
             recording: None,
+            keys: None,
             keeper: None,
             proposals: None,
             guided: None,
@@ -479,6 +486,7 @@ pub fn configure(
         .listing(start.changes == Some(Changes::AsListed));
     session.model.books.clone_from(&start.books);
     session.model.recording.clone_from(&start.recording);
+    session.model.keys.clone_from(&start.keys);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
     session.model.providers = Arc::clone(&start.providers);
@@ -724,6 +732,7 @@ pub fn configure(
                 session,
                 actor.model.conversation.clone(),
                 actor.model.saving.clone(),
+                actor.model.keys.clone(),
                 actor.model.guided.clone(),
                 ended.note.clone(),
                 over,
@@ -931,6 +940,19 @@ async fn deliver(handed: Vec<Handed>) {
     }
 }
 
+/// Answers the engine's question with a no and what the person said with
+/// it. The engine takes the words as they are, for the model and for its
+/// own records, so what is a key is taken out of them first. That looks at
+/// the disk, so it is not the session that waits for it.
+async fn decline_saying(keys: Option<Keys>, words: Arc<str>, reply: OutboundEnvelope) {
+    let words = Keys::known(keys.as_ref())
+        .await
+        .taken_out_of(&words)
+        .unwrap_or_else(|| words.to_string());
+    let words = Some(words);
+    reply.send(ApprovalDecision::Declined { words }).await;
+}
+
 /// Has the shell run the person's command. `command` is what they typed
 /// after the `!`, and never anything a model, a tool or a saved chat says.
 fn run(actor: &mut ManagedActor<Started, Session>, id: EntryId, command: &str) -> Option<Handed> {
@@ -977,9 +999,14 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             let decision = match ruling {
                 Ruling::Approve => ApprovalDecision::Approve,
                 Ruling::AsListed => ApprovalDecision::AsListed,
-                Ruling::Decline(words) => ApprovalDecision::Declined {
-                    words: words.map(|words| words.to_string()),
-                },
+                Ruling::Decline(None) => ApprovalDecision::Declined { words: None },
+                Ruling::Decline(Some(words)) => {
+                    // Tracked, so stopping the session waits until the
+                    // engine has its answer.
+                    let told = decline_saying(actor.model.keys.clone(), words, reply);
+                    drop(actor.handle().tracker().spawn(told));
+                    return None;
+                }
                 Ruling::Refuse(why) => trust::refuse(&tool, why),
             };
             return Some(Handed::Decision((reply, decision)));
@@ -1017,6 +1044,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 shown: actor.model.feed.subscribe(),
                 memory: actor.model.memory.clone(),
                 recording: actor.model.recording.clone(),
+                keys: actor.model.keys.clone(),
             };
             // Tracked, so stopping the session waits for the turn to let
             // go, and for what it left to be handed to the saved chats.

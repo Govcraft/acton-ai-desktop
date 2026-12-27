@@ -14,9 +14,9 @@ use acton_ai::conversation::Conversation;
 use acton_ai::shell::Ending;
 use acton_reactive::prelude::*;
 
+use super::keys::Keys;
 use super::state::EntryId;
-use super::turn::{Guided, Saving, scrubbed, without};
-use crate::library::TurnRecord;
+use super::turn::{Before, Guided, Saving};
 
 /// A command that has ended, for the task that puts it on record and then
 /// for the session.
@@ -42,12 +42,13 @@ pub(super) async fn put_on_record(
     session: ActorHandle,
     conversation: Option<Conversation>,
     saving: Option<Saving>,
+    keys: Option<Keys>,
     guided: Option<Guided>,
     note: Option<String>,
     over: Over,
 ) {
     if let (Some(conversation), Some(note)) = (conversation, note) {
-        noted(&conversation, saving.as_ref(), &note).await;
+        noted(&conversation, saving.as_ref(), keys.as_ref(), &note).await;
         if let Some(guided) = &guided {
             guided.look_again().await;
         }
@@ -57,16 +58,20 @@ pub(super) async fn put_on_record(
 
 /// Puts something the person did not say into the conversation, for the
 /// next question, and saves it with the chat if the chat is saved.
-pub(super) async fn noted(conversation: &Conversation, saving: Option<&Saving>, note: &str) {
-    // A command can print anything, a token of the app's own sign-in
-    // among it. A chat that is saved does not keep one, so its model is not
-    // given one either.
-    let tokens = match saving {
-        Some(saving) => saving.tokens().await,
-        None => Vec::new(),
-    };
-    let before = conversation.history().len();
-    let note = without(note, &tokens).unwrap_or_else(|| note.to_owned());
+///
+/// A command can print anything, a key the engine uses among it. The model
+/// is not given one, and a saved chat does not keep one.
+pub(super) async fn noted(
+    conversation: &Conversation,
+    saving: Option<&Saving>,
+    keys: Option<&Keys>,
+    note: &str,
+) {
+    let secrets = Keys::known(keys).await;
+    let note = secrets
+        .taken_out_of(note)
+        .unwrap_or_else(|| note.to_owned());
+    let before = Before::found(&conversation.history(), &note, false);
     conversation.note(note).await;
     // The conversation takes the note in its own time. This is behind it
     // in its line.
@@ -76,24 +81,10 @@ pub(super) async fn noted(conversation: &Conversation, saving: Option<&Saving>, 
     let Some(saving) = saving else {
         return;
     };
-    let asked: Vec<_> = conversation
-        .history()
-        .into_iter()
-        .skip(before)
-        .map(|message| scrubbed(message, &tokens))
-        .collect();
-    if asked.is_empty() {
-        return;
+    if let Some(record) = before.left(&conversation.history(), &[], None, &secrets) {
+        saving
+            .chat
+            .turn_ended(Arc::clone(&saving.prompt), record)
+            .await;
     }
-    let record = TurnRecord {
-        asked,
-        again: false,
-        compactions: Vec::new(),
-        answered: Vec::new(),
-        note: None,
-    };
-    saving
-        .chat
-        .turn_ended(Arc::clone(&saving.prompt), record)
-        .await;
 }

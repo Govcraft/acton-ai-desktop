@@ -34,6 +34,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 const TOOL: &str = "write_file";
 
+/// The key the setup file has for the model's server. Made up.
+const KEY: &str = "sk-made-up-0123456789";
+
 fn write(call: &str, path: &str) -> Round {
     Round::tool_call(call, TOOL, json!({ "path": path, "content": "written" }))
 }
@@ -100,7 +103,7 @@ async fn open(model: &MockServer, folder: &std::path::Path) -> Fallible<(Engine,
     std::fs::write(
         &file,
         format!(
-            "default_provider = \"local\"\n\n{}\n[sandbox]\nenabled = false\n",
+            "default_provider = \"local\"\n\n{}api_key = \"{KEY}\"\n\n[sandbox]\nenabled = false\n",
             model.provider_toml("local", "model-a"),
         ),
     )?;
@@ -230,7 +233,7 @@ async fn a_declined_call_sent_again_is_refused_and_the_person_is_asked_once() ->
 
 #[tokio::test(flavor = "multi_thread")]
 async fn words_with_a_no_reach_the_model_and_the_same_call_may_come_up_again() -> Outcome {
-    const WORDS: &str = "keep a copy of the old note first";
+    const WORDS: &str = "keep a copy of the old note first, and leave out [redacted]";
     let model = MockServer::start_looping(vec![
         write("call_1", "note.txt"),
         // The very same call, once the person's words were seen to.
@@ -251,7 +254,8 @@ async fn words_with_a_no_reach_the_model_and_the_same_call_may_come_up_again() -
     let (_, first) = questions(&view).remove(0);
     bridge.intents.send(Intent::Answer {
         approval: first.clone(),
-        answer: Answer::no_saying(WORDS),
+        // The person names a key in it. The model is not given one.
+        answer: Answer::no_saying(&WORDS.replace("[redacted]", KEY)),
     });
 
     let view = said(&mut bridge.feed, "the same question again", |view| {
@@ -275,6 +279,7 @@ async fn words_with_a_no_reach_the_model_and_the_same_call_may_come_up_again() -
     assert!(folder.path().join("note.txt").exists());
     let told = told(&model);
     assert!(told.iter().any(|result| result.contains(WORDS)), "{told:?}");
+    assert!(!told.iter().any(|result| result.contains(KEY)), "{told:?}");
     let answer = view.settled.last().ok_or("no answer was settled")?;
     let consents: Vec<&Consent> = answer.tools.iter().map(|tool| &tool.consent).collect();
     assert_eq!(
