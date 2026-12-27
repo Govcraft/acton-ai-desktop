@@ -953,6 +953,7 @@ impl ChatWindow {
             &self.caps,
             self.spend.is_some_and(|spend| spend.cap.is_some()) && !self.running.allows_unpriced,
         )
+        .reasoning(|provider| self.settings.effort_of(provider))
     }
 
     /// Opens the list of models, or closes it again.

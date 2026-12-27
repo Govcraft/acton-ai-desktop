@@ -67,6 +67,8 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 
 These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt` and `notify` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
+The app follows edits to its own setup file while it runs, and **Settings** says what counts at once, what waits and what was not taken. It does not follow the command's file.
+
 ## In the command, and only a screen away here
 
 The engine's library has what this needs.

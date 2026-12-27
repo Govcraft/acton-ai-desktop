@@ -176,7 +176,16 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 
 A cap or a price is not taken away here. That is done in the setup file.
 
-The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
+The model and the effort are picked under the message box, as above. Everything else is changed in the setup file.
+
+You can edit the app's own file while the app runs. It is looked at every two seconds:
+
+- A temperature, an effort, a price, a stricter cap, a rule of `deny`, the sizes under `[context]` and how many rounds of tools a turn may take count from your next message. The page lists each under "Changes in this run", as made by an edit to the file.
+- What loosens something, such as a higher cap, is not taken, because the app can't tell who made the edit. The page names it and says what it would mean. Change it on the page, or open another chat, which starts with the file as it is then.
+- Everything else counts when you open another chat or start the app again, and the page names it.
+- A file that can't be used changes nothing, and the page says why.
+
+The `acton-ai` command's file is read when a chat is opened, and edits to it are not followed.
 
 The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and the limits of a turn. Those are three keys under `[defaults]`: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
 

@@ -24,8 +24,8 @@ use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::settings::actor::Settings;
 use acton_ai_desktop::settings::{
-    self, Entry, Feed, ForEyes, GIVEN_BACK, Held, Intent, Intents, Keep, Kept, Listing, Offer,
-    SettingsView, Standing, offer,
+    self, By, Entry, Feed, ForEyes, Found, GIVEN_BACK, Held, Intent, Intents, Keep, Kept, Listing,
+    Offer, SettingsView, Standing, offer,
 };
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::NoFolder;
@@ -517,6 +517,122 @@ async fn a_saved_temperature_is_written_to_the_apps_own_file_and_counts_at_once(
     assert!(written.contains("model = \"model-a\""), "{written}");
     assert!(written.contains("[providers.other]"), "{written}");
 
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+/// What waits of an edit to the file, once the page tells it.
+async fn waits(
+    page: &mut Page,
+    what: &str,
+) -> Result<(Vec<String>, Vec<String>), Box<dyn std::error::Error>> {
+    let view = shown(&mut page.settings, what, |view| {
+        matches!(
+            view.file_news.as_ref().map(|news| &news.found),
+            Some(Found::Waiting { .. })
+        )
+    })
+    .await?;
+    let Some(Found::Waiting { loosens, later }) = view.file_news.map(|news| news.found) else {
+        return Err("nothing waits".into());
+    };
+    Ok((
+        loosens.iter().map(|one| one.key.to_string()).collect(),
+        later.iter().map(ToString::to_string).collect(),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_to_the_apps_own_file_counts_from_the_next_message() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    std::fs::write(
+        rig.file(),
+        rig.text().replace(
+            "temperature = 0.7",
+            "temperature = 1.5\nreasoning_effort = \"high\"",
+        ),
+    )?;
+    let view = page.holds(TEMPERATURE, "1.5").await?;
+    let change = view
+        .record
+        .iter()
+        .find(|change| &*change.key == TEMPERATURE)
+        .ok_or("the change is on record")?;
+    assert_eq!(change.by, By::File);
+    let view = page
+        .holds("providers.local.reasoning_effort", "\"high\"")
+        .await?;
+    assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::High)));
+    assert_eq!(view.file_news, None, "all of the edit counts");
+    page.ask("first").await?;
+
+    assert!(
+        asked_for(&rig.local.requests()[0], 1.5),
+        "{:?}",
+        rig.local.requests()[0]
+    );
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_edit_to_the_file_loosens_is_told_and_not_taken() -> Outcome {
+    let rig = Rig::capped(100).await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    let edited = rig
+        .text()
+        .replace("local = 100", "local = 100000")
+        .replace("model-b", "model-c");
+    std::fs::write(rig.file(), edited)?;
+    let (loosens, later) = waits(&mut page, "what the edit loosens").await?;
+
+    assert_eq!(loosens, ["budget.provider_tokens.local"]);
+    assert_eq!(later, ["providers.other.model"]);
+    let view = page.settings.latest();
+    let cap = setting(&view, "budget.provider_tokens.local").ok_or("the cap is listed")?;
+    assert_eq!(cap.value.as_deref(), Some("100"));
+    assert!(view.record.is_empty(), "{:?}", view.record);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_can_no_longer_be_read_is_told_and_changes_nothing() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    std::fs::write(rig.file(), "temperature = = 1.5")?;
+    let view = shown(&mut page.settings, "that the file is broken", |view| {
+        view.file_news.is_some()
+    })
+    .await?;
+    let found = view.file_news.map(|news| news.found);
+    assert!(
+        matches!(&found, Some(Found::Unusable(why)) if !why.is_empty()),
+        "{found:?}"
+    );
+    assert!(view.record.is_empty(), "{:?}", view.record);
+    page.ask("first").await?;
+    assert!(
+        asked_for(&rig.local.requests()[0], 0.7),
+        "{:?}",
+        rig.local.requests()[0]
+    );
+
+    // An edit that can be read, and counts whole, ends the notice.
+    std::fs::write(
+        rig.file(),
+        rig.text().replace("temperature = 0.7", "temperature = 1.5"),
+    )?;
+    page.holds(TEMPERATURE, "1.5").await?;
+    shown(&mut page.settings, "that the file is well again", |view| {
+        view.file_news.is_none()
+    })
+    .await?;
     page.engine.shutdown().await?;
     Ok(())
 }

@@ -30,6 +30,7 @@ pub use here::{
     waits_for_another_model,
 };
 pub use state::{
-    ASK_AGAIN, Asked, By, Change, Choice, Entry, GIVEN_BACK, Group, Keep, Kept, Listing, NOT_KNOWN,
-    Next, Price, SettingsState, SettingsView, Standing, Takes, Was, grouped,
+    ASK_AGAIN, Asked, By, Change, Choice, Entry, FileNews, Found, GIVEN_BACK, Group, Keep, Kept,
+    Listing, NOT_KNOWN, Next, NotTaken, Price, SettingsState, SettingsView, Standing, Takes, Was,
+    grouped,
 };

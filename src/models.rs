@@ -488,6 +488,20 @@ impl Menu {
         self
     }
 
+    /// The menu with the efforts the setup sets as they are now. The file
+    /// can be edited while the engine runs, and the engine takes another
+    /// effort from it. `of` says what a provider has, and `None` for one
+    /// the engine lists none for.
+    #[must_use]
+    pub fn reasoning(mut self, of: impl Fn(&str) -> Option<Effort>) -> Self {
+        for line in &mut self.lines {
+            if let Some(effort) = of(&line.offer.provider) {
+                line.offer.own_effort = effort;
+            }
+        }
+        self
+    }
+
     /// The line of a provider, by the engine's name for it.
     #[must_use]
     pub fn line(&self, provider: &str) -> Option<&Line> {
@@ -1216,20 +1230,6 @@ base_url = "http://gpu-box.lan:8000/v1"
     }
 
     #[test]
-    fn an_effort_the_setup_sets_for_a_provider_is_known() {
-        let config = setup(
-            r#"
-[providers.local]
-type = "ollama"
-model = "gemma3"
-base_url = "http://127.0.0.1:11434"
-reasoning_effort = "medium"
-
-[providers.plain]
-type = "ollama"
-model = "qwen"
-base_url = "http://127.0.0.1:11434"
-    #[test]
     fn only_the_levels_a_model_has_are_offered() {
         use ReasoningEffort::{High, Low, Minimal};
 
@@ -1261,6 +1261,20 @@ base_url = "http://127.0.0.1:11434"
         assert_eq!(levels(None, None).len(), 1 + ReasoningEffort::ALL.len());
     }
 
+    #[test]
+    fn an_effort_the_setup_sets_for_a_provider_is_known() {
+        let config = setup(
+            r#"
+[providers.local]
+type = "ollama"
+model = "gemma3"
+base_url = "http://127.0.0.1:11434"
+reasoning_effort = "medium"
+
+[providers.plain]
+type = "ollama"
+model = "qwen"
+base_url = "http://127.0.0.1:11434"
 "#,
         );
         let offers = of_setup(&config);

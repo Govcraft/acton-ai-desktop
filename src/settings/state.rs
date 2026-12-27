@@ -18,9 +18,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use acton_ai::llm::ReasoningEffort;
 use acton_ai::types::SettingsTicket;
 
 use super::held::{ForEyes, Held};
+use crate::account::Effort;
 use crate::number::Finite;
 use crate::setup::Candidate;
 
@@ -389,6 +391,9 @@ pub enum By {
     Model,
     /// The program that runs the engine: this app.
     Program,
+    /// The setup file, which was edited while the engine ran. Nobody
+    /// knows by whom.
+    File,
     /// The engine named a caller this build does not know.
     Other,
 }
@@ -423,6 +428,42 @@ pub struct Change {
     pub by: By,
 }
 
+/// A setting the file was changed to loosen, which the engine did not take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotTaken {
+    /// The key.
+    pub key: Arc<str>,
+    /// What the engine says taking it would mean, a sentence for each
+    /// thing it loosens.
+    pub means: Arc<[Arc<str>]>,
+}
+
+/// What the engine found in an edited setup file that does not count yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// The file could not be used, so nothing of it counts. Why, in the
+    /// engine's words.
+    Unusable(Arc<str>),
+    /// The file was read. What it changed that counts at once is among
+    /// the changes of the run, and the rest is here.
+    Waiting {
+        /// What loosens something. The engine does not know who edited
+        /// the file, so it keeps what it has.
+        loosens: Arc<[NotTaken]>,
+        /// The keys that nothing takes while the engine runs.
+        later: Arc<[Arc<str>]>,
+    },
+}
+
+/// The last edit to the setup file of which something does not count yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileNews {
+    /// When the app heard of it, in seconds since 1970.
+    pub at: u64,
+    /// What was found.
+    pub found: Found,
+}
+
 /// The settings as the window draws them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsView {
@@ -440,9 +481,40 @@ pub struct SettingsView {
     pub entries: Arc<[Entry]>,
     /// The changes announced in this run, oldest first.
     pub record: Arc<[Change]>,
+    /// What an edit to the setup file brought that does not count yet.
+    pub file_news: Option<FileNews>,
     /// The change the person last asked for on the page, and what became
     /// of it.
     pub asked: Option<Asked>,
+}
+
+impl FileNews {
+    /// Whether there is anything to tell. A file whose every change counts
+    /// already has nothing.
+    #[must_use]
+    fn says_something(&self) -> bool {
+        match &self.found {
+            Found::Unusable(_) => true,
+            Found::Waiting { loosens, later } => !loosens.is_empty() || !later.is_empty(),
+        }
+    }
+}
+
+impl SettingsView {
+    /// The effort the setup sets for `provider`, as the engine holds it
+    /// now. `None` when the engine lists no effort for it, and
+    /// `Some(None)` when it does and nothing sets it.
+    #[must_use]
+    pub fn effort_of(&self, provider: &str) -> Option<Effort> {
+        let key = format!("providers.{provider}.reasoning_effort");
+        let entry = self.entries.iter().find(|entry| *entry.key == key)?;
+        Some(
+            entry
+                .value
+                .as_deref()
+                .and_then(|value| ReasoningEffort::from_name(value.trim_matches('"'))),
+        )
+    }
 }
 
 /// Something the keeper said, or the person asked for.
@@ -493,6 +565,8 @@ pub enum Event {
         /// Who asked for it.
         by: By,
     },
+    /// It read the setup file again, because someone edited it.
+    FileRead(FileNews),
 }
 
 /// What the actor does about an event.
@@ -536,6 +610,7 @@ pub struct SettingsState {
     /// In the keeper's order.
     entries: Vec<Entry>,
     record: VecDeque<Change>,
+    file_news: Option<FileNews>,
     asked: Option<Asked>,
     /// How many changes the keeper was asked for. The last one's number
     /// is the one an answer has to carry.
@@ -567,6 +642,7 @@ impl SettingsState {
     #[must_use]
     pub fn after(mut self, published: &SettingsView) -> Self {
         self.record = published.record.iter().cloned().collect();
+        self.file_news.clone_from(&published.file_news);
         // The answer to a change that was waiting went to the incarnation
         // that asked, which is gone.
         //
@@ -625,7 +701,23 @@ impl SettingsState {
                 kept,
                 by,
             } => self.changed(at, revision, changes, kept, by),
+            Event::FileRead(news) => {
+                self.file_news = Some(news).filter(FileNews::says_something);
+                // What the next start will have may be another value now,
+                // and no change is announced for that.
+                vec![Effect::Read]
+            }
         }
+    }
+
+    /// What the setting under `key` holds, as a setup file writes it.
+    #[must_use]
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| &*entry.key == key)?
+            .value
+            .as_deref()
     }
 
     /// The person asked for `key` to be `written`.
@@ -899,6 +991,7 @@ impl SettingsState {
             saves_to: self.saves_to.clone(),
             entries: self.entries.iter().cloned().collect(),
             record: self.record.iter().cloned().collect(),
+            file_news: self.file_news.clone(),
             asked: self.asked.clone(),
         }
     }
@@ -960,6 +1053,51 @@ mod tests {
         ("default_provider", "\"local\""),
         ("providers.local.temperature", "0.7"),
     ];
+
+    #[test]
+    fn an_edited_file_is_told_until_an_edit_that_counts_whole() {
+        let mut state = SettingsState::default();
+        let news = |found| FileNews { at: 5, found };
+        let broken = news(Found::Unusable(Arc::from("it is not text")));
+
+        // The list is asked for again: the next start may differ now.
+        assert_eq!(state.apply(Event::FileRead(broken.clone())), [Effect::Read]);
+        assert_eq!(state.view().file_news, Some(broken));
+
+        let waits = news(Found::Waiting {
+            loosens: Arc::from([]),
+            later: Arc::from([Arc::from("mcp_servers.files.command")]),
+        });
+        state.apply(Event::FileRead(waits.clone()));
+        assert_eq!(state.view().file_news, Some(waits.clone()));
+
+        // An actor that is started again still tells it.
+        let again = SettingsState::default().after(&state.view());
+        assert_eq!(again.view().file_news, Some(waits));
+
+        state.apply(Event::FileRead(news(Found::Waiting {
+            loosens: Arc::from([]),
+            later: Arc::from([]),
+        })));
+        assert_eq!(state.view().file_news, None);
+    }
+
+    #[test]
+    fn the_effort_a_provider_has_is_read_from_the_list() {
+        let mut state = SettingsState::default();
+        let mut entries = vec![entry("providers.local.reasoning_effort", "\"xhigh\"")];
+        entries.push(unset("providers.box.reasoning_effort"));
+        state.apply(Event::Listed {
+            revision: 0,
+            file: None,
+            entries,
+        });
+
+        let view = state.view();
+        assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::XHigh)));
+        assert_eq!(view.effort_of("box"), Some(None));
+        assert_eq!(view.effort_of("plan"), None);
+    }
 
     #[test]
     fn nothing_is_listed_until_the_keeper_has_answered() {

@@ -36,9 +36,9 @@ use crate::instructions::Off as FilesOff;
 use crate::memory::MemoryView;
 use crate::models::Running;
 use crate::settings::{
-    APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
-    PICK_ANOTHER_FIRST, Picked, Price, SettingsView, Standing, Takes, Was, grouped, here, offer,
-    waits_for_another_model,
+    APPROVAL, Asked, By, Change, Choice, Entry, FileNews, Found, Group, Held, Keep, Kept, Listing,
+    NOT_KNOWN, Offer, PICK_ANOTHER_FIRST, Picked, Price, SettingsView, Standing, Takes, Was,
+    grouped, here, offer, waits_for_another_model,
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -164,6 +164,7 @@ pub fn change_meta(change: &Change, now_seconds: u64) -> String {
         By::Person => "by you",
         By::Model => "by the model",
         By::Program => "by the app",
+        By::File => "by an edit to the file",
         By::Other => "by a caller this version does not know",
     };
     format!("{kept} · {by} · {}", format::since(change.at, now_seconds))
@@ -468,6 +469,50 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
                 .typeset(Type::META)
                 .child(SharedString::from(format!("In the chat: {}", chat.doing)))
         }))
+}
+
+/// When something in the file counts that no running engine takes.
+const LATER: &str = "when you open another chat or start the app again";
+
+/// What an edit to the setup file brought that does not count yet, a line
+/// for each thing to know.
+#[must_use]
+pub fn file_news(news: &FileNews, entries: &[Entry], now_seconds: u64) -> Vec<String> {
+    let since = format::since(news.at, now_seconds);
+    let named = |key: &str| {
+        entries
+            .iter()
+            .find(|entry| &*entry.key == key)
+            .map_or_else(|| key.to_owned(), called)
+    };
+    let (loosens, later) = match &news.found {
+        Found::Unusable(why) => {
+            return vec![
+                format!("The file was edited {since} and could not be used, so nothing changed."),
+                why.to_string(),
+            ];
+        }
+        Found::Waiting { loosens, later } => (loosens, later),
+    };
+    let mut lines = vec![format!("The file was edited {since}.")];
+    if !loosens.is_empty() {
+        let names: Vec<String> = loosens.iter().map(|one| named(&one.key)).collect();
+        lines.push(format!(
+            "Not taken in this chat, because it loosens something and the app can't tell who \
+             made the edit: {}. It counts {LATER}.",
+            names.join(", ")
+        ));
+        lines.extend(
+            loosens
+                .iter()
+                .flat_map(|one| one.means.iter().map(ToString::to_string)),
+        );
+    }
+    if !later.is_empty() {
+        let names: Vec<String> = later.iter().map(|key| named(key)).collect();
+        lines.push(format!("Counts {LATER}: {}.", names.join(", ")));
+    }
+    lines
 }
 
 /// What can be changed on the page, said at its top.
@@ -1074,6 +1119,23 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
             v_flex()
                 .gap(space::S6)
                 .child(head(shown, palette, cx))
+                .children(shown.view.file_news.as_ref().map(|news| {
+                    let lines = file_news(news, &shown.view.entries, shown.now);
+                    v_flex()
+                        .gap(space::S2)
+                        .px(space::S4)
+                        .py(space::S3)
+                        .rounded(size::RADIUS)
+                        .bg(palette.surf)
+                        .border_1()
+                        .border_color(palette.warn)
+                        .children(lines.into_iter().map(|line| {
+                            div()
+                                .min_w_0()
+                                .typeset(Type::SMALL)
+                                .child(SharedString::from(line))
+                        }))
+                }))
                 .child(
                     div()
                         .px(space::S4)
@@ -1112,6 +1174,7 @@ mod tests {
     use acton_ai::session::note::TokenCap;
 
     use super::*;
+    use crate::settings::NotTaken;
 
     fn candidate(origin: Origin, file: &str) -> Candidate {
         Candidate {
@@ -1146,6 +1209,49 @@ mod tests {
         );
         assert_eq!(choice_line(&choice("on", "")), "on");
         assert_eq!(takes_line(&Takes::OneOf(Arc::from([choice("on", "")]))), "");
+    }
+
+    #[test]
+    fn an_edited_file_is_told_with_what_does_not_count_yet() {
+        let news = |found| FileNews { at: 1_000, found };
+        let cap = Entry {
+            key: Arc::from("budget.provider_tokens.local"),
+            name: Arc::from("token cap"),
+            provider: Some(Arc::from("local")),
+            ..Entry::default()
+        };
+        assert_eq!(
+            file_news(
+                &news(Found::Unusable(Arc::from("line 3 is not TOML"))),
+                &[],
+                1_000
+            ),
+            [
+                "The file was edited just now and could not be used, so nothing changed.",
+                "line 3 is not TOML",
+            ]
+        );
+        assert_eq!(
+            file_news(
+                &news(Found::Waiting {
+                    loosens: Arc::from([NotTaken {
+                        key: cap.key.clone(),
+                        means: Arc::from([Arc::from("The model can use more tokens.")]),
+                    }]),
+                    later: Arc::from([Arc::from("skills.paths")]),
+                }),
+                &[cap],
+                1_120
+            ),
+            [
+                "The file was edited 2 min ago.",
+                "Not taken in this chat, because it loosens something and the app can't tell \
+                 who made the edit: token cap · local. It counts when you open another chat or \
+                 start the app again.",
+                "The model can use more tokens.",
+                "Counts when you open another chat or start the app again: skills.paths.",
+            ]
+        );
     }
 
     #[test]

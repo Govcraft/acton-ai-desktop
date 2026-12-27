@@ -342,6 +342,19 @@ pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
     }
 }
 
+/// The keys of `[cli]` that the app reads on its own, without handing them
+/// to the engine: see [`chat_only`].
+const READ_HERE: [&str; 4] = ["approval", "agents_md", "memory", "default_system_prompt"];
+
+/// Whether what a setup file says for `key` makes a difference to the app
+/// at all, through the engine or without it.
+#[must_use]
+pub fn counts_here<Part: AsRef<str>>(key: &[Part]) -> bool {
+    handed_on(key)
+        || matches!(key, [table, name]
+            if table.as_ref() == "cli" && READ_HERE.contains(&name.as_ref()))
+}
+
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
 const SIGNED_TYPE: &str = "chatgpt";
 
@@ -894,6 +907,14 @@ paths = ["skills"]
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
         assert!(handed_on(&["cli", "notify"]));
+        // What the app reads by itself counts too. The rest of the
+        // command's own settings do not.
+        assert!(counts_here(&["cli", "approval"]));
+        assert!(counts_here(&["cli", "memory"]));
+        assert!(counts_here(&["cli", "notify"]));
+        assert!(counts_here(&["budget", "total_usd"]));
+        assert!(!counts_here(&["cli", "theme"]));
+        assert!(!counts_here(&["defaults", "approval"]));
         assert_eq!(kept["cli"]["notify"], false);
         assert!(kept["cli"].get("approval").is_none());
         assert!(handed_on(&["mcp_servers", "files", "command"]));

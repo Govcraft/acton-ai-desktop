@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::config::{
-    Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ListSettings, SettingChange,
-    SettingEntry, SettingKind, SettingWhen, SettingsList as Listed, SettingsOutcome,
-    WithdrawChange,
+    Caller, ChangeSettings, ConfigChanged, ConfigFileInvalid, ConfigReloaded, ConfirmChange,
+    KeepSetting, ListSettings, SettingChange, SettingEntry, SettingKind, SettingWhen,
+    SettingsList as Listed, SettingsOutcome, WithdrawChange,
 };
 use acton_ai::types::SettingsTicket;
 use acton_reactive::prelude::runtime::mpsc;
@@ -37,8 +37,8 @@ use acton_reactive::prelude::*;
 use super::held::{ForEyes, Held};
 use super::here;
 use super::state::{
-    By, Choice, Effect, Entry, Event, Keep, Kept, Next, Outcome, Price, SettingsState,
-    SettingsView, Takes, Value,
+    By, Choice, Effect, Entry, Event, FileNews, Found, Keep, Kept, Next, NotTaken, Outcome, Price,
+    SettingsState, SettingsView, Takes, Value,
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
@@ -253,6 +253,23 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
                 by: by(changed.by),
             };
             Reply::pending(deliver(advance(actor, event)))
+        })
+        // The app's own file was edited while the engine ran. What counts
+        // of it at once came as a change before this.
+        .mutate_on::<ConfigReloaded>(move |actor, ctx| {
+            let rule = actor.model.state.value(here::APPROVAL);
+            let event = Event::FileRead(FileNews {
+                at: seconds_now(),
+                found: waiting(ctx.message(), rule, lists_tools),
+            });
+            Reply::pending(deliver(advance(actor, event)))
+        })
+        .mutate_on::<ConfigFileInvalid>(|actor, ctx| {
+            let event = Event::FileRead(FileNews {
+                at: seconds_now(),
+                found: Found::Unusable(Arc::from(ctx.message().why.as_str())),
+            });
+            Reply::pending(deliver(advance(actor, event)))
         });
 
     // The window may already be open, so say at once what is known. The
@@ -273,6 +290,8 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
         );
         Reply::pending(async move {
             handle.subscribe::<ConfigChanged>().await;
+            handle.subscribe::<ConfigReloaded>().await;
+            handle.subscribe::<ConfigFileInvalid>().await;
             deliver(asked).await;
         })
     });
@@ -622,7 +641,42 @@ pub fn by(caller: Caller) -> By {
         Caller::Person => By::Person,
         Caller::Model => By::Model,
         Caller::Program => By::Program,
+        Caller::File => By::File,
         _ => By::Other,
+    }
+}
+
+/// What of an edited setup file does not count yet, as far as it makes a
+/// difference to the app. `rule` is what the engine holds for the rule
+/// about changes.
+///
+/// The window has its own reading of that rule: "auto" asks, like "ask".
+/// So an edit that comes to the same rule is not told, and what the engine
+/// says the edit would mean is left out.
+fn waiting(read: &ConfigReloaded, rule: Option<&str>, lists_tools: bool) -> Found {
+    let loosens = read.held.iter().filter_map(|held| {
+        let key: Arc<str> = Arc::from(held.key.join("."));
+        if &*key == here::APPROVAL {
+            let file = held.value.as_ref().map(ToString::to_string);
+            here::next_rule(rule, file.as_deref(), lists_tools)?;
+            return Some(NotTaken {
+                key,
+                means: Arc::from([]),
+            });
+        }
+        setup::counts_here(&held.key).then(|| NotTaken {
+            key,
+            means: held.means.iter().map(|one| Arc::from(&**one)).collect(),
+        })
+    });
+    Found::Waiting {
+        loosens: loosens.collect(),
+        later: read
+            .next_start
+            .iter()
+            .filter(|key| setup::counts_here(key))
+            .map(|key| Arc::from(key.join(".")))
+            .collect(),
     }
 }
 
@@ -875,5 +929,6 @@ mod tests {
         assert_eq!(by(Caller::Person), By::Person);
         assert_eq!(by(Caller::Model), By::Model);
         assert_eq!(by(Caller::Program), By::Program);
+        assert_eq!(by(Caller::File), By::File);
     }
 }
