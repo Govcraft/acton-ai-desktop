@@ -31,6 +31,7 @@ use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
+use crate::typed::Elsewhere;
 
 /// How long a question has to be on screen before an answer to it counts.
 ///
@@ -479,6 +480,9 @@ pub struct ChatView {
     pub leaving: Option<Leaving>,
     /// The tools the person answered "always" for.
     pub always: Arc<BTreeSet<Arc<str>>>,
+    /// What the person typed in the other chats they look for a message in.
+    /// `None` until that is read, and while they look for none.
+    pub typed_elsewhere: Option<Elsewhere>,
 }
 
 impl ChatView {

@@ -60,4 +60,5 @@ pub mod skills;
 pub mod spent;
 pub mod theme;
 pub mod trust;
+pub mod typed;
 pub mod ui;

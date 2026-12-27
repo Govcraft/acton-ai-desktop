@@ -47,6 +47,7 @@ use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
+use crate::typed::Elsewhere;
 
 /// What the app knows of an open chat that the engine's view of it does not
 /// say.
@@ -98,6 +99,8 @@ pub struct Known {
     /// The questions that were answered for the person, by an "always" they
     /// gave before, and that the engine still has as open.
     pub answered: Arc<[AskedCall]>,
+    /// See [`ChatView::typed_elsewhere`].
+    pub typed_elsewhere: Option<Elsewhere>,
 }
 
 /// What there is to say of one row that the engine's row does not hold.
@@ -277,6 +280,7 @@ impl Drawing {
             told: was_told(&view.rows),
             leaving: view.leaving(),
             always: Arc::clone(&known.always),
+            typed_elsewhere: known.typed_elsewhere.clone(),
         }
     }
 

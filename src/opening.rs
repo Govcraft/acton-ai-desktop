@@ -40,6 +40,7 @@ use crate::chat::Queue;
 use crate::library::{NotOpened, OpenChat, Taken};
 use crate::memory::Remembering;
 use crate::records::{self, Recording};
+use crate::typed::Typing;
 
 /// The chat as it is open now.
 #[derive(Clone, Debug)]
@@ -54,6 +55,8 @@ pub struct Open {
     pub session: Session,
     /// The records of its turns.
     pub recording: Recording,
+    /// Where what the person types in it is kept.
+    pub typing: Typing,
     /// The conversation the store had for the chat when it was last taken.
     /// `None` where it could not be taken yet.
     pub saved_as: Option<ConversationId>,
@@ -118,6 +121,8 @@ pub(crate) struct Opener {
     pub(crate) copies: Option<ActorHandle>,
     /// The engine's actor that writes the records of the turns.
     pub(crate) records: Option<records::Keeper>,
+    /// The engine's actor that keeps what the person types.
+    pub(crate) typed: Option<ActorHandle>,
 }
 
 /// What of a chat there is already.
@@ -188,6 +193,12 @@ impl Opener {
             }
             _ => Recording::default(),
         };
+        let typing = match (&self.typed, &saved_as) {
+            (Some(typed), Some(id)) => {
+                Typing::of(typed, id, before.saved_as.as_ref(), &before.rows).await
+            }
+            _ => Typing::default(),
+        };
 
         let mut opening = OpenSession::new(&self.ai, &conversation)
             .with_rows(before.rows)
@@ -222,6 +233,7 @@ impl Opener {
             conversation,
             session,
             recording,
+            typing,
             saved_as: saved_as.or(before.saved_as),
             somebody,
         })
@@ -252,6 +264,8 @@ impl Opener {
             added: opened.added.clone(),
             rows,
             settings: (*last.session.view().settings.own).clone(),
+            // What was typed there can be found in this one too.
+            saved_as: last.saved_as.clone(),
             ..Before::default()
         };
         self.open(last.nth + 1, Some(taken), before).await

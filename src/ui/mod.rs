@@ -33,6 +33,7 @@ mod reason;
 mod remedy;
 mod remembered;
 mod reveal;
+mod searching;
 mod sent;
 mod settings;
 mod setup;

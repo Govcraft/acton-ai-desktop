@@ -24,6 +24,7 @@ use acton_ai_desktop::mention;
 use acton_ai_desktop::opening::{Again, Open, Standing};
 use acton_ai_desktop::records::Recording;
 use acton_ai_desktop::roster::Roster;
+use acton_ai_desktop::typed::Typing;
 use acton_ai_testkit::{MockServer, Round};
 use runtime::sync::watch;
 use serde_json::json;
@@ -98,6 +99,7 @@ impl Rig {
             conversation,
             session: session.clone(),
             recording: Recording::default(),
+            typing: Typing::default(),
             saved_as: None,
             somebody: Arc::new(session.attend().await),
         }));
@@ -189,6 +191,7 @@ impl Rig {
             somebody: Arc::new(session.attend().await),
             session,
             recording: Recording::default(),
+            typing: Typing::default(),
             saved_as: None,
         }));
         Ok(())

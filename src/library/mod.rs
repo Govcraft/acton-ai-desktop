@@ -20,12 +20,14 @@
 //! ├── library         owns the list, the titles and the deletions
 //! memory_store        the engine's store actor, on the app's own file
 //! records remover     the engine's own: a deleted chat takes the records of
-//!                     its turns with it, and the copies of changed files
+//!                     its turns with it, the copies of changed files and
+//!                     what was typed in it
 //! ```
 //!
 //! The records themselves are written by the engine that answers
 //! ([`crate::records`]), in a folder beside the chats, and so are the copies
-//! of the files its tools change ([`crate::copies`]).
+//! of the files its tools change ([`crate::copies`]) and what the person
+//! types ([`crate::typed`]).
 
 mod actor;
 pub mod id;
@@ -35,6 +37,7 @@ pub mod place;
 pub mod state;
 mod store;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -188,6 +191,13 @@ impl OpenChat {
     pub fn records(&self) -> Option<RecordsConfig> {
         let files = self.shelf.place.files()?;
         Some(RecordsConfig::new(files.turns))
+    }
+
+    /// Where what the person types in the chats goes. `None` where the chats
+    /// are kept nowhere.
+    #[must_use]
+    pub fn typed(&self) -> Option<PathBuf> {
+        Some(self.shelf.place.files()?.typed)
     }
 
     /// Where the copies of the files the chats change go. `None` where the

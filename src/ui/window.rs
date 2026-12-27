@@ -48,6 +48,7 @@ use super::reason::{self, Reason, Written};
 use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
+use super::searching::{self, Searching};
 use super::skills::{Skills, Then};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
@@ -88,6 +89,7 @@ use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::started::StartedIn;
 use crate::trust::{Folder, Tools};
+use crate::typed;
 
 actions!(
     chat,
@@ -97,7 +99,9 @@ actions!(
         /// Open the page that says what a person can do, or close it.
         ToggleHelp,
         /// Go to the field that finds a saved chat.
-        FindChat
+        FindChat,
+        /// Find a message that was sent earlier, or the one before it.
+        FindMessage
     ]
 );
 
@@ -120,6 +124,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT)),
         KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),
         KeyBinding::new("f3", FindChat, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-r", FindMessage, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -451,6 +456,11 @@ pub struct ChatWindow {
     /// What the person sent in this chat before this window had it, and
     /// how many of its turns are among that.
     typed: (Vec<Arc<str>>, usize),
+    /// What was being written when a message that was found took its place,
+    /// each with how many messages had been sent by then.
+    aside: Vec<(usize, Arc<str>)>,
+    /// The search for an earlier message, while the person is in one.
+    searching: Option<Searching>,
     /// The chats whose earlier versions the person wants to see.
     unfolded: HashSet<ChatId>,
     /// The field that finds a saved chat, and where the person is in what
@@ -776,6 +786,8 @@ impl ChatWindow {
                         }
                         cx.notify();
                     }
+                    // The person went on writing.
+                    InputEvent::Focus => this.leave_the_search(cx),
                     _ => {}
                 }
             },
@@ -893,6 +905,8 @@ impl ChatWindow {
             awaited: None,
             recall: Recall::default(),
             typed: (typed, before),
+            aside: Vec::new(),
+            searching: None,
             missed: None,
             not_sent: None,
             beside: Beside::default(),
@@ -1752,6 +1766,7 @@ impl ChatWindow {
             self.look_at(None);
         }
         self.front = front;
+        self.leave_the_search(cx);
         match front {
             Front::Chat => self
                 .composer
@@ -2698,6 +2713,7 @@ impl ChatWindow {
             // What came after the message is not in the chat any more, and
             // the person can still bring it back to the box.
             self.typed = (self.sent_here(), turns.len());
+            self.aside.clear();
             self.reopened = view.opening;
             turns::Change::Replaced { count: turns.len() }
         };
@@ -2711,6 +2727,9 @@ impl ChatWindow {
         self.remedies = Arc::clone(&view.remedies);
         self.sent.clone_from(&view.sent);
         self.records.clone_from(&view.records);
+        if let (Some(searching), Some(typed)) = (&mut self.searching, &view.typed_elsewhere) {
+            searching.hears(typed);
+        }
         let card = self.follow_back(view, window, cx);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
@@ -3360,9 +3379,90 @@ impl ChatWindow {
     /// What the person sent in this chat, the oldest first, also what came
     /// after a message the chat went back to.
     pub(super) fn sent_here(&self) -> Vec<Arc<str>> {
+        searching::with_aside(self.really_sent(), &self.aside)
+    }
+
+    /// The same without what was only written and then put aside.
+    fn really_sent(&self) -> Vec<Arc<str>> {
         let (typed, known) = &self.typed;
         let since = self.turns.get(*known..).unwrap_or_default();
         sent_list(typed.iter().cloned().chain(turns::sent(since)))
+    }
+
+    /// Begins to look for an earlier message, or goes to the one before the
+    /// one that is shown.
+    fn find_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(searching) = &mut self.searching {
+            searching.older();
+            cx.notify();
+            return;
+        }
+        self.back_to_the_chat(window, cx);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(searching::FIND));
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value();
+                    if let Some(searching) = &mut this.searching {
+                        searching.typed(&text);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.take_found(window, cx),
+                _ => {}
+            },
+        );
+        let folder = self.tools_folder().map(Path::to_string_lossy);
+        let open = self.open_chat.as_ref();
+        let others = typed::searched(&self.saved.chats, open, folder.as_deref());
+        let searching = Searching::new(input.clone(), &self.sent_here(), &others, events);
+        self.intents.send(Intent::ReadTyped {
+            of: searching.looks_in(),
+        });
+        self.searching = Some(searching);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Ends the search. The message box is as it was before.
+    fn leave_the_search(&mut self, cx: &mut Context<Self>) {
+        if self.searching.take().is_some() {
+            self.intents.send(Intent::ReadTyped { of: Vec::new() });
+            cx.notify();
+        }
+    }
+
+    /// Goes to the message before the one that is shown, or to the one
+    /// after it.
+    pub(super) fn step_search(&mut self, way: Way, cx: &mut Context<Self>) {
+        if let Some(searching) = &mut self.searching {
+            match way {
+                Way::Up => searching.older(),
+                Way::Down => searching.newer(),
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Puts the message that was found in the box. Sending it is up to the
+    /// person, and what they were writing is one Up away.
+    pub(super) fn take_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.searching.as_ref().and_then(Searching::found) else {
+            return;
+        };
+        self.leave_the_search(cx);
+        let written = self.composer.read(cx).value();
+        if !written.trim().is_empty() {
+            let sent = self.really_sent().len();
+            self.aside.push((sent, Arc::from(written.as_ref())));
+        }
+        self.recall.forget();
+        self.write(&text, window, cx);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
     /// Puts an earlier message in the box, or what was being written
@@ -3701,6 +3801,10 @@ impl ChatWindow {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.finding.is_focused(window, cx) {
             self.leave_finding(window, cx);
+        } else if self.searching.is_some() {
+            self.leave_the_search(cx);
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
         } else if self.front != Front::Chat {
             self.back_to_the_chat(window, cx);
         } else if let Some(approval) = self.writing_no(window, cx) {
@@ -4218,7 +4322,12 @@ impl ChatWindow {
             .as_ref()
             .and_then(mentions::Files::list)
             .map(|picker| mentions::list(picker, palette, cx))
-            .or_else(|| self.skills.list(palette, cx));
+            .or_else(|| self.skills.list(palette, cx))
+            .filter(|_| self.searching.is_none());
+        let search = self
+            .searching
+            .as_ref()
+            .map(|searching| searching::panel(searching, palette, cx));
         v_flex()
             .flex_none()
             .px(space::S7)
@@ -4229,52 +4338,58 @@ impl ChatWindow {
             .children(queued::list(&self.queue, self.waits_for(), palette, cx))
             .children(copied::row(&self.beside, palette, cx))
             .child(
-                h_flex()
+                // The keys of the search are not the ones of the message box.
+                div()
                     .relative()
-                    .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
-                        if !enter.shift && !enter.secondary {
-                            this.pick_by_key(true, window, cx);
-                        }
-                    }))
-                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                        this.pick_by_key(false, window, cx);
-                    }))
-                    .capture_action(
-                        cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)),
-                    )
-                    .capture_action(
-                        cx.listener(|this, _: &MoveUp, window, cx| this.step(Way::Up, window, cx)),
-                    )
-                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                        this.step(Way::Down, window, cx);
-                    }))
-                    .items_end()
-                    .gap(space::S3)
-                    .px(space::S4)
-                    .py(space::S3)
-                    .rounded(size::RADIUS)
-                    .bg(palette.surf)
-                    .border_1()
-                    .border_color(palette.line)
                     .child(
-                        div()
-                            .flex_none()
-                            .pb(space::S2)
-                            .typeset(Type::PROMPT)
-                            .text_color(palette.ink)
-                            .child("›"),
+                        h_flex()
+                            .relative()
+                            .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                                if !enter.shift && !enter.secondary {
+                                    this.pick_by_key(true, window, cx);
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                this.pick_by_key(false, window, cx);
+                            }))
+                            .capture_action(
+                                cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)),
+                            )
+                            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                this.step(Way::Up, window, cx)
+                            }))
+                            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                                this.step(Way::Down, window, cx);
+                            }))
+                            .items_end()
+                            .gap(space::S3)
+                            .px(space::S4)
+                            .py(space::S3)
+                            .rounded(size::RADIUS)
+                            .bg(palette.surf)
+                            .border_1()
+                            .border_color(palette.line)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .pb(space::S2)
+                                    .typeset(Type::PROMPT)
+                                    .text_color(palette.ink)
+                                    .child("›"),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.composer)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .aria_label("Message the model"),
+                                ),
+                            )
+                            .children(send)
+                            .children(stop)
+                            .children(files),
                     )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Textarea::new(&self.composer)
-                                .appearance(false)
-                                .bordered(false)
-                                .aria_label("Message the model"),
-                        ),
-                    )
-                    .children(send)
-                    .children(stop)
-                    .children(files),
+                    .children(search),
             )
             .children(command.map(|says| {
                 div()
@@ -4416,6 +4531,9 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleHelp, window, cx| this.toggle_help(window, cx)))
             .on_action(cx.listener(|this, _: &FindChat, window, cx| this.find_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &FindMessage, window, cx| {
+                this.find_message(window, cx);
+            }))
             .bg(palette.bg)
             .text_color(palette.text)
             .typeset(Type::UI)

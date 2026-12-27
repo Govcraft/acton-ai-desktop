@@ -371,7 +371,8 @@ async fn everything_that_cannot_be_removed_with_a_chat_is_named() -> Outcome {
         std::fs::write(in_the_way, "in the way")?;
     }
     let typed = data.path().join("typed").join(format!("{of_the_chat}.txt"));
-    std::fs::create_dir_all(&typed)?;
+    std::fs::remove_file(&typed)?;
+    std::fs::create_dir(&typed)?;
     let id = chat.id().clone();
     drop(chat);
     library.intents.send(LibraryIntent::Delete(id));

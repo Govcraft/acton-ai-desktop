@@ -114,6 +114,11 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
             "Up, Down",
             "Bring back what you sent earlier in this chat, and go the other way.",
         )),
+        Some(entry(
+            "Ctrl R",
+            "Finds a message you sent earlier by some letters of it, in this chat and in the other \
+             saved ones.",
+        )),
         files.then_some(entry(
             "@",
             "Names a file or a folder of the project, from a list that follows what you type. A \

@@ -60,6 +60,7 @@ use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::skills;
 use crate::spent::{self, Keeper, Spent};
 use crate::trust::{self, Changes, Closed, Folder, NoFolder, Safeguards, Sandbox, Tools};
+use crate::typed;
 
 /// What the model is told it is, where the person says nothing about it.
 const ROLE: &str = "You are a helpful assistant in a desktop app.";
@@ -1074,6 +1075,7 @@ impl Engine {
         };
         let kept = saved.as_ref().filter(|_| taken.is_some());
         let records = records::Keeper::start(&ai, kept, records_limit, about).await;
+        let typed = typed::start(&ai, kept).await;
         // Only the tools change files, so a chat without them has no use
         // for copies.
         let copies = match (&tools, &taken) {
@@ -1104,6 +1106,7 @@ impl Engine {
             instructions: steering.by.clone(),
             copies,
             records,
+            typed,
         };
         let before = Before {
             messages,
@@ -1181,6 +1184,7 @@ impl Engine {
             told: false,
             leaving: None,
             always: Arc::default(),
+            typed_elsewhere: None,
         });
 
         let config = ActorConfig::for_supervised_child(

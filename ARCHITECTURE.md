@@ -208,7 +208,7 @@ sequenceDiagram
 - *Taking one back is asked for, not done by the window.* `Intent::TakeBack` names the message, and the next view says what was taken (`Queue::taken`). If the message went first, or is on its way into the turn, nothing comes back, so a message is never both sent and in the box.
 - *Another model.* A pick made while messages wait pauses them (`Intent::Pause`) until that model has taken over, and `Intent::GoOn` lets them go. When it did not take over, `Intent::Hold` leaves them with the person. When it needs a new engine, the window sends `Intent::HandOver` and stops the engine only when a view says `is_handed_over`: the front says so once the session has answered for every message the person sent before. The queue goes along in `Carried`. The next engine keeps them until its window says `GoOn`.
 
-`ui::queued` draws the list. `acton_ai::input::Recall` is the way back through earlier messages with `Up` and `Down`, a plain value the window keeps, since what stands in the box is the window's alone.
+`ui::queued` draws the list. `acton_ai::input::Recall` is the way back through earlier messages with `Up` and `Down`, a plain value the window keeps, since what stands in the box is the window's alone. `acton_ai::input::Search`, which finds one by its letters, is another (`ui::searching`). What was typed in other chats comes from the engine ("What the person typed" below).
 
 **A command of the person's own.** A submitted text that starts with `!` is a command. The session has the engine's `shell` actor run it, in the folder the tools work in, puts it on record for the model and saves it. What it prints comes to the front, which is named in the `Submit`:
 
@@ -582,7 +582,7 @@ flowchart TD
     subgraph engine["Workers: an engine's runtime, one at a time"]
         F["front"]
         S["the engine's session"]
-        TR["turn records, kept files<br/>acton-ai's actors"]
+        TR["turn records, kept files,<br/>typed messages<br/>acton-ai's actors"]
     end
     SH -- "LibraryIntent (queue)" --> L
     L -- "LibraryView (latest value)" --> SH
@@ -623,10 +623,20 @@ The parts, all in `library`:
 - *An earlier turn is read from its record when the person asks for it.* `Intent::Look` names a turn, or the last one. The front starts a tracked task that asks the engine for it with `ReadContext` (`Recording::read`), and the answer comes back as a message. The engine says what the turn sent (`ContextSent`: its last request, that it asked no model, that its record is gone, or why it cannot be read) and which turns are beside it, and never offers the running one. `chat::look` keeps which turn is shown: an answer about a turn the person has left meanwhile is dropped, and a turn that ends leaves the page where it is. When the engine does not answer, the page stays and says why (`WasSent::not_there`). As a front starts it reads the last record the same way, so a chat that is opened again has its figures before the next turn.
 - *What changed since the last turn is the engine's to say.* A record that is kept comes back with the setup of the turn before it, also when that was another run's. `records::MadeWith` holds what `Setup::change_from` found and the providers that took over. The front reads it from the view and puts it on the answer's `Row`, and is not saved with the chat. A turn whose record is only in memory says nothing, as there is nothing to hold it against.
 - *A turn never fails for its record.* Where the engine cannot begin one, the turn goes on and the person is told (`Without::Record`). A chat that is saved nowhere and a setup with `record_chat = false` have no records, and the window then cannot say what the model was sent.
-- *Deleting is the library's runtime's.* The engine's `RecordsRemover` runs beside the store, which is where a deletion is told of. It gets every folder the engine keeps something of a chat in (`Place::files`, `ChatFiles::to_remove`): the records, the copies of changed files, and the runs and typed messages, which the app does not make yet. It tells what came of it (`RecordsRemoved`), and the library keeps the path of everything that is left, with the reason, until the person has read them (`LibraryView::remains`). They are no `Notice`, because a later notice would take their place and nothing else leads to them once the chat is gone.
+- *Deleting is the library's runtime's.* The engine's `RecordsRemover` runs beside the store, which is where a deletion is told of. It gets every folder the engine keeps something of a chat in (`Place::files`, `ChatFiles::to_remove`): the records, the copies of changed files, what was typed, and the runs, which the app does not make yet. It tells what came of it (`RecordsRemoved`), and the library keeps the path of everything that is left, with the reason, until the person has read them (`LibraryView::remains`). They are no `Notice`, because a later notice would take their place and nothing else leads to them once the chat is gone.
 - *A chat is let go of when its last record is written.* The engine's session does both as it closes, in that order. So no window can delete a chat whose record is still being written, which would leave the file behind.
 
 `tests/turn_records.rs` checks these on real files.
+
+**What the person typed is kept by the engine as well.** `acton_ai::input::TypedMessages`, an actor in the runtime of the engine that answers, keeps each message the person sent in a file of its conversation, `typed/<conversation>.txt` beside the chats, with known keys taken out. `typed` is the app's side of it and draws nothing.
+
+- *A message is kept once the session has taken it.* The front hears from the session what became of a `Submit`. One that was refused went nowhere and is not kept. The front sends `KeepTyped` and does not wait for the disk.
+- *What was typed in other chats is read when a search begins.* `Intent::ReadTyped` names the conversations. The front asks the engine's actor with its own address to answer to, so its mailbox goes on, and the answer goes into the view (`ChatView::typed_elsewhere`). The same intent with no names lets go of it, so it does not stay in memory after the search.
+- *Which chats those are is `typed::searched`'s to say*, a pure function over the library's list.
+- *A file with nothing in it begins with what the chat has.* As an engine takes a chat, `Typing::of` looks. After the chat went back, the new conversation begins with what was typed in the one it went on from. A chat from before the app kept any begins with the questions and commands of its rows.
+- *Deleting is the library's runtime's*, as with the records.
+
+`tests/typed_messages.rs` checks these on real files.
 
 **The copies of changed files are the engine's too.** `acton_ai::kept_files::KeptFiles`, an actor in the runtime of the engine that answers, copies a file before `write_file` or `edit_file` changes it, to `kept/<conversation>/` beside the chats. It counts the commands that ran, because nobody knows what those change. `copies` is the app's side of it and draws nothing.
 

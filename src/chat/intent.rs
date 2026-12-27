@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use acton_ai::messages::Image;
-use acton_ai::types::{ProposalId, TurnId};
+use acton_ai::types::{ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 
 use super::proposal::Verdict;
@@ -118,6 +118,13 @@ pub enum Intent {
     OpenAgain,
     /// Undo the last going back.
     Undo,
+    /// Read what the person typed in other chats, to find a message in it.
+    /// The view has it once it is read ([`ChatView::typed_elsewhere`]). With no
+    /// chats the view lets go of it.
+    ReadTyped {
+        /// The conversations of those chats.
+        of: Vec<ConversationId>,
+    },
     /// Leave the files as they are, or put away what came of a going back.
     Stay,
 }

@@ -27,6 +27,11 @@ You can type the next message while the model works. `Enter` puts it in line abo
 
 `Up` in the first line of the box brings back what you sent earlier in this chat, one message at a time, and `Down` goes the other way, back to what you were writing.
 
+`Ctrl+R` finds a message by some letters of it. A field opens over the message box, and the newest message that has the letters is shown above it. `Up`, or `Ctrl+R` again, goes to an older one, and `Down` to a newer one. `Enter` puts it in the message box, where you can change it before you send it, and `Esc` goes back to what you were writing. When you take a message while the box holds one you had not sent, `Up` brings that one back.
+
+- The messages of this chat come first, then those of your other saved chats, the chat used last first. A message from another chat says which one.
+- The other chats are those of the same folder and those without one, at most the 50 used last. A chat you last opened before the app kept what you type is searched once you have opened it again.
+
 A message that starts with `!` is a command of your own, such as `!git status`. See "Your own commands" below.
 
 ### Which model answers
@@ -261,6 +266,7 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
   - **Go back**, at the head of a turn, shows the files the model's tools changed from that message on, and what would become of each. Nothing changes until you press the button that says what goes back: the files, the chat, or both. A file you or another program changed after the model stays, unless you mark it to go back too. **Undo** brings the files back as they were before you did it. When only the files go back, the model reads with your next message which of them are different now.
   - What commands and the tools of other programs changed is not undone. The card says how often the model used them, and names a turn whose changes nobody knows as such.
   - A file that goes back is written anew: it keeps its permissions, and not its owner, its access lists or its extended attributes. Another hard link to it keeps the newer content. A folder the model made stays. A program that writes to a file in the instant it goes back loses that write. After a crash in the middle of it, a file named `.acton-ai-turn_…` can be left beside yours, and you can delete it.
+- What you type is kept with each saved chat as well, in the folder `typed` beside the chats, so that `Ctrl+R` can find it from another chat. It has each message as you sent it, `!` commands included, with the keys and tokens named above taken out. Only you can read it, the model's tools are kept out of it, and what you typed in a chat goes when the chat is deleted.
 - **Go back** can take the chat itself back to before a message as well. It goes on from there under its own name, and the message is in the message box to be changed and sent again. Nothing is deleted: the chat as it was is kept as an earlier version, which the sidebar has under the chat, and the note over the message box has a button that opens it. An earlier version you go on with is a chat like any other from then on.
   - When the files stay as they are, the model reads with your next message which of them hold changes it does not see being made any more.
   - Your permissions given with "Always", your settings and the messages the up arrow brings back stay. The records of the turns stay with the earlier version. What the turns cost still counts.
@@ -271,7 +277,7 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 - Closing the app right after an answer loses nothing: the app finishes saving before it quits, and gives up only after five seconds if something else keeps the file busy.
 - When a newer version of the app changes how the chats are kept, it first copies them to a file beside `chats.db`, such as `chats.before-upgrade-from-9.db`, and tells you where the copy is. If the copy cannot be made, the chats are left as they are and nothing is saved until that is fixed. An older version of the app does not open chats that a newer one wrote: it says so and changes nothing.
 - Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The engine's store keeps track of that. An older version of the app kept a folder `chat-locks` beside the file for it, which nothing uses any more.
-- A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`, their records in `turns-stand-in` and their copies of files in `kept-stand-in`.
+- A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`, their records in `turns-stand-in`, their copies of files in `kept-stand-in` and what was typed in them in `typed-stand-in`.
 - `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone. What such a run remembers about projects is kept there too.
 
 The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.

@@ -28,6 +28,7 @@ use std::time::Duration;
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
+use acton_ai::input::{KeepTyped, ReadTyped, TypedRead};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
 use acton_ai::record::ContextAt;
@@ -43,7 +44,7 @@ use acton_ai::session::rules::Refusal;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
 use acton_ai::shell::{CommandEnded, CommandPrinted, CommandStarted, OutputShown};
-use acton_ai::types::{CommandId, ProposalId, TurnId};
+use acton_ai::types::{CommandId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
@@ -255,6 +256,11 @@ pub struct Front {
     /// they were sent, with what the person gets back if it does not take
     /// them.
     unanswered: Vec<(EntryId, Question)>,
+    /// What the session has taken of that and is not kept yet, and who
+    /// keeps it.
+    typed: Vec<(ActorHandle, KeepTyped)>,
+    /// Whether the person looks for a message they typed.
+    looks_for_typed: bool,
     /// Whether the chat is about to go on in another engine.
     leaving: bool,
     /// Whether the session is closed, and so says nothing any more.
@@ -386,13 +392,16 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
         .mutate_on::<Moved>(|actor, _| Reply::pending(take_in(actor).go()))
         .mutate_on::<Submitted>(|actor, ctx| {
             let Submitted { row, refused } = ctx.message();
-            if let Some(why) = refused {
-                tracing::warn!(?why, "the chat did not take a message");
-                if let Some(why) = not_sent(why) {
-                    give_back(actor, row, why);
+            match refused {
+                Some(why) => {
+                    tracing::warn!(?why, "the chat did not take a message");
+                    if let Some(why) = not_sent(why) {
+                        give_back(actor, row, why);
+                    }
+                    actor.model.unanswered.retain(|(it, _)| it != row);
                 }
+                None => were_taken(&mut actor.model, |it, _| it == row),
             }
-            actor.model.unanswered.retain(|(it, _)| it != row);
             Reply::pending(take_in(actor).go())
         })
         .mutate_on::<IsClosed>(|actor, ctx| {
@@ -554,6 +563,14 @@ fn of_the_records(front: &mut ManagedActor<Idle, Front>) {
             let FromTheRecords { asked, answer } = ctx.message().clone();
             actor.model.look.read(asked.as_ref(), answer);
             publish(actor);
+        })
+        .mutate_on_sync::<TypedRead>(|actor, ctx| {
+            // The person may have found what they looked for by now.
+            if actor.model.looks_for_typed {
+                let typed = ctx.message().typed.clone();
+                actor.model.known.typed_elsewhere = Some(typed.into());
+                publish(actor);
+            }
         })
         .mutate_on_sync::<OfTheRecords>(|actor, ctx| {
             let OfTheRecords(news) = ctx.message().clone();
@@ -804,6 +821,8 @@ struct Bundle {
     opening: usize,
     from: ActorHandle,
     parcels: Vec<Parcel>,
+    /// What the person typed, and who keeps it.
+    typed: Vec<(ActorHandle, KeepTyped)>,
 }
 
 impl Bundle {
@@ -812,6 +831,9 @@ impl Bundle {
     /// The one thing a handler of the front waits for. It waits while the
     /// session is started again, which needs nothing from the front.
     async fn go(self) {
+        for (keeper, typed) in self.typed {
+            keeper.send(typed).await;
+        }
         if self.parcels.is_empty() {
             return;
         }
@@ -854,12 +876,13 @@ impl Bundle {
     }
 }
 
-fn bundle(actor: &Running, parcels: Vec<Parcel>) -> Bundle {
+fn bundle(actor: &mut Running, parcels: Vec<Parcel>) -> Bundle {
     Bundle {
         session: session_of(actor),
         opening: actor.model.known.opening,
         from: actor.handle().clone(),
         parcels,
+        typed: std::mem::take(&mut actor.model.typed),
     }
 }
 
@@ -924,6 +947,10 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             }
             None
         }
+        Intent::ReadTyped { of } => {
+            read_typed(actor, of.clone());
+            None
+        }
         Intent::GoBack { .. }
         | Intent::PutBack { .. }
         | Intent::TakeTheChatBack
@@ -977,6 +1004,32 @@ fn turn_back(actor: &mut Running, intent: &Intent) {
     }
 }
 
+/// Has what the person typed in the chats `of` read. It comes as a message.
+fn read_typed(actor: &mut Running, of: Vec<ConversationId>) {
+    actor.model.known.typed_elsewhere = None;
+    actor.model.looks_for_typed = !of.is_empty();
+    let open = actor.model.open.as_ref();
+    if of.is_empty() {
+        return;
+    }
+    let Some(keeper) = open.and_then(|open| open.typing.keeper().cloned()) else {
+        // Nobody keeps any, so there is nothing to wait for.
+        actor.model.known.typed_elsewhere = Some(Arc::default());
+        publish(actor);
+        return;
+    };
+    let front = actor.handle().clone();
+    let asks = front.create_envelope(Some(keeper.reply_address()));
+    let stopping = actor.model.stopping.clone();
+    drop(front.tracker().spawn(async move {
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => {}
+            () = asks.send(ReadTyped::new(of)) => {}
+        }
+    }));
+}
+
 /// Takes away what is said of a going back that is over or was not picked.
 fn put_away(actor: &mut Running) {
     actor.model.known.back = None;
@@ -1023,6 +1076,20 @@ fn submit(actor: &mut Running, said: Question) -> Submit {
     let submit = Submit::new(said).printing_to(actor.handle(), ROOM);
     actor.model.unanswered.push((submit.row().clone(), returns));
     submit
+}
+
+/// The session has the messages that `is_there` says, so what the person
+/// typed is to be kept.
+fn were_taken(model: &mut Front, is_there: impl Fn(&EntryId, &View) -> bool) {
+    let (taken, unanswered) = std::mem::take(&mut model.unanswered)
+        .into_iter()
+        .partition(|(row, _)| is_there(row, &model.view));
+    model.unanswered = unanswered;
+    let taken: Vec<(EntryId, Question)> = taken;
+    if let Some(open) = &model.open {
+        let typed = taken.iter().map(|(_, said)| open.typing.keeps(&said.text));
+        model.typed.extend(typed.flatten());
+    }
 }
 
 /// Gives the message `row` back to the person, unless the session has said
@@ -1242,7 +1309,7 @@ fn take_in(actor: &mut Running) -> Bundle {
     // An answer is lost with the session that would have given it, when its
     // supervisor starts another. Seeing the message is as good.
     let model = &mut actor.model;
-    model.unanswered.retain(|(row, _)| !has(&model.view, row));
+    were_taken(model, |row, view| has(view, row));
     let row = |view: &View| view.turn.as_ref().map(|turn| turn.row.clone());
     if row(&actor.model.view).is_some() && row(&actor.model.view) != row(&before) {
         // What was said of the last turn's record is not about this one.
