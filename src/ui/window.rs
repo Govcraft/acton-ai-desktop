@@ -3263,8 +3263,10 @@ impl ChatWindow {
             .border_b_1()
             .border_color(palette.line)
             .child(
+                // A long title gives way to the note about the tools.
                 div()
-                    .min_w_0()
+                    .flex_1()
+                    .min_w(px(72.0))
                     .truncate()
                     .typeset(Type::HEADING)
                     .child(self.title()),
@@ -3315,6 +3317,7 @@ impl ChatWindow {
                 .child(
                     div()
                         .min_w_0()
+                        .max_w(px(320.0))
                         .truncate()
                         .child(format!("· in {}", self.folder)),
                 ),
