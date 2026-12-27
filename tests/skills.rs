@@ -2,17 +2,17 @@
 //! ones of a setup file, which a scripted model looks at by itself, and the
 //! ones a person starts by their name, a project's among them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use acton_ai::agreements::{Answer, FileShown};
-use acton_ai::skills::SkillSource;
+use acton_ai::skills::{OfferedSkill, SkillSource};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Consent, Intent, NotSent};
 use acton_ai_desktop::engine::{self, Background, Engine, Opened};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
-use acton_ai_desktop::skills::{self, Became, Places, Skill, SkillsView};
+use acton_ai_desktop::skills::{self, Became, Places, SkillsView};
 use acton_ai_desktop::trust::{Folder, NoFolder};
 use acton_ai_testkit::{MockServer, Round, tool_named, tool_results};
 use serde_json::json;
@@ -124,10 +124,60 @@ async fn ask(bridge: &mut Bridge) -> Fallible<ChatView> {
     until(bridge, at_rest(2)).await
 }
 
+/// A skill as a front end shows it.
+#[derive(Clone, Debug)]
+struct Skill {
+    name: String,
+    description: String,
+    file: PathBuf,
+    source: SkillSource,
+    asks_first: bool,
+    /// The file as the person is shown it, for one of the project.
+    shown: Option<FileShown>,
+}
+
+impl From<OfferedSkill<'_>> for Skill {
+    fn from(offered: OfferedSkill<'_>) -> Self {
+        Self {
+            name: offered.skill.name().to_owned(),
+            description: offered.skill.description().to_owned(),
+            file: offered.skill.info.path.clone(),
+            source: offered.source,
+            asks_first: offered.asks_first(),
+            shown: offered.project.map(|theirs| theirs.shown.clone()),
+        }
+    }
+}
+
+/// The skills `view` has.
+fn there(view: &SkillsView) -> Vec<Skill> {
+    let read = view.read.as_deref();
+    let all = read.map_or_else(Vec::new, |read| read.all(skills::is_command));
+    all.into_iter().map(Skill::from).collect()
+}
+
 /// The skills the engine has.
 fn kept(engine: &Engine) -> Vec<Skill> {
-    let read = engine.skills().feed.latest().read;
-    read.as_deref().map(skills::all).unwrap_or_default()
+    there(&engine.skills().feed.latest())
+}
+
+/// Has the folders looked at again, and waits until the skills are as
+/// `wanted` says.
+async fn look(engine: &Engine, wanted: impl Fn(&[Skill]) -> bool) -> Fallible<Vec<Skill>> {
+    let skills::Bridge { answers, mut feed } = engine.skills();
+    answers.look();
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let there = there(&feed.latest());
+            if wanted(&there) {
+                return Ok(there);
+            }
+            if !feed.changed().await {
+                return Err("the skills are published no more".into());
+            }
+        }
+    })
+    .await?
 }
 
 /// Answers about a project's skill, and waits until it is known what became
@@ -187,9 +237,9 @@ async fn the_model_reads_a_skill_of_the_folder_and_nobody_is_asked() -> Outcome 
     let [skill] = &kept[..] else {
         return Err(format!("one skill is there: {kept:?}").into());
     };
-    assert_eq!(&*skill.name, "release-notes");
+    assert_eq!(skill.name, "release-notes");
     assert_eq!(skill.source, SkillSource::Configured);
-    assert_eq!(&*skill.description, "Write release notes.");
+    assert_eq!(skill.description, "Write release notes.");
     assert!(
         skill
             .file
@@ -332,7 +382,7 @@ async fn a_projects_skill_reaches_the_model_only_after_a_yes() -> Outcome {
     let [skill] = &kept(&engine)[..] else {
         return Err("the project has one skill".into());
     };
-    assert!(skill.source == SkillSource::Project && skill.asks_first());
+    assert!(skill.source == SkillSource::Project && skill.asks_first);
     let shown = skill.shown.clone().ok_or("it can be answered about")?;
 
     // Whoever sends it without asking gets it back.
@@ -356,15 +406,15 @@ async fn a_projects_skill_reaches_the_model_only_after_a_yes() -> Outcome {
 
     // The answer is kept for the next chat, until the file changes.
     let Opened { engine, .. } = rig.open("").await.map_err(named)?;
-    assert!(kept(&engine)[0].asks_first());
+    assert!(kept(&engine)[0].asks_first);
     say(&engine, &shown, Answer::Use).await?;
     engine.shutdown().await?;
     let Opened { engine, .. } = rig.open("").await.map_err(named)?;
-    assert!(!kept(&engine)[0].asks_first());
+    assert!(!kept(&engine)[0].asks_first);
     engine.shutdown().await?;
     rig.keep(THEIRS, &REVIEW.replace("twice", "once"))?;
     let Opened { engine, .. } = rig.open("").await.map_err(named)?;
-    assert!(kept(&engine)[0].asks_first());
+    assert!(kept(&engine)[0].asks_first);
     engine.shutdown().await?;
     Ok(())
 }
@@ -382,7 +432,89 @@ async fn a_yes_to_a_file_that_changed_meanwhile_does_not_count() -> Outcome {
 
     assert_eq!(view.became(&other, Answer::Use), Became::Gone);
     assert!(view.trouble.is_some());
-    assert!(kept(&engine)[0].asks_first());
+    assert!(kept(&engine)[0].asks_first);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_to_a_text_that_changed_brings_the_one_that_is_there_now() -> Outcome {
+    let rig = Rig::start(vec![Round::text("Done.")]).await?;
+    rig.keep(THEIRS, REVIEW)?;
+    let Opened { engine, .. } = rig.open("").await.map_err(named)?;
+    let shown = kept(&engine)[0].shown.clone().ok_or("it is a project's")?;
+    rig.keep(THEIRS, &REVIEW.replace("twice", "once"))?;
+    // The person still reads the text before.
+    look(&engine, |there| there[0].shown.as_ref() != Some(&shown)).await?;
+
+    let view = say(&engine, &shown, Answer::Use).await?;
+
+    assert_eq!(view.became(&shown, Answer::Use), Became::Gone);
+    let there = there(&view);
+    assert!(there[0].asks_first);
+    let now = there[0].shown.clone().ok_or("it is a project's")?;
+    let view = say(&engine, &now, Answer::Use).await?;
+    assert_eq!(view.became(&now, Answer::Use), Became::Kept);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_is_open_notices_what_is_added_changed_and_taken_away() -> Outcome {
+    let rig = Rig::start(vec![Round::text("Done.")]).await?;
+    let Opened {
+        engine, mut bridge, ..
+    } = rig.open("").await.map_err(named)?;
+    assert!(kept(&engine).is_empty());
+    let own = rig.config.path().join("own/review");
+    std::fs::create_dir_all(&own)?;
+    std::fs::write(own.join("SKILL.md"), REVIEW)?;
+
+    // The line itself has the folders looked at, so it starts a skill that
+    // nobody has seen yet, and what is sent behind it stays behind it.
+    send(&bridge, "/review main.rs");
+    send(&bridge, "And now?");
+    let view = until(&mut bridge, at_rest(4)).await?;
+    assert_eq!(&*view.settled[0].text, "/review main.rs");
+    assert!(view.settled[0].skill.is_some());
+    assert_eq!(&*view.settled[2].text, "And now?");
+    // The model can read it by itself from now on.
+    assert!(rig.offered_and_told()?.0);
+    let there = look(&engine, |there| there.len() == 1).await?;
+    assert_eq!(there[0].name, "review");
+
+    std::fs::write(own.join("SKILL.md"), REVIEW.replace("twice", "once"))?;
+    send(&bridge, "/review main.rs");
+    until(&mut bridge, at_rest(6)).await?;
+    assert!(last_sent(&rig)?.contains("Read main.rs once"));
+
+    std::fs::remove_dir_all(&own)?;
+    look(&engine, <[Skill]>::is_empty).await?;
+    send(&bridge, "/review main.rs");
+    let view = until(&mut bridge, at_rest(8)).await?;
+    assert_eq!(view.settled[6].skill, None);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_projects_skill_that_comes_while_the_chat_is_open_asks_first_too() -> Outcome {
+    let rig = Rig::start(vec![Round::text("Done.")]).await?;
+    let Opened {
+        engine, mut bridge, ..
+    } = rig.open("").await.map_err(named)?;
+    rig.keep(THEIRS, REVIEW)?;
+
+    send(&bridge, "/review main.rs");
+    let view = until(&mut bridge, |view| !view.returned.is_empty()).await?;
+
+    assert_eq!(view.returned[0].why, NotSent::AsksFirst("review".into()));
+    assert_eq!(rig.model.request_count(), 0);
+    let there = look(&engine, |there| there.len() == 1).await?;
+    assert!(there[0].asks_first);
+    // The model hears nothing of it.
+    ask(&mut bridge).await?;
+    assert_eq!(rig.offered_and_told()?, (false, false));
     engine.shutdown().await?;
     Ok(())
 }

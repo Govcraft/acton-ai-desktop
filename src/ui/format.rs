@@ -11,6 +11,7 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::prelude::ListedModel;
 use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
 use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
+use acton_ai::skills::LoadedSkill;
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
 
@@ -23,7 +24,7 @@ use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
-use crate::skills::{self, Skill, SkillsView};
+use crate::skills::{self, SkillsView};
 use crate::trust::{self, Changes, Tools, shown};
 
 /// How many characters of the engine's reason stand in a line of the chat.
@@ -489,15 +490,15 @@ const SKILL_MAX: usize = 300;
 
 /// What a skill is for, in the words of its file, on one line.
 #[must_use]
-pub fn skill_purpose(skill: &Skill) -> String {
-    shown::one_line(&skill.description, SKILL_MAX)
+pub fn skill_purpose(skill: &LoadedSkill) -> String {
+    shown::one_line(skill.description(), SKILL_MAX)
 }
 
 /// What stands under the skills on the settings page.
 #[must_use]
 pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
     let read = skills.read.as_deref();
-    let none = read.is_none_or(|read| skills::all(read).is_empty());
+    let none = read.is_none_or(|read| read.all(skills::is_command).is_empty());
     match tools {
         Tools::Off(_) => "The model has no tools in this chat, so there are no skills either.",
         Tools::On { missing, .. } if none && !missing.skills.is_empty() => {
@@ -518,21 +519,35 @@ pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
         }
         Tools::On { changes, .. } => match changes {
             Changes::Ask => {
-                "They were read when this chat was opened. Type / in the message box to start \
-                 one yourself. The model reads one without a question. What it then does is asked about like anything else."
+                "Type / in the message box to start one yourself. The model reads one without a \
+                 question. What it then does is asked about like anything else."
             }
             Changes::Refuse => {
-                "They were read when this chat was opened. Type / in the message box to start \
-                 one yourself. The model can read one too, and calls \
-                 that change something are still refused."
+                "Type / in the message box to start one yourself. The model can read one too, and \
+                 calls that change something are still refused."
             }
             Changes::AsListed => {
-                "They were read when this chat was opened. Type / in the message box to start \
-                 one yourself. The model can read one only if the \
-                 setup file's list of tools has list_skills and activate_skill."
+                "Type / in the message box to start one yourself. The model can read one only if \
+                 the setup file's list of tools has list_skills and activate_skill."
             }
         },
     }
+}
+
+/// When a skill that is added or changed counts, on the settings page.
+/// `None` where the chat has no place for any.
+#[must_use]
+pub fn when_skills_are_read(tools: &Tools, skills: &SkillsView) -> Option<&'static str> {
+    if matches!(tools, Tools::Off(_)) || skills.read.is_none() {
+        return None;
+    }
+    Some(if skills.by_custom {
+        "What you add, change or remove in one of the two .agents/skills folders counts from the \
+         next / you type, in this chat too. The skills the setup file names were read when this \
+         chat was opened."
+    } else {
+        "They were read when this chat was opened."
+    })
 }
 
 /// The most of a reason that is shown.
@@ -1639,7 +1654,7 @@ mod tests {
     use std::sync::Arc;
 
     use acton_ai::llm::ReasoningEffort;
-    use acton_ai::skills::SkillSource;
+    use acton_ai::skills::SkillInfo;
 
     use super::*;
     use crate::missing::Missing;
@@ -2263,15 +2278,17 @@ mod tests {
         assert!(servers_note(&tools(Changes::AsListed, one())).contains("without a question"));
     }
 
-    fn skill(description: &str) -> Skill {
-        Skill {
-            name: Arc::from("release-notes"),
-            description: Arc::from(description),
-            file: Arc::from(Path::new("/home/dana/skills/release-notes.md")),
-            source: SkillSource::Configured,
-            standing: None,
-            shown: None,
-            has_commands: false,
+    fn skill(description: &str) -> LoadedSkill {
+        LoadedSkill {
+            info: SkillInfo {
+                name: "release-notes".to_owned(),
+                description: description.to_owned(),
+                path: PathBuf::from("/home/dana/skills/release-notes.md"),
+                tags: Vec::new(),
+            },
+            content: String::new(),
+            triggers: Vec::new(),
+            enabled_by_default: false,
         }
     }
 
@@ -2316,6 +2333,15 @@ mod tests {
         assert!(note(Changes::Ask, &one).contains("without a question"));
         assert!(note(Changes::Refuse, &one).contains("still refused"));
         assert!(note(Changes::AsListed, &one).contains("activate_skill"));
+
+        let when = |view: &SkillsView| when_skills_are_read(&tools(Changes::Ask), view);
+        assert_eq!(when(&SkillsView::default()), None);
+        assert_eq!(
+            when_skills_are_read(&Tools::Off(NoFolder::Home), &looked),
+            None
+        );
+        assert!(when(&looked).is_some_and(|when| when.contains("the next /")));
+        assert!(when(&one).is_some_and(|when| !when.contains("the next /")));
     }
 
     #[test]

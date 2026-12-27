@@ -3,10 +3,12 @@
 //! person can start one by its name.
 //!
 //! The engine reads the files, gives the model its two tools for them and
-//! keeps what the person said about a project's skills. What is here says
-//! where the files are looked for, which skills there are, what a line the
-//! person typed does with them, and carries their answers to the engine. A
-//! front end shows that in its own way.
+//! keeps what the person said about a project's skills. It also says which
+//! skills there are, which a name that is being typed fits, and what a line
+//! does with them ([`SkillRegistry::all`], [`SkillRegistry::offered`] and
+//! [`SkillRegistry::starts`]). What is here says where the files are looked
+//! for, asks the engine to look again, and carries the person's answers to
+//! it. A front end shows that in its own way.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,16 +17,11 @@ use acton_ai::agreements::{Answer, FileShown};
 use acton_ai::config::ActonAIConfig;
 use acton_ai::instructions::{AnswerError, Standing};
 use acton_ai::prelude::ActonAI;
-use acton_ai::skills::{
-    LoadedSkill, ProjectSkill, SkillFolders, SkillRegistry, SkillSource, StartedSkill, called,
-};
+use acton_ai::skills::{ProjectSkill, SkillFolders, SkillRegistry};
 use tokio::sync::{mpsc, watch};
 
 /// The person's own skills, in their home folder.
 const OWN: [&str; 2] = [".agents", "skills"];
-
-/// What stands before a name to say that a skill is meant.
-const BY_KIND: &str = "skill:";
 
 /// Where the skills are that no setup names: the person's own and those of
 /// a project.
@@ -66,122 +63,12 @@ pub fn wanted(answers: Option<PathBuf>, home: Option<&Path>) -> Option<Places> {
     })
 }
 
-/// A skill the engine has read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Skill {
-    /// What the model calls it, and the person types after a `/`.
-    pub name: Arc<str>,
-    /// What it is for, in the words of its file.
-    pub description: Arc<str>,
-    /// The file it was read from.
-    pub file: Arc<Path>,
-    /// Who keeps it there.
-    pub source: SkillSource,
-    /// What the person said about it, for one of the project.
-    pub standing: Option<Standing>,
-    /// The file as they are shown it, for one of the project.
-    pub shown: Option<FileShown>,
-    /// Whether some other apps would run commands while they read it. The
-    /// engine never does: the model reads them as text.
-    pub has_commands: bool,
-}
-
-impl Skill {
-    fn of(read: &LoadedSkill, source: SkillSource) -> Self {
-        Self {
-            name: Arc::from(read.name()),
-            description: Arc::from(read.description()),
-            file: Arc::from(read.info.path.as_path()),
-            source,
-            standing: None,
-            shown: None,
-            has_commands: read.has_commands(),
-        }
-    }
-
-    /// Whether the person is shown its text and asked before it is used.
-    #[must_use]
-    pub fn asks_first(&self) -> bool {
-        self.standing.is_some_and(|standing| !standing.in_force())
-    }
-}
-
-/// All there are, sorted by name: also those of the project that wait for
-/// the person's word.
+/// Whether the app has a command of its own by this name, which a skill of
+/// the same name would have to stand behind. It has none: what is a command
+/// in a terminal is a button here.
 #[must_use]
-pub fn all(read: &SkillRegistry) -> Vec<Skill> {
-    let theirs = |skill: &ProjectSkill| Skill {
-        standing: Some(skill.standing),
-        shown: Some(skill.shown.clone()),
-        ..Skill::of(&skill.skill, SkillSource::Project)
-    };
-    let others = read.iter().filter_map(|skill| {
-        let source = read.source(skill.name())?;
-        (source != SkillSource::Project).then(|| Skill::of(skill, source))
-    });
-    let mut all: Vec<Skill> = others.chain(read.of_project().map(theirs)).collect();
-    all.sort_by(|one, other| one.name.cmp(&other.name));
-    all
-}
-
-/// What a line that a person typed does with a skill.
-#[derive(Clone, Debug)]
-pub enum Starts<'a> {
-    /// It starts this one.
-    Skill(StartedSkill),
-    /// It names one of the project's that the person has to say yes to
-    /// first.
-    Asks(&'a ProjectSkill),
-}
-
-/// The skill that `typed` starts, as `/name` or `/skill:name` with what is
-/// said to it behind. `None` for any other text: a path that begins with a
-/// `/` is one.
-///
-/// Only for what the person typed, never for a text a model or a tool
-/// wrote.
-#[must_use]
-pub fn started<'a>(read: &'a SkillRegistry, typed: &str) -> Option<Starts<'a>> {
-    let called = called(typed)?;
-    if let Some(skill) = read.get(called.name) {
-        return Some(Starts::Skill(StartedSkill::new(skill, called.arguments)));
-    }
-    let mut waiting = read.waiting();
-    waiting
-        .find(|theirs| theirs.skill.name() == called.name)
-        .map(Starts::Asks)
-}
-
-/// The skills whose name the person may be typing, sorted by name. None
-/// once the name is over.
-#[must_use]
-pub fn offered(read: &SkillRegistry, typed: &str) -> Vec<Skill> {
-    let Some(begun) = typed.strip_prefix('/') else {
-        return Vec::new();
-    };
-    let begun = begun.strip_prefix(BY_KIND).unwrap_or(begun).to_lowercase();
-    if begun.contains(char::is_whitespace) {
-        return Vec::new();
-    }
-    let mut fits = all(read);
-    fits.retain(|skill| {
-        // One with a space in its name can't be called by it.
-        !skill.name.contains(char::is_whitespace) && skill.name.to_lowercase().starts_with(&begun)
-    });
-    fits
-}
-
-/// What a person who began with `typed` types to start the skill `name`,
-/// with room behind it for what they say to it.
-#[must_use]
-pub fn call(typed: &str, name: &str) -> String {
-    let typed = typed.strip_prefix('/').unwrap_or_default();
-    let kind = if typed.starts_with(BY_KIND) {
-        BY_KIND
-    } else {
-        ""
-    };
-    format!("/{kind}{name} ")
+pub const fn is_command(_name: &str) -> bool {
+    false
 }
 
 /// The skills as a front end reads them.
@@ -241,12 +128,15 @@ pub enum Became {
 enum Inbound {
     /// The person answered about a skill whose text they were shown.
     Answer { shown: FileShown, answer: Answer },
+    /// The person is about to see which skills there are.
+    Look,
     /// The engine is stopping. Nothing after this is carried.
     Closed,
 }
 
 /// A front end's end for saying what the person answers about a project's
-/// skills. Sending never waits.
+/// skills, and that they are about to see which there are. Sending never
+/// waits.
 #[derive(Clone, Debug)]
 pub struct Answers(mpsc::UnboundedSender<Inbound>);
 
@@ -254,6 +144,14 @@ impl Answers {
     /// Says what the person answered about the skill they were shown.
     pub fn send(&self, shown: FileShown, answer: Answer) {
         self.deliver(Inbound::Answer { shown, answer });
+    }
+
+    /// Has the folders looked at again. What was added, changed or taken
+    /// away since comes over the [`Feed`]. Say so when the person begins to
+    /// type a name and when they open a list of the skills: nobody looks
+    /// by themselves.
+    pub fn look(&self) {
+        self.deliver(Inbound::Look);
     }
 
     /// An end with nobody at the other.
@@ -294,7 +192,7 @@ impl Feed {
 /// The way between a front end and the engine about the skills.
 #[derive(Clone, Debug)]
 pub struct Bridge {
-    /// For the person's answers.
+    /// For the person's answers, and for a look at the folders.
     pub answers: Answers,
     /// Which skills there are.
     pub feed: Feed,
@@ -323,23 +221,72 @@ pub(crate) fn open(ai: &ActonAI, by_custom: bool) -> (Bridge, Carrier) {
 }
 
 impl Carrier {
-    /// Hands each answer to the engine and publishes what came of it, until
-    /// the queue is closed. The engine's own actor keeps the answers, one
-    /// after the other, and decides which skills are in use.
+    /// Hands each answer to the engine and publishes what came of it, and
+    /// each change of the skills, until the queue is closed. The engine's
+    /// own actor keeps the answers, one after the other, looks at the
+    /// folders and decides which skills are in use.
     pub(crate) async fn carry(mut self, ai: ActonAI) {
-        while let Some(Inbound::Answer { shown, answer }) = self.inlet.recv().await {
-            self.view.send_modify(|view| {
-                view.keeping = true;
-                view.trouble = None;
-            });
-            let kept = ai.answer_about_skill(shown, answer).await;
-            self.view.send_modify(|view| {
-                view.read = ai.skills();
-                view.keeping = false;
-                view.trouble = kept.err().map(|error| not_kept(&error));
-            });
+        let mut now = ai.watch_skills();
+        loop {
+            let inbound = tokio::select! {
+                biased;
+                inbound = self.inlet.recv() => inbound,
+                read = next(&mut now) => {
+                    self.publish(&read);
+                    continue;
+                }
+            };
+            match inbound {
+                Some(Inbound::Answer { shown, answer }) => self.answer(&ai, shown, answer).await,
+                Some(Inbound::Look) => look(&ai).await,
+                Some(Inbound::Closed) | None => return,
+            }
         }
     }
+
+    /// Publishes these skills, unless they are the ones that are known.
+    fn publish(&self, read: &Arc<SkillRegistry>) {
+        self.view.send_if_modified(|view| {
+            let known = view.read.as_ref();
+            let is_new = known.is_none_or(|known| !Arc::ptr_eq(known, read));
+            if is_new {
+                view.read = Some(Arc::clone(read));
+            }
+            is_new
+        });
+    }
+
+    async fn answer(&self, ai: &ActonAI, shown: FileShown, answer: Answer) {
+        self.view.send_modify(|view| {
+            view.keeping = true;
+            view.trouble = None;
+        });
+        let kept = ai.answer_about_skill(shown, answer).await;
+        self.view.send_modify(|view| {
+            view.read = ai.skills();
+            view.keeping = false;
+            view.trouble = kept.err().map(|error| not_kept(&error));
+        });
+    }
+}
+
+/// Has the engine look at the folders again. What it finds is in
+/// [`ActonAI::skills`] once this is over. Without an answer in time the
+/// skills are the ones known so far.
+pub(crate) async fn look(ai: &ActonAI) {
+    if let Err(error) = ai.look_at_skills().await {
+        tracing::warn!(%error, "the skills are the ones known so far");
+    }
+}
+
+/// The skills once they change. Never comes back where they can't.
+async fn next(now: &mut Option<watch::Receiver<Arc<SkillRegistry>>>) -> Arc<SkillRegistry> {
+    if let Some(now) = now
+        && now.changed().await.is_ok()
+    {
+        return Arc::clone(&now.borrow_and_update());
+    }
+    std::future::pending().await
 }
 
 /// Why an answer does not count.
@@ -385,7 +332,7 @@ pub fn told(read: Option<&SkillRegistry>) -> Option<&'static str> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use acton_ai::skills::SkillInfo;
+    use acton_ai::skills::{LoadedSkill, SkillInfo};
 
     use super::*;
 
@@ -407,49 +354,6 @@ pub(crate) mod tests {
             });
         }
         read
-    }
-
-    fn names(read: &SkillRegistry, typed: &str) -> Vec<String> {
-        let fits = offered(read, typed);
-        fits.iter().map(|skill| skill.name.to_string()).collect()
-    }
-
-    #[test]
-    fn the_names_that_fit_are_there_until_the_name_is_over() {
-        let read = read(&["review", "release-notes", "deploy", "two words"]);
-        assert_eq!(names(&read, "/"), ["deploy", "release-notes", "review"]);
-        assert_eq!(names(&read, "/re"), ["release-notes", "review"]);
-        assert_eq!(names(&read, "/skill:RE"), ["release-notes", "review"]);
-        for typed in ["", "re", "/x", "/review ", "/review it", "see /re", " /re"] {
-            assert!(names(&read, typed).is_empty(), "{typed:?}");
-        }
-        assert_eq!(call("/re", "review"), "/review ");
-        assert_eq!(call("/skill:", "review"), "/skill:review ");
-    }
-
-    #[test]
-    fn a_line_starts_the_skill_it_names_with_what_is_said_to_it() {
-        let read = read(&["review"]);
-        for typed in [
-            "/review main.rs",
-            "/skill:review main.rs",
-            "  /review main.rs ",
-        ] {
-            let Some(Starts::Skill(started)) = started(&read, typed) else {
-                panic!("{typed:?} starts one");
-            };
-            assert_eq!(&*started.name, "review");
-            assert_eq!(&*started.text, "Look at main.rs first.");
-        }
-        for typed in [
-            "review main.rs",
-            "/usr/bin/review",
-            "/Review",
-            "/",
-            "!/review",
-        ] {
-            assert!(started(&read, typed).is_none(), "{typed:?}");
-        }
     }
 
     #[test]

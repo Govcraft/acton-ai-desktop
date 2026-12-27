@@ -45,6 +45,7 @@ use acton_ai::session::rules::Refusal;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
 use acton_ai::shell::{CommandEnded, CommandPrinted, CommandStarted, OutputShown};
+use acton_ai::skills::{Starts, called};
 use acton_ai::types::{CommandId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
@@ -54,7 +55,7 @@ use super::checking::{Ask, Checking, Which};
 use super::drawing::{self, Drawing, OfRow, Printed};
 use super::intent::Intent;
 use super::look::Look;
-use super::outbox::{Errand, Outbox, Parcel};
+use super::outbox::{Errand, Item, Outbox, Parcel};
 use super::proposal::{About, Proposal, Verdict};
 use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
@@ -67,7 +68,7 @@ use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
 use crate::records::{MadeWith, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
-use crate::skills::{self, Starts};
+use crate::skills;
 use crate::trust::Changes;
 
 /// How often the elapsed time of what runs is refreshed.
@@ -155,6 +156,13 @@ struct Read {
     /// What the person sent, with the pictures.
     said: Question,
     attached: Attached,
+}
+
+/// It is known which skills there are now, for the message at the head of
+/// the outbox.
+#[acton_message]
+struct HasLooked {
+    said: Question,
 }
 
 /// The session is closed, and did not get what was sent to it.
@@ -407,6 +415,14 @@ fn of_the_person(front: &mut ManagedActor<Idle, Front>) {
         .mutate_on::<Intent>(|actor, ctx| {
             let bundle = did(actor, ctx.message());
             Reply::pending(bundle.go())
+        })
+        .mutate_on::<HasLooked>(|actor, ctx| {
+            let said = ctx.message().said.clone();
+            let goes = with_its_skill(actor, said).map(|said| on_its_way(actor, said));
+            actor.model.outbox.looked(goes);
+            // A message that came back is shown.
+            publish(actor);
+            Reply::pending(send_on(actor).go())
         })
         .mutate_on::<Read>(|actor, ctx| {
             let Read { said, attached } = ctx.message().clone();
@@ -1197,29 +1213,44 @@ fn post(actor: &mut Running, parcel: Parcel) -> Option<Parcel> {
     None
 }
 
-/// The person sent this. It may start a skill by its name. Only an `@` can
-/// name a picture.
+/// The person sent this. One that calls something by its name may start a
+/// skill, and that may be one the engine has not seen yet.
 fn say(actor: &mut Running, said: Question) {
+    let has_skills = start_of(actor).is_some_and(|start| start.ai.skills().is_some());
+    let goes = if has_skills && called(&said.text).is_some() {
+        Item::First(Errand::Look(said))
+    } else {
+        on_its_way(actor, said)
+    };
+    actor.model.outbox.put(goes);
+}
+
+/// `said` with the skill it starts by its name, if it does. `None` when the
+/// person has it back, because they have to be asked about that skill.
+fn with_its_skill(actor: &mut Running, said: Question) -> Option<Question> {
     let read = start_of(actor).and_then(|start| start.ai.skills());
     let starts = read
         .as_deref()
-        .and_then(|read| skills::started(read, &said.text));
-    let said = match starts {
-        Some(Starts::Skill(started)) => said.with_skill(started),
+        .and_then(|read| read.starts(&said.text, skills::is_command));
+    match starts {
+        Some(Starts::Skill(started)) => Some(said.with_skill(started)),
         // The model is given nothing of it before the person has read it.
         Some(Starts::Asks(theirs)) => {
             let why = NotSent::AsksFirst(Arc::from(theirs.skill.name()));
             hand_back(actor, EntryId::new(), said, why);
-            return;
+            None
         }
-        None => said,
-    };
+        _ => Some(said),
+    }
+}
+
+/// What `said` is in the outbox. Only an `@` can name a picture.
+fn on_its_way(actor: &mut Running, said: Question) -> Item {
     let reads = start_of(actor).is_some_and(|start| start.pictures.is_some());
     if reads && said.text.contains('@') {
-        actor.model.outbox.post_errand(Errand::Read(said));
+        Item::First(Errand::Read(said))
     } else {
-        let submit = submit(actor, said);
-        actor.model.outbox.post(Parcel::Submit(submit));
+        Item::Ready(Parcel::Submit(submit(actor, said)))
     }
 }
 
@@ -1296,12 +1327,19 @@ fn send_on(actor: &mut Running) -> Bundle {
     let parcels = actor.model.outbox.ready();
     if let Some(errand) = actor.model.outbox.begin() {
         let files = start_of(actor).and_then(|start| start.pictures.clone());
+        let ai = start_of(actor).map(|start| start.ai.clone());
         let session = session_of(actor);
         let front = actor.handle().clone();
         // Tracked, so stopping the front waits for it. Each errand ends by
         // itself.
         drop(actor.handle().tracker().spawn(async move {
             match errand {
+                Errand::Look(said) => {
+                    if let Some(ai) = ai {
+                        skills::look(&ai).await;
+                    }
+                    front.send(HasLooked { said }).await;
+                }
                 Errand::Read(said) => {
                     let (said, attached) = match files {
                         Some(files) => files.prepare(&said).await,

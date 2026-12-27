@@ -1251,6 +1251,7 @@ fn skills(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div 
             gone.map(|skills| not_there(format::folder(&skills.path, home), &skills.why, palette))
         }))
         .child(note(format::skills_note(tools, skills), palette))
+        .children(format::when_skills_are_read(tools, skills).map(|when| note(when, palette)))
 }
 
 /// Something the setup names that this chat goes without, and why.

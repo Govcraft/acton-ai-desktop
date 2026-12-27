@@ -3,7 +3,7 @@
 //! that started one, and what the settings page says about them.
 //!
 //! Which skills there are and what a typed line does with one is said by
-//! [`crate::skills`]. Only the card's own buttons answer it. Enter in the
+//! the engine ([`SkillRegistry`]). Only the card's own buttons answer it. Enter in the
 //! message box never does.
 
 use std::ops::Range;
@@ -14,7 +14,9 @@ use std::time::Instant;
 use acton_ai::agreements::{Answer, FileShown};
 use acton_ai::approval::make_safe;
 use acton_ai::instructions::Standing;
-use acton_ai::skills::{ProjectSkill, SkillSource, SkippedSkill, StartedSkill};
+use acton_ai::skills::{
+    OfferedSkill, ProjectSkill, SkillRegistry, SkillSource, SkippedSkill, StartedSkill, Starts,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -25,7 +27,7 @@ use super::format;
 use super::guidance::{length, place};
 use super::window::{ChatWindow, Way};
 use crate::chat::state::OPENS_AFTER;
-use crate::skills::{self, Answers, Became, Skill, SkillsView, Starts};
+use crate::skills::{Answers, Became, SkillsView, is_command};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -55,13 +57,42 @@ pub(super) struct Skills {
     /// The text of the message box as the list knows it.
     heard: SharedString,
     list: Option<List>,
+    /// Whether a list opens for what stands in the box. It does not once
+    /// the person picked a name or closed the list, until they type on.
+    lists: bool,
     asked: Option<Asked>,
 }
 
 /// The skills whose name is being typed.
 struct List {
-    fits: Vec<Skill>,
+    fits: Vec<Fit>,
     chosen: usize,
+}
+
+/// A skill as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fit {
+    /// What to type to start it.
+    call: String,
+    purpose: String,
+    /// Whose it is, and whether the person is asked before it is used.
+    whose: &'static str,
+}
+
+impl From<OfferedSkill<'_>> for Fit {
+    fn from(offered: OfferedSkill<'_>) -> Self {
+        Self {
+            whose: whose(&offered),
+            purpose: format::skill_purpose(offered.skill),
+            call: offered.call,
+        }
+    }
+}
+
+/// The skills whose name may stand in the box as `text`.
+fn fits(read: Option<&SkillRegistry>, text: &str) -> Vec<Fit> {
+    let offered = read.map_or_else(Vec::new, |read| read.offered(text, is_command));
+    offered.into_iter().map(Fit::from).collect()
 }
 
 /// The project's skill the window asks about.
@@ -92,6 +123,7 @@ impl Skills {
             answers,
             heard: SharedString::default(),
             list: None,
+            lists: false,
             asked: None,
         }
     }
@@ -100,23 +132,54 @@ impl Skills {
         &self.view
     }
 
-    /// The text of the box may have changed. Whether the list did.
+    /// The text of the box may have changed. Whether the list did. With the
+    /// first letter of a name the folders are looked at again, and what is
+    /// found there comes with [`show`](Self::show).
     pub(super) fn follow(&mut self, text: &SharedString) -> bool {
         if *text == self.heard {
             return false;
         }
+        if text.starts_with('/') && !self.heard.starts_with('/') {
+            self.look();
+        }
         self.heard = text.clone();
-        let read = self.view.read.as_deref();
-        let fits = read.map_or_else(Vec::new, |read| skills::offered(read, text));
+        self.lists = true;
         let was_open = self.list.is_some();
+        let fits = fits(self.view.read.as_deref(), text);
         self.list = (!fits.is_empty()).then_some(List { fits, chosen: 0 });
         was_open || self.list.is_some()
+    }
+
+    /// The person is about to see which skills there are.
+    pub(super) fn look(&self) {
+        self.answers.look();
+    }
+
+    /// Has the list say what there is now. The chosen name stays chosen
+    /// where it is still there.
+    fn list_anew(&mut self) {
+        if !self.lists {
+            return;
+        }
+        let fits = fits(self.view.read.as_deref(), &self.heard);
+        let was = self.list.take();
+        let chosen = was
+            .and_then(|list| list.fits.into_iter().nth(list.chosen))
+            .and_then(|was| fits.iter().position(|fit| fit.call == was.call))
+            .unwrap_or_default();
+        self.list = (!fits.is_empty()).then_some(List { fits, chosen });
+    }
+
+    /// Takes the list away until the person types on.
+    fn unlist(&mut self) -> Option<List> {
+        self.lists = false;
+        self.list.take()
     }
 
     /// A text was put in the box whole. It opens no list.
     pub(super) fn put_there(&mut self, text: &SharedString) {
         self.heard = text.clone();
-        self.list = None;
+        self.unlist();
     }
 
     /// Chooses the next skill that `way`. Whether there is a list.
@@ -136,15 +199,15 @@ impl Skills {
     /// chosen one, is picked. `None` where no list is open, and where the
     /// chosen name stands there already and the key `sends` the message.
     pub(super) fn pick(&mut self, place: Option<usize>, sends: bool) -> Option<String> {
-        let list = self.list.take()?;
-        let skill = list.fits.get(place.unwrap_or(list.chosen))?;
-        let call = skills::call(&self.heard, &skill.name);
-        (!sends || call.trim_end() != &*self.heard).then_some(call)
+        let list = self.unlist()?;
+        let fit = list.fits.get(place.unwrap_or(list.chosen))?;
+        // With room behind it for what they say to it.
+        (!sends || fit.call != *self.heard).then(|| format!("{} ", fit.call))
     }
 
     /// The person closed the list. Whether it was open.
     pub(super) fn close(&mut self) -> bool {
-        self.list.take().is_some()
+        self.unlist().is_some()
     }
 
     /// Asks about the project's skill that `typed` starts, where the person
@@ -154,7 +217,7 @@ impl Skills {
         let read = self.view.read.clone();
         let Some(Starts::Asks(theirs)) = read
             .as_deref()
-            .and_then(|read| skills::started(read, typed))
+            .and_then(|read| read.starts(typed, is_command))
         else {
             return false;
         };
@@ -172,7 +235,7 @@ impl Skills {
     }
 
     fn ask(&mut self, theirs: &ProjectSkill, sends: bool) {
-        self.list = None;
+        self.unlist();
         match &mut self.asked {
             Some(asked) if asked.shown == theirs.shown => asked.sends |= sends,
             asked => {
@@ -214,6 +277,7 @@ impl Skills {
     /// where the card was about it.
     pub(super) fn show(&mut self, view: SkillsView) -> Option<Then> {
         self.view = view;
+        self.list_anew();
         let asked = self.asked.as_mut()?;
         let Some(said) = asked.said else {
             if self.view.theirs(&asked.shown).is_none() {
@@ -258,7 +322,7 @@ impl Skills {
     pub(super) fn starts(&self, typed: &str, name: &str) -> bool {
         let read = self.view.read.as_deref();
         matches!(
-            read.and_then(|read| skills::started(read, typed)),
+            read.and_then(|read| read.starts(typed, is_command)),
             Some(Starts::Skill(started)) if &*started.name == name
         )
     }
@@ -268,9 +332,9 @@ impl Skills {
         let List { fits, chosen } = self.list.as_ref()?;
         let shows = seen(*chosen, fits.len());
         let first = shows.start;
-        let rows = fits.get(shows)?.iter().enumerate().map(|(at, skill)| {
+        let rows = fits.get(shows)?.iter().enumerate().map(|(at, fit)| {
             let place = first + at;
-            row(skill, place, place == *chosen, palette, cx)
+            row(fit, place, place == *chosen, palette, cx)
         });
         let foot = if fits.len() > LISTED {
             format!("{} skills fit · {KEYS}", fits.len())
@@ -405,9 +469,9 @@ fn seen(chosen: usize, count: usize) -> Range<usize> {
 }
 
 /// Whose a skill is, and whether the person is asked before it is used.
-fn whose(skill: &Skill) -> &'static str {
-    match skill.source {
-        SkillSource::Project if skill.asks_first() => "project, asks first",
+fn whose(offered: &OfferedSkill<'_>) -> &'static str {
+    match offered.source {
+        SkillSource::Project if offered.asks_first() => "project, asks first",
         SkillSource::Project => "project",
         SkillSource::Personal => "yours",
         _ => "setup",
@@ -415,15 +479,14 @@ fn whose(skill: &Skill) -> &'static str {
 }
 
 fn row(
-    skill: &Skill,
+    fit: &Fit,
     place: usize,
     chosen: bool,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> impl IntoElement {
-    let name = format!("/{}", shown::name(&skill.name));
-    let purpose = format::skill_purpose(skill);
-    let whose = whose(skill);
+    let name = shown::name(&fit.call);
+    let Fit { purpose, whose, .. } = fit;
     h_flex()
         .id(("skill", place))
         .role(Role::ListBoxOption)
@@ -447,8 +510,13 @@ fn row(
                 .text_color(palette.ink)
                 .child(name),
         )
-        .child(small(purpose, palette).flex_1().min_w_0().truncate())
-        .child(small(whose, palette).flex_none())
+        .child(
+            small(purpose.clone(), palette)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        )
+        .child(small(*whose, palette).flex_none())
 }
 
 /// What the person is asked about a skill that stands as `standing` says.
@@ -553,12 +621,14 @@ pub(super) fn section(
     cx: &Context<ChatWindow>,
 ) -> Div {
     let read = view.read.as_deref();
-    let there = read.map_or_else(Vec::new, skills::all);
+    let there = read.map_or_else(Vec::new, |read| read.all(is_command));
     let passed_over = read.map_or_else(Vec::new, |read| read.skipped().iter().collect());
     v_flex()
         .gap(space::S4)
         .child(label("SKILLS", palette))
-        .children(there.iter().enumerate().map(|(at, skill)| {
+        .children(there.iter().enumerate().map(|(at, offered)| {
+            let skill = offered.skill;
+            let said = offered.project.map(|theirs| theirs.standing);
             h_flex()
                 .justify_between()
                 .items_start()
@@ -569,14 +639,14 @@ pub(super) fn section(
                         .child(
                             div()
                                 .typeset(Type::META)
-                                .child(SharedString::from(shown::name(&skill.name))),
+                                .child(SharedString::from(shown::name(skill.name()))),
                         )
                         .child(small(format::skill_purpose(skill), palette))
-                        .child(small(format::folder(&skill.file, home), palette))
-                        .child(small(standing(skill.source, skill.standing), palette))
-                        .children(skill.has_commands.then(|| small(HAS_COMMANDS, palette))),
+                        .child(small(format::folder(&skill.info.path, home), palette))
+                        .child(small(standing(offered.source, said), palette))
+                        .children(skill.has_commands().then(|| small(HAS_COMMANDS, palette))),
                 )
-                .children(change(at, skill, cx).map(|button| {
+                .children(change(at, offered, cx).map(|button| {
                     div()
                         .flex_none()
                         .child(button.outline().xsmall().disabled(view.keeping))
@@ -606,10 +676,10 @@ fn not_used(skill: &SkippedSkill) -> String {
 }
 
 /// The button of a project's skill on the settings page.
-fn change(at: usize, skill: &Skill, cx: &Context<ChatWindow>) -> Option<Button> {
-    let shown = skill.shown.clone()?;
-    let name = shown::name(&skill.name);
-    Some(if skill.asks_first() {
+fn change(at: usize, offered: &OfferedSkill<'_>, cx: &Context<ChatWindow>) -> Option<Button> {
+    let shown = offered.project?.shown.clone();
+    let name = shown::name(offered.skill.name());
+    Some(if offered.asks_first() {
         Button::new(("skill-again", at))
             .label("Look at it")
             .accessibility_label(format!("Look at the skill {name}"))
@@ -680,6 +750,30 @@ mod tests {
         assert!(skills.close());
         skills.put_there(&"/rev".into());
         assert!(!skills.follow(&"/rev".into()));
+        assert!(!skills.close());
+    }
+
+    #[test]
+    fn a_list_that_is_open_takes_in_what_a_look_found() {
+        let found = |names: &[&str]| SkillsView {
+            read: Some(Arc::new(read(names))),
+            ..SkillsView::default()
+        };
+        let mut skills = skills(&[]);
+        assert!(!skills.follow(&"/re".into()));
+        assert_eq!(skills.show(found(&["release-notes", "review"])), None);
+        assert!(skills.step(Way::Down));
+
+        // The name the person chose stays chosen.
+        skills.show(found(&["recipe", "release-notes", "review"]));
+        assert_eq!(skills.pick(None, true).as_deref(), Some("/review "));
+
+        // One they are done with does not come back by itself.
+        skills.show(found(&["review"]));
+        assert!(!skills.close());
+        assert!(skills.follow(&"/rev".into()));
+        assert!(skills.close());
+        skills.show(found(&["review", "revise"]));
         assert!(!skills.close());
     }
 

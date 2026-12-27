@@ -1,7 +1,8 @@
 //! What the person did, on its way to the engine's session.
 //!
-//! Most of it goes at once. Two things take a moment first. A message can
-//! name pictures, and they are read when it is sent. And the session takes
+//! Most of it goes at once. Three things take a moment first. A message can
+//! name pictures, and they are read when it is sent. One that calls a skill
+//! by its name waits for a look at which skills there are. And the session takes
 //! a choice, as of another model, only after it has looked up what the
 //! setup allows. The person may do more in that moment. The outbox keeps
 //! all of it in the order they did it, so that a short message does not
@@ -46,6 +47,8 @@ pub(super) enum Parcel {
 /// What has to be done before the rest can go.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Errand {
+    /// Look which skills there are now, for a message that may start one.
+    Look(Question),
     /// Read the pictures this message names.
     Read(Question),
     /// Have the session take this choice.
@@ -54,7 +57,7 @@ pub(super) enum Errand {
 
 /// A place in the outbox.
 #[derive(Clone, Debug)]
-enum Item {
+pub(super) enum Item {
     Ready(Parcel),
     First(Errand),
 }
@@ -75,6 +78,11 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
+    /// Puts `item` behind the rest.
+    pub(super) fn put(&mut self, item: Item) {
+        self.items.push_back(item);
+    }
+
     /// Puts `parcel` behind the rest.
     pub(super) fn post(&mut self, parcel: Parcel) {
         self.items.push_back(Item::Ready(parcel));
@@ -152,8 +160,16 @@ impl Outbox {
 
     /// The pictures are read, and this is the message.
     pub(super) fn read(&mut self, message: Parcel) {
-        if self.end().is_some() {
-            self.items.push_front(Item::Ready(message));
+        self.looked(Some(Item::Ready(message)));
+    }
+
+    /// It is known which skills there are. This stands in the place of the
+    /// message that waited for it. `None` when the message does not go.
+    pub(super) fn looked(&mut self, instead: Option<Item>) {
+        if self.end().is_some()
+            && let Some(item) = instead
+        {
+            self.items.push_front(item);
         }
     }
 
@@ -223,6 +239,28 @@ mod tests {
 
         assert_eq!(outbox.begin(), None);
         assert_eq!(names(&outbox.ready()), ["submit", "pause"]);
+        assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn a_message_that_may_start_a_skill_keeps_its_place_whatever_it_does() {
+        let look = |text| Errand::Look(Question::new(text));
+        let mut outbox = Outbox::default();
+        outbox.post_errand(look("/review @one.png"));
+        outbox.post_errand(look("/nightly"));
+        outbox.post(Parcel::Pause);
+
+        // It starts a skill, and names a picture as well.
+        assert_eq!(outbox.begin(), Some(look("/review @one.png")));
+        outbox.looked(Some(Item::First(read("/review @one.png"))));
+        assert_eq!(outbox.begin(), Some(read("/review @one.png")));
+        outbox.read(message());
+        assert_eq!(names(&outbox.ready()), ["submit"]);
+
+        // The person has to be asked about this one first, so it is gone.
+        assert_eq!(outbox.begin(), Some(look("/nightly")));
+        outbox.looked(None);
+        assert_eq!(names(&outbox.ready()), ["pause"]);
         assert!(outbox.is_empty());
     }
 

@@ -1798,6 +1798,7 @@ impl ChatWindow {
         match front {
             Front::Chat | Front::Help | Front::Sent => {}
             Front::Settings => {
+                self.skills.look();
                 self.reveal.rewind();
                 // A change that waits for a word is what the page is open
                 // for.
@@ -3171,8 +3172,9 @@ impl ChatWindow {
         true
     }
 
-    /// The skills changed: an answer of the person's was kept, or not. The
-    /// message that waited for it goes.
+    /// The skills changed: a look found something else than before, or an
+    /// answer of the person's was kept, or not. The message that waited for
+    /// it goes.
     fn show_skills(&mut self, view: SkillsView, window: &mut Window, cx: &mut Context<Self>) {
         match self.skills.show(view) {
             Some(Then::Send(name)) => {
