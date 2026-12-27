@@ -652,6 +652,8 @@ fn hearing(
             text,
         } => tracing::warn!(provider, model, "{text}"),
         LaunchEvent::Notice { provider, text } => tracing::warn!(provider, "{text}"),
+        // The settings page says it beside the cap (`caps::Caps::waits`).
+        LaunchEvent::BudgetNotice { text } => tracing::info!("{text}"),
         LaunchEvent::McpNotice { server, text } => tracing::info!(server, "{text}"),
         other => tracing::warn!(?other, "the engine said something while it started"),
     })
@@ -1684,7 +1686,7 @@ pub async fn open_counting(
         return Err(Problem::SignIn { model });
     }
     let model = match granted {
-        None => Model::Configured(Box::new(setup::without_the_sign_in(config))),
+        None => Model::Configured(Box::new(config)),
         Some((account, granted)) => {
             // The plan's models are ready where the engine takes them: a
             // spend cap that has no price for them keeps them out, and
@@ -1701,11 +1703,6 @@ pub async fn open_counting(
                     plan.push(model);
                 }
             }
-            let config = if plan.is_empty() && !needs_sign_in {
-                setup::without_the_sign_in(config)
-            } else {
-                config
-            };
             Model::Signed(Box::new(Signed {
                 config,
                 service: granted.service,

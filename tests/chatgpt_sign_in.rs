@@ -19,7 +19,6 @@ use acton_ai_desktop::account::{
     Notice, Phase, service,
 };
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::caps::Against;
 use acton_ai_desktop::chat::Ending;
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine;
@@ -1042,13 +1041,7 @@ async fn a_capped_providers_tokens_are_counted_on_the_receipt_and_in_the_picker(
     let menu = models::menu(&opened.running, Some(&somebody), "plan", false).held_to(&view.caps);
     let line = menu.line("plan").ok_or("the setup's provider is listed")?;
     assert_eq!(line.standing, Standing::Answering);
-    assert_eq!(
-        line.cap,
-        Some(Against {
-            stands: stands(7),
-            shared: false
-        })
-    );
+    assert_eq!(line.cap, Some(stands(7)));
     let listed = menu
         .line(&models::plan_provider("gpt-stand-in"))
         .ok_or("the plan's model is listed")?;
@@ -1144,7 +1137,7 @@ async fn one_cap_on_the_sign_in_holds_every_model_of_the_plan() -> Outcome {
         view.live.is_none() && view.settled.len() == 2
     })
     .await?;
-    let stands = |used| TokenCap::exact(used, 10);
+    let stands = |used| TokenCap::exact(used, 10).of_the_whole_sign_in();
     assert_eq!(view.caps.sign_in, Some(stands(7)));
 
     // What the model of the list used counts for the setup's provider too.
@@ -1153,10 +1146,7 @@ async fn one_cap_on_the_sign_in_holds_every_model_of_the_plan() -> Outcome {
     for provider in ["plan", &from_the_list] {
         assert_eq!(
             menu.line(provider).and_then(|line| line.cap),
-            Some(Against {
-                stands: stands(7),
-                shared: true
-            }),
+            Some(stands(7)),
             "{provider}"
         );
     }
@@ -1219,8 +1209,9 @@ async fn a_cap_on_the_sign_in_is_no_reason_not_to_start_signed_out() -> Outcome 
     .await
     .map_err(|problem| format!("{problem:?}"))?;
     let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
-    // Nothing uses the sign-in, so there is nothing for its cap to count.
-    assert_eq!(feed.latest().caps.sign_in, None);
+    // Nothing uses the sign-in, so there is nothing for its cap to count,
+    // and the page can say so.
+    assert!(feed.latest().caps.waits);
     intents.send(Intent::Submit {
         text: "Hello?".to_owned(),
     });

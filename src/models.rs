@@ -19,11 +19,11 @@ use std::path::PathBuf;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
-use acton_ai::providers::{ProviderInfo, ProviderLocation};
-use acton_ai::session::note::{Dollars, Sent};
+use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
+use acton_ai::session::note::{Dollars, Sent, TokenCap};
 
 use crate::account::{AccountView, Choice, Effort, Models, Phase, PlanModel};
-use crate::caps::{Against, Caps};
+use crate::caps::Caps;
 use crate::scripted;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
@@ -153,21 +153,22 @@ impl Offer {
         }
     }
 
-    /// Whether the model reasons with an effort that can be picked. One
-    /// that only takes "none" has nothing to pick from.
+    /// Whether there is no effort to pick for the model, by the engine's
+    /// own check. The engine sends such a model none.
     #[must_use]
-    pub fn takes_an_effort(&self) -> bool {
-        self.efforts
-            .iter()
-            .any(|level| *level != ReasoningEffort::None)
+    pub fn takes_no_effort(&self) -> bool {
+        providers::takes_no_effort(&self.efforts)
     }
 
-    /// Whether a message sent with `effort` is refused by the engine or
-    /// the service, as far as the levels are known. No effort asked for
-    /// always fits, and a model without levels is sent none.
+    /// Whether a message sent with `effort` is refused, by the engine's own
+    /// check. No effort asked for always fits, and a model that takes none
+    /// is sent none.
     #[must_use]
     pub fn lacks(&self, effort: Effort) -> bool {
-        self.takes_an_effort() && effort.is_some_and(|level| !self.efforts.contains(&level))
+        !self.takes_no_effort()
+            && effort.is_some_and(|level| {
+                providers::check_effort(&self.model, &self.efforts, level).is_err()
+            })
     }
 }
 
@@ -180,10 +181,10 @@ impl Offer {
 #[must_use]
 pub fn levels(answering: Option<&Offer>, picked: Effort) -> Vec<Effort> {
     let taken = answering.map_or(&ReasoningEffort::ALL[..], |offer| {
-        if offer.takes_an_effort() {
-            &offer.efforts
-        } else {
+        if offer.takes_no_effort() {
             &[]
+        } else {
+            &offer.efforts
         }
     });
     std::iter::once(None)
@@ -399,7 +400,7 @@ pub struct Line {
     pub standing: Standing,
     /// Where its tokens stand against the cap on them it reaches first,
     /// when one holds it and the engine has said.
-    pub cap: Option<Against>,
+    pub cap: Option<TokenCap>,
     /// What it has spent against a cap in dollars of its own.
     pub spent: Option<Dollars>,
 }
@@ -459,14 +460,11 @@ impl Menu {
             let provider = line.offer.provider.as_str();
             // The engine counts only for the models it was started with. The
             // cap on the sign-in waits for the plan's other ones as well.
-            line.cap = caps.first.get(provider).copied().or_else(|| {
-                caps.sign_in
-                    .filter(|_| line.offer.origin == Origin::Plan)
-                    .map(|stands| Against {
-                        stands,
-                        shared: true,
-                    })
-            });
+            line.cap = caps
+                .first
+                .get(provider)
+                .copied()
+                .or_else(|| caps.sign_in.filter(|_| line.offer.origin == Origin::Plan));
             line.spent = caps.dollars.get(provider).copied();
             if caps.keeps_the_plan_out()
                 && line.offer.origin == Origin::Plan
@@ -1282,7 +1280,7 @@ base_url = "http://gpu-box.lan:8000/v1"
 
         // Nothing to pick from: none is sent, so nothing is refused.
         for bare in [with(&[]), with(&[ReasoningEffort::None])] {
-            assert!(!bare.takes_an_effort());
+            assert!(bare.takes_no_effort());
             assert!(!bare.lacks(Some(High)));
             assert_eq!(levels(Some(&bare), None), [None]);
             assert_eq!(levels(Some(&bare), Some(High)), [None, Some(High)]);
@@ -1572,33 +1570,26 @@ model = "gpt-stand-in"
             signed: true,
             ..scripted()
         });
-        let against = |provider: &str, shared| {
-            (
-                Arc::<str>::from(provider),
-                Against {
-                    stands: TokenCap::exact(0, 100),
-                    shared,
-                },
-            )
-        };
+        let own = |provider: &str| (Arc::<str>::from(provider), TokenCap::exact(0, 100));
         let menu_of =
             |caps: &Caps| super::menu(&running, Some(&account), "local", false).held_to(caps);
-        let held_to = |first: &[(Arc<str>, Against)]| {
+        let held_to = |first: &[(Arc<str>, TokenCap)]| {
             menu_of(&Caps {
                 first: first.iter().cloned().collect(),
                 ..Caps::default()
             })
         };
 
-        let menu = held_to(&[against("plan", false)]);
+        let menu = held_to(&[own("plan")]);
         assert_eq!(menu.capped_alone(), Some("plan"));
         // The cap is no reason to keep the others from being picked.
         assert_eq!(standing_of(&menu, &from_the_list), Standing::Ready);
         // One cap on the whole sign-in leaves nothing free, also not a
         // model that the engine was not started with and doesn't count for.
+        let whole = TokenCap::exact(40, 90).of_the_whole_sign_in();
         let menu = menu_of(&Caps {
-            sign_in: Some(TokenCap::exact(40, 90)),
-            first: [against("plan", false), against(&from_the_list, true)].into(),
+            sign_in: Some(whole),
+            first: [own("plan"), (Arc::from(&*from_the_list), whole)].into(),
             ..Caps::default()
         });
         assert_eq!(menu.capped_alone(), None);
@@ -1606,14 +1597,14 @@ model = "gpt-stand-in"
             assert!(
                 menu.line(provider)
                     .and_then(|line| line.cap)
-                    .is_some_and(|cap| cap.shared),
+                    .is_some_and(|cap| cap.whole_sign_in),
                 "{provider}"
             );
         }
         assert_eq!(menu.line("local").and_then(|line| line.cap), None);
         // Nor is there anything to say of a cap on a provider that is not
         // on the plan, or of none.
-        assert_eq!(held_to(&[against("local", false)]).capped_alone(), None);
+        assert_eq!(held_to(&[own("local")]).capped_alone(), None);
         assert_eq!(held_to(&[]).capped_alone(), None);
     }
 

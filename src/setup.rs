@@ -460,22 +460,6 @@ pub fn plan_kept_out(config: &ActonAIConfig) -> bool {
     })
 }
 
-/// The setup for a start in which no provider uses the ChatGPT sign-in:
-/// without the cap on the sign-in, if it has one.
-///
-/// The engine refuses a cap that nothing could count against. Here the
-/// cap waits for the plan's models, which come with the sign-in and not
-/// with the file. Without this a setup that was fine while somebody was
-/// signed in would not start after they signed out. The file keeps the
-/// cap, and a start with the plan's models reads it again.
-#[must_use]
-pub fn without_the_sign_in(mut config: ActonAIConfig) -> ActonAIConfig {
-    if let Some(budget) = &mut config.budget {
-        budget.chatgpt_tokens = None;
-    }
-    config
-}
-
 /// The ledger file a setup keeps its spending in, if it has a cap that
 /// lasts across restarts.
 #[must_use]
@@ -1253,21 +1237,6 @@ model = "gpt-from-the-file"
         ] {
             assert!(!kept_out(budget)?, "{budget}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn a_cap_on_the_sign_in_waits_where_nothing_uses_it() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let config = acton_ai::config::from_str(&format!(
-            "{TWO_PROVIDERS}\n[budget]\ntotal_usd = 5.0\nchatgpt_tokens = 2000000\n\
-             [budget.provider_tokens]\nlocal = 100"
-        ))?;
-        let budget = without_the_sign_in(config).budget.ok_or("no caps")?;
-        assert_eq!(budget.chatgpt_tokens, None);
-        // Every other cap stays.
-        assert_eq!(budget.total_usd, Some(5.0));
-        assert_eq!(budget.provider_tokens.get("local"), Some(&100));
         Ok(())
     }
 

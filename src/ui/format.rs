@@ -66,19 +66,23 @@ pub fn count(number: u64) -> String {
 /// `412,300 of 2,000,000 tokens used`. A cap that is reached says so,
 /// because the engine refuses the provider's next request. A count that
 /// is partly the engine's estimate, because the provider did not report
-/// what a request used, is said to be about that much.
+/// what a request used, is said to be about that much. One that is of
+/// everything that uses the ChatGPT sign-in says so, because the provider
+/// alone used less.
 #[must_use]
 pub fn token_cap(cap: TokenCap) -> String {
     let stands = tokens_against(cap);
-    if cap.reached() {
-        format!("{stands}, cap reached")
+    let whose = if cap.whole_sign_in {
+        " on your ChatGPT sign-in"
     } else {
-        stands
-    }
+        ""
+    };
+    let reached = if cap.reached() { ", cap reached" } else { "" };
+    format!("{stands}{whose}{reached}")
 }
 
-/// The tokens against the cap on them, without a word on whether it is
-/// reached, for a line that goes on to say what a reached cap means.
+/// The tokens against the cap on them, without a word on whose they are or
+/// whether it is reached, for a line that says what a reached cap means.
 #[must_use]
 pub fn tokens_against(cap: TokenCap) -> String {
     let about = if cap.estimated { "about " } else { "" };
@@ -901,7 +905,7 @@ pub fn own_effort(own: Effort) -> String {
 /// It stands apart from the model's name, because a long name is cut short
 /// in a narrow window and the effort is not.
 pub fn effort_next(asked: Effort, answering: Option<&Offer>) -> String {
-    if answering.is_some_and(|offer| !offer.takes_an_effort()) {
+    if answering.is_some_and(|offer| offer.takes_no_effort()) {
         return "no effort setting".to_owned();
     }
     match (asked, answering.and_then(|offer| offer.own_effort)) {
@@ -935,25 +939,11 @@ pub fn offer_note(offer: &Offer) -> String {
 }
 
 /// One line of the picker under a model's name, with where it stands
-/// against the caps that hold it. A count that is of everything that uses
-/// the ChatGPT sign-in says so, because the model alone used less.
+/// against the caps that hold it.
 pub fn line_note(line: &Line) -> String {
-    let tokens = line.cap.map(|against| {
-        if against.shared {
-            let stands = tokens_against(against.stands);
-            let reached = if against.stands.reached() {
-                ", cap reached"
-            } else {
-                ""
-            };
-            format!("{stands} on your ChatGPT sign-in{reached}")
-        } else {
-            token_cap(against.stands)
-        }
-    });
     [
         Some(offer_note(&line.offer)),
-        tokens,
+        line.cap.map(token_cap),
         line.spent.and_then(provider_cap),
     ]
     .into_iter()
@@ -1051,11 +1041,11 @@ pub fn capped_alone(provider: &str) -> String {
 /// refuse one, and the answer then fails with its reason.
 pub fn effort_note(answering: Option<&Offer>, picked: Effort) -> String {
     match (answering, picked) {
-        (Some(offer), None) if !offer.takes_an_effort() => format!(
+        (Some(offer), None) if offer.takes_no_effort() => format!(
             "{} takes no reasoning effort, so there is none to pick.",
             offer.name
         ),
-        (Some(offer), Some(_)) if !offer.takes_an_effort() => format!(
+        (Some(offer), Some(_)) if offer.takes_no_effort() => format!(
             "{} takes no reasoning effort, so none is sent. Your pick is kept for a model that \
              takes one.",
             offer.name
@@ -1265,7 +1255,6 @@ mod tests {
     use acton_ai::llm::ReasoningEffort;
 
     use super::*;
-    use crate::caps::Against;
     use crate::missing::Missing;
     use crate::models::Standing;
 
@@ -2244,24 +2233,20 @@ mod tests {
             cap,
             spent,
         };
-        let against = |used, shared| {
-            Some(Against {
-                stands: TokenCap::exact(used, 2_000_000),
-                shared,
-            })
-        };
+        let own = |used| Some(TokenCap::exact(used, 2_000_000));
+        let whole = |used| own(used).map(TokenCap::of_the_whole_sign_in);
 
         assert_eq!(line_note(&line(None, None)), "plan · on this machine");
         assert_eq!(
-            line_note(&line(against(412_300, false), None)),
+            line_note(&line(own(412_300), None)),
             "plan · on this machine · 412,300 of 2,000,000 tokens used"
         );
         assert_eq!(
-            line_note(&line(against(412_300, true), None)),
+            line_note(&line(whole(412_300), None)),
             "plan · on this machine · 412,300 of 2,000,000 tokens used on your ChatGPT sign-in"
         );
         assert!(
-            line_note(&line(against(2_000_000, true), None))
+            line_note(&line(whole(2_000_000), None))
                 .ends_with("tokens used on your ChatGPT sign-in, cap reached")
         );
         let spent = |spent| Some(Dollars::exact(spent, Some(2_000_000)));

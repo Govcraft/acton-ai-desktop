@@ -10,7 +10,8 @@
 //! sign-in: the setup's ChatGPT providers and each model of the plan's
 //! list, which is a provider of its own. A provider can be held by that
 //! cap and by one of its own. The engine says which of them it reaches
-//! first, and that is the one it is shown against ([`Against`]).
+//! first, and that is the one it is shown against
+//! ([`TokenCap::whole_sign_in`]).
 //!
 //! The count goes on from one engine of a run to the next: see
 //! [`crate::spent`]. A provider that reports no usage is counted by the
@@ -35,16 +36,6 @@ use acton_reactive::prelude::*;
 /// How long the broker has to hand on what the providers reported.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// Where a provider stands against the cap in tokens it reaches first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Against {
-    /// The count, and the cap.
-    pub stands: TokenCap,
-    /// Whether that is the cap on the whole ChatGPT sign-in. The tokens
-    /// are then those of every provider that uses it.
-    pub shared: bool,
-}
-
 /// The caps an engine counts against, other than the one on all spending
 /// ([`Counted::spend`]), and where each stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,9 +46,12 @@ pub struct Caps {
     pub dollars: BTreeMap<Arc<str>, Dollars>,
     /// The cap in tokens on everything that uses the ChatGPT sign-in.
     pub sign_in: Option<TokenCap>,
+    /// Whether that cap has nothing to count yet, because no provider the
+    /// engine was started with uses the sign-in.
+    pub waits: bool,
     /// Each provider that a cap in tokens holds, against the one it
     /// reaches first.
-    pub first: BTreeMap<Arc<str>, Against>,
+    pub first: BTreeMap<Arc<str>, TokenCap>,
     /// Whether the engine refuses what has no price and no cap in tokens,
     /// because a cap in dollars could not count it.
     pub needs_prices: bool,
@@ -75,7 +69,7 @@ impl Caps {
     /// first. `None` for one that no such cap holds.
     #[must_use]
     pub fn get(&self, provider: &str) -> Option<&TokenCap> {
-        self.first.get(provider).map(|against| &against.stands)
+        self.first.get(provider)
     }
 
     /// Whether a model of the plan's list is kept out by a cap in dollars.
@@ -199,32 +193,26 @@ pub fn counted(usage: &UsageSnapshot, plans: &[&str]) -> Caps {
         })
         .collect();
     let whole = usage.sign_in_use(plans.iter().copied());
-    let own = tokens.iter().map(|(provider, stands)| {
-        (
-            Arc::clone(provider),
-            Against {
-                stands: *stands,
-                shared: false,
-            },
-        )
-    });
+    let own = tokens
+        .iter()
+        .map(|(provider, stands)| (Arc::clone(provider), *stands));
     // Which of its two caps a provider on the sign-in reaches first is
     // the engine's to say.
     let signed = usage
         .plan_use(plans.iter().copied())
         .into_iter()
         .filter_map(|(provider, used)| {
-            let about = if used.shared {
-                guessed
+            let stands = |about| Some(count(used.used_tokens, used.cap_tokens?, about));
+            let stands = if used.shared {
+                stands(guessed)?.of_the_whole_sign_in()
             } else {
-                estimated(usage, &provider)
+                stands(estimated(usage, &provider))?
             };
-            let against = Against {
-                stands: count(used.used_tokens, used.cap_tokens?, about),
-                shared: used.shared,
-            };
-            Some((Arc::from(provider), against))
+            Some((Arc::from(provider), stands))
         });
+    let sign_in = whole
+        .cap_tokens
+        .map(|cap| count(whole.used_tokens, cap, guessed).of_the_whole_sign_in());
     Caps {
         first: own.chain(signed).collect(),
         tokens,
@@ -241,9 +229,8 @@ pub fn counted(usage: &UsageSnapshot, plans: &[&str]) -> Caps {
                 (Arc::from(provider.as_str()), spent)
             })
             .collect(),
-        sign_in: whole
-            .cap_tokens
-            .map(|cap| count(whole.used_tokens, cap, guessed)),
+        sign_in,
+        waits: sign_in.is_some() && plans.is_empty(),
         needs_prices: !budget.allow_unpriced
             && (budget.total.is_some() || !budget.providers.is_empty()),
     }
@@ -867,33 +854,42 @@ mod tests {
     #[test]
     fn a_provider_on_the_sign_in_stands_against_the_cap_it_reaches_first() {
         let plans = ["plan", "listed"];
-        let against = |stands, shared| Some(Against { stands, shared });
 
         // The sign-in has less left than the provider's own cap, and a
         // model with no cap of its own is held by it as well.
         let caps = counted(&signed(500_000, 600_000, 0), &plans);
-        let whole = TokenCap::exact(500_000, 600_000);
+        let whole = TokenCap::exact(500_000, 600_000).of_the_whole_sign_in();
         assert_eq!(caps.sign_in, Some(whole));
-        assert_eq!(caps.first.get("plan").copied(), against(whole, true));
-        assert_eq!(caps.first.get("listed").copied(), against(whole, true));
+        assert_eq!(caps.get("plan"), Some(&whole));
+        assert_eq!(caps.get("listed"), Some(&whole));
+        assert!(!caps.waits);
         // The provider's own cap still has its own count.
         let own = TokenCap::exact(412_300, 2_000_000);
         assert_eq!(caps.tokens.get("plan"), Some(&own));
         // One that is not on the plan has nothing to do with it.
         let local = TokenCap::exact(9_000, 500_000);
-        assert_eq!(caps.first.get("local").copied(), against(local, false));
+        assert_eq!(caps.get("local"), Some(&local));
 
         // With more left on the sign-in, the provider's own comes first.
         let caps = counted(&signed(500_000, 9_000_000, 0), &plans);
-        assert_eq!(caps.first.get("plan").copied(), against(own, false));
+        assert_eq!(caps.get("plan"), Some(&own));
 
         // An estimate for one of them is one in the count of them all.
         let caps = counted(&signed(500_000, 600_000, 1), &plans);
         assert_eq!(caps.sign_in, Some(whole.about()));
-        assert_eq!(
-            caps.first.get("listed").copied(),
-            against(whole.about(), true)
-        );
+        assert_eq!(caps.get("listed"), Some(&whole.about()));
+    }
+
+    #[test]
+    fn a_cap_on_the_sign_in_waits_where_no_provider_uses_it() {
+        let caps = counted(&signed(0, 600_000, 0), &[]);
+
+        assert!(caps.waits);
+        assert_eq!(caps.sign_in.map(|cap| cap.used), Some(0));
+        // It holds nothing, and it is no cap on the others.
+        assert!(caps.first.values().all(|cap| !cap.whole_sign_in));
+        // Without such a cap there is nothing that waits.
+        assert!(!counted(&account(&capped(), 0, &nothing_carried()), &[]).waits);
     }
 
     #[test]

@@ -379,11 +379,19 @@ pub fn reached_line(entry: &Entry, caps: &Caps) -> Option<String> {
     })
 }
 
-/// What the line of a cap in tokens on one ChatGPT provider says of the
-/// other models that use the same sign-in, where no cap holds those.
-/// Somebody who thinks of it as a cap on their plan is told here.
+/// What the line of a cap in tokens says of what it counts, where that is
+/// not what somebody may think.
+///
+/// A cap on one ChatGPT provider leaves the other models of the same
+/// sign-in free where no cap holds those. And the cap on the sign-in counts
+/// nothing in a chat whose models do not use it.
 #[must_use]
-pub fn alone_line(entry: &Entry, caps: &Caps, offers: &[models::Offer]) -> Option<&'static str> {
+pub fn counts_line(entry: &Entry, caps: &Caps, offers: &[models::Offer]) -> Option<&'static str> {
+    if *entry.key == *SIGN_IN_CAP {
+        return caps.waits.then_some(
+            "Nothing in this chat uses your ChatGPT sign-in, so there is nothing to count yet.",
+        );
+    }
     let [table, kind, provider] = &*entry.path else {
         return None;
     };
@@ -1011,7 +1019,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
                 .child(SharedString::from(format::provider_spend_line(*spend)))
         }))
         .children(
-            alone_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
+            counts_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
         )
         .children(offered(entry, shown, palette, cx))
 }
@@ -1596,6 +1604,16 @@ mod tests {
             )
         );
         assert_eq!(reached_line(&sign_in, &stands(20)), None);
+        // It says where nothing can count against it.
+        assert_eq!(counts_line(&sign_in, &stands(0), &[]), None);
+        let waits = Caps {
+            waits: true,
+            ..stands(0)
+        };
+        assert!(
+            counts_line(&sign_in, &waits, &[])
+                .is_some_and(|line| line.contains("nothing to count"))
+        );
         assert_eq!(reached_line(&sign_in, &Caps::default()), None);
     }
 
@@ -1613,7 +1631,7 @@ mod tests {
             signed,
             ..models::scripted()
         });
-        let alone = |entry: &Entry, caps: &Caps| alone_line(entry, caps, &offers).is_some();
+        let alone = |entry: &Entry, caps: &Caps| counts_line(entry, caps, &offers).is_some();
         let free = Caps::default();
         let held = Caps {
             sign_in: Some(TokenCap::exact(0, 30)),
