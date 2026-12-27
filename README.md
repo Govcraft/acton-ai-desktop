@@ -410,7 +410,7 @@ Type `@` in the message box to name a file or a folder of the project. A list op
 - The picture is sent to whoever runs the model, like the text of your message, and it is kept with the saved chat.
 - The list holds what the model's file tools can reach, which is the folder the header names.
 - A picture from anywhere else goes along if you drop its file on the chat, or paste the file or its path into the message box. The path becomes a name behind an `@`, and a line under the box says that the picture goes along. `Ctrl+Z` puts the path back, which sends only the text. Any other file you drop stays a path in your message.
-- A picture you copied out of another app, such as a screenshot, is no file. Paste it into the message box: it stands above the box with a **Remove** button, and goes before the words of your next message. It needs no words. PNG, JPEG, GIF and WebP pictures go as they are, and BMP and TIFF ones are turned into PNG. The app writes no file for it.
+- A picture you copied out of another app, such as a screenshot, is no file. Paste it into the message box: it stands above the box with a **Remove** button, and goes before the words of your next message. It needs no words, and one you paste twice stands there once. PNG, JPEG, GIF and WebP pictures go as they are, and BMP and TIFF ones are turned into PNG. The app writes no file for it.
 - In a command of your own, behind a `!`, a dropped file is its path, in quotes where the shell needs them.
 - Not every model takes pictures. One that takes none answers without them, and a line under the answer says which ones it was not shown. They stay part of the chat, so a model that takes pictures is shown them once you pick it.
 

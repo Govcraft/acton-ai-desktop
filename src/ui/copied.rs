@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use acton_ai::mention::MAX_PICTURE_BYTES;
-use acton_ai::messages::Image;
+use acton_ai::messages::{Image, ImageSource};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::*;
@@ -57,6 +57,15 @@ pub(super) struct Looked {
 }
 
 impl Unsent {
+    /// What the model gets of the picture. `None` before anybody has looked
+    /// at it.
+    const fn sent(&self) -> Option<&ImageSource> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Ready(picture) => Some(&picture.source),
+        }
+    }
+
     /// Looks at the picture. This takes a while for a large one, so it is
     /// not for the window's own thread.
     pub(super) fn look(self) -> Result<Looked, String> {
@@ -147,9 +156,11 @@ impl Beside {
     }
 
     /// Somebody has looked at the picture `id`. Gives whether the message
-    /// that waited for it goes now, and the small version if the picture is
-    /// gone by now. One that can't go is taken away, and then the message
-    /// stays: the person may not want to send it without.
+    /// that waited for it goes now, and the small version of a picture that
+    /// is not shown any more: this one, if it is gone by now, or the later
+    /// of two that are the same, which would go only once. One that can't go
+    /// is taken away, and then the message stays: the person may not want to
+    /// send it without.
     pub(super) fn looked(&mut self, id: usize, came: Option<Looked>) -> (bool, Option<Drawn>) {
         let Some(at) = self.pictures.iter().position(|one| one.id == id) else {
             return (false, came.and_then(|looked| looked.small));
@@ -162,11 +173,23 @@ impl Beside {
         let one = &mut self.pictures[at];
         one.what = Unsent::Ready(picture);
         one.small = small;
+        let gone = self
+            .again(at)
+            .and_then(|again| self.pictures.remove(again).small);
         let goes = self.sends && !self.is_looking();
         if goes {
             self.sends = false;
         }
-        (goes, None)
+        (goes, gone)
+    }
+
+    /// Where the later of two pictures is, if the one at `at` is there
+    /// twice: the same to the model, whatever each is called.
+    fn again(&self, at: usize) -> Option<usize> {
+        let this = self.pictures[at].what.sent()?;
+        let mut all = self.pictures.iter().enumerate();
+        let other = all.position(|(place, one)| place != at && one.what.sent() == Some(this))?;
+        Some(at.max(other))
     }
 
     fn is_looking(&self) -> bool {
@@ -305,8 +328,10 @@ mod tests {
         Unsent::Raw(Arc::new(gpui_kit::Image::from_bytes(format, data.to_vec())))
     }
 
+    /// A picture that is like no other of another name.
     fn ready(name: &str) -> Unsent {
-        Unsent::Ready(Image::from_bytes("image/png", PICTURE).with_name(name))
+        let data = [PICTURE, name.as_bytes()].concat();
+        Unsent::Ready(Image::from_bytes("image/png", &data).with_name(name))
     }
 
     fn names(beside: &mut Beside) -> Vec<String> {
@@ -368,6 +393,31 @@ mod tests {
         }
         assert_eq!(beside.unsent().count(), 1);
         assert_eq!(names(&mut beside), ["b.png"]);
+    }
+
+    #[test]
+    fn a_picture_that_was_copied_twice_is_there_once() {
+        let mut beside = Beside::default();
+        let copied = || raw(ImageFormat::Png, PICTURE);
+        let asked = beside.put([copied(), ready("b.png"), copied()], false);
+        assert!(beside.has_to_wait());
+        // Whichever is read first, the later of the two goes.
+        for (id, what) in asked.into_iter().rev() {
+            beside.looked(id, what.look().ok());
+        }
+        assert_eq!(names(&mut beside), ["copied picture", "b.png"]);
+
+        // The message that waits for the second one goes with the first.
+        let first = beside.put([copied()], false);
+        for (id, what) in first {
+            assert!(!beside.looked(id, what.look().ok()).0);
+        }
+        let again = beside.put([copied()], false);
+        assert!(beside.has_to_wait());
+        for (id, what) in again {
+            assert!(beside.looked(id, what.look().ok()).0);
+        }
+        assert_eq!(beside.unsent().count(), 1);
     }
 
     #[test]
