@@ -24,6 +24,7 @@ use super::check;
 use super::format;
 use super::mentions;
 use super::own_command;
+use super::pictures;
 use super::proposal;
 use super::remembered;
 use super::sent;
@@ -32,6 +33,7 @@ use super::turns::{self, Answer, Turn};
 use crate::chat::{
     Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
 };
+use crate::plain_math;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Whether a window this wide has room for the margin column. In a narrow
@@ -51,6 +53,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
             without(&row.without, palette),
             drawn(row, turn.number, tooling, palette),
             sources(row, palette),
+            pictures::after(tooling.albums.get(&row.id), palette),
             remembered::line_after(&row.memory, palette),
             receipt(row, palette),
         ]
@@ -97,6 +100,10 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(without(turn.without(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
+                .children(pictures::after(
+                    turn.answer_id().and_then(|id| tooling.albums.get(id)),
+                    palette,
+                ))
                 .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
@@ -441,12 +448,15 @@ impl Pieces<'_> {
                         div()
                             .pl(size::INDENT)
                             .typeset(Type::BODY)
-                            .child(text(
-                                name,
-                                piece.to_owned(),
-                                self.streaming && place == last,
-                                palette,
-                            ))
+                            .child(
+                                text(
+                                    name,
+                                    plain_math::plain(piece).into_owned(),
+                                    self.streaming && place == last,
+                                    palette,
+                                )
+                                .image_source(pictures::source(tooling.albums.get(id))),
+                            )
                             .into_any_element(),
                     )
                 }
@@ -478,7 +488,8 @@ fn meanwhile(said: &Said, palette: Palette) -> Div {
         .children(mentions::beside(&said.attached, palette))
 }
 
-/// Formatted text that can be selected and copied.
+/// Formatted text that can be selected and copied. It shows no pictures:
+/// an answer brings its own.
 fn text(
     id: impl Into<SharedString>,
     text: impl Into<SharedString>,
@@ -492,6 +503,7 @@ fn text(
     };
     TextView::markdown(id.into(), text.into())
         .style(TextViewStyle::default().inline_code(inline_code))
+        .image_source(pictures::none)
         .selectable(true)
         .stream_fade(streaming)
 }

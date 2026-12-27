@@ -132,6 +132,7 @@ flowchart TD
 - **facts** owns what a person sees when they go through what is remembered. It runs where the chat has a project. See "What is remembered about a project" below.
 - **caller** tells the engine's attention actor what happens in the chat, and the window what the person is to be told. See "Calling the person back" below.
 - **project-files** finds the files an `@` may mean and reads the pictures a message names. It is the engine's actor (`acton_ai::mention::ProjectFiles`), and **files-found** passes what it finds on to the window. See "Files and pictures in a message" below.
+- The **gallery** owns the pictures the answers name: which there are, what came of reading them, and which are kept. See "Pictures in an answer" below.
 - **catalog** owns what a window shows of the models a provider has besides the ones the engine runs. See "Every model a provider has" below.
 - The **engine's** other actors (kernel, provider and the rest) are `acton-ai`'s own. The front shares their runtime and their broker.
 
@@ -377,6 +378,19 @@ The engine's `ProjectFiles` does the work (`acton_ai::mention`). It looks throug
 - *Another try sends the same message.* The question that stands in the history is taken as it is, with its pictures, and no file is read again. The engine compares whole messages to see that it is the same question.
 - *A saved chat holds the pictures*, since they are part of the message. Which ones were left out is not saved, so a chat that is opened again says only how many went.
 - `tests/files_and_pictures.rs` follows a picture through the real engine: found, sent, sent again after a failure, saved and opened again.
+
+### Pictures in an answer
+
+`pictures` finds the pictures an answer names, reads them and says how each one stands. It knows nothing of the window, so another front end can use it as it is.
+
+- *The gallery is an actor that looks at the chat as it is published.* A front end asks it for nothing and only reads its `Feed`, which has the pictures by the row of their answer: awaited, shown, or not shown and why.
+- *Nothing is loaded because an answer names it.* An address is refused before anything looks at it. A path has to stay in the chat's folder, and the file is then read by the engine's `ProjectFiles`, by the same check a picture in a message goes through. So the window shows what the model's own tools may read, and no more. The window's texts get their pictures from one function (`ui::pictures::source`), which has the ones the gallery read and refuses the rest.
+- *A picture is read twice at most*, once when the answer first names it, since the person should see it at once, and once when the answer is over, since a tool may have made it anew. Then it stays as it was. A chat that is opened again has only the file as it is by then, so `Hung::changed` says when that is newer than the answer.
+- *What is kept has a limit* in number, bytes and points, and the oldest go first. A picture that is too large to draw is refused by its header, before it is decoded. The window claims the decoded ones and lets go of them with the answer.
+- *The model is told how to show one* (`pictures::TOLD`) where the chat has tools. It is not told when a picture was refused. The person is.
+- An image written as HTML is not drawn.
+
+`plain_math` writes the simple cases of LaTeX as plain characters when an answer is drawn. It is a pure function over the Markdown: it leaves code and prices alone, and what it does not know stays as it is written. What is saved and what the model is sent keep the model's own text.
 
 ## Calling the person back
 

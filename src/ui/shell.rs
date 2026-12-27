@@ -465,6 +465,7 @@ impl Shell {
                             memory: engine.memory(),
                             facts: engine.facts(),
                             mentions: engine.mentions(),
+                            pictures: engine.pictures(),
                             own_instructions: engine.own_instructions(),
                             shutdown: Shutdown::new(engine, workers),
                             running,

@@ -36,6 +36,7 @@ use serde_json::Value;
 use super::back::Returns;
 use super::came::{self, Seen};
 use super::format;
+use super::pictures::Albums;
 use super::reason::{self, Reasons};
 use super::remedy::Fix;
 use super::remembered;
@@ -103,6 +104,8 @@ pub struct Tooling {
     pub checks: bool,
     /// What there is to say about the records of the turns.
     pub records: Option<SharedString>,
+    /// The pictures of the answers that name any.
+    pub albums: Albums,
     /// What the window can do about the last turn, where it failed.
     pub fixes: Rc<[Fix]>,
     /// What going back shows. `None` in a chat whose files have no copies.

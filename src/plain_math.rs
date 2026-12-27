@@ -210,8 +210,8 @@ impl<'a> Math<'a> {
         let behind = inside[end + 1..].chars().next();
         // The mark that ends math follows its last sign, and no number
         // follows it. In `$5 to $10` and `$5-$10` it does not end any.
-        let ends = !code.ends_with(char::is_whitespace)
-            && !behind.is_some_and(|c| c.is_ascii_digit());
+        let ends =
+            !code.ends_with(char::is_whitespace) && !behind.is_some_and(|c| c.is_ascii_digit());
         (ends && !reads_as_words(code)).then_some(Self {
             code,
             length: end + 2,
@@ -328,7 +328,10 @@ fn one(rest: &mut &str, deeper: usize) -> Option<String> {
 
 /// Reads the command whose `\` was taken.
 fn command(rest: &mut &str, deeper: usize) -> Option<String> {
-    let letters = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()).len();
+    let letters = rest.len()
+        - rest
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .len();
     if letters == 0 {
         let sign = rest.chars().next()?;
         *rest = &rest[sign.len_utf8()..];
@@ -361,7 +364,9 @@ fn command(rest: &mut &str, deeper: usize) -> Option<String> {
         // They only say how large the bracket behind them is.
         "left" | "right" => {
             let bracket = rest.trim_start();
-            bracket.starts_with(['(', ')', '[', ']', '|']).then(String::new)
+            bracket
+                .starts_with(['(', ')', '[', ']', '|'])
+                .then(String::new)
         }
         _ => symbol(name).map(str::to_owned),
     }
