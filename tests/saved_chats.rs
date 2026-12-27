@@ -1214,6 +1214,10 @@ async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
     })
     .await?;
     let listed_there = view.chats[0].clone();
+    // Its list says who has the chat. The first window's own does not call
+    // it open elsewhere.
+    assert!(listed_there.elsewhere);
+    assert!(!seen_here.latest().chats[0].elsewhere);
 
     // The first window has it open, so the second one is refused, and
     // may ask as often as it likes.
@@ -1226,6 +1230,11 @@ async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
 
     // The first window lets it go, and the second one has it.
     chat.leave().await;
+    there.intents.send(LibraryIntent::Refresh);
+    listed(&mut seen_there, "that the chat is free", |view| {
+        !view.chats[0].elsewhere
+    })
+    .await?;
     let reopened = there
         .shelf
         .open(&listed_there)
@@ -1237,6 +1246,14 @@ async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
         here.shelf.open(&listed_there).await.map(|_| ()),
         Err(NotOpened::Elsewhere)
     );
+    // Asked to delete it, the first one says no, and its list says why.
+    here.intents
+        .send(LibraryIntent::Delete(listed_there.id.clone()));
+    let view = listed(&mut seen_here, "who has the chat", |view| {
+        view.chats[0].elsewhere
+    })
+    .await?;
+    assert_eq!(view.notice, Some(Notice::StillOpen));
 
     reopened.chat.leave().await;
     here_closing.close().await;

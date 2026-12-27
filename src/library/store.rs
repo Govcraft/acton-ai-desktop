@@ -9,14 +9,16 @@
 //! What is said in a chat is not here: the engine's session of the chat
 //! saves it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
-    AlsoIn, ClaimSession, CreateSession, DeleteSession, ListSessionSummaries, PersistenceConfig,
-    PersistenceError, ReleaseSession, ResolveSession, SchemaState, SessionInfo, SessionSummary,
-    SessionSummaryList, SetSessionTitle, schema_state, session_entries,
+    AlsoIn, ClaimSession, CreateSession, DeleteSession, ListChats, ListSessionSummaries,
+    ListedChat, OpenIn, PersistenceConfig, PersistenceError, ReleaseSession, ResolveSession,
+    SchemaState, SessionInfo, SessionSummary, SessionSummaryList, SetSessionTitle, schema_state,
+    session_entries,
 };
 use acton_ai::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
@@ -90,8 +92,14 @@ pub(super) async fn copy(file: &Path, copy: &Path) -> Result<(), Arc<str>> {
         .map_err(|error| said(&error))
 }
 
-/// The request for the list of sessions, as a sidebar shows them.
-pub(super) const fn list() -> ListSessionSummaries {
+/// The request for the chats of every folder, with who has each of them
+/// open. It claims none.
+pub(super) const fn list() -> ListChats {
+    ListChats { project: None }
+}
+
+/// The request for the sessions alone, for [`empty`].
+pub(super) const fn sessions() -> ListSessionSummaries {
     ListSessionSummaries
 }
 
@@ -112,7 +120,20 @@ pub(super) const fn says_nothing(session: &SessionInfo) -> bool {
 /// The sessions of the store as the chats in the list. One the app did not
 /// make is not among them, so it can never be deleted here, and neither is
 /// a chat with nothing in it.
-pub(super) fn listed(mut sessions: Vec<SessionSummary>) -> Vec<Listed> {
+pub(super) fn listed(chats: Vec<ListedChat>) -> Vec<Listed> {
+    entries(chats.into_iter().map(|chat| (chat.session, chat.open)))
+}
+
+/// The same of each session and who had it open when the store looked.
+fn entries(chats: impl IntoIterator<Item = (SessionSummary, OpenIn)>) -> Vec<Listed> {
+    let (mut sessions, open): (Vec<_>, Vec<_>) = chats
+        .into_iter()
+        .map(|(session, open)| {
+            let elsewhere = (open == OpenIn::Elsewhere).then(|| session.name.clone());
+            (session, elsewhere)
+        })
+        .unzip();
+    let elsewhere: BTreeSet<String> = open.into_iter().flatten().collect();
     // A chat is only under one that is listed itself, so the others go first.
     sessions.retain(|session| {
         !is_empty(session.message_count, session.title.as_ref())
@@ -124,6 +145,7 @@ pub(super) fn listed(mut sessions: Vec<SessionSummary>) -> Vec<Listed> {
             let under = entry.under.map(|now| now.name.as_str());
             Some(Listed {
                 under: under.and_then(ChatId::of_session),
+                elsewhere: elsewhere.contains(&entry.session.name),
                 ..chat_of(entry.session)?
             })
         })
@@ -149,6 +171,7 @@ fn chat_of(session: &SessionSummary) -> Option<Listed> {
             before: text(&mark.before),
         }),
         under: None,
+        elsewhere: false,
     })
 }
 
@@ -172,7 +195,7 @@ pub(super) fn create(
 }
 
 /// The chats that have nothing in them, from the store's answer to
-/// [`list`]: what an app that did not close in order left behind, and the
+/// [`sessions`]: what an app that did not close in order left behind, and the
 /// new chats of the windows that are open.
 pub(super) fn empty(answer: &SessionSummaryList) -> Vec<ChatId> {
     answer
@@ -268,7 +291,7 @@ mod tests {
         let conversation = own.conversation_id.clone();
 
         // A session of the command line tool in the same file.
-        let chats = listed(vec![session("main"), own]);
+        let chats = stand(vec![session("main"), own]);
         let [listed_chat] = &chats[..] else {
             panic!("only the app's own session is a chat: {chats:?}");
         };
@@ -298,6 +321,32 @@ mod tests {
         session
     }
 
+    /// The chats of these sessions, which nobody has open.
+    fn stand(sessions: Vec<SessionSummary>) -> Vec<Listed> {
+        entries(
+            sessions
+                .into_iter()
+                .map(|session| (session, OpenIn::Nowhere)),
+        )
+    }
+
+    #[test]
+    fn only_a_chat_that_somebody_else_has_is_open_elsewhere() {
+        let chats = [
+            OpenIn::Elsewhere,
+            OpenIn::Here,
+            OpenIn::Nowhere,
+            // The store could not tell, so nothing is said.
+            OpenIn::Unknown,
+        ]
+        .map(|open| (session(&ChatId::new().to_string()), open));
+        let elsewhere: Vec<_> = entries(chats)
+            .into_iter()
+            .map(|chat| chat.elsewhere)
+            .collect();
+        assert_eq!(elsewhere, [true, false, false, false]);
+    }
+
     #[test]
     fn an_earlier_version_is_under_the_chat_that_goes_on_if_that_is_listed() {
         let [first, second, now, alone] = std::array::from_fn(|_| ChatId::new());
@@ -308,7 +357,7 @@ mod tests {
         let elsewhere = session("main");
         let of_elsewhere = set_aside(session(&alone.to_string()), &elsewhere);
 
-        let chats = listed(vec![going_on, before, earliest, elsewhere, of_elsewhere]);
+        let chats = stand(vec![going_on, before, earliest, elsewhere, of_elsewhere]);
         let under: Vec<_> = chats.iter().map(|chat| (&chat.id, &chat.under)).collect();
         let top = Some(now.clone());
         assert_eq!(
@@ -333,8 +382,8 @@ mod tests {
             session.title = title.map(str::to_owned);
             session
         };
-        assert_eq!(listed(vec![empty_one(None)]), []);
-        assert_eq!(listed(vec![empty_one(Some("Trip to Lisbon"))]).len(), 1);
+        assert_eq!(stand(vec![empty_one(None)]), []);
+        assert_eq!(stand(vec![empty_one(Some("Trip to Lisbon"))]).len(), 1);
 
         let mut of_the_command = session("main");
         of_the_command.message_count = 0;

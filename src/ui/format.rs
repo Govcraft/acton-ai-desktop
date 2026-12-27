@@ -974,9 +974,13 @@ pub fn entry_name(chat: &Listed) -> String {
 }
 
 /// The line under a chat's name in the list. For an earlier version it
-/// says when the chat went back.
+/// says when the chat went back. A chat that another window has open is in
+/// use, so that is what the line says.
 #[must_use]
 pub fn entry_meta(chat: &Listed, now_seconds: u64) -> String {
+    if chat.elsewhere {
+        return "open in another window".to_owned();
+    }
     match &chat.set_aside {
         Some(aside) if chat.under.is_some() => {
             format!("until {}", ago(&aside.at, now_seconds))
@@ -1648,6 +1652,10 @@ mod tests {
         assert_eq!(entry_name(&untitled), "Before \"Write the plan\"");
         assert!(entry_meta(&untitled, 0).starts_with("until "));
 
+        let mut open = untitled.clone();
+        open.elsewhere = true;
+        assert_eq!(entry_meta(&open, 0), "open in another window");
+
         assert_eq!(entry_name(&aside(Some("Plans"), Some(&top))), "Plans");
         // By itself in the list it is a chat like the others.
         assert_eq!(entry_name(&aside(None, None)), "Hello");
@@ -1673,6 +1681,7 @@ mod tests {
             messages: 2,
             set_aside: None,
             under: None,
+            elsewhere: false,
         }
     }
 

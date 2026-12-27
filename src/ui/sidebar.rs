@@ -245,6 +245,9 @@ fn row(
     let renamed = chat.clone();
     let tooltip = if shown.busy {
         "After the answer that is arriving. Stop it to switch now."
+    } else if chat.elsewhere {
+        // It can still be tried: the other window may have closed since.
+        "Another window has this chat open. Close it there first."
     } else {
         "Goes on with this chat. The one that is open stays saved."
     };

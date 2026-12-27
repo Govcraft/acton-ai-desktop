@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from the engine this app is built with, acton-ai's main branch at `0263b6c`, after 0.43.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from acton-ai's main branch at `0263b6c`, after 0.43.0, and changing chats inside a running one at `cf658eb`. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -67,8 +67,13 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | **Settings**, **price** under **Model**, with a field for each of the two amounts |
 | Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**: on everything, on one provider, or on the ChatGPT sign-in. The count is in the list of models, on the page, and on each receipt. A message the cap refuses has **Change the cap** under it |
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
-| Start from nothing | `/clear` | **New chat** |
-| Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list` | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |
+| Start from nothing | `/new` starts another chat and keeps this one. `/clear` empties the one that is open | **New chat**, which keeps this one. A chat is not emptied: delete it instead |
+| Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list`. In a running chat, `/sessions NAME` goes to that one | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |
+| Choose among the earlier chats | `/sessions` lists those of the project, and those of none. Typing finds one by what it is called or by what was said in it | The sidebar lists the chats of every folder. It has no field to find one yet |
+| See that a chat is open somewhere else | `/sessions` says "open elsewhere" | The chat's row says "open in another window". Coming back to the window reads the list again |
+| Leave a chat in which something still runs | `/sessions` and `/new` ask first, and name what stops | **Open** and **New chat** wait until the answer is there, or you stop it |
+| Be asked before an earlier chat goes to a provider that has not had it | `/sessions` asks | **Open** asks, by the same rule |
+| Go on with a chat of another folder | `/sessions NAME` does not go to one: start `acton-ai chat` there | It opens. The tools work in the folder the window shows, and the chat's card names both folders |
 | Delete an earlier chat | `acton-ai session delete NAME`, which names everything of it that could not be removed | **Delete** on the chat's card. The sidebar names everything of it that could not be removed |
 | Read back what was said | `/history` | Scroll up |
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |

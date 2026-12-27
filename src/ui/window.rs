@@ -1078,6 +1078,8 @@ impl ChatWindow {
     /// has it open.
     pub(super) fn delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
         self.confirming = None;
+        // An earlier note would stand in front of what the library says.
+        self.chat_note = None;
         self.library.send(LibraryIntent::Delete(chat.clone()));
         cx.notify();
     }

@@ -767,7 +767,7 @@ async fn run(
 /// Such a chat is gone when it is left. An app that did not close in order
 /// leaves it behind.
 async fn tidy(store: &ActorHandle) {
-    let empty = match store.ask_with_timeout(store::list(), TIDY_WAIT).await {
+    let empty = match store.ask_with_timeout(store::sessions(), TIDY_WAIT).await {
         Ok(answer) => store::empty(&answer),
         Err(error) => {
             tracing::debug!(%error, "the store did not list the chats for tidying");

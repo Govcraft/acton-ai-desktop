@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use acton_ai::memory::{OperationCompleted, SessionSummaryList};
+use acton_ai::memory::{ChatList, OperationCompleted};
 use acton_ai::record::RecordsRemoved;
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
@@ -221,7 +221,7 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
         .mutate_on::<RemainsRead>(|actor, _| {
             Reply::pending(deliver(advance(actor, Event::RemainsRead)))
         })
-        .mutate_on::<SessionSummaryList>(|actor, ctx| {
+        .mutate_on::<ChatList>(|actor, ctx| {
             let listed = ctx
                 .message()
                 .result

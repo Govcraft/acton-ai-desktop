@@ -48,6 +48,10 @@ pub struct Listed {
     /// since. `None` for a chat that stands by itself, and for one that was
     /// used again after it was set aside.
     pub under: Option<ChatId>,
+    /// Whether another window of the app had it open when the list was
+    /// read. It may have been closed or opened there since, so this is for
+    /// showing. Who may write to the chat is settled by who claims it.
+    pub elsewhere: bool,
 }
 
 /// What says that a chat was set aside: the person went back to an earlier
@@ -291,7 +295,8 @@ impl LibraryState {
             Event::DeleteAsked(chat) => self.want(Wanted::Delete(chat)),
             Event::DeleteRefused => {
                 self.notice = Some(Notice::StillOpen);
-                Vec::new()
+                // So the list says who has it, too.
+                vec![Effect::List]
             }
             Event::SharedFound(shared) => {
                 self.shared = Some(shared);
@@ -381,6 +386,7 @@ mod tests {
             messages: 2,
             set_aside: None,
             under: None,
+            elsewhere: false,
         }
     }
 
@@ -530,7 +536,8 @@ mod tests {
         let chat = ChatId::new();
         let mut state = holding(&chat);
 
-        assert_eq!(state.apply(Event::DeleteRefused), vec![]);
+        // The list is read again, and says that it is open.
+        assert_eq!(state.apply(Event::DeleteRefused), vec![Effect::List]);
         assert_eq!(state.view().notice, Some(Notice::StillOpen));
         assert_eq!(state.view().chats.len(), 1);
     }
