@@ -162,10 +162,11 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
         .filter(|line| line.offer.origin == Origin::Plan);
     // The file is named once, however many models its cap keeps out.
     let capped = menu.lines.iter().find_map(|line| match &line.standing {
-        Standing::Blocked(Blocked::Capped(capped)) => Some(format::capped_note(capped, shown.home)),
-        Standing::Blocked(Blocked::CapSetHere(cap)) => Some(format::cap_set_here(*cap).to_owned()),
+        Standing::Blocked(Blocked::Capped(file)) => Some(format::capped_note(file, shown.home)),
+        Standing::Blocked(Blocked::CapSetHere) => Some(format::CAP_SET_HERE.to_owned()),
         _ => None,
     });
+    let alone = menu.capped_alone().map(format::capped_alone);
     // OpenAI asks an app to say this before the first request on a plan.
     let told = (shown.untold && menu.plan == PlanNote::Listed).then(plan_notice);
     Some(
@@ -175,7 +176,7 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
             .children(told.map(|told| note(told, palette)))
             .children(listed.map(|each| line(each, shown.queued, palette, cx)))
             .children(format::plan_note(&menu.plan).map(|said| note(said, palette)))
-            .children(capped.map(|capped| {
+            .children(capped.or(alone).map(|capped| {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)

@@ -13,16 +13,17 @@
 //! engine fills that list with ([`of_setup`], [`of_plan`]). The app works
 //! out none of it from an address itself.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{ProviderInfo, ProviderLocation};
-use acton_ai::session::note::{Sent, TokenCap};
+use acton_ai::session::note::{Dollars, Sent};
 
 use crate::account::{AccountView, Choice, Effort, Models, Phase, PlanModel};
+use crate::caps::{Against, Caps};
 use crate::scripted;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
@@ -319,12 +320,9 @@ pub struct Running {
     /// The names of the providers the engine was started with. Only these
     /// can take over a chat without a new engine.
     pub providers: BTreeSet<String>,
-    /// The setup file whose cap keeps the plan's listed models out, if it
-    /// has one, and the kind of cap.
-    pub capped_in: Option<Capped>,
-    /// Whether the setup says that requests without a price are all right
-    /// under a cap in dollars.
-    pub allows_unpriced: bool,
+    /// The setup file whose cap in dollars keeps the plan's listed models
+    /// out, if it has one.
+    pub capped_in: Option<PathBuf>,
     /// The file the setup's cap keeps its count in, if it names one. A
     /// cap without one is counted by the engine that runs, from nothing.
     pub ledger: Option<PathBuf>,
@@ -336,26 +334,22 @@ pub struct Running {
     pub unread: Option<PathBuf>,
 }
 
-/// The kind of cap that keeps the plan's listed models out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlanCap {
-    /// A cap in dollars. The plan has no prices, so the engine does not
-    /// start with both.
-    Dollars,
-    /// A cap in tokens on a ChatGPT provider of the setup. It covers the
-    /// provider it names. A model picked from the plan's list is another
-    /// provider, and would use the same plan with no cap.
-    Tokens,
-}
-
-/// The setup file whose cap keeps the plan's listed models out, and the
-/// kind of cap.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Capped {
-    /// The file.
-    pub file: PathBuf,
-    /// The kind of cap.
-    pub cap: PlanCap,
+impl Running {
+    /// The same, for a list drawn after the setup was given a cap on the
+    /// ChatGPT sign-in, which `held` says it has at the next start. That
+    /// cap holds the plan's models where one in dollars cannot, so they
+    /// are not kept out any more.
+    #[must_use]
+    pub fn with_the_sign_in(&self, held: bool) -> Cow<'_, Self> {
+        if held && self.capped_in.is_some() {
+            Cow::Owned(Self {
+                capped_in: None,
+                ..self.clone()
+            })
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
 }
 
 /// Why a model cannot be picked right now.
@@ -364,11 +358,11 @@ pub enum Blocked {
     /// Its requests need the ChatGPT sign-in, and nobody is signed in with
     /// a plan.
     SignIn,
-    /// The setup has a cap, which the requests of a model from the
-    /// plan's list cannot be counted against.
-    Capped(Capped),
-    /// The same, of a first cap that was set while the engine runs.
-    CapSetHere(PlanCap),
+    /// This setup file has a cap in dollars, which the requests of a model
+    /// from the plan's list cannot be counted against.
+    Capped(PathBuf),
+    /// The same, of a cap that was set while the engine runs.
+    CapSetHere,
     /// It needs a new engine, which has to wait for the answer in flight.
     Busy,
 }
@@ -403,9 +397,11 @@ pub struct Line {
     pub offer: Offer,
     /// What picking it does.
     pub standing: Standing,
-    /// Where its tokens stand against the setup's cap on them, when the
-    /// setup caps it in tokens and the engine has said.
-    pub cap: Option<TokenCap>,
+    /// Where its tokens stand against the cap on them it reaches first,
+    /// when one holds it and the engine has said.
+    pub cap: Option<Against>,
+    /// What it has spent against a cap in dollars of its own.
+    pub spent: Option<Dollars>,
 }
 
 /// What the picker says about the person's ChatGPT plan.
@@ -452,40 +448,55 @@ impl Menu {
     }
 
     /// The same list, with the caps the engine counts against now: where
-    /// each capped provider's tokens stand, and no model of the plan's
-    /// list to pick where a cap would not cover it.
+    /// each model stands, and no model of the plan's list to pick where
+    /// the engine would refuse to start it.
     ///
-    /// A first cap can be set while the engine runs, so what the setup
-    /// said at the start (`Running::capped_in`) is not the last word.
-    /// `in_dollars` says that a cap in dollars is in force, which requests
-    /// without a price are held against unless the setup allows them.
+    /// A cap can be set while the engine runs, so what the setup said at
+    /// the start ([`Running::capped_in`]) is not the last word.
     #[must_use]
-    pub fn counting(mut self, caps: &BTreeMap<Arc<str>, TokenCap>, in_dollars: bool) -> Self {
+    pub fn held_to(mut self, caps: &Caps) -> Self {
         for line in &mut self.lines {
-            line.cap = caps.get(line.offer.provider.as_str()).copied();
-        }
-        let on_the_plan = self.lines.iter().any(|line| {
-            line.offer.origin == Origin::Setup && line.offer.signed && line.cap.is_some()
-        });
-        let kept_out = if on_the_plan {
-            Some(PlanCap::Tokens)
-        } else {
-            in_dollars.then_some(PlanCap::Dollars)
-        };
-        if let Some(cap) = kept_out {
-            for line in &mut self.lines {
-                if line.offer.origin == Origin::Plan
-                    && !matches!(
-                        line.standing,
-                        Standing::Answering
-                            | Standing::Blocked(Blocked::SignIn | Blocked::Capped(_))
-                    )
-                {
-                    line.standing = Standing::Blocked(Blocked::CapSetHere(cap));
-                }
+            let provider = line.offer.provider.as_str();
+            // The engine counts only for the models it was started with. The
+            // cap on the sign-in waits for the plan's other ones as well.
+            line.cap = caps.first.get(provider).copied().or_else(|| {
+                caps.sign_in
+                    .filter(|_| line.offer.origin == Origin::Plan)
+                    .map(|stands| Against {
+                        stands,
+                        shared: true,
+                    })
+            });
+            line.spent = caps.dollars.get(provider).copied();
+            if caps.keeps_the_plan_out()
+                && line.offer.origin == Origin::Plan
+                && !matches!(
+                    line.standing,
+                    Standing::Answering | Standing::Blocked(Blocked::SignIn | Blocked::Capped(_))
+                )
+            {
+                line.standing = Standing::Blocked(Blocked::CapSetHere);
             }
         }
         self
+    }
+
+    /// The name of a ChatGPT provider of the setup whose cap in tokens is
+    /// its own, where the list also has models of the same plan that no
+    /// cap holds. A cap is on the provider it names, so somebody who
+    /// thinks of it as a cap on their plan has to be told.
+    #[must_use]
+    pub fn capped_alone(&self) -> Option<&str> {
+        self.lines
+            .iter()
+            .any(|line| line.offer.origin == Origin::Plan && line.cap.is_none())
+            .then_some(())?;
+        self.lines
+            .iter()
+            .find(|line| {
+                line.offer.origin == Origin::Setup && line.offer.signed && line.cap.is_some()
+            })
+            .map(|line| line.offer.provider.as_str())
     }
 
     /// The menu with the efforts the setup sets as they are now. The file
@@ -521,7 +532,7 @@ impl Menu {
         let line = self.line(provider).ok_or(Missed::Gone)?;
         match &line.standing {
             Standing::Blocked(
-                why @ (Blocked::SignIn | Blocked::Capped(_) | Blocked::CapSetHere(_)),
+                why @ (Blocked::SignIn | Blocked::Capped(_) | Blocked::CapSetHere),
             ) => Err(Missed::Blocked(why.clone())),
             // Still busy means it goes on waiting, which picking it does.
             Standing::Blocked(Blocked::Busy)
@@ -551,6 +562,7 @@ pub fn menu(running: &Running, account: Option<&AccountView>, answering: &str, b
                 offer,
                 standing,
                 cap: None,
+                spent: None,
             }
         })
         .collect();
@@ -787,6 +799,8 @@ pub fn asks_again(asked: &Place, now: Option<Leaves>) -> Option<Leaves> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use acton_ai::session::note::TokenCap;
 
     use super::*;
     use crate::account::Who;
@@ -1450,10 +1464,7 @@ model = "gpt-stand-in"
         );
 
         // A spend cap that came between keeps it out.
-        let file = Capped {
-            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
-            cap: PlanCap::Dollars,
-        };
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
         let capped = Running {
             capped_in: Some(file.clone()),
             ..running(&["local"])
@@ -1472,10 +1483,7 @@ model = "gpt-stand-in"
     #[test]
     fn a_spend_cap_keeps_the_plans_models_out_and_says_where_it_is() {
         let account = signed_in(listed());
-        let file = Capped {
-            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
-            cap: PlanCap::Dollars,
-        };
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
         let capped = Running {
             capped_in: Some(file.clone()),
             ..running(&["box", "claude", "local"])
@@ -1501,35 +1509,118 @@ model = "gpt-stand-in"
             signed: true,
             ..scripted()
         });
-        let caps = |provider: &str| {
-            BTreeMap::from([(Arc::<str>::from(provider), TokenCap::exact(0, 100))])
-        };
-        let kept_out = |cap| Standing::Blocked(Blocked::CapSetHere(cap));
+        let kept_out = Standing::Blocked(Blocked::CapSetHere);
         let listing = || super::menu(&running, Some(&account), "local", false);
+        let sign_in = Some(TokenCap::exact(0, 100));
 
-        // Without a cap, or with one that has nothing to do with the plan.
-        for (caps, in_dollars) in [(BTreeMap::new(), false), (caps("local"), false)] {
-            let menu = listing().counting(&caps, in_dollars);
+        // Without a cap in dollars nothing keeps them out, and beside one
+        // the cap on the sign-in holds them.
+        for caps in [
+            Caps::default(),
+            Caps {
+                sign_in,
+                ..Caps::default()
+            },
+            Caps {
+                sign_in,
+                needs_prices: true,
+                ..Caps::default()
+            },
+        ] {
+            let menu = listing().held_to(&caps);
             assert_eq!(standing_of(&menu, &from_the_list), Standing::Ready);
         }
-        let menu = listing().counting(&caps("plan"), false);
-        assert_eq!(
-            standing_of(&menu, &from_the_list),
-            kept_out(PlanCap::Tokens)
-        );
-        // The provider the cap names is the way to the plan.
-        assert_eq!(standing_of(&menu, "plan"), Standing::Ready);
+        let in_dollars = Caps {
+            needs_prices: true,
+            ..Caps::default()
+        };
+        let menu = listing().held_to(&in_dollars);
+        assert_eq!(standing_of(&menu, &from_the_list), kept_out);
+        assert_eq!(standing_of(&menu, "local"), Standing::Answering);
         // One that was picked during an answer does not take over.
         assert_eq!(
             menu.after_waiting(&from_the_list).err(),
-            Some(Missed::Blocked(Blocked::CapSetHere(PlanCap::Tokens)))
+            Some(Missed::Blocked(Blocked::CapSetHere))
         );
-        let menu = listing().counting(&BTreeMap::new(), true);
-        assert_eq!(
-            standing_of(&menu, &from_the_list),
-            kept_out(PlanCap::Dollars)
-        );
-        assert_eq!(standing_of(&menu, "local"), Standing::Answering);
+    }
+
+    #[test]
+    fn a_cap_on_one_provider_of_the_plan_is_said_to_leave_the_others_free() {
+        let account = signed_in(listed());
+        let from_the_list = plan_provider("gpt-stand-in");
+        let mut running = running(&["local", "plan", &from_the_list]);
+        running.offers.push(Offer {
+            provider: "plan".to_owned(),
+            origin: Origin::Setup,
+            signed: true,
+            ..scripted()
+        });
+        let against = |provider: &str, shared| {
+            (
+                Arc::<str>::from(provider),
+                Against {
+                    stands: TokenCap::exact(0, 100),
+                    shared,
+                },
+            )
+        };
+        let menu_of =
+            |caps: &Caps| super::menu(&running, Some(&account), "local", false).held_to(caps);
+        let held_to = |first: &[(Arc<str>, Against)]| {
+            menu_of(&Caps {
+                first: first.iter().cloned().collect(),
+                ..Caps::default()
+            })
+        };
+
+        let menu = held_to(&[against("plan", false)]);
+        assert_eq!(menu.capped_alone(), Some("plan"));
+        // The cap is no reason to keep the others from being picked.
+        assert_eq!(standing_of(&menu, &from_the_list), Standing::Ready);
+        // One cap on the whole sign-in leaves nothing free, also not a
+        // model that the engine was not started with and doesn't count for.
+        let menu = menu_of(&Caps {
+            sign_in: Some(TokenCap::exact(40, 90)),
+            first: [against("plan", false), against(&from_the_list, true)].into(),
+            ..Caps::default()
+        });
+        assert_eq!(menu.capped_alone(), None);
+        for provider in [&from_the_list, &plan_provider("gpt-other")] {
+            assert!(
+                menu.line(provider)
+                    .and_then(|line| line.cap)
+                    .is_some_and(|cap| cap.shared),
+                "{provider}"
+            );
+        }
+        assert_eq!(menu.line("local").and_then(|line| line.cap), None);
+        // Nor is there anything to say of a cap on a provider that is not
+        // on the plan, or of none.
+        assert_eq!(held_to(&[against("local", false)]).capped_alone(), None);
+        assert_eq!(held_to(&[]).capped_alone(), None);
+    }
+
+    #[test]
+    fn a_cap_on_the_sign_in_in_the_setup_lets_the_plans_models_in() {
+        let account = signed_in(listed());
+        let from_the_list = plan_provider("gpt-stand-in");
+        let running = Running {
+            capped_in: Some(PathBuf::from("/x")),
+            ..running(&["local"])
+        };
+        let standing = |held| {
+            let running = running.with_the_sign_in(held);
+            standing_of(
+                &super::menu(&running, Some(&account), "local", false),
+                &from_the_list,
+            )
+        };
+
+        assert!(matches!(
+            standing(false),
+            Standing::Blocked(Blocked::Capped(_))
+        ));
+        assert_eq!(standing(true), Standing::Restart);
     }
 
     #[test]

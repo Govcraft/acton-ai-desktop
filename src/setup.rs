@@ -24,7 +24,7 @@ use acton_ai::config::{ActonAIConfig, ActonAIDefaults, CliFileConfig};
 use acton_ai::prelude::ProviderConfig;
 
 use crate::account::Choice;
-use crate::models::{Capped, PlanCap, plan_provider};
+use crate::models::plan_provider;
 use crate::trust::Changes;
 
 /// The app's name, for its own files and for the engine.
@@ -407,42 +407,38 @@ pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
     })
 }
 
-/// The kind of cap in the setup that keeps the models of the plan's list
-/// out, if one does. The app leaves the cap as it is.
-///
-/// A cap in tokens is on the provider it names. When the setup caps one
-/// of its ChatGPT providers that way, the person has put a limit on what
-/// the app uses of their plan. A model picked from the plan's list is a
-/// provider of its own, which no line of the setup names, so it would use
-/// the same plan with no cap. It is kept out, whatever else the setup
-/// says.
+/// Whether a cap in the setup keeps the models of the plan's list out.
+/// The app leaves the cap as it is.
 ///
 /// A cap in dollars counts money and the plan has no prices, so the
-/// engine refuses to start with both, unless the setup says that requests
-/// without a price are all right. The plan's models are offered only
-/// where the engine would take them.
+/// engine refuses to start with both. It takes them together where the
+/// setup says that requests without a price are all right, or where it
+/// caps the ChatGPT sign-in in tokens, which holds every model that uses
+/// it. The plan's models are offered only where the engine would take
+/// them.
 #[must_use]
-pub fn plan_kept_out(config: &ActonAIConfig) -> Option<PlanCap> {
-    let budget = config.budget.as_ref()?;
-    let plan_is_capped = config.providers.iter().any(|(name, provider)| {
-        provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE)
-            && budget.provider_tokens.contains_key(name)
-    });
-    if plan_is_capped {
-        return Some(PlanCap::Tokens);
-    }
-    let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
-    (in_dollars && !allows_unpriced(config)).then_some(PlanCap::Dollars)
+pub fn plan_kept_out(config: &ActonAIConfig) -> bool {
+    config.budget.as_ref().is_some_and(|budget| {
+        (budget.total_usd.is_some() || !budget.providers.is_empty())
+            && budget.allow_unpriced != Some(true)
+            && budget.chatgpt_tokens.is_none()
+    })
 }
 
-/// Whether the setup says that requests without a price are all right
-/// under a cap in dollars.
+/// The setup for a start in which no provider uses the ChatGPT sign-in:
+/// without the cap on the sign-in, if it has one.
+///
+/// The engine refuses a cap that nothing could count against. Here the
+/// cap waits for the plan's models, which come with the sign-in and not
+/// with the file. Without this a setup that was fine while somebody was
+/// signed in would not start after they signed out. The file keeps the
+/// cap, and a start with the plan's models reads it again.
 #[must_use]
-pub fn allows_unpriced(config: &ActonAIConfig) -> bool {
+pub fn without_the_sign_in(mut config: ActonAIConfig) -> ActonAIConfig {
+    if let Some(budget) = &mut config.budget {
+        budget.chatgpt_tokens = None;
+    }
     config
-        .budget
-        .as_ref()
-        .is_some_and(|budget| budget.allow_unpriced == Some(true))
 }
 
 /// The ledger file a setup keeps its spending in, if it has a cap that
@@ -538,9 +534,9 @@ pub enum Problem {
         model: String,
         /// What went wrong, in the engine's words.
         reason: String,
-        /// The setup file whose cap is in force for this run, if there is
-        /// one, and the kind of cap that stands in the plan's way.
-        capped_in: Option<Capped>,
+        /// The setup file whose cap in dollars stands in the plan's way,
+        /// if one does.
+        capped_in: Option<PathBuf>,
     },
 }
 
@@ -1174,61 +1170,46 @@ model = "gpt-from-the-file"
     }
 
     #[test]
-    fn a_cap_keeps_the_plan_out_unless_the_setup_allows_requests_without_a_price()
+    fn a_cap_in_dollars_keeps_the_plan_out_where_nothing_else_holds_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let with = |budget: &str| acton_ai::config::from_str(&format!("{TWO_PROVIDERS}\n{budget}"));
+        let kept_out = |budget: &str| {
+            acton_ai::config::from_str(&format!("{TWO_PROVIDERS}\n{budget}"))
+                .map(|config| plan_kept_out(&config))
+        };
 
-        assert_eq!(plan_kept_out(&with("")?), None);
-        assert_eq!(
-            plan_kept_out(&with("[budget]\ntotal_usd = 5.0")?),
-            Some(PlanCap::Dollars)
-        );
-        assert_eq!(
-            plan_kept_out(&with("[budget]\ntotal_usd = 5.0\nallow_unpriced = false")?),
-            Some(PlanCap::Dollars)
-        );
-        assert_eq!(
-            plan_kept_out(&with("[budget.providers]\nlocal = 2.0")?),
-            Some(PlanCap::Dollars)
-        );
-        assert_eq!(
-            plan_kept_out(&with("[budget]\ntotal_usd = 5.0\nallow_unpriced = true")?),
-            None
-        );
+        for budget in [
+            "[budget]\ntotal_usd = 5.0",
+            "[budget]\ntotal_usd = 5.0\nallow_unpriced = false",
+            "[budget.providers]\nlocal = 2.0",
+            // A cap on one provider of the plan is not one on its list.
+            "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nplan = 2000000",
+        ] {
+            assert!(kept_out(budget)?, "{budget}");
+        }
+        for budget in [
+            "",
+            "[budget]\ntotal_usd = 5.0\nallow_unpriced = true",
+            "[budget]\ntotal_usd = 5.0\nchatgpt_tokens = 2000000",
+            "[budget]\nchatgpt_tokens = 2000000",
+            "[budget.provider_tokens]\nplan = 2000000",
+        ] {
+            assert!(!kept_out(budget)?, "{budget}");
+        }
         Ok(())
     }
 
     #[test]
-    fn a_cap_in_tokens_on_the_plan_keeps_the_plans_other_models_out()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let with = |budget: &str| acton_ai::config::from_str(&format!("{TWO_PROVIDERS}\n{budget}"));
-
-        // Whatever else the setup says about requests without a price: the
-        // cap is on the plan, and a model from the list would go around it.
-        for budget in [
-            "[budget.provider_tokens]\nplan = 2000000",
-            "[budget]\nallow_unpriced = true\n[budget.provider_tokens]\nplan = 2000000",
-            "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nplan = 2000000",
-        ] {
-            assert_eq!(
-                plan_kept_out(&with(budget)?),
-                Some(PlanCap::Tokens),
-                "{budget}"
-            );
-        }
-        // A cap in tokens on another provider says nothing about the plan,
-        // and the engine starts the plan's models beside it.
-        assert_eq!(
-            plan_kept_out(&with("[budget.provider_tokens]\nlocal = 2000000")?),
-            None
-        );
-        // Beside a cap in dollars, the dollars still keep the plan out.
-        assert_eq!(
-            plan_kept_out(&with(
-                "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nlocal = 2000000"
-            )?),
-            Some(PlanCap::Dollars)
-        );
+    fn a_cap_on_the_sign_in_waits_where_nothing_uses_it() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = acton_ai::config::from_str(&format!(
+            "{TWO_PROVIDERS}\n[budget]\ntotal_usd = 5.0\nchatgpt_tokens = 2000000\n\
+             [budget.provider_tokens]\nlocal = 100"
+        ))?;
+        let budget = without_the_sign_in(config).budget.ok_or("no caps")?;
+        assert_eq!(budget.chatgpt_tokens, None);
+        // Every other cap stays.
+        assert_eq!(budget.total_usd, Some(5.0));
+        assert_eq!(budget.provider_tokens.get("local"), Some(&100));
         Ok(())
     }
 

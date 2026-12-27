@@ -30,15 +30,15 @@ use super::guidance;
 use super::remembered;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
-use crate::caps::TokenCaps;
+use crate::caps::Caps;
 use crate::chat::state::Answers;
 use crate::instructions::Off as FilesOff;
 use crate::memory::MemoryView;
-use crate::models::Running;
+use crate::models::{self, Running};
 use crate::settings::{
     APPROVAL, Asked, By, Change, Choice, Entry, FileNews, Found, Group, Held, Keep, Kept, Listing,
-    NOT_KNOWN, Offer, PICK_ANOTHER_FIRST, Picked, Price, SettingsView, Standing, Takes, Was,
-    grouped, here, offer, waits_for_another_model,
+    NOT_KNOWN, Offer, Picked, Price, SIGN_IN_CAP, SettingsView, Standing, Takes, Was, grouped,
+    here, offer,
 };
 use crate::setup::{Candidate, Origin};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -82,7 +82,7 @@ pub(super) struct Shown<'a> {
     /// Where the page is scrolled to, and what is to be brought into view.
     pub(super) reveal: &'a Reveal,
     /// Where the setup's caps in tokens stand in this run.
-    pub(super) caps: &'a TokenCaps,
+    pub(super) caps: &'a Caps,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
     /// The providers whose answers cost money and that have no price.
@@ -359,19 +359,54 @@ pub fn word_line(held: &Held) -> String {
 /// What the line of a cap in tokens says once the cap is reached, as
 /// after a change that put it below what the run has already used.
 #[must_use]
-pub fn reached_line(entry: &Entry, caps: &TokenCaps) -> Option<String> {
-    let [table, kind, provider] = &*entry.path else {
-        return None;
+pub fn reached_line(entry: &Entry, caps: &Caps) -> Option<String> {
+    let (cap, refused) = match &*entry.path {
+        [table, kind, provider] if table == "budget" && kind == "provider_tokens" => (
+            caps.tokens.get(provider.as_str())?,
+            "this model's next message is refused",
+        ),
+        _ if *entry.key == *SIGN_IN_CAP => (
+            caps.sign_in.as_ref()?,
+            "the next message to any model of your ChatGPT plan is refused",
+        ),
+        _ => return None,
     };
-    let cap = caps
-        .get(provider.as_str())
-        .filter(|_| table == "budget" && kind == "provider_tokens")?;
     cap.reached().then(|| {
         format!(
-            "{}. The cap is reached, so this model's next message is refused.",
+            "{}. The cap is reached, so {refused}.",
             format::tokens_against(*cap)
         )
     })
+}
+
+/// What the line of a cap in tokens on one ChatGPT provider says of the
+/// other models that use the same sign-in, where no cap holds those.
+/// Somebody who thinks of it as a cap on their plan is told here.
+#[must_use]
+pub fn alone_line(entry: &Entry, caps: &Caps, offers: &[models::Offer]) -> Option<&'static str> {
+    let [table, kind, provider] = &*entry.path else {
+        return None;
+    };
+    let on_the_plan = offers
+        .iter()
+        .any(|offer| offer.signed && offer.provider == *provider);
+    (table == "budget" && kind == "provider_tokens" && on_the_plan && caps.sign_in.is_none())
+        .then_some(
+            "It counts this provider alone. The other models of your ChatGPT plan are held only \
+             by a cap on the sign-in.",
+        )
+}
+
+/// What the line of a cap in dollars on one provider says: what that
+/// provider has spent against it.
+#[must_use]
+pub fn provider_spend<'a>(entry: &Entry, caps: &'a Caps) -> Option<&'a Dollars> {
+    match &*entry.path {
+        [table, kind, provider] if table == "budget" && kind == "providers" => {
+            caps.dollars.get(provider.as_str())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `entry` is the setup's spend cap, which is where the page
@@ -820,9 +855,6 @@ fn offered(
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let key = &entry.key;
-    if waits_for_another_model(entry, shown.answers, &shown.running.offers) {
-        return Some(div().child(note(PICK_ANOTHER_FIRST, palette)));
-    }
     match offer(entry, shown.answers, shown.tools) {
         Offer::Nothing => None,
         Offer::Pick(picked) => Some(
@@ -967,6 +999,19 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
                         )
                         .child(SharedString::from(line))
                 }),
+        )
+        .children(provider_spend(entry, shown.caps).map(|spend| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(if spend.reached() {
+                    palette.warn
+                } else {
+                    palette.ink
+                })
+                .child(SharedString::from(format::provider_spend_line(*spend)))
+        }))
+        .children(
+            alone_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
         )
         .children(offered(entry, shown, palette, cx))
 }
@@ -1473,12 +1518,11 @@ mod tests {
                 .collect(),
             ..Entry::default()
         };
-        let stands = |used, cap| {
-            TokenCaps::new(
-                [(Arc::from("local"), TokenCap::exact(used, cap))]
-                    .into_iter()
-                    .collect(),
-            )
+        let stands = |used, cap| Caps {
+            tokens: [(Arc::from("local"), TokenCap::exact(used, cap))]
+                .into_iter()
+                .collect(),
+            ..Caps::default()
         };
 
         // Lowered below what the run has used.
@@ -1509,6 +1553,67 @@ mod tests {
             ..cap
         };
         assert_eq!(reached_line(&temperature, &stands(40, 30)), None);
+
+        // The cap on the sign-in speaks for every model of the plan.
+        let sign_in = Entry {
+            key: Arc::from(SIGN_IN_CAP),
+            path: ["budget", "chatgpt_tokens"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        let stands = |used| Caps {
+            sign_in: Some(TokenCap::exact(used, 30)),
+            ..Caps::default()
+        };
+        assert_eq!(
+            reached_line(&sign_in, &stands(40)).as_deref(),
+            Some(
+                "40 of 30 tokens used. The cap is reached, so the next message to any model of \
+                 your ChatGPT plan is refused."
+            )
+        );
+        assert_eq!(reached_line(&sign_in, &stands(20)), None);
+        assert_eq!(reached_line(&sign_in, &Caps::default()), None);
+    }
+
+    #[test]
+    fn a_cap_on_one_provider_says_what_it_counts() {
+        let cap = |kind: &str, provider: &str| Entry {
+            path: ["budget", kind, provider]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        let offers = [("plan", true), ("local", false)].map(|(provider, signed)| models::Offer {
+            provider: provider.to_owned(),
+            signed,
+            ..models::scripted()
+        });
+        let alone = |entry: &Entry, caps: &Caps| alone_line(entry, caps, &offers).is_some();
+        let free = Caps::default();
+        let held = Caps {
+            sign_in: Some(TokenCap::exact(0, 30)),
+            ..Caps::default()
+        };
+
+        assert!(alone(&cap("provider_tokens", "plan"), &free));
+        assert!(!alone(&cap("provider_tokens", "plan"), &held));
+        assert!(!alone(&cap("provider_tokens", "local"), &free));
+        assert!(!alone(&cap("providers", "plan"), &free));
+
+        // In dollars, it is the provider's own spending.
+        let spent = Dollars::exact(420_000, Some(2_000_000));
+        let caps = Caps {
+            dollars: [(Arc::from("local"), spent)].into_iter().collect(),
+            ..Caps::default()
+        };
+        let of = |entry: &Entry| provider_spend(entry, &caps).copied();
+        assert_eq!(of(&cap("providers", "local")), Some(spent));
+        assert_eq!(of(&cap("providers", "plan")), None);
+        assert_eq!(of(&cap("provider_tokens", "local")), None);
     }
 
     #[test]

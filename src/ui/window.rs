@@ -42,7 +42,7 @@ use super::{
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
-use crate::caps::TokenCaps;
+use crate::caps::Caps;
 use crate::chat::noted::latest;
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
@@ -232,9 +232,9 @@ pub struct ChatWindow {
     running: Running,
     /// What answers the next message, as the session last published it.
     answers: Answers,
-    /// Where the setup's caps in tokens stand, as the session last
+    /// Where the setup's caps stand, as the session last
     /// published it.
-    caps: TokenCaps,
+    caps: Arc<Caps>,
     /// What was spent so far, as the session last published it.
     spend: Option<Dollars>,
     /// The providers whose answers cost money and that have no price, as
@@ -982,15 +982,14 @@ impl ChatWindow {
     /// right now.
     fn menu(&self) -> Menu {
         models::menu(
-            &self.running,
+            &self
+                .running
+                .with_the_sign_in(self.settings.keeps_the_sign_in()),
             self.signed.as_ref(),
             &self.answers.provider,
             self.is_working(),
         )
-        .counting(
-            &self.caps,
-            self.spend.is_some_and(|spend| spend.cap.is_some()) && !self.running.allows_unpriced,
-        )
+        .held_to(&self.caps)
         .reasoning(|provider| self.settings.effort_of(provider))
     }
 

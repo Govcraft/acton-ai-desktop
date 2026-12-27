@@ -43,7 +43,7 @@ use crate::library::{ChatId, OpenChat, Shelf};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
-use crate::models::{self, Capped, PlanCap, Running};
+use crate::models::{self, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
@@ -1456,7 +1456,6 @@ pub async fn open_scripted(
         offers: models::as_running(vec![models::scripted()], &engine.listed()),
         providers: engine.providers().map(str::to_owned).collect(),
         capped_in: None,
-        allows_unpriced: false,
         ledger: None,
         signs_in: false,
         file: None,
@@ -1473,11 +1472,6 @@ pub async fn open_scripted(
         running,
     })
 }
-
-/// Why a model picked from the plan's list is not started under a cap in
-/// tokens on the plan.
-const UNCOUNTED: &str = "the setup file caps a ChatGPT provider in tokens, and a model picked \
-                         from your plan's list is not that provider, so the cap would not count it";
 
 /// Starts the engine on the model of a setup.
 ///
@@ -1570,26 +1564,8 @@ pub async fn open_counting(
     let answering = setup::answering(&config, &picked.choice);
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
-    let capped = config.budget.is_some();
-    let allows_unpriced = setup::allows_unpriced(&config);
-    let plan_cap = setup::plan_kept_out(&config);
-    let capped_in = file
-        .clone()
-        .zip(plan_cap)
-        .map(|(file, cap)| Capped { file, cap });
+    let capped_in = file.clone().filter(|_| setup::plan_kept_out(&config));
     let ledger = setup::ledger(&config).map(Path::to_path_buf);
-    // A cap in tokens is on the provider the setup names. A model picked
-    // from the plan's list is another provider, which the engine would
-    // start beside it with no cap at all, so the app does not start it.
-    if let (Some(model), Some(capped_in)) = (picked.choice.plan(), &capped_in)
-        && capped_in.cap == PlanCap::Tokens
-    {
-        return Err(Problem::Plan {
-            model: model.to_owned(),
-            reason: UNCOUNTED.to_owned(),
-            capped_in: Some(capped_in.clone()),
-        });
-    }
 
     // The model on the plan that answers, when the plan is what answers.
     let wanted: Vec<String> = picked
@@ -1631,7 +1607,7 @@ pub async fn open_counting(
         return Err(Problem::SignIn { model });
     }
     let model = match granted {
-        None => Model::Configured(Box::new(config)),
+        None => Model::Configured(Box::new(setup::without_the_sign_in(config))),
         Some((account, granted)) => {
             // The plan's models are ready where the engine takes them: a
             // spend cap that has no price for them keeps them out, and
@@ -1648,6 +1624,11 @@ pub async fn open_counting(
                     plan.push(model);
                 }
             }
+            let config = if plan.is_empty() && !needs_sign_in {
+                setup::without_the_sign_in(config)
+            } else {
+                config
+            };
             Model::Signed(Box::new(Signed {
                 config,
                 service: granted.service,
@@ -1675,10 +1656,7 @@ pub async fn open_counting(
             (Some(model), _) => Problem::Plan {
                 model: model.clone(),
                 reason,
-                capped_in: file.clone().filter(|_| capped).map(|file| Capped {
-                    file,
-                    cap: plan_cap.unwrap_or(PlanCap::Dollars),
-                }),
+                capped_in: capped_in.clone(),
             },
             (None, Some(file)) => Problem::Unusable {
                 file: file.clone(),
@@ -1696,7 +1674,6 @@ pub async fn open_counting(
         offers,
         providers,
         capped_in,
-        allows_unpriced,
         ledger,
         signs_in: account.is_some(),
         file: file.clone(),

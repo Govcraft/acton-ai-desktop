@@ -24,7 +24,6 @@
 
 use super::state::{Entry, Takes};
 use crate::chat::state::Answers;
-use crate::models::{self, Origin};
 use crate::trust::{Changes, Tools};
 
 /// What the window does where it does not go by the engine's setting,
@@ -156,19 +155,10 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
         },
         // The engine applies a cap itself, for whichever model answers,
         // and a first one as well as a change to the one there is.
-        [table, name]
-            if table == "budget"
-                && name == "total_usd"
-                && entry.at_once
-                && entry.takes == Takes::Dollars =>
-        {
-            Offer::Change
-        }
-        [table, kind, _]
-            if table == "budget"
-                && kind == "provider_tokens"
-                && entry.at_once
-                && entry.takes == Takes::Tokens =>
+        // That goes for a cap on one provider and on the ChatGPT sign-in
+        // as it does for the one on all spending.
+        [table, rest @ ..]
+            if table == "budget" && entry.at_once && is_a_cap(rest, &entry.takes) =>
         {
             Offer::Change
         }
@@ -176,31 +166,17 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
     }
 }
 
-/// Whether a first cap for `entry` has to wait until another model is
-/// picked, because the one that answers would go around it.
-///
-/// A cap in tokens covers the provider it names. A model picked from the
-/// plan's list is a provider of its own and uses the same plan, so while
-/// one answers, a cap on a ChatGPT provider of the setup would look as if
-/// it held and count nothing. Once there is a cap, no such model can be
-/// picked (`Menu::counting`).
-#[must_use]
-pub fn waits_for_another_model(entry: &Entry, answers: &Answers, models: &[models::Offer]) -> bool {
-    let [table, kind, provider] = &*entry.path else {
-        return false;
-    };
-    table == "budget"
-        && kind == "provider_tokens"
-        && entry.value.is_none()
-        && models::is_from_plan(&answers.provider)
-        && models.iter().any(|model| {
-            model.origin == Origin::Setup && model.signed && model.provider == *provider
-        })
+/// Whether the setting under `[budget]` with this key is one of the caps
+/// the page has a field for, in dollars or in tokens.
+fn is_a_cap(key: &[String], takes: &Takes) -> bool {
+    match key {
+        [name] if name == "total_usd" => *takes == Takes::Dollars,
+        [name] if name == "chatgpt_tokens" => *takes == Takes::Tokens,
+        [kind, _] if kind == "providers" => *takes == Takes::Dollars,
+        [kind, _] if kind == "provider_tokens" => *takes == Takes::Tokens,
+        _ => false,
+    }
 }
-
-/// What the page says where [`waits_for_another_model`] holds.
-pub const PICK_ANOTHER_FIRST: &str = "This chat is answered by a model from your plan's list, \
-    which this cap would not cover. Pick another model under the message box to set it.";
 
 /// What the window does about a tool call that can change something.
 const fn asks(tools: &Tools) -> &'static str {
@@ -551,42 +527,35 @@ mod tests {
             ..price
         };
         assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
-        // A cap on what one provider may spend is not listed as a setting
-        // the page knows, and is not taken for the cap on everything.
-        let one_provider = Entry {
-            path: ["budget", "providers", "local"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            ..dollars
+        // A cap on what one provider may spend, and the one on everything
+        // that uses the ChatGPT sign-in.
+        let at = |path: &[&str], takes| Entry {
+            path: path.iter().map(|&part| part.to_owned()).collect(),
+            takes,
+            ..dollars.clone()
         };
-        assert_eq!(offered(&one_provider, &answers), Offer::Nothing);
-    }
-
-    #[test]
-    fn a_first_cap_on_the_plan_waits_while_a_model_of_its_list_answers() {
-        let setups = |provider: &str, signed| models::Offer {
-            provider: provider.to_owned(),
-            origin: Origin::Setup,
-            signed,
-            ..models::scripted()
-        };
-        let models = [setups("plan", true), setups("local", false)];
-        let first = |provider| Entry {
-            value: None,
-            ..cap(provider)
-        };
-        let waits =
-            |entry: &Entry, answers: &Answers| waits_for_another_model(entry, answers, &models);
-        let from_the_list = answered_by(&models::plan_provider("gpt-stand-in"), None);
-
-        assert!(waits(&first("plan"), &from_the_list));
-        // Another provider's cap has nothing to do with the plan.
-        assert!(!waits(&first("local"), &from_the_list));
-        // The setup's own model on the plan is the one the cap covers.
-        assert!(!waits(&first("plan"), &answered_by("plan", None)));
-        // A cap that is there can always be changed.
-        assert!(!waits(&cap("plan"), &from_the_list));
+        let one_provider = ["budget", "providers", "local"];
+        let sign_in = ["budget", "chatgpt_tokens"];
+        for (path, takes) in [
+            (&one_provider[..], Takes::Dollars),
+            (&sign_in[..], Takes::Tokens),
+        ] {
+            let cap = at(path, takes);
+            assert_eq!(offered(&cap, &answers), Offer::Change, "{path:?}");
+            let at_the_start = Entry {
+                at_once: false,
+                ..cap
+            };
+            assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
+        }
+        // Each cap has its own unit, and the page knows no other.
+        for (path, takes) in [
+            (&one_provider[..], Takes::Tokens),
+            (&sign_in[..], Takes::Dollars),
+            (&["budget", "warn_at_percent"][..], Takes::Tokens),
+        ] {
+            assert_eq!(offered(&at(path, takes), &answers), Offer::Nothing);
+        }
     }
 
     #[test]

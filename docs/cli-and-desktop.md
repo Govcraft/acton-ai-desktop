@@ -56,7 +56,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See what an answer took | `/receipt` | The line under each answer |
 | See what the model was sent, and what it no longer had | `/context`, and `/context summary` for the summary it read | **What the model was sent** under the last question. The page has the summary too, when there is one. For a chat you go on with, the command reads the last turn from its record, and the app has the page again after your next question |
 | Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | **Settings**, **price** under **Model**, with a field for each of the two amounts |
-| Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**. The count is in the list of models, on the page, and on each receipt. A message the cap refuses has **Change the cap** under it |
+| Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**: on everything, on one provider, or on the ChatGPT sign-in. The count is in the list of models, on the page, and on each receipt. A message the cap refuses has **Change the cap** under it |
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
 | Start from nothing | `/clear` | **New chat** |
 | Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list` | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |

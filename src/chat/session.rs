@@ -43,7 +43,7 @@ use super::tools::{Answer, ApprovalId};
 use super::turn::{self, Asked, Ended, Ends, LookedAt, TookIn, TurnFinished, TurnToken, WentAlong};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
-use crate::caps::{Books, Counted, Prices, TokenCaps};
+use crate::caps::{Books, Caps, Counted, Prices};
 use crate::memory::{InQuestion, Remembering};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
@@ -222,8 +222,8 @@ pub struct Start {
     /// The engine's keys and tokens, which are kept out of what is saved
     /// and of what the person tells the model with a no.
     pub keys: Option<Keys>,
-    /// Where the setup's caps in tokens stand as the engine starts.
-    pub caps: TokenCaps,
+    /// Where the setup's caps stand as the engine starts.
+    pub caps: Arc<Caps>,
     /// What was spent as the engine starts, where the engine can say.
     pub spend: Option<Dollars>,
     /// The engine's prices, asked which are missing. `None` for an engine

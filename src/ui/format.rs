@@ -16,9 +16,7 @@ use crate::chat::tools::approved_by_person;
 use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
-use crate::models::{
-    Blocked, Capped, Line, Missed, Offer, Origin, Place, PlanCap, PlanNote, Running,
-};
+use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::servers::{Server, Whereabouts};
 use crate::skills::Skill;
 use crate::trust::{Changes, Tools, shown};
@@ -139,14 +137,41 @@ pub fn spend_cap(spend: Dollars) -> Option<String> {
 /// The dollars against the spend cap, without a word on whether it is
 /// reached. `None` where the setup has no spend cap.
 fn against_the_cap(spend: Dollars) -> Option<String> {
+    against(spend, "spend cap")
+}
+
+/// The dollars against a cap that is called this.
+fn against(spend: Dollars, called: &str) -> Option<String> {
     let about = if spend.estimated { "about " } else { "" };
     spend.cap.map(|cap| {
         format!(
-            "{about}{} of the {} spend cap used",
+            "{about}{} of the {} {called} used",
             dollars(spend.spent),
             dollars(cap)
         )
     })
+}
+
+/// Where one provider stands against the cap on what it may spend, for
+/// its line in the list of models: `$0.42 of the $2.00 cap on it used`.
+fn provider_cap(spend: Dollars) -> Option<String> {
+    let stands = against(spend, "cap on it")?;
+    Some(if spend.reached() {
+        format!("{stands}, cap reached")
+    } else {
+        stands
+    })
+}
+
+/// The same as a sentence, for the cap's line on the settings page.
+#[must_use]
+pub fn provider_spend_line(spend: Dollars) -> String {
+    let stands = against(spend, "cap").unwrap_or_else(|| format!("{} spent", dollars(spend.spent)));
+    if spend.reached() {
+        format!("{stands}. The cap is reached, so this provider's next message is refused.")
+    } else {
+        format!("{stands}.")
+    }
 }
 
 /// What was spent so far, as a sentence for the settings page and the
@@ -815,30 +840,39 @@ pub fn offer_note(offer: &Offer) -> String {
     }
 }
 
-/// One line of the picker under a model's name, with where its tokens
-/// stand where the setup caps them.
+/// One line of the picker under a model's name, with where it stands
+/// against the caps that hold it. A count that is of everything that uses
+/// the ChatGPT sign-in says so, because the model alone used less.
 pub fn line_note(line: &Line) -> String {
-    let note = offer_note(&line.offer);
-    match line.cap {
-        Some(cap) => format!("{note} · {}", token_cap(cap)),
-        None => note,
-    }
+    let tokens = line.cap.map(|against| {
+        if against.shared {
+            let stands = tokens_against(against.stands);
+            let reached = if against.stands.reached() {
+                ", cap reached"
+            } else {
+                ""
+            };
+            format!("{stands} on your ChatGPT sign-in{reached}")
+        } else {
+            token_cap(against.stands)
+        }
+    });
+    [
+        Some(offer_note(&line.offer)),
+        tokens,
+        line.spent.and_then(provider_cap),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// Why a model of the picker cannot be picked right now.
-pub fn blocked(why: &Blocked) -> &'static str {
+pub const fn blocked(why: &Blocked) -> &'static str {
     match why {
         Blocked::SignIn => "needs the sign-in",
-        Blocked::Capped(Capped {
-            cap: PlanCap::Dollars,
-            ..
-        })
-        | Blocked::CapSetHere(PlanCap::Dollars) => "kept out by the spend cap",
-        Blocked::Capped(Capped {
-            cap: PlanCap::Tokens,
-            ..
-        })
-        | Blocked::CapSetHere(PlanCap::Tokens) => "not covered by the cap in tokens",
+        Blocked::Capped(_) | Blocked::CapSetHere => "kept out by the spend cap",
         Blocked::Busy => "takes over after this answer",
     }
 }
@@ -849,18 +883,7 @@ pub fn missed(name: &str, why: &Missed) -> String {
     let why = match why {
         Missed::Gone => "it is not in the list any more",
         Missed::Blocked(Blocked::SignIn) => "it needs the sign-in",
-        Missed::Blocked(Blocked::Capped(Capped {
-            cap: PlanCap::Dollars,
-            ..
-        }))
-        | Missed::Blocked(Blocked::CapSetHere(PlanCap::Dollars)) => "the spend cap keeps it out",
-        Missed::Blocked(Blocked::Capped(Capped {
-            cap: PlanCap::Tokens,
-            ..
-        }))
-        | Missed::Blocked(Blocked::CapSetHere(PlanCap::Tokens)) => {
-            "the cap in tokens does not cover it"
-        }
+        Missed::Blocked(Blocked::Capped(_) | Blocked::CapSetHere) => "the spend cap keeps it out",
         Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
     };
     format!("{name} did not take over: {why}.")
@@ -895,36 +918,30 @@ pub fn plan_note(note: &PlanNote) -> Option<String> {
 }
 
 /// What the picker says when the setup's cap keeps the models of the
-/// plan's list out: the file that says so, why, and the way out.
-pub fn capped_note(capped: &Capped, home: Option<&Path>) -> String {
-    let file = folder(&capped.file, home);
-    match capped.cap {
-        PlanCap::Dollars => format!(
-            "{file} sets a spend cap. A cap counts dollars and the plan has no prices, so the \
-             engine does not start with both. That file is where to say that requests without \
-             a price are all right, or to remove the cap. The app leaves it as it is."
-        ),
-        PlanCap::Tokens => format!(
-            "{file} caps a ChatGPT provider in tokens. A cap in tokens covers only the \
-             provider it names, and these models would use the same plan with no cap. To use \
-             one of them, name it as a provider in that file and give it a cap in tokens. The \
-             app leaves the file as it is."
-        ),
-    }
+/// plan's list out: the file that says so, why, and the ways out.
+pub fn capped_note(file: &Path, home: Option<&Path>) -> String {
+    format!(
+        "{} sets a spend cap. A cap counts dollars and the plan has no prices, so the engine does \
+         not start with both. That file is where to cap the ChatGPT sign-in in tokens as well, \
+         with `chatgpt_tokens` under `[budget]`, to say that requests without a price are all \
+         right, or to remove the cap. The app leaves it as it is.",
+        folder(file, home)
+    )
 }
 
-/// The same, of a first cap that was set while the engine runs.
-pub const fn cap_set_here(cap: PlanCap) -> &'static str {
-    match cap {
-        PlanCap::Dollars => {
-            "A spend cap was set under Settings. It counts dollars and the plan has no prices, so \
-             its models cannot be held to it."
-        }
-        PlanCap::Tokens => {
-            "A cap in tokens was set under Settings. It covers only the provider it names, and \
-             these models would use the same plan with no cap."
-        }
-    }
+/// The same, of a cap that was set while the engine runs.
+pub const CAP_SET_HERE: &str = "A spend cap was set under Settings. It counts dollars and the \
+    plan has no prices, so its models are held only where the ChatGPT sign-in has a cap in \
+    tokens as well.";
+
+/// What the picker says where the setup caps one ChatGPT provider in
+/// tokens and nothing holds the other models of the same plan.
+pub fn capped_alone(provider: &str) -> String {
+    format!(
+        "The cap in tokens on {provider} counts that provider alone. Nothing here caps the \
+         models above, which use the same plan. One cap on the ChatGPT sign-in, under Settings, \
+         holds them all."
+    )
 }
 
 /// What the picker says under the effort levels.
@@ -1148,6 +1165,8 @@ mod tests {
     use acton_ai::llm::ReasoningEffort;
 
     use super::*;
+    use crate::caps::Against;
+    use crate::models::Standing;
 
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
         Listed {
@@ -2025,32 +2044,61 @@ mod tests {
 
     #[test]
     fn a_cap_that_keeps_the_plan_out_names_its_file_and_is_left_alone() {
-        let capped = |cap| Capped {
-            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
-            cap,
-        };
-        let home = Some(Path::new("/home/dana"));
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
 
-        let note = capped_note(&capped(PlanCap::Dollars), home);
+        let note = capped_note(&file, Some(Path::new("/home/dana")));
         assert!(note.starts_with("~/.config/acton-ai-desktop/config.toml sets a spend cap."));
+        assert!(note.contains("`chatgpt_tokens` under `[budget]`"));
         assert!(note.ends_with("The app leaves it as it is."));
-        assert_eq!(
-            blocked(&Blocked::Capped(capped(PlanCap::Dollars))),
-            "kept out by the spend cap"
-        );
+        for why in [Blocked::Capped(file), Blocked::CapSetHere] {
+            assert_eq!(blocked(&why), "kept out by the spend cap");
+        }
+    }
 
-        // A cap in tokens says why it does not reach the list, and the
-        // way to a model of the list all the same.
-        let note = capped_note(&capped(PlanCap::Tokens), home);
-        assert!(note.starts_with(
-            "~/.config/acton-ai-desktop/config.toml caps a ChatGPT provider in tokens."
-        ));
-        assert!(note.contains("covers only the provider it names"));
-        assert!(note.contains("name it as a provider in that file"));
-        assert!(note.ends_with("The app leaves the file as it is."));
+    #[test]
+    fn a_models_line_says_whose_count_it_is_held_to() {
+        let line = |cap, spent| Line {
+            offer: offer(Origin::Setup, "plan", "gpt-5.2", Place::Here),
+            standing: Standing::Ready,
+            cap,
+            spent,
+        };
+        let against = |used, shared| {
+            Some(Against {
+                stands: TokenCap::exact(used, 2_000_000),
+                shared,
+            })
+        };
+
+        assert_eq!(line_note(&line(None, None)), "plan · on this machine");
         assert_eq!(
-            blocked(&Blocked::Capped(capped(PlanCap::Tokens))),
-            "not covered by the cap in tokens"
+            line_note(&line(against(412_300, false), None)),
+            "plan · on this machine · 412,300 of 2,000,000 tokens used"
+        );
+        assert_eq!(
+            line_note(&line(against(412_300, true), None)),
+            "plan · on this machine · 412,300 of 2,000,000 tokens used on your ChatGPT sign-in"
+        );
+        assert!(
+            line_note(&line(against(2_000_000, true), None))
+                .ends_with("tokens used on your ChatGPT sign-in, cap reached")
+        );
+        let spent = |spent| Some(Dollars::exact(spent, Some(2_000_000)));
+        assert_eq!(
+            line_note(&line(None, spent(420_000))),
+            "plan · on this machine · $0.42 of the $2.00 cap on it used"
+        );
+        assert!(line_note(&line(None, spent(2_000_000))).ends_with("used, cap reached"));
+    }
+
+    #[test]
+    fn a_cap_on_what_one_provider_spends_says_where_it_stands() {
+        let stands = |spent| provider_spend_line(Dollars::exact(spent, Some(2_000_000)));
+        assert_eq!(stands(420_000), "$0.42 of the $2.00 cap used.");
+        assert_eq!(
+            stands(2_000_000),
+            "$2.00 of the $2.00 cap used. The cap is reached, so this provider's next message is \
+             refused."
         );
     }
 
@@ -2126,26 +2174,12 @@ mod tests {
             missed("Stand-in", &Missed::Blocked(Blocked::SignIn)),
             "Stand-in did not take over: it needs the sign-in."
         );
-        assert_eq!(
-            missed(
-                "Stand-in",
-                &Missed::Blocked(Blocked::Capped(Capped {
-                    file: PathBuf::from("/x"),
-                    cap: PlanCap::Dollars,
-                }))
-            ),
-            "Stand-in did not take over: the spend cap keeps it out."
-        );
-        assert_eq!(
-            missed(
-                "Stand-in",
-                &Missed::Blocked(Blocked::Capped(Capped {
-                    file: PathBuf::from("/x"),
-                    cap: PlanCap::Tokens,
-                }))
-            ),
-            "Stand-in did not take over: the cap in tokens does not cover it."
-        );
+        for why in [Blocked::Capped(PathBuf::from("/x")), Blocked::CapSetHere] {
+            assert_eq!(
+                missed("Stand-in", &Missed::Blocked(why)),
+                "Stand-in did not take over: the spend cap keeps it out."
+            );
+        }
         assert_eq!(waiting("Stand-in"), "then Stand-in");
     }
 

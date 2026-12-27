@@ -79,22 +79,23 @@ The whole chat is sent to whichever model answers next. So before a chat with me
 
 The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". The list shows the levels the engine knows for the model: the makers' own for Anthropic and OpenAI, and what the server says for Ollama. For any other model it shows all seven. A model that takes no effort is sent none, and the list says so. If you picked a level that the next model lacks, the row and the list say it before you send a message. If a model refuses a level all the same, the answer fails with the reason, which the list shows beside the levels so you can pick another.
 
-A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under a cap the plan's models are listed and cannot be picked, and the list names the file. Only you change the cap, under **Settings**.
+A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under such a cap alone the plan's models are listed and cannot be picked, and the list names the file. They can be picked once the ChatGPT sign-in has a cap in tokens as well. Only you change a cap, under **Settings**.
 
-A provider with no price can be capped in tokens instead, which is how a ChatGPT plan is capped:
+What has no price can be capped in tokens instead. One cap holds everything that uses your ChatGPT sign-in, and a provider can have one of its own:
 
 ```toml
-[providers.plan]
-type = "chatgpt"
-model = "gpt-5.2"
+[budget]
+chatgpt_tokens = 2000000
 
 [budget.provider_tokens]
-plan = 2000000
+local = 500000
 ```
 
 The engine counts what the provider is sent and what it writes, and refuses its next request once the count has reached the cap. The app shows the engine's count and keeps none of its own: each receipt ends with where the count stood after its turn, such as "412,300 of 2,000,000 tokens used", and the provider's line in the list of models says the same. Some servers do not say what a request used. The engine then estimates it, and the count reads "about 412,300 of 2,000,000 tokens used" from there on.
 
-- A cap in tokens covers only the provider it names. So while your file caps a ChatGPT provider in tokens, the models of your plan's list are shown and cannot be picked: each would use the same plan with no cap. To use one of them, name it as a provider in the file and give it a cap of its own.
+- `chatgpt_tokens` counts every model that uses the sign-in together: the models of your plan's list and any provider with `type = "chatgpt"` in your file. Their lines then read "412,300 of 2,000,000 tokens used on your ChatGPT sign-in". While nobody is signed in and no provider of the file uses the sign-in, there is nothing to count, and the cap waits.
+- A cap under `[budget.provider_tokens]` covers only the provider it names. On a ChatGPT provider of your file it leaves the models of your plan's list free, and the list says so. Where a provider has both caps, its line shows the one it reaches first.
+- `[budget.providers]` caps what one provider may spend in dollars. Its line then says where it stands: "$0.42 of the $2.00 cap on it used".
 - The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 
@@ -146,14 +147,14 @@ Four kinds of setting can be changed on the page so far: a model's temperature, 
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
 - The temperature of a model that does not answer now can be changed too. It counts once you pick that model.
 
-A cap can be set and changed here too, in tokens for each provider or in dollars for everything. Where there is none yet, the button says **Set a cap**. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. The spend cap takes an amount in dollars above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
+A cap can be set and changed here too, in dollars for everything or for one provider, and in tokens for one provider or for the ChatGPT sign-in. Where there is none yet, the button says **Set a cap**. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. A cap in dollars takes an amount above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
 
-- A first cap counts at once, and so does what was used before it: in this chat, and in your earlier chats since the app was started. A cap in dollars is counted with prices, so every provider of your setup needs a price or a cap in tokens first. Without one the engine refuses the cap and says which provider it is. A cap in tokens needs no price.
+- A first cap counts at once, and so does what was used before it: in this chat, and in your earlier chats since the app was started. A cap in dollars is counted with prices, so every provider of your setup needs a price or a cap in tokens first. Without one the engine refuses the cap and says which provider it is. The models of a ChatGPT plan have no price, so they need the cap on the sign-in. A cap in tokens needs no price.
 - A lower cap is changed at once, and the count in the list of models and the dollars on the page are against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
 - A higher cap is held by the engine until you agree to it. The line shows what the change means in the engine's own sentences and what to type, with a field, **Go ahead** and **Leave it as it is**. Nothing is changed until you have typed it. What you type goes to the engine as you typed it, and the engine decides. The app never fills the field in and never checks it. The same goes for a cap saved to the file above the one the file has.
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
-- When a cap refuses a message, **Change the cap** under it opens the settings at that cap. A cap on what one provider may spend in dollars is changed in the setup file, so it has no such button.
+- When a cap refuses a message, **Change the cap** under it opens the settings at that cap, whichever of them it was.
 - What the engine asks you to type is shown on the page and nowhere else. It is not in the chat, in a saved chat or in a log, so a model cannot read it.
 
 A **price** is two amounts, in dollars for a million tokens: one for input and one for output. Where a provider has none yet, the button says **Set a price**. Zero is a price, and the amounts are written like a cap in dollars.
@@ -171,8 +172,6 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 - Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. Used for now, the line says what the next start will have.
 - The choice is not offered when the model has no tools in this chat.
 - Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. If the file itself said deny when the chat was opened, the window asks about each change until the next start instead.
-
-- A cap in tokens on a ChatGPT provider of your setup does not cover the models of your plan's list. They can't be picked from the moment you set one. If one of them answers the chat, pick another model first: until then the page does not offer the cap.
 
 A cap or a price is not taken away here. That is done in the setup file.
 
@@ -202,7 +201,7 @@ Once you are signed in, the models your plan offers this app join the list of mo
 A few things to know:
 
 - The app signs in under its own name, "Acton AI Desktop", and keeps its sign-in in `acton-ai-desktop/chatgpt` in your configuration folder, in files only you can read. Signing in here does not sign the `acton-ai` command in, or out.
-- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change. A cap in tokens on a ChatGPT provider of the file is the cap for a plan: see "Change the model and the effort" above.
+- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under that cap alone. The app shows that refusal and which file to change. A cap in tokens on the ChatGPT sign-in is the cap for a plan: see "Change the model and the effort" above.
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No built-in tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder). An MCP server of your setup is a program of its own, and nothing here keeps it from a file you can read yourself.
   - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.

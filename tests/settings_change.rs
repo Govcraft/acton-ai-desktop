@@ -361,6 +361,9 @@ const PRICE: &str = "providers.local.pricing";
 /// The key of the setup's spend cap.
 const SPEND: &str = "budget.total_usd";
 
+/// The key of the cap on what `local` alone may spend.
+const ONE_SPENDS: &str = "budget.providers.local";
+
 /// What each answer costs in [`Rig::spending`], in millionths of a
 /// dollar.
 const COSTS: u64 = 240_000;
@@ -885,6 +888,63 @@ async fn a_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outcome {
     })
     .await?;
     assert_eq!(rig.local.requests().len(), 1);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+/// A cap on what one provider may spend is set, counted and named like
+/// the one on all spending, and holds only that provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_in_dollars_on_one_provider_holds_that_provider() -> Outcome {
+    let rig = Rig::spending("5.0").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let view = page.settings.latest();
+    let cap = setting(&view, ONE_SPENDS).ok_or("no line for the cap")?;
+    assert_eq!(cap.value, None);
+    assert_eq!(
+        offer(cap, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
+    page.ask("first").await?;
+
+    // Below what the provider has spent already, which a first cap counts.
+    page.change(ONE_SPENDS, "0.10", Keep::Saved);
+    page.answered().await?;
+    let view = said(&mut page.said, "the provider's cap", |view| {
+        view.caps.dollars.contains_key("local")
+    })
+    .await?;
+    assert_eq!(
+        view.caps.dollars.get("local"),
+        Some(&Dollars::exact(COSTS, Some(100_000)))
+    );
+    assert!(!view.spend.is_some_and(Dollars::reached));
+    assert!(rig.written()?.contains("[budget.providers]"));
+
+    // The provider's next message is refused, by that cap's name.
+    page.chat.send(ChatIntent::Submit {
+        text: "second".to_owned(),
+    });
+    let view = said(&mut page.said, "the refused message", |view| {
+        view.live.is_none() && view.settled.len() > 2
+    })
+    .await?;
+    assert_eq!(rig.local.requests().len(), 1);
+    assert_eq!(view.reached.as_deref(), Some(ONE_SPENDS));
+
+    // The other provider goes on.
+    page.chat.send(ChatIntent::AnswerWith {
+        provider: "other".to_owned(),
+    });
+    page.chat.send(ChatIntent::Submit {
+        text: "third".to_owned(),
+    });
+    said(&mut page.said, "the other's answer", |view| {
+        view.live.is_none() && view.settled.len() > 4
+    })
+    .await?;
+    assert_eq!(rig.other.requests().len(), 1);
 
     page.engine.shutdown().await?;
     Ok(())

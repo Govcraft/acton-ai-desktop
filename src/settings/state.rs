@@ -67,6 +67,10 @@ pub struct Entry {
     pub at_once: bool,
 }
 
+/// The engine's key for the cap in tokens on everything that uses the
+/// ChatGPT sign-in.
+pub const SIGN_IN_CAP: &str = "budget.chatgpt_tokens";
+
 /// What a change to a setting takes, as far as the page can ask for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Takes {
@@ -501,6 +505,17 @@ impl FileNews {
 }
 
 impl SettingsView {
+    /// Whether the setup has a cap on the ChatGPT sign-in that the next
+    /// engine starts with. One that was set for now does not count: a new
+    /// engine reads the file, which doesn't have it.
+    #[must_use]
+    pub fn keeps_the_sign_in(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| *entry.key == *SIGN_IN_CAP)
+            .is_some_and(|entry| entry.value.is_some() && entry.next.is_none())
+    }
+
     /// The effort the setup sets for `provider`, as the engine holds it
     /// now. `None` when the engine lists no effort for it, and
     /// `Some(None)` when it does and nothing sets it.

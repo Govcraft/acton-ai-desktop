@@ -28,7 +28,7 @@ use super::Queue;
 use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
-use crate::caps::TokenCaps;
+use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion};
 use crate::mention::Attached;
 use crate::own_command::{Line, Output, Ran};
@@ -386,7 +386,7 @@ pub struct ChatView {
     pub answers: Answers,
     /// The providers the setup caps in tokens, and where each stands as
     /// the engine last counted.
-    pub caps: TokenCaps,
+    pub caps: Arc<Caps>,
     /// What was spent so far, as the engine last counted, where it can
     /// say: against the setup's spend cap, or at the setup's prices.
     pub spend: Option<Dollars>,
@@ -730,11 +730,11 @@ pub enum Event {
         /// When.
         at: Instant,
     },
-    /// The engine said where the setup's caps in tokens stand, and what
+    /// The engine said where the setup's caps stand, and what
     /// was spent.
     Counted {
         /// Each capped provider, and where it stands.
-        caps: TokenCaps,
+        caps: Arc<Caps>,
         /// What was spent so far, where the engine can say.
         spend: Option<Dollars>,
     },
@@ -1170,8 +1170,8 @@ pub struct ChatState {
     each_time: Arc<[Arc<str>]>,
     /// What answers the next message.
     answers: Answers,
-    /// Where the setup's caps in tokens stand, as the engine last said.
-    caps: TokenCaps,
+    /// Where the setup's caps stand, as the engine last said.
+    caps: Arc<Caps>,
     /// What was spent so far, as the engine last said.
     spend: Option<Dollars>,
     /// The providers whose answers cost money and that have no price.
@@ -1288,10 +1288,10 @@ impl ChatState {
         self
     }
 
-    /// The same conversation, with where the setup's caps in tokens stand
+    /// The same conversation, with where the setup's caps stand
     /// as the engine starts.
     #[must_use]
-    pub fn counting(mut self, caps: TokenCaps) -> Self {
+    pub fn counting(mut self, caps: Arc<Caps>) -> Self {
         self.caps = caps;
         self
     }
@@ -4775,7 +4775,7 @@ mod tests {
         let spend = Dollars::exact(420_000, None);
 
         state.apply(Event::Counted {
-            caps: TokenCaps::default(),
+            caps: Arc::default(),
             spend: Some(spend),
         });
 

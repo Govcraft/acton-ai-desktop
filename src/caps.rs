@@ -6,6 +6,12 @@
 //! engine where the count stands and shows it. It keeps no count of its
 //! own, so what it shows is what the engine will act on.
 //!
+//! One cap can also hold everything that uses the person's ChatGPT
+//! sign-in: the setup's ChatGPT providers and each model of the plan's
+//! list, which is a provider of its own. A provider can be held by that
+//! cap and by one of its own. The engine says which of them it reaches
+//! first, and that is the one it is shown against ([`Against`]).
+//!
 //! The count goes on from one engine of a run to the next: see
 //! [`crate::spent`]. A provider that reports no usage is counted by the
 //! engine's estimate, and the count is then shown as "about".
@@ -29,9 +35,56 @@ use acton_reactive::prelude::*;
 /// How long the broker has to hand on what the providers reported.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// The providers of an engine that are capped in tokens, by the engine's
-/// name for each, and where each stands.
-pub type TokenCaps = Arc<BTreeMap<Arc<str>, TokenCap>>;
+/// Where a provider stands against the cap in tokens it reaches first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Against {
+    /// The count, and the cap.
+    pub stands: TokenCap,
+    /// Whether that is the cap on the whole ChatGPT sign-in. The tokens
+    /// are then those of every provider that uses it.
+    pub shared: bool,
+}
+
+/// The caps an engine counts against, other than the one on all spending
+/// ([`Counted::spend`]), and where each stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// The providers with a cap in tokens of their own.
+    pub tokens: BTreeMap<Arc<str>, TokenCap>,
+    /// The providers with a cap in dollars of their own.
+    pub dollars: BTreeMap<Arc<str>, Dollars>,
+    /// The cap in tokens on everything that uses the ChatGPT sign-in.
+    pub sign_in: Option<TokenCap>,
+    /// Each provider that a cap in tokens holds, against the one it
+    /// reaches first.
+    pub first: BTreeMap<Arc<str>, Against>,
+    /// Whether the engine refuses what has no price and no cap in tokens,
+    /// because a cap in dollars could not count it.
+    pub needs_prices: bool,
+}
+
+impl Caps {
+    /// Whether there is nothing here to go by: no such cap, and none on
+    /// all spending either that keeps anything out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Where `provider` stands against the cap in tokens that it reaches
+    /// first. `None` for one that no such cap holds.
+    #[must_use]
+    pub fn get(&self, provider: &str) -> Option<&TokenCap> {
+        self.first.get(provider).map(|against| &against.stands)
+    }
+
+    /// Whether a model of the plan's list is kept out by a cap in dollars.
+    /// The plan has no prices, so only a cap on the sign-in can hold it.
+    #[must_use]
+    pub const fn keeps_the_plan_out(&self) -> bool {
+        self.needs_prices && self.sign_in.is_none()
+    }
+}
 
 /// What an answer cost: `priced` is what the engine's rates make of
 /// `usage`, the tokens its provider reported, and `place` is where
@@ -99,44 +152,101 @@ const fn dollars(spent: u64, cap: Option<u64>, estimated: bool, partial: bool) -
     figure
 }
 
-/// Where the engine's count stands: its caps in tokens, and its dollars.
+/// Where the engine's count stands: its caps, and its dollars.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counted {
-    /// The providers capped in tokens, and where each stands.
-    pub caps: TokenCaps,
+    /// The caps on one provider or on the sign-in, and where each stands.
+    pub caps: Arc<Caps>,
     /// What was spent so far, where the engine can say.
     pub spend: Option<Dollars>,
 }
 
 impl Counted {
-    /// The count as the engine's account of what it used gives it.
+    /// The count as the engine's account of what it used gives it, where
+    /// `plans` are the names of its providers on the ChatGPT sign-in.
     #[must_use]
-    pub fn of(usage: &UsageSnapshot) -> Self {
+    pub fn of(usage: &UsageSnapshot, plans: &[&str]) -> Self {
         Self {
-            caps: Arc::new(counted(usage)),
+            caps: Arc::new(counted(usage, plans)),
             spend: spent(usage),
         }
     }
 }
 
-/// Where each capped provider stands, from the engine's account of what
-/// it used. Empty for an engine with no cap, or with none in tokens.
+/// Where each cap stands, from the engine's account of what it used.
+/// `plans` are the names of the providers on the ChatGPT sign-in. Empty
+/// for an engine with no cap on a provider or on the sign-in.
 #[must_use]
-pub fn counted(usage: &UsageSnapshot) -> BTreeMap<Arc<str>, TokenCap> {
-    usage
-        .budget
+pub fn counted(usage: &UsageSnapshot, plans: &[&str]) -> Caps {
+    let Some(budget) = &usage.budget else {
+        return Caps::default();
+    };
+    let count = |used, cap, about: bool| {
+        let count = TokenCap::exact(used, cap);
+        if about { count.about() } else { count }
+    };
+    // What counts for the whole sign-in is a guess where any part is.
+    let guessed = plans.iter().any(|plan| estimated(usage, plan));
+    let tokens: BTreeMap<Arc<str>, TokenCap> = budget
+        .provider_tokens
         .iter()
-        .flat_map(|budget| &budget.provider_tokens)
         .map(|(provider, standing)| {
-            let count = TokenCap::exact(standing.spent_tokens, standing.limit_tokens);
-            let count = if estimated(usage, provider) {
-                count.about()
-            } else {
-                count
-            };
-            (Arc::from(provider.as_str()), count)
+            let about = estimated(usage, provider);
+            (
+                Arc::from(provider.as_str()),
+                count(standing.spent_tokens, standing.limit_tokens, about),
+            )
         })
-        .collect()
+        .collect();
+    let whole = usage.sign_in_use(plans.iter().copied());
+    let own = tokens.iter().map(|(provider, stands)| {
+        (
+            Arc::clone(provider),
+            Against {
+                stands: *stands,
+                shared: false,
+            },
+        )
+    });
+    // Which of its two caps a provider on the sign-in reaches first is
+    // the engine's to say.
+    let signed = usage
+        .plan_use(plans.iter().copied())
+        .into_iter()
+        .filter_map(|(provider, used)| {
+            let about = if used.shared {
+                guessed
+            } else {
+                estimated(usage, &provider)
+            };
+            let against = Against {
+                stands: count(used.used_tokens, used.cap_tokens?, about),
+                shared: used.shared,
+            };
+            Some((Arc::from(provider), against))
+        });
+    Caps {
+        first: own.chain(signed).collect(),
+        tokens,
+        dollars: budget
+            .providers
+            .iter()
+            .map(|(provider, standing)| {
+                let spent = dollars(
+                    standing.spent_microusd,
+                    Some(standing.limit_microusd),
+                    estimated(usage, provider),
+                    false,
+                );
+                (Arc::from(provider.as_str()), spent)
+            })
+            .collect(),
+        sign_in: whole
+            .cap_tokens
+            .map(|cap| count(whole.used_tokens, cap, guessed)),
+        needs_prices: !budget.allow_unpriced
+            && (budget.total.is_some() || !budget.providers.is_empty()),
+    }
 }
 
 /// Whether part of what the engine counts for `provider` is an estimate:
@@ -214,7 +324,13 @@ impl Books {
     /// Where the count stands now. `None` when the engine did not say,
     /// as one that is closing.
     pub async fn count(&self) -> Option<Counted> {
-        usage(&self.ai).await.map(|usage| Counted::of(&usage))
+        let usage = usage(&self.ai).await?;
+        let plans: Vec<&str> = self
+            .ai
+            .provider_names()
+            .filter(|provider| self.ai.uses_chatgpt_plan(provider))
+            .collect();
+        Some(Counted::of(&usage, &plans))
     }
 
     /// What an answer to a turn sent to `provider`, at `place`, cost at
@@ -683,9 +799,9 @@ mod tests {
 
     #[test]
     fn the_engines_count_is_taken_as_it_is() {
-        let caps = counted(&account(&capped(), 0, &nothing_carried()));
+        let caps = counted(&account(&capped(), 0, &nothing_carried()), &[]);
 
-        assert_eq!(caps.len(), 2);
+        assert_eq!(caps.first.len(), 2);
         assert_eq!(caps.get("plan"), Some(&TokenCap::exact(412_300, 2_000_000)));
         assert_eq!(caps.get("local"), Some(&TokenCap::exact(9_000, 500_000)));
     }
@@ -693,7 +809,7 @@ mod tests {
     #[test]
     fn a_count_the_engine_estimated_is_said_to_be_about() {
         // The provider reported no usage for one request of this engine.
-        let caps = counted(&account(&capped(), 1, &nothing_carried()));
+        let caps = counted(&account(&capped(), 1, &nothing_carried()), &[]);
 
         assert_eq!(
             caps.get("plan"),
@@ -709,7 +825,7 @@ mod tests {
             "providers": { "local": handed_on() },
             "estimated": true,
         });
-        let caps = counted(&account(&capped(), 0, &carried));
+        let caps = counted(&account(&capped(), 0, &carried), &[]);
 
         assert_eq!(
             caps.get("local"),
@@ -722,7 +838,7 @@ mod tests {
         let exact = serde_json::json!({
             "providers": { "local": handed_on() },
         });
-        let caps = counted(&account(&capped(), 0, &exact));
+        let caps = counted(&account(&capped(), 0, &exact), &[]);
         assert_eq!(caps.get("local"), Some(&TokenCap::exact(9_000, 500_000)));
     }
 
@@ -730,10 +846,78 @@ mod tests {
     fn an_engine_without_a_cap_in_tokens_has_none_to_show() {
         // A cap that counts dollars only, and no cap at all.
         let dollars_only = account(&serde_json::json!({}), 0, &nothing_carried());
-        assert!(counted(&dollars_only).is_empty());
+        assert!(counted(&dollars_only, &[]).is_empty());
         let mut uncapped = dollars_only;
         uncapped.budget = None;
-        assert!(counted(&uncapped).is_empty());
+        assert!(counted(&uncapped, &[]).is_empty());
+    }
+
+    /// The account of an engine whose ChatGPT sign-in is capped, with
+    /// what the sign-in used and the cap on it.
+    fn signed(used: u64, cap: u64, estimated: u64) -> UsageSnapshot {
+        let mut usage = account(&capped(), estimated, &nothing_carried());
+        let budget = usage.budget.as_mut().expect("the account has a budget");
+        budget.shared_tokens = serde_json::from_value(serde_json::json!({
+            acton_ai::accounting::CHATGPT_SIGN_IN: { "limit_tokens": cap, "spent_tokens": used },
+        }))
+        .expect("a cap on the sign-in");
+        usage
+    }
+
+    #[test]
+    fn a_provider_on_the_sign_in_stands_against_the_cap_it_reaches_first() {
+        let plans = ["plan", "listed"];
+        let against = |stands, shared| Some(Against { stands, shared });
+
+        // The sign-in has less left than the provider's own cap, and a
+        // model with no cap of its own is held by it as well.
+        let caps = counted(&signed(500_000, 600_000, 0), &plans);
+        let whole = TokenCap::exact(500_000, 600_000);
+        assert_eq!(caps.sign_in, Some(whole));
+        assert_eq!(caps.first.get("plan").copied(), against(whole, true));
+        assert_eq!(caps.first.get("listed").copied(), against(whole, true));
+        // The provider's own cap still has its own count.
+        let own = TokenCap::exact(412_300, 2_000_000);
+        assert_eq!(caps.tokens.get("plan"), Some(&own));
+        // One that is not on the plan has nothing to do with it.
+        let local = TokenCap::exact(9_000, 500_000);
+        assert_eq!(caps.first.get("local").copied(), against(local, false));
+
+        // With more left on the sign-in, the provider's own comes first.
+        let caps = counted(&signed(500_000, 9_000_000, 0), &plans);
+        assert_eq!(caps.first.get("plan").copied(), against(own, false));
+
+        // An estimate for one of them is one in the count of them all.
+        let caps = counted(&signed(500_000, 600_000, 1), &plans);
+        assert_eq!(caps.sign_in, Some(whole.about()));
+        assert_eq!(
+            caps.first.get("listed").copied(),
+            against(whole.about(), true)
+        );
+    }
+
+    #[test]
+    fn a_cap_in_dollars_keeps_the_plan_out_unless_something_else_holds_it() {
+        let with = |usage: &mut UsageSnapshot, allowed| {
+            let budget = usage.budget.as_mut().expect("the account has a budget");
+            budget.providers = serde_json::from_value(serde_json::json!({
+                "local": { "limit_microusd": 2_000_000, "spent_microusd": 420_000 },
+            }))
+            .expect("a cap in dollars");
+            budget.allow_unpriced = allowed;
+            counted(usage, &["plan"])
+        };
+        let mut plain = account(&serde_json::json!({}), 0, &nothing_carried());
+        assert!(!counted(&plain, &["plan"]).keeps_the_plan_out());
+
+        let caps = with(&mut plain, false);
+        assert!(caps.keeps_the_plan_out());
+        assert_eq!(
+            caps.dollars.get("local"),
+            Some(&Dollars::exact(420_000, Some(2_000_000)))
+        );
+        assert!(!with(&mut plain, true).keeps_the_plan_out());
+        assert!(!with(&mut signed(0, 100, 0), false).keeps_the_plan_out());
     }
 
     #[test]
