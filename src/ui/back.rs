@@ -23,6 +23,7 @@ use super::calls::{Tooling, label};
 use super::format;
 use super::window::ChatWindow;
 use crate::chat::{Back, Came, EntryId, Offer, Stands, Went};
+use crate::library::Listed;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// What the button on a message says.
@@ -42,6 +43,13 @@ const KEPT: &str = "If the chat goes back, it goes on from before this message, 
                     the message box. What the chat holds from here on is kept as an earlier \
                     version.";
 
+/// What the button says that opens the chat as it was before it went back.
+pub const OPEN_EARLIER: &str = "Open the earlier version";
+
+/// Said where a going back was undone that had taken the chat back too.
+const ONLY_FILES: &str = "Undoing brings only files back. What was said before the chat went back \
+                          is in its earlier version.";
+
 /// What the transcript needs to draw going back in a chat that has it.
 #[derive(Clone)]
 pub struct Returns {
@@ -57,6 +65,11 @@ pub struct Returns {
     pub chat: bool,
     /// Whether something runs, so that nothing can go back.
     pub busy: bool,
+    /// The chat that holds what was said before this one went back, after
+    /// an undoing and while the list has that chat.
+    pub earlier: Option<Rc<Listed>>,
+    /// Whether another chat can be opened now.
+    pub opens: bool,
 }
 
 /// `1 file`, `3 files`.
@@ -395,11 +408,22 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
             .disabled(returns.busy);
             vec![note(says, palette), row([look, close("Close")])]
         }
-        Stands::Done(done) => {
+        Stands::Done { done, earlier } => {
             let left = done
                 .left
                 .iter()
                 .map(|(path, why)| line(returns.name(path), stayed(why), palette));
+            let open_earlier = returns.earlier.clone().map(|chat| {
+                press(
+                    format!("back-earlier-{turn}"),
+                    OPEN_EARLIER,
+                    tooling,
+                    move |this, _, cx| this.open_saved(&chat, cx),
+                )
+                .outline()
+                .small()
+                .disabled(!returns.opens)
+            });
             let put = done.files.iter().map(|PutFile { path, there, .. }| {
                 line(returns.name(path), became(*there), palette)
             });
@@ -411,11 +435,13 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
                 ),
                 list("PUT BACK", put.collect(), palette),
                 list("STAYED AS THEY WERE", left.collect(), palette),
+                earlier.as_ref().map(|_| note(ONLY_FILES, palette)),
                 Some(row(done
                     .undo
                     .as_ref()
                     .map(|_| undo("Undo"))
                     .into_iter()
+                    .chain(open_earlier)
                     .chain([close("Close")]))),
             ]
             .into_iter()

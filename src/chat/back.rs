@@ -56,7 +56,13 @@ pub enum Stands {
     /// It is being done.
     Going,
     /// The files are back, and the chat goes on where it is.
-    Done(Done),
+    Done {
+        /// Which files.
+        done: Done,
+        /// After an undoing, which brings only files back: the chat that
+        /// holds what was said before this one went back, if it did.
+        earlier: Option<ChatId>,
+    },
     /// Nothing was done, and why.
     Refused(NotBack),
     /// The engine did not say what was changed. Nothing was done.
@@ -173,6 +179,7 @@ impl Outcome {
             message,
             files,
             conversation,
+            earlier,
             ..
         } = gone;
         let counted = match &files {
@@ -180,7 +187,10 @@ impl Outcome {
             _ => None,
         };
         let stands = files.map(|files| match files {
-            FilesBack::Done(done) => Stands::Done(done),
+            FilesBack::Done(done) => Stands::Done {
+                done,
+                earlier: earlier.as_deref().and_then(ChatId::of_session),
+            },
             _ => Stands::Unknown,
         });
         let (went, ended) = match conversation {

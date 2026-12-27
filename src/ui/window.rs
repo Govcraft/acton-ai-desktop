@@ -2252,6 +2252,26 @@ impl ChatWindow {
         Some(note(self.not_sent.clone()?, ok, palette))
     }
 
+    /// A saved chat as the list has it. It can be opened once it is there,
+    /// and while it is.
+    fn as_listed(&self, id: &ChatId) -> Option<Listed> {
+        let mut chats = self.saved.chats.iter();
+        chats.find(|chat| chat.id == *id).cloned()
+    }
+
+    /// Whether nothing is on the way already that opens another chat.
+    fn can_open_another(&self) -> bool {
+        !self.is_moving() && !self.fetching
+    }
+
+    /// The chat the card about going back leads to, after an undoing.
+    fn before_it_went_back(&self) -> Option<Listed> {
+        match &self.back.as_ref()?.stands {
+            Stands::Done { earlier, .. } => self.as_listed(earlier.as_ref()?),
+            _ => None,
+        }
+    }
+
     /// What came of taking the chat back to an earlier message, with the
     /// way to what the chat held until then.
     fn came_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -2260,13 +2280,11 @@ impl ChatWindow {
             Went::Back(earlier) => (true, earlier.as_ref()),
             Went::Stayed(_) | Went::Unknown(_) => (false, None),
         };
-        // It can be opened once it is in the list, and while it is.
-        let listed = earlier.and_then(|id| self.saved.chats.iter().find(|chat| chat.id == *id));
-        let open = listed.cloned().map(|earlier| {
+        let open = earlier.and_then(|id| self.as_listed(id)).map(|earlier| {
             Button::new("came-open")
-                .label("Open the earlier version")
+                .label(back::OPEN_EARLIER)
                 .outline()
-                .disabled(self.is_moving() || self.fetching)
+                .disabled(!self.can_open_another())
                 .on_click(cx.listener(move |this, _, _, cx| this.open_saved(&earlier, cx)))
         });
         let read = Button::new("came-ok")
@@ -4193,6 +4211,8 @@ impl ChatWindow {
                 },
                 home: chrome::home().map(Into::into),
                 busy: self.is_working() || self.leaving.is_some(),
+                earlier: self.before_it_went_back().map(Rc::new),
+                opens: self.can_open_another(),
             }),
             window: cx.weak_entity(),
         }

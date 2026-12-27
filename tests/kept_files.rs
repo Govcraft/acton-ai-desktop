@@ -121,14 +121,14 @@ async fn went(bridge: &mut Bridge, intent: Intent, did: Did) -> Fallible<Done> {
     bridge.intents.send(intent);
     let view = until(bridge, |view| {
         view.back.as_ref().is_some_and(|back| match &back.stands {
-            Stands::Done(done) => done.did == did,
+            Stands::Done { done, .. } => done.did == did,
             Stands::Refused(_) | Stands::Unread | Stands::Unknown => true,
             _ => false,
         })
     })
     .await?;
     match view.back.map(|back| back.stands) {
-        Some(Stands::Done(done)) => Ok(done),
+        Some(Stands::Done { done, .. }) => Ok(done),
         other => Err(format!("{other:?}").into()),
     }
 }
@@ -448,9 +448,11 @@ async fn files_go_back_and_forth_and_the_model_is_told() -> Outcome {
             view.back != before && !view.is_putting_back()
         })
         .await?;
-        let Some(Stands::Done(done)) = view.back.map(|back| back.stands) else {
+        let Some(Stands::Done { done, earlier }) = view.back.map(|back| back.stands) else {
             return Err("it was not done".into());
         };
+        // The chat itself never went back.
+        assert_eq!(earlier, None);
         assert_eq!(done.did, Did::Undid);
         assert!(done.left.is_empty(), "{:?}", done.left);
         assert!(put(&done).contains(&("new.txt".to_owned(), did_restore)));
@@ -769,6 +771,58 @@ async fn the_chat_and_the_files_go_back_together() -> Outcome {
     .await?;
     let last = model.requests().pop().ok_or("nothing was sent")?;
     assert!(!serde_json::to_string(&last["messages"])?.contains("notes.txt"));
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_names_the_chat_that_has_what_was_said_before_it_went_back() -> Outcome {
+    let [write, written] = writes("notes.txt");
+    let model = MockServer::start(vec![Round::text("Hello."), write, written]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let notes = folder.path().join("notes.txt");
+    std::fs::write(&notes, BEFORE)?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    bridge.intents.send(Intent::Submit {
+        text: "Hello.".to_owned(),
+    });
+    until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    changed(&mut bridge).await?;
+
+    offered(&mut bridge, 2).await?;
+    bridge.intents.send(Intent::PutBack {
+        also: Vec::new(),
+        and_the_chat: true,
+    });
+    let view = earlier(&mut bridge).await?;
+    let aside = view.came.map(|came| came.went);
+    assert_eq!(std::fs::read_to_string(&notes)?, BEFORE);
+
+    // The file comes forward again. What was said does not.
+    assert!(offered(&mut bridge, 0).await?.undo.is_some());
+    bridge.intents.send(Intent::Undo);
+    let view = until(&mut bridge, |view| {
+        let stands = view.back.as_ref().map(|back| &back.stands);
+        matches!(stands, Some(Stands::Done { .. } | Stands::Refused(_)))
+    })
+    .await?;
+    let Some(Stands::Done { earlier, .. }) = view.back.map(|back| back.stands) else {
+        return Err("it was not done".into());
+    };
+    assert!(earlier.is_some());
+    assert_eq!(aside, Some(Went::Back(earlier)));
+    assert_eq!(std::fs::read_to_string(&notes)?, AFTER);
+    assert_eq!(view.settled.len(), 2);
 
     engine.shutdown().await?;
     drop(chat);

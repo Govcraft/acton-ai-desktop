@@ -994,7 +994,7 @@ fn turn_back(actor: &mut Running, intent: &Intent) {
         }),
         Intent::Undo => go_back(actor, |back, _| match &back.stands {
             Stands::Offered(Offer { undo, .. }) => undo.clone().map(GoBack::undoing),
-            Stands::Done(done) => done.undo.clone().map(GoBack::undoing),
+            Stands::Done { done, .. } => done.undo.clone().map(GoBack::undoing),
             _ => None,
         }),
         Intent::OpenAgain => {
