@@ -23,8 +23,8 @@ use acton_ai::audit::ContextSource;
 use acton_ai::conversation::TurnOptions;
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
-    ContextFigures, KeepConversation, LetGo, MemoryUse, RecordKept, RunRecord, RunRecorder,
-    TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
+    ContextFigures, KeepConversation, LetGo, ListRecords, MemoryUse, ReadRecord, RecordKept,
+    RecordRead, RunRecord, RunRecorder, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
 };
 use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
@@ -67,6 +67,40 @@ impl News {
             }),
         }
     }
+}
+
+/// What there is to say of what a turn sent the model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    /// What its last request carried.
+    Sent(Arc<ContextFigures>),
+    /// It ended before it asked a model anything.
+    Nothing,
+    /// It has no record: that was removed, or never kept.
+    Gone,
+    /// Its record cannot be read, and why.
+    Unread(Arc<str>),
+}
+
+impl Found {
+    /// What the engine's answer about one record comes to.
+    fn of(read: &RecordRead) -> Self {
+        match &read.result {
+            Ok(Some(stored)) => ContextFigures::of(&stored.turn, &stored.record)
+                .map_or(Self::Nothing, |figures| Self::Sent(Arc::new(figures))),
+            Ok(None) => Self::Gone,
+            Err(error) => Self::Unread(Arc::from(error.to_string())),
+        }
+    }
+}
+
+/// What the records of a chat say when one of them is asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnRecord {
+    /// The turns with a record, oldest first.
+    pub turns: Vec<TurnId>,
+    /// The turn that was asked for, or the last one with a record.
+    pub found: Found,
 }
 
 /// What a chat's records say of the chat.
@@ -179,6 +213,36 @@ impl Recording {
             keeping: None,
             news,
         }
+    }
+
+    /// Whether the turns of this chat leave a record.
+    #[must_use]
+    pub const fn is_kept(&self) -> bool {
+        self.keeping.is_some()
+    }
+
+    /// Reads the record of `turn`, or the last one there is, and says which
+    /// turns have one. `None` for a chat whose turns leave no record.
+    pub async fn read(&self, turn: Option<TurnId>) -> Option<OnRecord> {
+        let Keeping { records, chat, .. } = self.keeping.as_ref()?;
+        let conversation = chat.conversation().clone();
+        let list = ListRecords::new(conversation.clone());
+        let turns = match records.ask_with_timeout(list, WAIT).await {
+            Ok(listed) => listed.records.into_iter().map(|file| file.turn).collect(),
+            Err(error) => {
+                tracing::warn!(%error, "it is not known which turns have a record");
+                Vec::new()
+            }
+        };
+        let read = match turn {
+            Some(turn) => ReadRecord::of(conversation, turn),
+            None => ReadRecord::last(conversation),
+        };
+        let found = match records.ask_with_timeout(read, WAIT).await {
+            Ok(read) => Found::of(&read),
+            Err(error) => Found::Unread(Arc::from(error.to_string())),
+        };
+        Some(OnRecord { turns, found })
     }
 
     /// Lets go of the chat once the last of its records is written, for the
@@ -317,5 +381,49 @@ impl Written {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// What `turn` sent in a turn that asked the model once.
+    pub(crate) fn figures_of(turn: &TurnId) -> Arc<ContextFigures> {
+        let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
+        let record = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "started_at": "2026-12-26T00:00:00Z",
+            "finished_at": "2026-12-26T00:00:00Z",
+            "duration_ms": 5,
+            "usage": usage,
+            "cost": null,
+            "tools": [],
+            "messages": [],
+            "rounds": [{
+                "index": 0,
+                "turn_id": "turn",
+                "correlation_id": "request",
+                "provider": "local",
+                "model": "model-a",
+                "dispatch": 1,
+                "started_at": "2026-12-26T00:00:00Z",
+                "finished_at": "2026-12-26T00:00:00Z",
+                "duration_ms": 5,
+                "messages_carried": 0,
+                "messages_added": [{"role": "user", "content": "one"}],
+                "tools": [],
+                "tool_choice": null,
+                "text": "",
+                "tool_calls": [],
+                "stop_reason": null,
+                "usage": usage,
+                "cost": null,
+                "error": null,
+            }],
+            "tool_calls": [],
+        }))
+        .expect("a record");
+        figures(turn, &record, false).expect("it asked the model")
     }
 }

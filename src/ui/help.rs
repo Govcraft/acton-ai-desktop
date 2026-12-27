@@ -149,7 +149,7 @@ fn in_the_chat(tools: &Tools) -> Vec<Entry> {
         Some(entry(
             "What the model was sent",
             "Under the last question: what the request carried, and what of the chat the \
-             model no longer had.",
+             model no longer had. Earlier turns are there too when they are on record.",
         )),
         Some(entry(
             "Sources",

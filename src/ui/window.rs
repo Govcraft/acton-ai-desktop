@@ -9,10 +9,9 @@ use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::InstructionsView;
 use acton_ai::mention::{FilesFound, Pick, Put};
-use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{Dollars, Sent};
 use acton_ai::shell;
-use acton_ai::types::ProposalId;
+use acton_ai::types::{ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
@@ -45,7 +44,7 @@ use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
 use crate::chat::noted::latest;
 use crate::chat::state::{Answers, OPENS_AFTER};
-use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
+use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict, WasSent};
 use crate::engine::Shutdown;
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
@@ -294,8 +293,9 @@ pub struct ChatWindow {
     help_focus: FocusHandle,
     /// What has the keyboard while the page of figures is open.
     sent_focus: FocusHandle,
-    /// What the last turn sent the model.
-    context: Option<Arc<ContextFigures>>,
+    /// What a turn sent the model: the last one, or the one the person
+    /// looks at.
+    sent: Option<WasSent>,
     /// What there is to say about the records of the turns.
     records: Option<News>,
     /// What has the keyboard while the settings are open, so that the
@@ -660,7 +660,7 @@ impl ChatWindow {
             front: Front::Chat,
             help_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
-            context: view.context,
+            sent: view.sent,
             records: view.records,
             settings_focus,
             queued: None,
@@ -1028,6 +1028,11 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Sent), window, cx);
     }
 
+    /// Has the page show what another turn sent, or the last one.
+    pub(super) fn look_at(&self, turn: Option<TurnId>) {
+        self.intents.send(Intent::Look { turn });
+    }
+
     /// Puts `front` in the window. The chat goes on behind a page: an
     /// answer that is arriving keeps arriving.
     fn turn_to(&mut self, front: Front, window: &mut Window, cx: &mut Context<Self>) {
@@ -1036,6 +1041,10 @@ impl ChatWindow {
         }
         if self.front == Front::Settings {
             self.let_go_of_the_settings(cx);
+        }
+        if self.front == Front::Sent {
+            // The page opens with the last turn the next time.
+            self.look_at(None);
         }
         self.front = front;
         match front {
@@ -1616,7 +1625,7 @@ impl ChatWindow {
         self.spend = view.spend;
         self.unpriced = Arc::clone(&view.unpriced);
         self.reached.clone_from(&view.reached);
-        self.context.clone_from(&view.context);
+        self.sent.clone_from(&view.sent);
         self.records.clone_from(&view.records);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
@@ -2278,8 +2287,13 @@ impl ChatWindow {
 
     /// What the model was sent, in the place of the chat.
     fn sent_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        let number = self
+            .sent
+            .as_ref()
+            .and_then(|sent| turns::number_of(&self.turns, &sent.turn.to_string()));
         sent::pane(
-            self.context.as_deref(),
+            self.sent.as_ref(),
+            number,
             self.behind().as_ref(),
             &self.sent_focus,
             palette,
@@ -2456,7 +2470,7 @@ impl ChatWindow {
             place: self.place.clone(),
             servers: self.tools.servers().into(),
             reasons: Rc::new(self.written(cx)),
-            sent: self.context.is_some(),
+            sent: self.sent.is_some(),
             records: self
                 .records
                 .as_ref()

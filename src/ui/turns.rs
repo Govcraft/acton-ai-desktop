@@ -117,6 +117,23 @@ impl Turn {
     }
 }
 
+/// The number of the turn the engine calls `turn`. `None` where the window
+/// does not know: a turn that did not run to its end keeps no name here.
+#[must_use]
+pub fn number_of(turns: &[Turn], turn: &str) -> Option<usize> {
+    let is_it = |row: &Row| {
+        row.receipt
+            .as_ref()
+            .is_some_and(|receipt| *receipt.turn == *turn)
+    };
+    turns
+        .iter()
+        .find(|it| {
+            matches!(&it.answer, Answer::Settled(row) if is_it(row)) || it.earlier.iter().any(is_it)
+        })
+        .map(|it| it.number)
+}
+
 impl Turn {
     /// What is happening in this turn, for the status row. `None` for one
     /// that is over.
@@ -383,6 +400,7 @@ mod tests {
             reached: None,
             changes: None,
             context: None,
+            sent: None,
             records: None,
             settled: rows
                 .iter()
@@ -817,5 +835,39 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(question(&turns[0]), None);
         assert_eq!(question(&turns[1]), Some("one"));
+    }
+
+    #[test]
+    fn a_turn_is_found_by_the_name_the_engine_gave_it() {
+        let named = |name: &str| Row {
+            receipt: Some(crate::chat::Receipt {
+                elapsed: std::time::Duration::from_secs(1),
+                input_tokens: 1,
+                cached_tokens: 0,
+                output_tokens: 1,
+                turn: Arc::from(name),
+                model: Arc::from("model-a"),
+                cap: None,
+                bill: acton_ai::session::note::Bill::default(),
+            }),
+            ..Row::complete(Role::Assistant, "Yes.")
+        };
+        let question = || Row::complete(Role::User, "Is it?");
+        let mut view = view(&[], None);
+        // The second question was asked twice.
+        view.settled = [
+            question(),
+            named("turn_a"),
+            question(),
+            named("turn_b"),
+            named("turn_c"),
+        ]
+        .into();
+        let turns = turns(&view);
+
+        assert_eq!(number_of(&turns, "turn_a"), Some(1));
+        assert_eq!(number_of(&turns, "turn_b"), Some(2));
+        assert_eq!(number_of(&turns, "turn_c"), Some(2));
+        assert_eq!(number_of(&turns, "turn_d"), None);
     }
 }

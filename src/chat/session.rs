@@ -29,7 +29,7 @@ use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_ai::prelude::LimitsChanged;
 use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
 use acton_ai::shell::{CommandEnded, CommandPrinted, Ending, OutputShown, RunCommand, StopCommand};
-use acton_ai::types::{CommandId, ProposalId};
+use acton_ai::types::{CommandId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
@@ -48,7 +48,7 @@ use crate::caps::{Books, Caps, Counted, Prices};
 use crate::memory::{InQuestion, Remembering};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
-use crate::records::Recording;
+use crate::records::{OnRecord, Recording};
 use crate::trust::{self, Changes};
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -117,6 +117,12 @@ pub enum Intent {
         proposal: ProposalId,
         /// What they said.
         verdict: Verdict,
+    },
+    /// Look at what a turn sent the model. The view has it once the turn's
+    /// record is read.
+    Look {
+        /// The turn, or `None` for the last one.
+        turn: Option<TurnId>,
     },
 }
 
@@ -531,7 +537,10 @@ pub fn configure(
     let unpriced = start.prices.as_ref().map(Prices::missing);
     session.model.state = rows
         .queueing(queue)
-        .having_sent(context)
+        .having_sent(
+            context,
+            start.recording.as_ref().is_some_and(Recording::is_kept),
+        )
         .answered_by(answers)
         .asking_each_time(Arc::clone(&start.each_time))
         .counting(caps)
@@ -605,6 +614,7 @@ pub fn configure(
                     verdict: *verdict,
                     at,
                 },
+                Intent::Look { turn } => Event::Look { turn: turn.clone() },
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -753,6 +763,11 @@ pub fn configure(
         .mutate_on::<OfTheRecords>(|actor, ctx| {
             let OfTheRecords(news) = ctx.message().clone();
             Reply::pending(deliver(advance(actor, Event::OfTheRecords(news))))
+        })
+        .mutate_on::<FromTheRecords>(|actor, ctx| {
+            let FromTheRecords { asked, on_record } = ctx.message().clone();
+            let event = Event::RecordsRead { asked, on_record };
+            Reply::pending(deliver(advance(actor, event)))
         })
         // What the turn in flight leaves on screen, ending now, for the
         // task that saves it. Everything that arrived before the question
@@ -916,6 +931,9 @@ pub fn configure(
         // its own, and a session that was started again may be on another
         // provider than the engine started with.
         let on = chat_is_on(actor);
+        // What the last turn sent is on record in a chat that was opened
+        // again, and so is which earlier turns can be looked at.
+        read_the_records(actor, None);
         Reply::pending(async move {
             deliver(on.into_iter().collect()).await;
             handle.subscribe::<LLMStreamStart>().await;
@@ -1017,6 +1035,31 @@ fn advance(actor: &mut ManagedActor<Started, Session>, event: Event) -> Vec<Hand
 fn chat_is_on(actor: &ManagedActor<Started, Session>) -> Option<Handed> {
     let proposals = actor.model.proposals.clone()?;
     Some(Handed::On(proposals, chat_on(actor.model.state.answers())))
+}
+
+/// What the records of the chat say, for the session that asked.
+#[acton_message]
+struct FromTheRecords {
+    /// The turn whose record was asked for, or `None` for the last one.
+    asked: Option<TurnId>,
+    on_record: OnRecord,
+}
+
+/// Has the record of `turn`, or the last one, read. Nothing happens in a
+/// chat whose turns leave none.
+fn read_the_records(actor: &ManagedActor<Started, Session>, turn: Option<TurnId>) {
+    let Some(recording) = actor.model.recording.clone().filter(Recording::is_kept) else {
+        return;
+    };
+    let session = actor.handle().clone();
+    // Tracked, so stopping the session waits for it, and the chat is let go
+    // of after that. Each step of it ends by itself.
+    drop(actor.handle().tracker().spawn(async move {
+        if let Some(on_record) = recording.read(turn.clone()).await {
+            let asked = turn;
+            session.send(FromTheRecords { asked, on_record }).await;
+        }
+    }));
 }
 
 /// What came of a proposal, on its way to the engine.
@@ -1194,6 +1237,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
         // `advance` tells the rules about proposals, for this and for
         // whatever else the person sends.
         Effect::PersonSpoke => {}
+        Effect::ReadRecord { turn } => read_the_records(actor, Some(turn)),
         Effect::StopCommand { id } => {
             let (_, running) = actor.model.command.as_ref()?;
             let told = Told::Stop(running.clone());

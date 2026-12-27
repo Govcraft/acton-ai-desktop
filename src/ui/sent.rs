@@ -1,5 +1,6 @@
-//! What the model was sent in the last request of the last turn, and what
-//! it no longer had by then, on a page of its own.
+//! What the model was sent in the last request of a turn, and what it no
+//! longer had by then, on a page of its own. It opens with the last turn,
+//! and goes to the ones before it that are on record.
 //!
 //! The figures are the engine's. Only the request's total is counted by the
 //! provider, so the page says "about" in front of every other figure. What
@@ -7,14 +8,17 @@
 
 use acton_ai::approval::make_safe;
 use acton_ai::record::{ContextCarried, ContextFigures, ContextLost, PartSize};
+use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
 
 use super::format;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
+use crate::chat::WasSent;
+use crate::records::Found;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// The page's name, which the button that opens it has too.
@@ -56,15 +60,43 @@ fn about(tokens: u64) -> String {
     format!("about {}", many(tokens, "token", "tokens"))
 }
 
+/// The turn the page is of, as the chat and its receipts name it.
+#[must_use]
+pub fn turn(number: Option<usize>, id: &str) -> String {
+    let id = format::id_tail(id);
+    number.map_or_else(
+        || format!("Turn {id}"),
+        |number| format!("Turn {number} · {id}"),
+    )
+}
+
 /// Which request the figures are of.
 #[must_use]
 pub fn which(request: usize) -> String {
     match request {
-        0 | 1 => "The last turn asked the model once. This is what it sent.".to_owned(),
+        0 | 1 => "This turn asked the model once. This is what it sent.".to_owned(),
         more => format!(
-            "The last turn asked the model {} times. This is what it sent the last time.",
+            "This turn asked the model {} times. This is what it sent the last time.",
             format::count(whole(more))
         ),
+    }
+}
+
+/// Why there are no figures of a turn. `None` when there are.
+#[must_use]
+pub fn none_of(found: &Found) -> Option<String> {
+    match found {
+        Found::Sent(_) => None,
+        Found::Nothing => Some("This turn ended before it asked the model anything.".to_owned()),
+        Found::Gone => Some(
+            "This turn has no record. The oldest are removed when all of them take more room \
+             than your setup gives them."
+                .to_owned(),
+        ),
+        Found::Unread(why) => Some(format!(
+            "The record of this turn can't be read: {}",
+            make_safe(why)
+        )),
     }
 }
 
@@ -249,7 +281,8 @@ pub fn room(used: u64, available: u64) -> String {
 /// The page, in the place of the chat. A chat that waits for the person
 /// says so above it, as it does above the settings.
 pub(super) fn pane(
-    figures: Option<&ContextFigures>,
+    sent: Option<&WasSent>,
+    number: Option<usize>,
     chat: Option<&Behind>,
     focus: &FocusHandle,
     palette: Palette,
@@ -276,8 +309,10 @@ pub(super) fn pane(
                         .max_w(size::FIGURES)
                         .gap(space::S6)
                         .child(head(cx))
-                        .map(|page| match figures {
-                            Some(figures) => page.children(drawn(figures, palette)),
+                        .map(|page| match sent {
+                            Some(sent) => page
+                                .child(place(sent, number, cx))
+                                .children(of_the_turn(&sent.found, palette)),
                             None => page.child(quiet(
                                 "The last turn ended before it asked the model anything.",
                                 palette,
@@ -303,6 +338,47 @@ fn head(cx: &Context<ChatWindow>) -> Div {
                     this.back_to_the_chat(window, cx);
                 })),
         )
+}
+
+/// The turn, and the way to the ones beside it. A chat with one turn to
+/// look at has no buttons.
+fn place(sent: &WasSent, number: Option<usize>, cx: &Context<ChatWindow>) -> Div {
+    let to = |id: &'static str, label: &'static str, turn: &Option<TurnId>| {
+        let turn = turn.clone();
+        Button::new(id)
+            .label(label)
+            .outline()
+            .xsmall()
+            .disabled(turn.is_none())
+            .on_click(cx.listener(move |this, _, _, _| this.look_at(turn.clone())))
+    };
+    let several = sent.earlier.is_some() || sent.later.is_some();
+    h_flex()
+        .justify_between()
+        .gap(space::S5)
+        .child(
+            div()
+                .typeset(Type::UI_STRONG)
+                .child(turn(number, &sent.turn.to_string())),
+        )
+        .children(several.then(|| {
+            h_flex()
+                .flex_none()
+                .gap(space::S3)
+                .child(to("sent-earlier", "Earlier turn", &sent.earlier))
+                .child(to("sent-later", "Later turn", &sent.later))
+        }))
+}
+
+/// What there is to say of the turn: its figures, or why there are none.
+fn of_the_turn(found: &Found, palette: Palette) -> Vec<Div> {
+    match found {
+        Found::Sent(figures) => drawn(figures, palette),
+        without => none_of(without)
+            .map(|why| quiet(why, palette))
+            .into_iter()
+            .collect(),
+    }
 }
 
 /// The figures: which request, what was lost, what it carried, and the
@@ -555,5 +631,25 @@ mod tests {
     fn the_page_says_which_request_it_shows() {
         assert!(which(1).contains("once"));
         assert!(which(3).contains("3 times"));
+    }
+
+    #[test]
+    fn the_turn_has_its_number_where_the_chat_knows_it() {
+        let id = TurnId::new().to_string();
+        let tail = format::id_tail(&id);
+        assert_eq!(turn(Some(4), &id), format!("Turn 4 · {tail}"));
+        assert_eq!(turn(None, &id), format!("Turn {tail}"));
+    }
+
+    #[test]
+    fn a_turn_without_figures_says_why() {
+        let said = |found: Found| none_of(&found).unwrap_or_default();
+        assert!(said(Found::Nothing).contains("before it asked"));
+        assert!(said(Found::Gone).contains("no record"));
+        // A path is written as it is.
+        let path = "'/home/dana/turn_a.json' could not be read";
+        assert!(said(Found::Unread(path.into())).ends_with(path));
+        let sent = crate::records::tests::figures_of(&TurnId::new());
+        assert_eq!(none_of(&Found::Sent(sent)), None);
     }
 }

@@ -20,11 +20,12 @@ use acton_ai::policy::Refused;
 use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
-use acton_ai::types::{MessageId, ProposalId};
+use acton_ai::types::{MessageId, ProposalId, TurnId};
 use mti::prelude::*;
 use serde_json::Value;
 
 use super::Queue;
+use super::look::{Look, WasSent};
 use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
 use crate::account::Effort;
@@ -32,7 +33,7 @@ use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion};
 use crate::mention::{Attached, Unseen};
 use crate::own_command::{Line, Output, Ran};
-use crate::records::News;
+use crate::records::{News, OnRecord};
 use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -407,9 +408,13 @@ pub struct ChatView {
     /// session has said.
     pub changes: Option<Changes>,
     /// What the last request of the last turn carried, and what the model
-    /// no longer had by then. `None` before the first turn of this run of
-    /// the app, and after one that asked no model.
+    /// no longer had by then. In a chat that was opened again it is the last
+    /// turn on record. `None` before the first turn, and after one that
+    /// asked no model.
     pub context: Option<Arc<ContextFigures>>,
+    /// The same of the turn the person looks at, which is the last one
+    /// until they go to another, and the turns beside it.
+    pub sent: Option<WasSent>,
     /// What the person should know about the records of the turns. `None`
     /// once another turn was started.
     pub records: Option<News>,
@@ -762,6 +767,18 @@ pub enum Event {
         /// The figures of its last request, if it made one.
         context: Option<Arc<ContextFigures>>,
     },
+    /// The person looks at what a turn sent the model.
+    Look {
+        /// The turn, or `None` for the last one.
+        turn: Option<TurnId>,
+    },
+    /// The records of the chat were read.
+    RecordsRead {
+        /// The turn whose record was asked for, or `None` for the last.
+        asked: Option<TurnId>,
+        /// What they say.
+        on_record: OnRecord,
+    },
     /// A turn's record was written, or was not, and there is something to
     /// say about it.
     OfTheRecords(News),
@@ -829,6 +846,11 @@ pub enum Effect {
     StopCommand {
         /// The command to stop.
         id: EntryId,
+    },
+    /// Read the record of a turn, for [`Event::RecordsRead`].
+    ReadRecord {
+        /// The turn.
+        turn: TurnId,
     },
     /// Start sending [`Event::Ticked`].
     StartClock,
@@ -1203,8 +1225,8 @@ pub struct ChatState {
     /// engine asks the window about one. The engine's approval setting
     /// can change it while the engine runs.
     changes: Option<Changes>,
-    /// What the last request of the last turn carried.
-    context: Option<Arc<ContextFigures>>,
+    /// What the turns sent the model, and which of them is looked at.
+    look: Look,
     records: Option<News>,
     /// Whether the setup's list of tools stands in for the question, so
     /// that a rule that stops refusing goes back to the list.
@@ -1295,10 +1317,11 @@ impl ChatState {
         self
     }
 
-    /// The same conversation, whose last turn sent this.
+    /// The same conversation, whose last turn sent this. `kept` is whether
+    /// its turns leave a record.
     #[must_use]
-    pub fn having_sent(mut self, context: Option<Arc<ContextFigures>>) -> Self {
-        self.context = context;
+    pub fn having_sent(mut self, context: Option<Arc<ContextFigures>>, kept: bool) -> Self {
+        self.look = Look::of(context, kept);
         self
     }
 
@@ -1541,7 +1564,18 @@ impl ChatState {
                 Vec::new()
             }
             Event::Sent { context } => {
-                self.context = context;
+                self.look.ended(context);
+                Vec::new()
+            }
+            Event::Look { turn } => self
+                .look
+                .go_to(turn)
+                .map(|turn| Effect::ReadRecord { turn })
+                .into_iter()
+                .collect(),
+            Event::RecordsRead { asked, on_record } => {
+                let running = self.live.as_ref().and_then(|live| live.engine.as_deref());
+                self.look.read(asked, on_record, running);
                 Vec::new()
             }
             Event::OfTheRecords(news) => {
@@ -1595,7 +1629,10 @@ impl ChatState {
             unpriced: Arc::clone(&self.unpriced),
             reached: self.reached.clone(),
             changes: self.changes,
-            context: self.context.clone(),
+            context: self.look.last().cloned(),
+            sent: self
+                .look
+                .shown(self.live.as_ref().and_then(|live| live.engine.as_deref())),
             records: self.records.clone(),
         }
     }
@@ -2224,7 +2261,7 @@ impl ChatState {
             unpriced: Arc::clone(&self.unpriced),
             reached: None,
             changes: self.changes,
-            context: None,
+            look: Look::default(),
             records: None,
             by_list: self.by_list,
         };
@@ -4743,42 +4780,9 @@ mod tests {
 
     #[test]
     fn what_a_turn_sent_is_shown_until_another_turn_ends() {
-        let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
-        let record = serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1,
-            "started_at": "2026-12-26T00:00:00Z",
-            "finished_at": "2026-12-26T00:00:00Z",
-            "duration_ms": 5,
-            "usage": usage,
-            "cost": null,
-            "tools": [],
-            "messages": [],
-            "rounds": [{
-                "index": 0,
-                "turn_id": "turn",
-                "correlation_id": "request",
-                "provider": "local",
-                "model": "model-a",
-                "dispatch": 1,
-                "started_at": "2026-12-26T00:00:00Z",
-                "finished_at": "2026-12-26T00:00:00Z",
-                "duration_ms": 5,
-                "messages_carried": 0,
-                "messages_added": [{"role": "user", "content": "one"}],
-                "tools": [],
-                "tool_choice": null,
-                "text": "",
-                "tool_calls": [],
-                "stop_reason": null,
-                "usage": usage,
-                "cost": null,
-                "error": null,
-            }],
-            "tool_calls": [],
-        }))
-        .expect("a record");
-        let context = ContextFigures::of(&acton_ai::types::TurnId::new(), &record).map(Arc::new);
-        assert!(context.is_some());
+        let context = Some(crate::records::tests::figures_of(
+            &acton_ai::types::TurnId::new(),
+        ));
 
         let mut state = ChatState::new();
         assert_eq!(state.view().context, None);
@@ -4801,7 +4805,10 @@ mod tests {
         assert_eq!(state.view().context, None);
         // It goes along to a session that takes the chat over.
         assert_eq!(
-            ChatState::new().having_sent(context.clone()).view().context,
+            ChatState::new()
+                .having_sent(context.clone(), false)
+                .view()
+                .context,
             context
         );
     }

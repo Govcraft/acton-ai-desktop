@@ -3,6 +3,7 @@
 mod command;
 pub mod gate;
 mod keys;
+mod look;
 pub mod noted;
 pub mod proposal;
 pub mod session;
@@ -10,6 +11,7 @@ pub mod state;
 pub mod tools;
 mod turn;
 
+pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
 pub use session::Intent;
 pub use state::{

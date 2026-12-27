@@ -5,13 +5,14 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use acton_ai::types::TurnId;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step, WasSent};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
 use acton_ai_desktop::library::{
     self, LibraryFeed, LibraryIntent, LibraryView, Notice, OpenChat, Place,
 };
-use acton_ai_desktop::records::News;
+use acton_ai_desktop::records::{Found, News};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_testkit::{MockServer, Round};
@@ -356,6 +357,90 @@ async fn records_that_cannot_be_removed_are_said_to_be_left() -> Outcome {
         return Err(format!("{:?}", view.notice).into());
     };
     assert!(why.contains(&*own.to_string_lossy()), "{why}");
+    closing.close().await;
+    Ok(())
+}
+
+/// Has the page show what `turn` sent, and waits until it does.
+async fn look(bridge: &mut Bridge, turn: Option<TurnId>) -> Fallible<WasSent> {
+    bridge.intents.send(Intent::Look { turn: turn.clone() });
+    let there = |sent: &WasSent| match &turn {
+        Some(turn) => sent.turn == *turn,
+        None => sent.later.is_none(),
+    };
+    until(bridge, |view| view.sent.as_ref().is_some_and(there))
+        .await?
+        .sent
+        .ok_or_else(|| "nothing is shown".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let chat = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    for (turns, question) in ["one", "two", "three"].into_iter().enumerate() {
+        ask(&mut bridge, question, turns + 1).await?;
+    }
+    let ran = bridge.feed.latest().context.ok_or("it asked the model")?;
+    engine.shutdown().await?;
+
+    // Another engine, which was told of no turn, has the last one at once.
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    let view = until(&mut bridge, |view| view.sent.is_some()).await?;
+    let last = view.sent.ok_or("the last turn is on record")?;
+    assert_eq!(last.turn, ran.turn);
+    assert_eq!(view.context.as_deref(), Some(&*ran));
+    assert_eq!(last.later, None);
+
+    // The person goes back to the first turn.
+    let second = look(&mut bridge, last.earlier.clone()).await?;
+    assert_eq!(second.later.as_ref(), Some(&last.turn));
+    let first = look(&mut bridge, second.earlier.clone()).await?;
+    assert_eq!(first.earlier, None);
+    let messages = |sent: &WasSent| match &sent.found {
+        Found::Sent(figures) => figures.carried.messages.count,
+        _ => 0,
+    };
+    assert!(messages(&first) < messages(&second));
+    assert!(messages(&second) < messages(&last));
+
+    // A record that cannot be read says so, and one that is gone too.
+    let own = data
+        .path()
+        .join("turns")
+        .join(chat.conversation().to_string());
+    let file = own.join(format!("{}.json", second.turn));
+    std::fs::write(&file, "half of")?;
+    let unread = look(&mut bridge, Some(second.turn.clone())).await?;
+    assert!(
+        matches!(unread.found, Found::Unread(_)),
+        "{:?}",
+        unread.found
+    );
+    look(&mut bridge, None).await?;
+    std::fs::remove_file(&file)?;
+    let gone = look(&mut bridge, Some(second.turn)).await?;
+    assert_eq!(gone.found, Found::Gone);
+    assert_eq!(gone.earlier.as_ref(), Some(&first.turn));
+    assert_eq!(gone.later.as_ref(), Some(&last.turn));
+
+    // The last turn is what the page goes back to, and a new one joins.
+    assert_eq!(look(&mut bridge, None).await?.turn, last.turn);
+    submit(&bridge, "four");
+    let view = until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    let newest = view.sent.ok_or("it asked the model")?;
+    assert_ne!(newest.turn, last.turn);
+    assert_eq!(newest.earlier, Some(last.turn));
+
+    engine.shutdown().await?;
+    drop(chat);
     closing.close().await;
     Ok(())
 }

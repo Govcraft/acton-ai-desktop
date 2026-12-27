@@ -36,7 +36,7 @@ use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
-use crate::chat::{ChatView, Queue, Row};
+use crate::chat::{ChatView, Queue, Row, WasSent};
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::memory::desk::{self, FactsBridge};
@@ -1091,6 +1091,7 @@ impl Engine {
             unpriced,
             reached: None,
             changes: start.changes,
+            sent: context.as_ref().map(WasSent::last),
             context,
             records: None,
         });
