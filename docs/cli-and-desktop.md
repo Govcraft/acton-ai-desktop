@@ -72,7 +72,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Go on with an earlier chat | `acton-ai chat --session NAME`, with `--create` the first time, and `acton-ai session list`. In a running chat, `/sessions NAME` goes to that one | The sidebar, then **Open**. The app keeps its own chats, apart from the command's sessions |
 | Choose among the earlier chats | `/sessions` lists those of the project, and those of none. Typing finds one by what it is called or by what was said in it | The sidebar lists the chats of every folder. It has no field to find one yet |
 | See that a chat is open somewhere else | `/sessions` says "open elsewhere" | The chat's row says "open in another window". Coming back to the window reads the list again |
-| Leave a chat in which something still runs | `/sessions` and `/new` ask first, and name what stops | **Open** and **New chat** wait until the answer is there, or you stop it |
+| Leave a chat in which something still runs | `/sessions` and `/new` ask first, and name what stops | **Open**, **New chat** and **Choose a folder** ask first, in a card above the message box that names what stops. Messages that wait come along in the message box |
 | Be asked before an earlier chat goes to a provider that has not had it | `/sessions` asks | **Open** asks, by the same rule |
 | Go on with a chat of another folder | `/sessions NAME` does not go to one: start `acton-ai chat` there | It opens. The tools work in the folder the window shows, and the chat's card names both folders |
 | Delete an earlier chat | `acton-ai session delete NAME`, which names everything of it that could not be removed | **Delete** on the chat's card. The sidebar names everything of it that could not be removed |

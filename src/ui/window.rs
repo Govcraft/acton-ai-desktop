@@ -13,6 +13,7 @@ use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::prelude::Remedy;
 use acton_ai::session::note::{Dollars, Sent};
+use acton_ai::session::view::Leaving;
 use acton_ai::shell;
 use acton_ai::types::{ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -34,6 +35,7 @@ use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
+use super::leaving::{Going, Stakes};
 use super::more::More;
 use super::picker::{self, Shown};
 use super::queued::{self, Waits, WaitsFor};
@@ -438,9 +440,14 @@ pub struct ChatWindow {
     /// The chat the person is giving a title, with what they have typed.
     renaming: Option<Renaming>,
     /// The saved chat the person picked, read and held open, while the
-    /// window asks whether it may be sent where the model that answers
-    /// runs.
+    /// window asks whether this one may be left for it, or whether it may
+    /// be sent where the model that answers runs.
     opening: Option<Opening>,
+    /// Where else the person wants to go, while the window asks whether
+    /// this chat may be left.
+    going: Option<Going>,
+    /// What leaving this chat now would cut short, as the engine says.
+    cut_short: Option<Leaving>,
     /// Where the saved chat that is opened next may be sent without a
     /// question.
     opens_at: Option<Place>,
@@ -476,8 +483,9 @@ struct Opening {
     /// Where its latest question was answered, if its own record says.
     last: Option<Sent>,
     /// Where all of it would be sent and by which model, as the question
-    /// says.
-    leaves: Leaves,
+    /// says. `None` when it would reach nobody new, and only what still
+    /// runs here is asked about.
+    leaves: Option<Leaves>,
 }
 
 /// A setting that is being given a new value.
@@ -812,6 +820,8 @@ impl ChatWindow {
             chat_note: None,
             renaming: None,
             opening: None,
+            going: None,
+            cut_short: view.leaving,
             opens_at: None,
             fetching: false,
             handed: None,
@@ -952,10 +962,9 @@ impl ChatWindow {
 
     /// Goes on with a saved chat. The shell takes it from here: it reads
     /// the chat, which holds it open for this window, and hands it back
-    /// to [`read`](Self::read). Not while an answer is arriving, which
-    /// would be cut off.
+    /// to [`read`](Self::read). What runs here goes on until then.
     pub(super) fn open_saved(&mut self, chat: &Listed, cx: &mut Context<Self>) {
-        if self.is_working() || self.fetching || self.shutdown.is_none() {
+        if self.is_moving() || self.fetching || self.shutdown.is_none() {
             return;
         }
         self.confirming = None;
@@ -963,6 +972,7 @@ impl ChatWindow {
         self.chat_note = None;
         // A chat that was being asked about is let go.
         self.opening = None;
+        self.going = None;
         self.fetching = true;
         cx.notify();
         cx.emit(ChatPicked(chat.clone()));
@@ -976,8 +986,9 @@ impl ChatWindow {
     /// With a model on this machine nothing leaves. With any other the
     /// person is asked, as the picker asks, unless the chat's own record
     /// says that its latest question was answered from the same place.
-    /// Nothing is sent and no engine is started on the chat until they
-    /// say yes.
+    /// They are asked too when something still runs here, which leaving
+    /// would stop. Nothing is sent and no engine is started on the chat
+    /// until they say yes.
     pub(super) fn read(
         &mut self,
         listed: Listed,
@@ -987,12 +998,14 @@ impl ChatWindow {
         self.fetching = false;
         cx.notify();
         let last = reopened.last_sent();
-        let Some(leaves) = self.opens_away(last.as_ref()) else {
+        let leaves = self.opens_away(last.as_ref());
+        if leaves.is_none() && !self.stakes().asks() {
             self.opens_at = self.answers_next().map(|offer| offer.place);
             return Some(reopened);
-        };
+        }
         // One question at a time.
         self.asking = None;
+        self.going = None;
         self.opening = Some(Opening {
             listed,
             reopened: Held::new(reopened, self.library.clone()),
@@ -1033,24 +1046,37 @@ impl ChatWindow {
         })
     }
 
-    /// The person's answer to whether a saved chat may be gone on with
-    /// although the model that answers would be sent all of it somewhere
-    /// new. A no lets go of the chat.
+    /// The person's answer to whether a saved chat may be gone on with,
+    /// although something here stops or the model that answers would be
+    /// sent all of it somewhere new. A no lets go of the chat.
     fn settle_opening(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(asked) = self.opening.take() else {
             return;
         };
         cx.notify();
-        if !send || self.is_working() || self.shutdown.is_none() {
+        if !send || self.is_moving() || self.shutdown.is_none() {
             self.joined(window, cx);
             return;
         }
         // What answers may have changed while the question stood. A yes
         // counts for the place that was named and for no other.
-        match models::asks_again(&asked.leaves, self.opens_away(asked.last.as_ref())) {
-            Some(leaves) => self.opening = Some(Opening { leaves, ..asked }),
+        let now = self.opens_away(asked.last.as_ref());
+        let new = match &asked.leaves {
+            Some(leaves) => models::asks_again(leaves, now),
+            None => now,
+        };
+        match new {
+            Some(leaves) => {
+                self.opening = Some(Opening {
+                    leaves: Some(leaves),
+                    ..asked
+                });
+            }
             None => {
-                self.opens_at = Some(asked.leaves.place);
+                self.opens_at = asked
+                    .leaves
+                    .map(|leaves| leaves.place)
+                    .or_else(|| self.answers_next().map(|offer| offer.place));
                 if let Some(reopened) = asked.reopened.go_on() {
                     cx.emit(ChatAllowed(reopened));
                 }
@@ -1060,12 +1086,65 @@ impl ChatWindow {
 
     /// Starts a chat with nothing in it, unless this is one.
     pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
-        if self.is_working() || self.turns.is_empty() || self.shutdown.is_none() {
+        if !self.turns.is_empty() {
+            self.go(Going::New, cx);
+        }
+    }
+
+    /// Leaves this chat for another, after a question when that would stop
+    /// something.
+    fn go(&mut self, to: Going, cx: &mut Context<Self>) {
+        if self.is_moving() || self.fetching || self.shutdown.is_none() {
             return;
         }
         // A saved chat that was being asked about is let go.
         self.opening = None;
-        cx.emit(NewChat);
+        if self.stakes().asks() {
+            // One question at a time.
+            self.asking = None;
+            self.going = Some(to);
+            cx.notify();
+        } else {
+            self.gone(to, cx);
+        }
+    }
+
+    /// Tells whoever listens where the person goes.
+    fn gone(&mut self, to: Going, cx: &mut Context<Self>) {
+        self.going = None;
+        match to {
+            Going::New => cx.emit(NewChat),
+            Going::Folder(folder) => cx.emit(FolderChosen(folder)),
+        }
+    }
+
+    /// The person's answer to whether this chat may be left. The question
+    /// named what runs as it stood, so a yes counts for all of it.
+    fn settle_going(&mut self, leave: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = self.going.take() else {
+            return;
+        };
+        cx.notify();
+        if leave && !self.is_moving() && self.shutdown.is_some() {
+            self.gone(to, cx);
+        } else {
+            self.joined(window, cx);
+        }
+    }
+
+    /// What is at stake when this chat is left now.
+    fn stakes(&self) -> Stakes<'_> {
+        Stakes {
+            leaving: self.cut_short.as_ref(),
+            saved: self.goes_back.chat,
+            next: self.queued.as_ref().map(|waited| waited.name.as_str()),
+        }
+    }
+
+    /// Whether the chat goes back or to another engine just now. It can't
+    /// be left until that is done.
+    const fn is_moving(&self) -> bool {
+        self.going_back || self.leaving.is_some()
     }
 
     /// Asks before a chat is deleted.
@@ -1203,7 +1282,7 @@ impl ChatWindow {
             let Some(folder) = folders.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |_, cx| cx.emit(FolderChosen(folder)));
+            let _ = this.update(cx, |this, cx| this.go(Going::Folder(folder), cx));
         })
         .detach();
     }
@@ -1277,6 +1356,7 @@ impl ChatWindow {
         let busy = self.fetching
             || self.leaving.is_some()
             || self.opening.is_some()
+            || self.going.is_some()
             || self.asking.is_some();
         if busy && self.kept_for().is_some() {
             return;
@@ -1800,6 +1880,7 @@ impl ChatWindow {
         // A question about a saved chat named the model that answers. It
         // is asked again for whatever answers when the chat is picked.
         self.opening = None;
+        self.going = None;
         cx.notify();
         self.has_read_about_models();
         if self.kept_for().is_none() {
@@ -1987,7 +2068,7 @@ impl ChatWindow {
             Button::new("came-open")
                 .label("Open the earlier version")
                 .outline()
-                .disabled(self.is_working() || self.fetching)
+                .disabled(self.is_moving() || self.fetching)
                 .on_click(cx.listener(move |this, _, _, cx| this.open_saved(&earlier, cx)))
         });
         let read = Button::new("came-ok")
@@ -2020,7 +2101,7 @@ impl ChatWindow {
     fn again_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let (again, since) = self.again.as_ref()?;
         // One question at a time.
-        if self.asking.is_some() || self.opening.is_some() {
+        if self.asking.is_some() || self.opening.is_some() || self.going.is_some() {
             return None;
         }
         let model = &again.wanted().model;
@@ -2062,7 +2143,7 @@ impl ChatWindow {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.fall_back(cx)));
                 return Some(Self::question(
-                    said,
+                    [said],
                     send,
                     once_more().outline().small(),
                     palette,
@@ -2098,32 +2179,63 @@ impl ChatWindow {
         cx.emit(Reasoning(effort));
     }
 
-    /// The question whether the chat may be sent somewhere new, with its
-    /// two answers. Only its own buttons answer it, as with a question
-    /// about a tool call.
+    /// The question whether the chat may be left or sent somewhere new,
+    /// with its two answers. Only its own buttons answer it, as with a
+    /// question about a tool call.
     fn leave_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         if let Some(asked) = &self.opening {
-            // A saved chat that was picked: the same question, before the
-            // chat is opened.
+            // A saved chat that was picked, before it is opened: what stops
+            // here, where it would be sent, or both.
+            let stakes = self.stakes();
+            let leaves = asked.leaves.as_ref();
+            let stops = stakes.asks() || leaves.is_none();
             let last = asked.last.as_ref().and_then(models::place_of);
-            let said = format::open_question(
-                asked.leaves.model.as_deref(),
-                &asked.leaves.place,
-                &format::chat_name(&asked.listed),
-                last.as_ref(),
-            );
+            let sent = leaves.map(|leaves| {
+                format::open_question(
+                    leaves.model.as_deref(),
+                    &leaves.place,
+                    &format::chat_name(&asked.listed),
+                    last.as_ref(),
+                )
+            });
+            let said = stops
+                .then(|| stakes.said())
+                .into_iter()
+                .flatten()
+                .chain(sent);
+            let yes = match (stops, leaves) {
+                (true, Some(_)) => "Leave and send the chat there",
+                (true, None) => "Leave and open the chat",
+                (false, _) => "Send the chat there",
+            };
             let send = Button::new("open-send")
-                .label("Send the chat there")
+                .label(yes)
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.settle_opening(true, window, cx)));
             let stay = Button::new("open-stay")
-                .label("Leave it closed")
+                .label(if stops {
+                    "Stay here"
+                } else {
+                    "Leave it closed"
+                })
                 .outline()
                 .small()
                 .on_click(
                     cx.listener(|this, _, window, cx| this.settle_opening(false, window, cx)),
                 );
             return Some(Self::question(said, send, stay, palette));
+        }
+        if let Some(to) = &self.going {
+            let leave = Button::new("going-leave")
+                .label(to.yes())
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.settle_going(true, window, cx)));
+            let stay = Button::new("going-stay")
+                .label("Stay here")
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.settle_going(false, window, cx)));
+            return Some(Self::question(self.stakes().said(), leave, stay, palette));
         }
         let offer = self.asking.as_ref()?;
         let said = format::leave_question(&offer.name, &offer.place, self.turns.len());
@@ -2142,11 +2254,17 @@ impl ChatWindow {
             .outline()
             .small()
             .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
-        Some(Self::question(said, send, stay, palette))
+        Some(Self::question([said], send, stay, palette))
     }
 
-    /// A question about sending a chat somewhere, with its yes and its no.
-    fn question(said: String, send: Button, stay: Button, palette: Palette) -> Div {
+    /// A question about leaving a chat or sending it somewhere, with its
+    /// yes and its no.
+    fn question(
+        said: impl IntoIterator<Item = String>,
+        send: Button,
+        stay: Button,
+        palette: Palette,
+    ) -> Div {
         h_flex()
             .flex_none()
             .flex_wrap()
@@ -2160,7 +2278,13 @@ impl ChatWindow {
             .bg(palette.surf)
             .border_1()
             .border_color(palette.warn)
-            .child(div().min_w_0().typeset(Type::UI).child(said))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap(space::S1)
+                    .typeset(Type::UI)
+                    .children(said.into_iter().map(|line| div().child(line))),
+            )
             .child(h_flex().flex_none().gap(space::S3).child(send).child(stay))
     }
 
@@ -2248,6 +2372,7 @@ impl ChatWindow {
         };
         self.turns = turns;
         self.alone = Arc::clone(&view.alone);
+        self.cut_short.clone_from(&view.leaving);
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
@@ -3092,7 +3217,8 @@ impl ChatWindow {
             ),
             turns: self.turns.len(),
             standing: self.calls.standing,
-            busy: self.is_working(),
+            moving: self.is_moving(),
+            asks: self.stakes().asks(),
             confirming: self.confirming.as_ref(),
             renaming: self
                 .renaming

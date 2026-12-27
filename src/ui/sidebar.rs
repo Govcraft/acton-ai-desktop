@@ -35,8 +35,12 @@ pub(super) struct Shown<'a> {
     pub(super) turns: usize,
     /// How the chat that is open stands.
     pub(super) standing: Standing,
-    /// Whether an answer is arriving. The chat stays until it has.
-    pub(super) busy: bool,
+    /// Whether the chat goes back or to another engine just now. It stays
+    /// until that is done.
+    pub(super) moving: bool,
+    /// Whether something runs in the chat, so that leaving it is asked
+    /// about first.
+    pub(super) asks: bool,
     /// The chat the person asked to delete, until they say yes or no.
     pub(super) confirming: Option<&'a ChatId>,
     /// The chat the person is giving a title, and the field they type in.
@@ -243,11 +247,13 @@ fn row(
     }
     let (picked, by_button, asked) = (chat.clone(), chat.clone(), chat.id.clone());
     let renamed = chat.clone();
-    let tooltip = if shown.busy {
-        "After the answer that is arriving. Stop it to switch now."
+    let tooltip = if shown.moving {
+        "In a moment. This chat is still being changed."
     } else if chat.elsewhere {
         // It can still be tried: the other window may have closed since.
         "Another window has this chat open. Close it there first."
+    } else if shown.asks {
+        "Goes on with this chat. Asks first, because something still runs."
     } else {
         "Goes on with this chat. The one that is open stays saved."
     };
@@ -269,7 +275,7 @@ fn row(
                         .tooltip(tooltip)
                         .ghost()
                         .xsmall()
-                        .disabled(shown.busy)
+                        .disabled(shown.moving)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // The row under the button hears the same
                             // click.
@@ -302,7 +308,7 @@ fn row(
                         })),
                 ),
         );
-    if shown.busy {
+    if shown.moving {
         return row;
     }
     row.cursor_pointer()
@@ -485,16 +491,18 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .child(
             Button::new("new-chat")
                 .label("New chat")
-                .tooltip(if shown.busy {
-                    "After the answer that is arriving. Stop it to start one now."
+                .tooltip(if shown.moving {
+                    "In a moment. This chat is still being changed."
                 } else if fresh {
                     "This is a new chat already."
+                } else if shown.asks {
+                    "Starts a chat with nothing in it. Asks first, because something still runs."
                 } else {
                     "Starts a chat with nothing in it. The one that is open stays saved."
                 })
                 .outline()
                 .small()
-                .disabled(shown.busy || fresh)
+                .disabled(shown.moving || fresh)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.back_to_the_chat(window, cx);
                     this.new_chat(cx);

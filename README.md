@@ -276,8 +276,9 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 
 The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.
 
-- **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved. While an answer is arriving the button waits, so no answer is cut off.
+- **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved.
 - **New chat** starts one with nothing in it. It is saved with its first turn.
+- **Leaving a chat in which something still runs asks first.** Open, New chat and Choose a folder show a card that names what leaving stops: the answer that is arriving, each tool that runs, your own `!` command, and questions nobody answered. "Stay here" changes nothing, and everything goes on while the card is there. What had arrived of the answer is saved. Messages that were waiting come along in the message box of the other chat.
 - **Rename** gives a chat a title. One that is longer than the store takes, 512 bytes, is refused and the sidebar says so. Saving an empty title takes the title away, and the chat is named by how it begins again.
 - **Delete** asks first, and a deleted chat cannot be brought back. A chat that is open in any window of the app is not deleted. Its records and copies of files go with it. When something of them cannot be removed, the sidebar names each path with the reason, until you say OK, and **Copy the list** takes them along.
 - A chat that another window of the app has open says so in its row: "open in another window". It is not opened in a second one: the sidebar says so and nothing changes. The list is read again when you come back to the window.

@@ -275,6 +275,7 @@ impl Drawing {
             opening: known.opening,
             again: known.again.clone(),
             told: was_told(&view.rows),
+            leaving: view.leaving(),
             always: Arc::clone(&known.always),
         }
     }

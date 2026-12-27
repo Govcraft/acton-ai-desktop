@@ -181,6 +181,10 @@ async fn a_call_that_waits_for_a_yes_is_drawn_as_a_question() -> Outcome {
     let (approval, open, each_time) = question(&drawn).ok_or("nobody is asked")?;
     assert_eq!((open, each_time), (false, true));
     assert_eq!(drawing.ticket(&approval, at(499)), None);
+    // Leaving now would stop the answer and leave the question open.
+    let leaving = drawn.leaving.ok_or("something runs")?;
+    assert!(leaving.turn.is_some());
+    assert_eq!((leaving.calls.len(), leaving.questions), (0, 1));
 
     // The same question, now that it can have been read.
     let drawn = drawing.draw(&view, &known, at(500));
@@ -194,6 +198,7 @@ async fn a_call_that_waits_for_a_yes_is_drawn_as_a_question() -> Outcome {
     let view = rig.until(|view| view.rows.len() == 2).await?;
     let drawn = drawing.draw(&view, &known, at(900));
     assert_eq!(drawing.ticket(&approval, at(900)), None);
+    assert_eq!(drawn.leaving, None);
     let answer = &drawn.settled[1];
     assert_eq!(answer.ending, Ending::Complete);
     assert_eq!(&*answer.text, "It is blue.");

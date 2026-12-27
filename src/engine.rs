@@ -1156,6 +1156,7 @@ impl Engine {
             again: Again::No,
             came: None,
             told: false,
+            leaving: None,
             always: Arc::default(),
         });
 

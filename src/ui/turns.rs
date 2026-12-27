@@ -438,6 +438,7 @@ mod tests {
             opening: 0,
             again: crate::opening::Again::No,
             told: false,
+            leaving: None,
             saved: false,
             always: Arc::default(),
             settled: rows

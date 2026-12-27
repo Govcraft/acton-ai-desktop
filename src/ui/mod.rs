@@ -18,6 +18,7 @@ mod first_model;
 mod format;
 mod guidance;
 mod help;
+mod leaving;
 mod mentions;
 mod more;
 mod own_command;

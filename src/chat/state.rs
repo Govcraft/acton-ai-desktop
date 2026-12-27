@@ -13,7 +13,7 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
-use acton_ai::session::view::Without;
+use acton_ai::session::view::{Leaving, Without};
 use acton_ai::types::TurnId;
 
 use super::Queue;
@@ -459,6 +459,9 @@ pub struct ChatView {
     /// Whether the model was told after the last question that files were
     /// put back.
     pub told: bool,
+    /// What leaving the chat now would cut short or leave undone. `None`
+    /// when it is nothing.
+    pub leaving: Option<Leaving>,
     /// The tools the person answered "always" for.
     pub always: Arc<BTreeSet<Arc<str>>>,
 }
