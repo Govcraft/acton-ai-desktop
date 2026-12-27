@@ -257,6 +257,7 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
   - When the files stay as they are, the model reads with your next message which of them hold changes it does not see being made any more.
   - Your permissions given with "Always", your settings and the messages the up arrow brings back stay. The records of the turns stay with the earlier version. What the turns cost still counts.
   - The two versions share the messages before that point. When you delete one of them, the question says that the other one has some of the same messages and stays.
+  - When the file of the chats does not answer, the app cannot know whether the chat went back. It then shows a new chat and says so, and the chat opens from the sidebar as it is saved.
   - A chat that is not saved cannot go back. The files its tools changed cannot either.
 - A chat keeps the folder its tools worked in when it was started.
 - Closing the app right after an answer loses nothing: the app finishes saving before it quits, and gives up only after five seconds if something else keeps the file busy.

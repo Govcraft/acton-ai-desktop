@@ -53,7 +53,8 @@ use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
 use crate::library::{
-    ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
+    ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotBack, NotOpened,
+    Reopened,
 };
 use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
@@ -244,8 +245,8 @@ pub struct Brought {
 pub struct Came {
     /// The message, and what came of the files.
     pub leaving: Leaving,
-    /// Why the chat did not go back. `None` when it did.
-    pub why_not: Option<Arc<str>>,
+    /// Whether the chat went back, and why not.
+    pub went: Result<(), NotBack>,
     /// What there is to say of a model that was to take over meanwhile.
     pub missed: Option<String>,
 }
@@ -1591,7 +1592,7 @@ impl ChatWindow {
     /// way to what the chat held until then.
     fn came_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let came = self.came.as_ref()?;
-        let went = came.why_not.is_none();
+        let went = came.went.is_ok();
         let earlier = went.then(|| self.earlier_version()).flatten().cloned();
         let open = earlier.map(|earlier| {
             Button::new("came-open")
@@ -1622,7 +1623,7 @@ impl ChatWindow {
                 .child(
                     div()
                         .min_w_0()
-                        .child(format::came_back(&came.leaving, came.why_not.as_deref())),
+                        .child(format::came_back(&came.leaving, &came.went)),
                 )
                 .child(
                     h_flex()

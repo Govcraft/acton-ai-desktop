@@ -1346,6 +1346,39 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chat_picked_from_an_older_list_is_opened_as_it_is_saved_now() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let place = Place::File(folder.path().join("chats.db"));
+    let (bridge, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let mut feed = bridge.feed.clone();
+    let chat = bridge.shelf.new_chat(None).await;
+    turn(&chat, "one", Some("1")).await;
+    turn(&chat, "two", Some("2")).await;
+    let older = listed(&mut feed, "both turns", |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 4)
+    })
+    .await?;
+    let back = chat
+        .go_back("two".into(), |said, notes| {
+            noted::places(said, notes).get(1).copied()
+        })
+        .await?;
+    let now = back.chat.conversation().clone();
+    drop((chat, back));
+
+    let opened = bridge
+        .shelf
+        .open(&older.chats[0])
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    assert_eq!(*opened.chat.conversation(), now);
+    assert_eq!(texts(&opened.said), ["one", "1"]);
+    drop(opened);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chat_that_cannot_go_back_says_why_and_stays_as_it_is() -> Outcome {
     let folder = tempfile::tempdir()?;
     let place = Place::File(folder.path().join("chats.db"));
@@ -1356,7 +1389,8 @@ async fn a_chat_that_cannot_go_back_says_why_and_stays_as_it_is() -> Outcome {
 
     // The message is not among those that are saved.
     let why = chat.go_back("two".into(), |_, _| None).await;
-    assert_eq!(why.err().as_deref(), Some("not all of this chat is saved"));
+    let as_it_was = library::NotBack::AsItWas("not all of this chat is saved".into());
+    assert_eq!(why.err(), Some(as_it_was));
     // The store looks at the place too, and changes nothing for a wrong one.
     let wrong = library::Point {
         keep: 1,

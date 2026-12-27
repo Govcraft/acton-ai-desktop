@@ -34,6 +34,7 @@ pub mod place;
 pub mod state;
 mod store;
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -243,22 +244,22 @@ impl OpenChat {
     ///
     /// # Errors
     ///
-    /// Says why when the chat is as it was: there is no store, not all of
-    /// the chat is in it, or it refused. Where the store did not say what
-    /// it did and does not answer after that either, the error says that.
+    /// [`NotBack::AsItWas`] when nothing has changed: there is no store, not
+    /// all of the chat is in it, or it refused. [`NotBack::NotKnown`] when
+    /// the store did not say what it did and does not answer after that
+    /// either, or cannot read the chat it shortened. Nothing more may be
+    /// saved with this [`OpenChat`] then: what is on the screen may not be
+    /// what the store has under the chat's name.
     pub async fn go_back(
         &self,
         before: Arc<str>,
         place: impl FnOnce(&[Message], &[Kept]) -> Option<Point> + Send,
-    ) -> Result<Reopened, String> {
-        let (library, store) = self.shelf.found().await?;
+    ) -> Result<Reopened, NotBack> {
+        let (library, _) = self.shelf.found().await?;
         let library = library
             .current()
             .ok_or_else(|| "the saved chats are not there".to_owned())?;
-        library
-            .ask_with_timeout(CatchUp, STORE_WAIT)
-            .await
-            .map_err(|error| format!("the saved chats did not answer: {error}"))?;
+        caught_up(&library).await?;
         let said = self.shelf.said(&self.conversation).await?;
         let notes = self.shelf.noted(&self.conversation).await?;
         let Point { keep, questions } =
@@ -280,22 +281,24 @@ impl OpenChat {
         };
         let shorter = branch.conversation.clone();
         match library.ask_with_timeout(GoBack(branch), STORE_WAIT).await {
-            Ok(answer) => answer.result.map_err(|why| why.to_string())?,
+            Ok(answer) => answer.result.map_err(NotBack::AsItWas)?,
             Err(error @ (AskError::Undeliverable | AskError::Cancelled)) => {
-                return Err(format!("the saved chats did not answer: {error}"));
+                return Err(no_answer(&error).into());
             }
             // It may have been done all the same, and then what is said
             // from here on belongs to the shorter chat.
             Err(error) => {
                 tracing::warn!(%error, chat = %self.id, "the saved chats did not say whether a chat went back");
-                let now = store
-                    .ask_with_timeout(store::named(&self.id), STORE_WAIT)
+                // The library answers this after what was asked before it,
+                // so the store has done it by then or never will.
+                caught_up(&library).await.map_err(NotBack::not_known)?;
+                let now = self
+                    .shelf
+                    .named(&self.id)
                     .await
-                    .map_err(|_| "it is not known whether the chat went back".to_owned())?
-                    .result
-                    .map_err(|error| error.to_string())?;
-                if now.is_none_or(|now| now.conversation_id != shorter) {
-                    return Err(format!("the saved chats did not answer: {error}"));
+                    .map_err(NotBack::not_known)?;
+                if now != Some(shorter.clone()) {
+                    return Err(no_answer(&error).into());
                 }
             }
         }
@@ -303,8 +306,70 @@ impl OpenChat {
             conversation: shorter,
             ..self.clone()
         };
-        let said = self.shelf.said(&shortened.conversation).await?;
-        self.shelf.read(shortened, said).await
+        let said = self
+            .shelf
+            .said(&shortened.conversation)
+            .await
+            .map_err(NotBack::not_known)?;
+        self.shelf
+            .read(shortened, said)
+            .await
+            .map_err(NotBack::not_known)
+    }
+
+    /// A chat nobody has yet, in the same folder and kept in the same
+    /// place.
+    pub async fn another(&self) -> Self {
+        self.shelf.new_chat(self.folder.clone()).await
+    }
+}
+
+/// Waits until everything that was asked of the library before this has
+/// been done or refused.
+async fn caught_up(library: &ActorHandle) -> Result<(), String> {
+    library
+        .ask_with_timeout(CatchUp, STORE_WAIT)
+        .await
+        .map(drop)
+        .map_err(|error| no_answer(&error))
+}
+
+fn no_answer(error: &AskError) -> String {
+    format!("the saved chats did not answer: {error}")
+}
+
+/// Why a chat did not go back to an earlier message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotBack {
+    /// The chat is as it was, and why.
+    AsItWas(Arc<str>),
+    /// Nobody can say whether it went back, and why not. The chat has to be
+    /// opened again by its name before anything is added to it.
+    NotKnown(Arc<str>),
+}
+
+impl NotBack {
+    fn not_known(why: String) -> Self {
+        Self::NotKnown(why.into())
+    }
+}
+
+impl fmt::Display for NotBack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AsItWas(why) => write!(f, "the chat did not go back: {why}"),
+            Self::NotKnown(why) => {
+                write!(f, "it is not known whether the chat went back: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NotBack {}
+
+impl From<String> for NotBack {
+    fn from(why: String) -> Self {
+        Self::AsItWas(why.into())
     }
 }
 
@@ -425,10 +490,14 @@ impl Shelf {
                 None
             }
         };
-        let said = self
-            .said(&listed.conversation)
+        // A list can be older than the last time the chat went back to an
+        // earlier message, so the chat is looked up by its name.
+        let conversation = self
+            .named(&listed.id)
             .await
-            .map_err(NotOpened::Unread)?;
+            .map_err(NotOpened::Unread)?
+            .ok_or(NotOpened::Gone)?;
+        let said = self.said(&conversation).await.map_err(NotOpened::Unread)?;
         if said.is_empty() {
             // A chat is saved with its first turn, so a chat with nothing
             // in it is one that was deleted after this window listed it.
@@ -436,12 +505,25 @@ impl Shelf {
         }
         let chat = OpenChat {
             id: listed.id.clone(),
-            conversation: listed.conversation.clone(),
+            conversation,
             folder: listed.folder.clone(),
             shelf: self.clone(),
             _hold: hold,
         };
         self.read(chat, said).await.map_err(NotOpened::Unread)
+    }
+
+    /// The conversation a chat is saved as now. `None` for one the store
+    /// does not have.
+    async fn named(&self, chat: &ChatId) -> Result<Option<ConversationId>, String> {
+        let (_, store) = self.found().await?;
+        store
+            .ask_with_timeout(store::named(chat), STORE_WAIT)
+            .await
+            .map_err(|error| no_answer(&error))?
+            .result
+            .map(|session| session.map(|session| session.conversation_id))
+            .map_err(|error| error.to_string())
     }
 
     /// The rest of a chat whose messages were read already.

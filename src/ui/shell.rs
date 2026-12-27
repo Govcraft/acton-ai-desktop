@@ -22,7 +22,7 @@ use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, calling, chrome, format, queued};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting, WentBack};
-use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
+use crate::library::{LibraryBridge, Listed, NotBack, NotOpened, Reopened};
 use crate::setup::Problem;
 use crate::spent::Keeper;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
@@ -232,15 +232,19 @@ impl Shell {
     /// The saved chat went back to an earlier message, or did not. What the
     /// message said is there to be changed and sent again.
     fn went_back(&mut self, needed: EarlierNeeded, went: WentBack) {
-        let WentBack { chat, why_not } = went;
+        let WentBack { chat, went } = went;
         let EarlierNeeded { leaving, missed } = needed;
         self.carried = (!chat.is_empty()).then_some(chat);
-        if why_not.is_none() {
+        if matches!(went, Err(NotBack::NotKnown(_))) {
+            // It goes on in another chat, where nothing was sent yet.
+            self.brought.typed = Vec::new();
+        }
+        if went.is_ok() {
             self.brought.draft = queued::joined(&leaving.message, &self.brought.draft);
         }
         self.brought.came = Some(Came {
             leaving,
-            why_not,
+            went,
             missed,
         });
     }

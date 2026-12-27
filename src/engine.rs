@@ -42,7 +42,7 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Leaving, Queue, Row, WasSent, command, noted};
 use crate::copies::Copies;
 use crate::instructions::{self, Wanted};
-use crate::library::{ChatId, OpenChat, Reopened, Shelf};
+use crate::library::{ChatId, NotBack, OpenChat, Reopened, Shelf};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
@@ -2131,11 +2131,12 @@ pub fn reopen_carrying(
 /// it had has stopped.
 #[derive(Clone, Debug)]
 pub struct WentBack {
-    /// The chat the next engine goes on with. The one it was, where it did
-    /// not go back.
+    /// The chat the next engine goes on with: the shorter one, the one it
+    /// was where it did not go back, and a new one where nobody can say
+    /// whether it did.
     pub chat: Carried,
-    /// Why the chat did not go back. `None` when it did.
-    pub why_not: Option<Arc<str>>,
+    /// Whether the chat went back, and why not.
+    pub went: Result<(), NotBack>,
 }
 
 /// Stops an engine, takes its chat back to before the message `leaving`
@@ -2162,15 +2163,12 @@ pub fn reopen_earlier(
     let first = async move {
         stopped.await;
         let went = match taken_back(&carried, leaving, always).await {
-            Ok(chat) => WentBack {
-                chat,
-                why_not: None,
-            },
+            Ok(chat) => WentBack { chat, went: Ok(()) },
             Err(why) => {
-                tracing::warn!(%why, "a chat did not go back");
+                tracing::warn!(%why, "a chat was to go back to an earlier message");
                 WentBack {
-                    chat: carried,
-                    why_not: Some(Arc::from(why)),
+                    chat: left_with(carried, &why).await,
+                    went: Err(why),
                 }
             }
         };
@@ -2182,6 +2180,21 @@ pub fn reopen_earlier(
     (start(source, folder, &workers, first, spent), said)
 }
 
+/// What there is to go on with when a chat did not go back. Where nobody
+/// knows what is saved under its name, that is a new chat, with what the
+/// person sent that still waits. The chat itself is let go, so that it can
+/// be opened again as it is saved.
+async fn left_with(chat: Carried, why: &NotBack) -> Carried {
+    match (why, &chat.saved) {
+        (NotBack::NotKnown(_), Some(saved)) => Carried {
+            saved: Some(saved.another().await),
+            queue: chat.queue.held(),
+            ..Carried::default()
+        },
+        _ => chat,
+    }
+}
+
 /// The chat as it goes on from before a message. What the person sent that
 /// still waits goes along, and goes when they say so: it was written for
 /// the chat as it was.
@@ -2189,7 +2202,7 @@ async fn taken_back(
     chat: &Carried,
     leaving: Leaving,
     always: Arc<BTreeSet<Arc<str>>>,
-) -> Result<Carried, String> {
+) -> Result<Carried, NotBack> {
     let saved = chat
         .saved
         .as_ref()
@@ -2349,6 +2362,34 @@ async fn carry_intents(mut inlet: Inlet, session: SupervisedChild) {
 mod tests {
     use super::*;
     use crate::library::{self, Place, Unsaved};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_nobody_knows_the_state_of_is_let_go() {
+        let (library, closing) = library::begin(
+            Place::Memory(Unsaved::Scripted),
+            &tokio::runtime::Handle::current(),
+        );
+        let chat = library.shelf.new_chat(Some("/work".into())).await;
+        let id = chat.id().clone();
+        let carried = Carried {
+            messages: vec![Message::user("one")],
+            saved: Some(chat),
+            ..Carried::default()
+        };
+
+        // One that is as it was goes on.
+        let same = left_with(carried.clone(), &NotBack::AsItWas("no room".into())).await;
+        assert_eq!(same.messages.len(), 1);
+        assert_eq!(same.saved.as_ref().map(OpenChat::id), Some(&id));
+
+        let other = left_with(carried, &NotBack::NotKnown("no answer".into())).await;
+        assert!(other.is_empty());
+        let saved = other.saved.expect("a new chat that is saved");
+        assert_ne!(*saved.id(), id);
+        assert_eq!(saved.folder(), Some("/work"));
+        drop((same, saved));
+        closing.close().await;
+    }
 
     #[test]
     fn the_persons_instructions_stand_first_and_leave_the_rest_true() {

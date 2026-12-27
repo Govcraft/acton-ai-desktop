@@ -679,7 +679,7 @@ async fn the_chat_goes_back_and_leaves_the_files() -> Outcome {
     bridge.intents.send(Intent::TakeTheChatBack);
     let (went, engine, mut bridge) =
         earlier(engine, &mut bridge, home.path(), folder.path()).await?;
-    assert_eq!(went.why_not, None);
+    assert_eq!(went.went, Ok(()));
     let view = bridge.feed.latest();
     let rows: Vec<&str> = view.settled.iter().map(|row| &*row.text).collect();
     assert_eq!(rows, ["Write it.", "Written."]);
@@ -743,7 +743,7 @@ async fn the_chat_and_the_files_go_back_together() -> Outcome {
     });
     let (went, engine, mut bridge) =
         earlier(engine, &mut bridge, home.path(), folder.path()).await?;
-    assert_eq!(went.why_not, None);
+    assert_eq!(went.went, Ok(()));
     assert_eq!(std::fs::read_to_string(&notes)?, BEFORE);
     let view = bridge.feed.latest();
     assert!(view.settled.is_empty());
@@ -796,7 +796,7 @@ async fn what_the_person_always_allows_stays_allowed_in_the_shorter_chat() -> Ou
     bridge.intents.send(Intent::TakeTheChatBack);
     let (went, engine, mut bridge) =
         earlier(engine, &mut bridge, home.path(), folder.path()).await?;
-    assert_eq!(went.why_not, None);
+    assert_eq!(went.went, Ok(()));
 
     bridge.intents.send(ask());
     let view = until(&mut bridge, |view| {

@@ -15,7 +15,7 @@ use crate::account::Effort;
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Leaving, Receipt, ToolCall};
 use crate::engine::StartsFrom;
-use crate::library::{Entry, Keeps, Listed, NotOpened, Notice, Unsaved};
+use crate::library::{Entry, Keeps, Listed, NotBack, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::records::News;
 use crate::servers::{Server, Whereabouts};
@@ -888,22 +888,31 @@ pub fn missed_going_back(name: &str) -> String {
 /// What came of taking a chat back to an earlier message, and of the files
 /// if they went first.
 #[must_use]
-pub fn came_back(leaving: &Leaving, why_not: Option<&str>) -> String {
-    let chat = why_not.map_or_else(
-        || {
+pub fn came_back(leaving: &Leaving, went: &Result<(), NotBack>) -> String {
+    let on_a_line = |why: &str| {
+        make_safe(why)
+            .replace('\n', " ")
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    let chat = match went {
+        Ok(()) => {
             format!(
                 "The chat goes on from before \"{}\". What came from there on is kept as an \
                  earlier version.",
                 chat_title(Some(leaving.message.trim()))
             )
-        },
-        |why| {
-            format!(
-                "The chat did not go back: {}. It goes on as it was.",
-                make_safe(why).replace('\n', " ").trim_end_matches('.')
-            )
-        },
-    );
+        }
+        Err(NotBack::AsItWas(why)) => format!(
+            "The chat did not go back: {}. It goes on as it was.",
+            on_a_line(why)
+        ),
+        Err(NotBack::NotKnown(why)) => format!(
+            "It is not known whether the chat went back: {}. Open it again from the list to see \
+             how it is saved. This is a new chat.",
+            on_a_line(why)
+        ),
+    };
     let files = |count: usize, one: &str, more: &str| match count {
         0 => None,
         1 => Some(format!("1 file {one}")),
@@ -1401,10 +1410,12 @@ mod tests {
             files: None,
             note: None,
         };
-        let went = came_back(&leaving, None);
+        let went = came_back(&leaving, &Ok(()));
         assert!(went.contains("from before \"Write the plan\""), "{went}");
         assert!(!went.contains("file"), "{went}");
-        let stayed = came_back(&leaving, Some("the disk is full."));
+        let unknown = came_back(&leaving, &Err(NotBack::NotKnown("no answer".into())));
+        assert!(unknown.contains("This is a new chat"), "{unknown}");
+        let stayed = came_back(&leaving, &Err(NotBack::AsItWas("the disk is full.".into())));
         assert!(
             stayed.contains("did not go back: the disk is full. It"),
             "{stayed}"
