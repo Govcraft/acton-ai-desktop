@@ -453,6 +453,14 @@ Type `@` in the message box to name a file or a folder of the project. A list op
 - In a command of your own, behind a `!`, a dropped file is its path, in quotes where the shell needs them.
 - Not every model takes pictures. One that takes none answers without them, and a line under the answer says which ones it was not shown. They stay part of the chat, so a model that takes pictures is shown them once you pick it.
 
+#### Pictures in an answer
+
+When a tool makes a picture, such as a graph, the model can show it in its answer. The app tells it how.
+
+- It shows JPEG, PNG, GIF and WebP files that the model's file tools can read in the folder of the chat. Nothing is loaded from the web, whatever an answer names. A line under the answer says which pictures are not shown and why, with their paths.
+- The chat keeps the path and not the picture. A chat you open again shows the file as it is by then. When it is newer than the answer, a line under the answer says that it has changed since.
+- Simple math is written as plain characters, so `$32^\circ\text{C}$` reads 32°C. What the app does not know stays as the model wrote it, and so do prices and code.
+
 #### Your own commands
 
 Type `!` and a command to run it yourself, without leaving the chat: `!cargo test`. The output comes in as it is printed, in its own colors. The model reads the command and its output with your next message, so you can go on with "why does the second one fail?".

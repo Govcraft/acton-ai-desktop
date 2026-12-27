@@ -393,8 +393,9 @@ pub fn standing_line(asked: &Asked, at_once: bool) -> String {
         (Standing::Asking, _) => "Asking the engine".to_owned(),
         (Standing::Made { note }, keep) => {
             let kept = match keep {
-                Keep::ThisRun => "Changed for now.",
-                Keep::Saved => "Changed and saved.",
+                Some(Keep::ThisRun) => "Changed for now.",
+                Some(Keep::Saved) => "Changed and saved.",
+                None => "Back to what it was.",
             };
             let counts = counts_from(&*asked.key == APPROVAL, at_once);
             note.as_ref().map_or_else(
@@ -1449,7 +1450,7 @@ mod tests {
     fn a_changed_rule_is_said_to_count_from_the_next_call() {
         let rule = |keep| Asked {
             key: Arc::from(APPROVAL),
-            keep,
+            keep: Some(keep),
             standing: Standing::Made { note: None },
         };
         assert_eq!(
@@ -1608,7 +1609,7 @@ mod tests {
     fn asked(keep: Keep, standing: Standing) -> Asked {
         Asked {
             key: Arc::from("providers.local.temperature"),
-            keep,
+            keep: Some(keep),
             standing,
         }
     }
@@ -1638,6 +1639,14 @@ mod tests {
         assert_eq!(
             standing_line(&asked(Keep::Saved, Standing::Unknown), true),
             NOT_KNOWN
+        );
+        let back = Asked {
+            keep: None,
+            ..asked(Keep::ThisRun, Standing::Made { note: None })
+        };
+        assert_eq!(
+            standing_line(&back, true),
+            "Back to what it was. It counts from your next message."
         );
         // A refusal is the reason as it was given, and nothing around it.
         assert_eq!(

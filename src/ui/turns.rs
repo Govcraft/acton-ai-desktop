@@ -11,8 +11,8 @@ use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
 
 use crate::chat::{
-    ApprovalId, ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Said, Step, ToolCall,
-    WentWithout,
+    ApprovalId, ChatView, Ending, EntryId, LiveView, Retry, Role, Row, RunningView, Said, Step,
+    ToolCall, WentWithout,
 };
 use crate::memory::Checked;
 
@@ -83,6 +83,23 @@ impl Turn {
     #[must_use]
     pub const fn is_live(&self) -> bool {
         matches!(self.answer, Answer::Live(_) | Answer::Running(_))
+    }
+
+    /// The row of the chat that this turn's answer is, or will be.
+    #[must_use]
+    pub const fn answer_id(&self) -> Option<&EntryId> {
+        match &self.answer {
+            Answer::Live(live) => Some(&live.id),
+            Answer::Settled(row) => Some(&row.id),
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
+        }
+    }
+
+    /// Whether the row `id` is an answer of this turn, or of an earlier try
+    /// at it.
+    #[must_use]
+    pub fn has_answer(&self, id: &EntryId) -> bool {
+        self.answer_id() == Some(id) || self.earlier.iter().any(|row| row.id == *id)
     }
 
     /// The look at the project's memory before this turn's answer, where

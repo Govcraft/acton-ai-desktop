@@ -13,6 +13,7 @@ use super::account::{AccountPanel, Lists, Picked};
 use super::chrome;
 use super::first_model::FirstModelPanel;
 use super::format;
+use super::pictures;
 use super::wordmark::wordmark;
 use crate::account::{AccountBridge, Choice};
 use crate::first_model;
@@ -244,10 +245,11 @@ impl SetupNeeded {
     }
 
     fn body(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let explanation = div()
-            .max_w(px(680.0))
-            .typeset(Type::BODY)
-            .child(TextView::markdown("explanation", self.explanation.clone()).selectable(true));
+        let explanation = div().max_w(px(680.0)).typeset(Type::BODY).child(
+            TextView::markdown("explanation", self.explanation.clone())
+                .image_source(pictures::none)
+                .selectable(true),
+        );
         let choices = self.choices(palette, cx);
         let (first, second) = if self.choices_first {
             (

@@ -51,6 +51,7 @@ use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
 use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
+use crate::pictures;
 use crate::records;
 use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
@@ -67,7 +68,7 @@ const ROLE: &str = "You are a helpful assistant in a desktop app.";
 
 /// What the model is told about where its answers appear.
 const SHOWN_AS: &str = "Your answers are shown as formatted Markdown: headings, lists, tables \
-and code blocks.";
+and code blocks. Math code such as LaTeX is not drawn, so write math in plain characters.";
 
 /// What the model is told: the person's `own` instructions in place of the
 /// app's few words on what it is, then what is true of this chat whatever
@@ -83,8 +84,9 @@ fn system_prompt(own: Option<&str>, tools: &ToolSetup, of_skills: Option<&str>) 
         ToolSetup::In { folder, .. } => format!(
             "{base} You have tools that read and change files and run commands in the \
              folder {}. Use paths inside that folder. The person sees every call, and approves \
-             each one that changes something before it runs.",
-            folder.display()
+             each one that changes something before it runs. {}",
+            folder.display(),
+            pictures::TOLD
         ),
     };
     match of_skills {
@@ -298,6 +300,8 @@ pub struct Engine {
     /// The way to the project's files, for the person to name one in a
     /// message.
     mentions: Option<mention::Bridge>,
+    /// Where the pictures that the answers show are read.
+    hung: pictures::gallery::Feed,
     /// What the person's setup has the model told with every message.
     own_instructions: Option<Arc<str>>,
     /// Which of the saved chats this is. The store has it claimed for this
@@ -1166,7 +1170,7 @@ impl Engine {
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
             by_list: lists_tools,
-            pictures,
+            pictures: pictures.clone(),
             remembers: remembering.is_some(),
             goes_back,
         };
@@ -1276,6 +1280,15 @@ impl Engine {
             steering.files.published(),
             calls_back,
         );
+        // The pictures the answers show are read from the model's folder.
+        // Nothing else of the chat waits for them.
+        let hung = pictures::gallery::start(
+            &runtime,
+            &workspace,
+            folder.as_deref().zip(pictures),
+            published.subscribe(),
+        )
+        .await?;
         let config = ActorConfig::for_supervised_child(
             "caller",
             (*workspace).clone(),
@@ -1339,6 +1352,7 @@ impl Engine {
                 memory,
                 facts,
                 mentions,
+                hung,
                 own_instructions,
                 saved,
                 spent,
@@ -1466,6 +1480,12 @@ impl Engine {
     #[must_use]
     pub fn mentions(&self) -> Option<mention::Bridge> {
         self.mentions.clone()
+    }
+
+    /// The pictures that the chat's answers show.
+    #[must_use]
+    pub fn pictures(&self) -> pictures::gallery::Feed {
+        self.hung.clone()
     }
 
     /// The engine's configuration keeper: the actor that holds what the
@@ -2384,6 +2404,8 @@ mod tests {
         for told in [&usual, &own] {
             assert!(told.contains(SHOWN_AS), "{told}");
             assert!(told.ends_with("Skills."), "{told}");
+            // Without a folder there is no picture to show.
+            assert!(!told.contains(pictures::TOLD), "{told}");
         }
     }
 

@@ -698,13 +698,23 @@ fn change(at: usize, offered: &OfferedSkill<'_>, cx: &Context<ChatWindow>) -> Op
 }
 
 /// What stands before an answer when the skills changed before its question:
-/// the same names the model was told.
+/// the same names the model was told. One of the project that only waits for
+/// a new yes is not called gone.
 #[must_use]
 pub fn changed(told: &SkillsTold) -> String {
+    // The model was told that these are gone, but the person can have them
+    // back.
+    let waits = &told.to_agree_again;
+    let gone: Vec<String> = told
+        .gone
+        .iter()
+        .filter(|name| !waits.contains(name))
+        .cloned()
+        .collect();
     let named = [
         ("New", &told.added),
         ("Changed", &told.changed),
-        ("Gone", &told.gone),
+        ("Gone", &gone),
     ];
     let mut parts: Vec<String> = named
         .into_iter()
@@ -714,6 +724,10 @@ pub fn changed(told: &SkillsTold) -> String {
             format!("{what}: {}.", names.join(", "))
         })
         .collect();
+    parts.extend(waits.iter().map(|name| {
+        let name = shown::name(name);
+        format!("Changed and waiting for your yes: {name}. Type /{name} to look at it.")
+    }));
     match told.not_shown {
         0 => {}
         1 => parts.push("1 more change did not fit.".to_owned()),
@@ -759,6 +773,14 @@ mod tests {
         assert_eq!(
             says("- gone: `old`\n(2 more not shown here. list_skills has the rest.)"),
             "The skills changed. Gone: old. 2 more changes did not fit. The model was told."
+        );
+        // One that only waits for the person is not gone for them.
+        let mut told = SkillsTold::read("- gone: `old`\n- gone: `deploy`");
+        told.to_agree_again = vec!["deploy".to_owned()];
+        assert_eq!(
+            changed(&told),
+            "The skills changed. Gone: old. Changed and waiting for your yes: deploy. Type \
+             /deploy to look at it. The model was told."
         );
         // A name comes from a file and stays on its line.
         assert!(!says("- new: `a\u{202e}b`").contains('\u{202e}'));

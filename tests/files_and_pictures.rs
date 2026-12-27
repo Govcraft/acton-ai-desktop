@@ -14,8 +14,11 @@ use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry};
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, Place};
 use acton_ai_desktop::mention;
+use acton_ai_desktop::pictures::NotShown;
+use acton_ai_desktop::pictures::gallery::{Hung, Standing};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
+use base64::prelude::*;
 use serde_json::Value;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -26,6 +29,10 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The first bytes of a PNG picture, which is all that is looked at.
 const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";
+
+/// A whole PNG picture of one point.
+const A_POINT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mM4kKAAAAMkAUF3\
+                       KRqJAAAAAElFTkSuQmCC";
 
 const ASKED: &str = "Is @plan.png like @fake.png?";
 
@@ -252,6 +259,62 @@ async fn a_copied_picture_goes_along_with_the_ones_the_text_names() -> Outcome {
     assert_eq!(view.settled[0].attached.pictures, 2);
     assert_eq!(view.settled[0].attached.left_out.len(), 1);
     assert_eq!(questions(&model.requests()[0]), [(ASKED.to_owned(), 2)]);
+
+    engine.shutdown().await?;
+    Ok(())
+}
+
+/// An answer shows a picture that is a file in the folder, and nothing else
+/// it names.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_shows_the_pictures_of_the_folder_and_no_others() -> Outcome {
+    let names = ["graph.png", "https://example.com/a.png", "gone.png"];
+    let says = names.map(|name| format!("![A graph]({name})")).join("\n\n");
+    let model = MockServer::start(vec![Round::text(&says)]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("graph.png"),
+        BASE64_STANDARD.decode(A_POINT)?,
+    )?;
+    let Opened {
+        engine, mut bridge, ..
+    } = opened(
+        &providers(&model),
+        home.path(),
+        folder.path(),
+        Carried::default(),
+    )
+    .await?;
+    bridge.intents.send(Intent::Submit {
+        text: "Draw me a graph.".to_owned(),
+    });
+    let view = shown(&mut bridge, ended(2)).await?;
+
+    let mut pictures = engine.pictures();
+    let hung = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let hung = pictures.latest().of(&view.settled[1].id).cloned();
+            let awaited = |one: &Hung| one.standing == Standing::Awaited;
+            if let Some(hung) = hung.filter(|hung| !hung.iter().any(awaited)) {
+                return Some(hung);
+            }
+            if !pictures.changed().await {
+                return None;
+            }
+        }
+    })
+    .await?
+    .ok_or("the pictures went away")?;
+    assert_eq!(hung.iter().map(|one| &*one.name).collect::<Vec<_>>(), names);
+    assert!(matches!(hung[0].standing, Standing::Shown(_)));
+    assert!(!hung[0].changed);
+    assert_eq!(hung[1].standing, Standing::Not(NotShown::Address));
+    assert_eq!(hung[2].standing, Standing::Not(NotShown::Missing));
+
+    // The model was told how to show one.
+    let told = model.requests()[0].to_string();
+    assert!(told.contains("![what it shows](path)"), "{told}");
 
     engine.shutdown().await?;
     Ok(())

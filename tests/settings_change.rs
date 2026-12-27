@@ -454,7 +454,7 @@ async fn a_temperature_changed_for_this_chat_goes_out_with_the_next_message() ->
     let view = page.answered().await?;
     let asked = view.asked.ok_or("nothing was asked")?;
     assert_eq!(asked.standing, Standing::Made { note: None });
-    assert_eq!(asked.keep, Keep::ThisRun);
+    assert_eq!(asked.keep, Some(Keep::ThisRun));
 
     let view = page.holds(TEMPERATURE, "0.2").await?;
     page.ask("second").await?;
@@ -833,9 +833,9 @@ async fn a_change_the_keeper_never_answers_stops_waiting_and_says_so() -> Outcom
     // It takes another change, which fares the same.
     page.change(TEMPERATURE, "0.3", Keep::ThisRun);
     let again = shown(&mut page.settings, "the second change", |view| {
-        view.asked
-            .as_ref()
-            .is_some_and(|asked| asked.keep == Keep::ThisRun && asked.standing != Standing::Asking)
+        view.asked.as_ref().is_some_and(|asked| {
+            asked.keep == Some(Keep::ThisRun) && asked.standing != Standing::Asking
+        })
     })
     .await?;
     assert_eq!(

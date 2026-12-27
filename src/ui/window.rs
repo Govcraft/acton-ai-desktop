@@ -44,6 +44,7 @@ use super::leaving::{Going, Stakes};
 use super::more::More;
 use super::named::{self, Taken};
 use super::picker::{self, Shown};
+use super::pictures::Hanging;
 use super::queued::{self, Waits, WaitsFor};
 use super::reason::{self, Reason, Written};
 use super::remedy::{self, Fix};
@@ -80,6 +81,7 @@ use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
 use crate::opening;
+use crate::pictures::gallery::{Feed, Pictures};
 use crate::records::News;
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
@@ -248,6 +250,8 @@ pub struct Behind {
     pub facts: Option<FactsBridge>,
     /// The window's ends of the project's files, where the model has any.
     pub mentions: Option<mention::Bridge>,
+    /// The pictures that the answers show.
+    pub pictures: Feed,
     /// What the person's setup has the model told with every message.
     pub own_instructions: Option<Arc<str>>,
 }
@@ -376,6 +380,8 @@ pub struct ChatWindow {
     /// The list of files for what is typed behind an `@`. `None` where the
     /// model has no files.
     picks: Option<mentions::Files>,
+    /// The pictures in the answers.
+    hung: Hanging,
     /// The skills, the list of their names while one is typed, and the
     /// question about one of the project's.
     skills: Skills,
@@ -548,6 +554,7 @@ pub struct ChatWindow {
     _composer_events: Subscription,
     _composer_moves: Subscription,
     _finding: Option<Task<()>>,
+    _hanging: Task<()>,
     _activation: Subscription,
 }
 
@@ -626,6 +633,7 @@ impl ChatWindow {
             memory,
             facts,
             mentions,
+            pictures: mut hung,
             own_instructions,
         } = behind;
         here.is(calling::presence(window));
@@ -824,6 +832,15 @@ impl ChatWindow {
                 (mentions::Files::new(intents), finding)
             })
             .unzip();
+        let hanging = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let now = hung.latest();
+                let shown = this.update(cx, |this, cx| this.hang(now, cx));
+                if shown.is_err() || !hung.changed().await {
+                    break;
+                }
+            }
+        });
         let again = joins_again.map(|wanted| (Again::new(wanted, at), Instant::now()));
         if let Some((again, _)) = &again {
             // What the person sends is for the model they picked, and that
@@ -883,6 +900,7 @@ impl ChatWindow {
             memory,
             facts,
             picks,
+            hung: Hanging::default(),
             skills: skills_now,
             own_instructions,
             file_asked: None,
@@ -960,6 +978,7 @@ impl ChatWindow {
             _composer_events: composer_events,
             _composer_moves: composer_moves,
             _finding: finding,
+            _hanging: hanging,
             _activation: activation,
         };
         this.ask_about_the_next_file(cx);
@@ -971,6 +990,7 @@ impl ChatWindow {
         this.put_pictures(pictures, false, window, cx);
         cx.on_release(|this, cx| {
             this.take_pictures(cx);
+            this.hung.clear(cx);
         })
         .detach();
         cx.on_focus_lost(window, |this, window, cx| {
@@ -3067,6 +3087,27 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Takes in how the pictures in the answers stand.
+    fn hang(&mut self, pictures: Pictures, cx: &mut Context<Self>) {
+        let changed = self.hung.take(pictures, cx);
+        if changed.is_empty() {
+            return;
+        }
+        // A picture makes its turn taller.
+        let has_changed = |turn: &Turn| changed.iter().any(|id| turn.has_answer(id));
+        let turns = Rc::clone(&self.turns);
+        self.scroller.update(cx, |scroller, cx| {
+            for (index, _) in turns
+                .iter()
+                .enumerate()
+                .filter(|(_, turn)| has_changed(turn))
+            {
+                let _ = scroller.remeasure_items(index..index + 1, cx);
+            }
+        });
+        cx.notify();
+    }
+
     /// Takes the pictures from beside the message box, to be sent.
     fn take_pictures(&mut self, cx: &mut App) -> Vec<Image> {
         let (pictures, drawn) = self.beside.take();
@@ -4287,6 +4328,7 @@ impl ChatWindow {
                 .records
                 .as_ref()
                 .map(|news| format::records_news(news).into()),
+            albums: self.hung.albums(),
             fixes: self.fixes().into(),
             returns: self.goes_back.any().then(|| Returns {
                 chat: self.goes_back.chat,
