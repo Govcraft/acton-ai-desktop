@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use acton_ai::input::Searchable;
 use acton_ai::memory::{FindByName, SessionSummary};
 use acton_ai::types::ConversationId;
 
@@ -57,6 +58,17 @@ pub struct Listed {
     /// read. It may have been closed or opened there since, so this is for
     /// showing. Who may write to the chat is settled by who claims it.
     pub elsewhere: bool,
+}
+
+/// What says whether a search for an earlier message looks through it.
+impl<'a> From<&'a Listed> for Searchable<'a> {
+    fn from(chat: &'a Listed) -> Self {
+        Self {
+            conversation: &chat.conversation,
+            project: chat.folder.as_deref(),
+            last_active: &chat.last_active,
+        }
+    }
 }
 
 impl Listed {

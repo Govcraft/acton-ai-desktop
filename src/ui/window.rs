@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::config::conversation::NotChosen;
-use acton_ai::input::{Recall, sent_list};
+use acton_ai::input::{Recall, chats_searched, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
@@ -90,7 +90,6 @@ use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::started::StartedIn;
 use crate::trust::{Folder, Tools};
-use crate::typed;
 
 actions!(
     chat,
@@ -3502,8 +3501,12 @@ impl ChatWindow {
             },
         );
         let folder = self.tools_folder().map(Path::to_string_lossy);
-        let open = self.open_chat.as_ref();
-        let others = typed::searched(&self.saved.chats, open, folder.as_deref());
+        let chats = &self.saved.chats;
+        let open = chats
+            .iter()
+            .find(|chat| self.open_chat.as_ref() == Some(&chat.id))
+            .map(|chat| &chat.conversation);
+        let others = chats_searched(chats.iter(), open, folder.as_deref(), |chat| (*chat).into());
         let searching = Searching::new(input.clone(), &self.sent_here(), &others, events);
         self.intents.send(Intent::ReadTyped {
             of: searching.looks_in(),
