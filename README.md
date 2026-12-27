@@ -74,7 +74,7 @@ The engine tells the model today's date, so a question about dates is answered f
 
 ### Change the model and the effort
 
-The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. That first part is a button. It opens one list of every model you can use: each provider of your setup file with all of its models, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
+The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. When two providers of your setup have a model of the same name, the one that answers is named too: "qwen3 from local". That first part is a button. It opens one list of every model you can use: each provider of your setup file with all of its models, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
 
 ![The chat window with the list of models open above the message box. It lists two models of the setup, both on this machine, and one model of the ChatGPT plan, then the effort levels with "low" picked. Below it the window asks whether a chat with one turn may be sent to OpenAI, with the buttons "Send the chat there" and "Stay with local-stand-in".](docs/screenshots/models.png)
 

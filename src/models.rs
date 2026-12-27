@@ -487,6 +487,25 @@ impl Menu {
             .find(|line| line.standing == Standing::Answering)
     }
 
+    /// The model that answers, by the name to show. The provider it is
+    /// reached through is named too when another one has a model of that
+    /// name. A model of the plan needs no more, for where it runs is said
+    /// beside it.
+    #[must_use]
+    pub fn who_answers(&self) -> Option<String> {
+        let offer = &self.answering()?.offer;
+        let through = offer.reached_through();
+        let same = |line: &Line| {
+            line.offer.model == offer.model && line.offer.reached_through() != through
+        };
+        let twice = offer.origin == Origin::Setup && self.lines.iter().any(same);
+        Some(if twice {
+            format!("{} from {through}", offer.name)
+        } else {
+            offer.name.clone()
+        })
+    }
+
     /// The same list, with the caps the engine counts against now: where
     /// each model stands, and no model of the plan's list to pick where
     /// the engine would refuse to start it.
@@ -1416,6 +1435,36 @@ base_url = "http://127.0.0.1:11434"
 
         // A machine on the same network is another machine.
         assert_eq!(offers[1].place, Place::Away("gpu-box.lan".to_owned()));
+    }
+
+    #[test]
+    fn a_model_two_providers_have_is_named_with_the_one_that_answers() {
+        let offers = of_setup(&setup(
+            r#"
+[providers.box]
+type = "openai"
+model = "qwen"
+base_url = "http://127.0.0.1:8000/v1"
+
+[providers.local]
+type = "ollama"
+model = "qwen"
+
+[providers.small]
+type = "ollama"
+model = "gemma3"
+"#,
+        ));
+        let running = Running {
+            offers,
+            ..Running::default()
+        };
+        let named = |provider: &str| menu(&running, None, provider, false).who_answers();
+
+        assert_eq!(named("box").as_deref(), Some("qwen from box"));
+        assert_eq!(named("local").as_deref(), Some("qwen from local"));
+        assert_eq!(named("small").as_deref(), Some("gemma3"));
+        assert_eq!(named("other"), None);
     }
 
     #[test]

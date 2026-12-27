@@ -4417,10 +4417,9 @@ impl ChatWindow {
     fn status(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let menu = self.menu();
         let answering = menu.answering().map(|line| &line.offer);
-        let model = answering.map_or_else(
-            || self.answers.model.to_string(),
-            |offer| offer.name.clone(),
-        );
+        let model = menu
+            .who_answers()
+            .unwrap_or_else(|| self.answers.model.to_string());
         let effort = format::effort_next(self.answers.effort, answering);
         let place = answering.map(|offer| format::whereabouts(&offer.place));
         let now = if self.shutdown.is_none() {
