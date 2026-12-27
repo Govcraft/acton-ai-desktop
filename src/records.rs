@@ -24,7 +24,7 @@ use acton_ai::conversation::TurnOptions;
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
     ContextAt, ContextSent, KeepConversation, LetGo, MemoryUse, ReadContext, RecordKept, RunRecord,
-    RunRecorder, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
+    RunRecorder, Setup, SetupChange, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
 };
 use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
@@ -67,6 +67,41 @@ impl News {
             }),
         }
     }
+}
+
+/// What there is to say of how a turn was asked, beside its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeWith {
+    /// What is not as it was in the turn before.
+    pub change: Option<SetupChange>,
+    /// The setups of the providers that took over during the turn.
+    pub took_over: Vec<Setup>,
+}
+
+impl MadeWith {
+    /// Of a turn made with `setups`, the provider it asked first and then
+    /// any that took over. `earlier` is the setup of the turn before, where
+    /// one is known. `None` when there is nothing to say.
+    fn of(earlier: Option<&Setup>, setups: &[Setup]) -> Option<Self> {
+        let (first, others) = setups.split_first()?;
+        let change = earlier.and_then(|earlier| first.change_from(earlier));
+        (change.is_some() || !others.is_empty()).then(|| Self {
+            change,
+            took_over: others.to_vec(),
+        })
+    }
+}
+
+/// What a turn that is over leaves.
+#[derive(Debug)]
+pub struct Left {
+    /// What it sent the model. `None` when nothing was written down.
+    pub sent: Option<Arc<ContextAt>>,
+    /// What there is to say of how it was asked. Only a record that is kept
+    /// says so, because it is held against the one before it.
+    pub made_with: Option<Arc<MadeWith>>,
+    /// The record, on its way to the disk.
+    pub written: Written,
 }
 
 /// What a chat's records say of the chat.
@@ -240,14 +275,21 @@ impl Keeping {
 
     /// What the record of a turn holds, which is known before it is
     /// written.
-    async fn over(&self, turn: &TurnId, ending: TurnEnding) -> Result<Arc<RunRecord>, String> {
+    async fn over(
+        &self,
+        turn: &TurnId,
+        ending: TurnEnding,
+    ) -> Result<(Arc<RunRecord>, Option<MadeWith>), String> {
         let over = TurnOver::new(self.chat.conversation().clone(), turn.clone(), ending);
         self.records
             .ask_with_timeout(over, WAIT)
             .await
             .map_err(|error| error.to_string())?
             .result
-            .map(|recorded| recorded.record)
+            .map(|kept| {
+                let made_with = MadeWith::of(kept.earlier_setup.as_ref(), &kept.receipt.setups);
+                (kept.record, made_with)
+            })
             .map_err(|error| error.to_string())
     }
 }
@@ -277,16 +319,11 @@ impl Recorded {
     }
 
     /// Ends the record of a turn that is over and has settled in its
-    /// conversation. Says what the turn sent the model, `None` when
-    /// nothing was written down, and what there is to wait for.
+    /// conversation. Says what it leaves.
     ///
     /// `keeps_tool_work` is whether the chat gives a turn the tool work of
     /// the turns before it.
-    pub async fn over(
-        self,
-        ending: TurnEnding,
-        keeps_tool_work: bool,
-    ) -> (Option<Arc<ContextAt>>, Written) {
+    pub async fn over(self, ending: TurnEnding, keeps_tool_work: bool) -> Left {
         let Self {
             turn,
             recorder,
@@ -298,14 +335,17 @@ impl Recorded {
             None => recorder
                 .finish()
                 .await
-                .map(Arc::new)
+                .map(|record| (Arc::new(record), None))
                 .map_err(|error| error.to_string()),
         };
-        let sent = match record {
-            Ok(record) => Some(sent(&turn, &record, keeps_tool_work)),
+        let (sent, made_with) = match record {
+            Ok((record, made_with)) => (
+                Some(sent(&turn, &record, keeps_tool_work)),
+                made_with.map(Arc::new),
+            ),
             Err(why) => {
                 tracing::warn!(%why, "what the model was sent is not known");
-                None
+                (None, None)
             }
         };
         let written = Written {
@@ -313,7 +353,11 @@ impl Recorded {
             keeping,
             news,
         };
-        (sent, written)
+        Left {
+            sent,
+            made_with,
+            written,
+        }
     }
 }
 
@@ -361,8 +405,24 @@ pub(crate) mod tests {
 
     /// What `turn` sent in a turn that asked the model once.
     pub(crate) fn sent_in(turn: &TurnId) -> Arc<ContextAt> {
+        sent(turn, &asked(&[("local", "model-a")]), false)
+    }
+
+    /// What there is to say of a turn that asked these providers for these
+    /// models, after one that asked `local` for `model-a`.
+    pub(crate) fn made_with(asked_for: &[(&str, &str)]) -> Option<MadeWith> {
+        let before = Setup::of_record(&asked(&[("local", "model-a")]));
+        MadeWith::of(before.first(), &Setup::of_record(&asked(asked_for)))
+    }
+
+    /// The record of a turn that asked these providers for these models.
+    fn asked(asked_for: &[(&str, &str)]) -> RunRecord {
         let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
-        let record = serde_json::from_value(serde_json::json!({
+        let rounds: Vec<serde_json::Value> = asked_for
+            .iter()
+            .map(|(provider, model)| round(provider, model, &usage))
+            .collect();
+        serde_json::from_value(serde_json::json!({
             "schemaVersion": 1,
             "started_at": "2026-12-26T00:00:00Z",
             "finished_at": "2026-12-26T00:00:00Z",
@@ -371,30 +431,50 @@ pub(crate) mod tests {
             "cost": null,
             "tools": [],
             "messages": [],
-            "rounds": [{
-                "index": 0,
-                "turn_id": "turn",
-                "correlation_id": "request",
-                "provider": "local",
-                "model": "model-a",
-                "dispatch": 1,
-                "started_at": "2026-12-26T00:00:00Z",
-                "finished_at": "2026-12-26T00:00:00Z",
-                "duration_ms": 5,
-                "messages_carried": 0,
-                "messages_added": [{"role": "user", "content": "one"}],
-                "tools": [],
-                "tool_choice": null,
-                "text": "",
-                "tool_calls": [],
-                "stop_reason": null,
-                "usage": usage,
-                "cost": null,
-                "error": null,
-            }],
+            "rounds": rounds,
             "tool_calls": [],
         }))
-        .expect("a record");
-        sent(turn, &record, false)
+        .expect("a record")
+    }
+
+    fn round(provider: &str, model: &str, usage: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "index": 0,
+            "turn_id": "turn",
+            "correlation_id": "request",
+            "provider": provider,
+            "model": model,
+            "dispatch": 1,
+            "started_at": "2026-12-26T00:00:00Z",
+            "finished_at": "2026-12-26T00:00:00Z",
+            "duration_ms": 5,
+            "messages_carried": 0,
+            "messages_added": [{"role": "user", "content": "one"}],
+            "tools": [],
+            "tool_choice": null,
+            "text": "",
+            "tool_calls": [],
+            "stop_reason": null,
+            "usage": usage,
+            "cost": null,
+            "error": null,
+        })
+    }
+
+    #[test]
+    fn only_a_turn_that_was_asked_another_way_has_something_to_say() {
+        assert_eq!(made_with(&[("local", "model-a")]), None);
+        assert_eq!(made_with(&[]), None);
+        let first = Setup::of_record(&asked(&[("local", "model-a")]));
+        assert_eq!(MadeWith::of(None, &first), None);
+
+        let other = made_with(&[("local", "model-b")]).expect("another model");
+        assert!(other.change.is_some());
+        assert!(other.took_over.is_empty());
+
+        let helped = made_with(&[("local", "model-a"), ("backup", "model-c")]);
+        let helped = helped.expect("another provider took over");
+        assert_eq!(helped.change, None);
+        assert_eq!(helped.took_over.len(), 1);
     }
 }

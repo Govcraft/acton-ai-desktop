@@ -88,6 +88,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
+                .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
                 .children(of_the_records(turn, tooling, palette))
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
@@ -105,6 +106,21 @@ fn of_the_records(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Di
             .text_color(palette.mute)
             .child(said)
     })
+}
+
+/// What of the setup changed before a turn, and who took over in it.
+fn made_with(row: &Row, palette: Palette) -> Vec<Div> {
+    let said = row.made_with.as_deref().map(format::made_with);
+    said.unwrap_or_default()
+        .into_iter()
+        .map(|said| {
+            div()
+                .pl(size::INDENT)
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(said)
+        })
+        .collect()
 }
 
 /// `TURN 14`, then a hairline to the edge of the column. A command says

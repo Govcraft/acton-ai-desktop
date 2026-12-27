@@ -793,9 +793,15 @@ pub fn configure(
                 outcome,
                 counted,
                 context,
+                made_with,
             } = ctx.message().clone();
             // Published with the end of the turn, in one view.
             drop(actor.model.state.apply(Event::Sent { context }));
+            if let Some(made_with) = made_with {
+                let answer = answer.clone();
+                let event = Event::MadeWith { answer, made_with };
+                drop(actor.model.state.apply(event));
+            }
             if let Some(Counted { caps, spend }) = counted {
                 drop(actor.model.state.apply(Event::Counted { caps, spend }));
             }

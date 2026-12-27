@@ -36,7 +36,7 @@ use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion};
 use crate::mention::{Attached, Unseen};
 use crate::own_command::{Line, Output, Ran};
-use crate::records::News;
+use crate::records::{MadeWith, News};
 use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -72,6 +72,7 @@ impl Row {
             memory: Beside::default(),
             attached: Attached::default(),
             unseen: None,
+            made_with: None,
             said: Arc::default(),
             turn: None,
         }
@@ -92,6 +93,7 @@ impl Row {
             memory: Beside::default(),
             attached: Attached::default(),
             unseen: None,
+            made_with: None,
             said: Arc::default(),
             turn: None,
         }
@@ -240,6 +242,10 @@ pub struct Row {
     /// The pictures an answer was given without. It is not saved with the
     /// chat.
     pub unseen: Option<Arc<Unseen>>,
+    /// What there is to say of how the turn of an answer was asked: what of
+    /// the setup changed since the turn before, and who took over. It is
+    /// not saved with the chat.
+    pub made_with: Option<Arc<MadeWith>>,
     /// What the person said while an answer was on its way, in the order
     /// it went in.
     pub said: Arc<[Said]>,
@@ -808,6 +814,14 @@ pub enum Event {
         /// What it sent. `None` when that is not known.
         context: Option<Arc<ContextAt>>,
     },
+    /// The engine compared how the turn that ends now was asked with the
+    /// turn before it, and there is something to say.
+    MadeWith {
+        /// The answer row the turn fills.
+        answer: EntryId,
+        /// What there is to say.
+        made_with: Arc<MadeWith>,
+    },
     /// The person looks at what a turn sent the model.
     Look {
         /// The turn, or `None` for the last one.
@@ -1020,6 +1034,8 @@ struct Live {
     prepared: Vec<(EntryId, Attached)>,
     /// What came of the look at the project's memory.
     checked: Option<Checked>,
+    /// What its record says of how it was asked, once it is over.
+    made_with: Option<Arc<MadeWith>>,
     /// The proposal in front of the person, and since when.
     proposal: Option<(Instant, Proposal)>,
 }
@@ -1130,6 +1146,8 @@ struct Arrived {
     said: Arc<[Said]>,
     /// The look at the project's memory before the question.
     checked: Option<Checked>,
+    /// What its record says of how it was asked.
+    made_with: Option<Arc<MadeWith>>,
     /// Since the question was sent.
     elapsed: Duration,
     /// The model the question went to.
@@ -1147,6 +1165,7 @@ impl Arrived {
             tools,
             said,
             checked,
+            made_with,
             elapsed,
             model,
             engine,
@@ -1195,6 +1214,7 @@ impl Arrived {
                 memory: Beside { checked, unchanged },
                 attached: Attached::default(),
                 unseen: unseen.map(Arc::new),
+                made_with,
                 said,
                 turn: named,
             },
@@ -1210,6 +1230,7 @@ impl Arrived {
                 memory: beside(checked),
                 attached: Attached::default(),
                 unseen: None,
+                made_with,
                 said,
                 turn: named,
             },
@@ -1225,6 +1246,7 @@ impl Arrived {
                 memory: beside(checked),
                 attached: Attached::default(),
                 unseen: None,
+                made_with,
                 said,
                 turn: named,
             },
@@ -1246,6 +1268,7 @@ pub fn cut_off(live: &LiveView, outcome: Outcome, model: Arc<str>) -> Row {
         tools: live.tools.iter().cloned().map(ToolCall::settled).collect(),
         said: Arc::clone(&live.said),
         checked: live.checked.clone(),
+        made_with: None,
         elapsed: live.elapsed,
         model,
         engine: None,
@@ -1692,6 +1715,12 @@ impl ChatState {
                 self.look.ended(context);
                 Vec::new()
             }
+            Event::MadeWith { answer, made_with } => {
+                if let Some(live) = self.live.as_mut().filter(|live| live.answer == answer) {
+                    live.made_with = Some(made_with);
+                }
+                Vec::new()
+            }
             Event::Look { turn } => self
                 .look
                 .go_to(turn)
@@ -2005,6 +2034,7 @@ impl ChatState {
             said: Vec::new(),
             prepared: Vec::new(),
             checked: None,
+            made_with: None,
             proposal: None,
         });
         vec![
@@ -2385,6 +2415,7 @@ impl ChatState {
             tools,
             said: live.said.into(),
             checked: live.checked,
+            made_with: live.made_with,
             elapsed,
             model: live.model,
             engine: live.engine,
@@ -5184,6 +5215,41 @@ mod tests {
                 .context,
             context
         );
+    }
+
+    #[test]
+    fn how_a_turn_was_asked_stays_with_its_answer() {
+        let other = crate::records::tests::made_with(&[("local", "model-b")]);
+        let other = Arc::new(other.expect("another model"));
+        let mut state = ChatState::new();
+        for (question, outcome) in [("one", Outcome::Stopped), ("two", answered("Yes."))] {
+            let (answer, _) = submit(&mut state, question, Instant::now());
+            state.apply(Event::MadeWith {
+                answer: answer.clone(),
+                made_with: Arc::clone(&other),
+            });
+            finish(&mut state, &answer, outcome);
+        }
+        // Of a turn that was asked as the one before nothing is said.
+        let (answer, _) = submit(&mut state, "three", Instant::now());
+        finish(&mut state, &answer, answered("Yes."));
+        // Nor of one that is over.
+        state.apply(Event::MadeWith {
+            answer,
+            made_with: Arc::clone(&other),
+        });
+
+        let rows = state.rows();
+        let said = rows.iter().map(|row| row.made_with.clone());
+        let expected = [
+            None,
+            Some(Arc::clone(&other)),
+            None,
+            Some(other),
+            None,
+            None,
+        ];
+        assert!(said.eq(expected));
     }
 
     #[test]

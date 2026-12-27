@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::record::{ContextAt, ContextSent};
+use acton_ai::record::{ContextAt, ContextSent, SetupPart};
 use acton_ai::types::TurnId;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
@@ -359,6 +359,48 @@ async fn records_that_cannot_be_removed_are_said_to_be_left() -> Outcome {
         return Err(format!("{:?}", view.notice).into());
     };
     assert!(why.contains(&*own.to_string_lossy()), "{why}");
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_is_asked_another_way_than_the_last_one_says_so() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let chat = library.shelf.new_chat(None).await;
+    let server = MockServer::start(vec![Round::text("Yes."); 3]).await;
+    let made_with = |view: &ChatView| view.settled.last().and_then(|row| row.made_with.clone());
+
+    let model = set_up(&server, "")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+    // There is no turn before the first, and the second is asked like it.
+    assert_eq!(made_with(&ask(&mut bridge, "one", 1).await?), None);
+    assert_eq!(made_with(&ask(&mut bridge, "two", 2).await?), None);
+    engine.shutdown().await?;
+
+    // An engine that starts later knows the last turn from its record.
+    let text = format!(
+        "default_provider = \"local\"
+
+{}
+",
+        server.provider_toml("local", "model-b"),
+    );
+    let model = Model::Configured(Box::new(setup::chat_only(acton_ai::config::from_str(
+        &text,
+    )?)));
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+    let said = made_with(&ask(&mut bridge, "three", 1).await?).ok_or("the model is another")?;
+    let change = said.change.as_ref().ok_or("the setup changed")?;
+    let parts: Vec<SetupPart> = change.parts.iter().map(|changed| changed.part).collect();
+    assert_eq!(parts, [SetupPart::Model]);
+    assert_eq!(change.parts[0].from.as_deref(), Some("model-a"));
+    assert_eq!(change.parts[0].to.as_deref(), Some("model-b"));
+    engine.shutdown().await?;
+
+    drop(chat);
     closing.close().await;
     Ok(())
 }

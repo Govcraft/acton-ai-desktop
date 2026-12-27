@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::approval::make_safe;
+use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
 use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
@@ -17,13 +18,16 @@ use crate::chat::{Leaving, Receipt, ToolCall};
 use crate::engine::StartsFrom;
 use crate::library::{Entry, Keeps, Listed, NotBack, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
-use crate::records::News;
+use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
 use crate::skills::Skill;
 use crate::trust::{self, Changes, Tools, shown};
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
+
+/// The longest value of a setup that is shown, in characters.
+const SETUP_VALUE_MAX: usize = 80;
 
 /// How many characters of a turn's id the receipt shows.
 const ID_TAIL: usize = 6;
@@ -752,6 +756,58 @@ pub fn records_news(news: &News) -> String {
     }
 }
 
+/// What there is to say of how a turn was asked, a sentence or two a line.
+///
+/// The codes are the ones the `acton-ai` command shows for the same setups.
+#[must_use]
+pub fn made_with(made_with: &MadeWith) -> Vec<String> {
+    let changed = made_with.change.as_ref().map(setup_change);
+    let took_over = made_with.took_over.iter().map(took_over);
+    changed.into_iter().chain(took_over).collect()
+}
+
+fn setup_change(change: &SetupChange) -> String {
+    let parts: Vec<String> = change.parts.iter().map(changed_part).collect();
+    format!(
+        "The setup changed since the last turn: {}. It was …{} and is …{} now.",
+        parts.join(", "),
+        change.from.id().short(),
+        change.to.id().short(),
+    )
+}
+
+/// One part of a setup, with what it was and what it is where a person can
+/// read that.
+fn changed_part(changed: &ChangedPart) -> String {
+    let part = match changed.part {
+        SetupPart::Version => "the version of the engine".to_owned(),
+        SetupPart::Provider => "the provider".to_owned(),
+        SetupPart::Model => "the model".to_owned(),
+        SetupPart::SystemPrompt => "the instructions".to_owned(),
+        SetupPart::Tools => "the tools".to_owned(),
+        SetupPart::Sampling => "the sampling settings".to_owned(),
+        SetupPart::Limits => "the limits".to_owned(),
+        SetupPart::Safety => "the safety settings".to_owned(),
+        // One this version of the app has no words for.
+        other => other.to_string(),
+    };
+    match (&changed.from, &changed.to) {
+        (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() => {
+            let line = |value: &str| shown::one_line(value, SETUP_VALUE_MAX);
+            format!("{part} (from {} to {})", line(from), line(to))
+        }
+        _ => part,
+    }
+}
+
+fn took_over(setup: &Setup) -> String {
+    format!(
+        "{} answered part of this turn. Its setup is …{}.",
+        shown::one_line(setup.provider(), SETUP_VALUE_MAX),
+        setup.id().short(),
+    )
+}
+
 /// A size in MB, to a tenth where it is less than one.
 fn megabytes(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
@@ -1458,6 +1514,29 @@ mod tests {
             records_news(&News::NotKept(Arc::from("the disk is full"))),
             "The record of a turn was not kept: the disk is full"
         );
+    }
+
+    #[test]
+    fn a_turn_that_was_asked_another_way_says_what_changed() {
+        let said = |asked_for: &[(&str, &str)]| {
+            crate::records::tests::made_with(asked_for)
+                .map_or_else(Vec::new, |other| made_with(&other))
+        };
+        assert!(said(&[("local", "model-a")]).is_empty());
+        let other = said(&[("local", "model-b")]);
+        let [changed] = &other[..] else {
+            panic!("one line: {other:?}");
+        };
+        assert!(
+            changed.starts_with(
+                "The setup changed since the last turn: the model (from model-a to model-b). It \
+                 was …"
+            ),
+            "{changed}"
+        );
+        let both = said(&[("local", "model-b"), ("backup", "model-c")]);
+        assert_eq!(both.len(), 2);
+        assert!(both[1].starts_with("backup answered part of this turn. Its setup is …"));
     }
 
     #[test]

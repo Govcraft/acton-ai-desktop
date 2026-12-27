@@ -43,7 +43,7 @@ use crate::copies::Copies;
 use crate::library::{Noted, OpenChat, TurnRecord};
 use crate::memory::{Checked, Remembering};
 use crate::mention::{Attached, Files, Unseen};
-use crate::records::{News, Recording};
+use crate::records::{Left, MadeWith, News, Recording};
 
 /// How long the session and the broker each get to answer the task that
 /// saves a turn. Neither waits for anything, so this is only ever used up
@@ -131,6 +131,8 @@ pub struct TurnFinished {
     pub counted: Option<Counted>,
     /// What it sent the model. `None` when nothing was written down.
     pub context: Option<Arc<ContextAt>>,
+    /// What there is to say of how it was asked.
+    pub made_with: Option<Arc<MadeWith>>,
 }
 
 /// Something about the records of the chat's turns that the person should
@@ -724,13 +726,12 @@ pub async fn run(
     if !messages.is_empty() {
         session.send(TookIn { messages }).await;
     }
-    let (context, written) = match recorded {
+    let left = match recorded {
         Some(recorded) => {
             let keeps_tool_work = conversation.keeps_tool_rounds();
-            let (context, written) = recorded.over(ending, keeps_tool_work).await;
-            (context, Some(written))
+            Some(recorded.over(ending, keeps_tool_work).await)
         }
-        None => (None, None),
+        None => None,
     };
     let counted = match &books {
         Some(books) => books.count().await,
@@ -760,12 +761,21 @@ pub async fn run(
         )
         .await;
     }
+    let (context, made_with, written) = match left {
+        Some(Left {
+            sent,
+            made_with,
+            written,
+        }) => (sent, made_with, Some(written)),
+        None => (None, None, None),
+    };
     session
         .send(TurnFinished {
             answer,
             outcome,
             counted,
             context,
+            made_with,
         })
         .await;
     if let Some(guided) = &guided {
