@@ -98,7 +98,7 @@ The engine counts what the provider is sent and what it writes, and refuses its 
 - The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 
-**What a chat costs.** Where your setup file gives a provider a price, the app shows dollars. The prices are yours and the arithmetic is the engine's: the app works out no price itself.
+**What a chat costs.** Where a provider has a price, the app shows dollars. You give the prices, under **price** on the settings page or in your setup file, and the arithmetic is the engine's: the app works out no price itself.
 
 ```toml
 [providers.claude.pricing]
@@ -110,7 +110,7 @@ output_per_mtok = 15.0
 - What this run has spent stands once under the models in the list, and on the line of the spend cap on the settings page: "$0.42 spent in this run, at the setup's prices." It goes on across chats, models and folders, and closing the app starts it again.
 - With a spend cap in the file, the figure is what the cap counts: "$0.42 of the $5.00 spend cap used." Each receipt then ends with where the cap stood after its turn, and says when the cap is reached. A total is put on a receipt only against a cap, where it says that it is one.
 - A model on this machine, the models of a ChatGPT plan and the model built into the app show no dollars. They have no price and miss none. When one of them has answered in a run that also spent money, the run's figure says that such a model adds nothing to it.
-- A service that the file gives no price for never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it.
+- A service without a price never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it. **Set a price** on the settings page ends it.
 - Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
 - Where the file names other providers to try when the first cannot answer (`failover`), receipts show no dollars, because the app is not told which of them answered. The run's figure counts each request at the prices of the one that did.
 - A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
@@ -138,7 +138,7 @@ The model can propose nothing else. For any other setting it is told where in th
 - A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Three kinds of setting can be changed on the page so far: a model's temperature, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
+Four kinds of setting can be changed on the page so far: a model's temperature, what a provider's tokens cost, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
 - **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
@@ -153,7 +153,14 @@ A cap can be set and changed here too, in tokens for each provider or in dollars
 - A higher cap is held by the engine until you agree to it. The line shows what the change means in the engine's own sentences and what to type, with a field, **Go ahead** and **Leave it as it is**. Nothing is changed until you have typed it. What you type goes to the engine as you typed it, and the engine decides. The app never fills the field in and never checks it. The same goes for a cap saved to the file above the one the file has.
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
+- When a cap refuses a message, **Change the cap** under it opens the settings at that cap. A cap on what one provider may spend in dollars is changed in the setup file, so it has no such button.
 - What the engine asks you to type is shown on the page and nowhere else. It is not in the chat, in a saved chat or in a log, so a model cannot read it.
+
+A **price** is two amounts, in dollars for a million tokens: one for input and one for output. Where a provider has none yet, the button says **Set a price**. Zero is a price, and the amounts are written like a cap in dollars.
+
+- The engine counts everything used since the app was started once more, at the new price, so the run's figure and the count against a spend cap change at once. A receipt keeps what its answer cost when it came.
+- Under a cap in dollars, a price that goes down would leave more room, so the engine holds it until you have typed what it asks for, as it does for a higher cap.
+- Prices for cached input that your setup file gives stay as they are.
 
 **approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use for now** and **Save to the app's file**:
 
@@ -167,7 +174,7 @@ A cap can be set and changed here too, in tokens for each provider or in dollars
 
 - A cap in tokens on a ChatGPT provider of your setup does not cover the models of your plan's list. They can't be picked from the moment you set one. If one of them answers the chat, pick another model first: until then the page does not offer the cap.
 
-A cap is not taken away here. That is done in the setup file.
+A cap or a price is not taken away here. That is done in the setup file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
 

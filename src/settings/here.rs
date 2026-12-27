@@ -16,8 +16,8 @@
 //! The same care goes for a change. The engine marks a setting as one a
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
-//! it out ([`offer`]): a provider's temperature and a cap, a first one
-//! too, where the engine itself follows a change to it, and the rule
+//! it out ([`offer`]): a provider's temperature and its price, and a cap,
+//! a first one too, where the engine itself follows a change to it, and the rule
 //! about calls that can change something, which the session holds and
 //! the engine is told as its approval setting. The window has two such
 //! rules, to ask and to refuse, and offers no other ([`taken_here`]).
@@ -148,6 +148,9 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             "temperature" if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
                 Offer::Change
             }
+            // The engine counts with the new price at once, for what was
+            // used before as well.
+            "pricing" if entry.at_once && entry.takes == Takes::Price => Offer::Change,
             _ => Offer::Nothing,
         },
         // The engine applies a cap itself, for whichever model answers,
@@ -525,6 +528,23 @@ mod tests {
         ] {
             assert_eq!(offered(&not_offered, &answers), Offer::Nothing);
         }
+        // What a provider's tokens cost, whichever model answers.
+        let price = Entry {
+            takes: Takes::Price,
+            path: ["providers", "other", "pricing"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            value: None,
+            at_once: true,
+            ..entry("providers.other.pricing", "none")
+        };
+        assert_eq!(offered(&price, &answers), Offer::Change);
+        let at_the_start = Entry {
+            at_once: false,
+            ..price
+        };
+        assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
         // A cap on what one provider may spend is not listed as a setting
         // the page knows, and is not taken for the cap on everything.
         let one_provider = Entry {

@@ -37,8 +37,8 @@ use acton_reactive::prelude::*;
 use super::held::{ForEyes, Held};
 use super::here;
 use super::state::{
-    By, Choice, Effect, Entry, Event, Keep, Kept, Next, Outcome, SettingsState, SettingsView,
-    Takes, Value,
+    By, Choice, Effect, Entry, Event, Keep, Kept, Next, Outcome, Price, SettingsState,
+    SettingsView, Takes, Value,
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
@@ -302,6 +302,11 @@ pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
         // A count the page took is one a setup file can hold.
         Value::Whole(whole) => SettingChange::set(key, i64::try_from(whole).unwrap_or(i64::MAX)),
         Value::Word(word) => SettingChange::set(key, word.to_string()),
+        // Prices for cached input that stand beside the two stay.
+        Value::Price(price) => SettingChange::set(
+            key,
+            SettingKind::price(price.input.get(), price.output.get()),
+        ),
     }];
     match keep {
         Keep::ThisRun => ChangeSettings::for_this_run(change, Caller::Person),
@@ -489,10 +494,7 @@ fn entry(setting: &SettingEntry) -> Entry {
         name: Arc::from(setting.name),
         group: Arc::from(setting.group.name()),
         about: Arc::from(setting.about),
-        value: setting
-            .value
-            .as_ref()
-            .map(|value| Arc::from(value.to_string())),
+        value: written(setting),
         shown: Arc::from(setting.shown.as_str()),
         source: Arc::from(setting.source.shown()),
         next: setting
@@ -551,6 +553,21 @@ fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
         .collect()
 }
 
+/// The value in force, as the page writes it: a price as its two amounts,
+/// and any other as a file has it.
+fn written(setting: &SettingEntry) -> Option<Arc<str>> {
+    let value = setting.value.as_ref()?;
+    if setting.kind != SettingKind::Price {
+        return Some(Arc::from(value.to_string()));
+    }
+    let amount = |name| Finite::written(&value.get(name)?.to_string());
+    let price = Price {
+        input: amount("input_per_mtok")?,
+        output: amount("output_per_mtok")?,
+    };
+    Some(Arc::from(price.to_string()))
+}
+
 /// What a change to a setting of this kind takes, as far as the page has
 /// a control for it.
 #[must_use]
@@ -565,6 +582,7 @@ pub fn takes(kind: &SettingKind) -> Takes {
         }
         SettingKind::Tokens => Takes::Tokens,
         SettingKind::Dollars => Takes::Dollars,
+        SettingKind::Price => Takes::Price,
         SettingKind::Choice(choices) => choices
             .iter()
             .map(|choice| {
@@ -642,6 +660,17 @@ mod tests {
                 2_000_000_i64
             )]
         );
+
+        // A price goes as the engine's own form of one.
+        let price = ["providers", "local", "pricing"].map(str::to_owned);
+        let costs = Value::Price(Price::written("3/15").expect("a price"));
+        assert_eq!(
+            change(&price, costs, Keep::ThisRun).changes,
+            [SettingChange::set(
+                ["providers", "local", "pricing"],
+                SettingKind::price(3.0, 15.0)
+            )]
+        );
     }
 
     #[test]
@@ -668,6 +697,7 @@ mod tests {
         assert_eq!(takes(&SettingKind::Text), Takes::Other);
         assert_eq!(takes(&SettingKind::Tokens), Takes::Tokens);
         assert_eq!(takes(&SettingKind::Dollars), Takes::Dollars);
+        assert_eq!(takes(&SettingKind::Price), Takes::Price);
         assert_eq!(
             takes(&SettingKind::Whole { least: 1, most: 9 }),
             Takes::Other

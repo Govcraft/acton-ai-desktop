@@ -40,7 +40,9 @@ pub struct Entry {
     /// The engine's sentence on what it does.
     pub about: Arc<str>,
     /// The value in force as a setup file writes it, which is how a
-    /// change is announced too. `None` when nothing sets it, and always
+    /// change is announced too. A price is written as a person types it
+    /// ([`Price`]), since the engine takes it as one setting and a file
+    /// has a key for each amount. `None` when nothing sets it, and always
     /// for a credential.
     pub value: Option<Arc<str>>,
     /// The value in force, in the engine's words for a list.
@@ -82,6 +84,9 @@ pub enum Takes {
     Tokens,
     /// An amount in dollars, above zero.
     Dollars,
+    /// What a million tokens cost: two amounts in dollars, each zero or
+    /// more, for input and for output. A change gives both.
+    Price,
     /// One of these, as far as the window takes them.
     OneOf(Arc<[Choice]>),
 }
@@ -116,6 +121,75 @@ pub enum Value {
     Whole(u64),
     /// One of the words the setting takes.
     Word(Arc<str>),
+    /// What a million tokens cost.
+    Price(Price),
+}
+
+/// What a provider's tokens cost, in dollars for a million of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Price {
+    /// Of what is sent to the model.
+    pub input: Finite,
+    /// Of what the model writes.
+    pub output: Finite,
+}
+
+/// What stands between the two amounts of a price where it is written as
+/// one text: `3/15`.
+const BETWEEN: char = '/';
+
+impl Price {
+    /// The two amounts as a person typed each, as the one text a change
+    /// is asked for with. Nothing is checked here: [`Price::written`]
+    /// reads it and says what is amiss.
+    #[must_use]
+    pub fn typed(input: &str, output: &str) -> String {
+        format!("{}{BETWEEN}{}", input.trim(), output.trim())
+    }
+
+    /// The two amounts of a price that is written as one text, each as it
+    /// stands there. The second is empty where there is only one.
+    #[must_use]
+    pub fn amounts(written: &str) -> (&str, &str) {
+        written
+            .split_once(BETWEEN)
+            .map_or((written, ""), |(input, output)| {
+                (input.trim(), output.trim())
+            })
+    }
+
+    /// A price as a person writes one: `3/15`, `$0.50/$2`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a sentence that names the amount that is not one. Half
+    /// a price is none: what the other half costs would count as nothing.
+    pub fn written(text: &str) -> Result<Self, String> {
+        let (input, output) = Self::amounts(text);
+        let amount = |written: &str, of: &str| {
+            if written.is_empty() {
+                return Err(format!(
+                    "A price has two amounts, and the one for {of} is missing."
+                ));
+            }
+            dollar_rate(written).ok_or_else(|| {
+                format!(
+                    "\"{written}\" is not what a million tokens of {of} cost: an amount in \
+                     dollars, zero or more, such as 3 or 0.25."
+                )
+            })
+        };
+        Ok(Self {
+            input: amount(input, "input")?,
+            output: amount(output, "output")?,
+        })
+    }
+}
+
+impl std::fmt::Display for Price {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{BETWEEN}{}", self.input, self.output)
+    }
 }
 
 /// A change the person asked for on the page, and what became of it.
@@ -201,17 +275,32 @@ pub fn whole_tokens(written: &str) -> Option<u64> {
     (tokens > 0 && i64::try_from(tokens).is_ok()).then_some(tokens)
 }
 
+/// The least of a dollar the engine counts.
+const MICRO: f64 = 0.000_001;
+
 /// An amount in dollars as a person writes one: `5`, `$5.00`, `1,250.50`.
 /// `None` for anything else, for nothing, and for less than a millionth
 /// of a dollar, which is the least the engine counts.
-///
-/// A comma sets thousands apart and is taken only where it does. `5,00`
-/// is five for one person and five hundred for another, and a cap is not
-/// the place to guess.
 #[must_use]
 pub fn dollar_amount(written: &str) -> Option<Finite> {
-    /// The least the engine counts.
-    const MICRO: f64 = 0.000_001;
+    dollars(written).filter(|amount| amount.get() >= MICRO)
+}
+
+/// What a million tokens cost, as a person writes it. Zero is a price: of
+/// a service that charges for one half only. Less than the engine counts
+/// would be taken for zero, so it is not taken.
+fn dollar_rate(written: &str) -> Option<Finite> {
+    let names_an_amount = written.chars().any(|sign| sign.is_ascii_digit());
+    dollars(written).filter(|rate| names_an_amount && (rate.get() >= MICRO || rate.get() == 0.0))
+}
+
+/// Dollars as a person writes them. What has no digit in it at all, such
+/// as nothing, reads as zero.
+///
+/// A comma sets thousands apart and is taken only where it does. `5,00`
+/// is five for one person and five hundred for another, and neither a cap
+/// nor a price is the place to guess.
+fn dollars(written: &str) -> Option<Finite> {
     let digits = |part: &str| part.chars().all(|sign| sign.is_ascii_digit());
 
     let written = written.trim();
@@ -229,9 +318,7 @@ pub fn dollar_amount(written: &str) -> Option<Finite> {
     if !fits {
         return None;
     }
-    // Nothing written reads as zero here, which is not above zero.
     Finite::written(&format!("0{}.{part}0", whole.replace(',', "")))
-        .filter(|amount| amount.get() >= MICRO)
 }
 
 /// What the next start of the engine will have for a setting.
@@ -726,6 +813,9 @@ impl SettingsState {
                         written.trim()
                     )
                 }),
+            Takes::Price => {
+                Price::written(written).map(|price| (Arc::clone(&entry.path), Value::Price(price)))
+            }
             Takes::Number { least, most } => {
                 let number = Finite::written(written).ok_or_else(|| {
                     format!(
@@ -1285,6 +1375,86 @@ mod tests {
             ),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn a_price_is_two_amounts_and_the_one_that_is_not_is_named() {
+        let price = |written: &str| Price::written(written).map(|price| price.to_string());
+        for (written, is) in [
+            ("3/15", "3/15"),
+            (" $0.50 / $2 ", "0.5/2"),
+            ("1,250/0", "1250/0"),
+            ("0/0.0", "0/0"),
+        ] {
+            assert_eq!(price(written).as_deref(), Ok(is), "{written}");
+        }
+
+        for (written, of) in [
+            ("", "input"),
+            ("/", "input"),
+            ("/15", "input"),
+            ("3", "output"),
+            ("3/", "output"),
+            ("x/15", "input"),
+            ("$/15", "input"),
+            ("./15", "input"),
+            ("3/-15", "output"),
+            ("3/15/2", "output"),
+            ("3/1,5", "output"),
+            // The engine would count it as nothing.
+            ("0.0000001/15", "input"),
+        ] {
+            let why = price(written).expect_err(written);
+            assert!(why.contains(of), "{written}: {why}");
+        }
+
+        // Two fields come to the same one text, and it is read back into
+        // the two.
+        assert_eq!(Price::typed(" 3 ", "15"), "3/15");
+        assert_eq!(Price::amounts("3/15"), ("3", "15"));
+        assert_eq!(Price::amounts(""), ("", ""));
+        // A slash typed in a field is no third amount.
+        assert!(price(&Price::typed("3/4", "15")).is_err());
+    }
+
+    #[test]
+    fn a_price_goes_to_the_keeper_as_two_amounts() {
+        const PRICE: &str = "providers.local.pricing";
+        let mut state = SettingsState::default();
+        state.apply(Event::Listed {
+            revision: 0,
+            file: Some(PathBuf::from("/home/dana/own.toml")),
+            entries: vec![Entry {
+                path: ["providers", "local", "pricing"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                takes: Takes::Price,
+                at_once: true,
+                ..entry(PRICE, "1/2")
+            }],
+        });
+
+        assert!(state.apply(wanted(PRICE, "3/", Keep::ThisRun)).is_empty());
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(
+                "A price has two amounts, and the one for output is missing."
+            )))
+        );
+
+        let sent = state.apply(wanted(PRICE, "3/15", Keep::Saved));
+        let [
+            Effect::Change {
+                value: Value::Price(price),
+                keep: Keep::Saved,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(price.to_string(), "3/15");
     }
 
     const CAP: &str = "budget.provider_tokens.local";

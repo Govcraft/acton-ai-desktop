@@ -16,7 +16,7 @@ use acton_ai::config::{
     SettingsOutcome, WithdrawChange,
 };
 use acton_ai::llm::ReasoningEffort;
-use acton_ai::session::note::{Dollars, TokenCap};
+use acton_ai::session::note::{Cost, Dollars, TokenCap};
 use acton_ai::types::SettingsTicket;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Feed as ChatFeed;
@@ -354,6 +354,9 @@ impl Page {
 }
 
 const CAP: &str = "budget.provider_tokens.local";
+
+/// The key of what `local` costs.
+const PRICE: &str = "providers.local.pricing";
 
 /// The key of the setup's spend cap.
 const SPEND: &str = "budget.total_usd";
@@ -922,6 +925,114 @@ async fn a_spend_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outco
     })
     .await?;
     assert_eq!(rig.local.requests().len(), 1);
+    // The chat names the setting that refused it, for the window to offer.
+    assert_eq!(page.said.latest().reached.as_deref(), Some(SPEND));
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_price_counts_for_what_was_used_before_and_for_the_next_answer() -> Outcome {
+    let rig = Rig {
+        budget: String::new(),
+        ..Rig::spending("5.0").await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+
+    let view = page.settings.latest();
+    let price = setting(&view, PRICE).ok_or("no price is listed")?;
+    assert_eq!(price.value, None);
+    assert_eq!(
+        offer(price, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
+    assert_eq!(page.ask("first").await?.spend, None);
+
+    // Without a cap in dollars a price holds nothing back, so it is set
+    // without a word.
+    page.change(PRICE, "3/15", Keep::ThisRun);
+    let view = page.answered().await?;
+    assert_eq!(
+        view.asked.map(|asked| asked.standing),
+        Some(Standing::Made { note: None })
+    );
+    let view = said(&mut page.said, "the count at the price", |view| {
+        view.spend.is_some()
+    })
+    .await?;
+    assert_eq!(view.spend, Some(Dollars::exact(COSTS, None)));
+    // The list says what the page shows and what its fields start with.
+    let view = shown(&mut page.settings, "the price", |view| {
+        setting(view, PRICE).is_some_and(|entry| entry.value.is_some())
+    })
+    .await?;
+    let price = setting(&view, PRICE).ok_or("no price is listed")?;
+    assert_eq!(price.value.as_deref(), Some("3/15"));
+
+    let view = page.ask("second").await?;
+    assert_eq!(view.spend, Some(Dollars::exact(2 * COSTS, None)));
+    let receipt = view.settled[3].receipt.as_ref().ok_or("no receipt")?;
+    assert_eq!(receipt.bill.cost, Cost::Micros(COSTS));
+    assert_eq!(rig.written()?, before);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_price_that_goes_down_under_a_cap_waits_for_the_word_the_person_types() -> Outcome {
+    let rig = Rig::spending("5.0").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    page.ask("first").await?;
+    assert_eq!(page.may_spend(5_000_000).await?.spent, COSTS);
+
+    let held = page.held_for(PRICE, "$0.30/$1.50", Keep::Saved).await?;
+    assert!(!held.word.shown().is_empty());
+    assert!(!held.means.shown().is_empty());
+    assert_eq!(
+        page.said.latest().spend.map(|spend| spend.spent),
+        Some(COSTS)
+    );
+
+    let typed = held.word.shown().to_string();
+    page.type_word(&typed);
+    assert!(matches!(
+        page.after_the_word().await?,
+        Standing::Made { .. }
+    ));
+    // A tenth of the price is a tenth of what was spent.
+    said(&mut page.said, "the count at the price", |view| {
+        view.spend.is_some_and(|spend| spend.spent == COSTS / 10)
+    })
+    .await?;
+    let written = rig.written()?;
+    assert!(written.contains("input_per_mtok = 0.3"), "{written}");
+    assert!(written.contains("output_per_mtok = 1.5"), "{written}");
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_with_no_price_is_named_until_it_has_one() -> Outcome {
+    // Nothing is ever asked of it: the name leads nowhere.
+    let rig = Rig {
+        budget: "\n[providers.far]\ntype = \"openai\"\nmodel = \"model-c\"\n\
+                 base_url = \"https://models.example.invalid/v1\"\n\
+                 context_window_tokens = 32000\n"
+            .to_owned(),
+        ..Rig::start().await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    assert_eq!(&*page.said.latest().unpriced, ["far"]);
+
+    page.change("providers.far.pricing", "3/15", Keep::ThisRun);
+    said(&mut page.said, "that no price is missing", |view| {
+        view.unpriced.is_empty()
+    })
+    .await?;
 
     page.engine.shutdown().await?;
     Ok(())

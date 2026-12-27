@@ -29,7 +29,7 @@ use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
-use crate::caps::{Books, Counted};
+use crate::caps::{Books, Counted, Prices};
 use crate::chat::context::Recording;
 use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
@@ -948,6 +948,15 @@ impl Engine {
         };
         let shell = Shell::start(&mut runtime, options).await;
         let answering = ai.default_provider_name();
+        let listed = ai.providers();
+        let prices = Prices::of(
+            &ai,
+            models::paid(
+                &models::as_running(offers.clone(), &listed),
+                &providers.keys().cloned().collect(),
+            ),
+        );
+        let unpriced = prices.missing();
         let start = session::Start {
             answers: Answers {
                 provider: Arc::from(answering),
@@ -957,7 +966,7 @@ impl Engine {
             providers: Arc::new(providers),
             carried,
             saving,
-            places: Arc::new(models::places(offers, &ai.providers())),
+            places: Arc::new(models::places(offers, &listed)),
             each_time: if safeguards.shell_each_time {
                 Arc::from([Arc::from(trust::SHELL)])
             } else {
@@ -968,6 +977,7 @@ impl Engine {
             keys: Some(session::Keys::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
+            prices: Some(prices),
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
@@ -991,6 +1001,8 @@ impl Engine {
             answers: start.answers.clone(),
             caps,
             spend,
+            unpriced,
+            reached: None,
             changes: start.changes,
             context,
         });
@@ -1254,13 +1266,6 @@ impl Engine {
         self.ai.default_date_in_prompt()
     }
 
-    /// Whether the setup gives `provider` a price, so that the engine can
-    /// say what its answers cost.
-    #[must_use]
-    pub fn is_priced(&self, provider: &str) -> bool {
-        self.ai.is_priced(provider)
-    }
-
     /// Whether a spend cap is in force for every request this engine sends.
     #[must_use]
     pub fn enforces_spend_cap(&self) -> bool {
@@ -1371,8 +1376,6 @@ pub async fn open_scripted(
         signs_in: false,
         file: None,
         unread: None,
-        // The app's own model costs nothing.
-        unpriced: Vec::new(),
     };
     Ok(Opened {
         engine,
@@ -1605,7 +1608,6 @@ pub async fn open_counting(
     let offers = models::as_running(offers, &engine.listed());
     let providers: BTreeSet<String> = engine.providers().map(str::to_owned).collect();
     let running = Running {
-        unpriced: models::unpriced(&offers, &providers, |name| engine.is_priced(name)),
         offers,
         providers,
         capped_in,

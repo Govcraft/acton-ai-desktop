@@ -31,5 +31,5 @@ pub use here::{
 };
 pub use state::{
     ASK_AGAIN, Asked, By, Change, Choice, Entry, GIVEN_BACK, Group, Keep, Kept, Listing, NOT_KNOWN,
-    Next, SettingsState, SettingsView, Standing, Takes, Was, grouped,
+    Next, Price, SettingsState, SettingsView, Standing, Takes, Was, grouped,
 };

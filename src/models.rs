@@ -291,10 +291,6 @@ pub struct Running {
     pub file: Option<PathBuf>,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
-    /// The providers the engine sends to another machine or a service
-    /// and that the setup gives no price for, by name. What their
-    /// answers cost is not known.
-    pub unpriced: Vec<String>,
 }
 
 /// The kind of cap that keeps the plan's listed models out.
@@ -590,23 +586,16 @@ pub fn sent(offer: &Offer) -> Sent {
     }
 }
 
-/// The providers among `running` whose answers cost money that the
-/// setup gives no price for, by name: the ones the engine has, that send
-/// to another machine or a service by name, and that `priced` says have
-/// no price. A model on this machine, in the app or on a plan is not one
-/// of them.
+/// The providers among `running` whose answers cost money, by name: the
+/// ones the engine has that send to another machine or a service by name.
+/// A model on this machine, in the app or on a plan is not one of them.
 #[must_use]
-pub fn unpriced(
-    running: &[Offer],
-    has: &BTreeSet<String>,
-    priced: impl Fn(&str) -> bool,
-) -> Vec<String> {
+pub fn paid(running: &[Offer], has: &BTreeSet<String>) -> Vec<String> {
     let names: BTreeSet<&str> = running
         .iter()
         .filter(|offer| has.contains(&offer.provider))
         .filter(|offer| matches!(sent(offer), Sent::Host(_)))
         .map(|offer| offer.provider.as_str())
-        .filter(|name| !priced(name))
         .collect();
     names.into_iter().map(str::to_owned).collect()
 }
@@ -754,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_without_a_price_is_one_that_costs_money_and_has_none() {
+    fn an_answer_costs_money_from_a_service_or_another_machine_by_name() {
         let named = |provider: &str, place: Place| Offer {
             provider: provider.to_owned(),
             ..offered(provider, place)
@@ -762,10 +751,9 @@ mod tests {
         let far = || Place::Away("api.example.com".to_owned());
         let offers = [
             named("zeta", far()),
-            named("priced", far()),
             named("local", Place::Here),
             named("built-in", Place::BuiltIn),
-            // Its requests go on the plan, which has no prices to miss.
+            // Its requests go on the plan, which is not paid for by the token.
             Offer {
                 signed: true,
                 ..named("plan", far())
@@ -783,12 +771,7 @@ mod tests {
             .collect();
 
         // By name, in order.
-        assert_eq!(
-            unpriced(&offers, &has, |name| name == "priced"),
-            ["alpha", "zeta"]
-        );
-        // With a price for each, nothing is missing.
-        assert!(unpriced(&offers, &has, |_| true).is_empty());
+        assert_eq!(paid(&offers, &has), ["alpha", "zeta"]);
     }
 
     fn leaves(model: &str, place: &Place) -> Option<Leaves> {

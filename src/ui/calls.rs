@@ -79,6 +79,9 @@ pub struct Tooling {
     pub reasons: Rc<Reasons>,
     /// Whether there is anything to show of what the last turn sent.
     pub sent: bool,
+    /// Whether the last turn was refused for a cap that the settings page
+    /// can change.
+    pub cap: bool,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
 }

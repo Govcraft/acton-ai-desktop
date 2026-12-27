@@ -181,9 +181,9 @@ async fn each_answer_says_what_it_cost_and_the_runs_figure_goes_on_across_chats(
     assert_eq!(at_the_start(&mut chat), None);
     // Every model that costs money has its price.
     assert!(
-        chat.running.unpriced.is_empty(),
+        chat.bridge.feed.latest().unpriced.is_empty(),
         "{:?}",
-        chat.running.unpriced
+        chat.bridge.feed.latest().unpriced
     );
 
     // The receipt has the answer's own cost. With no cap to hold it
@@ -275,9 +275,9 @@ async fn a_model_here_without_a_price_shows_no_dollars_and_keeps_the_runs_figure
     let mut chat = first(&source, &keeper).await?;
     // A model on this machine has no price and misses none.
     assert!(
-        chat.running.unpriced.is_empty(),
+        chat.bridge.feed.latest().unpriced.is_empty(),
         "{:?}",
-        chat.running.unpriced
+        chat.bridge.feed.latest().unpriced
     );
     let view = ask(&mut chat.bridge, 1).await;
     assert_eq!(billed(&view)?, Bill::of(Cost::Micros(EACH), None));

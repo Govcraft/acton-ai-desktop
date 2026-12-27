@@ -346,6 +346,8 @@ mod tests {
         ChatView {
             caps: Arc::default(),
             spend: None,
+            unpriced: Arc::default(),
+            reached: None,
             changes: None,
             context: None,
             settled: rows

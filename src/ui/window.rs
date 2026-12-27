@@ -52,7 +52,8 @@ use crate::memory::desk::FactsBridge;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
-    SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
+    Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
+    offer,
 };
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Tools;
@@ -224,6 +225,11 @@ pub struct ChatWindow {
     caps: TokenCaps,
     /// What was spent so far, as the session last published it.
     spend: Option<Dollars>,
+    /// The providers whose answers cost money and that have no price, as
+    /// the session last published it.
+    unpriced: Arc<[String]>,
+    /// The setting that holds the cap the last turn was refused for.
+    reached: Option<Arc<str>>,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
@@ -360,8 +366,8 @@ struct Opening {
 struct Editing {
     /// The setting, by the key the page shows it under.
     key: Arc<str>,
-    input: Entity<InputState>,
-    _events: Subscription,
+    fields: settings::Fields,
+    _events: Vec<Subscription>,
 }
 
 /// The field for the word of a change the engine holds. It starts empty
@@ -563,6 +569,8 @@ impl ChatWindow {
             answers: view.answers,
             caps: view.caps,
             spend: view.spend,
+            unpriced: view.unpriced,
+            reached: view.reached,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
@@ -1003,6 +1011,28 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// The setting that holds the cap the last turn was refused for,
+    /// where the settings page can change it.
+    fn cap_to_change(&self) -> Option<Arc<str>> {
+        let key = self.reached.as_ref()?;
+        let entry = self
+            .settings
+            .entries
+            .iter()
+            .find(|entry| entry.key == *key)?;
+        (offer(entry, &self.answers, &self.tools) == SettingOffer::Change).then(|| Arc::clone(key))
+    }
+
+    /// Opens the settings at the cap the last turn was refused for, with
+    /// its field open. The person decides what it becomes.
+    pub(super) fn show_the_cap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.cap_to_change() else {
+            return;
+        };
+        self.turn_to(Front::Settings, window, cx);
+        self.edit_setting(&key, window, cx);
+    }
+
     /// Opens a field for a new value of the setting under `key`, holding
     /// the value it has. Enter in the field uses the value in this chat,
     /// which is the way that writes nothing.
@@ -1024,30 +1054,67 @@ impl ChatWindow {
             return;
         }
         self.choosing = None;
-        let has = entry.value.as_deref().unwrap_or_default().to_owned();
-        let takes = settings::takes_line(&entry.takes);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(SharedString::from(has))
-                .placeholder(SharedString::from(takes))
-        });
-        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.change_setting(Keep::ThisRun, cx);
+        let has = entry.value.as_deref().unwrap_or_default();
+        let (first, second) = match entry.takes {
+            SettingTakes::Price => {
+                let (input, output) = Price::amounts(has);
+                (input.to_owned(), Some(output.to_owned()))
             }
-        });
+            _ => (has.to_owned(), None),
+        };
+        let takes = SharedString::from(settings::takes_line(&entry.takes));
+        let mut events = Vec::new();
+        let mut field = |has: String| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(SharedString::from(has))
+                    .placeholder(takes.clone())
+            });
+            events.push(cx.subscribe_in(
+                &input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.enter_setting(input, window, cx);
+                    }
+                },
+            ));
+            input
+        };
+        let fields = settings::Fields {
+            first: field(first),
+            second: second.map(field),
+        };
         // The value it has is selected, so typing takes its place.
-        input.update(cx, |input, cx| {
+        fields.first.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
         self.editing = Some(Editing {
             key: Arc::clone(key),
-            input,
+            fields,
             _events: events,
         });
         self.reveal.show(key);
         cx.notify();
+    }
+
+    /// Enter in a field of the setting that is open: on to the second
+    /// amount while that is still to be typed, and else the change.
+    fn enter_setting(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to_type = self
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.fields.still_to_type(input, cx));
+        match to_type {
+            Some(second) => second.update(cx, |input, cx| input.focus(window, cx)),
+            None => self.change_setting(Keep::ThisRun, cx),
+        }
     }
 
     /// Asks the engine for the change that was typed. The field stays
@@ -1057,10 +1124,10 @@ impl ChatWindow {
         let Some(editing) = &self.editing else {
             return;
         };
-        let written = editing.input.read(cx).value();
+        let written = editing.fields.written(cx);
         self.changes.send(SettingsIntent::Change {
             key: Arc::clone(&editing.key),
-            written: Arc::from(written.as_ref()),
+            written: Arc::from(written),
             keep,
         });
         cx.notify();
@@ -1128,7 +1195,8 @@ impl ChatWindow {
             if self.wording.take().is_some() && self.front == Front::Settings {
                 match &self.editing {
                     Some(editing) => editing
-                        .input
+                        .fields
+                        .first
                         .update(cx, |input, cx| input.focus(window, cx)),
                     None => window.focus(&self.settings_focus, cx),
                 }
@@ -1455,6 +1523,8 @@ impl ChatWindow {
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
+        self.unpriced = Arc::clone(&view.unpriced);
+        self.reached.clone_from(&view.reached);
         self.context.clone_from(&view.context);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
@@ -2067,12 +2137,13 @@ impl ChatWindow {
             editing: self
                 .editing
                 .as_ref()
-                .map(|editing| (&*editing.key, &editing.input)),
+                .map(|editing| (&*editing.key, &editing.fields)),
             choosing: self.choosing.as_deref(),
             wording: self.wording.as_ref().map(|wording| &wording.input),
             reveal: &self.reveal,
             caps: &self.caps,
             spend: self.spend,
+            unpriced: &self.unpriced,
             running: &self.running,
         };
         settings::pane(&shown, palette, cx)
@@ -2215,6 +2286,7 @@ impl ChatWindow {
             servers: self.tools.servers().into(),
             reasons: Rc::new(self.written(cx)),
             sent: self.context.is_some(),
+            cap: self.cap_to_change().is_some(),
             window: cx.weak_entity(),
         };
         body.child(

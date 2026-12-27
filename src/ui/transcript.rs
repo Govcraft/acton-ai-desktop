@@ -125,12 +125,27 @@ const fn retry_label(retry: Retry, after_command: bool) -> &'static str {
     }
 }
 
+/// The button under a turn that a cap refused.
+const CHANGE_THE_CAP: &str = "Change the cap";
+
 /// The buttons under the last turn: one puts its question to the model
-/// again, the other opens what the model was sent for it.
+/// again, one opens the cap that refused it, and one opens what the model
+/// was sent for it.
 fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
     let label = retry_label(retry, turn.command().is_some());
     let turn = turn.number;
     let window = tooling.window.clone();
+    let cap = tooling.cap.then(|| {
+        let window = tooling.window.clone();
+        Button::new(SharedString::from(format!("cap-{turn}")))
+            .label(CHANGE_THE_CAP)
+            .outline()
+            .xsmall()
+            .on_click(move |_, app, cx| {
+                // Fails only when the window has closed.
+                let _ = window.update(cx, |window, cx| window.show_the_cap(app, cx));
+            })
+    });
     let sent = tooling.sent.then(|| {
         let window = tooling.window.clone();
         Button::new(SharedString::from(format!("sent-{turn}")))
@@ -156,6 +171,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
                     let _ = window.update(cx, |window, cx| window.retry(app, cx));
                 }),
         )
+        .children(cap)
         .children(sent)
 }
 

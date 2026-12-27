@@ -25,6 +25,7 @@ use acton_ai::conversation::Conversation;
 use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+use acton_ai::prelude::LimitsChanged;
 use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
 use acton_ai::shell::{CommandEnded, CommandPrinted, Ending, OutputShown, RunCommand, StopCommand};
 use acton_ai::types::{CommandId, ProposalId};
@@ -41,7 +42,7 @@ use super::tools::{Answer, ApprovalId};
 use super::turn::{self, Asked, Ended, Ends, LookedAt, TurnFinished, TurnToken};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
-use crate::caps::{Books, Counted, TokenCaps};
+use crate::caps::{Books, Counted, Prices, TokenCaps};
 use crate::memory::{InQuestion, Remembering};
 use crate::own_command::Line;
 use crate::trust::{self, Changes};
@@ -174,8 +175,8 @@ pub fn recapped(changes: &[(String, Option<String>)]) -> bool {
     changes.iter().any(|(key, _)| key.starts_with("budget."))
 }
 
-/// Starts a task of the session's own that asks the engine where the
-/// caps stand and tells the session. The engine's accountant hears of
+/// Starts a task of the session's own that asks the engine where its
+/// count stands and tells the session. The engine's accountant hears of
 /// the change before the question reaches it: the task asks the broker
 /// first, which has handed the change on by the time it answers.
 fn count_again(actor: &ManagedActor<Started, Session>) {
@@ -223,6 +224,9 @@ pub struct Start {
     pub caps: TokenCaps,
     /// What was spent as the engine starts, where the engine can say.
     pub spend: Option<Dollars>,
+    /// The engine's prices, asked which are missing. `None` for an engine
+    /// whose answers all come free.
+    pub prices: Option<Prices>,
     /// The engine's configuration keeper. The session asks it what it
     /// holds when it starts, so that a session its supervisor starts
     /// again goes on by a rule that was changed while the engine ran.
@@ -337,7 +341,7 @@ fn not_run(session: &ActorHandle, id: EntryId, at: Instant) {
 #[acton_message]
 struct Tick;
 
-/// Where the count stands, read again after a cap was changed.
+/// Where the count stands, read again after a cap or a price was changed.
 #[acton_message]
 struct Recounted {
     counted: Counted,
@@ -366,6 +370,8 @@ pub struct Session {
     places: Arc<BTreeMap<String, Sent>>,
     /// The engine's books, for the task of each turn.
     books: Option<Books>,
+    /// The engine's prices, asked again when one of them changed.
+    prices: Option<Prices>,
     /// What writes down the requests of each turn.
     recording: Option<Recording>,
     /// The engine's keys and tokens, for the tasks that save or tell.
@@ -409,6 +415,7 @@ impl Default for Session {
             saving: None,
             places: Arc::default(),
             books: None,
+            prices: None,
             recording: None,
             keys: None,
             keeper: None,
@@ -475,6 +482,10 @@ pub fn configure(
     };
     // What the last turn sent is known to nobody else.
     let context = feed.borrow().context.clone();
+    let reached = feed.borrow().reached.clone();
+    // The engine has its prices at hand, so they are asked for here and not
+    // carried over.
+    let unpriced = start.prices.as_ref().map(Prices::missing);
     session.model.state = rows
         .queueing(queue)
         .having_sent(context)
@@ -482,9 +493,12 @@ pub fn configure(
         .asking_each_time(Arc::clone(&start.each_time))
         .counting(caps)
         .spending(spend)
+        .missing_prices(unpriced.unwrap_or_default())
+        .refused_for(reached)
         .ruled(changes)
         .listing(start.changes == Some(Changes::AsListed));
     session.model.books.clone_from(&start.books);
+    session.model.prices.clone_from(&start.prices);
     session.model.recording.clone_from(&start.recording);
     session.model.keys.clone_from(&start.keys);
     session.model.conversation = Some(conversation.clone());
@@ -592,7 +606,18 @@ pub fn configure(
                 .unwrap_or_default();
             Reply::pending(deliver(handed))
         })
-        // Where the caps stand since one of them was changed.
+        // The engine has other prices. It counts what the run spent with
+        // them, for what was used before as well.
+        .mutate_on_sync::<LimitsChanged>(|actor, ctx| {
+            if ctx.message().prices.is_empty() {
+                return;
+            }
+            if let Some(unpriced) = actor.model.prices.as_ref().map(Prices::missing) {
+                note(actor, Event::Priced { unpriced });
+            }
+            count_again(actor);
+        })
+        // Where the count stands since a cap or a price was changed.
         .mutate_on_sync::<Recounted>(|actor, ctx| {
             let Counted { caps, spend } = ctx.message().counted.clone();
             note(actor, Event::Counted { caps, spend });
@@ -797,6 +822,7 @@ pub fn configure(
             handle.subscribe::<TurnLifecycle>().await;
             handle.subscribe::<LLMStreamToolResult>().await;
             handle.subscribe::<ConfigChanged>().await;
+            handle.subscribe::<LimitsChanged>().await;
             if let Some(asked) = asked {
                 asked.send(ListSettings).await;
             }

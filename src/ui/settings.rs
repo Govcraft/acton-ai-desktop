@@ -22,7 +22,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
 use super::facts::FactsPanel;
 use super::format;
@@ -37,7 +37,7 @@ use crate::memory::MemoryView;
 use crate::models::Running;
 use crate::settings::{
     APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
-    PICK_ANOTHER_FIRST, Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
+    PICK_ANOTHER_FIRST, Picked, Price, SettingsView, Standing, Takes, Was, grouped, here, offer,
     waits_for_another_model,
 };
 use crate::setup::{Candidate, Origin};
@@ -73,7 +73,7 @@ pub(super) struct Shown<'a> {
     pub(super) own_instructions: Option<&'a str>,
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
-    pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
+    pub(super) editing: Option<(&'a str, &'a Fields)>,
     /// The setting whose choices are open, by its key, where a setting
     /// takes one of a few words.
     pub(super) choosing: Option<&'a str>,
@@ -85,6 +85,8 @@ pub(super) struct Shown<'a> {
     pub(super) caps: &'a TokenCaps,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
+    /// The providers whose answers cost money and that have no price.
+    pub(super) unpriced: &'a [String],
     /// What the engine was started with.
     pub(super) running: &'a Running,
 }
@@ -192,6 +194,47 @@ pub fn called(entry: &Entry) -> String {
     )
 }
 
+/// What the new value of a setting is typed in: one field, or two for a
+/// price, whose amounts for input and output are changed together.
+pub(super) struct Fields {
+    /// The value, or the first of the two amounts.
+    pub(super) first: Entity<InputState>,
+    /// The second amount.
+    pub(super) second: Option<Entity<InputState>>,
+}
+
+impl Fields {
+    /// What the person typed, as the settings take it.
+    pub(super) fn written(&self, cx: &App) -> String {
+        let first = self.first.read(cx).value();
+        self.second.as_ref().map_or_else(
+            || first.to_string(),
+            |second| Price::typed(&first, &second.read(cx).value()),
+        )
+    }
+
+    /// The second amount's field, where Enter in the first leads to it:
+    /// while it is empty.
+    pub(super) fn still_to_type(
+        &self,
+        entered: &Entity<InputState>,
+        cx: &App,
+    ) -> Option<Entity<InputState>> {
+        self.second
+            .as_ref()
+            .filter(|second| *entered == self.first && second.read(cx).value().trim().is_empty())
+            .cloned()
+    }
+
+    /// The fields in order, each with what stands before it.
+    fn named(&self) -> Vec<(Option<&'static str>, &Entity<InputState>)> {
+        self.second.as_ref().map_or_else(
+            || vec![(None, &self.first)],
+            |second| vec![(Some("input"), &self.first), (Some("output"), second)],
+        )
+    }
+}
+
 /// What a field for a setting's new value says while it is empty.
 #[must_use]
 pub fn takes_line(takes: &Takes) -> String {
@@ -199,6 +242,7 @@ pub fn takes_line(takes: &Takes) -> String {
         Takes::Number { least, most } => format!("{least} to {most}"),
         Takes::Tokens => "tokens, above zero".to_owned(),
         Takes::Dollars => "dollars, above zero".to_owned(),
+        Takes::Price => "dollars".to_owned(),
         // One of a few words is picked, not typed.
         Takes::OneOf(_) | Takes::Other => String::new(),
     }
@@ -357,6 +401,7 @@ pub fn spent_lines(entry: &Entry, spend: Option<Dollars>, unpriced: &[String]) -
 pub const fn change_label(entry: &Entry) -> &'static str {
     match entry.takes {
         Takes::Tokens | Takes::Dollars if entry.value.is_none() => "Set a cap",
+        Takes::Price if entry.value.is_none() => "Set a price",
         _ => "Change",
     }
 }
@@ -426,8 +471,8 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
 }
 
 /// What can be changed on the page, said at its top.
-pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: a \
-    model's temperature, a cap in tokens or in dollars, and whether you are asked \
+pub const CAN_BE_CHANGED: &str = "Four kinds of setting can be changed here so far: a \
+    model's temperature, what its tokens cost, a cap in tokens or in dollars, and whether you are asked \
     before a change or every change is refused. The model and the effort are picked under the \
     message box. The other settings are shown and cannot be changed here yet.";
 
@@ -439,13 +484,20 @@ pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the eng
 /// the setup names no file for the count.
 pub const FIRST_CAP_NOTE: &str = "Your earlier chats since the app was started count too.";
 
+/// What the fields for a price say about the amounts and about how a
+/// change to them counts.
+pub const PRICE_NOTE: &str = "In dollars for a million tokens. What was used since the app was \
+    started is counted again at the new price. Under a cap in dollars, the engine asks you to \
+    type something first for a price that goes down.";
+
 /// What the field for a setting says about how a change to it counts,
-/// where that is a cap. `lasts` says that the count is kept in a file.
+/// where that is a cap or a price. `lasts` says that the count is kept in a file.
 #[must_use]
-pub fn cap_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
+pub fn value_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
     match entry.takes {
         Takes::Tokens | Takes::Dollars if entry.value.is_some() => Some(CAP_NOTE),
         Takes::Tokens | Takes::Dollars => (!lasts).then_some(FIRST_CAP_NOTE),
+        Takes::Price => Some(PRICE_NOTE),
         Takes::Number { .. } | Takes::OneOf(_) | Takes::Other => None,
     }
 }
@@ -504,7 +556,7 @@ pub(super) fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>)
 /// The field and the buttons for a setting's new value.
 fn editor(
     entry: &Entry,
-    input: &Entity<InputState>,
+    fields: &Fields,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -521,15 +573,25 @@ fn editor(
         .gap(space::S2)
         .child(
             h_flex()
+                .flex_wrap()
                 .gap(space::S3)
                 .items_center()
-                .child(
-                    div().w(px(120.0)).flex_none().child(
-                        Input::new(input)
-                            .xsmall()
-                            .aria_label(format!("A new value for {name}")),
-                    ),
-                )
+                .children(fields.named().into_iter().map(|(which, input)| {
+                    let says = which.map_or_else(
+                        || format!("A new value for {name}"),
+                        |which| format!("A new value for {name}, {which}"),
+                    );
+                    h_flex()
+                        .gap(space::S2)
+                        .items_center()
+                        .children(which.map(|which| note(which, palette)))
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_none()
+                                .child(Input::new(input).xsmall().aria_label(says)),
+                        )
+                }))
                 .child(
                     Button::new(SharedString::from(format!("setting-use-{key}")))
                         .label(FOR_NOW)
@@ -564,7 +626,7 @@ fn editor(
                 ),
         )
         .child(note(keeps_note(saves), palette))
-        .children(cap_note(entry, shown.running.ledger.is_some()).map(|says| note(says, palette)))
+        .children(value_note(entry, shown.running.ledger.is_some()).map(|says| note(says, palette)))
 }
 
 /// The choices of a setting that takes one of a few words, each with the
@@ -752,7 +814,7 @@ fn offered(
                 _ => shown
                     .editing
                     .filter(|(editing, _)| *editing == &**key)
-                    .map(|(_, input)| editor(entry, input, shown, palette, cx)),
+                    .map(|(_, fields)| editor(entry, fields, shown, palette, cx)),
             };
             let control = open.unwrap_or_else(|| {
                 let entry_key = Arc::clone(key);
@@ -846,7 +908,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
             }
         }))
         .children(
-            spent_lines(entry, shown.spend, &shown.running.unpriced)
+            spent_lines(entry, shown.spend, shown.unpriced)
                 .into_iter()
                 .map(|line| {
                     div()
@@ -1238,6 +1300,8 @@ mod tests {
         );
         assert_eq!(takes_line(&Takes::Tokens), "tokens, above zero");
         assert_eq!(takes_line(&Takes::Dollars), "dollars, above zero");
+        // Zero is a price, so nothing is said of what it has to be above.
+        assert_eq!(takes_line(&Takes::Price), "dollars");
         assert_eq!(takes_line(&Takes::Other), "");
     }
 
@@ -1270,12 +1334,27 @@ mod tests {
                 value: Some(Arc::from("5")),
                 ..first.clone()
             };
-            assert_eq!(cap_note(&there, false), Some(CAP_NOTE));
-            assert_eq!(cap_note(&first, false), Some(FIRST_CAP_NOTE));
+            assert_eq!(value_note(&there, false), Some(CAP_NOTE));
+            assert_eq!(value_note(&first, false), Some(FIRST_CAP_NOTE));
             // A file has its own count, which can be older than this run.
-            assert_eq!(cap_note(&first, true), None);
+            assert_eq!(value_note(&first, true), None);
         }
-        assert_eq!(cap_note(&Entry::default(), false), None);
+        assert_eq!(value_note(&Entry::default(), false), None);
+        // A price goes down only with the word, and the button says when
+        // there is none yet.
+        let first = Entry {
+            takes: Takes::Price,
+            ..Entry::default()
+        };
+        let there = Entry {
+            value: Some(Arc::from("3/15")),
+            ..first.clone()
+        };
+        for price in [&first, &there] {
+            assert_eq!(value_note(price, false), Some(PRICE_NOTE));
+        }
+        assert_eq!(change_label(&first), "Set a price");
+        assert_eq!(change_label(&there), "Change");
     }
 
     #[test]

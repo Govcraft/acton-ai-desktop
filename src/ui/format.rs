@@ -197,7 +197,7 @@ pub fn no_price_line(unpriced: &[String]) -> Option<String> {
         ),
     };
     Some(format!(
-        "The setup gives no price for {names}, so what {their} answers cost is not known.          No dollars are shown for them, and they are not counted as costing nothing."
+        "The setup gives no price for {names}, so what {their} answers cost is not known. No dollars are shown for them, and they are not counted as costing nothing."
     ))
 }
 
@@ -1471,7 +1471,8 @@ mod tests {
         };
         let one = no_price_line(&names(&["far"])).expect("a line");
         assert!(
-            one.starts_with("The setup gives no price for `far`, so what its answers cost"),
+            one.starts_with("The setup gives no price for `far`, so what its answers cost")
+                && !one.contains("  "),
             "{one}"
         );
         let three = no_price_line(&names(&["a", "b", "c"])).expect("a line");

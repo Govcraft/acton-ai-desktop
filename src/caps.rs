@@ -221,8 +221,8 @@ impl Books {
     /// the setup's prices for `usage`.
     ///
     /// The rates and the arithmetic are the engine's, the ones its own
-    /// count is made with. They are fixed when the engine starts, so this
-    /// asks no actor and waits for nothing.
+    /// count is made with. The engine keeps them at hand and follows a
+    /// change to them itself, so this asks no actor and waits for nothing.
     ///
     /// Where the setup names others to try when `provider` cannot answer,
     /// nothing is said: the engine does not tell which of them a turn's
@@ -240,6 +240,38 @@ impl Books {
             .cost_for(provider, usage)
             .map(|cost| cost.total_microusd);
         cost_of(priced, usage, place)
+    }
+}
+
+/// The engine's prices, for asking which are missing.
+#[derive(Clone, Debug)]
+pub struct Prices {
+    ai: ActonAI,
+    /// The providers whose answers cost money, by name.
+    paid: Arc<[String]>,
+}
+
+impl Prices {
+    /// The prices of an engine whose answers from the providers `paid`
+    /// cost money.
+    #[must_use]
+    pub fn of(ai: &ActonAI, paid: Vec<String>) -> Self {
+        Self {
+            ai: ai.clone(),
+            paid: Arc::from(paid),
+        }
+    }
+
+    /// The providers whose answers cost money and that have no price now.
+    /// The engine keeps its prices at hand, so this asks no actor and
+    /// waits for nothing.
+    #[must_use]
+    pub fn missing(&self) -> Arc<[String]> {
+        self.paid
+            .iter()
+            .filter(|name| !self.ai.is_priced(name))
+            .cloned()
+            .collect()
     }
 }
 

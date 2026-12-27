@@ -336,6 +336,12 @@ pub struct ChatView {
     /// What was spent so far, as the engine last counted, where it can
     /// say: against the setup's spend cap, or at the setup's prices.
     pub spend: Option<Dollars>,
+    /// The providers whose answers cost money and that have no price, by
+    /// name, as the engine has its prices now.
+    pub unpriced: Arc<[String]>,
+    /// The setting that holds the cap the last turn was refused for, by
+    /// its key. `None` once something else was started.
+    pub reached: Option<Arc<str>>,
     /// What happens now to a call that can change something. `None`
     /// where the engine asks the window about no call, and before a
     /// session has said.
@@ -389,6 +395,9 @@ pub enum Outcome {
     Failed {
         /// Why, in the engine's words.
         reason: String,
+        /// The setting that holds the cap the engine refused a request
+        /// for, by its key, where that is why.
+        reached: Option<Arc<str>>,
     },
 }
 
@@ -654,6 +663,11 @@ pub enum Event {
         caps: TokenCaps,
         /// What was spent so far, where the engine can say.
         spend: Option<Dollars>,
+    },
+    /// A provider's price was set, changed or taken away.
+    Priced {
+        /// The providers whose answers cost money and that have none.
+        unpriced: Arc<[String]>,
     },
     /// The engine wrote down what the turn that ends now sent the model.
     Sent {
@@ -975,7 +989,7 @@ impl Arrived {
                 ran: None,
                 memory: beside(checked),
             },
-            Outcome::Failed { reason } => Row {
+            Outcome::Failed { reason, reached: _ } => Row {
                 id: answer,
                 role: Role::Assistant,
                 text: Arc::from(streamed),
@@ -1069,6 +1083,10 @@ pub struct ChatState {
     caps: TokenCaps,
     /// What was spent so far, as the engine last said.
     spend: Option<Dollars>,
+    /// The providers whose answers cost money and that have no price.
+    unpriced: Arc<[String]>,
+    /// The setting that holds the cap the last turn was refused for.
+    reached: Option<Arc<str>>,
     /// What happens to a call that can change something, where the
     /// engine asks the window about one. The engine's approval setting
     /// can change it while the engine runs.
@@ -1191,6 +1209,21 @@ impl ChatState {
     #[must_use]
     pub const fn spending(mut self, spend: Option<Dollars>) -> Self {
         self.spend = spend;
+        self
+    }
+
+    /// The same conversation, on an engine that has no price for these.
+    #[must_use]
+    pub fn missing_prices(mut self, unpriced: Arc<[String]>) -> Self {
+        self.unpriced = unpriced;
+        self
+    }
+
+    /// The same conversation, whose last turn was refused for the cap this
+    /// setting holds.
+    #[must_use]
+    pub fn refused_for(mut self, reached: Option<Arc<str>>) -> Self {
+        self.reached = reached;
         self
     }
 
@@ -1377,6 +1410,10 @@ impl ChatState {
                 self.spend = spend;
                 Vec::new()
             }
+            Event::Priced { unpriced } => {
+                self.unpriced = unpriced;
+                Vec::new()
+            }
             Event::Sent { context } => {
                 self.context = context;
                 Vec::new()
@@ -1424,6 +1461,8 @@ impl ChatState {
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
             spend: self.spend,
+            unpriced: Arc::clone(&self.unpriced),
+            reached: self.reached.clone(),
             changes: self.changes,
             context: self.context.clone(),
         }
@@ -1486,6 +1525,7 @@ impl ChatState {
     /// Runs the person's own command.
     fn run(&mut self, id: EntryId, command: &str, at: Instant) -> Vec<Effect> {
         let command: Arc<str> = Arc::from(command);
+        self.reached = None;
         self.running = Some(Running {
             id: id.clone(),
             command: Arc::clone(&command),
@@ -1540,6 +1580,7 @@ impl ChatState {
 
     /// Starts the turn that fills `answer`.
     fn begin(&mut self, answer: EntryId, text: String, again: bool, at: Instant) -> Vec<Effect> {
+        self.reached = None;
         self.live = Some(Live {
             answer: answer.clone(),
             text: String::new(),
@@ -1915,6 +1956,10 @@ impl ChatState {
         };
         let elapsed = at.saturating_duration_since(live.started);
         let failed = matches!(outcome, Outcome::Failed { .. });
+        self.reached = match &outcome {
+            Outcome::Failed { reached, .. } => reached.clone(),
+            Outcome::Answered { .. } | Outcome::Stopped => None,
+        };
         let outcome = self.once(outcome);
         // Whatever still waits for an answer will never get one.
         let mut effects = live.withdraw_questions();
@@ -1973,6 +2018,8 @@ impl ChatState {
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
             spend: self.spend,
+            unpriced: Arc::clone(&self.unpriced),
+            reached: None,
             changes: self.changes,
             context: None,
             by_list: self.by_list,
@@ -2185,6 +2232,7 @@ mod tests {
     fn failed() -> Outcome {
         Outcome::Failed {
             reason: "refused".to_owned(),
+            reached: None,
         }
     }
 
@@ -2390,6 +2438,7 @@ mod tests {
             (
                 Outcome::Failed {
                     reason: "no route".to_owned(),
+                    reached: None,
                 },
                 Ending::Failed(Arc::from("no route")),
             ),
@@ -2692,6 +2741,45 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_a_cap_refused_names_the_cap_until_something_else_starts() {
+        let start = Instant::now();
+        let cap: Arc<str> = Arc::from("budget.total_usd");
+        let refused = || {
+            let mut state = ChatState::new();
+            let (answer, _) = submit(&mut state, "hi", start);
+            state.apply(Event::Finished {
+                answer,
+                outcome: Outcome::Failed {
+                    reason: "the cap is reached".to_owned(),
+                    reached: Some(Arc::clone(&cap)),
+                },
+                at: start,
+            });
+            assert_eq!(state.view().reached.as_ref(), Some(&cap));
+            state
+        };
+
+        // Another try, and a command of the person's own.
+        let mut state = refused();
+        state.apply(Event::RetryRequested {
+            question: EntryId::new(),
+            answer: EntryId::new(),
+            at: start,
+        });
+        assert!(state.view().live.is_some());
+        assert_eq!(state.view().reached, None);
+
+        let mut state = refused();
+        submit(&mut state, "!ls", start);
+        assert!(state.view().running.is_some());
+        assert_eq!(state.view().reached, None);
+
+        // A session that is started again still knows.
+        let again = ChatState::new().refused_for(Some(Arc::clone(&cap)));
+        assert_eq!(again.view().reached, Some(cap));
+    }
+
+    #[test]
     fn a_failed_turn_says_why_and_keeps_the_partial_answer() {
         let mut state = ChatState::new();
         let start = Instant::now();
@@ -2705,6 +2793,7 @@ mod tests {
             answer,
             outcome: Outcome::Failed {
                 reason: "the model went away".to_owned(),
+                reached: None,
             },
             at: start,
         });
@@ -2933,6 +3022,7 @@ mod tests {
             (
                 Outcome::Failed {
                     reason: "no".to_owned(),
+                    reached: None,
                 },
                 false,
             ),
@@ -3926,6 +4016,7 @@ mod tests {
             answer: turn,
             outcome: Outcome::Failed {
                 reason: "the model went away".to_owned(),
+                reached: None,
             },
             at: start + LATER,
         });
@@ -4183,6 +4274,7 @@ mod tests {
             Outcome::Stopped,
             Outcome::Failed {
                 reason: "the model refused".to_owned(),
+                reached: None,
             },
         ] {
             let mut state = ChatState::new();

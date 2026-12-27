@@ -191,6 +191,7 @@ fn outcome_of(
         Err(error) => (
             Outcome::Failed {
                 reason: error.to_string(),
+                reached: error.cap_setting().map(|key| Arc::from(key.join("."))),
             },
             Vec::new(),
         ),
@@ -741,10 +742,29 @@ mod tests {
         let (outcome, summaries) =
             outcome_of(Err(ActonAIError::prompt_failed("no route")), true, unpriced);
         assert!(
-            matches!(&outcome, Outcome::Failed { reason } if reason.contains("no route")),
+            matches!(
+                &outcome,
+                Outcome::Failed { reason, reached: None } if reason.contains("no route")
+            ),
             "{outcome:?}"
         );
         assert!(summaries.is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_ran_into_a_cap_names_the_setting_that_holds_it() {
+        use acton_ai::error::ActonAIError;
+        use acton_ai::prelude::BudgetScope;
+
+        let error = ActonAIError::budget_exceeded(BudgetScope::Total, 5_000_000, 5_200_000);
+        let (outcome, _) = outcome_of(Err(error), false, |_: &Usage| Cost::NotShown);
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Failed { reached: Some(key), .. } if &**key == "budget.total_usd"
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// What a turn left that found `before` and ended with `history`.
