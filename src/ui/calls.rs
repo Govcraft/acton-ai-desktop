@@ -191,7 +191,7 @@ pub fn note(tool: &ToolCall) -> String {
             return allowed.unwrap_or("allowed").to_owned();
         }
         Progress::Unfinished => "the turn ended first".to_owned(),
-        Progress::CutOff => "had begun · may have partly run".to_owned(),
+        Progress::CutOff => "may have partly run".to_owned(),
         Progress::Finished {
             success,
             summary,
@@ -1114,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             line(Consent::Allowed, Progress::CutOff),
-            "allowed by you · had begun · may have partly run"
+            "allowed by you · may have partly run"
         );
         assert_eq!(
             line(Consent::Unanswered, Progress::CutOff),
