@@ -171,7 +171,8 @@ fn in_the_chat(tools: &Tools, goes_back: GoesBack) -> Vec<Entry> {
         Some(entry(
             "What the model was sent",
             "Under the last question: what the request carried, and what of the chat the \
-             model no longer had. Earlier turns are there too when they are on record.",
+             model no longer had. It says where the turn's record is. Earlier turns are \
+             there too when they are on record.",
         )),
         going_back(goes_back).map(|does| entry("Go back", does)),
         Some(entry(

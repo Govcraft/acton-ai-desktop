@@ -5,16 +5,23 @@
 //! the person goes there, and for the last turn's in a chat that was opened
 //! again. The engine also says which turns are beside it.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::record::ContextAt;
 use acton_ai::types::TurnId;
+
+use crate::records::OnRecord;
 
 /// What the model was sent in the turn the person looks at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasSent {
     /// The turn, what it sent, and the turns to go to from it.
     pub at: Arc<ContextAt>,
+    /// Where the record of the turn is, once that is known. `None` as well
+    /// for a turn that has none.
+    pub file: Option<Arc<Path>>,
     /// Why the turn the person wanted to go to is not shown. `at` is the
     /// one they came from then.
     pub not_there: Option<Arc<str>>,
@@ -26,6 +33,7 @@ impl WasSent {
     pub const fn last(at: Arc<ContextAt>) -> Self {
         Self {
             at,
+            file: None,
             not_there: None,
         }
     }
@@ -42,6 +50,9 @@ pub(super) struct Look {
     wanted: Option<TurnId>,
     /// The turn the person looks at. `None` for the last.
     at: Option<Arc<ContextAt>>,
+    /// Where the records are of the turns the person looked at and of the
+    /// ones that ended meanwhile.
+    files: HashMap<TurnId, Arc<Path>>,
     /// Why the turn that was wanted could not be asked for.
     not_there: Option<Arc<str>>,
 }
@@ -72,6 +83,14 @@ impl Look {
         self.join();
     }
 
+    /// The record of `turn` is in `file`, or there is none.
+    pub(super) fn is_in(&mut self, turn: TurnId, file: Option<Arc<Path>>) {
+        match file {
+            Some(file) => self.files.insert(turn, file),
+            None => self.files.remove(&turn),
+        };
+    }
+
     /// The person wants to look at `turn`, or at the last one. Says which
     /// record has to be read for it.
     pub(super) fn go_to(&mut self, turn: Option<TurnId>) -> Option<TurnId> {
@@ -90,8 +109,13 @@ impl Look {
     pub(super) fn read(
         &mut self,
         asked: Option<&TurnId>,
-        answer: Result<Option<ContextAt>, Arc<str>>,
+        answer: Result<Option<OnRecord>, Arc<str>>,
     ) {
+        let answer = answer.map(|on_record| {
+            let OnRecord { at, file } = on_record?;
+            self.is_in(at.turn.clone(), file);
+            Some(at)
+        });
         match (asked, answer) {
             (None, Ok(Some(at))) => self.last_on_record(at),
             (None, Ok(None) | Err(_)) => {}
@@ -138,6 +162,7 @@ impl Look {
         let at = self.at.as_ref().or(self.last.as_ref())?;
         Some(WasSent {
             at: Arc::clone(at),
+            file: self.files.get(&at.turn).cloned(),
             not_there: self.not_there.clone(),
         })
     }
@@ -165,11 +190,16 @@ mod tests {
     }
 
     /// The engine's answer about a turn between two others.
-    fn read(turn: &TurnId, earlier: Option<&TurnId>, later: Option<&TurnId>) -> ContextAt {
+    fn read(turn: &TurnId, earlier: Option<&TurnId>, later: Option<&TurnId>) -> OnRecord {
         let mut at = Arc::unwrap_or_clone(sent(turn));
         at.earlier = earlier.cloned();
         at.later = later.cloned();
-        at
+        let file = Some(file_of(turn));
+        OnRecord { at, file }
+    }
+
+    fn file_of(turn: &TurnId) -> Arc<Path> {
+        Arc::from(Path::new("/turns").join(format!("{turn}.json")))
     }
 
     /// The turn on the page, and the ones beside it.
@@ -275,6 +305,34 @@ mod tests {
         assert_eq!(page(&look), Some((one.clone(), None, None)));
         look.ended(Some(sent(&two)));
         assert_eq!(page(&look), Some((one, None, Some(two))));
+    }
+
+    #[test]
+    fn the_page_says_where_the_record_of_its_turn_is() {
+        let [one, two] = turns();
+        let mut look = Look::of(None, true);
+        let file = |look: &Look| look.shown().and_then(|shown| shown.file);
+
+        // Not before it is written, which is after the turn has ended.
+        look.ended(Some(sent(&two)));
+        assert_eq!(file(&look), None);
+        look.is_in(two.clone(), Some(file_of(&two)));
+        assert_eq!(file(&look), Some(file_of(&two)));
+
+        look.go_to(Some(one.clone()));
+        look.read(Some(&one), Ok(Some(read(&one, None, Some(&two)))));
+        assert_eq!(file(&look), Some(file_of(&one)));
+
+        // The record was removed since.
+        look.go_to(Some(one.clone()));
+        let gone = OnRecord {
+            file: None,
+            ..read(&one, None, Some(&two))
+        };
+        look.read(Some(&one), Ok(Some(gone)));
+        assert_eq!(file(&look), None);
+        look.go_to(None);
+        assert_eq!(file(&look), Some(file_of(&two)));
     }
 
     #[test]

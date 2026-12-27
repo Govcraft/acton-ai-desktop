@@ -1,10 +1,13 @@
-//! What the model was sent in the last request of a turn, and what it no
-//! longer had by then, on a page of its own. It opens with the last turn,
+//! What the model was sent in the last request of a turn, what it no longer
+//! had by then, and where the turn's record is, on a page of its own. It opens with the last turn,
 //! and goes to the ones before it that are on record.
 //!
 //! The figures are the engine's. Only the request's total is counted by the
 //! provider, so the page says "about" in front of every other figure. What
 //! it says is plain data, made by functions that know nothing of a window.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use acton_ai::approval::make_safe;
 use acton_ai::record::{
@@ -14,7 +17,7 @@ use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
+use gpui_kit::{AnyElement, ClipboardItem, Context, Div, FocusHandle, SharedString, div};
 
 use super::format;
 use super::settings::{self, Behind};
@@ -307,6 +310,7 @@ pub(super) fn pane(
     sent: Option<&WasSent>,
     number: Option<usize>,
     chat: Option<&Behind>,
+    home: Option<&Path>,
     focus: &FocusHandle,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -344,7 +348,10 @@ pub(super) fn pane(
                                         .as_deref()
                                         .map(|why| quiet(not_there(why), palette)),
                                 )
-                                .children(of_the_turn(&sent.at.sent, palette)),
+                                .children(of_the_turn(&sent.at.sent, palette))
+                                .children(
+                                    sent.file.as_ref().map(|file| record(file, home, palette)),
+                                ),
                             None => page.child(quiet(
                                 "What the last turn sent the model was not written down.",
                                 palette,
@@ -486,6 +493,51 @@ fn drawn(figures: &ContextFigures, palette: Palette) -> Vec<Div> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Where the whole of the turn is written down. It is a file of the
+/// person's own, so they can go to it.
+fn record(file: &Arc<Path>, home: Option<&Path>, palette: Palette) -> Div {
+    let (copied, shown) = (Arc::clone(file), Arc::clone(file));
+    section(
+        "THE RECORD OF THIS TURN",
+        v_flex()
+            .gap(space::S4)
+            .child(quiet(
+                "All that was sent and said in this turn, and what its tools did, is in this \
+                 file. It can hold what was in your files.",
+                palette,
+            ))
+            .child(
+                div()
+                    .typeset(Type::META)
+                    .child(SharedString::from(format::folder(file, home))),
+            )
+            .child(
+                h_flex()
+                    .gap(space::S3)
+                    .child(
+                        Button::new("sent-copy-path")
+                            .label("Copy the path")
+                            .accessibility_label("Copy the path of this turn's record")
+                            .outline()
+                            .xsmall()
+                            .on_click(move |_, _, cx| {
+                                let path = copied.display().to_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(path));
+                            }),
+                    )
+                    .child(
+                        Button::new("sent-show-file")
+                            .label("Show in its folder")
+                            .accessibility_label("Show this turn's record in its folder")
+                            .outline()
+                            .xsmall()
+                            .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+                    ),
+            ),
+        palette,
+    )
 }
 
 fn section(name: &'static str, body: Div, palette: Palette) -> Div {

@@ -62,7 +62,7 @@ use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
 use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
-use crate::records::{MadeWith, News, Recording};
+use crate::records::{MadeWith, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills::{self, Starts};
 use crate::trust::Changes;
@@ -189,12 +189,15 @@ struct Recounted {
 struct FromTheRecords {
     /// The turn whose record was asked for, or `None` for the last one.
     asked: Option<TurnId>,
-    answer: Result<Option<ContextAt>, Arc<str>>,
+    answer: Result<Option<OnRecord>, Arc<str>>,
 }
 
-/// What the person should know about the record of the last turn.
+/// What became of the record of a turn that ended.
 #[acton_message]
-struct OfTheRecords(News);
+struct IsWritten {
+    turn: TurnId,
+    written: Written,
+}
 
 /// What was changed since the message the person thinks of going back to.
 #[acton_message]
@@ -572,9 +575,12 @@ fn of_the_records(front: &mut ManagedActor<Idle, Front>) {
                 publish(actor);
             }
         })
-        .mutate_on_sync::<OfTheRecords>(|actor, ctx| {
-            let OfTheRecords(news) = ctx.message().clone();
-            actor.model.known.records = Some(news);
+        .mutate_on_sync::<IsWritten>(|actor, ctx| {
+            let IsWritten { turn, written } = ctx.message().clone();
+            actor.model.look.is_in(turn, written.file);
+            if written.news.is_some() {
+                actor.model.known.records = written.news;
+            }
             publish(actor);
         });
 }
@@ -1620,16 +1626,16 @@ fn read_the_records(actor: &Running, turn: Option<TurnId>) {
     }));
 }
 
-/// Has the front told what the person should know of the record of `turn`,
-/// once it is on the disk.
+/// Has the front told where the record of `turn` is, once it is on the disk,
+/// and what the person should know of it.
 fn hear_of_the_record(actor: &Running, turn: TurnId) {
     let Some(recording) = kept_records(actor) else {
         return;
     };
     let front = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        if let Some(news) = recording.news_of(turn).await {
-            front.send(OfTheRecords(news)).await;
+        if let Some(written) = recording.written(turn.clone()).await {
+            front.send(IsWritten { turn, written }).await;
         }
     }));
 }

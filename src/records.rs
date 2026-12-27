@@ -14,14 +14,14 @@
 //! them for the window ([`ContextAt`]) and says what the person should know
 //! about them ([`News`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
-    ContextAt, KeepConversation, MemoryUse, ReadContext, RecordKept, Setup, SetupChange,
-    TurnRecords, WhenKept,
+    ContextAt, KeepConversation, ListRecords, MemoryUse, ReadContext, RecordKept, Setup,
+    SetupChange, TurnRecords, WhenKept,
 };
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
@@ -63,6 +63,24 @@ impl News {
             }),
         }
     }
+}
+
+/// What a turn sent, and where that is on record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnRecord {
+    /// The turn, what it sent, and the turns to go to from it.
+    pub at: ContextAt,
+    /// The file. `None` for a turn that has none.
+    pub file: Option<Arc<Path>>,
+}
+
+/// What became of the record of a turn that ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    /// Where it is, when it was kept.
+    pub file: Option<Arc<Path>>,
+    /// What the person should know about it.
+    pub news: Option<News>,
 }
 
 /// What there is to say of how a turn was asked, beside its answer.
@@ -186,15 +204,15 @@ impl Recording {
         self.keeping.is_some()
     }
 
-    /// What `turn` sent the model, or the last turn on record, and the turns
-    /// beside it. The turn that runs is none of them. `None` when no turn is
+    /// What `turn` sent the model, or the last turn on record, the turns
+    /// beside it, and where its record is. The turn that runs is none of them. `None` when no turn is
     /// on record, and in a chat whose turns leave no record.
     ///
     /// # Errors
     ///
     /// Says why when the engine does not answer. A record that is gone or
     /// cannot be read is an answer.
-    pub async fn read(&self, turn: Option<TurnId>) -> Result<Option<ContextAt>, Arc<str>> {
+    pub async fn read(&self, turn: Option<TurnId>) -> Result<Option<OnRecord>, Arc<str>> {
         let Some(keeping) = &self.keeping else {
             return Ok(None);
         };
@@ -203,31 +221,52 @@ impl Recording {
             Some(turn) => ReadContext::of(conversation, turn),
             None => ReadContext::last(conversation),
         };
-        keeping
-            .records
-            .ask_with_timeout(read, WAIT)
-            .await
-            .map(|read| read.at)
-            .map_err(|error| {
-                tracing::warn!(%error, "it is not known what a turn sent");
-                Arc::from(error.to_string())
-            })
+        let read = keeping.records.ask_with_timeout(read, WAIT).await;
+        let read = read.map_err(|error| {
+            tracing::warn!(%error, "it is not known what a turn sent");
+            Arc::from(error.to_string())
+        })?;
+        let Some(at) = read.at else {
+            return Ok(None);
+        };
+        let file = keeping.file_of(&at.turn).await;
+        Ok(Some(OnRecord { at, file }))
     }
 
     /// Waits until the record of `turn`, the last one, is on the disk, and
-    /// says what the person should know about it.
-    pub async fn news_of(&self, turn: TurnId) -> Option<News> {
-        self.keeping.as_ref()?.news_of(turn).await
+    /// says where it is and what the person should know about it. `None`
+    /// when the engine does not say, and in a chat whose turns leave no
+    /// record.
+    pub async fn written(&self, turn: TurnId) -> Option<Written> {
+        self.keeping.as_ref()?.written(turn).await
     }
 }
 
 impl Keeping {
-    /// Waits until the record of `turn` is on the disk, and says what the
-    /// person should know about it.
-    async fn news_of(&self, turn: TurnId) -> Option<News> {
+    /// The file with the record of `turn`, when there is one.
+    async fn file_of(&self, turn: &TurnId) -> Option<Arc<Path>> {
+        let list = ListRecords::new(self.conversation.clone());
+        match self.records.ask_with_timeout(list, WAIT).await {
+            Ok(listed) => listed
+                .records
+                .into_iter()
+                .find(|record| record.turn == *turn)
+                .map(|record| Arc::from(record.file)),
+            Err(error) => {
+                tracing::warn!(%error, "it is not known where a turn's record is");
+                None
+            }
+        }
+    }
+
+    /// Waits until the record of `turn` is on the disk.
+    async fn written(&self, turn: TurnId) -> Option<Written> {
         let when = WhenKept::new(self.conversation.clone(), turn);
         match self.records.ask_with_timeout(when, WAIT).await {
-            Ok(kept) => News::of(&kept, self.limit_mb),
+            Ok(kept) => Some(Written {
+                news: News::of(&kept, self.limit_mb),
+                file: kept.result.ok().flatten().map(Arc::from),
+            }),
             Err(error) => {
                 tracing::warn!(%error, "it is not known whether a turn's record was kept");
                 None

@@ -524,7 +524,14 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
     let again = opened_again(&library).await?;
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(again))).await?;
     let view = until(&mut bridge, |view| view.sent.is_some()).await?;
-    let last = view.sent.ok_or("the last turn is on record")?.at;
+    let last = view.sent.ok_or("the last turn is on record")?;
+    let own = data
+        .path()
+        .join("turns")
+        .join(chat.conversation().to_string());
+    let file_of = |turn: &TurnId| own.join(format!("{turn}.json"));
+    assert_eq!(last.file.as_deref(), Some(&*file_of(&last.at.turn)));
+    let last = last.at;
     assert_eq!(last.turn, ran.turn);
     assert_eq!(view.context.as_deref(), Some(&*ran));
     assert_eq!(last.later, None);
@@ -541,13 +548,13 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
     assert!(messages(&first) < messages(&second));
     assert!(messages(&second) < messages(&last));
 
+    // The page says where the turn it is of is written down.
+    let file = |bridge: &mut Bridge| bridge.feed.latest().sent.and_then(|sent| sent.file);
+    assert_eq!(file(&mut bridge).as_deref(), Some(&*file_of(&first.turn)));
+
     // A record that cannot be read says so, and one that is gone too.
-    let own = data
-        .path()
-        .join("turns")
-        .join(chat.conversation().to_string());
-    let file = own.join(format!("{}.json", second.turn));
-    std::fs::write(&file, "half of")?;
+    let half = file_of(&second.turn);
+    std::fs::write(&half, "half of")?;
     let unread = look(&mut bridge, Some(second.turn.clone())).await?;
     assert!(
         matches!(unread.sent, ContextSent::NotRead { .. }),
@@ -555,9 +562,11 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
         unread.sent
     );
     look(&mut bridge, None).await?;
-    std::fs::remove_file(&file)?;
+    assert_eq!(file(&mut bridge).as_deref(), Some(&*file_of(&last.turn)));
+    std::fs::remove_file(&half)?;
     let gone = look(&mut bridge, Some(second.turn.clone())).await?;
     assert_eq!(gone.sent, ContextSent::NotOnRecord);
+    assert_eq!(file(&mut bridge), None);
     assert_eq!(gone.earlier.as_ref(), Some(&first.turn));
     assert_eq!(gone.later.as_ref(), Some(&last.turn));
 
@@ -569,6 +578,12 @@ async fn what_the_turns_of_a_chat_sent_is_there_when_it_is_opened_again() -> Out
     })
     .await?;
     let newest = view.sent.ok_or("it asked the model")?.at;
+    let written = |view: &ChatView| {
+        let file = view.sent.as_ref().and_then(|sent| sent.file.as_deref());
+        file == Some(&*file_of(&newest.turn))
+    };
+    until(&mut bridge, written).await?;
+    assert!(file_of(&newest.turn).is_file());
     assert_ne!(newest.turn, last.turn);
     assert_eq!(newest.earlier.as_ref(), Some(&last.turn));
 

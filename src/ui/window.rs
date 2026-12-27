@@ -4042,6 +4042,7 @@ impl ChatWindow {
             self.sent.as_ref(),
             number,
             self.behind().as_ref(),
+            chrome::home().as_deref(),
             &self.sent_focus,
             palette,
             cx,
