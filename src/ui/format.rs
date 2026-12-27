@@ -989,6 +989,12 @@ pub const CAP_SET_HERE: &str = "A spend cap was set under Settings. It counts do
     plan has no prices, so its models are held only where the ChatGPT sign-in has a cap in \
     tokens as well.";
 
+/// What the picker says of a cap on the ChatGPT sign-in that was set for
+/// this run only, where a model of the list needs the engine to start again.
+pub const CAP_FOR_NOW: &str = "The cap on your ChatGPT sign-in is set for now. Picking one of \
+    these models starts the engine again, and the cap ends with that. Save it under Settings \
+    first to keep it.";
+
 /// What the picker says where the setup caps one ChatGPT provider in
 /// tokens and nothing holds the other models of the same plan.
 pub fn capped_alone(provider: &str) -> String {

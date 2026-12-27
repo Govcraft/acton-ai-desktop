@@ -42,6 +42,8 @@ pub(super) struct Shown<'a> {
     pub(super) home: Option<&'a Path>,
     /// The file the setup's cap keeps its count in, if it names one.
     pub(super) ledger: Option<&'a Path>,
+    /// Whether a pick from the plan's list ends the cap on the sign-in.
+    pub(super) ends_the_cap: bool,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
 }
@@ -176,6 +178,11 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
             .children(told.map(|told| note(told, palette)))
             .children(listed.map(|each| line(each, shown.queued, palette, cx)))
             .children(format::plan_note(&menu.plan).map(|said| note(said, palette)))
+            .children(
+                shown
+                    .ends_the_cap
+                    .then(|| note(format::CAP_FOR_NOW, palette).text_color(palette.warn)),
+            )
             .children(capped.or(alone).map(|capped| {
                 div()
                     .typeset(Type::SMALL)

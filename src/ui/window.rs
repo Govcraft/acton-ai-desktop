@@ -1541,7 +1541,9 @@ impl ChatWindow {
         }
         let menu = self.menu();
         let home = chrome::home();
+        let kept = self.settings.keeps_the_sign_in();
         let shown = Shown {
+            ends_the_cap: menu.ends_the_sign_ins_cap(&self.caps, kept),
             menu: &menu,
             effort: self.answers.effort,
             queued: self

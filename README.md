@@ -141,7 +141,7 @@ The model can propose nothing else. For any other setting it is told where in th
 
 Four kinds of setting can be changed on the page so far: a model's temperature, what a provider's tokens cost, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
 
-- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. `Enter` in the field does the same.
+- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. The list of models says so while a cap on your ChatGPT sign-in is set this way. `Enter` in the field does the same.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
 - A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.

@@ -499,6 +499,23 @@ impl Menu {
             .map(|line| line.offer.provider.as_str())
     }
 
+    /// Whether the cap on the ChatGPT sign-in that counts now would end
+    /// with a pick from this list. It does where it was set for this run
+    /// only, which `kept` says is not so, and a model of the plan's list
+    /// needs a new engine.
+    #[must_use]
+    pub fn ends_the_sign_ins_cap(&self, caps: &Caps, kept: bool) -> bool {
+        caps.sign_in.is_some()
+            && !kept
+            && self.lines.iter().any(|line| {
+                line.offer.origin == Origin::Plan
+                    && matches!(
+                        line.standing,
+                        Standing::Restart | Standing::Blocked(Blocked::Busy)
+                    )
+            })
+    }
+
     /// The menu with the efforts the setup sets as they are now. The file
     /// can be edited while the engine runs, and the engine takes another
     /// effort from it. `of` says what a provider has, and `None` for one
@@ -1598,6 +1615,28 @@ model = "gpt-stand-in"
         // on the plan, or of none.
         assert_eq!(held_to(&[against("local", false)]).capped_alone(), None);
         assert_eq!(held_to(&[]).capped_alone(), None);
+    }
+
+    #[test]
+    fn a_cap_on_the_sign_in_for_this_run_ends_with_a_pick_that_needs_a_start() {
+        let account = signed_in(listed());
+        let capped = Caps {
+            sign_in: Some(TokenCap::exact(10, 40)),
+            ..Caps::default()
+        };
+        let ends = |busy, caps: &Caps, kept| {
+            super::menu(&running(&["local"]), Some(&account), "local", busy)
+                .held_to(caps)
+                .ends_the_sign_ins_cap(caps, kept)
+        };
+
+        assert!(ends(false, &capped, false));
+        assert!(ends(true, &capped, false));
+        // It is in the file, there is none, or nothing needs a start.
+        assert!(!ends(false, &capped, true));
+        assert!(!ends(false, &Caps::default(), false));
+        let alone = super::menu(&running(&["local"]), None, "local", false);
+        assert!(!alone.held_to(&capped).ends_the_sign_ins_cap(&capped, false));
     }
 
     #[test]
