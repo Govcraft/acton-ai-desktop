@@ -63,6 +63,7 @@ use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
 use crate::records::{MadeWith, News, Recording};
 use crate::roster::{self, Roster};
+use crate::skills::{self, Starts};
 use crate::trust::Changes;
 
 /// How often the elapsed time of what runs is refreshed.
@@ -988,8 +989,23 @@ fn post(actor: &mut Running, parcel: Parcel) -> Option<Parcel> {
     None
 }
 
-/// The person sent this. Only an `@` can name a picture.
+/// The person sent this. It may start a skill by its name. Only an `@` can
+/// name a picture.
 fn say(actor: &mut Running, said: Question) {
+    let read = start_of(actor).and_then(|start| start.ai.skills());
+    let starts = read
+        .as_deref()
+        .and_then(|read| skills::started(read, &said.text));
+    let said = match starts {
+        Some(Starts::Skill(started)) => said.with_skill(started),
+        // The model is given nothing of it before the person has read it.
+        Some(Starts::Asks(theirs)) => {
+            let why = NotSent::AsksFirst(Arc::from(theirs.skill.name()));
+            hand_back(actor, EntryId::new(), said, why);
+            return;
+        }
+        None => said,
+    };
     let reads = start_of(actor).is_some_and(|start| start.pictures.is_some());
     if reads && said.text.contains('@') {
         actor.model.outbox.post_errand(Errand::Read(said));
@@ -1017,8 +1033,13 @@ fn give_back(actor: &mut Running, row: &EntryId, why: NotSent) {
         return;
     };
     let (_, said) = unanswered.remove(at);
+    hand_back(actor, row.clone(), said, why);
+}
+
+/// Puts a message where whoever shows the chat finds it to give it back.
+fn hand_back(actor: &mut Running, id: EntryId, said: Question, why: NotSent) {
     let returned = Returned {
-        id: row.clone(),
+        id,
         text: said.text,
         pictures: said.images.to_vec(),
         why,

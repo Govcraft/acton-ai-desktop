@@ -396,7 +396,6 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
         changes,
         safeguards: Safeguards::default(),
         servers: Arc::default(),
-        skills: None,
         missing: Missing::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
@@ -460,7 +459,6 @@ async fn a_file_that_says_auto_is_not_said_to_count_at_the_next_start() -> Outco
         changes: Changes::Ask,
         safeguards: Safeguards::default(),
         servers: Arc::default(),
-        skills: None,
         missing: Missing::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;

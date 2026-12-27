@@ -652,6 +652,7 @@ fn added(added: &[Added], text: &str) -> Arc<[Said]> {
             at: within(text, added.at),
             after: added.calls,
             attached: pictures_of(&added.said),
+            skill: added.said.skill.clone(),
         })
         .collect()
 }
@@ -733,6 +734,7 @@ fn settled(
                 What::Question(said) => Some(Row {
                     id: row.id.clone(),
                     attached: of.attached.clone().unwrap_or_else(|| pictures_of(said)),
+                    skill: said.skill.clone(),
                     ..Row::complete(Role::User, &said.text)
                 }),
                 What::Answer(answer) => {
@@ -819,6 +821,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
             .map(|noticed| Arc::clone(&noticed.without))
             .unwrap_or_default(),
         attached: Attached::default(),
+        skill: None,
         unseen: of.unseen.clone(),
         made_with: of.made_with.clone(),
         turn: answer.turn.clone(),

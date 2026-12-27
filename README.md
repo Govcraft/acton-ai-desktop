@@ -374,14 +374,24 @@ The app starts the servers with each chat and stops them with it, as the `acton-
 
 #### Skills
 
-A skill is a file of instructions for one kind of work, such as how you write release notes. The model sees the names and what each is for, and reads one when your request calls for it. A `[skills]` section says where yours are, as it does for the `acton-ai` command:
+A skill is a file of instructions for one kind of work, such as how you write release notes. The model sees the names and what each is for, and reads one when your request calls for it.
+
+You can start one yourself. Type `/` in the message box, pick the name from the list, and write behind it what it is about, as in `/release-notes 1.2`. The skill's text goes to the model with your message, and a line under the message names the skill. **Show** there has the text the model was given.
+
+The app looks for skills where the `acton-ai` command does:
+
+- `~/.agents/skills` has your own. They are there in every folder.
+- `.agents/skills` in a project has that project's. A cloned project can bring such files with it, so the model is given nothing of one before you say yes. You are shown the file and asked when you first start it by its name, or when you press **Look at it** in **Settings**. Your answer is kept, counts for the command too, and is asked for again when the file changes.
+- A `[skills]` section of the setup file names other places:
 
 ```toml
 [skills]
 paths = ["/home/you/skills", "docs/skills"]
 ```
 
-Each path is one file or a folder of them. A path with nothing in front, like the second, is looked for in the folder the tools work in, so a chat about another folder reads that folder's skills. Write `~` out in full. A skill is a file ending in `.md` that starts with a name and a description:
+Each path is one file or a folder of them. A path with nothing in front, like the second, is looked for in the folder the tools work in, so a chat about another folder reads that folder's skills. Write `~` out in full. `folders = false` in the same section turns the first two off.
+
+A skill is a file ending in `.md` that starts with a name and a description:
 
 ```markdown
 ---
@@ -392,14 +402,16 @@ description: Write the release notes for a version of a program.
 Start with what changed for the reader.
 ```
 
-A folder with a `SKILL.md` is one skill, and the other files in it are not read as skills.
+A folder with a `SKILL.md` is one skill, and the other files in it are not read as skills. `$ARGUMENTS` in the text becomes what you write behind the name, and `$0`, `$1` and so on its single words. Where the text has none of them, what you wrote stands at its end.
 
 - **Settings** lists the skills that were read, what each is for and its file. A skill added or changed is read by the next chat you open.
 - Reading a skill changes nothing, so it runs without a question. What the model then does is asked about like anything else.
 - The model follows what a skill says, so name only places whose files you trust.
+- Some other apps run a command written in a skill while they read it. Here the model reads it as text, and the question about a project's skill says that there is one.
+- A `/` with a name that is no skill's is an ordinary message.
 - Where a `[tool_policy]` lists the tools that may run, the list needs `list_skills` and `activate_skill` too.
 - Where the model has no tools, it is given no skills.
-- A path that is not there is left out, and **Settings** names it. A file that is not a skill is passed over.
+- A path that is not there is left out, and **Settings** names it. It also names a `SKILL.md` that can't be used, and says why. Any other file that is not a skill is passed over.
 
 #### Files and pictures in a message
 

@@ -38,6 +38,7 @@ mod settings;
 mod setup;
 mod shell;
 mod sidebar;
+mod skills;
 mod transcript;
 mod turns;
 mod window;

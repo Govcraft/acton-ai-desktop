@@ -167,7 +167,6 @@ mod tests {
             changes: Changes::Ask,
             safeguards: Safeguards::default(),
             servers: [].into(),
-            skills: None,
             missing: Missing::default(),
         }
     }

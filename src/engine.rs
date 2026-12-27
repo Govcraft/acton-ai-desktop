@@ -57,7 +57,7 @@ use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
-use crate::skills::{self, Skill};
+use crate::skills;
 use crate::spent::{self, Keeper, Spent};
 use crate::trust::{self, Changes, Closed, Folder, NoFolder, Safeguards, Sandbox, Tools};
 
@@ -285,8 +285,9 @@ pub struct Engine {
     safeguards: Safeguards,
     /// The MCP servers this engine is connected to.
     servers: Arc<[Server]>,
-    /// The skills this engine has read, where the setup says to look.
-    skills: Option<Arc<[Skill]>>,
+    /// The way to the skills this engine has read, and for what the person
+    /// answers about a project's.
+    skills: skills::Bridge,
     /// What the setup names and this engine started without.
     missing: Missing,
     /// What is remembered about the project, or why this chat has none.
@@ -610,6 +611,9 @@ pub struct Launch {
     pub instructions: Wanted,
     /// Whether the chat has project memory, and which facts it uses.
     pub memory: memory::Wanted,
+    /// Where the person and a project keep skills by custom. `None` reads
+    /// only the ones the setup names.
+    pub skills: Option<skills::Places>,
     /// The person's own instructions, which the model is given with every
     /// message. `None` leaves it at the app's few words.
     pub own_instructions: Option<Arc<str>>,
@@ -633,6 +637,7 @@ impl Launch {
             spent: None,
             instructions: Wanted::Off(instructions::Off::ThisRun),
             memory: memory::Wanted::Off(memory::Off::ThisRun),
+            skills: None,
             own_instructions: None,
         }
     }
@@ -857,6 +862,7 @@ impl Engine {
             spent,
             instructions,
             memory: remembered,
+            skills: places,
             own_instructions,
         } = launch;
         // Whether the setup lists the tools that may run.
@@ -874,8 +880,9 @@ impl Engine {
         let closed = closed_here().and(closed).and(Closed {
             own: instructions
                 .kept_in()
-                .map(Path::to_path_buf)
                 .into_iter()
+                .chain(places.as_ref().and_then(skills::Places::kept_in))
+                .map(Path::to_path_buf)
                 .collect(),
             ..Closed::default()
         });
@@ -935,6 +942,18 @@ impl Engine {
             Model::Configured(config) => setup::copies_limit(config),
             Model::Signed(signed) => setup::copies_limit(&signed.config),
         };
+        // Where the engine looks for skills besides the places the setup
+        // names. A model without tools could not read one.
+        let places = places.filter(|_| match &model {
+            Model::Scripted(_) => true,
+            Model::Configured(config) => skills::by_custom(config),
+            Model::Signed(signed) => skills::by_custom(&signed.config),
+        });
+        let found_in = places
+            .as_ref()
+            .zip(folder.as_deref())
+            .map(|(places, folder)| places.folders(folder));
+        let by_custom = found_in.is_some();
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -946,6 +965,10 @@ impl Engine {
         let builder = with_model(builder, model, &tools, start, answer_with.as_deref())?;
         let builder = match written_by_the_keeper(source.as_ref()) {
             Some(file) => builder.config_file(file),
+            None => builder,
+        };
+        let builder = match found_in {
+            Some(folders) => builder.skill_folders(folders),
             None => builder,
         };
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
@@ -961,7 +984,7 @@ impl Engine {
         let missing = Missing::told_by(&heard, |text| secrets.taken_out_of(text));
 
         let servers = servers::connected(&ai, &named);
-        let skills = skills::read(&ai);
+        let (skills, skills_answered) = skills::open(&ai, by_custom);
 
         // Where the count stands as the engine starts: where the engines
         // before it in this run left it. One that keeps its count in a
@@ -987,7 +1010,7 @@ impl Engine {
         let prompt = system_prompt(
             own_instructions.as_deref(),
             &tools,
-            skills::told(skills.as_deref().unwrap_or_default()),
+            skills::told(ai.skills().as_deref()),
         );
         let mut runtime = ai.runtime().clone();
         let workspace = runtime
@@ -1262,7 +1285,7 @@ impl Engine {
                 .tracker()
                 .spawn(catalog::actor::carry(asked, looked)),
         );
-
+        drop(workspace.tracker().spawn(skills_answered.carry(ai.clone())));
         let intents = bridge.intents.clone();
         let (changes, no_tools) = match tools {
             ToolSetup::In { changes, .. } => (Some(changes), None),
@@ -1320,7 +1343,6 @@ impl Engine {
                 changes,
                 safeguards: self.safeguards.clone(),
                 servers: Arc::clone(&self.servers),
-                skills: self.skills.clone(),
                 missing: self.missing.clone(),
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
@@ -1385,6 +1407,13 @@ impl Engine {
     #[must_use]
     pub fn instruction_intents(&self) -> instructions::Intents {
         self.files_answered.clone()
+    }
+
+    /// The skills there are and the way to answer about a project's, for a
+    /// window.
+    #[must_use]
+    pub fn skills(&self) -> skills::Bridge {
+        self.skills.clone()
     }
 
     /// What the model was told of the project's memory as this engine
@@ -1557,6 +1586,7 @@ impl Engine {
         self.changes_asked.close();
         self.models_asked.close();
         self.files_answered.close();
+        self.skills.answers.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();
         }
@@ -1723,6 +1753,7 @@ pub async fn open_counting(
     let Background {
         instructions,
         memory,
+        skills: places,
     } = background;
     // Closed to the file tools also where the setup wants no such files.
     let answers = instructions.kept_in().map(Path::to_path_buf);
@@ -1840,6 +1871,7 @@ pub async fn open_counting(
         spent,
         instructions,
         memory,
+        skills: places,
         own_instructions,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
@@ -1924,6 +1956,9 @@ pub struct Background {
     pub instructions: Wanted,
     /// Whether its chats have project memory, and which facts they use.
     pub memory: memory::Wanted,
+    /// Where the person and a project keep skills by custom, which count
+    /// besides the ones a setup names.
+    pub skills: Option<skills::Places>,
 }
 
 /// Which model to start the engine on.

@@ -62,6 +62,13 @@ pub fn agents_key(answer: &EntryId, index: usize) -> CallKey {
     format!("{answer}-agent-{index}").into()
 }
 
+/// The key of the skill a message started: the question of `row`, or what
+/// was said at the place `said` of the answer `row`.
+pub fn skill_key(row: &EntryId, said: Option<usize>) -> CallKey {
+    let place = said.map_or_else(String::new, |said| format!("-said-{said}"));
+    format!("{row}{place}-skill").into()
+}
+
 /// The key of a question that belongs to no answer.
 pub fn alone_key(approval: &ApprovalId) -> CallKey {
     format!("{approval}-alone").into()
@@ -996,6 +1003,7 @@ mod tests {
             at,
             after,
             attached: Attached::default(),
+            skill: None,
         }
     }
 

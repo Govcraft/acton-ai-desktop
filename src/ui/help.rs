@@ -119,6 +119,11 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
             "Names a file or a folder of the project, from a list that follows what you type. A \
              picture goes along with the message.",
         )),
+        files.then_some(entry(
+            "/name",
+            "Starts the skill of that name, with what you write behind it. A list of the names \
+             follows what you type.",
+        )),
         Some(entry(
             "Paste",
             "Takes a picture you copied, too. It goes along with the message.",
@@ -331,7 +336,6 @@ mod tests {
             changes,
             safeguards: Safeguards::default(),
             servers: [].into(),
-            skills: None,
             missing: Missing::default(),
         }
     }

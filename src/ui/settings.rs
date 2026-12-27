@@ -41,6 +41,7 @@ use crate::settings::{
     here, offer,
 };
 use crate::setup::{Candidate, Origin};
+use crate::skills::SkillsView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Tools, shown};
 
@@ -61,6 +62,8 @@ pub(super) struct Shown<'a> {
     pub(super) answers: &'a Answers,
     /// The tools the model has in this chat.
     pub(super) tools: &'a Tools,
+    /// The skills there are.
+    pub(super) skills: &'a SkillsView,
     /// The `AGENTS.md` files and where each stands.
     pub(super) files: &'a InstructionsView,
     /// Why the chat uses no such file, where it does not.
@@ -1131,27 +1134,20 @@ fn servers(tools: &Tools, palette: Palette) -> Div {
         .child(note(format::servers_note(tools), palette))
 }
 
-/// The setup's skills: what each is for and the file it was read from.
-fn skills(tools: &Tools, home: Option<&Path>, palette: Palette) -> Div {
-    v_flex()
-        .gap(space::S4)
-        .child(label("SKILLS", palette))
-        .children(tools.skills().iter().map(|skill| {
-            v_flex()
-                .min_w_0()
-                .child(
-                    div()
-                        .typeset(Type::META)
-                        .child(SharedString::from(shown::name(&skill.name))),
-                )
-                .child(note(format::skill_purpose(skill), palette))
-                .child(note(format::folder(&skill.file, home), palette))
-        }))
+/// The skills, and the places the setup names for some that are not there.
+fn skills(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let Shown {
+        tools,
+        skills,
+        home,
+        ..
+    } = *shown;
+    super::skills::section(skills, home, palette, cx)
         .children(tools.missing().into_iter().flat_map(|missing| {
             let gone = missing.skills.iter();
             gone.map(|skills| not_there(format::folder(&skills.path, home), &skills.why, palette))
         }))
-        .child(note(format::skills_note(tools), palette))
+        .child(note(format::skills_note(tools, skills), palette))
 }
 
 /// Something the setup names that this chat goes without, and why.
@@ -1238,7 +1234,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 )
                 .child(held(shown, palette, cx))
                 .child(servers(shown.tools, palette))
-                .child(skills(shown.tools, shown.home, palette))
+                .child(skills(shown, palette, cx))
                 .children(guidance::own(shown.own_instructions, palette))
                 .child(guidance::list(
                     shown.files,

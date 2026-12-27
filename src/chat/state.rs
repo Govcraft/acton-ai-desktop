@@ -15,6 +15,7 @@ use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
+use acton_ai::skills::StartedSkill;
 use acton_ai::types::TurnId;
 
 use super::Queue;
@@ -64,6 +65,7 @@ impl Row {
             memory: Beside::default(),
             without: Arc::default(),
             attached: Attached::default(),
+            skill: None,
             unseen: None,
             made_with: None,
             said: Arc::default(),
@@ -147,6 +149,8 @@ pub struct Said {
     pub after: usize,
     /// The pictures that went with it, and the ones that did not.
     pub attached: Attached,
+    /// The skill it started, with the text the model was given.
+    pub skill: Option<Arc<StartedSkill>>,
 }
 
 /// One finished row of the conversation.
@@ -179,6 +183,8 @@ pub struct Row {
     pub without: Arc<[WentWithout]>,
     /// The pictures that went with a question, and the ones that did not.
     pub attached: Attached,
+    /// The skill a question started, with the text the model was given.
+    pub skill: Option<Arc<StartedSkill>>,
     /// The pictures an answer was given without. It is not saved with the
     /// chat.
     pub unseen: Option<Arc<Unseen>>,
@@ -370,6 +376,9 @@ pub enum NotSent {
     /// The chat never said that it has the message. It may have been lost
     /// when the chat was started again.
     Unheard,
+    /// It starts this skill of the project's, which the person has not said
+    /// yes to.
+    AsksFirst(Arc<str>),
     /// The chat did not take it.
     Refused,
 }

@@ -23,7 +23,7 @@ use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
-use crate::skills::Skill;
+use crate::skills::{self, Skill, SkillsView};
 use crate::trust::{self, Changes, Tools, shown};
 
 /// How many characters of the engine's reason stand in a line of the chat.
@@ -495,40 +495,40 @@ pub fn skill_purpose(skill: &Skill) -> String {
 
 /// What stands under the skills on the settings page.
 #[must_use]
-pub fn skills_note(tools: &Tools) -> &'static str {
+pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
+    let read = skills.read.as_deref();
+    let none = read.is_none_or(|read| skills::all(read).is_empty());
     match tools {
-        Tools::Off(_) => {
-            "The model has no tools in this chat, so it is given no skill of the setup file."
+        Tools::Off(_) => "The model has no tools in this chat, so there are no skills either.",
+        Tools::On { missing, .. } if none && !missing.skills.is_empty() => {
+            "No skill was read. The app looks again with the next chat."
         }
-        Tools::On { skills: None, .. } => {
+        Tools::On { .. } if none && skills.by_custom => {
+            "There is none. The app looks in ~/.agents/skills for your own, in .agents/skills of \
+             this chat's project, and where the setup file says. A skill is a folder with a \
+             SKILL.md that starts with a name and a description."
+        }
+        Tools::On { .. } if read.is_none() => {
             "The setup file names no place for skills. A [skills] section with paths = [...] \
              adds one, and the app reads it with the next chat."
         }
-        Tools::On {
-            skills: Some(skills),
-            missing,
-            ..
-        } if skills.is_empty() && !missing.skills.is_empty() => {
-            "No skill was read. The app looks again with the next chat."
-        }
-        Tools::On {
-            skills: Some(skills),
-            ..
-        } if skills.is_empty() => {
+        Tools::On { .. } if none => {
             "No skill was found where the setup file says to look. A skill is a file ending in \
              .md that starts with a name and a description."
         }
         Tools::On { changes, .. } => match changes {
             Changes::Ask => {
-                "They were read when this chat was opened. The model reads one without a \
-                 question. What it then does is asked about like anything else."
+                "They were read when this chat was opened. Type / in the message box to start \
+                 one yourself. The model reads one without a question. What it then does is asked about like anything else."
             }
             Changes::Refuse => {
-                "They were read when this chat was opened. The model can read one, and calls \
+                "They were read when this chat was opened. Type / in the message box to start \
+                 one yourself. The model can read one too, and calls \
                  that change something are still refused."
             }
             Changes::AsListed => {
-                "They were read when this chat was opened. The model can read one only if the \
+                "They were read when this chat was opened. Type / in the message box to start \
+                 one yourself. The model can read one only if the \
                  setup file's list of tools has list_skills and activate_skill."
             }
         },
@@ -1221,11 +1221,27 @@ pub fn not_sent(why: &NotSent) -> String {
                     that it is not in the chat before you send it again."
                 .to_owned();
         }
+        NotSent::AsksFirst(name) => {
+            return format!(
+                "Your message was not sent and is back in the box. {} is a skill of this project \
+                 that you have not said yes to.",
+                shown::name(name)
+            );
+        }
         NotSent::GoingBack => "the chat is going back to an earlier message",
         NotSent::Closed => "the chat was closed",
         NotSent::Refused => "the chat did not take it",
     };
     format!("Your message was not sent and is back in the box: {why}.")
+}
+
+/// Why the message in the box did not go after the person left out the
+/// skill it starts.
+pub fn skill_is_left_out(name: &str) -> String {
+    format!(
+        "Your message was not sent. It starts the skill {}, which is left out now.",
+        shown::name(name)
+    )
 }
 
 /// What the status row says while a model waits for the answer to finish.
@@ -1623,6 +1639,7 @@ mod tests {
     use std::sync::Arc;
 
     use acton_ai::llm::ReasoningEffort;
+    use acton_ai::skills::SkillSource;
 
     use super::*;
     use crate::missing::Missing;
@@ -2230,7 +2247,6 @@ mod tests {
             changes,
             safeguards: Safeguards::default(),
             servers,
-            skills: None,
             missing: Missing::default(),
         };
         let one = || {
@@ -2252,6 +2268,10 @@ mod tests {
             name: Arc::from("release-notes"),
             description: Arc::from(description),
             file: Arc::from(Path::new("/home/dana/skills/release-notes.md")),
+            source: SkillSource::Configured,
+            standing: None,
+            shown: None,
+            has_commands: false,
         }
     }
 
@@ -2270,23 +2290,32 @@ mod tests {
     fn the_page_says_what_became_of_the_skills() {
         use crate::trust::{Confinement, NoFolder, Safeguards};
 
-        let tools = |changes, skills: Option<Arc<[Skill]>>| Tools::On {
+        let tools = |changes| Tools::On {
             folder: PathBuf::from("/home/dana"),
             confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
-            skills,
             missing: Missing::default(),
         };
-        let one = || Some(Arc::from([skill("Write release notes.")]));
+        let read = |names: &[&str]| SkillsView {
+            read: Some(Arc::new(crate::skills::tests::read(names))),
+            ..SkillsView::default()
+        };
+        let one = read(&["release-notes"]);
+        let note = |changes, view: &SkillsView| skills_note(&tools(changes), view);
 
-        assert!(skills_note(&Tools::Off(NoFolder::Home)).contains("no tools"));
-        assert!(skills_note(&tools(Changes::Ask, None)).contains("names no place"));
-        assert!(skills_note(&tools(Changes::Ask, Some(Arc::default()))).contains("No skill"));
-        assert!(skills_note(&tools(Changes::Ask, one())).contains("without a question"));
-        assert!(skills_note(&tools(Changes::Refuse, one())).contains("still refused"));
-        assert!(skills_note(&tools(Changes::AsListed, one())).contains("activate_skill"));
+        assert!(skills_note(&Tools::Off(NoFolder::Home), &one).contains("no tools"));
+        assert!(note(Changes::Ask, &SkillsView::default()).contains("names no place"));
+        assert!(note(Changes::Ask, &read(&[])).contains("No skill was found"));
+        let looked = SkillsView {
+            by_custom: true,
+            ..read(&[])
+        };
+        assert!(note(Changes::Ask, &looked).contains("~/.agents/skills"));
+        assert!(note(Changes::Ask, &one).contains("without a question"));
+        assert!(note(Changes::Refuse, &one).contains("still refused"));
+        assert!(note(Changes::AsListed, &one).contains("activate_skill"));
     }
 
     #[test]
@@ -2300,7 +2329,6 @@ mod tests {
             changes: Changes::Ask,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
-            skills: Some(Arc::default()),
             missing: Missing {
                 servers: servers
                     .iter()
@@ -2336,7 +2364,7 @@ mod tests {
         // Neither note says that the setup names none.
         let gone = tools(&["notes"], &["/a"]);
         assert!(servers_note(&gone).starts_with("None is running"));
-        assert!(skills_note(&gone).starts_with("No skill was read"));
+        assert!(skills_note(&gone, &SkillsView::default()).starts_with("No skill was read"));
     }
 
     #[test]
@@ -2352,7 +2380,6 @@ mod tests {
                 notices: notices.iter().map(|notice| Arc::from(*notice)).collect(),
             },
             servers: Arc::default(),
-            skills: None,
             missing: Missing::default(),
         };
 
@@ -2397,7 +2424,6 @@ mod tests {
             changes: crate::trust::Changes::Ask,
             safeguards: crate::trust::Safeguards::default(),
             servers: Arc::default(),
-            skills: None,
             missing: Missing::default(),
         };
         let home = Path::new("/home/dana");

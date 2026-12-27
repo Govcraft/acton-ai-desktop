@@ -48,6 +48,7 @@ use super::reason::{self, Reason, Written};
 use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
+use super::skills::{Skills, Then};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{
@@ -83,6 +84,7 @@ use crate::settings::{
     Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
     offer,
 };
+use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::started::StartedIn;
 use crate::trust::{Folder, Tools};
@@ -228,6 +230,8 @@ pub struct Behind {
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
     pub answers: FilesIntents,
+    /// The skills there are, and the way to answer about a project's.
+    pub skills: skills::Bridge,
     /// How the chat stands and what the person is to be told, and where
     /// the window says whether they are at it.
     pub calls: CallsBridge,
@@ -365,6 +369,9 @@ pub struct ChatWindow {
     /// The list of files for what is typed behind an `@`. `None` where the
     /// model has no files.
     picks: Option<mentions::Files>,
+    /// The skills, the list of their names while one is typed, and the
+    /// question about one of the project's.
+    skills: Skills,
     /// The person's own instructions, as the model has them.
     own_instructions: Option<Arc<str>>,
     /// The file the window asks about, and since when. A question that has
@@ -515,6 +522,7 @@ pub struct ChatWindow {
     _feed: Task<()>,
     _settings: Task<()>,
     _files: Task<()>,
+    _skills: Task<()>,
     _calls: Task<()>,
     _signed: Option<Task<()>>,
     _saved: Task<()>,
@@ -586,6 +594,11 @@ impl ChatWindow {
             catalog,
             files: mut steering,
             answers: file_answers,
+            skills:
+                skills::Bridge {
+                    answers: skill_answers,
+                    feed: mut skills,
+                },
             calls:
                 CallsBridge {
                     here,
@@ -623,6 +636,18 @@ impl ChatWindow {
                     this.files = view;
                     this.ask_about_the_next_file(cx);
                     cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
+        let skills_now = Skills::new(skills.latest(), skill_answers);
+        let following = cx.spawn_in(window, async move |this, cx| {
+            while skills.changed().await {
+                let view = skills.latest();
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.show_skills(view, window, cx);
                 });
                 if shown.is_err() {
                     break;
@@ -836,6 +861,7 @@ impl ChatWindow {
             memory,
             facts,
             picks,
+            skills: skills_now,
             own_instructions,
             file_asked: None,
             reasons: HashMap::new(),
@@ -900,6 +926,7 @@ impl ChatWindow {
             _feed: feed,
             _settings: holding,
             _files: reading,
+            _skills: following,
             _calls: listening,
             _signed: signing,
             _saved: listing,
@@ -2770,6 +2797,12 @@ impl ChatWindow {
         if command == Some("") {
             return;
         }
+        // The person reads a project's skill before the model does.
+        if command.is_none() && self.skills.asks_first(sent) {
+            self.not_sent = None;
+            self.open_the_card_in_time(cx);
+            return;
+        }
         if command.is_none() && self.beside.has_to_wait() {
             cx.notify();
             return;
@@ -2979,16 +3012,18 @@ impl ChatWindow {
         if let Some(files) = &mut self.picks {
             files.put_there(&composer.value(), composer.cursor());
         }
+        self.skills.put_there(&composer.value());
         cx.notify();
     }
 
     /// The text or the cursor of the message box may have changed: a list
-    /// of files opens, follows what is typed, or closes.
+    /// of files or of skills opens, follows what is typed, or closes.
     fn follow_the_cursor(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.read(cx);
-        if let Some(files) = &mut self.picks
-            && files.follow(&composer.value(), composer.cursor())
-        {
+        let (text, cursor) = (composer.value(), composer.cursor());
+        let skills = self.skills.follow(&text);
+        let files = self.picks.as_mut();
+        if files.is_some_and(|files| files.follow(&text, cursor)) || skills {
             cx.notify();
         }
     }
@@ -3005,13 +3040,95 @@ impl ChatWindow {
     }
 
     /// Enter or Tab was pressed in the message box, before the box has seen
-    /// it. While files are listed it picks one. Behind a file that is
-    /// written out already, and where none fits, it does what it always
+    /// it. While skills or files are listed it picks one. Behind one that
+    /// is written out already, and where none fits, it does what it always
     /// does: Enter `sends` the message.
     fn pick_by_key(&mut self, sends: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pick_file(None, sends, window, cx) {
+        if self.pick_skill(None, sends, window, cx) || self.pick_file(None, sends, window, cx) {
             cx.stop_propagation();
         }
+    }
+
+    /// Puts the name of the skill at `place` of the list in the message, or
+    /// of the chosen one. `sends` is whether the key for it sends the
+    /// message where there is none. Whether one is picked.
+    pub(super) fn pick_skill(
+        &mut self,
+        place: Option<usize>,
+        sends: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(call) = self.skills.pick(place, sends) else {
+            return false;
+        };
+        self.write(&call, window, cx);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        true
+    }
+
+    /// The skills changed: an answer of the person's was kept, or not. The
+    /// message that waited for it goes.
+    fn show_skills(&mut self, view: SkillsView, window: &mut Window, cx: &mut Context<Self>) {
+        match self.skills.show(view) {
+            Some(Then::Send(name)) => {
+                let typed = self.composer.read(cx).value();
+                if self.skills.starts(&typed, &name) {
+                    self.submit(window, cx);
+                }
+            }
+            Some(Then::Keep(name)) => self.not_sent = Some(format::skill_is_left_out(&name)),
+            None => {}
+        }
+        self.open_the_card_in_time(cx);
+    }
+
+    /// Draws now, and once more when the card about a skill can be
+    /// answered.
+    fn open_the_card_in_time(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.skills.asks() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(OPENS_AFTER).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+
+    /// The person answered about the project's skill they are shown.
+    pub(super) fn answer_about_skill(&mut self, answer: FileAnswer, cx: &mut Context<Self>) {
+        self.skills.answer(answer);
+        cx.notify();
+    }
+
+    /// The person decides about the skill later. The message stays.
+    pub(super) fn put_off_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skills.put_off();
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The person wants to look at a project's skill that is not in use:
+    /// the chat asks about it, so the window goes back there.
+    pub(super) fn ask_again_about_skill(
+        &mut self,
+        shown: &FileShown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.skills.ask_again(shown);
+        self.back_to_the_chat(window, cx);
+        self.open_the_card_in_time(cx);
+    }
+
+    /// The person wants a project's skill left out from now on.
+    pub(super) fn leave_out_skill(&mut self, shown: FileShown, cx: &mut Context<Self>) {
+        self.skills.leave_out(shown);
+        cx.notify();
     }
 
     /// Puts the file at `place` of the list in the message, or the chosen
@@ -3211,7 +3328,7 @@ impl ChatWindow {
 
     /// Up or Down was pressed in the message box, before the box has seen
     /// it. Up in an empty box takes the last message that waits back.
-    /// While files are listed it goes through them.
+    /// While skills or files are listed it goes through them.
     /// Anything else is the box's, which moves its cursor. Where there is
     /// no line to move to, the key goes through the earlier messages.
     fn step(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
@@ -3219,7 +3336,7 @@ impl ChatWindow {
             cx.stop_propagation();
             return;
         }
-        if self.picks.as_mut().is_some_and(|files| files.step(way)) {
+        if self.skills.step(way) || self.picks.as_mut().is_some_and(|files| files.step(way)) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3590,8 +3707,10 @@ impl ChatWindow {
             self.back_to_the_chat(window, cx);
         } else if let Some(approval) = self.writing_no(window, cx) {
             self.leave_no(&approval, window, cx);
-        } else if self.picks.as_mut().is_some_and(mentions::Files::close) {
+        } else if self.skills.close() || self.picks.as_mut().is_some_and(mentions::Files::close) {
             cx.notify();
+        } else if self.skills.asks() {
+            self.put_off_skill(window, cx);
         } else if self.is_working() {
             self.stop_answer();
         } else if self.back.is_some() {
@@ -3796,6 +3915,7 @@ impl ChatWindow {
             now: format::now(),
             answers: &self.answers,
             tools: &self.tools,
+            skills: self.skills.view(),
             files: &self.files,
             files_off: self.files_off,
             memory: &self.memory,
@@ -4099,7 +4219,8 @@ impl ChatWindow {
             .picks
             .as_ref()
             .and_then(mentions::Files::list)
-            .map(|picker| mentions::list(picker, palette, cx));
+            .map(|picker| mentions::list(picker, palette, cx))
+            .or_else(|| self.skills.list(palette, cx));
         v_flex()
             .flex_none()
             .px(space::S7)
@@ -4339,7 +4460,13 @@ impl Render for ChatWindow {
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
                             .children(self.questions_alone(height, palette, cx))
-                            .children(self.file_question(palette, cx))
+                            // One question about a file at a time, and the
+                            // one the person's message waits for first.
+                            .children(if self.skills.asks() {
+                                self.skills.card(chrome::home().as_deref(), palette, cx)
+                            } else {
+                                self.file_question(palette, cx)
+                            })
                             .children(guidance::news(
                                 &self.files,
                                 chrome::home().as_deref(),

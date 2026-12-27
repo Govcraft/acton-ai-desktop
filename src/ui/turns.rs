@@ -245,9 +245,13 @@ impl Turn {
                 .question
                 .as_ref()
                 .map_or(0, |question| question.attached.says()),
+            skill: self
+                .question
+                .as_ref()
+                .is_some_and(|question| question.skill.is_some()),
             meanwhile: self
                 .meanwhile()
-                .map(|said| (said.text.len(), said.attached.says()))
+                .map(|said| (said.text.len(), said.attached.says(), said.skill.is_some()))
                 .collect(),
         }
     }
@@ -266,7 +270,8 @@ struct Shape<'a> {
     checked: bool,
     without: usize,
     attached: usize,
-    meanwhile: Vec<(usize, usize)>,
+    skill: bool,
+    meanwhile: Vec<(usize, usize, bool)>,
 }
 
 /// What a chat is named after: its first question, or the first command of
@@ -815,6 +820,7 @@ mod tests {
                 at: 0,
                 after: 1,
                 attached: crate::mention::Attached::default(),
+                skill: None,
             }]
             .into(),
             ..Row::complete(Role::Assistant, "first")

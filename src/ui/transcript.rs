@@ -26,6 +26,7 @@ use super::own_command;
 use super::proposal;
 use super::remembered;
 use super::sent;
+use super::skills;
 use super::turns::{self, Answer, Turn};
 use crate::chat::{
     Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
@@ -79,6 +80,10 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                         .as_ref()
                         .and_then(|row| mentions::beside(&row.attached, palette)),
                 )
+                .children(turn.question.as_ref().and_then(|row| {
+                    let key = calls::skill_key(&row.id, None);
+                    skills::beside(row.skill.as_ref(), key, turn.number, tooling, palette)
+                }))
                 .children(
                     turn.question
                         .as_ref()
@@ -437,10 +442,12 @@ impl Pieces<'_> {
                     let key = calls::agents_key(id, index);
                     calls::call(key, Some(self.turn), tool, tooling, palette)
                 }),
-                Part::Said(index) => self
-                    .said
-                    .get(index)
-                    .map(|said| meanwhile(said, palette).into_any_element()),
+                Part::Said(index) => self.said.get(index).map(|said| {
+                    let key = calls::skill_key(id, Some(index));
+                    let skill = said.skill.as_ref();
+                    let skill = skills::beside(skill, key, self.turn, tooling, palette);
+                    meanwhile(said, palette).children(skill).into_any_element()
+                }),
             })
             .collect()
     }

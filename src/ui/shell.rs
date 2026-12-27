@@ -460,6 +460,7 @@ impl Shell {
                             catalog: engine.catalog(),
                             files: engine.instructions(),
                             answers: engine.instruction_intents(),
+                            skills: engine.skills(),
                             calls: engine.calls(),
                             memory: engine.memory(),
                             facts: engine.facts(),
