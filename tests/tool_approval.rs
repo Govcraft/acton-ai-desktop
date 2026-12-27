@@ -185,7 +185,7 @@ fn invocation(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
 /// The engine looks for the folders itself, so the test does too: whether
 /// one is there, and nothing of what is in it.
 fn as_the_sandbox_being_off_calls_for(notices: &[std::sync::Arc<str>]) -> bool {
-    let saved_here = acton_ai_desktop::account::service::sign_ins_here()
+    let saved_here = acton_ai::safe_defaults::sign_in_folders()
         .iter()
         .any(|folder| folder.is_dir());
     match notices {

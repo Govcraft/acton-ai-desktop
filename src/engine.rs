@@ -1722,7 +1722,7 @@ pub async fn open_counting(
 /// a ChatGPT sign-in can be kept in, and those of the app's own files.
 fn closed_here() -> Closed {
     Closed {
-        sign_ins: crate::account::service::sign_ins_here(),
+        sign_ins: acton_ai::safe_defaults::sign_in_folders(),
         own: crate::library::place::folders_here(),
     }
 }

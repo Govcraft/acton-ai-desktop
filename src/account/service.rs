@@ -38,34 +38,12 @@ pub const STAND_IN: &str = "ACTON_AI_DESKTOP_CHATGPT_STAND_IN";
 /// folder. A stand-in must never write over the person's real sign-in.
 const STAND_IN_FOLDER: &str = "chatgpt-stand-in";
 
-/// The `acton-ai` command's name for its own configuration folder, where
-/// it keeps its own sign-in.
-const COMMAND: &str = "acton-ai";
-
 /// Where the sign-in is kept, if the system has a place for the app's
 /// configuration. A sign-in with a stand-in has a folder of its own.
 #[must_use]
 pub fn credentials(config_dir: Option<&Path>, stand_in: bool) -> Option<PathBuf> {
     let folder = if stand_in { STAND_IN_FOLDER } else { FOLDER };
     config_dir.map(|dir| dir.join(APP).join(folder))
-}
-
-/// Every folder a ChatGPT sign-in can be kept in on a machine with this
-/// configuration folder: the app's, the app's for a stand-in, and the
-/// `acton-ai` command's. A model's tools get none of them.
-#[must_use]
-pub fn sign_ins(config_dir: Option<&Path>) -> Vec<PathBuf> {
-    credentials(config_dir, false)
-        .into_iter()
-        .chain(credentials(config_dir, true))
-        .chain(config_dir.map(|dir| dir.join(COMMAND).join(FOLDER)))
-        .collect()
-}
-
-/// Every folder a ChatGPT sign-in can be kept in on this machine.
-#[must_use]
-pub fn sign_ins_here() -> Vec<PathBuf> {
-    sign_ins(dirs::config_dir().as_deref())
 }
 
 /// The stand-in this run of the app was told to use in OpenAI's place.
@@ -343,17 +321,17 @@ mod tests {
     }
 
     #[test]
-    fn every_sign_in_on_the_machine_is_kept_from_the_tools() {
-        assert_eq!(
-            sign_ins(Some(Path::new("/home/dana/.config"))),
-            [
-                "/home/dana/.config/acton-ai-desktop/chatgpt",
-                "/home/dana/.config/acton-ai-desktop/chatgpt-stand-in",
-                "/home/dana/.config/acton-ai/chatgpt",
-            ]
-            .map(PathBuf::from)
-        );
-        assert!(sign_ins(None).is_empty());
+    fn the_engines_list_of_sign_ins_has_the_folders_this_app_uses() {
+        // The list is what every engine keeps its tools out of. If a folder
+        // here gets another name, the engine's list has to have it too.
+        let listed = acton_ai::safe_defaults::sign_in_folders();
+        let config = dirs::config_dir();
+        for stand_in in [false, true] {
+            let Some(folder) = credentials(config.as_deref(), stand_in) else {
+                continue;
+            };
+            assert!(listed.contains(&folder), "{}", folder.display());
+        }
     }
 
     #[test]
