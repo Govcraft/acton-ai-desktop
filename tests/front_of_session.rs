@@ -12,7 +12,6 @@ use acton_ai::approval::desk::Approvals;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::prelude::*;
 use acton_ai::safe_defaults::SafeDefaults;
-use acton_ai::session::asked::Presence;
 use acton_ai::session::chat::CLOSE_LIMIT;
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::shell::ShellOptions;
@@ -20,6 +19,8 @@ use acton_ai_desktop::chat::front::{self, Front, Start};
 use acton_ai_desktop::chat::{
     Answer, ApprovalId, ChatView, Consent, Ending, Intent, NotSent, Role,
 };
+use acton_ai_desktop::opening::{Again, Open, Standing};
+use acton_ai_desktop::records::Recording;
 use acton_ai_desktop::roster::Roster;
 use acton_ai_testkit::{MockServer, Round};
 use runtime::sync::watch;
@@ -44,14 +45,16 @@ struct Asked {
 
 struct Rig {
     ai: ActonAI,
+    /// Where chats are opened.
+    sessions: ActorHandle,
     session: Session,
     above: SupervisorHandle,
     front: SupervisedChild,
     shown: watch::Receiver<ChatView>,
     /// It answers for as long as it is held.
     model: MockServer,
-    /// Somebody sits at the window for as long as it is held.
-    _somebody: Presence,
+    /// The chat as it is open, with somebody at the window.
+    standing: watch::Sender<Standing>,
     _folder: tempfile::TempDir,
 }
 
@@ -84,16 +87,22 @@ impl Rig {
             .with_commands(ShellOptions::new().dir(folder.path()))
             .ask(&sessions)
             .await?;
-        let somebody = session.attend().await;
-
+        let standing = watch::Sender::new(Standing::from(Open {
+            nth: 0,
+            conversation,
+            session: session.clone(),
+            recording: Recording::default(),
+            saved_as: None,
+            somebody: Arc::new(session.attend().await),
+        }));
         let start = Start {
             ai: ai.clone(),
-            session: session.clone(),
+            standing: standing.subscribe(),
+            reopener: None,
             chat: None,
             roster: Roster::of(&ai, Vec::new()),
             each_time: asked.each_time.into_iter().map(Arc::from).collect(),
             books: None,
-            recording: None,
             keys: None,
             caps: Arc::default(),
             spend: None,
@@ -102,6 +111,7 @@ impl Rig {
             by_list: false,
             pictures: None,
             remembers: false,
+            goes_back: false,
         };
         let feed = watch::Sender::new(asked.before);
         let shown = feed.subscribe();
@@ -119,12 +129,13 @@ impl Rig {
             .await?;
         Ok(Self {
             ai,
+            sessions,
             session,
             above,
             front,
             shown,
             model,
-            _somebody: somebody,
+            standing,
             _folder: folder,
         })
     }
@@ -150,6 +161,25 @@ impl Rig {
                 self.shown.borrow()
             )),
         }
+    }
+
+    /// The chat went back, and is open again with nothing in it.
+    async fn opens_again(&mut self) -> Outcome {
+        let conversation = self.ai.conversation().build().await;
+        let session = OpenSession::new(&self.ai, &conversation)
+            .ask(&self.sessions)
+            .await?;
+        self.session = session.clone();
+        let nth = self.standing.borrow().open.nth + 1;
+        self.standing.send_replace(Standing::from(Open {
+            nth,
+            conversation,
+            somebody: Arc::new(session.attend().await),
+            session,
+            recording: Recording::default(),
+            saved_as: None,
+        }));
+        Ok(())
     }
 
     /// Ends this front, and waits until the next one runs.
@@ -449,5 +479,63 @@ async fn a_message_for_a_chat_that_is_closed_comes_back_and_keeps_nobody_waiting
     let view = rig.until(|view| view.queue.is_handed_over()).await?;
     assert!(view.queue.is_empty());
     assert_eq!(rig.model.request_count(), 1);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn what_is_sent_while_the_chat_goes_back_is_for_the_chat_that_goes_on() -> Outcome {
+    let script = vec![Round::text("One."), Round::text("Two.")];
+    let mut rig = Rig::start(script, Asked::default()).await?;
+    rig.says("first").await?;
+    rig.until(rests_with(2)).await?;
+
+    rig.standing
+        .send_modify(|standing| standing.again = Again::Opening);
+    rig.until(|view| view.again == Again::Opening).await?;
+    rig.session.close(CLOSE_LIMIT).await;
+    rig.says("second").await?;
+    // What it cannot do while it is not open is not offered.
+    let view = rig.until(|view| view.again == Again::Opening).await?;
+    assert!(view.is_putting_back() && view.returned.is_empty());
+
+    rig.opens_again().await?;
+    let view = rig
+        .until(|view| view.opening == 1 && rests_with(2)(view))
+        .await?;
+    assert_eq!(
+        (&*view.settled[0].text, &view.again),
+        ("second", &Again::No)
+    );
+    assert!(view.returned.is_empty());
+    let sent = rig.model.requests();
+    let last = serde_json::to_string(&sent[1]["messages"])?;
+    assert_eq!(sent.len(), 2);
+    assert!(last.contains("second") && !last.contains("first"));
+
+    // A front that starts again goes on from there.
+    rig.restart().await?;
+    let view = rig.until(rests_with(2)).await?;
+    assert_eq!(view.opening, 1);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn a_message_comes_back_when_the_chat_cannot_be_opened_again() -> Outcome {
+    let rig = Rig::start(vec![Round::text("One.")], Asked::default()).await?;
+    rig.standing
+        .send_modify(|standing| standing.again = Again::Opening);
+    rig.until(|view| view.again == Again::Opening).await?;
+    rig.session.close(CLOSE_LIMIT).await;
+    rig.says("first").await?;
+
+    let failed = Again::Failed(Arc::from("the disk is full"));
+    rig.standing
+        .send_modify(|standing| standing.again = failed.clone());
+    let view = rig.until(|view| !view.returned.is_empty()).await?;
+    assert_eq!(view.again, failed);
+    assert_eq!(&*view.returned[0].text, "first");
+    assert_eq!(view.returned[0].why, NotSent::Closed);
+    assert!(!view.is_putting_back() && view.retry().is_none());
+    assert_eq!(rig.model.requests().len(), 0);
     rig.stop().await
 }

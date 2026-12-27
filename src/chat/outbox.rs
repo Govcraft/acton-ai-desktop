@@ -11,6 +11,10 @@
 //! When a choice was not taken, the messages behind it were meant for a
 //! model that will not answer them. They go to the session all the same,
 //! and wait there until the person sends them.
+//!
+//! While the chat goes back to an earlier message its session takes nothing,
+//! and it may be another one after that. What the person does meanwhile
+//! stays here until the chat is open again.
 
 use std::collections::VecDeque;
 
@@ -63,6 +67,8 @@ pub(super) struct Outbox {
     refused: bool,
     /// Whether the session was last told to pause, and not yet to go on.
     paused: bool,
+    /// Whether nothing goes now, because the chat goes back.
+    held: bool,
 }
 
 impl Outbox {
@@ -77,9 +83,25 @@ impl Outbox {
         self.items.push_back(Item::First(errand));
     }
 
+    /// Has everything stay, or go again.
+    pub(super) const fn hold(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    /// The chat has another session, which nobody has told anything. It is
+    /// to pause where the last one was.
+    pub(super) fn begin_anew(&mut self) {
+        if std::mem::take(&mut self.paused) {
+            self.items.push_front(Item::Ready(Parcel::Pause));
+        }
+    }
+
     /// What can go now, in order.
     pub(super) fn ready(&mut self) -> Vec<Parcel> {
         let mut ready = Vec::new();
+        if self.held {
+            return ready;
+        }
         let mut held = false;
         while let Some(item) = self.items.pop_front() {
             match item {
@@ -120,7 +142,7 @@ impl Outbox {
     /// The errand to run now: the one at the head, unless it is being run
     /// already.
     pub(super) fn begin(&mut self) -> Option<Errand> {
-        let Some(Item::First(errand)) = self.items.front() else {
+        let Some(Item::First(errand)) = self.items.front().filter(|_| !self.held) else {
             return None;
         };
         (!std::mem::replace(&mut self.running, true)).then(|| errand.clone())
@@ -289,5 +311,36 @@ mod tests {
         assert_eq!(names(&outbox.ready()), held);
         outbox.post(message());
         assert_eq!(names(&outbox.ready()), ["submit"]);
+    }
+
+    #[test]
+    fn nothing_goes_while_the_chat_goes_back() {
+        let mut outbox = Outbox::default();
+        outbox.hold(true);
+        outbox.post_errand(read("look at @one.png"));
+        outbox.post(message());
+        assert_eq!(outbox.begin(), None);
+        assert_eq!(names(&outbox.ready()), [""; 0]);
+        assert!(!outbox.is_empty());
+
+        outbox.hold(false);
+        assert!(outbox.begin().is_some());
+        outbox.read(message());
+        assert_eq!(names(&outbox.ready()), ["submit", "submit"]);
+    }
+
+    #[test]
+    fn another_session_is_paused_where_the_last_one_was() {
+        let mut outbox = Outbox::default();
+        outbox.post(Parcel::Pause);
+        assert_eq!(names(&outbox.ready()), ["pause"]);
+        outbox.post(message());
+        outbox.begin_anew();
+        assert_eq!(names(&outbox.ready()), ["pause", "submit"]);
+
+        outbox.post(Parcel::Resume);
+        assert_eq!(names(&outbox.ready()), ["resume"]);
+        outbox.begin_anew();
+        assert!(outbox.is_empty());
     }
 }

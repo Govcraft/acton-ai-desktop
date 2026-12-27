@@ -1,35 +1,47 @@
-//! Going back to before a message: which files that would put back, and what
-//! became of them.
+//! Going back to before a message: what that would do, and what became of
+//! it.
 //!
-//! The engine keeps a copy of each file a turn changes ([`crate::copies`])
-//! and says what a going back would find. It also works out what the turns
-//! from a message on did, from the chat's rows ([`back::points`]). What is
-//! here is what the person is shown of that, as data, and the words are the
-//! window's.
+//! The engine's session of the chat does all of it
+//! ([`acton_ai::session::back`]). It says what the turns from a message on
+//! did, puts the files back and has the chat go on from there. What is here
+//! is what the person is shown of that, as data, and what they pick, as a
+//! message for the session. The words are the window's.
 //!
 //! Nothing goes back until the person picks it. What cannot be known is said
 //! to be unknown: a turn without copies may have changed files.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use acton_ai::kept_files::{FileChange, FileNow, Restored, TurnChanges, WhyLeft};
-use acton_ai::session::back::{self, Work};
-use acton_ai::session::note;
-use acton_ai::session::row::{self, What};
+use acton_ai::kept_files::FileChange;
+use acton_ai::session::back::{
+    ConversationBack, Done, FilesBack, GoBack, GoneBack, NotBack, Places, Work,
+};
 use acton_ai::types::TurnId;
-use serde_json::Value;
 
-use super::state::{EntryId, Role, Row};
-use super::tools::{Progress, ToolCall};
+use super::state::EntryId;
+use crate::library::ChatId;
 
 /// The message the person thinks of going back to, and how far that is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Back {
-    /// The message. Files go back to how they were before it was sent.
+    /// The message. The chat and its files go back to before it was sent.
     pub at: EntryId,
     /// How it stands.
     pub stands: Stands,
+}
+
+impl Back {
+    /// The same for a front that will not hear the engine's answer, because
+    /// another one asked.
+    pub(super) fn without_its_answer(self) -> Option<Self> {
+        let stands = match self.stands {
+            Stands::Looking => return None,
+            Stands::Going => Stands::Unknown,
+            stands => stands,
+        };
+        Some(Self { stands, ..self })
+    }
 }
 
 /// How far a going back is.
@@ -39,203 +51,247 @@ pub enum Stands {
     Looking,
     /// The person can pick. Nothing was done yet.
     Offered(Offer),
-    /// The files are being put back.
+    /// It is being done.
     Going,
-    /// It is done.
+    /// The files are back, and the chat goes on where it is.
     Done(Done),
     /// Nothing was done, and why.
-    Failed(Arc<str>),
+    Refused(NotBack),
+    /// The engine did not say what was changed. Nothing was done.
+    Unread,
     /// Nobody said in time which files went back. Some may have, and some
     /// may be on their way.
     Unknown,
 }
 
 /// What the person can pick from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Offer {
     /// What the model did from the message on.
     pub work: Work,
     /// The engine's name for the last going back, while it can be undone.
     pub undo: Option<TurnId>,
+    /// Why nothing is known of the files, when that failed.
+    pub files_unknown: Option<Arc<str>>,
 }
 
 impl Offer {
-    /// The files that go back without a word more from the person: those
-    /// that are as the model or a command of its left them.
-    pub fn goes_back(&self) -> impl Iterator<Item = &FileChange> {
-        self.work.files.iter().filter(|file| goes(file))
+    /// What there is to pick from at the message `at`. `None` when the chat
+    /// has no such message of the person's.
+    pub(super) fn of(places: Places, at: &EntryId) -> Option<Self> {
+        let point = places.points.into_iter().find(|point| point.at == *at)?;
+        Some(Self {
+            work: point.since,
+            undo: places.undo,
+            files_unknown: places.files_unknown,
+        })
     }
 
-    /// The files that stay unless the person names them, because somebody
-    /// else changed or removed them.
-    pub fn asks_for(&self) -> impl Iterator<Item = &FileChange> {
-        self.work.files.iter().filter(|file| can_be_named(file))
+    /// What to ask the session for when the person wants the files put back,
+    /// and `also` those of them that somebody else changed. With
+    /// `set_aside_as` the chat goes back with them, and what it held is kept
+    /// under that name. `None` when there is nothing to do.
+    pub(super) fn put_back(
+        &self,
+        at: &EntryId,
+        also: &[PathBuf],
+        set_aside_as: Option<String>,
+    ) -> Option<GoBack> {
+        let named: Vec<&FileChange> = self
+            .work
+            .asks_for()
+            .filter(|file| also.contains(&file.path))
+            .collect();
+        let any = !named.is_empty() || self.work.goes_back().next().is_some();
+        let asked = match (any, set_aside_as) {
+            (true, Some(name)) => GoBack::both(at.clone(), name),
+            (true, None) => GoBack::files(at.clone()),
+            (false, Some(name)) => GoBack::conversation(at.clone(), name),
+            (false, None) => return None,
+        };
+        Some(named.into_iter().fold(asked, GoBack::naming))
     }
-
-    /// The files that stay whatever the person picks.
-    pub fn stays(&self) -> impl Iterator<Item = &FileChange> {
-        self.work
-            .files
-            .iter()
-            .filter(|file| !goes(file) && !can_be_named(file))
-    }
 }
 
-const fn goes(file: &FileChange) -> bool {
-    matches!(file.now, FileNow::AsLeft | FileNow::CommandToo)
-}
-
-const fn can_be_named(file: &FileChange) -> bool {
-    matches!(file.now, FileNow::ChangedSince | FileNow::Gone)
-}
-
-/// What a going back is of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Did {
-    /// The files went back to before a message.
-    PutBack,
-    /// An earlier going back was undone.
-    Undid,
-}
-
-/// A file that was put back.
+/// What came of taking the chat itself back. It is said until the person
+/// puts it away or sends something.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PutFile {
-    /// The file.
-    pub path: PathBuf,
-    /// Whether it is there now. One that the model made is gone again.
-    pub there: bool,
+pub struct Came {
+    /// The row of the message that was gone back to, as it was in the chat
+    /// before. No two goings back have the same.
+    pub at: EntryId,
+    /// What the message said. After the chat went back it is the person's
+    /// to change and send again.
+    pub message: Arc<str>,
+    /// Whether the chat went back.
+    pub went: Went,
+    /// How many files went back and how many stayed as they are. `None`
+    /// where files were not asked for or nothing is known of them.
+    pub files: Option<(usize, usize)>,
 }
 
-/// What came of a going back.
+/// Whether the chat went back.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Done {
-    /// Which it was.
-    pub did: Did,
-    /// The files that are again as they were.
-    pub files: Vec<PutFile>,
-    /// The files that stayed as they are, and why.
-    pub left: Vec<(PathBuf, WhyLeft)>,
-    /// The engine's name for it, by which it can be undone. `None` when
-    /// nothing was put back.
-    pub undo: Option<TurnId>,
+pub enum Went {
+    /// It goes on from before the message. What it held is kept as the
+    /// chat named here, which is `None` only for one that is not the app's.
+    Back(Option<ChatId>),
+    /// It goes on as it was, and why. `None` when it was left because nobody
+    /// knows which files went back.
+    Stayed(Option<Arc<str>>),
+    /// The engine did not say, and why. What the chat holds now shows it.
+    Unknown(Arc<str>),
 }
 
-impl Done {
-    /// What a going back came to, from what the engine says of the files.
-    /// `is_there` looks whether a file is there now.
-    #[must_use]
-    pub fn of(did: Did, restored: Restored, is_there: impl Fn(&Path) -> bool) -> Self {
+/// What there is to show once the engine has answered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Outcome {
+    /// How the going back stands, on the card of its message. `None` when
+    /// the card is over.
+    pub(super) stands: Option<Stands>,
+    /// What came of taking the chat back, where that was asked for.
+    pub(super) came: Option<Came>,
+    /// Whether the session ended with it, so that the chat has to be opened
+    /// again.
+    pub(super) ended: bool,
+}
+
+impl Outcome {
+    /// Of the answer about going back to `at`. `None` for an answer that
+    /// never came: the files may be back or not.
+    pub(super) fn of(at: &EntryId, answer: Option<Result<GoneBack, NotBack>>) -> Self {
+        let gone = match answer {
+            Some(Ok(gone)) => gone,
+            Some(Err(why)) => return Self::standing(Stands::Refused(why)),
+            None => return Self::standing(Stands::Unknown),
+        };
+        let GoneBack {
+            message,
+            files,
+            conversation,
+            ..
+        } = gone;
+        let counted = match &files {
+            Some(FilesBack::Done(done)) => Some((done.files.len(), done.left.len())),
+            _ => None,
+        };
+        let stands = files.map(|files| match files {
+            FilesBack::Done(done) => Stands::Done(done),
+            _ => Stands::Unknown,
+        });
+        let (went, ended) = match conversation {
+            None => return Self::standing(stands.unwrap_or(Stands::Unknown)),
+            Some(ConversationBack::GoesOn { set_aside, .. }) => {
+                (Went::Back(ChatId::of_session(&set_aside)), true)
+            }
+            Some(ConversationBack::Stays { why }) => (Went::Stayed(why), false),
+            Some(ConversationBack::Unknown { why }) => (Went::Unknown(why), true),
+            Some(_) => (Went::Stayed(None), false),
+        };
         Self {
-            did,
-            files: restored
-                .put_back
-                .into_iter()
-                .map(|file| PutFile {
-                    there: is_there(&file.path),
-                    path: file.path,
-                })
-                .collect(),
-            left: restored.left,
-            undo: restored.undo,
+            // The card belongs to a message of the chat as it was.
+            stands: stands.filter(|_| !ended),
+            came: Some(Came {
+                at: at.clone(),
+                message: message.map(|said| said.text).unwrap_or_default(),
+                went,
+                files: counted,
+            }),
+            ended,
         }
     }
-}
 
-/// What going back to before the message `at` would undo, and the going
-/// back that can still be undone. `None` when there is no such message.
-#[must_use]
-pub fn offer(settled: &[Row], changes: &[TurnChanges], at: &EntryId) -> Option<Offer> {
-    let nth = settled
-        .iter()
-        .filter(|row| row.role == Role::User)
-        .position(|row| row.id == *at)?;
-    let rows: Vec<row::Row> = settled.iter().filter_map(as_the_engine_has_it).collect();
-    // One for each message, in the order they were sent.
-    let point = back::points(&rows, changes).into_iter().nth(nth)?;
-    Some(Offer {
-        work: point.since,
-        undo: back::undoable(changes).map(|last| last.turn.clone()),
-    })
-}
-
-/// A row as [`back::points`] reads it: which message it is, or which turn,
-/// and the calls that turn made. A command of the person's own is neither.
-fn as_the_engine_has_it(row: &Row) -> Option<row::Row> {
-    let what = match row.role {
-        Role::User => What::Question(row::Question::new(Arc::clone(&row.text))),
-        Role::Assistant => {
-            let mut answer = row::Answer::default();
-            answer.turn.clone_from(&row.turn);
-            answer.tools = row.tools.iter().map(call).collect();
-            What::Answer(Arc::new(answer))
+    const fn standing(stands: Stands) -> Self {
+        Self {
+            stands: Some(stands),
+            came: None,
+            ended: false,
         }
-        Role::Command => return None,
-    };
-    Some(row::Row::new(what))
-}
-
-/// A call without what it was given and what it returned: only which tool
-/// it was and whether that worked is asked for.
-fn call(tool: &ToolCall) -> note::Tool {
-    let mut call = note::Tool::new(
-        &*tool.call,
-        &*tool.name,
-        Value::Null,
-        note::Consent::NotAsked,
-    );
-    if let Progress::Finished { success, .. } = &tool.progress {
-        call.result = Some(note::Returned::new(*success, ""));
     }
-    call
 }
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::session::row::Question;
+    use acton_ai::types::ConversationId;
+
     use super::*;
 
-    #[test]
-    fn a_turn_without_copies_is_not_known_and_never_one_that_changed_nothing() {
-        let mut named = Row::complete(Role::Assistant, "Written.");
-        named.turn = Some(TurnId::new());
-        let rows = [
-            Row::complete(Role::User, "one"),
-            Row::complete(Role::Assistant, "Written."),
-            Row::complete(Role::User, "two"),
-            named,
-        ];
+    fn gone(files: Option<FilesBack>, conversation: Option<ConversationBack>) -> GoneBack {
+        let mut gone = GoneBack::default();
+        gone.message = Some(Question::new("one"));
+        gone.files = files;
+        gone.conversation = conversation;
+        gone
+    }
 
-        // Nobody knows the name of the first, and the second is on no list.
-        let unknown = |at: usize| {
-            let offer = offer(&rows, &[], &rows[at].id).expect("it is a message");
-            assert_eq!(offer.work.before, None);
-            assert_eq!(offer.undo, None);
-            offer.work.unknown
+    fn unknown() -> FilesBack {
+        FilesBack::Unknown {
+            why: Arc::from("no answer"),
+        }
+    }
+
+    #[test]
+    fn a_message_the_chat_does_not_have_offers_nothing() {
+        assert_eq!(Offer::of(Places::default(), &EntryId::new()), None);
+    }
+
+    #[test]
+    fn with_no_file_to_put_back_only_the_chat_can_go() {
+        let (offer, at) = (Offer::default(), EntryId::new());
+        let also = [PathBuf::from("/work/notes.txt")];
+        // The file was never on the list.
+        assert!(offer.put_back(&at, &also, None).is_none());
+        assert!(
+            offer
+                .put_back(&at, &[], Some("before".to_owned()))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_chat_that_went_back_is_opened_again_and_says_so_beside_the_box() {
+        let (at, before) = (EntryId::new(), ChatId::new());
+        let went = ConversationBack::GoesOn {
+            conversation: ConversationId::new(),
+            set_aside: before.to_string(),
         };
-        assert_eq!(unknown(0), 2);
-        assert_eq!(unknown(2), 1);
+        let outcome = Outcome::of(&at, Some(Ok(gone(None, Some(went)))));
+        assert_eq!((outcome.stands, outcome.ended), (None, true));
+        let came = outcome.came.expect("the chat was asked for");
+        assert_eq!((&came.at, &*came.message), (&at, "one"));
+        assert_eq!((came.went, came.files), (Went::Back(Some(before)), None));
     }
 
     #[test]
-    fn only_a_message_of_the_person_can_be_gone_back_to() {
-        let rows = [
-            Row::complete(Role::User, "one"),
-            Row::complete(Role::Assistant, "first"),
-        ];
-        assert_eq!(offer(&rows, &[], &rows[1].id), None);
-        assert_eq!(offer(&rows, &[], &EntryId::new()), None);
+    fn a_chat_nobody_knows_of_is_opened_again_to_see() {
+        let why: Arc<str> = Arc::from("the store did not say");
+        let lost = ConversationBack::Unknown {
+            why: Arc::clone(&why),
+        };
+        let outcome = Outcome::of(&EntryId::new(), Some(Ok(gone(None, Some(lost)))));
+        assert!(outcome.ended && outcome.stands.is_none());
+        assert_eq!(outcome.came.map(|came| came.went), Some(Went::Unknown(why)));
     }
 
     #[test]
-    fn a_command_of_the_person_does_not_shift_the_messages() {
-        let rows = [
-            Row::complete(Role::User, "one"),
-            Row::complete(Role::Assistant, "first"),
-            Row::complete(Role::Command, "ls"),
-            Row::complete(Role::User, "two"),
-            Row::complete(Role::Assistant, "second"),
-        ];
-        let offer = offer(&rows, &[], &rows[3].id).expect("it is a message");
-        assert_eq!(offer.work.unknown, 1);
+    fn a_chat_that_stayed_keeps_the_card_with_what_became_of_the_files() {
+        let stays = ConversationBack::Stays { why: None };
+        let answer = Ok(gone(Some(unknown()), Some(stays)));
+        let outcome = Outcome::of(&EntryId::new(), Some(answer));
+        assert_eq!(outcome.stands, Some(Stands::Unknown));
+        assert!(!outcome.ended);
+        let went = outcome.came.map(|came| came.went);
+        assert_eq!(went, Some(Went::Stayed(None)));
+    }
+
+    #[test]
+    fn files_alone_are_told_of_on_the_card() {
+        let at = EntryId::new();
+        let outcome = Outcome::of(&at, Some(Ok(gone(Some(unknown()), None))));
+        assert_eq!(outcome, Outcome::standing(Stands::Unknown));
+        let refused = Outcome::of(&at, Some(Err(NotBack::Busy)));
+        assert_eq!(refused, Outcome::standing(Stands::Refused(NotBack::Busy)));
+        assert_eq!(Outcome::of(&at, None), Outcome::standing(Stands::Unknown));
     }
 }

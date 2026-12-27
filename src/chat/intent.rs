@@ -82,14 +82,15 @@ pub enum Intent {
         /// The turn, or `None` for the last one.
         turn: Option<TurnId>,
     },
-    /// Look at what going back to before a message would do to the files.
-    /// Nothing goes back yet. Does nothing while something runs.
+    /// Look at what going back to before a message would do. Nothing goes
+    /// back yet. Does nothing while something runs.
     GoBack {
         /// The message.
         at: EntryId,
     },
     /// Put the files back as the view offers it. What is sent meanwhile
-    /// waits.
+    /// waits. When the chat goes back too, the view has the shorter chat
+    /// next, and what came of it ([`ChatView::came`]).
     PutBack {
         /// The files that go back although somebody else changed or
         /// removed them. Any other stays as it is then.
@@ -99,9 +100,12 @@ pub enum Intent {
         and_the_chat: bool,
     },
     /// Have the chat go on from before the message, and leave the files.
-    /// The view says when it is time ([`ChatView::leaving`]): whoever runs
-    /// the engine then starts another on the shorter chat.
+    /// The view has the shorter chat next, and what came of it
+    /// ([`ChatView::came`]).
     TakeTheChatBack,
+    /// Open the chat again that went back and could not be opened
+    /// ([`ChatView::again`]).
+    OpenAgain,
     /// Undo the last going back.
     Undo,
     /// Leave the files as they are, or put away what came of a going back.

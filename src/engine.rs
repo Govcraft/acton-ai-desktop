@@ -14,21 +14,19 @@ use acton_ai::approval::desk::Approvals;
 use acton_ai::attention::Attention;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::conversation::ConversationSettings;
-use acton_ai::config::tool::{Asker, Proposable, SettingsTool, StartedSettingsTool, Unasked};
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
-use acton_ai::conversation::Conversation;
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::launch::LaunchEvent;
+use acton_ai::memory::FactStoreConfig;
 use acton_ai::memory::facts::window_holds_memory;
-use acton_ai::memory::{FactStoreConfig, MemoryTools};
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig, SamplingParams};
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::session::row;
-use acton_ai::session::sessions::{OpenSession, Session, Sessions};
+use acton_ai::session::sessions::{Session, Sessions};
 use acton_ai::shell::ShellOptions;
 use acton_ai::types::ConversationId;
 use acton_reactive::prelude::*;
@@ -47,13 +45,14 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row, WasSent};
 use crate::copies;
 use crate::instructions::{self, Wanted};
-use crate::library::{ChatId, NotOpened, OpenChat, Reopened, Shelf, Taken, holds_more};
+use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
-use crate::records::{self, Recording};
+use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
+use crate::records;
 use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
@@ -92,49 +91,6 @@ fn system_prompt(own: Option<&str>, tools: &ToolSetup, of_skills: Option<&str>) 
         Some(skills) => format!("{told} {skills}"),
         None => told,
     }
-}
-
-/// What the model is told about a setting that only the person can change:
-/// where in the window they do it. The engine has said before this that
-/// nothing changed and that the person was not asked.
-///
-/// `key` is the setting's place in a setup file, and empty for a name the
-/// engine does not know.
-fn where_to_change(key: &[&str]) -> String {
-    let place = match key {
-        // Which model answers, and how much it reasons, is picked where
-        // the next message is written.
-        ["default_provider"]
-        | ["providers", _, "model" | "reasoning_effort"]
-        | ["providers", _, "models", _, "reasoning_effort"] => {
-            "They pick the model and its effort under the message box."
-        }
-        _ => {
-            "The Settings page, at the foot of the sidebar, lists every setting and says how each \
-             one is changed."
-        }
-    };
-    format!("Tell them where it is done. {place}")
-}
-
-/// Starts the tool a model looks up its settings with and proposes changes
-/// to them.
-///
-/// The provider is left out of what it may propose: which one answers
-/// decides where the chat is sent, and the window asks about that itself.
-///
-/// A chat keeps the tool it is opened with and stops it, so each chat gets
-/// one of its own.
-async fn settings_tool(ai: &ActonAI) -> StartedSettingsTool {
-    SettingsTool::for_runtime(ai)
-        .asker(Asker::of_the_chat())
-        .may_propose([Proposable::Effort, Proposable::Temperature])
-        .for_the_person(|unasked: &Unasked| {
-            let key: Vec<&str> = unasked.key.iter().flatten().map(String::as_str).collect();
-            where_to_change(&key)
-        })
-        .start()
-        .await
 }
 
 /// What an engine has of the `AGENTS.md` files.
@@ -291,11 +247,9 @@ struct Workspace;
 #[derive(Debug)]
 pub struct Engine {
     ai: ActonAI,
-    /// The conversation of the chat, for its history. What is sent to it is
-    /// the session's to decide.
-    conversation: Conversation,
-    /// The engine's session of the chat. It closes before the engine stops.
-    chat: Session,
+    /// The chat as it is open now. Its session closes before the engine
+    /// stops.
+    standing: watch::Receiver<Standing>,
     /// Where the front publishes the chat as the window draws it.
     published: watch::Sender<ChatView>,
     /// Where the settings actor publishes what the engine holds.
@@ -348,8 +302,6 @@ pub struct Engine {
     /// Which of the saved chats this is. The store has it claimed for this
     /// engine until its session closes.
     saved: Option<OpenChat>,
-    /// The conversation the store has for it, as far as is known here.
-    saved_as: Option<ConversationId>,
     /// Where this run's count against the caps is kept between engines.
     /// It is told what this engine used when the engine stops.
     spent: Option<Keeper>,
@@ -601,12 +553,7 @@ async fn claimed(chat: &OpenChat) -> Option<Taken> {
         Ok(taken) => Some(taken),
         Err(why) => {
             tracing::warn!(?why, chat = %chat.id(), "a chat goes on without being saved");
-            chat.was_not_saved(match why {
-                NotOpened::Elsewhere => Arc::from("the chat is open in another window"),
-                NotOpened::Gone => Arc::from("the chat was deleted"),
-                NotOpened::Unread(why) => Arc::from(why),
-            })
-            .await;
+            chat.was_not_saved(opening::refused(&why)).await;
             None
         }
     }
@@ -1033,8 +980,6 @@ impl Engine {
             saved,
             conversation: kept_before,
         } = carried.unwrap_or_default();
-        let kept_now = taken.as_ref();
-        let kept_now = kept_now.map(|taken| taken.opened.session.conversation_id.clone());
         let rows = if rows.is_empty() {
             finished(&said)
         } else {
@@ -1053,11 +998,6 @@ impl Engine {
             )
             .start()
             .await;
-        let settings_tool = match &tools {
-            ToolSetup::In { .. } => Some(settings_tool(&ai).await),
-            ToolSetup::Off(_) => None,
-        };
-
         // What earlier chats, here and in the terminal, found worth
         // keeping about the project. It is read anew by each engine and
         // never saved with the chat.
@@ -1088,35 +1028,6 @@ impl Engine {
         // The files that steer the model, which every question asks for.
         let steering = steer(&mut runtime, &workspace, instructions, folder.clone()).await?;
 
-        // The session puts the instructions and the facts after the prompt.
-        let messages = match remembering.map(Remembering::told) {
-            Some(told) => told.resume(messages),
-            None => messages,
-        };
-        let conversation = ai.conversation();
-        let conversation = match &taken {
-            Some(taken) => conversation.with_id(taken.opened.session.conversation_id.clone()),
-            None => conversation,
-        };
-        let conversation = conversation
-            .system(prompt)
-            .restore(messages)
-            .restore_added(added);
-        // A setup that lists the tools that may run is left as it is: the
-        // engine does not offer this one to the model unless it is listed.
-        let conversation = match &settings_tool {
-            Some(tool) => tool
-                .install(conversation)
-                .context("the model could not be given its settings")?,
-            None => conversation,
-        };
-        let conversation = match remembering {
-            Some(memory) => MemoryTools::new(memory.handle().clone())
-                .install(conversation)
-                .context("the model could not be given its memory")?,
-            None => conversation,
-        };
-        let conversation = conversation.build().await;
         let (bridge, inlet, publish) = bridge::open();
         let published = publish.clone();
 
@@ -1138,11 +1049,9 @@ impl Engine {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default(),
             memory: remembering.map(|memory| MemoryUse::of(memory.told())),
-            keeps_tool_work: conversation.keeps_tool_rounds(),
         };
-        let kept_as = saved.as_ref().zip(taken.as_ref());
-        let kept_as = kept_as.map(|(chat, taken)| (chat, &taken.opened.session.conversation_id));
-        let recording = Recording::kept(&ai, kept_as, records_limit, about).await;
+        let kept = saved.as_ref().filter(|_| taken.is_some());
+        let records = records::Keeper::start(&ai, kept, records_limit, about).await;
         // Only the tools change files, so a chat without them has no use
         // for copies.
         let copies = match (&tools, &taken) {
@@ -1161,37 +1070,47 @@ impl Engine {
             model: Arc::from(known.models.get(answering).map_or("", String::as_str)),
             effort: settings.sampling().reasoning_effort,
         };
-        let sessions = Sessions::start(&ai).await;
-        let mut opening = OpenSession::new(&ai, &conversation)
-            .with_rows(said)
-            .with_queue(queue.clone())
-            .with_commands(options)
-            .with_settings(settings);
-        if let Some(taken) = &taken {
-            opening = opening.saved_as(&taken.opened, &taken.store);
-        }
-        if let Some(files) = &steering.by {
-            opening = opening.with_instructions(files);
-        }
-        if let Some(memory) = remembering {
-            opening = opening.with_memory(memory.handle(), memory.told().clone());
-        }
-        if let Some(records) = recording.records() {
-            opening = opening.with_records(records);
-        }
-        if let Some(copies) = &copies {
-            opening = opening.keeping_files(copies);
-        }
-        if let Some(tool) = &settings_tool {
-            opening = opening.with_settings_tool(tool);
-        }
-        let chat = opening
-            .ask(&sessions)
+        let goes_back = copies.is_some();
+        let opener = Opener {
+            sessions: Sessions::start(&ai).await,
+            ai: ai.clone(),
+            chat: saved.clone().filter(|_| taken.is_some()),
+            prompt,
+            commands: options,
+            tools: matches!(tools, ToolSetup::In { .. }),
+            memory: remembering.cloned(),
+            instructions: steering.by.clone(),
+            copies,
+            records,
+        };
+        let before = Before {
+            messages,
+            added,
+            rows: said,
+            queue: queue.clone(),
+            settings,
+            saved_as: kept_before,
+        };
+        let open = opener.open(0, taken.as_ref(), before).await?;
+        let is_saved = open.session.name().is_some();
+        let (stands, standing) = watch::channel(Standing::from(open));
+        let config = ActorConfig::for_supervised_child(
+            "opening",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("what opens the chat again could not be named")?;
+        let opener = Arc::new(opener);
+        let opening = workspace
+            .supervise_with::<Reopener, _>(&runtime, config, move |opening| {
+                opening::configure(opening, &opener, &stands);
+            })
             .await
-            .context("the chat could not be opened")?;
+            .context("what opens the chat again did not start")?;
         let start = front::Start {
             ai: ai.clone(),
-            session: chat.clone(),
+            standing: standing.clone(),
+            reopener: Some(opening),
             chat: saved.clone().filter(|_| taken.is_some()),
             roster: roster.clone(),
             each_time: if safeguards.shell_each_time {
@@ -1200,7 +1119,6 @@ impl Engine {
                 Arc::default()
             },
             books,
-            recording: Some(recording),
             keys: Some(Keys::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
@@ -1209,6 +1127,7 @@ impl Engine {
             by_list: lists_tools,
             pictures,
             remembers: remembering.is_some(),
+            goes_back,
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -1228,9 +1147,12 @@ impl Engine {
             sent: context.clone().map(WasSent::last),
             context,
             records: None,
-            goes_back: false,
-            saved: chat.name().is_some(),
+            goes_back,
+            saved: is_saved,
             back: None,
+            opening: 0,
+            again: Again::No,
+            came: None,
             told: false,
             always: Arc::default(),
         });
@@ -1323,7 +1245,7 @@ impl Engine {
         drop(
             workspace
                 .tracker()
-                .spawn(carry_intents(inlet, front.clone(), chat.clone())),
+                .spawn(carry_intents(inlet, front.clone())),
         );
         let (changes_asked, asked) = settings::actor::intents();
         drop(
@@ -1346,8 +1268,7 @@ impl Engine {
         Ok((
             Self {
                 ai,
-                conversation,
-                chat,
+                standing,
                 published,
                 settings,
                 changes_asked,
@@ -1372,7 +1293,6 @@ impl Engine {
                 mentions,
                 own_instructions,
                 saved,
-                saved_as: kept_now.or(kept_before),
                 spent,
             },
             bridge,
@@ -1506,8 +1426,12 @@ impl Engine {
     pub fn chat(&self) -> Option<&ChatId> {
         self.saved
             .as_ref()
-            .filter(|_| self.chat.name().is_some())
+            .filter(|_| self.is_saved())
             .map(OpenChat::id)
+    }
+
+    fn is_saved(&self) -> bool {
+        self.standing.borrow().open.session.name().is_some()
     }
 
     /// The chat as it stands, for an engine that takes it over: the
@@ -1527,15 +1451,16 @@ impl Engine {
                 view.context.clone(),
             )
         };
+        let open = self.standing.borrow().open.clone();
         Carried {
-            messages: self.conversation.history(),
-            added: self.conversation.added_while_it_worked(),
-            said: self.chat.view().rows,
+            messages: open.conversation.history(),
+            added: open.conversation.added_while_it_worked(),
+            said: open.session.view().rows,
             rows,
             queue,
             context,
             saved: self.saved.clone(),
-            conversation: self.saved_as.clone(),
+            conversation: open.saved_as,
         }
     }
 
@@ -1547,10 +1472,16 @@ impl Engine {
     }
 
     /// The engine's session of the chat, which any front end can use beside
-    /// the window.
+    /// the window. It is another one after the chat went back.
     #[must_use]
-    pub const fn session(&self) -> &Session {
-        &self.chat
+    pub fn session(&self) -> Session {
+        self.standing.borrow().open.session.clone()
+    }
+
+    /// The chat as it is open now, and each time it is opened again.
+    #[must_use]
+    pub fn standing(&self) -> watch::Receiver<Standing> {
+        self.standing.clone()
     }
 
     /// What stands between the window and the session, as its supervisor
@@ -1584,18 +1515,34 @@ impl Engine {
     /// # Errors
     ///
     /// Fails if something did not stop in time.
-    pub async fn shutdown(self) -> anyhow::Result<()> {
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        // A chat that is being opened again has nobody to let go of it
+        // until it is open.
+        let opened = self
+            .standing
+            .wait_for(|standing| standing.again != Again::Opening);
+        if !matches!(
+            tokio::time::timeout(CLOSE_DEADLINE, opened).await,
+            Ok(Ok(_))
+        ) {
+            tracing::warn!("the engine stops while its chat is being opened again");
+        }
         // The chat closes while the engine still answers. Its session hangs
         // up the turn, saves what is not saved, has the last record written
         // and lets go of the chat. Stopped side by side with the engine,
         // the turn could end with whatever error a provider that is going
         // away gave it, and be saved as a failure.
-        let left = self.chat.close(CLOSE_DEADLINE).await;
+        let Open {
+            nth: closed,
+            session,
+            ..
+        } = self.standing.borrow().open.clone();
+        let left = session.close(CLOSE_DEADLINE).await;
         if let Some(why) = &left.unsaved.why {
             tracing::warn!(%why, "the end of a chat is not saved");
         }
         // One in which nothing was said is not kept.
-        if let Some(chat) = self.saved.as_ref().filter(|_| self.chat.name().is_some()) {
+        if let Some(chat) = self.saved.as_ref().filter(|_| self.is_saved()) {
             chat.left().await;
         }
         // Each carrier waits on a queue of the window's. Closing the queue
@@ -1612,6 +1559,10 @@ impl Engine {
         }
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
+        }
+        // The chat may have been opened again since it was closed above.
+        if self.standing.borrow().open.nth != closed {
+            self.session().close(CLOSE_DEADLINE).await;
         }
         // No turn runs any more, so nothing asks it anything.
         if let Ok(memory) = &self.memory {
@@ -2343,12 +2294,7 @@ impl Shutdown {
 ///
 /// It follows the front across a restart, because a handle names only one
 /// incarnation of an actor.
-///
-/// A person can be asked for as long as this runs. The session hears of them
-/// here and not from the front, so that no question of the model is turned
-/// down because the front starts again.
-async fn carry_intents(mut inlet: Inlet, front: SupervisedChild, chat: Session) {
-    let _somebody = chat.attend().await;
+async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
     while let Some(Inbound::Intent(intent)) = inlet.recv().await {
         match front.current() {
             Some(front) => front.send(intent).await,
@@ -2374,27 +2320,6 @@ mod tests {
         for told in [&usual, &own] {
             assert!(told.contains(SHOWN_AS), "{told}");
             assert!(told.ends_with("Skills."), "{told}");
-        }
-    }
-
-    #[test]
-    fn the_model_can_say_where_the_person_changes_a_setting() {
-        for picked in [
-            &["default_provider"][..],
-            &["providers", "local", "model"],
-            &["providers", "local", "reasoning_effort"],
-            &["providers", "local", "models", "big", "reasoning_effort"],
-        ] {
-            assert!(
-                where_to_change(picked).contains("under the message box"),
-                "{picked:?}"
-            );
-        }
-        for listed in [&["cli", "approval"][..], &["sandbox", "enabled"], &[]] {
-            assert!(
-                where_to_change(listed).contains("Settings page"),
-                "{listed:?}"
-            );
         }
     }
 

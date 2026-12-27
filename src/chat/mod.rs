@@ -12,7 +12,7 @@ pub mod proposal;
 pub mod state;
 pub mod tools;
 
-pub use back::{Back, Did, Done, Offer, PutFile, Stands, offer};
+pub use back::{Back, Came, Offer, Stands, Went};
 pub use intent::Intent;
 pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};

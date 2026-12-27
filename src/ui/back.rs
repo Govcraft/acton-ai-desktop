@@ -1,6 +1,6 @@
-//! Putting files back to how they were before a message: the button on each
-//! message, and the card under it that says what would go back and what
-//! came of it.
+//! Going back to before a message, with the files, the chat or both: the
+//! button on each message, the card under it that says what would go back,
+//! and what the window says of what came of it.
 //!
 //! The card opens with nothing done. It lists what goes back, what stays
 //! and why, and what nobody can put back, and only its own button does it.
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use acton_ai::approval::make_safe;
 use acton_ai::kept_files::{FileChange, FileNow, FileWas, NotKept, WhyLeft};
-use acton_ai::session::back::Work;
+use acton_ai::session::back::{Did, NotBack, PutFile, Work};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -22,7 +22,7 @@ use gpui_kit::{Context, Div, SharedString, Window, div};
 use super::calls::{Tooling, label};
 use super::format;
 use super::window::ChatWindow;
-use crate::chat::{Back, Did, Done, EntryId, Offer, PutFile, Stands};
+use crate::chat::{Back, Came, EntryId, Offer, Stands, Went};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// What the button on a message says.
@@ -32,6 +32,10 @@ pub const NAME: &str = "Go back";
 const UNKNOWN: &str = "It is not known which files went back: there was no answer in time. Some \
                        may still be on their way. The model is told to read files again before it \
                        changes them. Looking again shows how they are now.";
+
+/// What the card says when the engine did not say what was changed.
+const UNREAD: &str = "It is not known what was changed: there was no answer in time. Nothing went \
+                      back.";
 
 /// What the card says about a chat that goes back.
 const KEPT: &str = "If the chat goes back, it goes on from before this message, which comes back to \
@@ -193,26 +197,116 @@ pub fn choices(files: usize, chat: bool) -> Vec<(Choice, String)> {
     }
 }
 
-/// What putting it back made of a file.
-const fn became(file: &PutFile) -> &'static str {
-    if file.there {
+/// What putting it back made of a file, which is `there` now or not.
+const fn became(there: bool) -> &'static str {
+    if there {
         "there as it was"
     } else {
         "removed, because it was not there then"
     }
 }
 
-/// What was done, in one line.
+/// What was done with `number` files, in one line.
 #[must_use]
-pub fn outcome(done: &Done) -> String {
-    let files = many(done.files.len(), "file", "files");
-    match (done.files.len(), done.did) {
+pub fn outcome(did: Did, number: usize) -> String {
+    let files = many(number, "file", "files");
+    match (number, did) {
         (0, _) => "No file was changed.".to_owned(),
         (1, Did::PutBack) => format!("{files} is as it was before this message."),
         (_, Did::PutBack) => format!("{files} are as they were before this message."),
         (1, Did::Undid) => format!("Undone. {files} is as it was before it was put back."),
         (_, Did::Undid) => format!("Undone. {files} are as they were before they were put back."),
     }
+}
+
+/// A reason of the engine's or of the system's, to go on with in a line.
+fn reason(why: &str) -> String {
+    make_safe(why)
+        .replace('\n', " ")
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+/// Why nothing went back.
+#[must_use]
+pub fn refused(why: &NotBack) -> String {
+    let why = match why {
+        NotBack::Busy => "something still runs. Stop it or wait for it first",
+        NotBack::Waiting => "a message still waits to be sent. Send it or take it back first",
+        NotBack::GoingBack => "the chat is going back already",
+        NotBack::Closing => "the chat is closed here",
+        NotBack::NotSaved { why } => {
+            return format!(
+                "Nothing went back: something in this chat could not be saved and would be \
+                 lost ({}).",
+                reason(why)
+            );
+        }
+        NotBack::NoStore => "this chat is not saved, so only its files can go back",
+        NotBack::NoSuchMessage => "the chat does not have this message any more",
+        NotBack::NothingKept => "there are no copies of what was changed after this message",
+        NotBack::CannotUndo => "the last going back can no longer be undone",
+        NotBack::Files { why } => {
+            return format!(
+                "Nothing went back: the files could not be put back ({}).",
+                reason(why)
+            );
+        }
+        NotBack::LetGo => {
+            return "It is not known what went back: the chat was closed before it was done."
+                .to_owned();
+        }
+        _ => "it cannot be done now",
+    };
+    format!("Nothing went back: {why}.")
+}
+
+/// What came of taking the chat back to an earlier message, and of its
+/// files if they went too.
+#[must_use]
+pub fn came(came: &Came) -> String {
+    let chat = match &came.went {
+        Went::Back(_) => format!(
+            "The chat goes on from before \"{}\". What came from there on is kept as an earlier \
+             version.",
+            make_safe(&format::chat_title(Some(came.message.trim())))
+        ),
+        Went::Stayed(Some(why)) => format!(
+            "The chat did not go back: {}. It goes on as it was.",
+            reason(why)
+        ),
+        Went::Stayed(None) => {
+            "The chat did not go back, because it is not known which files did. It goes on as it \
+             was."
+                .to_owned()
+        }
+        Went::Unknown(why) => format!(
+            "It was not known whether the chat went back: {}. It was opened again, so what you \
+             see is how it is saved.",
+            reason(why)
+        ),
+    };
+    let files = |count: usize, one: &str, more: &str| match count {
+        0 => None,
+        1 => Some(format!("1 file {one}")),
+        _ => Some(format!("{} {more}", many(count, "file", "files"))),
+    };
+    let (back, left) = came.files.unwrap_or_default();
+    let back = files(back, "went back.", "went back.");
+    let left = files(left, "stayed as it is.", "stayed as they are.");
+    let said: Vec<String> = [Some(chat), back, left].into_iter().flatten().collect();
+    said.join(" ")
+}
+
+/// What the window says of a chat that went back and could not be opened
+/// after it.
+#[must_use]
+pub fn not_opened(why: &str) -> String {
+    format!(
+        "This chat could not be opened again after it went back: {}. Nothing can be sent in it \
+         until it is.",
+        reason(why)
+    )
 }
 
 /// The button on a message that opens the card.
@@ -277,12 +371,13 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
     };
     let body = match &open.stands {
         Stands::Looking => vec![note("Looking at what was changed…", palette)],
-        Stands::Going => vec![note("Putting files back…", palette)],
-        Stands::Failed(why) => vec![
-            note(format!("Not done: {}", make_safe(why)), palette),
-            row([close("Close")]),
-        ],
-        Stands::Unknown => {
+        Stands::Going => vec![note("Going back…", palette)],
+        Stands::Refused(why) => vec![note(refused(why), palette), row([close("Close")])],
+        Stands::Unread | Stands::Unknown => {
+            let says = match open.stands {
+                Stands::Unread => UNREAD,
+                _ => UNKNOWN,
+            };
             let at = at.clone();
             let look = press(
                 format!("back-look-{turn}"),
@@ -293,19 +388,22 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
             .outline()
             .small()
             .disabled(returns.busy);
-            vec![note(UNKNOWN, palette), row([look, close("Close")])]
+            vec![note(says, palette), row([look, close("Close")])]
         }
         Stands::Done(done) => {
             let left = done
                 .left
                 .iter()
                 .map(|(path, why)| line(returns.name(path), stayed(why), palette));
-            let put = done
-                .files
-                .iter()
-                .map(|file| line(returns.name(&file.path), became(file), palette));
+            let put = done.files.iter().map(|PutFile { path, there, .. }| {
+                line(returns.name(path), became(*there), palette)
+            });
             [
-                Some(div().typeset(Type::UI).child(outcome(done))),
+                Some(
+                    div()
+                        .typeset(Type::UI)
+                        .child(outcome(done.did, done.files.len())),
+                ),
                 list("PUT BACK", put.collect(), palette),
                 list("STAYED AS THEY WERE", left.collect(), palette),
                 Some(row(done
@@ -321,10 +419,11 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
         }
         Stands::Offered(offer) => {
             let marked = offer
+                .work
                 .asks_for()
                 .filter(|file| returns.marked.contains(&file.path))
                 .count();
-            let files = offer.goes_back().count() + marked;
+            let files = offer.work.goes_back().count() + marked;
             let picks = choices(files, returns.chat);
             let nothing = picks
                 .is_empty()
@@ -389,7 +488,7 @@ fn offered(
 ) -> Vec<Div> {
     let plain =
         |file: &FileChange| line(returns.name(&file.path), fate(file.was, file.now), palette);
-    let named = offer.asks_for().enumerate().map(|(place, file)| {
+    let named = offer.work.asks_for().enumerate().map(|(place, file)| {
         let marked = returns.marked.contains(&file.path);
         let (says, does) = if marked {
             ("Goes back too", "Leave")
@@ -418,13 +517,24 @@ fn offered(
         )
         .child(mark)
     });
-    let limits = limits(&offer.work)
+    let unknown = offer.files_unknown.as_ref().map(|why| {
+        format!(
+            "It is not known which files were changed ({}), so they stay as they are.",
+            reason(why)
+        )
+    });
+    let limits = unknown
         .into_iter()
+        .chain(limits(&offer.work))
         .map(|says| note(says, palette));
     [
-        list("GOES BACK", offer.goes_back().map(plain).collect(), palette),
+        list(
+            "GOES BACK",
+            offer.work.goes_back().map(plain).collect(),
+            palette,
+        ),
         list("CHANGED AFTER THE MODEL", named.collect(), palette),
-        list("STAYS", offer.stays().map(plain).collect(), palette),
+        list("STAYS", offer.work.stays().map(plain).collect(), palette),
     ]
     .into_iter()
     .flatten()
@@ -532,27 +642,47 @@ mod tests {
 
     #[test]
     fn what_came_of_it_is_said_for_going_back_and_for_undoing_it() {
-        let came = |did, count: usize| {
-            outcome(&Done {
-                did,
-                files: vec![
-                    PutFile {
-                        path: PathBuf::from("/work/notes.txt"),
-                        there: true,
-                    };
-                    count
-                ],
-                left: Vec::new(),
-                undo: None,
-            })
-        };
-        assert_eq!(came(Did::PutBack, 0), "No file was changed.");
+        assert_eq!(outcome(Did::PutBack, 0), "No file was changed.");
         assert_eq!(
-            came(Did::PutBack, 1),
+            outcome(Did::PutBack, 1),
             "1 file is as it was before this message."
         );
-        assert!(came(Did::PutBack, 2).starts_with("2 files are"));
-        assert!(came(Did::Undid, 1).starts_with("Undone."));
+        assert!(outcome(Did::PutBack, 2).starts_with("2 files are"));
+        assert!(outcome(Did::Undid, 1).starts_with("Undone."));
+    }
+
+    #[test]
+    fn what_came_of_going_back_is_said() {
+        let said = |went, files| {
+            came(&Came {
+                at: EntryId::new(),
+                message: Arc::from("make it blue\nand green"),
+                went,
+                files,
+            })
+        };
+        assert_eq!(
+            said(Went::Back(None), Some((1, 2))),
+            "The chat goes on from before \"make it blue\". What came from there on is kept as \
+             an earlier version. 1 file went back. 2 files stayed as they are."
+        );
+        let stayed = said(Went::Stayed(Some(Arc::from("no room.\nSorry."))), None);
+        assert_eq!(
+            stayed,
+            "The chat did not go back: no room. Sorry. It goes on as it was."
+        );
+        assert!(said(Went::Stayed(None), None).contains("not known which files"));
+        assert!(said(Went::Unknown(Arc::from("no answer")), None).contains("opened again"));
+    }
+
+    #[test]
+    fn nothing_is_said_to_be_as_it_was_when_that_is_not_known() {
+        assert!(refused(&NotBack::Busy).starts_with("Nothing went back: something still runs"));
+        let full = NotBack::Files {
+            why: Arc::from("the disk is full."),
+        };
+        assert!(refused(&full).ends_with("(the disk is full)."));
+        assert!(!refused(&NotBack::LetGo).contains("Nothing"));
     }
 
     #[test]

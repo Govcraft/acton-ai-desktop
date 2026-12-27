@@ -19,7 +19,7 @@ use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
@@ -27,7 +27,7 @@ use gpui_kit::{
 };
 
 use super::account::{AccountPanel, Lists};
-use super::back::{GoesBack, Returns};
+use super::back::{self, GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
@@ -50,7 +50,8 @@ use crate::caps::Caps;
 use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, ChatView, EntryId, Intent, Queue, Returned, Stands, Verdict, WasSent,
+    Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, Queue, Returned, Stands, Verdict,
+    WasSent, Went,
 };
 use crate::engine::Shutdown;
 use crate::instructions::{
@@ -64,6 +65,7 @@ use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
+use crate::opening;
 use crate::records::News;
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
@@ -352,6 +354,15 @@ pub struct ChatWindow {
     /// The files the person marked to go back although somebody else
     /// changed them.
     marked: Vec<PathBuf>,
+    /// Whether the chat goes back now, or is being opened again after that.
+    going_back: bool,
+    /// What came of taking the chat back, until the person has read it or
+    /// sends something.
+    came: Option<Came>,
+    /// How often the chat was opened again, as the turns on screen have it.
+    reopened: usize,
+    /// Why the chat could not be opened again after it went back.
+    not_reopened: Option<Arc<str>>,
     /// What has the keyboard while the settings are open, so that the
     /// window's shortcuts go on working with the message box away.
     settings_focus: FocusHandle,
@@ -622,7 +633,7 @@ impl ChatWindow {
         });
         let view = feed.latest();
         let first: Rc<[Turn]> = turns::turns(&view).into();
-        let goes_back = goes_back(&view);
+        let (goes_back, going_back) = (goes_back(&view), view.is_putting_back());
         let Brought { draft, typed, at } = brought;
         // Without a list from before, the turns say all there is.
         let before = if typed.is_empty() { 0 } else { first.len() };
@@ -748,6 +759,10 @@ impl ChatWindow {
             goes_back,
             back: view.back.map(Rc::new),
             marked: Vec::new(),
+            going_back,
+            came: view.came,
+            reopened: view.opening,
+            not_reopened: None,
             settings_focus,
             queued: None,
             pausing: again.is_some(),
@@ -1913,6 +1928,48 @@ impl ChatWindow {
         Some(note(self.not_sent.clone()?, ok, palette))
     }
 
+    /// What came of taking the chat back to an earlier message, with the
+    /// way to what the chat held until then.
+    fn came_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let came = self.came.as_ref()?;
+        let (went, earlier) = match &came.went {
+            Went::Back(earlier) => (true, earlier.as_ref()),
+            Went::Stayed(_) | Went::Unknown(_) => (false, None),
+        };
+        // It can be opened once it is in the list, and while it is.
+        let listed = earlier.and_then(|id| self.saved.chats.iter().find(|chat| chat.id == *id));
+        let open = listed.cloned().map(|earlier| {
+            Button::new("came-open")
+                .label("Open the earlier version")
+                .outline()
+                .disabled(self.is_working() || self.fetching)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_saved(&earlier, cx)))
+        });
+        let read = Button::new("came-ok")
+            .label("OK")
+            .accessibility_label("Put the note about going back away")
+            .ghost()
+            .on_click(cx.listener(|this, _, window, cx| this.stay(window, cx)));
+        let color = if went { palette.mute } else { palette.warn };
+        Some(line_above(
+            back::came(came),
+            color,
+            open.into_iter().chain([read]),
+        ))
+    }
+
+    /// Why the chat is not open after it went back, with the way to try
+    /// that again.
+    fn not_reopened_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let why = self.not_reopened.as_ref()?;
+        let again = Button::new("reopen")
+            .label("Open it again")
+            .outline()
+            .disabled(self.is_working())
+            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::OpenAgain)));
+        Some(line_above(back::not_opened(why), palette.warn, [again]))
+    }
+
     /// What there is to say of the model that was picked last, while this
     /// engine does not have it, with the ways out.
     fn again_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -2112,13 +2169,7 @@ impl ChatWindow {
     }
 
     fn is_working(&self) -> bool {
-        self.turns.last().is_some_and(Turn::is_live) || self.is_putting_back()
-    }
-
-    fn is_putting_back(&self) -> bool {
-        self.back
-            .as_ref()
-            .is_some_and(|back| back.stands == Stands::Going)
+        self.turns.last().is_some_and(Turn::is_live) || self.going_back
     }
 
     /// Marks how the chat stands, and tells the person what there is to
@@ -2141,7 +2192,15 @@ impl ChatWindow {
     fn show(&mut self, view: &ChatView, window: &mut Window, cx: &mut Context<Self>) {
         let was_working = self.is_working();
         let turns: Rc<[Turn]> = turns::turns(view).into();
-        let change = turns::Change::between(&self.turns, &turns);
+        let change = if self.reopened == view.opening {
+            turns::Change::between(&self.turns, &turns)
+        } else {
+            // What came after the message is not in the chat any more, and
+            // the person can still bring it back to the box.
+            self.typed = (self.sent_here(), turns.len());
+            self.reopened = view.opening;
+            turns::Change::Replaced { count: turns.len() }
+        };
         self.turns = turns;
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
@@ -2150,7 +2209,7 @@ impl ChatWindow {
         self.remedies = Arc::clone(&view.remedies);
         self.sent.clone_from(&view.sent);
         self.records.clone_from(&view.records);
-        let card = self.follow_back(view);
+        let card = self.follow_back(view, window, cx);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
         if let Some(changes) = view.changes {
@@ -2482,8 +2541,28 @@ impl ChatWindow {
     }
 
     /// Takes over what the session says of going back.
-    fn follow_back(&mut self, view: &ChatView) -> CardMoved {
+    fn follow_back(
+        &mut self,
+        view: &ChatView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CardMoved {
         self.goes_back = goes_back(view);
+        self.going_back = view.is_putting_back();
+        self.not_reopened = match &view.again {
+            opening::Again::Failed(why) => Some(Arc::clone(why)),
+            _ => None,
+        };
+        let is_news = |came: &&Came| self.came.as_ref().is_none_or(|it| it.at != came.at);
+        let news = view.came.as_ref().filter(is_news);
+        if let Some(came) = news.filter(|came| matches!(came.went, Went::Back(_))) {
+            // The message is the person's to change and send again.
+            let typed = self.composer.read(cx).value();
+            let text = queued::joined(&came.message, &typed);
+            self.recall.forget();
+            self.write(&text, window, cx);
+        }
+        self.came.clone_from(&view.came);
         if self.back.as_deref() == view.back.as_ref() {
             return CardMoved::default();
         }
@@ -2507,7 +2586,7 @@ impl ChatWindow {
         }
     }
 
-    /// Shows what going back to before a message would do to the files.
+    /// Shows what going back to before a message would do.
     pub(super) fn go_back(&mut self, at: EntryId, _: &mut Window, _: &mut Context<Self>) {
         if !self.is_working() && self.leaving.is_none() {
             self.intents.send(Intent::GoBack { at });
@@ -2560,7 +2639,7 @@ impl ChatWindow {
         self.focus_the_box(window, cx);
     }
 
-    /// Closes the card about going back.
+    /// Closes the card about going back, and the line about the last one.
     pub(super) fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.intents.send(Intent::Stay);
         self.focus_the_box(window, cx);
@@ -3382,6 +3461,11 @@ impl ChatWindow {
 
 /// A line above the message box, with the button that puts it away.
 fn note(says: String, ok: Button, palette: Palette) -> Div {
+    line_above(says, palette.warn, [ok.label("OK").ghost()])
+}
+
+/// A line above the message box, with what can be done about it.
+fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item = Button>) -> Div {
     h_flex()
         .flex_none()
         .mx(space::S7)
@@ -3389,9 +3473,14 @@ fn note(says: String, ok: Button, palette: Palette) -> Div {
         .gap(space::S4)
         .justify_between()
         .typeset(Type::SMALL)
-        .text_color(palette.warn)
+        .text_color(color)
         .child(div().min_w_0().child(says))
-        .child(div().flex_none().child(ok.label("OK").ghost().xsmall()))
+        .child(
+            h_flex()
+                .flex_none()
+                .gap(space::S3)
+                .children(does.into_iter().map(Button::xsmall)),
+        )
 }
 
 impl Render for ChatWindow {
@@ -3446,6 +3535,8 @@ impl Render for ChatWindow {
                             .children(self.leave_question(palette, cx))
                             .children(self.again_note(palette, cx))
                             .children(self.missed_note(palette, cx))
+                            .children(self.came_note(palette, cx))
+                            .children(self.not_reopened_note(palette, cx))
                             .children(self.not_sent_note(palette, cx))
                             .child(self.composer(palette, cx)),
                     }),

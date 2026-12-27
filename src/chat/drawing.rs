@@ -31,7 +31,7 @@ use acton_ai::session::view::{self, RunningCommand, RunningTurn, View, Without};
 use acton_ai::types::ProposalId;
 use serde_json::Value;
 
-use super::back::Back;
+use super::back::{Back, Came};
 use super::look::WasSent;
 use super::noted::{CUT_SHORT, receipt, restored_call, within};
 use super::proposal::Proposal;
@@ -43,6 +43,7 @@ use super::tools::{ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion, lifted_fact};
 use crate::mention::{Attached, Unseen};
+use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
@@ -84,6 +85,12 @@ pub struct Known {
     pub saved: bool,
     /// See [`ChatView::back`].
     pub back: Option<Back>,
+    /// See [`ChatView::came`].
+    pub came: Option<Came>,
+    /// See [`ChatView::opening`].
+    pub opening: usize,
+    /// See [`ChatView::again`].
+    pub again: Again,
     /// See [`ChatView::always`].
     pub always: Arc<BTreeSet<Arc<str>>>,
 }
@@ -250,6 +257,9 @@ impl Drawing {
             goes_back: known.goes_back,
             saved: known.saved,
             back: known.back.clone(),
+            came: known.came.clone(),
+            opening: known.opening,
+            again: known.again.clone(),
             told: was_told(&view.rows),
             always: Arc::clone(&known.always),
         }

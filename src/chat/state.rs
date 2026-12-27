@@ -15,7 +15,7 @@ use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::types::TurnId;
 
 use super::Queue;
-use super::back::{Back, Stands};
+use super::back::{Back, Came, Stands};
 use super::look::WasSent;
 use super::proposal::Proposal;
 use super::tools::ToolCall;
@@ -23,6 +23,7 @@ use crate::account::Effort;
 use crate::caps::Caps;
 use crate::memory::{Beside, Checked};
 use crate::mention::{Attached, Unseen};
+use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
@@ -387,6 +388,14 @@ pub struct ChatView {
     pub saved: bool,
     /// The message the person thinks of going back to.
     pub back: Option<Back>,
+    /// What came of taking the chat back to an earlier message, until the
+    /// person puts it away or sends something.
+    pub came: Option<Came>,
+    /// How often the chat was opened again in this engine. The rows of each
+    /// opening are its own.
+    pub opening: usize,
+    /// Whether the chat is being opened again, as it is once it went back.
+    pub again: Again,
     /// Whether the model was told after the last question that files were
     /// put back.
     pub told: bool,
@@ -403,6 +412,7 @@ impl ChatView {
         if self.live.is_some()
             || self.running.is_some()
             || self.is_putting_back()
+            || self.again != Again::No
             || self.queue.is_paused()
         {
             return None;
@@ -414,9 +424,8 @@ impl ChatView {
     /// meanwhile.
     #[must_use]
     pub fn is_putting_back(&self) -> bool {
-        self.back
-            .as_ref()
-            .is_some_and(|back| back.stands == Stands::Going)
+        let goes = |back: &Back| back.stands == Stands::Going;
+        self.back.as_ref().is_some_and(goes) || self.again == Again::Opening
     }
 }
 

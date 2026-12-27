@@ -95,8 +95,65 @@ pub struct About {
     pub workspace: PathBuf,
     /// What the model was told of the project's memory.
     pub memory: Option<MemoryUse>,
-    /// Whether later turns are sent the tool work of earlier ones.
-    pub keeps_tool_work: bool,
+}
+
+/// The engine's actor that writes the records, for the chat of this engine.
+#[derive(Clone, Debug)]
+pub struct Keeper {
+    records: ActorHandle,
+    /// The most all records may take, in MB. 0 for no limit.
+    limit_mb: u64,
+    about: About,
+}
+
+impl Keeper {
+    /// Starts it for the turns of this engine.
+    ///
+    /// `limit_mb` is the most all records may take, 0 for no limit. `None`
+    /// keeps none, and neither does a chat that is saved nowhere.
+    pub async fn start(
+        ai: &ActonAI,
+        chat: Option<&OpenChat>,
+        limit_mb: Option<u64>,
+        about: About,
+    ) -> Option<Self> {
+        let place = chat.and_then(OpenChat::records)?;
+        let limit_mb = limit_mb?;
+        let records = TurnRecords::start(ai, place.with_limit_mb(limit_mb)).await;
+        Some(Self {
+            records,
+            limit_mb,
+            about,
+        })
+    }
+
+    /// Has the turns of `chat` kept under `conversation`, which is what the
+    /// chat is saved as. `keeps_tool_work` says whether later turns are sent
+    /// the tool work of earlier ones.
+    pub async fn of(
+        &self,
+        chat: &OpenChat,
+        conversation: &ConversationId,
+        keeps_tool_work: bool,
+    ) -> Recording {
+        let About { workspace, memory } = self.about.clone();
+        let keep = KeepConversation::new(conversation.clone(), workspace)
+            .in_session(chat.id().to_string())
+            .told(memory)
+            .keeps_tool_history(keeps_tool_work);
+        // Where this goes wrong each turn finds that its chat is not kept,
+        // and says so.
+        if let Err(error) = self.records.ask_with_timeout(keep, WAIT).await {
+            tracing::warn!(%error, "the records of the chat's turns are not kept");
+        }
+        Recording {
+            keeping: Some(Keeping {
+                records: self.records.clone(),
+                conversation: conversation.clone(),
+                limit_mb: self.limit_mb,
+            }),
+        }
+    }
 }
 
 /// The records of one chat's turns, for whoever reads them.
@@ -116,39 +173,6 @@ struct Keeping {
 }
 
 impl Recording {
-    /// For the turns of this engine, each kept with the others of `chat`.
-    ///
-    /// `limit_mb` is the most all records may take, 0 for no limit. `None`
-    /// keeps none, and neither does a chat that is saved nowhere.
-    pub async fn kept(
-        ai: &ActonAI,
-        chat: Option<(&OpenChat, &ConversationId)>,
-        limit_mb: Option<u64>,
-        about: About,
-    ) -> Self {
-        let place = chat.and_then(|(chat, saved_as)| Some((chat, saved_as, chat.records()?)));
-        let (Some((chat, conversation, place)), Some(limit_mb)) = (place, limit_mb) else {
-            return Self::default();
-        };
-        let records = TurnRecords::start(ai, place.with_limit_mb(limit_mb)).await;
-        let keep = KeepConversation::new(conversation.clone(), about.workspace)
-            .in_session(chat.id().to_string())
-            .told(about.memory)
-            .keeps_tool_history(about.keeps_tool_work);
-        // Where this goes wrong each turn finds that its chat is not kept,
-        // and says so.
-        if let Err(error) = records.ask_with_timeout(keep, WAIT).await {
-            tracing::warn!(%error, "the records of the chat's turns are not kept");
-        }
-        Self {
-            keeping: Some(Keeping {
-                records,
-                conversation: conversation.clone(),
-                limit_mb,
-            }),
-        }
-    }
-
     /// The engine's actor that writes them, for the session of the chat.
     /// `None` where none are kept.
     #[must_use]

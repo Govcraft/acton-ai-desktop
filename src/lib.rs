@@ -47,6 +47,7 @@ pub mod mention;
 pub mod missing;
 pub mod models;
 pub mod number;
+pub mod opening;
 pub mod options;
 pub mod own_command;
 pub mod records;

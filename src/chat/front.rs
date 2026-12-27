@@ -12,6 +12,11 @@
 //! names the front as the place the answer comes back to, and an answer is
 //! handled as a message like any other.
 //!
+//! When the chat goes back to an earlier message its session ends, and the
+//! chat is opened again as a shorter one ([`crate::opening`]). The front goes
+//! over to the new session as soon as there is one, and keeps what the
+//! person does until then.
+//!
 //! Anything the front knows is in what it published last, or can be asked
 //! for again. So one that its supervisor starts again goes on where the
 //! last one was, while the chat itself never noticed.
@@ -27,6 +32,7 @@ use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, Content, LimitsChanged};
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::{AnswerCall, AnswerSetting, AskedCall, SettingAnswer};
+use acton_ai::session::back::{GoBack, GoneBack, NotBack, Places, WhereTo};
 use acton_ai::session::chat::{
     Hold, Pause, Resume, SendNext, Stop, Submit, Submitted, TakeBack, TryAgain,
 };
@@ -41,6 +47,7 @@ use acton_ai::types::{CommandId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
+use super::back::{Back, Offer, Outcome, Stands};
 use super::drawing::{self, Drawing, OfRow, Printed};
 use super::intent::Intent;
 use super::keys::Keys;
@@ -53,6 +60,7 @@ use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
 use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
+use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
 use crate::records::{MadeWith, News, Recording};
 use crate::roster::{self, Roster};
@@ -69,6 +77,14 @@ const CHOICE_WAIT: Duration = Duration::from_secs(20);
 /// from memory, so one that is silent this long never got it.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 
+/// How long the engine may take to say what was changed since a message. It
+/// compares each file with its copy.
+const LOOK_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a going back may take. What is not saved is saved first, and
+/// files can be on a slow disk.
+const BACK_WAIT: Duration = Duration::from_secs(300);
+
 /// The room a command lays its output out for, in columns and rows.
 const ROOM: (u16, u16) = (80, 24);
 
@@ -81,8 +97,10 @@ const APPROVAL: &str = "cli.approval";
 pub struct Start {
     /// The engine.
     pub ai: ActonAI,
-    /// The open chat.
-    pub session: Session,
+    /// The chat as it is open, and each time it is opened again.
+    pub standing: watch::Receiver<Standing>,
+    /// What opens the chat again. `None` for a chat that never is.
+    pub reopener: Option<SupervisedChild>,
     /// Which of the saved chats it is, for the list of them. `None` for a
     /// chat that is not saved.
     pub chat: Option<OpenChat>,
@@ -94,8 +112,6 @@ pub struct Start {
     pub each_time: Arc<[Arc<str>]>,
     /// The engine's books, where it keeps a count.
     pub books: Option<Books>,
-    /// The records of the chat's turns.
-    pub recording: Option<Recording>,
     /// The engine's keys and tokens, which are kept out of what the person
     /// tells the model with a no.
     pub keys: Option<Keys>,
@@ -119,6 +135,9 @@ pub struct Start {
     /// Whether the chat has project memory. Only then can an answer claim a
     /// change to it.
     pub remembers: bool,
+    /// Whether copies are made of the files the turns change, so that they
+    /// can go back.
+    pub goes_back: bool,
 }
 
 /// The engine's session has something new to show.
@@ -140,7 +159,12 @@ struct Read {
 
 /// The session is closed, and did not get what was sent to it.
 #[acton_message]
-struct IsClosed;
+struct IsClosed {
+    /// Which opening of the chat it had.
+    opening: usize,
+    /// The messages of the person's among that.
+    lost: Vec<EntryId>,
+}
 
 /// It is time that the session has answered about this message.
 #[acton_message]
@@ -174,6 +198,24 @@ struct FromTheRecords {
 #[acton_message]
 struct OfTheRecords(News);
 
+/// What was changed since the message the person thinks of going back to.
+#[acton_message]
+struct Found {
+    at: EntryId,
+    /// `None` when the engine did not say.
+    places: Option<Places>,
+}
+
+/// What became of a going back.
+#[acton_message]
+struct CameBack {
+    /// Which opening of the chat was asked.
+    opening: usize,
+    at: EntryId,
+    /// `None` when the engine did not say.
+    answer: Option<Result<GoneBack, NotBack>>,
+}
+
 /// What the person's command has printed so far.
 #[derive(Clone, Debug)]
 struct Printing {
@@ -190,6 +232,11 @@ struct Printing {
 pub struct Front {
     /// Always there: `configure` puts it in before the actor starts.
     start: Option<Start>,
+    /// The chat as it is open, as far as this front has taken that in.
+    open: Option<Open>,
+    /// Whether the session ended with a going back. The chat is opened
+    /// again after that.
+    ended: bool,
     /// The session's newest view, as it was last taken in.
     view: View,
     drawing: Drawing,
@@ -239,13 +286,18 @@ pub fn configure(
     // with. It is from the last incarnation, or from another engine that
     // had the chat before this one. Before a first one there is nothing in
     // it.
-    let before = feed.borrow().clone();
+    let mut before = feed.borrow().clone();
+    let Standing { open, again } = start.standing.borrow().clone();
+    if before.opening != open.nth {
+        // The chat went back since. None of that is in it any more.
+        before.settled = Arc::default();
+        before.context = None;
+        before.records = None;
+        before.back = None;
+    }
     let models = start.roster.known();
     let model = &mut front.model;
-    model.look = Look::of(
-        before.context.clone(),
-        start.recording.as_ref().is_some_and(Recording::is_kept),
-    );
+    model.look = Look::of(before.context.clone(), open.recording.is_kept());
     model.drawing = Drawing::after(&before.settled);
     model.known = drawing::Known {
         each_time: Arc::clone(&start.each_time),
@@ -258,7 +310,12 @@ pub fn configure(
         unpriced: start.roster.unpriced(&models),
         changes: before.changes.or(start.changes),
         records: before.records,
-        saved: start.session.name().is_some(),
+        goes_back: start.goes_back,
+        saved: open.session.name().is_some(),
+        back: before.back.and_then(Back::without_its_answer),
+        came: before.came,
+        opening: open.nth,
+        again,
         always: before.always,
         returned: before.returned,
         rows: Arc::new(drawing::known_of(&before.settled)),
@@ -267,11 +324,13 @@ pub fn configure(
     model.models = models;
     model.feed = Some(feed.clone());
     model.start = Some(start.clone());
+    model.open = Some(open);
 
     of_the_person(front);
     of_the_chat(front);
     of_the_engine(front);
     of_the_records(front);
+    of_going_back(front);
 
     // The window may already be open, so show the chat as it is. The
     // changes are subscribed to before the keeper is asked what it holds,
@@ -284,7 +343,6 @@ pub fn configure(
             .and_then(|start| start.keeper.as_ref())
             .map(|keeper| handle.create_envelope(Some(keeper.reply_address())));
         Reply::pending(async move {
-            handle.send(Moved).await;
             handle.subscribe::<ConfigChanged>().await;
             handle.subscribe::<LimitsChanged>().await;
             handle.subscribe::<CallAnswered>().await;
@@ -342,16 +400,16 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             actor.model.unanswered.retain(|(it, _)| it != row);
             Reply::pending(take_in(actor).go())
         })
-        .mutate_on::<IsClosed>(|actor, _| {
-            actor.model.closed = true;
+        .mutate_on::<IsClosed>(|actor, ctx| {
+            let IsClosed { opening, mut lost } = ctx.message().clone();
+            let closed = actor.model.known.opening == opening;
+            actor.model.closed |= closed;
             // What the session still took is in its last view.
             let news = take_in(actor);
-            let lost: Vec<_> = actor
-                .model
-                .unanswered
-                .iter()
-                .map(|it| it.0.clone())
-                .collect();
+            if closed {
+                let unanswered = actor.model.unanswered.iter();
+                lost = unanswered.map(|it| it.0.clone()).collect();
+            }
             for row in lost {
                 give_back(actor, &row, NotSent::Closed);
             }
@@ -418,7 +476,8 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
         })
         .mutate_on_sync::<CallAnswered>(|actor, ctx| {
             let answered = ctx.message();
-            let own = start_of(actor).map(|start| start.session.conversation().clone());
+            let open = actor.model.open.as_ref();
+            let own = open.map(|open| open.session.conversation().clone());
             let always = answered.by == DecidedBy::PersonAlways;
             if !always || own.is_none() || answered.conversation != own {
                 return;
@@ -495,22 +554,230 @@ fn of_the_records(front: &mut ManagedActor<Idle, Front>) {
         });
 }
 
+/// What the engine says of going back to an earlier message.
+fn of_going_back(front: &mut ManagedActor<Idle, Front>) {
+    front
+        .mutate_on_sync::<Found>(|actor, ctx| {
+            let Found { at, places } = ctx.message().clone();
+            let looks = |back: &&mut Back| back.at == at && back.stands == Stands::Looking;
+            let Some(back) = actor.model.known.back.as_mut().filter(looks) else {
+                return;
+            };
+            back.stands = match places.map(|places| Offer::of(places, &at)) {
+                Some(Some(offer)) => Stands::Offered(offer),
+                Some(None) => Stands::Refused(NotBack::NoSuchMessage),
+                None => Stands::Unread,
+            };
+            publish(actor);
+        })
+        .mutate_on::<CameBack>(|actor, ctx| {
+            let CameBack {
+                opening,
+                at,
+                answer,
+            } = ctx.message().clone();
+            let outcome = Outcome::of(&at, answer);
+            let known = &mut actor.model.known;
+            if outcome.came.is_some() {
+                known.came = outcome.came;
+            }
+            // The chat may be open again already.
+            if known.opening == opening {
+                let opens = outcome.ended && open_again(actor);
+                // It is being done until the chat is open again.
+                let stands = if opens {
+                    Some(Stands::Going)
+                } else {
+                    outcome.stands
+                };
+                actor.model.ended = opens;
+                actor.model.known.back = stands.map(|stands| Back { at, stands });
+            }
+            Reply::pending(take_in(actor).go())
+        });
+}
+
+/// Has the chat opened again, where the engine has not said so itself: it
+/// does not when it is not known whether the chat went back. Asking twice
+/// does nothing more. The front is told how that goes, so this only says
+/// whether anybody can.
+fn open_again(actor: &Running) -> bool {
+    let from = actor.model.known.opening;
+    let Some(mut reopener) = start_of(actor).and_then(|start| start.reopener.clone()) else {
+        return false;
+    };
+    // Tracked, so stopping the front waits for it. It waits only while the
+    // other actor is started again.
+    drop(actor.handle().tracker().spawn(async move {
+        if let Ok(reopener) = reopener.wait_running().await {
+            reopener.send(OpenAgain { from }).await;
+        }
+    }));
+    true
+}
+
+/// The person thinks of going back to before `at`. Nothing is done yet.
+fn look_back(actor: &mut Running, at: EntryId) {
+    if goes(actor) || what_runs(&actor.model.view).is_some() {
+        return;
+    }
+    let session = session_of(actor);
+    actor.model.known.back = Some(Back {
+        at: at.clone(),
+        stands: Stands::Looking,
+    });
+    tell_the_front(actor, async move {
+        let places = asked_of(session, WhereTo, LOOK_WAIT).await;
+        let places = places
+            .inspect_err(|why| tracing::warn!(%why, "it is not known what was changed"))
+            .ok()
+            .map(|found| found.places);
+        Found { at, places }
+    });
+}
+
+/// Has `finds` run beside the front, which gets what it finds as a message.
+/// It is tracked, so stopping the front waits for it, and it ends when the
+/// front stops: nobody would hear what it finds.
+fn tell_the_front<M: ActonMessage>(
+    actor: &Running,
+    finds: impl Future<Output = M> + Send + 'static,
+) {
+    let front = actor.handle().clone();
+    let stopping = actor.model.stopping.clone();
+    drop(actor.handle().tracker().spawn(async move {
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => {}
+            found = finds => front.send(found).await,
+        }
+    }));
+}
+
+/// The person picked a going back on the card. `asks` says what that is for
+/// the message and what is on offer there, and `None` where it is nothing.
+/// It takes a name for what the chat held, which it needs only when the chat
+/// goes back too.
+fn go_back(actor: &mut Running, asks: impl FnOnce(&Back, Option<String>) -> Option<GoBack>) {
+    let busy = !(actor.model.outbox.is_empty() && actor.model.unanswered.is_empty());
+    // The list knows a chat by a name of its own making, and what is set
+    // aside becomes one of them.
+    let chat = start_of(actor).and_then(|start| start.chat.as_ref());
+    let set_aside_as = chat.map(|chat| chat.another().id().to_string());
+    let session = session_of(actor);
+    let Some(back) = &mut actor.model.known.back else {
+        return;
+    };
+    let Some(asked) = asks(back, set_aside_as) else {
+        return;
+    };
+    if busy {
+        // Something the person did before this is still on its way.
+        back.stands = Stands::Refused(NotBack::Waiting);
+        return;
+    }
+    back.stands = Stands::Going;
+    let at = back.at.clone();
+    actor.model.known.came = None;
+    actor.model.outbox.hold(true);
+    let opening = actor.model.known.opening;
+    tell_the_front(actor, async move {
+        let answer = match asked_of(session, asked, BACK_WAIT).await {
+            Ok(went) => Some(went.result),
+            Err(NoAnswer::Closed) => Some(Err(NotBack::Closing)),
+            Err(why) => {
+                tracing::warn!(%why, "it is not known what went back");
+                None
+            }
+        };
+        CameBack {
+            opening,
+            at,
+            answer,
+        }
+    });
+}
+
+/// Whether the chat goes back, or is being opened again after that.
+fn goes(actor: &Running) -> bool {
+    let model = &actor.model;
+    let going = |back: &Back| back.stands == Stands::Going;
+    model.ended
+        || model.known.again == Again::Opening
+        || model.known.back.as_ref().is_some_and(going)
+}
+
+/// Goes over to the chat as it is open now, if it was opened again.
+fn turn_over(actor: &mut Running) {
+    let Some(start) = start_of(actor) else {
+        return;
+    };
+    let Standing { open, again } = start.standing.borrow().clone();
+    let model = &mut actor.model;
+    let failed = matches!(again, Again::Failed(_));
+    model.known.again = again;
+    if failed {
+        // What waits here comes back to the person: the chat they had is
+        // closed.
+        model.ended = false;
+        model.known.back = None;
+    }
+    if open.nth != model.known.opening {
+        model.view = open.session.view();
+        model.look = Look::of(None, open.recording.is_kept());
+        model.drawing = Drawing::default();
+        model.known.opening = open.nth;
+        model.known.saved = open.session.name().is_some();
+        model.known.rows = Arc::default();
+        model.known.records = None;
+        model.known.back = None;
+        model.open = Some(open);
+        model.ended = false;
+        model.printing = None;
+        model.uncounted = None;
+        model.settled = BTreeSet::new();
+        model.closed = false;
+        model.outbox.begin_anew();
+        read_the_records(actor, None);
+    }
+    let holds = goes(actor);
+    actor.model.outbox.hold(holds);
+}
+
 fn start_of(actor: &Running) -> Option<&Start> {
     actor.model.start.as_ref()
 }
 
-/// Starts the task that says when the session has something new.
+fn session_of(actor: &Running) -> Option<Session> {
+    actor.model.open.as_ref().map(|open| open.session.clone())
+}
+
+/// Starts the task that says when the session has something new, and when
+/// the chat has another session.
 fn follow(actor: &Running) {
-    let Some(session) = start_of(actor).map(|start| start.session.clone()) else {
+    let Some(mut standing) = start_of(actor).map(|start| start.standing.clone()) else {
         return;
     };
     let stopping = actor.model.stopping.clone();
     let front = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        let mut view = session.watch();
         let following = async {
-            while view.changed().await.is_ok() {
+            loop {
+                let mut view = standing.borrow_and_update().open.session.watch();
                 front.send(Moved).await;
+                let another = async {
+                    while view.changed().await.is_ok() {
+                        front.send(Moved).await;
+                    }
+                    // This session says nothing any more.
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    changed = standing.changed() => if changed.is_err() {
+                        return;
+                    },
+                    () = another => {}
+                }
             }
         };
         tokio::select! {
@@ -525,6 +792,8 @@ fn follow(actor: &Running) {
 #[must_use]
 struct Bundle {
     session: Option<Session>,
+    /// Which opening of the chat the session has.
+    opening: usize,
     from: ActorHandle,
     parcels: Vec<Parcel>,
 }
@@ -544,7 +813,15 @@ impl Bundle {
         };
         let Some(chat) = chat else {
             tracing::warn!("the chat is closed, and takes nothing any more");
-            drop(self.from.send_after(IsClosed, Duration::ZERO));
+            let lost = self.parcels.iter().filter_map(|parcel| match parcel {
+                Parcel::Submit(submit) => Some(submit.row().clone()),
+                _ => None,
+            });
+            let closed = IsClosed {
+                opening: self.opening,
+                lost: lost.collect(),
+            };
+            drop(self.from.send_after(closed, Duration::ZERO));
             return;
         };
         for parcel in self.parcels {
@@ -571,7 +848,8 @@ impl Bundle {
 
 fn bundle(actor: &Running, parcels: Vec<Parcel>) -> Bundle {
     Bundle {
-        session: start_of(actor).map(|start| start.session.clone()),
+        session: session_of(actor),
+        opening: actor.model.known.opening,
         from: actor.handle().clone(),
         parcels,
     }
@@ -582,6 +860,13 @@ fn bundle(actor: &Running, parcels: Vec<Parcel>) -> Bundle {
 /// An answer and a stop are about what is on screen now, so they go at
 /// once. The rest goes in the order it was done.
 fn did(actor: &mut Running, intent: &Intent) -> Bundle {
+    let goes_on = matches!(
+        intent,
+        Intent::Submit { .. } | Intent::SendNext | Intent::Retry
+    );
+    if goes_on && !goes(actor) {
+        put_away(actor);
+    }
     let at_once = match intent {
         Intent::Submit { text } => {
             say(actor, text);
@@ -624,17 +909,63 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             }
             None
         }
-        // Going back is the engine's session's own, and not here yet.
         Intent::GoBack { .. }
         | Intent::PutBack { .. }
         | Intent::TakeTheChatBack
         | Intent::Undo
-        | Intent::Stay => None,
+        | Intent::Stay
+        | Intent::OpenAgain => {
+            turn_back(actor, intent);
+            None
+        }
     };
     let mut on_its_way = send_on(actor);
     on_its_way.parcels.splice(0..0, at_once);
     publish(actor);
     on_its_way
+}
+
+/// What the person does about going back to an earlier message. Nothing,
+/// while that is being done.
+fn turn_back(actor: &mut Running, intent: &Intent) {
+    if goes(actor) {
+        return;
+    }
+    match intent {
+        Intent::GoBack { at } => look_back(actor, at.clone()),
+        Intent::PutBack { also, and_the_chat } => go_back(actor, |back, set_aside_as| {
+            let Stands::Offered(offer) = &back.stands else {
+                return None;
+            };
+            // A chat that is not saved is kept nowhere to go back in.
+            let set_aside_as = match (and_the_chat, set_aside_as) {
+                (true, Some(name)) => Some(name),
+                (true, None) => return None,
+                (false, _) => None,
+            };
+            offer.put_back(&back.at, also, set_aside_as)
+        }),
+        Intent::TakeTheChatBack => go_back(actor, |back, set_aside_as| {
+            let offered = matches!(back.stands, Stands::Offered(_));
+            let name = set_aside_as.filter(|_| offered)?;
+            Some(GoBack::conversation(back.at.clone(), name))
+        }),
+        Intent::Undo => go_back(actor, |back, _| match &back.stands {
+            Stands::Offered(Offer { undo, .. }) => undo.clone().map(GoBack::undoing),
+            Stands::Done(done) => done.undo.clone().map(GoBack::undoing),
+            _ => None,
+        }),
+        Intent::OpenAgain => {
+            open_again(actor);
+        }
+        _ => put_away(actor),
+    }
+}
+
+/// Takes away what is said of a going back that is over or was not picked.
+fn put_away(actor: &mut Running) {
+    actor.model.known.back = None;
+    actor.model.known.came = None;
 }
 
 /// Puts `parcel` behind what the person did before. Nothing goes at once.
@@ -707,9 +1038,8 @@ fn has(view: &View, row: &EntryId) -> bool {
 fn send_on(actor: &mut Running) -> Bundle {
     let parcels = actor.model.outbox.ready();
     if let Some(errand) = actor.model.outbox.begin() {
-        let start = start_of(actor);
-        let files = start.and_then(|start| start.pictures.clone());
-        let session = start.map(|start| start.session.clone());
+        let files = start_of(actor).and_then(|start| start.pictures.clone());
+        let session = session_of(actor);
         let front = actor.handle().clone();
         // Tracked, so stopping the front waits for it. Each errand ends by
         // itself.
@@ -741,20 +1071,44 @@ fn send_on(actor: &mut Running) -> Bundle {
     bundle(actor, parcels)
 }
 
+/// Why the session gave no answer.
+#[derive(Debug)]
+enum NoAnswer {
+    /// It is closed. It was not asked.
+    Closed,
+    /// It was asked, and did not say in time.
+    Asked(AskError),
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => out.write_str("the chat is closed"),
+            Self::Asked(error) => error.fmt(out),
+        }
+    }
+}
+
+/// Asks the session, once it runs. Only tasks beside the front wait for
+/// that.
+async fn asked_of<R: Request>(
+    session: Option<Session>,
+    request: R,
+    limit: Duration,
+) -> Result<R::Response, NoAnswer> {
+    let session = session.ok_or(NoAnswer::Closed)?;
+    let chat = session.running().await.ok_or(NoAnswer::Closed)?;
+    let answer = chat.ask_with_timeout(request, limit).await;
+    answer.map_err(NoAnswer::Asked)
+}
+
 /// Has the session take `choice` for this chat, and says whether it is known
 /// to have done so. What counts from then on is in its view.
 async fn choose(session: Option<Session>, choice: ConversationChoice) -> bool {
-    let chat = match &session {
-        Some(session) => session.running().await,
-        None => None,
-    };
-    let Some(chat) = chat else {
-        return false;
-    };
     // The app keeps the person's pick for every chat, so this one has none
     // of its own to keep.
     let choose = ChooseForConversation::as_configured(choice);
-    match chat.ask_with_timeout(choose, CHOICE_WAIT).await {
+    match asked_of(session, choose, CHOICE_WAIT).await {
         Ok(ChoiceMade::Refused(why)) => {
             tracing::warn!(?why, "the chat did not take a choice");
             false
@@ -872,7 +1226,8 @@ const fn told(proposal: &Proposal, verdict: Verdict) -> SettingAnswer {
 
 /// Takes in the session's newest view and shows it.
 fn take_in(actor: &mut Running) -> Bundle {
-    let Some(view) = start_of(actor).map(|start| start.session.view()) else {
+    turn_over(actor);
+    let Some(view) = session_of(actor).map(|session| session.view()) else {
         return bundle(actor, Vec::new());
     };
     let before = std::mem::replace(&mut actor.model.view, view);
@@ -909,14 +1264,16 @@ fn take_in(actor: &mut Running) -> Bundle {
         &known.always,
         &known.each_time,
     );
-    let news = told
+    let news: Vec<_> = told
         .iter()
         .filter(|ticket| !actor.model.settled.contains(ticket))
         .map(|ticket| Parcel::Answer(AnswerCall::new(*ticket, desk::Answer::Always)))
         .collect();
     actor.model.settled = told;
+    let mut on_its_way = send_on(actor);
+    on_its_way.parcels.splice(0..0, news);
     publish(actor);
-    bundle(actor, news)
+    on_its_way
 }
 
 /// Tells the list of chats something of this one, if it is saved at all.
@@ -1010,7 +1367,7 @@ fn find_the_row(actor: &mut Running) {
     let Some(printing) = actor.model.printing.as_mut().filter(missing) else {
         return;
     };
-    let view = actor.model.start.as_ref().map(|start| start.session.view());
+    let view = actor.model.open.as_ref().map(|open| open.session.view());
     printing.row = view
         .and_then(|view| view.command)
         .map(|command| command.row);
@@ -1203,8 +1560,8 @@ fn hear_of_the_record(actor: &Running, turn: TurnId) {
 }
 
 fn kept_records(actor: &Running) -> Option<Recording> {
-    let recording = start_of(actor)?.recording.clone()?;
-    recording.is_kept().then_some(recording)
+    let open = actor.model.open.as_ref()?;
+    open.recording.is_kept().then(|| open.recording.clone())
 }
 
 #[cfg(test)]
