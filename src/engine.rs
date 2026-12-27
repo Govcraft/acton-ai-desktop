@@ -1218,6 +1218,7 @@ impl Engine {
             live: None,
             running: None,
             queue,
+            returned: Arc::default(),
             answers,
             caps,
             spend,

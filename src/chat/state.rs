@@ -305,6 +305,34 @@ fn retry_of(settled: &[Row], told: bool) -> Option<(Retry, &Row)> {
     Some((retry, question))
 }
 
+/// A message of the person's that the chat does not have, to be given back
+/// to them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Returned {
+    /// The row it would have been.
+    pub id: EntryId,
+    /// What they typed.
+    pub text: Arc<str>,
+    /// Why it did not go.
+    pub why: NotSent,
+}
+
+/// Why a message is given back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotSent {
+    /// A picture in it can go to no model, and why.
+    Picture(Arc<str>),
+    /// The chat was going back to an earlier message.
+    GoingBack,
+    /// The chat has ended in this engine.
+    Closed,
+    /// The chat never said that it has the message. It may have been lost
+    /// when the chat was started again.
+    Unheard,
+    /// The chat did not take it.
+    Refused,
+}
+
 /// Everything the window needs to draw the conversation.
 ///
 /// Cheap to clone: the finished rows and the lines of a command are shared,
@@ -320,6 +348,9 @@ pub struct ChatView {
     pub running: Option<RunningView>,
     /// What the person sent meanwhile, which waits for its turn.
     pub queue: Queue,
+    /// The messages the chat did not take, oldest first. It only grows, so
+    /// a reader takes up what is behind the ones it knows.
+    pub returned: Arc<[Returned]>,
     /// What answers the next message.
     pub answers: Answers,
     /// The providers the setup caps in tokens, and where each stands as

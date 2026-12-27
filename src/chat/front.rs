@@ -16,7 +16,7 @@
 //! for again. So one that its supervisor starts again goes on where the
 //! last one was, while the chat itself never noticed.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ use acton_ai::session::chat::{
 use acton_ai::session::choices::{ChatSettings, ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Dollars;
 use acton_ai::session::row::{Question, What};
+use acton_ai::session::rules::Refusal;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
 use acton_ai::shell::{CommandEnded, CommandPrinted, CommandStarted, OutputShown};
@@ -46,7 +47,7 @@ use super::keys::Keys;
 use super::look::Look;
 use super::outbox::{Errand, Outbox, Parcel};
 use super::proposal::{About, Proposal, Verdict};
-use super::state::{Answers, ChatView, EntryId};
+use super::state::{Answers, ChatView, EntryId, NotSent, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
@@ -63,6 +64,10 @@ const TICK: Duration = Duration::from_millis(100);
 /// How long the session may take to take a choice. It asks the engine's
 /// configuration first and then the store, and each of them ends by itself.
 const CHOICE_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the session may take to say that it has a message. It answers
+/// from memory, so one that is silent this long never got it.
+const ANSWER_WAIT: Duration = Duration::from_secs(20);
 
 /// The room a command lays its output out for, in columns and rows.
 const ROOM: (u16, u16) = (80, 24);
@@ -127,8 +132,20 @@ struct Tick;
 /// The files that the message at the head of the outbox names are read.
 #[acton_message]
 struct Read {
+    /// What the person typed.
+    text: Arc<str>,
     content: Content,
     attached: Attached,
+}
+
+/// The session is closed, and did not get what was sent to it.
+#[acton_message]
+struct IsClosed;
+
+/// It is time that the session has answered about this message.
+#[acton_message]
+struct IsDue {
+    row: EntryId,
 }
 
 /// The session has taken a choice, or will not.
@@ -190,10 +207,13 @@ pub struct Front {
     printing: Option<Printing>,
     /// What is on its way to the session, in the order the person did it.
     outbox: Outbox,
-    /// The messages the session has not answered about yet.
-    unanswered: HashSet<EntryId>,
+    /// The messages the session has not answered about yet, in the order
+    /// they were sent, with what the person typed.
+    unanswered: Vec<(EntryId, Arc<str>)>,
     /// Whether the chat is about to go on in another engine.
     leaving: bool,
+    /// Whether the session is closed, and so says nothing any more.
+    closed: bool,
     /// The turn that ended and is not counted yet. The window is shown its
     /// end together with its count, so an answer never stands beside the
     /// count from before it.
@@ -240,6 +260,7 @@ pub fn configure(
         records: before.records,
         saved: start.session.name().is_some(),
         always: before.always,
+        returned: before.returned,
         rows: Arc::new(drawing::known_of(&before.settled)),
         ..drawing::Known::default()
     };
@@ -290,8 +311,12 @@ fn of_the_person(front: &mut ManagedActor<Idle, Front>) {
             Reply::pending(bundle.go())
         })
         .mutate_on::<Read>(|actor, ctx| {
-            let Read { content, attached } = ctx.message().clone();
-            let submit = submit(actor, Question::from(&content));
+            let Read {
+                text,
+                content,
+                attached,
+            } = ctx.message().clone();
+            let submit = submit(actor, Question::from(&content), text);
             let of_row = OfRow {
                 attached: Some(attached),
                 ..OfRow::default()
@@ -310,9 +335,35 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             let Submitted { row, refused } = ctx.message();
             if let Some(why) = refused {
                 tracing::warn!(?why, "the chat did not take a message");
+                if let Some(why) = not_sent(why) {
+                    give_back(actor, row, why);
+                }
             }
-            actor.model.unanswered.remove(row);
+            actor.model.unanswered.retain(|(it, _)| it != row);
             Reply::pending(take_in(actor).go())
+        })
+        .mutate_on::<IsClosed>(|actor, _| {
+            actor.model.closed = true;
+            // What the session still took is in its last view.
+            let news = take_in(actor);
+            let lost: Vec<_> = actor
+                .model
+                .unanswered
+                .iter()
+                .map(|it| it.0.clone())
+                .collect();
+            for row in lost {
+                give_back(actor, &row, NotSent::Closed);
+            }
+            publish(actor);
+            Reply::pending(news.go())
+        })
+        .mutate_on::<IsDue>(|actor, ctx| {
+            // What the session shows of it by now counts as its answer.
+            let news = take_in(actor);
+            give_back(actor, &ctx.message().row, NotSent::Unheard);
+            publish(actor);
+            Reply::pending(news.go())
         })
         // The window shows what counts, whatever was picked.
         .mutate_on::<Chosen>(|actor, ctx| {
@@ -493,12 +544,17 @@ impl Bundle {
         };
         let Some(chat) = chat else {
             tracing::warn!("the chat is closed, and takes nothing any more");
+            drop(self.from.send_after(IsClosed, Duration::ZERO));
             return;
         };
         for parcel in self.parcels {
             let to = self.from.create_envelope(Some(chat.reply_address()));
             match parcel {
-                Parcel::Submit(submit) => to.send(submit).await,
+                Parcel::Submit(submit) => {
+                    let row = submit.row().clone();
+                    to.send(submit).await;
+                    drop(self.from.send_after(IsDue { row }, ANSWER_WAIT));
+                }
                 Parcel::TakeBack(row) => to.send(TakeBack { row }).await,
                 Parcel::SendNext => to.send(SendNext).await,
                 Parcel::Pause => to.send(Pause).await,
@@ -596,16 +652,54 @@ fn say(actor: &mut Running, text: &str) {
             .outbox
             .post_errand(Errand::Read(text.to_owned()));
     } else {
-        let submit = submit(actor, Question::new(text));
+        let submit = submit(actor, Question::new(text), Arc::from(text));
         actor.model.outbox.post(Parcel::Submit(submit));
     }
 }
 
-/// `said` as a message to the session, which answers that it has it.
-fn submit(actor: &mut Running, said: Question) -> Submit {
+/// `said` as a message to the session, which answers that it has it. The
+/// person typed `text`, and gets that back if it does not.
+fn submit(actor: &mut Running, said: Question, text: Arc<str>) -> Submit {
     let submit = Submit::new(said).printing_to(actor.handle(), ROOM);
-    actor.model.unanswered.insert(submit.row().clone());
+    actor.model.unanswered.push((submit.row().clone(), text));
     submit
+}
+
+/// Gives the message `row` back to the person, unless the session has said
+/// something about it.
+fn give_back(actor: &mut Running, row: &EntryId, why: NotSent) {
+    let unanswered = &mut actor.model.unanswered;
+    let Some(at) = unanswered.iter().position(|(it, _)| it == row) else {
+        return;
+    };
+    let (_, text) = unanswered.remove(at);
+    let returned = Returned {
+        id: row.clone(),
+        text,
+        why,
+    };
+    let known = &mut actor.model.known;
+    known.returned = known.returned.iter().cloned().chain([returned]).collect();
+}
+
+/// What the person is told of a message the session refused. `None` for an
+/// empty one, of which there is nothing to give back.
+fn not_sent(why: &Refusal) -> Option<NotSent> {
+    match why {
+        Refusal::Empty => None,
+        Refusal::Closing => Some(NotSent::Closed),
+        Refusal::GoingBack => Some(NotSent::GoingBack),
+        Refusal::Image(why) => Some(NotSent::Picture(Arc::clone(why))),
+        _ => Some(NotSent::Refused),
+    }
+}
+
+/// Whether `view` shows the message `row`: said, running as a command, or
+/// waiting for its turn.
+fn has(view: &View, row: &EntryId) -> bool {
+    view.rows.iter().any(|it| it.id == *row)
+        || view.command.as_ref().is_some_and(|it| it.row == *row)
+        || view.queue.waiting().iter().any(|it| it.id == *row)
 }
 
 /// What of the outbox can go now. Has the errand run that keeps the rest
@@ -622,11 +716,17 @@ fn send_on(actor: &mut Running) -> Bundle {
         drop(actor.handle().tracker().spawn(async move {
             match errand {
                 Errand::Read(text) => {
+                    let typed = Arc::from(text.as_str());
                     let (content, attached) = match files {
                         Some(files) => files.prepare(&text).await,
                         None => (text.into(), Attached::unread()),
                     };
-                    front.send(Read { content, attached }).await;
+                    let read = Read {
+                        text: typed,
+                        content,
+                        attached,
+                    };
+                    front.send(read).await;
                 }
                 Errand::Choose(choice) => {
                     let taken = match choice {
@@ -776,6 +876,10 @@ fn take_in(actor: &mut Running) -> Bundle {
         return bundle(actor, Vec::new());
     };
     let before = std::mem::replace(&mut actor.model.view, view);
+    // An answer is lost with the session that would have given it, when its
+    // supervisor starts another. Seeing the message is as good.
+    let model = &mut actor.model;
+    model.unanswered.retain(|(row, _)| !has(&model.view, row));
     let row = |view: &View| view.turn.as_ref().map(|turn| turn.row.clone());
     if row(&actor.model.view).is_some() && row(&actor.model.view) != row(&before) {
         // What was said of the last turn's record is not about this one.
@@ -958,7 +1062,7 @@ fn publish(actor: &mut Running) {
     };
     // Everything the person sent before they left is in the queue now.
     let all_there = model.outbox.is_empty() && model.unanswered.is_empty();
-    if model.leaving && all_there && drawn.queue.is_paused() {
+    if model.leaving && all_there && (drawn.queue.is_paused() || model.closed) {
         drawn.queue.hand_over();
     }
     feed.send_replace(drawn);
@@ -1105,6 +1209,7 @@ fn kept_records(actor: &Running) -> Option<Recording> {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::input::Waiting;
     use acton_ai::session::row::{Answer, Command, Printed, Row, RowId};
     use acton_ai::shell::Ending;
 
@@ -1138,5 +1243,28 @@ mod tests {
         let waits = unsaved(&view, std::slice::from_ref(&command));
         assert_eq!(last_saved(&waits), Some(&answer));
         assert_eq!(last_saved(&unsaved(&view, &[answer, command])), None);
+    }
+
+    #[test]
+    fn a_message_the_chat_refuses_goes_back_to_the_person_with_the_reason() {
+        let why: Arc<str> = Arc::from("too large");
+        let picture = not_sent(&Refusal::Image(Arc::clone(&why)));
+        assert_eq!(picture, Some(NotSent::Picture(why)));
+        assert_eq!(not_sent(&Refusal::GoingBack), Some(NotSent::GoingBack));
+        assert_eq!(not_sent(&Refusal::Closing), Some(NotSent::Closed));
+        assert_eq!(not_sent(&Refusal::Empty), None);
+    }
+
+    #[test]
+    fn a_message_the_view_shows_needs_no_answer() {
+        let mut view = View::default();
+        let said = Row::new(What::Question(Question::new("one")));
+        let (said_as, waits_as) = (said.id.clone(), RowId::new());
+        assert!(!has(&view, &said_as) && !has(&view, &waits_as));
+        view.rows = Arc::from([said]);
+        let later = Waiting::new(waits_as.clone(), Arc::from("two"));
+        view.queue.push(later);
+        assert!(has(&view, &said_as) && has(&view, &waits_as));
+        assert!(!has(&view, &RowId::new()));
     }
 }

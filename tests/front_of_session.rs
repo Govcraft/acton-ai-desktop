@@ -17,7 +17,9 @@ use acton_ai::session::chat::CLOSE_LIMIT;
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::shell::ShellOptions;
 use acton_ai_desktop::chat::front::{self, Front, Start};
-use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Ending, Intent, Role};
+use acton_ai_desktop::chat::{
+    Answer, ApprovalId, ChatView, Consent, Ending, Intent, NotSent, Role,
+};
 use acton_ai_desktop::roster::Roster;
 use acton_ai_testkit::{MockServer, Round};
 use runtime::sync::watch;
@@ -415,5 +417,37 @@ async fn what_waits_is_handed_over_once_the_chat_has_all_of_it() -> Outcome {
     rig.does(Intent::GoOn).await?;
     let view = rig.until(rests_with(3)).await?;
     assert!(!view.queue.is_handed_over());
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn a_message_for_a_chat_that_is_closed_comes_back_and_keeps_nobody_waiting() -> Outcome {
+    let rig = Rig::start(vec![Round::text("One.")], Asked::default()).await?;
+    rig.says("hello").await?;
+    rig.until(rests_with(2)).await?;
+    rig.session.close(CLOSE_LIMIT).await;
+
+    rig.says("and now?").await?;
+    rig.says("anybody?").await?;
+    let view = rig.until(|view| view.returned.len() == 2).await?;
+    let returned: Vec<_> = view
+        .returned
+        .iter()
+        .map(|it| (&*it.text, &it.why))
+        .collect();
+    assert_eq!(
+        returned,
+        [
+            ("and now?", &NotSent::Closed),
+            ("anybody?", &NotSent::Closed)
+        ]
+    );
+    assert_eq!(view.settled.len(), 2);
+
+    // The chat can still go on in another engine.
+    rig.does(Intent::HandOver).await?;
+    let view = rig.until(|view| view.queue.is_handed_over()).await?;
+    assert!(view.queue.is_empty());
+    assert_eq!(rig.model.request_count(), 1);
     rig.stop().await
 }

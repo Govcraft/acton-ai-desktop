@@ -58,8 +58,8 @@ pub(super) struct Outbox {
     items: VecDeque<Item>,
     /// Whether the errand at the head is being run.
     running: bool,
-    /// Whether a choice was not taken, with the person's messages behind
-    /// it still to go.
+    /// Whether a choice was not taken, and the next message the person sends
+    /// may still be meant for it. They can have sent it before they saw that.
     refused: bool,
     /// Whether the session was last told to pause, and not yet to go on.
     paused: bool,
@@ -80,10 +80,12 @@ impl Outbox {
     /// What can go now, in order.
     pub(super) fn ready(&mut self) -> Vec<Parcel> {
         let mut ready = Vec::new();
+        let mut held = false;
         while let Some(item) = self.items.pop_front() {
             match item {
                 Item::Ready(submit @ Parcel::Submit(_)) if self.refused => {
                     self.hold_back(submit, &mut ready);
+                    held = true;
                 }
                 Item::Ready(parcel) => {
                     match parcel {
@@ -99,8 +101,9 @@ impl Outbox {
                 }
             }
         }
-        // What the person sends from here on, they send knowing who answers.
-        self.refused = false;
+        // What comes later waits behind the one that is held, or is sent by
+        // somebody who saw which model answers.
+        self.refused &= !held;
         ready
     }
 
@@ -125,25 +128,28 @@ impl Outbox {
 
     /// The pictures are read, and this is the message.
     pub(super) fn read(&mut self, message: Parcel) {
-        if self.end() {
+        if self.end().is_some() {
             self.items.push_front(Item::Ready(message));
         }
     }
 
-    /// The session took the choice, or did not.
+    /// The session took the choice, or did not. A model that was taken
+    /// answers from here on, whichever was not before it.
     pub(super) fn chosen(&mut self, taken: bool) {
-        if self.end() && !taken {
-            self.refused = true;
+        match self.end() {
+            Some(Item::First(Errand::Choose(Some(ConversationChoice::Provider(_))))) if taken => {
+                self.refused = false;
+            }
+            Some(_) if !taken => self.refused = true,
+            _ => {}
         }
     }
 
-    /// Takes away the errand that ran. `false` when none did.
-    fn end(&mut self) -> bool {
-        let ran = std::mem::take(&mut self.running);
-        if ran {
-            self.items.pop_front();
-        }
-        ran
+    /// Takes away the errand that ran. `None` when none did.
+    fn end(&mut self) -> Option<Item> {
+        std::mem::take(&mut self.running)
+            .then(|| self.items.pop_front())
+            .flatten()
     }
 
     /// Whether everything the person did is on its way.
@@ -272,12 +278,15 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_that_was_not_taken_with_nothing_behind_it_holds_nothing() {
+    fn a_message_sent_before_the_person_saw_that_a_choice_was_not_taken_is_held() {
         let mut outbox = Outbox::default();
         outbox.post_errand(effort());
         assert!(outbox.begin().is_some());
         outbox.chosen(false);
         assert_eq!(names(&outbox.ready()), [""; 0]);
+        outbox.post(message());
+        let held = ["pause", "submit", "hold", "resume"];
+        assert_eq!(names(&outbox.ready()), held);
         outbox.post(message());
         assert_eq!(names(&outbox.ready()), ["submit"]);
     }

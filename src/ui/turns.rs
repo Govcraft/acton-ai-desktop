@@ -423,6 +423,7 @@ mod tests {
             }),
             running: None,
             queue: crate::chat::Queue::default(),
+            returned: Arc::default(),
             answers: crate::chat::state::Answers::default(),
         }
     }

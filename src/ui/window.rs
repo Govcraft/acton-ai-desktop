@@ -50,7 +50,7 @@ use crate::caps::Caps;
 use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, ChatView, EntryId, Intent, Queue, Stands, Verdict, WasSent,
+    Answer, ApprovalId, Back, ChatView, EntryId, Intent, Queue, Returned, Stands, Verdict, WasSent,
 };
 use crate::engine::Shutdown;
 use crate::instructions::{
@@ -384,6 +384,10 @@ pub struct ChatWindow {
     /// Why a model that waited did not take over, until the person has
     /// read it or does something else about the model.
     missed: Option<String>,
+    /// Why the message that was put back in the box did not go.
+    not_sent: Option<String>,
+    /// How many of the messages the chat gave back are in the box, or were.
+    given_back: usize,
     /// The tools the model has.
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
@@ -754,6 +758,8 @@ impl ChatWindow {
             recall: Recall::default(),
             typed: (typed, before),
             missed: None,
+            not_sent: None,
+            given_back: 0,
             unfolded: HashSet::new(),
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
@@ -1887,31 +1893,24 @@ impl ChatWindow {
     /// Why a model that waited did not take over, with the way to put the
     /// line away.
     fn missed_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
-        let missed = self.missed.clone()?;
-        Some(
-            h_flex()
-                .flex_none()
-                .mx(space::S7)
-                .mb(space::S3)
-                .gap(space::S4)
-                .justify_between()
-                .typeset(Type::SMALL)
-                .text_color(palette.warn)
-                .child(div().min_w_0().child(missed))
-                .child(
-                    div().flex_none().child(
-                        Button::new("missed-ok")
-                            .label("OK")
-                            .accessibility_label("Put this note away")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.missed = None;
-                                cx.notify();
-                            })),
-                    ),
-                ),
-        )
+        let ok = Button::new("missed-ok")
+            .accessibility_label("Put this note away")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.missed = None;
+                cx.notify();
+            }));
+        Some(note(self.missed.clone()?, ok, palette))
+    }
+
+    /// Why a message is back in the box, with the way to put the line away.
+    fn not_sent_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let ok = Button::new("not-sent-ok")
+            .accessibility_label("Put the note about your message away")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.not_sent = None;
+                cx.notify();
+            }));
+        Some(note(self.not_sent.clone()?, ok, palette))
     }
 
     /// What there is to say of the model that was picked last, while this
@@ -2167,6 +2166,7 @@ impl ChatWindow {
         }
         self.queue = view.queue.clone();
         self.receive(window, cx);
+        self.get_back(&view.returned, window, cx);
         self.drop_reasons(window, cx);
         if self.is_working() != was_working {
             let says = if was_working { ASK } else { ASK_NEXT };
@@ -2231,6 +2231,7 @@ impl ChatWindow {
             return;
         }
         self.recall.forget();
+        self.not_sent = None;
         self.has_read_about_models();
         self.intents.send(Intent::Submit {
             text: text.to_string(),
@@ -2298,6 +2299,23 @@ impl ChatWindow {
             // It has been sent, or is on its way into the answer.
             self.awaited = None;
         }
+    }
+
+    /// Puts the messages the chat did not take back in the box, in front of
+    /// what the person typed since, and says why.
+    fn get_back(&mut self, returned: &[Returned], window: &mut Window, cx: &mut Context<Self>) {
+        let news = returned.get(self.given_back..).unwrap_or_default();
+        let Some(last) = news.last() else {
+            return;
+        };
+        self.given_back = returned.len();
+        self.not_sent = Some(format::not_sent(&last.why));
+        self.recall.forget();
+        let typed = self.composer.read(cx).value().to_string();
+        let text = news.iter().rev().fold(typed, |behind, returned| {
+            queued::joined(&returned.text, &behind)
+        });
+        self.write(&text, window, cx);
     }
 
     /// Puts `text` in the message box, with the cursor behind it.
@@ -3362,6 +3380,20 @@ impl ChatWindow {
     }
 }
 
+/// A line above the message box, with the button that puts it away.
+fn note(says: String, ok: Button, palette: Palette) -> Div {
+    h_flex()
+        .flex_none()
+        .mx(space::S7)
+        .mb(space::S3)
+        .gap(space::S4)
+        .justify_between()
+        .typeset(Type::SMALL)
+        .text_color(palette.warn)
+        .child(div().min_w_0().child(says))
+        .child(div().flex_none().child(ok.label("OK").ghost().xsmall()))
+}
+
 impl Render for ChatWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
@@ -3414,6 +3446,7 @@ impl Render for ChatWindow {
                             .children(self.leave_question(palette, cx))
                             .children(self.again_note(palette, cx))
                             .children(self.missed_note(palette, cx))
+                            .children(self.not_sent_note(palette, cx))
                             .child(self.composer(palette, cx)),
                     }),
             )

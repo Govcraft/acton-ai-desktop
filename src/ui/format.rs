@@ -16,7 +16,7 @@ use acton_ai::tools::{HowRead, Source};
 use crate::account::Effort;
 use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
-use crate::chat::{Receipt, ToolCall};
+use crate::chat::{NotSent, Receipt, ToolCall};
 use crate::engine::StartsFrom;
 use crate::library::{Entry, Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
@@ -1107,6 +1107,28 @@ pub fn missed(name: &str, why: &Missed) -> String {
         Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
     };
     format!("{name} did not take over: {why}.")
+}
+
+/// What the window says when it puts a message back in the box that the chat
+/// did not take.
+pub fn not_sent(why: &NotSent) -> String {
+    let why = match why {
+        NotSent::Picture(why) => {
+            return format!(
+                "Your message was not sent and is back in the box. A picture in it cannot go to a \
+                 model: {why}"
+            );
+        }
+        NotSent::Unheard => {
+            return "The chat did not say that it has your message, so it is back in the box. See \
+                    that it is not in the chat before you send it again."
+                .to_owned();
+        }
+        NotSent::GoingBack => "the chat is going back to an earlier message",
+        NotSent::Closed => "the chat is closed here",
+        NotSent::Refused => "the chat did not take it",
+    };
+    format!("Your message was not sent and is back in the box: {why}.")
 }
 
 /// What the status row says while a model waits for the answer to finish.
@@ -2645,6 +2667,18 @@ mod tests {
         let ledger = cap_scope(Some(Path::new("/home/dana/.local/share/spend.db")), home);
         assert!(ledger.starts_with("The tokens are counted in ~/.local/share/spend.db"));
         assert!(ledger.contains("does not start again by itself"));
+    }
+
+    #[test]
+    fn a_message_that_is_back_in_the_box_says_why_it_did_not_go() {
+        let picture = not_sent(&NotSent::Picture(Arc::from("it is too large.")));
+        assert!(picture.ends_with("cannot go to a model: it is too large."));
+        // Nobody knows whether this one went.
+        let unheard = not_sent(&NotSent::Unheard);
+        assert!(!unheard.contains("not sent") && unheard.contains("before you send it again"));
+        for why in [NotSent::GoingBack, NotSent::Closed, NotSent::Refused] {
+            assert!(not_sent(&why).starts_with("Your message was not sent and is back in the box"));
+        }
     }
 
     #[test]

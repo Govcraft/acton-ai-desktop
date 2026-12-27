@@ -36,7 +36,8 @@ use super::look::WasSent;
 use super::noted::{CUT_SHORT, receipt, restored_call, within};
 use super::proposal::Proposal;
 use super::state::{
-    Answers, ChatView, Ending, EntryId, LiveView, OPENS_AFTER, Role, Row, RunningView, Said, Step,
+    Answers, ChatView, Ending, EntryId, LiveView, OPENS_AFTER, Returned, Role, Row, RunningView,
+    Said, Step,
 };
 use super::tools::{ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::caps::Caps;
@@ -59,6 +60,8 @@ pub struct Known {
     /// The tools the person is asked about every time. "Always" is no
     /// answer for one of them.
     pub each_time: Arc<[Arc<str>]>,
+    /// See [`ChatView::returned`].
+    pub returned: Arc<[Returned]>,
     /// What answers the next message.
     pub answers: Answers,
     /// See [`ChatView::caps`].
@@ -234,6 +237,7 @@ impl Drawing {
                 .as_ref()
                 .map(|command| running(command, known.printed.as_ref(), now)),
             queue: view.queue.clone(),
+            returned: Arc::clone(&known.returned),
             answers: known.answers.clone(),
             caps: Arc::clone(&known.caps),
             spend: known.spend,
