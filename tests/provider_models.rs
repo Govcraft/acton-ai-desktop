@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use acton_ai_desktop::account::{Choice, Further, Remembered};
 use acton_ai_desktop::bridge::{Bridge, Feed};
-use acton_ai_desktop::catalog::{self, Catalog, Keeping, Wanted};
+use acton_ai_desktop::catalog::{self, Catalog, Keeping, Typed, Wanted};
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine::{self, Opened};
 use acton_ai_desktop::models::Place;
@@ -309,8 +309,101 @@ async fn a_model_is_never_written_to_the_commands_own_file() -> Outcome {
     Ok(())
 }
 
+/// Waits for what became of the model asked for under `ask`.
+async fn joined(
+    feed: &mut catalog::Feed,
+    ask: u64,
+) -> Result<catalog::Joined, Box<dyn std::error::Error>> {
+    let view = shown(feed, "what came of the name", |view| {
+        view.came.as_ref().is_some_and(|came| came.ask == ask)
+    })
+    .await?;
+    let came = view.came.ok_or("nothing came")?;
+    came.outcome.map_err(|why| why.to_string().into())
+}
+
+/// A name that is on no list goes to the service as it was typed, and the
+/// person hears that the service does not list it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_not_on_the_list_answers_all_the_same() -> Outcome {
+    let lab = Lab::start(Origin::Own, &["From hidden."], &["main", "small"]).await?;
+    let opened = lab.open(&Remembered::default()).await?;
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+    intents.send(catalog::Intent::Look);
+    let view = shown(&mut feed, "the list", |view| {
+        view.running.is_some() && view.services[0].at.is_some()
+    })
+    .await?;
+    let service = &view.services[0];
+    assert_eq!(
+        view.typed(service, " main "),
+        Typed::Runs(Arc::from("local"))
+    );
+    assert_eq!(view.typed(service, "small"), Typed::Listed(wanted("small")));
+    let Typed::Other(hidden) = view.typed(service, "vendor/hidden:1\n") else {
+        return Err("the name is on no list".into());
+    };
+    assert_eq!(hidden, wanted("vendor/hidden:1"));
+
+    intents.send(catalog::Intent::Add {
+        ask: 1,
+        wanted: hidden,
+    });
+    let came = joined(&mut feed, 1).await?;
+    assert_eq!(&*came.name, "local/vendor/hidden:1");
+    assert_eq!(came.listed, Some(false));
+    let view = feed.latest();
+    assert_eq!(
+        view.typed(&view.services[0], "vendor/hidden:1"),
+        Typed::Runs(Arc::clone(&came.name))
+    );
+
+    let Bridge {
+        intents: chat,
+        feed: mut turns,
+    } = opened.bridge;
+    chat.send(Intent::AnswerWith {
+        provider: came.name.to_string(),
+    });
+    chat.send(Intent::Submit {
+        text: "first".to_owned(),
+    });
+    answered(&mut turns).await?;
+    assert_eq!(lab.server.requests()[0]["model"], "vendor/hidden:1");
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+/// The provider's own model has its name already. Asking for it by hand
+/// writes no second entry for it into the setup.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_providers_own_model_by_name_is_not_written_again() -> Outcome {
+    let lab = Lab::start(Origin::Own, &[], &["main", "small"]).await?;
+    let before = read(&lab.file())?;
+    let opened = lab.open(&Remembered::default()).await?;
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+    intents.send(catalog::Intent::Add {
+        ask: 1,
+        wanted: wanted("main"),
+    });
+    let came = joined(&mut feed, 1).await?;
+    assert_eq!(&*came.name, "local");
+    assert!(feed.latest().joined.is_empty());
+    intents.send(catalog::Intent::Used { name: came.name });
+
+    // The engine's own refusal is the answer to what is no name.
+    intents.send(catalog::Intent::Add {
+        ask: 2,
+        wanted: wanted(" "),
+    });
+    assert!(joined(&mut feed, 2).await.is_err());
+    opened.engine.shutdown().await?;
+    assert_eq!(read(&lab.file())?, before);
+    Ok(())
+}
+
 /// A service that has no list to give leaves the reason, and the engine
-/// goes on.
+/// goes on. A model's name can be typed all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_without_a_list_says_why() -> Outcome {
     let mut lab = Lab::start(Origin::Own, &[], &[]).await?;
@@ -323,6 +416,12 @@ async fn a_service_without_a_list_says_why() -> Outcome {
     assert!(!view.services[0].asking);
     assert_eq!(view.services[0].at, None);
     assert!(more(&view).is_empty());
+    intents.send(catalog::Intent::Add {
+        ask: 6,
+        wanted: wanted("small"),
+    });
+    let came = joined(&mut feed, 6).await?;
+    assert_eq!((&*came.name, came.listed), ("local/small", None));
 
     // A provider the engine does not have is refused, with the reason.
     intents.send(catalog::Intent::Add {
@@ -332,11 +431,8 @@ async fn a_service_without_a_list_says_why() -> Outcome {
             model: Arc::from("small"),
         },
     });
-    let view = shown(&mut feed, "the refusal", |view| view.came.is_some()).await?;
-    let came = view.came.as_ref().ok_or("nothing came")?;
-    assert_eq!(came.ask, 7);
-    assert!(came.outcome.is_err());
-    assert!(view.joined.is_empty());
+    assert!(joined(&mut feed, 7).await.is_err());
+    assert_eq!(feed.latest().joined.len(), 1);
 
     let Bridge {
         intents: chat,

@@ -10,6 +10,8 @@
 //!   function of what the person did and what the engine answered.
 //! - [`again`] is how a model stands that was picked in an earlier chat
 //!   and that this engine has to take in once more. It is pure as well.
+//! - [`typed`] is what a name stands for that a person types, for a
+//!   service whose list is missing or leaves something out. Also pure.
 //! - [`actor`] is the one owner of that state. It asks the engine by
 //!   message, and publishes the view.
 //!
@@ -23,10 +25,12 @@
 pub mod actor;
 pub mod again;
 pub mod state;
+pub mod typed;
 
 pub use actor::{Feed, Intent, Intents, Start, configure};
 pub use again::{Again, Stands};
 pub use state::{Came, Catalog, Joined, Keeping, Service, Told, Wanted};
+pub use typed::Typed;
 
 /// A window's ends of the catalog.
 #[derive(Clone, Debug)]

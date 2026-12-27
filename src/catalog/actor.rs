@@ -329,9 +329,14 @@ fn dated(list: ModelList) -> (Vec<acton_ai::prelude::ListedModel>, u64) {
 async fn join(registry: &ActorHandle, number: u64, wanted: Wanted) -> Event {
     let add = AddModel::new(&*wanted.provider, &*wanted.model, Caller::Person);
     let outcome = match registry.ask_with_timeout(add, JOIN_WITHIN).await {
-        Ok(ModelAdded::Added { name, notices, .. }) => Ok(Joined {
+        Ok(ModelAdded::Added {
+            name,
+            notices,
+            listed,
+        }) => Ok(Joined {
             name: Arc::from(name),
             notices: Arc::from(notices),
+            listed,
         }),
         Ok(ModelAdded::Refused { why }) => Err(Arc::from(why)),
         Ok(_) => Err(Arc::from(NEW_ANSWER)),

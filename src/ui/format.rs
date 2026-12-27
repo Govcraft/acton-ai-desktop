@@ -14,7 +14,7 @@ use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
 
 use crate::account::Effort;
-use crate::catalog::{Keeping, Service};
+use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Leaving, Receipt, ToolCall};
 use crate::engine::StartsFrom;
@@ -1328,7 +1328,7 @@ fn size(bytes: usize) -> String {
 pub fn more_models(service: &Service, more: usize, now: u64) -> String {
     let provider = &service.provider;
     let count = match more {
-        0 => format!("{provider} has no other models."),
+        0 => format!("{provider} lists no other models."),
         1 => format!("{provider} has 1 more model."),
         _ => format!("{provider} has {more} more models."),
     };
@@ -1354,11 +1354,35 @@ pub fn listed_note(model: &ListedModel) -> String {
         .join(" · ")
 }
 
+/// What stands beside a typed name that is none of the models in the list
+/// under it. `service` is whose model it would be.
+pub const fn typed_note(service: &Service) -> &'static str {
+    if service.at.is_some() {
+        "not on its list"
+    } else {
+        "as you typed it"
+    }
+}
+
+/// What is said of a model that joined and that its service does not list,
+/// which may be a name that was typed wrong.
+pub fn not_on_its_list(wanted: &Wanted, keeping: Option<&Keeping>) -> String {
+    let Wanted { provider, model } = wanted;
+    let mut said = format!("{provider} does not list a model {model}, so it may refuse it.");
+    said.push_str(" If the name is wrong, pick another model");
+    // Only then does the app's own file have it, or is about to.
+    if matches!(keeping, Some(Keeping::Writing | Keeping::Written)) {
+        said.push_str(&format!(" and take {model} out of the app's setup file"));
+    }
+    said.push('.');
+    said
+}
+
 /// What is said under a list that shows only the first `drawn` of `found`
 /// models, or none at all.
 pub fn left_out(found: usize, drawn: usize) -> Option<String> {
     match found.checked_sub(drawn) {
-        _ if found == 0 => Some("No model has that in its name.".to_owned()),
+        _ if found == 0 => Some("No model on the list has that in its name.".to_owned()),
         None | Some(0) => None,
         Some(left) => Some(format!("{left} more. Type part of a name to find one.")),
     }
@@ -2787,7 +2811,10 @@ mod tests {
         );
         service.asking = false;
         service.at = Some(100);
-        assert_eq!(more_models(&service, 0, 100), "local has no other models.");
+        assert_eq!(
+            more_models(&service, 0, 100),
+            "local lists no other models."
+        );
         assert_eq!(more_models(&service, 1, 100), "local has 1 more model.");
         // An older list stays while the service is asked again.
         service.asking = true;
@@ -2809,6 +2836,30 @@ mod tests {
         assert_eq!(listed_note(&model.clone().with_label("big")), "");
         let model = model.with_label("The Big One").with_bytes(3_100_000_000);
         assert_eq!(listed_note(&model), "The Big One · 3.1 GB");
+    }
+
+    #[test]
+    fn a_name_that_may_be_wrong_says_so_and_how_to_be_rid_of_it() {
+        let wanted = Wanted {
+            provider: "local".into(),
+            model: "bgi".into(),
+        };
+        let only_now = not_on_its_list(&wanted, Some(&Keeping::OnlyNow(None)));
+        assert_eq!(
+            only_now,
+            "local does not list a model bgi, so it may refuse it. If the name is wrong, pick \
+             another model."
+        );
+        assert_eq!(not_on_its_list(&wanted, None), only_now);
+        assert!(
+            not_on_its_list(&wanted, Some(&Keeping::Written))
+                .ends_with("pick another model and take bgi out of the app's setup file.")
+        );
+
+        let mut service = Service::default();
+        assert_eq!(typed_note(&service), "as you typed it");
+        service.at = Some(7);
+        assert_eq!(typed_note(&service), "not on its list");
     }
 
     #[test]

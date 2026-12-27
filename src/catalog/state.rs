@@ -63,6 +63,9 @@ pub struct Joined {
     pub name: Arc<str>,
     /// What there is to say about it, in the engine's words.
     pub notices: Arc<[String]>,
+    /// Whether it is on the last list its service gave. `Some(false)` may
+    /// be a name that was typed wrong. `None` when there is no list.
+    pub listed: Option<bool>,
 }
 
 /// Whether a model that joined is there at the next start as well.
@@ -260,7 +263,11 @@ impl CatalogState {
             }
             Event::Came(came) => {
                 view.joining = None;
-                if let Ok(Joined { name, .. }) = &came.outcome {
+                // A provider's own model has the provider's name. It is the
+                // setup's, and there is nothing to write down of it.
+                if let Ok(Joined { name, .. }) = &came.outcome
+                    && *name != came.wanted.provider
+                {
                     let keeping = if self.writes {
                         Keeping::NotYet
                     } else {
@@ -381,6 +388,7 @@ mod tests {
             outcome: Ok(Joined {
                 name: Arc::from(format!("local/{model}")),
                 notices: Arc::default(),
+                listed: Some(true),
             }),
         })
     }
@@ -517,6 +525,23 @@ mod tests {
         let name: Arc<str> = Arc::from("local/big");
         assert_eq!(state.view().joined[&name].1, Keeping::OnlyNow(None));
         assert!(state.apply(Event::Used(name)).is_empty());
+    }
+
+    #[test]
+    fn a_providers_own_model_did_not_join() {
+        let mut state = state(true);
+        state.apply(Event::Came(Came {
+            ask: 1,
+            wanted: wanted("main"),
+            outcome: Ok(Joined {
+                name: Arc::from("local"),
+                notices: Arc::default(),
+                listed: None,
+            }),
+        }));
+        assert!(state.view().came.is_some());
+        assert!(state.view().joined.is_empty());
+        assert!(state.apply(Event::Used(Arc::from("local"))).is_empty());
     }
 
     #[test]

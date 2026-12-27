@@ -21,16 +21,13 @@ use gpui_kit::{
 use super::format;
 use super::window::ChatWindow;
 use crate::catalog::state::fits;
-use crate::catalog::{Bridge, Catalog, Intent, Intents, Service, Wanted};
+use crate::catalog::{Bridge, Catalog, Intent, Intents, Service, Typed, Wanted, typed};
 use crate::theme::{Palette, Type, Typeset as _, space};
 
 /// How many models of one provider are drawn at once. A service that sells
 /// models can have hundreds, and past this many typing finds one sooner
 /// than scrolling does.
 const DRAWN: usize = 40;
-
-/// From how many models on there is a field to find one with.
-const FIND_FROM: usize = 9;
 
 /// What the window keeps of the models that can be added.
 pub(super) struct More {
@@ -40,7 +37,7 @@ pub(super) struct More {
     intents: Intents,
     /// The provider whose models are listed in full.
     open: Option<Arc<str>>,
-    /// What the person types to find a model.
+    /// What the person types to find a model, or to name one.
     finder: Entity<InputState>,
     /// The number the last pick was asked under.
     asked: u64,
@@ -67,12 +64,17 @@ impl More {
                 }
             }
         });
-        let finder = cx.new(|cx| InputState::new(window, cx).placeholder("Find a model by name"));
-        let typing = cx.subscribe(&finder, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let finder =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find a model or type its name"));
+        let typing = cx.subscribe_in(
+            &finder,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.name_model(window, cx),
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
         Self {
             catalog,
             intents,
@@ -141,7 +143,25 @@ impl More {
         });
     }
 
+    /// The model the person means by pressing Enter on what they typed, if
+    /// it is one and none is on its way in.
+    pub(super) fn entered(&self, cx: &Context<ChatWindow>) -> Option<Typed> {
+        let service = self.catalog.service(self.open.as_deref()?)?;
+        let typed = typed::name(&self.finder.read(cx).value());
+        let more: Vec<&ListedModel> = self.catalog.more(service).collect();
+        let stands = self.catalog.typed(service, &typed);
+        let meant =
+            self.catalog.joining.is_none() && stands.is_meant(service, found(&more, &typed).len());
+        meant.then_some(stands)
+    }
+
+    /// Puts the open list away.
+    pub(super) fn put_away(&mut self) {
+        self.open = None;
+    }
+
     /// Lists the models of `provider` in full, or puts them away again.
+    /// The keyboard goes to the field that finds one.
     pub(super) fn toggle(
         &mut self,
         provider: &Arc<str>,
@@ -150,8 +170,13 @@ impl More {
     ) {
         self.open = (self.open.as_ref() != Some(provider)).then(|| Arc::clone(provider));
         // What was typed was for the list that was open.
-        self.finder
-            .update(cx, |finder, cx| finder.set_value("", window, cx));
+        let open = self.open.is_some();
+        self.finder.update(cx, |finder, cx| {
+            finder.set_value("", window, cx);
+            if open {
+                finder.focus(window, cx);
+            }
+        });
     }
 
     /// What stands under the setup's own models. `answering` is the
@@ -177,7 +202,14 @@ impl More {
             .as_ref()
             .filter(|came| came.ask == self.asked)
             .map(|came| match &came.outcome {
-                Ok(joined) => (joined.notices.to_vec(), palette.mute),
+                Ok(joined) => {
+                    let keeping = self.catalog.joined.get(&joined.name);
+                    let unlisted = (joined.listed == Some(false)).then(|| {
+                        format::not_on_its_list(&came.wanted, keeping.map(|(_, keeping)| keeping))
+                    });
+                    let lines = unlisted.into_iter().chain(joined.notices.iter().cloned());
+                    (lines.collect(), palette.mute)
+                }
                 Err(why) => (
                     vec![format::not_joined(&came.wanted.model, why)],
                     palette.warn,
@@ -200,6 +232,7 @@ impl More {
     }
 
     /// The line of one provider, with its models under it when it is open.
+    /// It opens without any too: a name can be typed there.
     fn service(
         &self,
         service: &Service,
@@ -208,19 +241,21 @@ impl More {
         cx: &Context<ChatWindow>,
     ) -> Div {
         let more: Vec<&ListedModel> = self.catalog.more(service).collect();
-        let open = !more.is_empty() && self.open.as_ref() == Some(&service.provider);
+        let open = self.open.as_ref() == Some(&service.provider);
         let provider = Arc::clone(&service.provider);
-        let button = (!more.is_empty()).then(|| {
-            let label = if open { "Hide" } else { "Show" };
-            Button::new(SharedString::from(format!("more-{provider}")))
-                .label(label)
-                .accessibility_label(format!("{label} more models of {provider}"))
-                .ghost()
-                .xsmall()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.more_of(&provider, window, cx);
-                }))
-        });
+        let (label, spoken) = match (open, more.is_empty()) {
+            (true, _) => ("Hide", format!("Hide more models of {provider}")),
+            (false, false) => ("Show", format!("Show more models of {provider}")),
+            (false, true) => ("Type a name", format!("Type a model's name for {provider}")),
+        };
+        let button = Button::new(SharedString::from(format!("more-{provider}")))
+            .label(label)
+            .accessibility_label(spoken)
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more_of(&provider, window, cx);
+            }));
         v_flex()
             .gap(space::S2)
             .child(
@@ -233,14 +268,15 @@ impl More {
                             .flex_1()
                             .min_w_0(),
                     )
-                    .children(button.map(|button| div().flex_none().child(button))),
+                    .child(div().flex_none().child(button)),
             )
             .when(open, |section| {
                 section.child(self.listed(service, &more, palette, cx))
             })
     }
 
-    /// The models of one provider that can be added.
+    /// The models of one provider that can be added, and the field that
+    /// finds one of them or takes the name of another.
     fn listed(
         &self,
         service: &Service,
@@ -248,47 +284,74 @@ impl More {
         palette: Palette,
         cx: &Context<ChatWindow>,
     ) -> Div {
-        let finds = more.len() >= FIND_FROM;
-        let typed = if finds {
-            self.finder.read(cx).value().to_string()
-        } else {
-            String::new()
+        let typed = typed::name(&self.finder.read(cx).value());
+        let mut found = found(more, &typed);
+        let stands = self.catalog.typed(service, &typed);
+        if let Typed::Listed(wanted) = &stands {
+            // The one that was named in full is never among those left out.
+            found.sort_by_key(|model| model.name != *wanted.model);
+        }
+        // A model that is found further up needs no word about this list.
+        let elsewhere = found.is_empty() && matches!(stands, Typed::Runs(_));
+        let left = (!more.is_empty() && !elsewhere)
+            .then(|| format::left_out(found.len(), DRAWN))
+            .flatten();
+        let named = match stands {
+            Typed::Nothing | Typed::Listed(_) => None,
+            Typed::Runs(name) => Some(Self::running(&typed, name, palette, cx)),
+            Typed::Other(wanted) => {
+                Some(self.line(wanted, format::typed_note(service).to_owned(), palette, cx))
+            }
         };
-        let found: Vec<&ListedModel> = more
-            .iter()
-            .copied()
-            .filter(|model| fits(model, &typed))
-            .collect();
-        let left = format::left_out(found.len(), DRAWN);
         v_flex()
             .pl(space::S4)
             .gap(space::S2)
-            .children(finds.then(|| {
+            .child(
                 Input::new(&self.finder)
                     .small()
-                    .aria_label(format!("Find a model of {}", service.provider))
-            }))
-            .children(
-                found
-                    .iter()
-                    .take(DRAWN)
-                    .map(|model| self.line(&service.provider, model, palette, cx)),
+                    .aria_label(format!("Find a model of {}", service.provider)),
             )
+            .children(found.iter().take(DRAWN).map(|model| {
+                let wanted = Wanted {
+                    provider: Arc::clone(&service.provider),
+                    model: Arc::from(model.name.as_str()),
+                };
+                self.line(wanted, format::listed_note(model), palette, cx)
+            }))
             .children(left.map(|left| said(left, palette.mute)))
+            .children(named)
+    }
+
+    /// The model the person named that the engine has already, under
+    /// `name` among its own. It stands further up too, but that may be out
+    /// of sight.
+    fn running(name: &str, runs: Arc<str>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+        let button = Button::new("typed-runs")
+            .label("Use")
+            .accessibility_label(format!("Use {name}, which is in the list"))
+            .outline()
+            .xsmall()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.take_typed(Typed::Runs(Arc::clone(&runs)), window, cx);
+            }));
+        row(
+            name.to_owned(),
+            "in the list above".to_owned(),
+            div().child(button),
+            palette,
+        )
     }
 
     /// One model that can be added.
     fn line(
         &self,
-        provider: &Arc<str>,
-        model: &ListedModel,
+        wanted: Wanted,
+        note: String,
         palette: Palette,
         cx: &Context<ChatWindow>,
     ) -> Div {
-        let wanted = Wanted {
-            provider: Arc::clone(provider),
-            model: Arc::from(model.name.as_str()),
-        };
+        let Wanted { provider, model } = &wanted;
+        let name = model.to_string();
         let joining = self.catalog.joining.as_ref().map(|(_, wanted)| wanted);
         let end = if joining == Some(&wanted) {
             div()
@@ -297,9 +360,9 @@ impl More {
                 .child("getting ready…")
         } else {
             div().child(
-                Button::new(SharedString::from(format!("add-{provider}-{}", model.name)))
+                Button::new(SharedString::from(format!("add-{provider}-{model}")))
                     .label("Use")
-                    .accessibility_label(format!("Use {} from {provider}", model.name))
+                    .accessibility_label(format!("Use {model} from {provider}"))
                     .tooltip("Answers from your next message, once it is ready. The chat stays.")
                     .outline()
                     .xsmall()
@@ -307,36 +370,50 @@ impl More {
                     .on_click(cx.listener(move |this, _, _, cx| this.add(wanted.clone(), cx))),
             )
         };
-        h_flex()
-            .min_w_0()
-            .gap(space::S4)
-            .justify_between()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap_x(space::S3)
-                    .items_baseline()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .typeset(Type::UI)
-                            .child(SharedString::from(model.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .truncate()
-                            .typeset(Type::META)
-                            .text_color(palette.mute)
-                            .child(format::listed_note(model)),
-                    ),
-            )
-            .child(end.flex_none())
+        row(name, note, end, palette)
     }
+}
+
+/// The models of `more` that have what the person `typed`.
+fn found<'a>(more: &[&'a ListedModel], typed: &str) -> Vec<&'a ListedModel> {
+    more.iter()
+        .copied()
+        .filter(|model| fits(model, typed))
+        .collect()
+}
+
+/// A model's name with `note` beside it, and at the `end` what can be done
+/// with it.
+fn row(name: String, note: String, end: Div, palette: Palette) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap(space::S4)
+        .justify_between()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x(space::S3)
+                .items_baseline()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .typeset(Type::UI)
+                        .child(SharedString::from(name)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
+                        .typeset(Type::META)
+                        .text_color(palette.mute)
+                        .child(SharedString::from(note)),
+                ),
+        )
+        .child(end.flex_none())
 }
 
 fn said(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> Div {

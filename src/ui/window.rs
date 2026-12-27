@@ -47,7 +47,7 @@ use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, 
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
-use crate::catalog::{self, Again, Catalog, Stands as Joins, Wanted};
+use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
     Answer, ApprovalId, Back, ChatView, EntryId, Intent, Leaving, Queue, Stands, Verdict, WasSent,
@@ -1417,6 +1417,27 @@ impl ChatWindow {
         }
         self.more.add(wanted);
         cx.notify();
+    }
+
+    /// The person pressed Enter on a model's name.
+    pub(super) fn name_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(typed) = self.more.entered(cx) {
+            self.take_typed(typed, window, cx);
+        }
+    }
+
+    /// Goes to the model the person named: one the engine has like any
+    /// other in the list, and one it does not have once it has taken it in.
+    pub(super) fn take_typed(&mut self, typed: Typed, window: &mut Window, cx: &mut Context<Self>) {
+        match typed {
+            Typed::Nothing => {}
+            Typed::Runs(name) => {
+                self.stop_finding(window, cx);
+                self.more.put_away();
+                self.pick(&name, cx);
+            }
+            Typed::Listed(wanted) | Typed::Other(wanted) => self.add(wanted, cx),
+        }
     }
 
     /// Goes back to the chat if something else is in front. Picking a chat
