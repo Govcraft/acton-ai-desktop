@@ -228,7 +228,7 @@ impl Before {
     pub fn found(history: &[Message], question: impl Into<Content>, again: bool) -> Self {
         let saved = Saved::all_of(history);
         let question = Message::user(question);
-        let again = (again && saved.awaits_answer(history, &question)).then_some(question);
+        let again = (again && saved.awaits_answer(history, &[], &question)).then_some(question);
         Self { saved, again }
     }
 
@@ -241,7 +241,7 @@ impl Before {
             Some(_) => Attempt::Again,
             None => Attempt::First,
         };
-        let added = self.saved.added(history, attempt, compactions);
+        let added = self.saved.added(history, &[], attempt, compactions);
         (self.again.is_some() || !added.is_empty()).then_some(added)
     }
 
@@ -492,7 +492,7 @@ fn standing(history: &[Message], words: &str) -> Option<Content> {
         .iter()
         .rfind(|message| message.role == MessageRole::User && message.text() == words)?;
     Saved::all_of(history)
-        .awaits_answer(history, last)
+        .awaits_answer(history, &[], last)
         .then(|| last.content.clone())
 }
 
