@@ -25,6 +25,7 @@ use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
+use acton_ai::session::note;
 use acton_ai::shell::{Shell, ShellOptions};
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
@@ -544,7 +545,7 @@ impl From<Reopened> for Carried {
             notes,
         } = reopened;
         Self {
-            added: noted::added_last(&said, &notes, &history),
+            added: note::added_last(&history, &note::began_a_turn(&said, &notes)),
             messages: history,
             rows: noted::drawn(&said, &notes),
             queue: Queue::default(),

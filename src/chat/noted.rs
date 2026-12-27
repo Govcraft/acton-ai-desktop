@@ -423,22 +423,6 @@ fn put_in<'a>(tries: &mut [Row], notes: &[Kept], said: impl Iterator<Item = &'a 
     }
 }
 
-/// What the person added to the last question of a saved chat while the
-/// model worked on it, as `history` holds it, which is what the engine goes
-/// on from.
-#[must_use]
-pub fn added_last(said: &[Message], notes: &[Kept], history: &[Message]) -> Vec<Message> {
-    let began = note::began_a_turn(said, notes);
-    let added = began.iter().rev().take_while(|began| !**began).count();
-    let questions = note::questions(history);
-    history
-        .iter()
-        .filter(|message| note::is_question(message))
-        .skip(questions.saturating_sub(added))
-        .cloned()
-        .collect()
-}
-
 /// The rows a saved chat is drawn as when it is opened again.
 ///
 /// `said` is everything the store holds of the chat and `notes` are the
@@ -694,13 +678,11 @@ mod tests {
         assert_eq!(places, [("all of it", 12, 1)]);
         // The latest question is the one that was asked by itself.
         assert_eq!(note::latest(&said, &notes), Some(sent));
-        assert_eq!(added_last(&said, &notes, &said), said[3..4]);
 
         // A question after it that has no note was sent who knows where.
         let mut more = said.to_vec();
         more.extend([Message::user("thanks"), Message::assistant("Sure.")]);
         assert_eq!(note::latest(&more, &notes), None);
-        assert_eq!(added_last(&more, &notes, &more), []);
         assert_eq!(drawn(&more, &notes).len(), 4);
     }
 
