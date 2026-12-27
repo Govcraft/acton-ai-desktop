@@ -67,6 +67,19 @@ impl StartedIn {
         }
     }
 
+    /// What is known when the look at `started` did not end, and why. Nobody
+    /// works in another folder without being asked, so the chat does not
+    /// just open where the window is.
+    #[must_use]
+    pub fn unseen(started: Option<String>, why: String) -> Self {
+        started.map_or(Self::Here, |folder| {
+            Self::Lost(Lost {
+                folder: PathBuf::from(folder),
+                why: Why::Unread(why),
+            })
+        })
+    }
+
     /// Looks again, because a question stood in between. This reads the
     /// disk.
     #[must_use]
@@ -118,6 +131,19 @@ mod tests {
         let held = tempfile::tempdir().expect("a folder");
         let place = held.path().canonicalize().expect("it is there");
         (held, place)
+    }
+
+    #[test]
+    fn a_folder_that_was_not_looked_at_is_asked_about() {
+        let why = "the look was cut off".to_owned();
+        assert_eq!(StartedIn::unseen(None, why.clone()), StartedIn::Here);
+        assert_eq!(
+            StartedIn::unseen(Some("/home/dana/project".to_owned()), why.clone()),
+            StartedIn::Lost(Lost {
+                folder: PathBuf::from("/home/dana/project"),
+                why: Why::Unread(why),
+            })
+        );
     }
 
     fn started(folder: &Path, here: Option<&Path>) -> StartedIn {

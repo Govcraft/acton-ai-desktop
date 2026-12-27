@@ -295,11 +295,14 @@ impl Shell {
             let reopened = shelf.open(&picked).await?;
             // The disk may be a slow one, and nothing waits here.
             let folder = reopened.chat.folder().map(str::to_owned);
+            let kept = folder.clone();
             let looking = tokio::task::spawn_blocking(move || {
                 StartedIn::of(folder.as_deref(), here.as_deref())
             });
-            // Without an answer the chat opens where the window is.
-            Ok((reopened, looking.await.unwrap_or(StartedIn::Here)))
+            let started = looking
+                .await
+                .unwrap_or_else(|error| StartedIn::unseen(kept, error.to_string()));
+            Ok((reopened, started))
         });
         let chat = chat.downgrade();
         cx.spawn_in(window, async move |this, cx| {
