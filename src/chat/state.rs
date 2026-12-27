@@ -109,6 +109,10 @@ pub enum Ending {
     /// The person left the chat while the turn ran, by closing it or the
     /// app. The text is what had arrived by then.
     Left,
+    /// The app, or whichever program had the chat open, ended while the turn
+    /// ran: it was killed or it crashed. What the turn did until then is
+    /// here. The last of what the model wrote may not be.
+    CutOff,
     /// The turn failed, for the reason given.
     Failed(Arc<str>),
     /// The turn ended with no answer on record, and the reason is not known
@@ -539,6 +543,7 @@ mod tests {
         assert_eq!(ended(Ending::Complete), Some(Retry::AskAgain));
         assert_eq!(ended(Ending::Stopped), Some(Retry::TryAgain));
         assert_eq!(ended(Ending::Left), Some(Retry::TryAgain));
+        assert_eq!(ended(Ending::CutOff), Some(Retry::TryAgain));
         assert_eq!(ended(Ending::Failed("why".into())), Some(Retry::TryAgain));
         assert_eq!(
             chat(std::slice::from_ref(&asked)).retry(),

@@ -804,7 +804,10 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
     let mut tools: Vec<ToolCall> = answer
         .tools
         .iter()
-        .map(|tool| restored_call(tool, &answer.text))
+        .map(|tool| match restored_call(tool, &answer.text) {
+            call if answer.ending == note::Ending::CutOff => call.cut_off(),
+            call => call,
+        })
         .collect();
     for (place, fact) in noticed.iter().flat_map(|noticed| &noticed.facts) {
         if let Some(call) = tools.get_mut(*place) {
@@ -828,6 +831,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
             note::Ending::Complete => Ending::Complete,
             note::Ending::Stopped => Ending::Stopped,
             note::Ending::Left => Ending::Left,
+            note::Ending::CutOff => Ending::CutOff,
             note::Ending::Failed => Ending::Failed(answer.why.clone().unwrap_or_default()),
             // And whatever word a later engine has for it.
             _ => Ending::Unanswered,

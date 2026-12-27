@@ -96,7 +96,7 @@ pub fn how_it_ended(rows: &[Row], id: &EntryId) -> WorkEnd {
     match row.ending {
         Ending::Complete => WorkEnd::Finished,
         Ending::Stopped | Ending::Left => WorkEnd::Stopped,
-        Ending::Failed(_) | Ending::Unanswered => WorkEnd::Failed,
+        Ending::Failed(_) | Ending::CutOff | Ending::Unanswered => WorkEnd::Failed,
     }
 }
 

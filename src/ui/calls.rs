@@ -139,7 +139,7 @@ pub const fn standing(tool: &ToolCall) -> Standing {
         (_, Progress::Running) => Standing::Running,
         (_, Progress::Finished { success: true, .. }) => Standing::Succeeded,
         (_, Progress::Finished { success: false, .. }) => Standing::Failed,
-        (_, Progress::Unfinished) => Standing::Unknown,
+        (_, Progress::Unfinished | Progress::CutOff) => Standing::Unknown,
     }
 }
 
@@ -176,6 +176,9 @@ pub fn note(tool: &ToolCall) -> String {
         }
         Consent::Declined { words: None } => return "declined by you · did not run".to_owned(),
         Consent::DeclinedAlready => return "already declined by you · did not run".to_owned(),
+        Consent::Unanswered if tool.progress == Progress::CutOff => {
+            return "not answered yet · most likely did not run".to_owned();
+        }
         Consent::Unanswered => return "not answered · did not run".to_owned(),
         Consent::NotAsked => None,
         Consent::Allowed => Some("allowed by you"),
@@ -188,6 +191,7 @@ pub fn note(tool: &ToolCall) -> String {
             return allowed.unwrap_or("allowed").to_owned();
         }
         Progress::Unfinished => "the turn ended first".to_owned(),
+        Progress::CutOff => "had begun · may have partly run".to_owned(),
         Progress::Finished {
             success,
             summary,
@@ -575,7 +579,9 @@ fn details(
                     )),
             )
         }
-        Progress::Finished { .. } | Progress::Running | Progress::Unfinished => None,
+        Progress::Finished { .. } | Progress::Running | Progress::Unfinished | Progress::CutOff => {
+            None
+        }
     };
     // A call of a chat that was opened again, of which the chat kept
     // only the start: nobody should take that start for all of it.
@@ -1105,6 +1111,14 @@ mod tests {
         assert_eq!(
             line(Consent::NotAsked, Progress::Unfinished),
             "the turn ended first"
+        );
+        assert_eq!(
+            line(Consent::Allowed, Progress::CutOff),
+            "allowed by you · had begun · may have partly run"
+        );
+        assert_eq!(
+            line(Consent::Unanswered, Progress::CutOff),
+            "not answered yet · most likely did not run"
         );
     }
 

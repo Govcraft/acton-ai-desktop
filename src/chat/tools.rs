@@ -142,6 +142,9 @@ pub enum Progress {
     },
     /// The turn ended first, so what came of it is not known.
     Unfinished,
+    /// The program ended while the turn ran, and there is no result. A call
+    /// that ran by then may have done a part of its work.
+    CutOff,
 }
 
 /// How much of a call a saved chat holds, when that is not all of it.
@@ -202,6 +205,15 @@ impl ToolCall {
         }
         if self.is_running() {
             self.progress = Progress::Unfinished;
+        }
+        self
+    }
+
+    /// The call as it stands when the program ended while its turn ran.
+    #[must_use]
+    pub fn cut_off(mut self) -> Self {
+        if self.progress == Progress::Unfinished {
+            self.progress = Progress::CutOff;
         }
         self
     }
