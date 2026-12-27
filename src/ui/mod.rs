@@ -21,6 +21,8 @@ mod help;
 mod leaving;
 mod mentions;
 mod more;
+mod moved;
+mod named;
 mod own_command;
 mod picker;
 mod proposal;

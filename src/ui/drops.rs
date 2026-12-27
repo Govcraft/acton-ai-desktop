@@ -138,6 +138,15 @@ impl Drops {
             .collect()
     }
 
+    /// How each of the pictures is named.
+    pub(super) fn mentions(&self) -> Vec<String> {
+        self.pictures
+            .iter()
+            .flat_map(|(_, mentions)| mentions)
+            .cloned()
+            .collect()
+    }
+
     /// What the line under the box says while it names pictures that were
     /// dropped or pasted.
     pub(super) fn says(&self, text: &str) -> Option<String> {

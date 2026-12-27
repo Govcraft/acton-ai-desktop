@@ -74,7 +74,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See that a chat is open somewhere else | `/sessions` says "open elsewhere" | The chat's row says "open in another window". Coming back to the window reads the list again |
 | Leave a chat in which something still runs | `/sessions` and `/new` ask first, and name what stops | **Open**, **New chat** and **Choose a folder** ask first, in a card above the message box that names what stops. Messages that wait come along in the message box |
 | Be asked before an earlier chat goes to a provider that has not had it | `/sessions` asks | **Open** asks, by the same rule |
-| Go on with a chat of another folder | `/sessions NAME` does not go to one: start `acton-ai chat` there | It opens. The tools work in the folder the window shows, and the chat's card names both folders |
+| Go on with a chat of another folder | `/sessions NAME` does not go to one: start `acton-ai chat` there | **Open** goes on with it in its own folder, and a line in the chat says so, with a way back. When that folder can't be used, the app asks whether to open the chat in the folder the window shows |
 | Delete an earlier chat | `acton-ai session delete NAME`, which names everything of it that could not be removed | **Delete** on the chat's card. The sidebar names everything of it that could not be removed |
 | Read back what was said | `/history` | Scroll up |
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |

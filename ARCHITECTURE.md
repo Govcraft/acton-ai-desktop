@@ -383,7 +383,9 @@ Someone who starts something long looks at another window meanwhile. When they a
 
 ## Choosing a folder
 
-The folder is fixed when an engine starts. Picking one in the window therefore stops the engine and starts another: `engine::reopen` takes the first engine's shutdown, waits for it on the workers and then begins as `engine::begin` does. `Shell` shows "Loading the model" in between, and the new chat starts empty. Nothing is carried over, because nothing is saved yet.
+The folder is fixed when an engine starts. Picking one in the window therefore stops the engine and starts another: `engine::reopen` takes the first engine's shutdown, waits for it on the workers and then begins as `engine::begin` does. `Shell` shows "Loading the model" in between, and the new chat starts empty. What the person had typed comes along, and so does the count against a cap.
+
+A name behind an `@` is looked for in the tools' folder, so in another folder it means another file. `ui::named` takes a draft out of its folder: a picture the person dropped is written out as its full path, and the window asks the next engine's `ProjectFiles` about it as if it was dropped there. The other names stay, and a line under the message box says which folder they mean now.
 
 ## Changing the model and the effort
 
@@ -601,6 +603,8 @@ The parts, all in `library`:
 **The note's format is the engine's.** `acton_ai::session::note` is the only place that knows it, so that every front end on the engine reads a saved turn the same way. The app wrote notes of its own, first under the name `acton-ai-desktop` and then in the engine's format, before the session wrote them. The engine reads all of them. A chat is opened as the session's rows (`OpenedChat::rows`), and `drawing::finished` draws those as it draws a running chat, so a chat that is opened again looks as it did. `tests/chats_saved_before.rs` opens a chat with the notes that earlier builds of the app left.
 
 **A chat keeps its folder.** The folder the tools work in is fixed when an engine starts. A chat started then is given that folder (`engine::chat_folder`: the path as `trust::folder` resolved it, so the same folder is always the same text), and it goes into the session's `project` when the chat is made. A chat that another engine takes over keeps the folder it was started in.
+
+**A chat goes on in its own folder.** As a saved chat is read, `trust::started` looks at the folder it was started in, on a worker, and says one of three things: the chat was started here, it was started elsewhere, or that folder can't be used, and why. A path that now leads through a link to another place counts as one that can't be used, because the person never chose that place. Elsewhere, `Shell` starts the next engine in that folder, so its trust, its `AGENTS.md` questions and its memory are those of any engine started there. The window shows a line until the first message, with the way back (`ui::moved`). With a folder that can't be used, the window asks before the chat goes on in the folder it has, and looks at the folder again when the answer comes. Nothing the person had waiting goes into the other chat's queue: it comes along as text in the message box.
 
 **A chat stays the chat it is.** An engine holds its chat as an `OpenChat`. When another engine takes the chat over, for a model the first one did not have, `Engine::carried` hands the `OpenChat` on with the history, so the new engine's session opens the same saved chat.
 

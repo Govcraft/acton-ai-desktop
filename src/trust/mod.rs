@@ -21,6 +21,7 @@
 //! call, and the window can show all of it.
 
 pub mod shown;
+pub mod started;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -1544,7 +1544,7 @@ pub fn folder_note(started: Option<&str>, tools: &Tools, home: Option<&Path>) ->
 }
 
 /// A file's own name, without its folder.
-fn file_name(file: &Path) -> String {
+pub fn file_name(file: &Path) -> String {
     file.file_name().map_or_else(
         || file.display().to_string(),
         |name| name.to_string_lossy().into_owned(),

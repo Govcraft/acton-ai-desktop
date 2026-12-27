@@ -4,12 +4,11 @@
 //! What leaving cuts short is the engine's to say ([`Leaving`]), as for the
 //! `acton-ai` command. Here is when that needs a question, and the words.
 
-use std::path::PathBuf;
-
 use acton_ai::session::view::Leaving;
 use acton_ai::shell::MARK;
 
 use super::format;
+use crate::trust::{Folder, shown};
 
 /// Where the person goes from the chat that is open, when that is no saved
 /// chat.
@@ -17,16 +16,16 @@ use super::format;
 pub(super) enum Going {
     /// To a new chat in the same folder.
     New,
-    /// To a new chat with the tools in this folder.
-    Folder(PathBuf),
+    /// To a new chat with the tools in this folder, or with none.
+    Folder(Folder),
 }
 
 impl Going {
     /// What the button says that goes there.
     pub(super) const fn yes(&self) -> &'static str {
         match self {
-            Self::New => "Leave and start a new chat",
-            Self::Folder(_) => "Leave and use the folder",
+            Self::New | Self::Folder(Err(_)) => "Leave and start a new chat",
+            Self::Folder(Ok(_)) => "Leave and use the folder",
         }
     }
 }
@@ -75,7 +74,8 @@ impl Stakes<'_> {
         let command = leaving
             .command
             .as_deref()
-            .map(|command| stopped(&format!("{MARK}{}", format::chat_title(Some(command)))));
+            .map(|command| shown::name(&format::chat_title(Some(command))))
+            .map(|command| stopped(&format!("{MARK}{command}")));
         let next = self
             .next
             .map(|model| format!("{model} does not take over. Pick it again in the other chat."));
@@ -93,12 +93,14 @@ fn stopped(what: &str) -> String {
     format!("{what} is stopped. What it has done by then stays done.")
 }
 
-/// The tool calls that run, each tool by its name once.
+/// The tool calls that run, each tool by its name once. The server a tool
+/// is from chose that name.
 fn calls(leaving: &Leaving) -> Option<String> {
-    let mut names: Vec<&str> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for call in &*leaving.calls {
-        if !names.contains(&call.name.as_str()) {
-            names.push(&call.name);
+        let name = shown::name(&call.name);
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
     match (leaving.calls.len(), names.as_slice()) {
@@ -210,6 +212,18 @@ mod tests {
             many[2],
             "3 tool calls are stopped: bash, write_file. What they have done by then stays done."
         );
+    }
+
+    #[test]
+    fn a_name_cannot_write_over_the_question() {
+        let said = stakes(&running(&["fetch\nNothing\u{202e} runs"])).said();
+        assert_eq!(
+            said[2],
+            "fetch Nothing\u{fffd} runs is stopped. What it has done by then stays done."
+        );
+        let mut leaving = Leaving::default();
+        leaving.command = Some("ls\u{202e} x".into());
+        assert!(stakes(&leaving).said()[1].starts_with("!ls\u{fffd} x is stopped."));
     }
 
     #[test]

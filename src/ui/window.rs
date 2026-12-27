@@ -37,6 +37,7 @@ use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
 use super::leaving::{Going, Stakes};
 use super::more::More;
+use super::named::{self, Taken};
 use super::picker::{self, Shown};
 use super::queued::{self, Waits, WaitsFor};
 use super::reason::{self, Reason, Written};
@@ -46,7 +47,7 @@ use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{
-    alone, chrome, format, guidance, help, mentions, own_command, sent, settings, sidebar,
+    alone, chrome, format, guidance, help, mentions, moved, own_command, sent, settings, sidebar,
     transcript,
 };
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
@@ -79,7 +80,8 @@ use crate::settings::{
     offer,
 };
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
-use crate::trust::Tools;
+use crate::trust::started::StartedIn;
+use crate::trust::{Folder, Tools};
 
 actions!(
     chat,
@@ -133,9 +135,10 @@ impl Front {
     }
 }
 
-/// The person picked a folder for the model's tools to work in.
+/// The person picked a folder for the model's tools to work in, or goes
+/// back to where there was none.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderChosen(pub std::path::PathBuf);
+pub struct FolderChosen(pub Folder);
 
 impl EventEmitter<FolderChosen> for ChatWindow {}
 
@@ -166,10 +169,16 @@ pub struct ChatPicked(pub Listed);
 
 impl EventEmitter<ChatPicked> for ChatWindow {}
 
-/// The person said that a saved chat may be sent where the model that
-/// answers runs. The chat has been read and is held open for this window.
+/// A saved chat may be gone on with: there was nothing to ask, or the
+/// person said yes. The chat has been read and is held open for this window.
 #[derive(Clone, Debug)]
-pub struct ChatAllowed(pub Reopened);
+pub struct ChatAllowed {
+    /// The chat.
+    pub reopened: Reopened,
+    /// The other folder it goes on in, where it was started. `None` when
+    /// the window stays in the folder it is in.
+    pub folder: Option<PathBuf>,
+}
 
 impl EventEmitter<ChatAllowed> for ChatWindow {}
 
@@ -239,8 +248,14 @@ pub struct Chats {
 pub struct Brought {
     /// What was typed and not sent.
     pub draft: String,
-    /// What the person dropped or pasted of the pictures the draft names.
-    pub dropped: Vec<ReadPaste>,
+    /// What the person dropped or pasted of the pictures the draft names,
+    /// with where it stands in the draft when it stands there as a path.
+    pub dropped: Vec<(Option<usize>, ReadPaste)>,
+    /// What the draft names behind an `@` as it was in another folder.
+    pub names: Vec<String>,
+    /// Where the window worked before the chat was opened in the folder it
+    /// was started in. `None` when the window has not moved for it.
+    pub from: Option<Folder>,
     /// What the person sent in this chat until then, the oldest first, also
     /// what is not part of the chat any more. Empty for another chat.
     pub typed: Vec<Arc<str>>,
@@ -451,6 +466,12 @@ pub struct ChatWindow {
     /// Where the saved chat that is opened next may be sent without a
     /// question.
     opens_at: Option<Place>,
+    /// Where the window worked before it went to the folder this chat was
+    /// started in, until the person has read that it did.
+    from: Option<Folder>,
+    /// What came along in the message box that names files of the folder
+    /// before this one.
+    names: Vec<String>,
     /// Whether a saved chat is being read to go on with.
     fetching: bool,
     /// The model the person picked a moment ago, until the engine says
@@ -483,9 +504,13 @@ struct Opening {
     /// Where its latest question was answered, if its own record says.
     last: Option<Sent>,
     /// Where all of it would be sent and by which model, as the question
-    /// says. `None` when it would reach nobody new, and only what still
-    /// runs here is asked about.
+    /// says. `None` when it would reach nobody new.
     leaves: Option<Leaves>,
+    /// Where it was started, seen from here.
+    started: StartedIn,
+    /// Whether the person was told that this folder can't be used. It may
+    /// be back since.
+    was_lost: bool,
 }
 
 /// A setting that is being given a new value.
@@ -660,6 +685,8 @@ impl ChatWindow {
         let Brought {
             draft,
             dropped,
+            names,
+            from,
             typed,
             at,
         } = brought;
@@ -685,6 +712,11 @@ impl ChatWindow {
                     // and an earlier message that is changed is a new one.
                     InputEvent::Change => {
                         this.recall.forget();
+                        // A name that is typed here is meant for here.
+                        let text = this.composer.read(cx).value();
+                        if !named::names_any(&text, &this.names) {
+                            this.names.clear();
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -823,6 +855,8 @@ impl ChatWindow {
             going: None,
             cut_short: view.leaving,
             opens_at: None,
+            from,
+            names,
             fetching: false,
             handed: None,
             turns: first,
@@ -843,8 +877,8 @@ impl ChatWindow {
         this.ask_about_the_next_file(cx);
         this.say_that_it_joins(cx);
         this.write(&draft, window, cx);
-        for paste in dropped {
-            this.ask_about(None, paste, window, cx);
+        for (at, paste) in dropped {
+            this.ask_about(at, paste, window, cx);
         }
         this
     }
@@ -987,21 +1021,27 @@ impl ChatWindow {
     /// person is asked, as the picker asks, unless the chat's own record
     /// says that its latest question was answered from the same place.
     /// They are asked too when something still runs here, which leaving
-    /// would stop. Nothing is sent and no engine is started on the chat
+    /// would stop, and when the chat can't go on in the folder it was
+    /// started in. Nothing is sent and no engine is started on the chat
     /// until they say yes.
     pub(super) fn read(
         &mut self,
         listed: Listed,
         reopened: Reopened,
+        started: StartedIn,
         cx: &mut Context<Self>,
-    ) -> Option<Reopened> {
+    ) -> Option<ChatAllowed> {
         self.fetching = false;
         cx.notify();
         let last = reopened.last_sent();
         let leaves = self.opens_away(last.as_ref());
-        if leaves.is_none() && !self.stakes().asks() {
+        let lost = matches!(started, StartedIn::Lost(_));
+        if leaves.is_none() && !self.stakes().asks() && !lost {
             self.opens_at = self.answers_next().map(|offer| offer.place);
-            return Some(reopened);
+            return Some(ChatAllowed {
+                reopened,
+                folder: started.elsewhere().map(Path::to_path_buf),
+            });
         }
         // One question at a time.
         self.asking = None;
@@ -1011,6 +1051,8 @@ impl ChatWindow {
             reopened: Held::new(reopened, self.library.clone()),
             last,
             leaves,
+            started,
+            was_lost: lost,
         });
         None
     }
@@ -1058,8 +1100,18 @@ impl ChatWindow {
             self.joined(window, cx);
             return;
         }
-        // What answers may have changed while the question stood. A yes
-        // counts for the place that was named and for no other.
+        // The folder may have gone while the question stood, or be back.
+        let started = asked.started.again();
+        if started != asked.started {
+            self.opening = Some(Opening {
+                was_lost: asked.was_lost || matches!(started, StartedIn::Lost(_)),
+                started,
+                ..asked
+            });
+            return;
+        }
+        // What answers may have changed too. A yes counts for the place
+        // that was named and for no other.
         let now = self.opens_away(asked.last.as_ref());
         let new = match &asked.leaves {
             Some(leaves) => models::asks_again(leaves, now),
@@ -1078,7 +1130,10 @@ impl ChatWindow {
                     .map(|leaves| leaves.place)
                     .or_else(|| self.answers_next().map(|offer| offer.place));
                 if let Some(reopened) = asked.reopened.go_on() {
-                    cx.emit(ChatAllowed(reopened));
+                    cx.emit(ChatAllowed {
+                        reopened,
+                        folder: started.elsewhere().map(Path::to_path_buf),
+                    });
                 }
             }
         }
@@ -1282,7 +1337,7 @@ impl ChatWindow {
             let Some(folder) = folders.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.go(Going::Folder(folder), cx));
+            let _ = this.update(cx, |this, cx| this.go(Going::Folder(Ok(folder)), cx));
         })
         .detach();
     }
@@ -2084,6 +2139,38 @@ impl ChatWindow {
         ))
     }
 
+    /// That the window went to the folder this chat was started in, with the
+    /// way back.
+    fn moved_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let from = self.from.as_ref()?;
+        let home = chrome::home();
+        let home = home.as_deref();
+        let says = moved::said(from, &self.tools, home)?;
+        let to = Going::Folder(from.clone());
+        let back = Button::new("moved-back")
+            .label(moved::back(from, self.tools_folder(), home))
+            .outline()
+            .disabled(self.is_moving() || self.fetching)
+            .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)));
+        let read = Button::new("moved-ok")
+            .label("OK")
+            .accessibility_label("Put the note about the folder away")
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.from = None;
+                cx.notify();
+            }));
+        Some(line_above(says, palette.warn, [back, read]))
+    }
+
+    /// The folder the tools work in, if there are any.
+    fn tools_folder(&self) -> Option<&Path> {
+        match &self.tools {
+            Tools::On { folder, .. } => Some(folder),
+            Tools::Off(_) => None,
+        }
+    }
+
     /// Why the chat is not open after it went back, with the way to try
     /// that again.
     fn not_reopened_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -2185,10 +2272,23 @@ impl ChatWindow {
     fn leave_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         if let Some(asked) = &self.opening {
             // A saved chat that was picked, before it is opened: what stops
-            // here, where it would be sent, or both.
+            // here, where its tools would work, where it would be sent, or
+            // all of it.
             let stakes = self.stakes();
             let leaves = asked.leaves.as_ref();
-            let stops = stakes.asks() || leaves.is_none();
+            let (here, home) = (self.tools_folder(), chrome::home());
+            let home = home.as_deref();
+            let lost = match &asked.started {
+                StartedIn::Lost(lost) => Some(lost),
+                StartedIn::Here | StartedIn::Elsewhere(_) => None,
+            };
+            let stops = stakes.asks() || (leaves.is_none() && !asked.was_lost);
+            let is_back = (asked.was_lost && lost.is_none()).then(|| moved::BACK.to_owned());
+            let folder = lost.map(|lost| moved::lost(lost, here, home));
+            let moves = asked
+                .started
+                .elsewhere()
+                .map(|to| moved::would_move(to, here, home));
             let last = asked.last.as_ref().and_then(models::place_of);
             let sent = leaves.map(|leaves| {
                 format::open_question(
@@ -2202,11 +2302,16 @@ impl ChatWindow {
                 .then(|| stakes.said())
                 .into_iter()
                 .flatten()
+                .chain(folder.into_iter().flatten())
+                .chain(is_back)
+                .chain(moves)
                 .chain(sent);
             let yes = match (stops, leaves) {
-                (true, Some(_)) => "Leave and send the chat there",
-                (true, None) => "Leave and open the chat",
-                (false, _) => "Send the chat there",
+                _ if lost.is_some() => moved::open_here(here, stops, leaves.is_some(), home),
+                (true, Some(_)) => "Leave and send the chat there".to_owned(),
+                (true, None) => "Leave and open the chat".to_owned(),
+                (false, Some(_)) => "Send the chat there".to_owned(),
+                (false, None) => "Open the chat".to_owned(),
             };
             let send = Button::new("open-send")
                 .label(yes)
@@ -2466,6 +2571,7 @@ impl ChatWindow {
         self.recall.forget();
         self.not_sent = None;
         self.has_read_about_models();
+        self.from = None;
         self.intents.send(Intent::Submit {
             text: text.to_string(),
         });
@@ -2757,9 +2863,28 @@ impl ChatWindow {
     }
 
     /// What the person dropped or pasted of the pictures `text` names.
-    pub(super) fn dropped_in(&self, text: &str) -> Vec<ReadPaste> {
+    pub(super) fn dropped_in(&self, text: &str) -> Vec<(Option<usize>, ReadPaste)> {
         let files = self.picks.as_ref();
-        files.map_or_else(Vec::new, |files| files.drops.named_in(text))
+        let named = files.map_or_else(Vec::new, |files| files.drops.named_in(text));
+        named.into_iter().map(|paste| (None, paste)).collect()
+    }
+
+    /// `text` on its way to another folder than the one the tools work in.
+    pub(super) fn taken_from_here(&self, text: &str) -> Taken {
+        let files = self.picks.as_ref();
+        let pictures = files.map_or_else(Vec::new, |files| files.drops.mentions());
+        named::taken(text, &pictures, self.tools_folder())
+    }
+
+    /// What the draft names of the folder the window was in before.
+    pub(super) fn names_from_before(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    /// Where the window was before it went to this chat's folder, until the
+    /// person has read that.
+    pub(super) fn came_from(&self) -> Option<Folder> {
+        self.from.clone()
     }
 
     /// What is typed and not sent.
@@ -2770,12 +2895,7 @@ impl ChatWindow {
     /// Everything the person wrote that was not sent: the messages that
     /// wait, and what is typed.
     pub(super) fn unsent(&self, cx: &App) -> String {
-        self.queue
-            .waiting()
-            .iter()
-            .rfold(self.draft(cx), |after, message| {
-                queued::joined(&message.text, &after)
-            })
+        queued::unsent(self.queue.waiting(), self.draft(cx))
     }
 
     /// Up or Down was pressed in the message box, before the box has seen
@@ -3627,6 +3747,8 @@ impl ChatWindow {
             .as_ref()
             .filter(|_| command.is_none())
             .and_then(|files| files.drops.says(&typed));
+        let names = (command.is_none() && named::names_any(&typed, &self.names))
+            .then(|| moved::names(&self.tools, chrome::home().as_deref()));
         let send = match (working, command.is_some()) {
             (false, false) => "Send",
             (false, true) => "Run",
@@ -3714,6 +3836,12 @@ impl ChatWindow {
                     .children(files),
             )
             .children(command.map(|says| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.warn)
+                    .child(says)
+            }))
+            .children(names.map(|says| {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
@@ -3898,6 +4026,7 @@ impl Render for ChatWindow {
                             .children(self.leave_question(palette, cx))
                             .children(self.again_note(palette, cx))
                             .children(self.missed_note(palette, cx))
+                            .children(self.moved_note(palette, cx))
                             .children(self.came_note(palette, cx))
                             .children(self.not_reopened_note(palette, cx))
                             .children(self.not_sent_note(palette, cx))

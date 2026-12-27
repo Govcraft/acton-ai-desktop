@@ -4,14 +4,14 @@
 //! it in words and draws the list.
 
 use acton_ai::config::conversation::NotChosen;
-use acton_ai::input::Goes;
+use acton_ai::input::{Goes, Waiting};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div, px};
 
 use super::{ChatWindow, format};
-use crate::chat::Queue;
+use crate::chat::{EntryId, Queue};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// The tallest the list gets before it scrolls.
@@ -138,6 +138,15 @@ pub(super) fn joined(back: &str, typed: &str) -> String {
     }
 }
 
+/// Everything that was written and not sent, as one text: the messages that
+/// wait and then what is typed. That is how they go to another chat, where
+/// nothing is sent until the person sends it.
+pub(super) fn unsent(waiting: &[Waiting<EntryId>], typed: String) -> String {
+    waiting
+        .iter()
+        .rfold(typed, |after, message| joined(&message.text, &after))
+}
+
 /// The messages that wait, each with the way to take it back.
 pub(super) fn list(
     queue: &Queue,
@@ -230,10 +239,7 @@ pub(super) fn list(
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::input::Waiting;
-
     use super::*;
-    use crate::chat::EntryId;
 
     #[test]
     fn the_note_says_what_the_messages_wait_for() {
@@ -269,6 +275,17 @@ mod tests {
             "Not sent, because the model you picked did not take over: the setup does not have \
              it. small still answers. You can send it when this is done."
         );
+    }
+
+    #[test]
+    fn what_waits_goes_to_another_chat_as_text_in_its_order() {
+        let waiting = ["One.", "Two."].map(|text| Waiting::new(EntryId::new(), text));
+        assert_eq!(
+            unsent(&waiting, "Three".to_owned()),
+            "One.\n\nTwo.\n\nThree"
+        );
+        assert_eq!(unsent(&waiting, String::new()), "One.\n\nTwo.");
+        assert_eq!(unsent(&[], "Three".to_owned()), "Three");
     }
 
     #[test]
