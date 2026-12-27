@@ -1322,7 +1322,7 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
         })
         .await?;
         let shared = view.shared.ok_or("it was there")?;
-        assert_eq!(shared.also_in, [other.id.clone()]);
+        assert_eq!(shared.also_in, std::slice::from_ref(&other.id));
     }
 
     // Nobody has the other one open, so it can be opened.

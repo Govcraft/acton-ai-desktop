@@ -869,10 +869,10 @@ pub fn stays(names: &[String]) -> Option<String> {
     match names {
         [] => None,
         [one] => Some(format!(
-            "The chat {one} holds some of the same messages and stays."
+            "Some of the same messages are in another chat, which stays: {one}"
         )),
         more => Some(format!(
-            "{} other chats hold some of the same messages and stay.",
+            "Some of the same messages are in {} other chats, which stay.",
             more.len()
         )),
     }
@@ -1389,7 +1389,7 @@ mod tests {
         assert_eq!(stays(&[]), None);
         let names = ["Plans".to_owned(), "Hello".to_owned()];
         assert!(stays(&names[..1]).is_some_and(|said| said.contains("Plans")));
-        assert!(stays(&names).is_some_and(|said| said.starts_with("2 other chats")));
+        assert!(stays(&names).is_some_and(|said| said.contains("in 2 other chats")));
     }
 
     #[test]

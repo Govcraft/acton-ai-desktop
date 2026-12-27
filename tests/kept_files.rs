@@ -766,3 +766,48 @@ async fn the_chat_and_the_files_go_back_together() -> Outcome {
     closing.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_person_always_allows_stays_allowed_in_the_shorter_chat() -> Outcome {
+    let [first, first_said] = writes("one.txt");
+    let [second, second_said] = writes("two.txt");
+    let model = MockServer::start(vec![first, first_said, second, second_said]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    let ask = || Intent::Submit {
+        text: "Write it.".to_owned(),
+    };
+    bridge.intents.send(ask());
+    let view = until(&mut bridge, |view| asking(view).is_some()).await?;
+    bridge.intents.send(Intent::Answer {
+        approval: asking(&view).ok_or("it was up")?,
+        answer: Answer::Always,
+    });
+    until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+
+    offered(&mut bridge, 0).await?;
+    bridge.intents.send(Intent::TakeTheChatBack);
+    let (went, engine, mut bridge) =
+        earlier(engine, &mut bridge, home.path(), folder.path()).await?;
+    assert_eq!(went.why_not, None);
+
+    bridge.intents.send(ask());
+    let view = until(&mut bridge, |view| {
+        asking(view).is_some() || (view.live.is_none() && view.settled.len() == 2)
+    })
+    .await?;
+    assert_eq!(asking(&view), None);
+    assert!(folder.path().join("two.txt").exists());
+
+    engine.shutdown().await?;
+    drop((chat, went));
+    closing.close().await;
+    Ok(())
+}
