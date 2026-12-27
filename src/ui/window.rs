@@ -4695,7 +4695,6 @@ fn note(says: String, ok: Button, palette: Palette) -> Div {
     line_above(says, palette.warn, [ok.label("OK").ghost()])
 }
 
-/// A line above the message box, with what can be done about it.
 /// The runs to say something about over the message box: the ones that are
 /// being made, and after that the same ones until the person `looks` at what
 /// they came to.
@@ -4713,6 +4712,7 @@ fn runs_to_say(
     running.out().or_else(ended).cloned()
 }
 
+/// A line above the message box, with what can be done about it.
 fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item = Button>) -> Div {
     h_flex()
         .flex_none()

@@ -10,7 +10,7 @@ use acton_ai::approval::make_safe;
 use acton_ai::config::conversation::NotChosen;
 use acton_ai::prelude::ListedModel;
 use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
-use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
+use acton_ai::session::note::{Agents, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::skills::LoadedSkill;
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
@@ -285,6 +285,9 @@ pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
 /// after its tokens: `$0.0421`. That is the answer's own. A total is put
 /// on a receipt only against the setup's spend cap, and says that it is
 /// one: `$0.42 of the $5.00 spend cap used`.
+///
+/// What agents used for the turn is in the figures, and their part is named
+/// after them.
 #[must_use]
 pub fn receipt(receipt: &Receipt) -> String {
     let cached = match receipt.cached_tokens {
@@ -295,17 +298,41 @@ pub fn receipt(receipt: &Receipt) -> String {
         .cap
         .map_or_else(String::new, |cap| format!(" · {}", token_cap(cap)));
     format!(
-        "{} · {} in{cached}, {} out{}{capped}{}",
+        "{} · {} in{cached}, {} out{}{}{capped}{}",
         took(receipt.elapsed),
         count(receipt.input_tokens),
         count(receipt.output_tokens),
         cost(receipt.bill.cost).map_or_else(String::new, |cost| format!(" · {cost}")),
+        agents(receipt.agents, receipt.bill.cost)
+            .map_or_else(String::new, |agents| format!(" · {agents}")),
         receipt
             .bill
             .spend
             .and_then(spend_cap)
             .map_or_else(String::new, |spend| format!(" · {spend}")),
     )
+}
+
+/// What agents had to do with the figures of a receipt that says the turn
+/// cost `whole`: `of that, agents 9,000 in, 400 out, $0.009`. Their dollars
+/// are named only as a part of dollars. Nothing for a turn no agent worked
+/// for, or where nobody noted it.
+fn agents(agents: Agents, whole: Cost) -> Option<String> {
+    match agents {
+        Agents::Counted(share) => {
+            let dollars = match (whole, share.cost) {
+                (Cost::Micros(_), Cost::Micros(part)) => format!(", {}", dollars(part)),
+                _ => String::new(),
+            };
+            Some(format!(
+                "of that, agents {} in, {} out{dollars}",
+                count(share.input_tokens),
+                count(share.output_tokens),
+            ))
+        }
+        Agents::LeftOut => Some("without what its agents used".to_owned()),
+        _ => None,
+    }
 }
 
 /// How many tools a turn called and how many of those the person approved:
@@ -1654,7 +1681,7 @@ pub fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::session::note::Bill;
+    use acton_ai::session::note::{Bill, Share};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1962,6 +1989,7 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
+            agents: Agents::default(),
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
@@ -2003,7 +2031,36 @@ mod tests {
             model: Arc::from("far-model"),
             cap: None,
             bill,
+            agents: Agents::NoneWorked,
         })
+    }
+
+    #[test]
+    fn a_receipt_names_the_part_agents_had_in_its_figures() {
+        let mut share = Share::default();
+        share.input_tokens = 9_000;
+        share.output_tokens = 400;
+        share.cost = Cost::Micros(9_000);
+        let counted = Agents::Counted(share);
+        let whole = Cost::Micros(42_100);
+        assert_eq!(
+            agents(counted, whole).as_deref(),
+            Some("of that, agents 9,000 in, 400 out, $0.009")
+        );
+        // Dollars are never a part of a figure that is not there.
+        for whole in [Cost::NoPrice, Cost::NotShown] {
+            assert_eq!(
+                agents(counted, whole).as_deref(),
+                Some("of that, agents 9,000 in, 400 out")
+            );
+        }
+        assert_eq!(
+            agents(Agents::LeftOut, whole).as_deref(),
+            Some("without what its agents used")
+        );
+        for nothing in [Agents::NotSaid, Agents::NoneWorked] {
+            assert_eq!(agents(nothing, whole), None);
+        }
     }
 
     #[test]
@@ -2130,6 +2187,7 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
+            agents: Agents::default(),
         });
 
         assert_eq!(receipt, "13s · 23,480 in (21,172 from cache), 602 out");
@@ -2823,6 +2881,7 @@ mod tests {
             model: Arc::from("gpt-5.2"),
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
             bill: Bill::default(),
+            agents: Agents::default(),
         });
 
         assert_eq!(

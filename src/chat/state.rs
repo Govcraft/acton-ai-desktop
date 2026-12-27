@@ -13,7 +13,7 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
-use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
+use acton_ai::session::note::{Agents, Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
 use acton_ai::types::TurnId;
@@ -145,6 +145,9 @@ pub struct Receipt {
     /// What the answer cost, and where the dollars stood against the
     /// setup's spend cap when the turn had ended.
     pub bill: Bill,
+    /// Whether the tokens and the cost have in them what agents used that
+    /// worked for the turn.
+    pub agents: Agents,
 }
 
 /// Something the person said while the model worked on their question. It

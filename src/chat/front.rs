@@ -1704,10 +1704,6 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
             let setups = &recorded.receipt.setups;
             let made_with = MadeWith::of(recorded.earlier_setup.as_ref(), setups);
             of_row.made_with = made_with.map(Arc::new);
-            of_row.cost = start_of(actor)
-                .and_then(|start| start.books.as_ref())
-                .map(|books| books.cost(&recorded.record.rounds, &actor.model.known.unpriced))
-                .filter(|cost| !cost.is_not_shown());
             Some(Arc::new(ContextAt::of(&last.turn, &recorded.record)))
         }
         Some(Err(why)) => {

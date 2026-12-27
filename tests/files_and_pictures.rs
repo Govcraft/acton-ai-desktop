@@ -163,23 +163,6 @@ async fn a_picture_goes_with_its_question_again_and_into_the_saved_chat() -> Out
     assert_eq!(attached.left_out.len(), 1);
     assert_eq!(attached.left_out[0].shown, "fake.png");
 
-    // The engine drops a try that comes while the failed turn is still on
-    // its way to the store. The list has the question once it is there.
-    tokio::time::timeout(PATIENCE, async {
-        while chats
-            .latest()
-            .chats
-            .first()
-            .is_none_or(|chat| chat.messages == 0)
-        {
-            if !chats.changed().await {
-                return Err("the library went away");
-            }
-        }
-        Ok(())
-    })
-    .await??;
-
     // Another try sends what the first one sent, though the file is gone.
     std::fs::remove_file(folder.path().join("plan.png"))?;
     assert_eq!(view.retry(), Some(Retry::TryAgain));

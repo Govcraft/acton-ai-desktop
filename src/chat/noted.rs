@@ -103,6 +103,7 @@ pub(super) fn receipt(took: note::Receipt, turn: Option<&TurnId>, model: &str) -
         model: Arc::from(model),
         cap: took.cap,
         bill: took.bill,
+        agents: took.agents,
     }
 }
 

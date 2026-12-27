@@ -122,10 +122,6 @@ pub struct OfRow {
     /// Of an answer: how its turn was asked, where there is something to
     /// say about it.
     pub made_with: Option<Arc<MadeWith>>,
-    /// Of an answer: what it cost by the record of its turn. It is for a
-    /// receipt that says nothing of it, as the engine's does where another
-    /// provider may have answered.
-    pub cost: Option<Cost>,
     /// Of a command: what it printed, as it was shown. The engine's row has
     /// what the model reads of it, which can be less and has no looks.
     pub output: Option<Output>,
@@ -142,11 +138,6 @@ impl OfRow {
             unseen: row.unseen.clone(),
             unchanged: row.memory.unchanged,
             made_with: row.made_with.clone(),
-            cost: row
-                .receipt
-                .as_ref()
-                .map(|receipt| receipt.bill.cost)
-                .filter(|cost| !cost.is_not_shown()),
             output: row.ran.as_ref().map(|ran| ran.output.clone()),
         };
         (found != Self::default()).then_some(found)
@@ -777,11 +768,6 @@ fn settled(
                 What::Answer(answer) => {
                     let noticed = noticed.get(&row.id);
                     let mut drawn = answered(&row.id, answer, of, noticed);
-                    if let (Some(receipt), Some(cost)) = (&mut drawn.receipt, of.cost)
-                        && receipt.bill.cost.is_not_shown()
-                    {
-                        receipt.bill.cost = cost;
-                    }
                     if let Some(receipt) = &mut drawn.receipt
                         && receipt.bill.cost == Cost::NoPrice
                         && std::mem::replace(&mut priceless, true)

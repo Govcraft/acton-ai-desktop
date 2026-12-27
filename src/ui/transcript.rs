@@ -632,7 +632,7 @@ fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::session::note::Bill;
+    use acton_ai::session::note::{Agents, Bill};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -660,6 +660,7 @@ mod tests {
                 model: Arc::from("qwen3:8b"),
                 cap: None,
                 bill: Bill::default(),
+                agents: Agents::default(),
             }),
         );
 
@@ -701,6 +702,7 @@ mod tests {
                     model: Arc::default(),
                     cap: None,
                     bill: Bill::default(),
+                    agents: Agents::default(),
                 }),
             )
         };
