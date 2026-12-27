@@ -9,6 +9,7 @@
 //! What a fact says was written by a model or by a person, so it stands
 //! apart from the window's own words and with nothing hidden in it.
 
+use acton_ai::approval::make_safe;
 use acton_ai::memory::facts::MAX_FACTS_PER_PROJECT;
 use acton_ai::memory::{Fact, FactOrigin};
 use acton_ai::types::MemoryId;
@@ -525,7 +526,7 @@ impl FactsPanel {
             .bg(palette.surf)
             .border_1()
             .border_color(palette.line)
-            .child(div().typeset(Type::META).child(shown::safe(&fact.content)))
+            .child(div().typeset(Type::META).child(make_safe(&fact.content)))
             .child(line(about(fact, now), palette.mute))
             .child(below)
     }

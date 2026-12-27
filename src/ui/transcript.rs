@@ -8,6 +8,7 @@
 //! Everything here is a function of a [`Turn`] and the palette, so a turn
 //! looks the same wherever it is drawn.
 
+use acton_ai::approval::make_safe;
 use acton_ai::tools::{HowRead, Source};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewStyle};
@@ -23,7 +24,6 @@ use super::remembered;
 use super::turns::{self, Answer, Turn};
 use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Step, ToolCall};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
-use crate::trust::shown;
 
 /// Whether a window this wide has room for the margin column. In a narrow
 /// window the column would squeeze the answer, and the row under the input
@@ -254,7 +254,7 @@ fn source(id: &EntryId, place: usize, page: &Source, palette: Palette) -> Div {
                     div()
                         .typeset(Type::META)
                         .text_color(palette.mute)
-                        .child(shown::safe(&page.url)),
+                        .child(make_safe(&page.url)),
                 ),
         )
         .child(

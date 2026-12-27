@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use acton_ai::approval::SETTINGS_TOOL;
+use acton_ai::approval::{Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, outcome};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
@@ -31,6 +31,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
 use serde_json::Value;
 
+use super::came::{self, Seen};
 use super::format;
 use super::remembered;
 use super::transcript::mark;
@@ -38,7 +39,7 @@ use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
 use crate::servers::{self, Server};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
-use crate::trust::shown::{self, Change, Extent, Kind, Showing, Side};
+use crate::trust::shown;
 
 /// Names one call in the window: the answer it belongs to and its place in
 /// it. It is the same while the answer arrives and after it has ended, so a
@@ -50,13 +51,20 @@ pub fn key(answer: &EntryId, index: usize) -> CallKey {
     format!("{answer}-call-{index}").into()
 }
 
+/// Names what a call returned, which is opened in full apart from what the
+/// call was given.
+fn result_key(call: &CallKey) -> CallKey {
+    format!("{call}-result").into()
+}
+
 /// What the transcript needs from the window to draw calls: which ones are
 /// open, where the tools run, and the window itself to tell about a click.
 #[derive(Clone)]
 pub struct Tooling {
     /// The calls the person opened.
     pub opened: Rc<HashSet<CallKey>>,
-    /// The calls the person asked to see all of, however long.
+    /// What the person asked to see all of, however long: a call by its
+    /// key, and its result by [`result_key`].
     pub whole: Rc<HashSet<CallKey>>,
     /// Where a call to a built-in tool runs, in the window's words: the
     /// folder, and what the sandbox keeps in.
@@ -98,6 +106,25 @@ pub const fn standing(tool: &ToolCall) -> Standing {
     }
 }
 
+/// How a call stands, as its line is marked. A command that ended with an
+/// error and a page that was refused count as failed, although the tool
+/// itself worked.
+fn marked(tool: &ToolCall) -> Standing {
+    let standing = standing(tool);
+    match &tool.progress {
+        Progress::Finished {
+            success,
+            summary,
+            output,
+        } if standing == Standing::Succeeded
+            && outcome(&tool.arguments, *success, summary, output.as_deref()).failed() =>
+        {
+            Standing::Failed
+        }
+        _ => standing,
+    }
+}
+
 /// The longest a call's line says what came of it.
 const SUMMARY_MAX: usize = 72;
 
@@ -121,7 +148,10 @@ pub fn note(tool: &ToolCall) -> String {
             summary,
             output,
         } => settings_note(tool, output.as_deref()).map_or_else(
-            || shown::brief(output.as_deref(), summary, *success, SUMMARY_MAX),
+            || {
+                let ended = outcome(&tool.arguments, *success, summary, output.as_deref());
+                came::brief(&ended, SUMMARY_MAX)
+            },
             str::to_owned,
         ),
     };
@@ -145,10 +175,13 @@ pub fn headline(tool: &ToolCall) -> String {
         .flatten()
         .and_then(|proposed| {
             let setting = proposed.get("setting")?.as_str()?;
-            let value = shown::headline(proposed.get("value")?);
+            let value = match proposed.get("value")? {
+                Value::String(text) => shown::name(text),
+                other => shown::name(&other.to_string()),
+            };
             Some(format!("{} to {value}", shown::name(setting)))
         });
-    proposed.unwrap_or_else(|| shown::headline(&tool.arguments))
+    proposed.unwrap_or_else(|| came::headline(&tool.arguments))
 }
 
 /// One part of an answer, in the order it is drawn.
@@ -235,13 +268,19 @@ pub(super) fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
 
 /// The lines of a change: what goes, what comes, and what stays between.
 fn change(change: &Change, palette: Palette) -> Div {
-    let lines = change.lines.iter().map(|line| {
-        let (sign, color, ground) = match line.side {
-            Side::Same => (" ", palette.mute, None),
-            Side::Gone => ("−", palette.bad, Some(palette.wash(palette.bad))),
-            Side::Come => ("+", palette.ok, Some(palette.wash(palette.ok))),
-            Side::Note => (" ", palette.warn, None),
+    let lines = change.rows.iter().map(|line| {
+        let (sign, color, ground) = match line.kind {
+            ChangeKind::Kept => (" ", palette.mute, None),
+            ChangeKind::Removed => ("−", palette.bad, Some(palette.wash(palette.bad))),
+            ChangeKind::Added => ("+", palette.ok, Some(palette.wash(palette.ok))),
+            // Stands for lines that are not here.
+            _ => (" ", palette.warn, None),
         };
+        // A long line has its start in one place and its end in another.
+        let text = line.cut.as_ref().map_or_else(
+            || line.text.clone(),
+            |cut| format!("{}{}{}", line.text, cut.note, cut.tail),
+        );
         let row = h_flex()
             .items_start()
             .px(space::S3)
@@ -251,12 +290,12 @@ fn change(change: &Change, palette: Palette) -> Div {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_color(if line.side == Side::Same {
+                    .text_color(if line.kind == ChangeKind::Kept {
                         palette.mute
                     } else {
                         palette.text
                     })
-                    .child(SharedString::from(line.text.clone())),
+                    .child(SharedString::from(text)),
             );
         match ground {
             Some(ground) => row.bg(ground),
@@ -285,20 +324,8 @@ fn caution(text: impl Into<SharedString>, palette: Palette) -> Div {
 /// file, and anything about it the lines alone do not say.
 fn change_heading(lines: &Change, palette: Palette) -> Div {
     let heading = v_flex().gap(space::S1);
-    match lines.kind {
-        Kind::Edit => heading
-            .child(label(
-                format!("CHANGE · +{} −{}", lines.added, lines.removed),
-                palette,
-            ))
-            .children(lines.unseen.then(|| {
-                caution(
-                    "Some lines that go and come look the same here. They differ in what \
-                     does not show, such as a tab for a space, or a space at the end.",
-                    palette,
-                )
-            })),
-        Kind::Write => heading
+    if lines.replaces_file {
+        heading
             .child(label(
                 format!(
                     "WRITES THE WHOLE FILE · {} {}",
@@ -310,28 +337,42 @@ fn change_heading(lines: &Change, palette: Palette) -> Div {
             .child(caution(
                 "If the file is already there, everything in it is replaced by these lines.",
                 palette,
-            )),
+            ))
+    } else {
+        heading
+            .child(label(
+                format!("CHANGE · +{} −{}", lines.added, lines.removed),
+                palette,
+            ))
+            .children(lines.looks_the_same.then(|| {
+                caution(
+                    "Some lines that go and come look the same here. They differ in what \
+                     does not show, such as a tab for a space, a space at the end, or \
+                     the last line break.",
+                    palette,
+                )
+            }))
     }
 }
 
 /// Everything a call was given: each argument under its name, and the
 /// change it would make to a file. With it, how much of the call that is.
-fn given(key: &CallKey, tool: &ToolCall, extent: Extent, palette: Palette) -> (Vec<Div>, Showing) {
-    let asked = shown::asked(&tool.arguments, extent);
+fn given(key: &CallKey, tool: &ToolCall, extent: Extent, palette: Palette) -> (Vec<Div>, Seen) {
+    let asked = call_parts(&tool.name, &tool.arguments, extent, &Limits::default());
     let mut shown: Vec<Div> = asked
         .fields
         .iter()
         .enumerate()
         .map(|(index, field)| {
-            let name = if field.name.is_empty() {
+            let name = if field.label.is_empty() {
                 "ARGUMENTS".to_owned()
             } else {
-                field.name.to_uppercase()
+                shown::name(&field.label).to_uppercase()
             };
             v_flex()
                 .gap(space::S1)
                 .child(label(name, palette))
-                .child(block(format!("{key}-given-{index}"), &field.value))
+                .child(block(format!("{key}-given-{index}"), &field.text))
         })
         .collect();
     if let Some(lines) = &asked.change {
@@ -342,7 +383,7 @@ fn given(key: &CallKey, tool: &ToolCall, extent: Extent, palette: Palette) -> (V
                 .child(change(lines, palette)),
         );
     }
-    (shown, asked.showing)
+    (shown, Seen::of(&asked))
 }
 
 /// A count of bytes with a comma between thousands.
@@ -350,31 +391,32 @@ fn bytes_of(bytes: usize) -> String {
     format::count(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
-/// Says how much of a call is on screen when that is not simply all of it,
-/// with the button that shows the rest.
+/// Says how much of a call, or of its result, is on screen when that is not
+/// simply all of it, with the button that shows the rest. `what` names it.
 fn extent_note(
     key: &CallKey,
     tool: &ToolCall,
+    what: &str,
     turn: usize,
-    showing: Showing,
+    seen: Seen,
     tooling: &Tooling,
     palette: Palette,
 ) -> Option<Div> {
-    let (says, button) = match showing {
-        Showing::All => return None,
-        Showing::Shortened => (
+    let (says, button) = match seen {
+        Seen::All => return None,
+        Seen::Shortened => (
             "Long parts show their start and their end.".to_owned(),
             Some(("Show all", "Show all of")),
         ),
-        Showing::Unfolded => (
+        Seen::Unfolded => (
             "This is all of it.".to_owned(),
             Some(("Show less", "Show less of")),
         ),
-        Showing::TooLong(bytes) => (
+        Seen::TooLong(bytes) => (
             format!(
-                "This call is too long to show in full here: {} bytes, where {} is the most.",
+                "This {what} is too long to show in full here: {} bytes, where {} is the most.",
                 bytes_of(bytes),
-                bytes_of(shown::WHOLE_MAX),
+                bytes_of(Limits::default().whole_bytes),
             ),
             None,
         ),
@@ -390,7 +432,7 @@ fn extent_note(
         let call = key.clone();
         Button::new(SharedString::from(format!("{key}-extent")))
             .label(text)
-            .accessibility_label(format!("{verb} the {} call", shown::name(&tool.name)))
+            .accessibility_label(format!("{verb} the {} {what}", shown::name(&tool.name)))
             .outline()
             .xsmall()
             .on_click(move |_, _, cx| {
@@ -407,25 +449,31 @@ fn details(
     turn: usize,
     tooling: &Tooling,
     palette: Palette,
-) -> (Div, Showing) {
-    let extent = if tooling.whole.contains(key) {
-        Extent::Whole
-    } else {
-        Extent::Short
+) -> (Div, Seen) {
+    let extent = |of: &CallKey| {
+        if tooling.whole.contains(of) {
+            Extent::Whole
+        } else {
+            Extent::Short
+        }
     };
-    let (given, showing) = given(key, tool, extent, palette);
+    let (given, seen) = given(key, tool, extent(key), palette);
     let returned = match &tool.progress {
         Progress::Finished {
             summary, output, ..
-        } => Some(
-            v_flex()
-                .gap(space::S1)
-                .child(label("RESULT", palette))
-                .child(block(
-                    format!("{key}-result"),
-                    &shown::result(output.as_deref(), summary),
-                )),
-        ),
+        } => {
+            let key = result_key(key);
+            let (text, seen) = came::result(output.as_deref(), summary, extent(&key));
+            Some(
+                v_flex()
+                    .gap(space::S1)
+                    .child(label("RESULT", palette))
+                    .child(block(key.clone(), &text))
+                    .children(extent_note(
+                        &key, tool, "result", turn, seen, tooling, palette,
+                    )),
+            )
+        }
         Progress::Running | Progress::Unfinished => None,
     };
     // A call of a chat that was opened again, of which the chat kept
@@ -445,10 +493,10 @@ fn details(
                 .map(|fact| remembered::fact(key, fact, palette)),
         )
         .children(given)
-        .children(extent_note(key, tool, turn, showing, tooling, palette))
+        .children(extent_note(key, tool, "call", turn, seen, tooling, palette))
         .children(returned)
         .children(saved);
-    (details, showing)
+    (details, seen)
 }
 
 /// A question about a call, as it stands.
@@ -553,7 +601,7 @@ pub fn call(
     palette: Palette,
 ) -> AnyElement {
     let key = key(answer, index);
-    let standing = standing(tool);
+    let standing = marked(tool);
     let asking = match &tool.consent {
         Consent::Asking {
             approval,
@@ -652,8 +700,7 @@ pub fn call(
         } else {
             palette.line
         };
-        let (details, showing) = details(&key, tool, turn, tooling, palette);
-        let readable = !matches!(showing, Showing::TooLong(_));
+        let (details, seen) = details(&key, tool, turn, tooling, palette);
         v_flex()
             .ml(size::INDENT)
             .mt(space::S3)
@@ -663,7 +710,9 @@ pub fn call(
             .border_1()
             .border_color(border)
             .child(details)
-            .children(asking.map(|question| answers(question, tool, readable, tooling, palette)))
+            .children(
+                asking.map(|question| answers(question, tool, seen.readable(), tooling, palette)),
+            )
     });
 
     // Said without opening the call: the search did not happen, and only
@@ -858,6 +907,28 @@ mod tests {
 
         assert!(!line.contains('\n'));
         assert!(!line.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_command_that_ended_with_an_error_is_marked_as_failed() {
+        let ended = |code: i64| {
+            tool(
+                0,
+                Consent::NotAsked,
+                Progress::Finished {
+                    success: true,
+                    summary: Arc::from(""),
+                    output: Some(Arc::new(json!({ "exit_code": code }))),
+                },
+            )
+        };
+
+        assert_eq!(marked(&ended(0)), Standing::Succeeded);
+        assert_eq!(marked(&ended(1)), Standing::Failed);
+        assert_eq!(note(&ended(1)), "exit 1");
+        // What the person refused stays that, whatever came back.
+        let refused = tool(0, Consent::Declined, finished(false, "refused"));
+        assert_eq!(marked(&refused), Standing::DidNotRun);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! Only the card's own buttons answer it. Enter in the message box never
 //! does.
 
+use acton_ai::approval::make_safe;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -17,7 +18,6 @@ use super::calls::{Tooling, block, label};
 use super::settings::FOR_NOW;
 use crate::chat::{About, Proposal, Verdict};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
-use crate::trust::shown;
 
 /// The setting, in the window's words.
 const fn setting(about: About) -> &'static str {
@@ -123,7 +123,7 @@ pub fn card(proposal: &Proposal, tooling: &Tooling, palette: Palette) -> Div {
                 .child(label("WHY, IN THE MODEL'S WORDS", palette))
                 .child(block(
                     format!("{}-reason", proposal.id),
-                    &shown::safe(&proposal.reason),
+                    &make_safe(&proposal.reason),
                 ))
         }))
         .child(h_flex().flex_wrap().gap(space::S3).children(buttons))

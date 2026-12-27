@@ -11,6 +11,7 @@
 use std::path::Path;
 
 use acton_ai::agreements::{Answer, FileShown};
+use acton_ai::approval::make_safe;
 use acton_ai::instructions::{InstructionsView, LeftOutInstructions, LeftOutReason, Standing};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -38,7 +39,7 @@ const FITS: (usize, usize) = (7, 400);
 /// A path as the window writes it, with nothing in it that could make it
 /// look like another.
 fn path(path: &Path, home: Option<&Path>) -> String {
-    shown::safe(&format::folder(path, home)).replace('\n', " ")
+    make_safe(&format::folder(path, home)).replace('\n', " ")
 }
 
 /// What the person is asked about a file that stands as `standing` says.
@@ -233,7 +234,7 @@ pub(super) fn card(
                     // scrolled to where that was.
                     .child(block(
                         format!("agents-{}", file.shown.content_hash),
-                        &shown::safe(&file.text),
+                        &make_safe(&file.text),
                     )),
             )
             .child(
@@ -284,7 +285,7 @@ pub(super) fn own(said: Option<&str>, palette: Palette) -> Option<Div> {
                     .id("own-instructions")
                     .max_h(size::READING)
                     .overflow_y_scroll()
-                    .child(block("own-instructions-text", &shown::safe(said))),
+                    .child(block("own-instructions-text", &make_safe(said))),
             )
             .child(
                 div()

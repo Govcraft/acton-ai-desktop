@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use acton_ai::approval::make_safe;
 use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
@@ -304,7 +305,7 @@ pub fn page_link(page: &Source) -> Option<&str> {
     let url = page.url.as_str();
     let web = url.starts_with("https://") || url.starts_with("http://");
     let read = matches!(page.how, HowRead::Read | HowRead::ReadInPart);
-    (web && read && shown::safe(url) == url).then_some(url)
+    (web && read && make_safe(url) == url).then_some(url)
 }
 
 /// What the list of pages under an answer adds about the ones it does not
