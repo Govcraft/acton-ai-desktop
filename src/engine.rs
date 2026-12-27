@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::agreements::Agreements;
+use acton_ai::attention::Attention;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
@@ -29,6 +30,7 @@ use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
+use crate::calling::{self, Caller};
 use crate::caps::{Books, Counted, Prices};
 use crate::chat::context::Recording;
 use crate::chat::gate::Gate;
@@ -270,6 +272,9 @@ pub struct Engine {
     files_answered: instructions::Intents,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
+    /// The way to say whether the person is there, and to read what they
+    /// are to be told.
+    calls: calling::Bridge,
     /// The session, across its restarts.
     session: SupervisedChild,
     /// The settings actor, across its restarts.
@@ -765,6 +770,13 @@ impl Engine {
             Model::Configured(config) => trust::lists_tools(config),
             Model::Signed(signed) => trust::lists_tools(&signed.config),
         };
+        // Whether the setup wants the person called back to a chat they
+        // have looked away from.
+        let calls_back = match &model {
+            Model::Scripted(_) => true,
+            Model::Configured(config) => setup::calls_back(config),
+            Model::Signed(signed) => setup::calls_back(&signed.config),
+        };
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -1059,6 +1071,28 @@ impl Engine {
             .await
             .context("the settings did not start")?;
 
+        // When the person is told something is the library's to decide. The
+        // caller looks at what is published anyway and says what happened.
+        let attention = Attention::start(&mut runtime).await;
+        let (calls, calling) = calling::open(
+            attention.handle().clone(),
+            published.subscribe(),
+            steering.files.published(),
+            calls_back,
+        );
+        let config = ActorConfig::for_supervised_child(
+            "caller",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("the caller could not be named")?;
+        workspace
+            .supervise_with::<Caller, _>(&runtime, config, move |caller| {
+                calling::configure(caller, &calling);
+            })
+            .await
+            .context("the caller did not start")?;
+
         // Tracked by the workspace, so they are part of its shutdown.
         drop(
             workspace
@@ -1087,6 +1121,7 @@ impl Engine {
                 files: steering.files,
                 files_answered: steering.answered,
                 intents,
+                calls,
                 session,
                 listing: listed,
                 settings_tool,
@@ -1244,6 +1279,13 @@ impl Engine {
             context,
             saved: self.saved.clone(),
         }
+    }
+
+    /// The way to say whether the person is at the window, and to read how
+    /// the chat stands and what they are to be told.
+    #[must_use]
+    pub fn calls(&self) -> calling::Bridge {
+        self.calls.clone()
     }
 
     /// The session as its supervisor sees it: whether it runs, and which

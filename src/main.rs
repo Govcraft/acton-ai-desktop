@@ -123,6 +123,7 @@ fn main() -> anyhow::Result<ExitCode> {
             gpui_kit::init(cx);
             theme::install(cx);
             ui::init(cx);
+            cx.set_app_identity(env!("CARGO_PKG_NAME"), ui::APP_NAME);
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
             let options = WindowOptions {

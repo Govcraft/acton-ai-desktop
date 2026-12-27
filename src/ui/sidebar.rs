@@ -4,14 +4,15 @@
 //! back to the window as a call, and from there to the library as an
 //! intent or to the shell as an event: the sidebar changes nothing itself.
 
+use acton_ai::attention::Standing;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, Entity, SharedString, Stateful, div};
 
-use super::format;
 use super::window::ChatWindow;
+use super::{calling, format};
 use crate::library::{ChatId, LibraryView, Listed};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -29,6 +30,8 @@ pub(super) struct Shown<'a> {
     pub(super) folder_note: Option<String>,
     /// How many turns the chat that is open has.
     pub(super) turns: usize,
+    /// How the chat that is open stands.
+    pub(super) standing: Standing,
     /// Whether an answer is arriving. The chat stays until it has.
     pub(super) busy: bool,
     /// The chat the person asked to delete, until they say yes or no.
@@ -97,7 +100,18 @@ fn renaming<'a>(shown: &Shown<'a>, chat: &ChatId) -> Option<&'a Entity<InputStat
 /// The chat that is open, as a card. It is always there, also for a chat
 /// in which nothing was said yet and which is therefore not saved. Once
 /// it is saved it can be given a title here.
+///
+/// How the chat stands takes the place of how long it is, while there is
+/// something to say about it.
 fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let state = calling::mark(shown.standing, palette).unwrap_or_else(|| {
+        div()
+            .min_w_0()
+            .truncate()
+            .typeset(Type::META)
+            .text_color(palette.mute)
+            .child(format::turn_count(shown.turns))
+    });
     let card = v_flex()
         .px(space::S4)
         .py(space::S3)
@@ -107,12 +121,9 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
         .border_1()
         .border_color(palette.line);
     let Some(open) = shown.open else {
-        return card.child(name_line(&shown.title, Type::UI_STRONG)).child(
-            div()
-                .typeset(Type::META)
-                .text_color(palette.mute)
-                .child(format::turn_count(shown.turns)),
-        );
+        return card
+            .child(name_line(&shown.title, Type::UI_STRONG))
+            .child(state);
     };
     if let Some(input) = renaming(shown, &open.id) {
         return card.child(title_field(&open.id, input, &shown.title, cx));
@@ -129,14 +140,7 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
             h_flex()
                 .gap(space::S2)
                 .justify_between()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .typeset(Type::META)
-                        .text_color(palette.mute)
-                        .child(format::turn_count(shown.turns)),
-                )
+                .child(state)
                 .child(
                     Button::new("rename-open-chat")
                         .label("Rename")

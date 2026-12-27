@@ -30,6 +30,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
 | Queue a message while the model works | Type and press Enter during an answer. Up in the empty box takes the last one back | The same, and each message that waits has **Take back** beside it. After an answer that failed they wait until you press Enter in the empty box, or **Send** |
 | Earlier messages in the box | Up and Down. The list goes on from one chat to the next | Up and Down, for the messages of the chat that is open |
+| Be called back to a chat you looked away from | Ask for something that needs a yes and go to another window. After three seconds you are told. Also when an answer or a command of ten seconds or more is over. The terminal's title shows how the chat stands | The same, with a notification of the system. The window's title and the chat's card show how it stands |
 | Try the last question again | `/retry` | **Try again** under a turn that was stopped or failed, **Ask again** under one that was answered |
 | Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
@@ -64,7 +65,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory` and `default_system_prompt` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt` and `notify` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 ## In the command, and only a screen away here
 
@@ -86,6 +87,7 @@ The library keeps the records of turns, and the app still needs two things of it
 
 ## Different on purpose
 
+- **`notify = false`.** The command then shows nothing in the terminal's title either. The app sends no notification, and goes on marking the chat's card and the window's title: a mark calls nobody.
 - **A folder's `acton-ai.toml`.** The command reads one after asking whether you trust the folder. The app leaves it unread and says so: what comes with a folder must not decide where a chat is sent.
 - **`approval = "auto"`.** The window asks all the same.
 - **Today's date.** The app always tells the model. In the command, `date_in_prompt` under `[defaults]` decides.

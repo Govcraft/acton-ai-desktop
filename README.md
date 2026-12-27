@@ -203,6 +203,21 @@ A few things to know:
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
 - The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
 
+### When you look away
+
+Start something long and go to another window. The app calls you back with a notification of your system when
+
+- a question has waited three seconds for your answer and you are not there, or
+- an answer, or a command you ran with `!`, took ten seconds or more and is over. One that you stopped is not told.
+
+You are told once for each, and not at all while the app's window is the one in use. A click on the notification brings the window forward. Some Linux desktops mark the window instead, and there the notification stays until the desktop or you take it away.
+
+The card of the open chat says how it stands: "Working", "Needs your answer", and "Finished" or "Failed" when work ended since you were last there. The window's title has a mark for each: `…`, `?`, `✓` and `✗`.
+
+A notification has a few fixed words and the name of the chat's folder, never what you, the model or a tool wrote, because it can show on a locked screen. A chat in your home folder is not named.
+
+`notify = false` under `[cli]` in the setup file turns the notifications off, as it does for the `acton-ai` command. A change to it counts from the next start of the app. The card and the title go on saying how the chat stands.
+
 ### Saved chats
 
 Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn you stopped, or one that failed, is saved as your question with no answer. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.

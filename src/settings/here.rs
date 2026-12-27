@@ -45,6 +45,7 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         // engine's list reads the file, so it may say otherwise.
         "defaults.date_in_prompt" => (*entry.shown != *"on").then(|| TELLS_THE_DATE.to_owned()),
         "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
+        "cli.notify" => Some(OF_THE_CALLS.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
         _ => {
             let effort = answers.effort?;
@@ -236,6 +237,11 @@ pub const TELLS_THE_DATE: &str =
 /// files itself, after asking.
 const OF_THE_FILES: &str = "In this window you are asked before a project's file is used. The files \
     and where each stands are listed further down.";
+
+/// The engine is told what the file says, and the app goes by it. How the
+/// chat stands is shown either way: that calls nobody.
+const OF_THE_CALLS: &str = "This window sends notifications by it. The mark beside the chat and in \
+    the window's title is there either way.";
 
 const OF_THE_COMMAND: &str = "A setting of the acton-ai command. This window does not use it.";
 
@@ -717,6 +723,9 @@ mod tests {
         let command = here(&entry("cli.record", "on"), &answers, &no_tools());
         assert!(command.is_some_and(|said| said.contains("does not use it")));
         // One of them the app goes by, in its own way.
+        let calls = here(&entry("cli.notify", "on"), &answers, &no_tools());
+        assert_eq!(calls.as_deref(), Some(OF_THE_CALLS));
+
         let files = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
         assert!(files.is_some_and(|said| said.contains("you are asked")));
         // The limits of a turn are given to the engine, and count as listed.

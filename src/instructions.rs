@@ -211,6 +211,12 @@ impl Feed {
         }
     }
 
+    /// The files as they are published, for an actor that follows them.
+    #[must_use]
+    pub(crate) fn published(&self) -> watch::Receiver<InstructionsView> {
+        self.files.clone()
+    }
+
     /// Why there are no files, for an engine that uses none.
     #[must_use]
     pub const fn off(&self) -> Option<Off> {

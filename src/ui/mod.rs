@@ -6,6 +6,7 @@
 //! nothing about it.
 
 mod account;
+mod calling;
 mod calls;
 mod came;
 mod chrome;
@@ -31,6 +32,7 @@ mod turns;
 mod window;
 mod wordmark;
 
+pub use calling::APP_NAME;
 pub use setup::SetupNeeded;
 pub use shell::{Shell, Start};
 pub use window::{ChatWindow, init};

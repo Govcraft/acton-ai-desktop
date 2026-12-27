@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use acton_ai::attention::Standing;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -17,7 +18,7 @@ use super::window::{
     Reasoning,
 };
 use super::wordmark::wordmark;
-use super::{ChatWindow, SetupNeeded, chrome, format};
+use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
 use crate::chat::{Queue, noted};
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
@@ -93,6 +94,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        calling::bring_back(window, cx);
         let screen = Self::opening(opening, &start, false, window, cx);
         Self {
             folder: chrome::folder_named(start.folder.as_deref().ok()),
@@ -111,6 +113,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
+        // Until there is a chat, nothing is known about how it stands.
+        let folder = chrome::folder_named(start.folder.as_deref().ok());
+        window.set_window_title(&calling::title(Standing::Quiet, &folder));
         match opening {
             Opening::Refused(problem) => Self::setup(&problem, start, keeps_chat, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
@@ -383,6 +388,7 @@ impl Shell {
                             changes: engine.settings_intents(),
                             files: engine.instructions(),
                             answers: engine.instruction_intents(),
+                            calls: engine.calls(),
                             memory: engine.memory(),
                             facts: engine.facts(),
                             own_instructions: engine.own_instructions(),

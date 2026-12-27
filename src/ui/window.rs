@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 
 use super::account::{AccountPanel, Lists};
+use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
 use super::picker::{self, Shown};
@@ -37,6 +38,7 @@ use super::wordmark::wordmark;
 use super::{chrome, format, guidance, help, own_command, sent, settings, sidebar, transcript};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
+use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::TokenCaps;
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
@@ -175,6 +177,9 @@ pub struct Behind {
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
     pub answers: FilesIntents,
+    /// How the chat stands and what the person is to be told, and where
+    /// the window says whether they are at it.
+    pub calls: CallsBridge,
     /// The project's memory, as this chat was given it.
     pub memory: MemoryView,
     /// The window's ends of the project's facts, where it has any.
@@ -247,6 +252,8 @@ pub struct ChatWindow {
     files_off: Option<FilesOff>,
     /// Where the window says what the person answers about them.
     file_answers: FilesIntents,
+    /// How the chat stands, and what the person was last to be told.
+    calls: Calls,
     /// The project's memory, as this chat was given it.
     memory: MemoryView,
     /// Where the person goes through what is remembered.
@@ -342,6 +349,7 @@ pub struct ChatWindow {
     _feed: Task<()>,
     _settings: Task<()>,
     _files: Task<()>,
+    _calls: Task<()>,
     _signed: Option<Task<()>>,
     _saved: Task<()>,
     _composer_events: Subscription,
@@ -403,10 +411,29 @@ impl ChatWindow {
             changes,
             files: mut steering,
             answers: file_answers,
+            calls:
+                CallsBridge {
+                    here,
+                    feed: mut calls,
+                },
             memory,
             facts,
             own_instructions,
         } = behind;
+        here.is(calling::presence(window));
+        let calls_now = calls.latest();
+        // The mark, the title and the notifications follow the caller.
+        let listening = cx.spawn_in(window, async move |this, cx| {
+            while calls.changed().await {
+                let view = calls.latest();
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.called(view, window, cx);
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
         let settings_focus = cx.focus_handle();
         let facts = facts
             .map(|facts| cx.new(|cx| FactsPanel::new(facts, settings_focus.clone(), window, cx)));
@@ -476,8 +503,10 @@ impl ChatWindow {
         // Another window of the app may have saved or deleted a chat
         // since, and nothing tells this one. Coming back to the window is
         // when the person looks at the list again.
-        let activation = cx.observe_window_activation(window, |this, window, _| {
+        let activation = cx.observe_window_activation(window, move |this, window, cx| {
+            here.is(calling::presence(window));
             if window.is_window_active() {
+                calling::take_back(cx);
                 this.library.send(LibraryIntent::Refresh);
                 // A file may have been written in an editor meanwhile.
                 this.file_answers.send(FilesIntent::Look);
@@ -579,6 +608,7 @@ impl ChatWindow {
             files: files_now,
             files_off,
             file_answers,
+            calls: calls_now,
             memory,
             facts,
             own_instructions,
@@ -621,6 +651,7 @@ impl ChatWindow {
             _feed: feed,
             _settings: holding,
             _files: reading,
+            _calls: listening,
             _signed: signing,
             _saved: listing,
             _composer_events: composer_events,
@@ -1514,6 +1545,22 @@ impl ChatWindow {
         self.turns.last().is_some_and(Turn::is_live)
     }
 
+    /// Marks how the chat stands, and tells the person what there is to
+    /// tell.
+    fn called(&mut self, calls: Calls, window: &mut Window, cx: &mut Context<Self>) {
+        if calls.standing != self.calls.standing {
+            window.set_window_title(&calling::title(calls.standing, &self.folder));
+        }
+        // Someone who came back in this very moment sees it for themself.
+        if let Some(call) = calls.last.filter(|_| calls.last != self.calls.last)
+            && !window.is_window_active()
+        {
+            calling::call(call.about, &self.folder, cx);
+        }
+        self.calls = calls;
+        cx.notify();
+    }
+
     /// Draws what the session published.
     fn show(&mut self, view: &ChatView, window: &mut Window, cx: &mut Context<Self>) {
         let was_working = self.is_working();
@@ -1997,6 +2044,7 @@ impl ChatWindow {
                 chrome::home().as_deref(),
             ),
             turns: self.turns.len(),
+            standing: self.calls.standing,
             busy: self.is_working(),
             confirming: self.confirming.as_ref(),
             renaming: self

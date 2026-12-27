@@ -205,7 +205,16 @@ impl ToolCall {
     /// Whether the person is being asked about this call now.
     #[must_use]
     pub const fn is_asking(&self) -> bool {
-        matches!(self.consent, Consent::Asking { .. })
+        self.asking().is_some()
+    }
+
+    /// The question the person is being asked about this call now.
+    #[must_use]
+    pub const fn asking(&self) -> Option<&ApprovalId> {
+        match &self.consent {
+            Consent::Asking { approval, .. } => Some(approval),
+            _ => None,
+        }
     }
 
     /// The call as the engine records one that returned. `None` for a

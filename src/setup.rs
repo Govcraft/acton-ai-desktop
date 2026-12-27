@@ -154,11 +154,15 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// set one expects it to count. The rest of `[defaults]` is left out: the
 /// window always tells the model the date and always counts what is used.
 ///
-/// Everything else is left out on purpose. The `acton-ai` command's own
-/// settings, `[cli]`, are the command's. Four of them are read on their
-/// own: what the window does about a change ([`Changes::in_setup`]), whether
-/// `AGENTS.md` files are used ([`agents_md`]), whether a chat has project
-/// memory ([`memory`]), and the person's own instructions
+/// Of the `acton-ai` command's own settings, `[cli]`, whether the person is
+/// called back to a chat is kept: they said that about chats, and a window
+/// calls them back too.
+///
+/// Everything else is left out on purpose. The rest of `[cli]` is the
+/// command's. Four of those settings are read on their own: what the
+/// window does about a change ([`Changes::in_setup`]), whether `AGENTS.md`
+/// files are used ([`agents_md`]), whether a chat has project memory
+/// ([`memory`]), and the person's own instructions
 /// ([`own_instructions`]). Saved sessions, audit
 /// records and telemetry belong to the `acton-ai` command's own folders,
 /// which the app does not write to.
@@ -175,8 +179,26 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         web_search: config.web_search,
         skills: config.skills,
         defaults: config.defaults.and_then(|defaults| turn_limits(&defaults)),
+        cli: config
+            .cli
+            .and_then(|cli| cli.notify)
+            .map(|notify| CliFileConfig {
+                notify: Some(notify),
+                ..CliFileConfig::default()
+            }),
         ..ActonAIConfig::default()
     }
+}
+
+/// Whether a setup lets a chat call the person back when they have looked
+/// away, as the `acton-ai` command reads it.
+#[must_use]
+pub fn calls_back(config: &ActonAIConfig) -> bool {
+    config
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.notify)
+        .unwrap_or(true)
 }
 
 /// The limits of a turn, and nothing else of `[defaults]`. `None` when the
@@ -258,8 +280,8 @@ pub fn of_the_command() -> Result<Option<ActonAIConfig>, Arc<str>> {
 }
 
 /// Tells the engine the window's own rule for a call that can change
-/// something, as the one setting of the `acton-ai` command that the
-/// engine is given.
+/// something, beside what the setup says about calling the person back.
+/// The engine is given no other setting of the `acton-ai` command.
 ///
 /// The engine lists that setting and its keeper takes a change to it, so
 /// the settings page can change the rule while the engine runs. What the
@@ -271,7 +293,7 @@ pub fn with_approval(config: ActonAIConfig, changes: Changes) -> ActonAIConfig {
     ActonAIConfig {
         cli: Some(CliFileConfig {
             approval: Some(changes.mode()),
-            ..CliFileConfig::default()
+            ..config.cli.unwrap_or_default()
         }),
         ..config
     }
@@ -297,6 +319,9 @@ const KEPT_DEFAULTS: [&str; 3] = [
     "tool_timeout_secs",
 ];
 
+/// The one key of `[cli]` that [`chat_only`] keeps.
+const KEPT_OF_THE_COMMAND: &str = "notify";
+
 /// Whether the engine is given what a setup file says for `key`, the key
 /// in parts as the engine names its settings.
 ///
@@ -308,7 +333,11 @@ const KEPT_DEFAULTS: [&str; 3] = [
 pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
     match key {
         [table, ..] if KEPT_WHOLE.contains(&table.as_ref()) => true,
-        [table, name] => table.as_ref() == "defaults" && KEPT_DEFAULTS.contains(&name.as_ref()),
+        [table, name] => match table.as_ref() {
+            "defaults" => KEPT_DEFAULTS.contains(&name.as_ref()),
+            "cli" => name.as_ref() == KEPT_OF_THE_COMMAND,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -732,6 +761,19 @@ approval = "auto"
     }
 
     #[test]
+    fn a_setup_calls_the_person_back_unless_it_says_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = |text: &str| {
+            acton_ai::config::from_str(text).map(|whole| calls_back(&chat_only(whole)))
+        };
+        assert!(calls("")?);
+        assert!(calls("[cli]\napproval = \"ask\"\n")?);
+        assert!(calls("[cli]\nnotify = true\n")?);
+        assert!(!calls("[cli]\nnotify = false\n")?);
+        Ok(())
+    }
+
+    #[test]
     fn instructions_of_only_blanks_are_none() -> Result<(), Box<dyn std::error::Error>> {
         let said = |line: &str| {
             acton_ai::config::from_str(&format!("[cli]\n{line}\n"))
@@ -754,7 +796,7 @@ approval = "auto"
         let whole = acton_ai::config::from_str(
             "default_provider = \"local\"\n\n[providers.local]\ntype = \"ollama\"\n\
              model = \"a-model\"\n\n[cli]\napproval = \"auto\"\nagents_md = false\nmemory = false\n\
-             default_session = \"main\"\n",
+             default_session = \"main\"\nnotify = false\n",
         )?;
         // The file says auto. The window asks, and that is what is told.
         let changes = Changes::in_setup(&whole);
@@ -764,6 +806,7 @@ approval = "auto"
 
         let cli = told.cli.ok_or("the engine is told no rule")?;
         assert_eq!(cli.approval, Some(ApprovalMode::Ask));
+        assert_eq!(cli.notify, Some(false));
         assert_eq!(cli.agents_md, None);
         assert_eq!(cli.memory, None);
         assert_eq!(cli.default_session, None);
@@ -808,6 +851,7 @@ date_in_prompt = true
 
 [cli]
 approval = "auto"
+notify = false
 
 [mcp_servers.files]
 command = "some-server"
@@ -839,7 +883,7 @@ paths = ["skills"]
         // And nothing is kept that is not said to be handed on.
         for table in kept.keys().filter(|table| set(table)) {
             assert!(
-                handed_on(&[table.as_str()]) || table == "defaults",
+                handed_on(&[table.as_str()]) || ["defaults", "cli"].contains(&table.as_str()),
                 "{table} is kept and not said to be handed on"
             );
         }
@@ -849,6 +893,9 @@ paths = ["skills"]
         assert!(!handed_on(&["defaults", "date_in_prompt"]));
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
+        assert!(handed_on(&["cli", "notify"]));
+        assert_eq!(kept["cli"]["notify"], false);
+        assert!(kept["cli"].get("approval").is_none());
         assert!(handed_on(&["mcp_servers", "files", "command"]));
         assert!(!handed_on::<&str>(&[]));
         Ok(())

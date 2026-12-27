@@ -29,6 +29,7 @@
 
 pub mod account;
 pub mod bridge;
+pub mod calling;
 pub mod caps;
 pub mod chat;
 pub mod engine;

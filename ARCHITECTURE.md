@@ -44,6 +44,7 @@ flowchart TD
         AS["asker<br/>holds nothing"]
         IN["instructions, the engine's InstructionFiles<br/>owns which files are in force"]
         FA["facts<br/>owns FactsState"]
+        CA["caller<br/>owns what was last seen"]
         R["token relay<br/>one per turn"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
@@ -53,6 +54,7 @@ flowchart TD
             AG["agreements"]
             SH["shell"]
             FS["fact store and its watch"]
+            AT["attention"]
             B(("broker"))
         end
     end
@@ -65,6 +67,13 @@ flowchart TD
     WS -- supervises --> AS
     WS -- supervises --> IN
     WS -- supervises --> FA
+    WS -- supervises --> CA
+    S -- "ChatView (latest value)" --> CA
+    IN -- "InstructionsView (latest value)" --> CA
+    W -- "whether the person is there (latest value)" --> CA
+    CA -- "Happening" --> AT
+    B -- "StandingChanged, Notice" --> CA
+    CA -- "Calls (latest value)" --> W
     FA -- "FactsView (latest value)" --> W
     W -- "facts Intent (queue)" --> FA
     FA -. "tracked tasks ask ListFacts, SaveFact, UpdateFact and ForgetFact, with a deadline" .-> FS
@@ -103,6 +112,7 @@ flowchart TD
 - **asker** is the one address the engine sends a model's proposals to. It hands each to the session that runs now. See "A model's proposal to change a setting" below.
 - **instructions** owns which `AGENTS.md` files are in force. It is the engine's actor (`acton_ai::instructions::InstructionFiles`), which `workspace` supervises here. See "A project's AGENTS.md" below.
 - **facts** owns what a person sees when they go through what is remembered. It runs where the chat has a project. See "What is remembered about a project" below.
+- **caller** tells the engine's attention actor what happens in the chat, and the window what the person is to be told. See "Calling the person back" below.
 - **token relay** lives for one turn. The engine's `StreamToken` does not say which turn it belongs to, so each turn has its own relay that marks every piece with the turn's id. A piece still on its way when a turn is stopped arrives at a relay that has gone, and never at the next turn.
 - The **engine's** actors (kernel, provider and the rest) are `acton-ai`'s own. The session shares their runtime and their broker.
 
@@ -305,6 +315,19 @@ Two actors of the engine's do the work (`acton_ai::memory`). `FactStore` owns th
 - *The desk uses the chat's store, or opens one of its own at the first look.* A chat with memory turned off can still show the facts, and a chat nobody looks in opens nothing. A store it opened stops with it.
 - *A person's correction names the revision they saw.* The store refuses it when the fact has moved on, and the desk shows the fact as it is now. A change that was sent is seen through when the engine stops, since the person asked for it.
 - `tests/project_memory.rs` has all of it with the real engine, on facts of its own.
+
+## Calling the person back
+
+Someone who starts something long looks at another window meanwhile. When they are told something is decided in the engine's library, by the same rules as in the `acton-ai` command: `acton_ai::attention::Attention` is an actor that hears what happened (`Happening`: work began or ended, a question was asked or answered, where the person is) and broadcasts how the chat stands (`StandingChanged`) and that there is something to tell (`Notice`). It has the timers. The app has one chat for each engine, so nothing names a conversation.
+
+- **`calling::Caller` stands between the chat and that actor.** The session and the actor that keeps the project's files publish what they show anyway. A task the caller tracks waits on those channels, and on one that says whether the person is at the window. It sends the caller a look at how things stand (`Scene`: the work that goes on, the questions that wait, the person), and only when that has changed, so pieces of an answer cost no message. The caller compares it with the last one (`Seen::turn_to`, a pure function) and says what happened in between. So neither the session nor the files know that anybody is called.
+- **A question is one of three kinds**: whether a call may run, whether a setting may change as the model proposes, and whether a project's file may be used. The library knows each by a number the caller gives it.
+- **A caller that is started again has seen nothing.** It has the library forget the chat (`Forget`) and says how things stand as from the start. A question that waits can then be told a second time, which is better than not at all.
+- **A front end has a `calling::Bridge`**: `Here`, to say where the person is, and a `Feed` of `Calls`, the latest value of how the chat stands and what was last to be told. Each call has a number, so one that is read twice is told once. Neither has a word in it for the person, nor anything a person, a model or a tool wrote.
+- **How it looks is the window's.** `ui::calling` has the words of a notification, the marks of the title and the line in the card. The person is there while the window is active (`observe_window_activation`). `cx.show_system_notification` posts the notification and one handler for the whole app brings the window forward when it is clicked. On Linux GPUI cannot take a notification back.
+- **`[cli] notify = false`** keeps `Notice`s from being published. The engine is given that key and lists it among its settings, and `setup::calls_back` reads it.
+
+`tests/calling_back.rs` asks the scripted model for a change while nobody is there and reads both from the bridge.
 
 ## Choosing a folder
 
@@ -541,7 +564,7 @@ The parts, all in `library`:
 | One actor owns each piece of state | Yes | `Session` owns `ChatState`. `Account` owns `AccountState`, the sign-in for the whole app. `Library` owns `LibraryState`, the saved chats, and is the only writer to the store. `spent::Tally` owns what the engines of this run have used. The engine's `Chooser` owns the choice of a first model while there is one to make. |
 | Ordered handlers (`mutate_on`) | Yes | Every handler of the session. The ones that only record something (a piece of text, a tick, a lifecycle event) are `mutate_on_sync`. The ones that can settle a question (`Intent`, `MayRun`, a tool's result, the end of a turn) are `mutate_on` and return a pending reply that delivers the decisions, so an answer is on its way before the next message is taken. The same reply hands a pick of model or effort to the conversation, so the question behind it is answered by what was picked. The relay uses `mutate_on` the same way for each piece of text. |
 | Read-only handlers (`act_on`) | No | The window reads the published view. The one question the session is asked, what a turn leaves (`Ends`), has to come behind the events before it and records when the turn ended, so it is an ordered handler. |
-| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime, and the saved chats have a `standing` of their own over `library`. `workspace` supervises `settings` too, and the asker, which is `RestartPolicy::Temporary`: the engine holds the address of that one incarnation, so another would never be sent anything. `workspace` supervises `instructions` as well: its state is all on disk, so a new incarnation looks again. The tally has no supervisor: it cannot fail in a handler, and it holds nothing a restart could bring back, since the count it stands for is only in it. The choosing of a first model has none either: it lives as long as one page, and looking again finds all it held. |
+| Supervision and restart | Yes | `workspace` supervises `session`, one for one. `Engine::session` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. The gate holds the same view and asks whichever incarnation runs now. `standing` supervises `account` the same way, on the sign-in's own runtime, and the saved chats have a `standing` of their own over `library`. `workspace` supervises `settings` and `caller` too, and the asker, which is `RestartPolicy::Temporary`: the engine holds the address of that one incarnation, so another would never be sent anything. `workspace` supervises `instructions` as well: its state is all on disk, so a new incarnation looks again. The tally has no supervisor: it cannot fail in a handler, and it holds nothing a restart could bring back, since the count it stands for is only in it. The choosing of a first model has none either: it lives as long as one page, and looking again finds all it held. |
 | Blueprints (`supervise_with`) | Yes | `chat::session::configure` builds every incarnation of a session. `account::actor::configure` builds every incarnation of the account actor, and `library::actor::configure` every incarnation of the library, which reads the list afresh. `settings::actor::configure` builds every incarnation of the settings actor, which asks the keeper afresh and keeps the run's record of changes. |
 | Broker (publish and subscribe) | Yes | The session subscribes to the engine's `LLMStreamStart` (the model has the question), `TurnLifecycle` (a tool call started) and `LLMStreamToolResult` (it finished, and how). The account actor subscribes to the sign-in service's `SessionEnded`. A turn task asks the broker `FlushBroadcasts` before it asks the session what the turn leaves: the broker's answer means every event broadcast before it is in the session's mailbox. It does the same before it asks the engine where a cap in tokens stands, so that what the turn used is in the accountant's mailbox first. The settings actor subscribes to the keeper's `ConfigChanged`, and so does the session, for the rule about tool calls and for the caps. |
 | Request and reply (`ask`) | Yes | The engine's approval hook asks the session whether a call may run (`chat::gate`). The caller is the engine's own task, outside every mailbox, so the wait holds nothing up. No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. An engine on its way asks the account actor for the sign-in service (`ServiceWanted`), also from a task of its own. The saved chats ask outside every mailbox only: while starting, whether the store opened its file and which chats it has (to clear lock files nobody needs), and when a saved chat is read to go on with. A turn task waits for the conversation to settle with the engine's `sync`, which is an `ask` too, and asks its session what the turn leaves (`Ends`), with a deadline, from the task and never from a handler. Where the setup caps a provider in tokens, the same task asks the engine's accountant where the count stands (`caps::Books`), and so does the start of an engine, before any actor of the app runs. An engine asks the tally what was used so far from the task that starts it, and the task that stops an engine asks the engine for its last count. |
