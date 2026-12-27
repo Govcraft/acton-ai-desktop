@@ -4,10 +4,13 @@
 //! The page draws what the front publishes of the turn at hand
 //! ([`Checking`]) and sends back what the person does. Of its own it holds
 //! the checks being written. They are put to the answer as they are typed
-//! ([`draft`]). Checks that were written for a turn and not kept are there
+//! ([`draft`]), and running the turn again holds the answers to them
+//! ([`runs`]). Checks that were written for a turn and not kept are there
 //! again when the person comes back to it, for as long as the window has
 //! the chat.
 
+mod run_words;
+mod runs;
 mod words;
 
 use std::collections::HashMap;
@@ -33,6 +36,9 @@ use crate::chat::{Checking, Intent, Keeping, Proposing, Which};
 use crate::checks::Turn;
 use crate::checks::draft::{self, Judged, Kind, Line, Stands};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
+
+pub(super) use run_words::over_the_box;
+pub(super) use runs::stop_here;
 
 /// The page's name, on the button that opens it and at its top.
 pub const NAME: &str = "Check this answer";
@@ -63,6 +69,8 @@ pub(super) struct CheckPage {
     taken_in: Option<CheckId>,
     /// What was written for the other turns.
     written: HashMap<TurnId, Vec<Line>>,
+    /// How often the turn is to be run again, and the run that is open.
+    asked: runs::Asked,
 }
 
 impl CheckPage {
@@ -77,6 +85,7 @@ impl CheckPage {
             of: None,
             taken_in: None,
             written: HashMap::new(),
+            asked: runs::Asked::default(),
         }
     }
 
@@ -417,6 +426,13 @@ impl Render for CheckPage {
             .child(answer(turn, palette))
             .child(self.checks(checking, palette, cx))
             .child(self.keeping(checking, turn, palette, cx))
+            .child(self.run_it_again(checking, turn, palette, cx))
+            .children(
+                checking
+                    .running
+                    .of(&turn.id)
+                    .map(|batch| self.came_out(batch, turn, palette, cx)),
+            )
     }
 }
 

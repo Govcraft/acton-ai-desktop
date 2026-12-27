@@ -145,6 +145,13 @@ impl Judged {
         self.lines.iter().filter(is_one).count()
     }
 
+    /// Whether a line is no check, so that all of them say nothing yet.
+    #[must_use]
+    pub fn is_wrong(&self) -> bool {
+        let is_wrong = |stands: &Stands| matches!(stands, Stands::Wrong(_));
+        self.lines.iter().any(is_wrong)
+    }
+
     /// How many of them the answer misses.
     #[must_use]
     pub fn missed(&self) -> usize {

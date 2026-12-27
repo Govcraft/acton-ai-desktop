@@ -19,7 +19,7 @@ const CALLS_LISTED: usize = 8;
 const CALL_MAX: usize = 90;
 
 /// `number` with the word that fits it.
-fn many(number: usize, one: &str, more: &str) -> String {
+pub(super) fn many(number: usize, one: &str, more: &str) -> String {
     let count = format::count(u64::try_from(number).unwrap_or(u64::MAX));
     format!("{count} {}", if number == 1 { one } else { more })
 }

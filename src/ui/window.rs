@@ -65,8 +65,8 @@ use crate::caps::Caps;
 use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, NotTaken, Queue, Returned, Stands,
-    Step, ToolCall, Verdict, WasSent, Went, Which,
+    Answer, ApprovalId, Back, Batch, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue,
+    Returned, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Shutdown};
 use crate::instructions::{
@@ -420,6 +420,9 @@ pub struct ChatWindow {
     check_focus: FocusHandle,
     /// Whether an answer in this chat can be checked.
     checks: bool,
+    /// The runs of a turn that are being made, or that ended while the
+    /// person looked at something else.
+    runs: Option<Arc<Batch>>,
     /// What there is to say about the records of the turns.
     records: Option<News>,
     /// What can go back to an earlier message in this chat.
@@ -853,6 +856,7 @@ impl ChatWindow {
         }
 
         let check = cx.new(|_| CheckPage::new(intents.clone()));
+        let runs = runs_to_say(view.check.as_ref(), None, false);
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
         // last one.
@@ -915,6 +919,7 @@ impl ChatWindow {
             check,
             check_focus: cx.focus_handle(),
             checks: view.check.is_some(),
+            runs,
             sent: view.sent,
             records: view.records,
             goes_back,
@@ -1831,7 +1836,11 @@ impl ChatWindow {
                     self.reveal.show(&asked.key);
                 }
             }
-            Front::Check => self.intents.send(Intent::Check { which: Which::Last }),
+            Front::Check => {
+                // What they came to is on the page.
+                self.runs = self.runs.take().filter(|batch| batch.is_out());
+                self.intents.send(Intent::Check { which: Which::Last });
+            }
         }
         self.focus_front(window, cx);
         cx.notify();
@@ -2383,6 +2392,40 @@ impl ChatWindow {
         ))
     }
 
+    /// How far the runs of a turn are, or what they came to, with the ways
+    /// to stop them and to look at them.
+    fn runs_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let batch = self.runs.as_ref()?;
+        let turn = batch.plan.turn.clone();
+        let number = turns::number_of(&self.turns, &turn.to_string());
+        let says = check::over_the_box(batch, number);
+        let stop = check::stop_here(batch, &self.intents);
+        let read = (!batch.is_out()).then(|| {
+            Button::new("runs-read")
+                .label("OK")
+                .accessibility_label("Put the note about the runs away")
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.runs = None;
+                    cx.notify();
+                }))
+        });
+        let show = Button::new("runs-show")
+            .label("Show")
+            .accessibility_label("Show the runs")
+            .outline()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let which = Which::Turn(turn.clone());
+                this.turn_to(Front::Check, window, cx);
+                this.intents.send(Intent::Check { which });
+            }));
+        Some(line_above(
+            says,
+            palette.mute,
+            stop.into_iter().chain([show]).chain(read),
+        ))
+    }
+
     /// That the window went to the folder this chat was started in, with the
     /// way back.
     fn moved_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -2828,6 +2871,8 @@ impl ChatWindow {
         self.remedies = Arc::clone(&view.remedies);
         self.sent.clone_from(&view.sent);
         self.checks = view.check.is_some();
+        let looks = self.front == Front::Check;
+        self.runs = runs_to_say(view.check.as_ref(), self.runs.as_deref(), looks);
         let turns = Rc::clone(&self.turns);
         self.check.update(cx, |page, cx| {
             let number = |turn: &TurnId| turns::number_of(&turns, &turn.to_string());
@@ -4651,6 +4696,23 @@ fn note(says: String, ok: Button, palette: Palette) -> Div {
 }
 
 /// A line above the message box, with what can be done about it.
+/// The runs to say something about over the message box: the ones that are
+/// being made, and after that the same ones until the person `looks` at what
+/// they came to.
+fn runs_to_say(
+    checking: Option<&Checking>,
+    said: Option<&Batch>,
+    looks: bool,
+) -> Option<Arc<Batch>> {
+    let running = &checking?.running;
+    let ended = || {
+        let plan = &said.filter(|_| !looks)?.plan;
+        let batch = running.of(&plan.turn)?;
+        (batch.plan.batch == plan.batch).then_some(batch)
+    };
+    running.out().or_else(ended).cloned()
+}
+
 fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item = Button>) -> Div {
     h_flex()
         .flex_none()
@@ -4743,6 +4805,7 @@ impl Render for ChatWindow {
                                 cx,
                             ))
                             .children(self.leave_question(palette, cx))
+                            .children(self.runs_note(palette, cx))
                             .children(self.again_note(palette, cx))
                             .children(self.missed_note(palette, cx))
                             .children(self.moved_note(palette, cx))
