@@ -42,7 +42,9 @@ const WAIT: Duration = Duration::from_secs(2);
 pub struct Caps {
     /// The providers with a cap in tokens of their own.
     pub tokens: BTreeMap<Arc<str>, TokenCap>,
-    /// The providers with a cap in dollars of their own.
+    /// The providers with a cap in dollars of their own. A cap on a
+    /// provider counts its further models as well, here and in
+    /// [`tokens`](Self::tokens).
     pub dollars: BTreeMap<Arc<str>, Dollars>,
     /// The cap in tokens on everything that uses the ChatGPT sign-in.
     pub sign_in: Option<TokenCap>,
@@ -52,6 +54,9 @@ pub struct Caps {
     /// Each provider that a cap in tokens holds, against the one it
     /// reaches first.
     pub first: BTreeMap<Arc<str>, TokenCap>,
+    /// Each provider that a cap in dollars of its own or of the provider
+    /// it is a further model of holds, against the one with the least left.
+    pub spent: BTreeMap<Arc<str>, Dollars>,
     /// Whether the engine refuses what has no price and no cap in tokens,
     /// because a cap in dollars could not count it.
     pub needs_prices: bool,
@@ -192,48 +197,83 @@ pub fn counted(usage: &UsageSnapshot, plans: &[&str]) -> Caps {
             )
         })
         .collect();
-    let whole = usage.sign_in_use(plans.iter().copied());
-    let own = tokens
+    let dollars: BTreeMap<Arc<str>, Dollars> = budget
+        .providers
         .iter()
-        .map(|(provider, stands)| (Arc::clone(provider), *stands));
+        .map(|(provider, standing)| {
+            let spent = dollars(
+                standing.spent_microusd,
+                Some(standing.limit_microusd),
+                estimated(usage, provider),
+                false,
+            );
+            (Arc::from(provider.as_str()), spent)
+        })
+        .collect();
+    let whole = usage.sign_in_use(plans.iter().copied());
+    let own = nearest(&tokens, &budget.services, |cap| cap.left());
     // Which of its two caps a provider on the sign-in reaches first is
     // the engine's to say.
     let signed = usage
         .plan_use(plans.iter().copied())
         .into_iter()
+        .filter(|(_, used)| used.shared)
         .filter_map(|(provider, used)| {
-            let stands = |about| Some(count(used.used_tokens, used.cap_tokens?, about));
-            let stands = if used.shared {
-                stands(guessed)?.of_the_whole_sign_in()
-            } else {
-                stands(estimated(usage, &provider))?
-            };
-            Some((Arc::from(provider), stands))
+            let stands = count(used.used_tokens, used.cap_tokens?, guessed);
+            Some((Arc::from(provider), stands.of_the_whole_sign_in()))
         });
     let sign_in = whole
         .cap_tokens
         .map(|cap| count(whole.used_tokens, cap, guessed).of_the_whole_sign_in());
     Caps {
-        first: own.chain(signed).collect(),
+        first: own.into_iter().chain(signed).collect(),
+        spent: nearest(&dollars, &budget.services, |cap| {
+            cap.cap
+                .map_or(u64::MAX, |cap_at| cap_at.saturating_sub(cap.spent))
+        }),
         tokens,
-        dollars: budget
-            .providers
-            .iter()
-            .map(|(provider, standing)| {
-                let spent = dollars(
-                    standing.spent_microusd,
-                    Some(standing.limit_microusd),
-                    estimated(usage, provider),
-                    false,
-                );
-                (Arc::from(provider.as_str()), spent)
-            })
-            .collect(),
+        dollars,
         sign_in,
         waits: sign_in.is_some() && plans.is_empty(),
         needs_prices: !budget.allow_unpriced
             && (budget.total.is_some() || !budget.providers.is_empty()),
     }
+}
+
+/// The cap that holds each provider: of the one on it and the one on the
+/// provider it is a further model of, the one with the least `left`. `caps`
+/// has them by the name each is on, and `services` says which provider a
+/// further model belongs to.
+fn nearest<Cap: Copy>(
+    caps: &BTreeMap<Arc<str>, Cap>,
+    services: &BTreeMap<String, String>,
+    left: impl Fn(&Cap) -> u64,
+) -> BTreeMap<Arc<str>, Cap> {
+    let further = services.iter().filter_map(|(model, service)| {
+        let holds = [model, service]
+            .into_iter()
+            .filter_map(|name| caps.get(name.as_str()))
+            .min_by_key(|cap| left(cap))?;
+        Some((Arc::from(model.as_str()), *holds))
+    });
+    caps.iter()
+        .map(|(name, cap)| (Arc::clone(name), *cap))
+        .chain(further)
+        .collect()
+}
+
+/// Whether part of what the engine counts against a cap on `provider` is
+/// an estimate: of its own requests, or of those of a further model.
+fn estimated(usage: &UsageSnapshot, provider: &str) -> bool {
+    let further = usage
+        .budget
+        .iter()
+        .flat_map(|budget| &budget.services)
+        .filter(|(_, service)| *service == provider)
+        .map(|(model, _)| model.as_str());
+    std::iter::once(provider)
+        .chain(further)
+        .any(|name| estimated_alone(usage, name))
 }
 
 /// Whether part of what the engine counts for `provider` is an estimate:
@@ -244,7 +284,7 @@ pub fn counted(usage: &UsageSnapshot, plans: &[&str]) -> Caps {
 /// which provider. So it counts for every provider that anything was
 /// handed on for: "about" on an exact count misleads less than an exact
 /// figure on a guessed one.
-fn estimated(usage: &UsageSnapshot, provider: &str) -> bool {
+fn estimated_alone(usage: &UsageSnapshot, provider: &str) -> bool {
     let here = usage
         .providers
         .get(provider)
@@ -878,6 +918,47 @@ mod tests {
         let caps = counted(&signed(500_000, 600_000, 1), &plans);
         assert_eq!(caps.sign_in, Some(whole.about()));
         assert_eq!(caps.get("listed"), Some(&whole.about()));
+    }
+
+    #[test]
+    fn a_cap_on_a_provider_holds_its_further_models() {
+        let mut usage = account(&capped(), 1, &nothing_carried());
+        let budget = usage.budget.as_mut().expect("the account has a budget");
+        budget.services = [
+            ("local/big", "local"),
+            ("plan/big", "plan"),
+            ("free/big", "free"),
+        ]
+        .map(|(model, service)| (model.to_owned(), service.to_owned()))
+        .into();
+        budget.providers = serde_json::from_value(serde_json::json!({
+            "local": { "limit_microusd": 2_000_000, "spent_microusd": 420_000 },
+            "local/big": { "limit_microusd": 500_000, "spent_microusd": 400_000 },
+        }))
+        .expect("caps in dollars");
+
+        let caps = counted(&usage, &[]);
+
+        let local = TokenCap::exact(9_000, 500_000);
+        assert_eq!(caps.get("local/big"), Some(&local));
+        assert_eq!(caps.get("local"), Some(&local));
+        // An estimate for the main model is one in the count of them all.
+        let plan = TokenCap::exact(412_300, 2_000_000).about();
+        assert_eq!(caps.get("plan/big"), Some(&plan));
+        assert_eq!(caps.get("free/big"), None);
+        // The cap on the one model is nearer than the one on them all.
+        let spent = |provider| caps.spent.get(provider).copied();
+        assert_eq!(
+            spent("local/big"),
+            Some(Dollars::exact(400_000, Some(500_000)))
+        );
+        assert_eq!(
+            spent("local"),
+            Some(Dollars::exact(420_000, Some(2_000_000)))
+        );
+        // The page lists the caps there are, and no more.
+        assert_eq!(caps.tokens.len(), 2);
+        assert_eq!(caps.dollars.len(), 2);
     }
 
     #[test]

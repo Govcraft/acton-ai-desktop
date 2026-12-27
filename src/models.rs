@@ -25,6 +25,7 @@ use acton_ai::session::note::{Dollars, Sent, TokenCap};
 use crate::account::{AccountView, Choice, Effort, Models, Phase, PlanModel};
 use crate::caps::Caps;
 use crate::scripted;
+use crate::setup::further_models;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
 const SIGNED_TYPE: &str = "chatgpt";
@@ -119,6 +120,9 @@ pub enum Origin {
 pub struct Offer {
     /// The name the engine knows its provider by.
     pub provider: String,
+    /// The provider of the setup it is a further model of. `None` for the
+    /// main model of a provider, and for a model of no setup.
+    pub service: Option<String>,
     /// The model, as a request names it.
     pub model: String,
     /// The name to show for it.
@@ -139,6 +143,12 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// The provider of the setup it is reached through, by its name.
+    #[must_use]
+    pub fn reached_through(&self) -> &str {
+        self.service.as_deref().unwrap_or(&self.provider)
+    }
+
     /// What picking it makes the app remember.
     #[must_use]
     pub fn choice(&self) -> Choice {
@@ -211,6 +221,7 @@ fn of_provider(
 ) -> Offer {
     Offer {
         provider: name.to_owned(),
+        service: None,
         model: provider.model.clone(),
         name: provider.model.clone(),
         origin: Origin::Setup,
@@ -228,8 +239,11 @@ fn of_provider(
 /// Where a request on the person's plan goes, as the window names it.
 const PLAN_PLACE: &str = "OpenAI, on your ChatGPT plan";
 
-/// The models of a setup: one for each of its providers. The setup's
-/// default comes first and the others follow by name.
+/// The main models of a setup: one for each of its providers. The one with
+/// the setup's default comes first and the others follow by name.
+///
+/// The further models of a provider come from the engine that runs
+/// ([`as_running`]), which works out what each takes over from its provider.
 #[must_use]
 pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
     let mut offers: Vec<Offer> = config
@@ -246,12 +260,14 @@ pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
         })
         .collect();
     let default = config.default_provider.as_deref();
-    offers.sort_by_key(|offer| {
-        (
-            Some(offer.provider.as_str()) != default,
-            offer.provider.clone(),
-        )
-    });
+    let has_the_default = |offer: &Offer| {
+        default == Some(&offer.provider)
+            || config.providers.get(&offer.provider).is_some_and(|entry| {
+                further_models(&offer.provider, entry)
+                    .any(|(name, _)| default == Some(name.as_str()))
+            })
+    };
+    offers.sort_by_key(|offer| (!has_the_default(offer), offer.provider.clone()));
     offers
 }
 
@@ -262,6 +278,7 @@ pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
         .iter()
         .map(|model| Offer {
             provider: plan_provider(&model.slug),
+            service: None,
             model: model.slug.to_string(),
             name: model.name.to_string(),
             origin: Origin::Plan,
@@ -273,7 +290,8 @@ pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
         .collect()
 }
 
-/// The same models, as the engine that runs lists the ones it has.
+/// The same models, as the engine that runs lists the ones it has, with the
+/// further models of a provider after its main one.
 ///
 /// The engine's list says what the next request will do, so for a provider
 /// it has, its word on where requests go and which efforts they carry
@@ -295,7 +313,30 @@ pub fn as_running(offers: Vec<Offer>, listed: &[ProviderInfo]) -> Vec<Offer> {
             }
             offer
         })
+        .flat_map(|offer| {
+            let further: Vec<Offer> = listed
+                .iter()
+                .filter(|info| info.service == offer.provider && info.name != offer.provider)
+                .map(|info| further(&offer, info))
+                .collect();
+            std::iter::once(offer).chain(further)
+        })
         .collect()
+}
+
+/// A further model of the provider whose main model is `main`, as the
+/// engine that runs lists it.
+fn further(main: &Offer, info: &ProviderInfo) -> Offer {
+    Offer {
+        provider: info.name.clone(),
+        service: Some(main.provider.clone()),
+        model: info.model.clone(),
+        name: info.model.clone(),
+        efforts: info.reasoning_efforts.clone(),
+        // The engine's list of settings says it ([`Menu::reasoning`]).
+        own_effort: None,
+        ..main.clone()
+    }
 }
 
 /// The model built into the app.
@@ -303,6 +344,7 @@ pub fn as_running(offers: Vec<Offer>, listed: &[ProviderInfo]) -> Vec<Offer> {
 pub fn scripted() -> Offer {
     Offer {
         provider: scripted::PROVIDER.to_owned(),
+        service: None,
         model: scripted::MODEL.to_owned(),
         name: scripted::MODEL.to_owned(),
         origin: Origin::Script,
@@ -465,7 +507,7 @@ impl Menu {
                 .get(provider)
                 .copied()
                 .or_else(|| caps.sign_in.filter(|_| line.offer.origin == Origin::Plan));
-            line.spent = caps.dollars.get(provider).copied();
+            line.spent = caps.spent.get(provider).copied();
             if caps.keeps_the_plan_out()
                 && line.offer.origin == Origin::Plan
                 && !matches!(

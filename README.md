@@ -69,13 +69,26 @@ The engine tells the model today's date, so a question about dates is answered f
 
 ### Change the model and the effort
 
-The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. That first part is a button. It opens one list of every model you can use: each provider of your setup file, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
+The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. That first part is a button. It opens one list of every model you can use: each provider of your setup file with all of its models, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
 
 ![The chat window with the list of models open above the message box. It lists two models of the setup, both on this machine, and one model of the ChatGPT plan, then the effort levels with "low" picked. Below it the window asks whether a chat with one turn may be sent to OpenAI, with the buttons "Send the chat there" and "Stay with local-stand-in".](docs/screenshots/models.png)
 
 "Use" hands the chat to another model. The chat stays, and all of it goes to that model with your next message. A pick made while an answer is arriving takes effect after that answer. A model the engine was not started with, such as a plan model right after you signed in, needs the engine to start again, and the chat is carried over. Picked while an answer is arriving, such a model's line says "takes over after this answer", and it does. "Cancel" beside it takes the pick back. If the model cannot take over when the answer ends, for example because you signed out meanwhile, a line above the message box says why. Each turn's receipt names the model that answered it.
 
 The whole chat is sent to whichever model answers next. So before a chat with messages in it goes to a service it has not been sent to, the window asks: from a model on this machine to a hosted one, and from one service to another. Only a model at an address of this machine itself counts as "this machine". A machine on your network is named by its address.
+
+A provider can have more models than its main one. Each gets a table of its own in the setup file, and takes the address and the key over from the provider:
+
+```toml
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.claude.models."claude-opus-5-5"]
+```
+
+The list shows them after the main model, and **Settings** has a price and a temperature for each. Its name there, and in `default_provider` or under `[budget]`, is `claude/claude-opus-5-5`.
 
 The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". The list shows the levels the engine knows for the model: the makers' own for Anthropic and OpenAI, and what the server says for Ollama. For any other model it shows all seven. A model that takes no effort is sent none, and the list says so. If you picked a level that the next model lacks, the row and the list say it before you send a message. If a model refuses a level all the same, the answer fails with the reason, which the list shows beside the levels so you can pick another.
 
@@ -94,8 +107,8 @@ local = 500000
 The engine counts what the provider is sent and what it writes, and refuses its next request once the count has reached the cap. The app shows the engine's count and keeps none of its own: each receipt ends with where the count stood after its turn, such as "412,300 of 2,000,000 tokens used", and the provider's line in the list of models says the same. Some servers do not say what a request used. The engine then estimates it, and the count reads "about 412,300 of 2,000,000 tokens used" from there on.
 
 - `chatgpt_tokens` counts every model that uses the sign-in together: the models of your plan's list and any provider with `type = "chatgpt"` in your file. Their lines and their receipts then read "412,300 of 2,000,000 tokens used on your ChatGPT sign-in". While nobody is signed in and no provider of the file uses the sign-in, there is nothing to count, and the cap says so under **Settings**.
-- A cap under `[budget.provider_tokens]` covers only the provider it names. On a ChatGPT provider of your file it leaves the models of your plan's list free, and the list says so. Where a provider has both caps, its line shows the one it reaches first.
-- `[budget.providers]` caps what one provider may spend in dollars. Its line then says where it stands: "$0.42 of the $2.00 cap on it used".
+- A cap under `[budget.provider_tokens]` covers only the provider it names, with all of its models together. To cap one of several models, name it: `"claude/claude-opus-5-5" = 500000`. On a ChatGPT provider of your file it leaves the models of your plan's list free, and the list says so. Where a provider has both caps, its line shows the one it reaches first.
+- `[budget.providers]` caps what one provider may spend in dollars, again with all of its models together. Its line then says where it stands: "$0.42 of the $2.00 cap on it used".
 - The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 

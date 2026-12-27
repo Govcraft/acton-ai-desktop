@@ -67,6 +67,10 @@ pub struct Entry {
     pub at_once: bool,
 }
 
+/// What the engine calls how much a model reasons, in the table of the
+/// provider or of its further model.
+const EFFORT: &str = "reasoning_effort";
+
 /// The engine's key for the cap in tokens on everything that uses the
 /// ChatGPT sign-in.
 pub const SIGN_IN_CAP: &str = "budget.chatgpt_tokens";
@@ -521,8 +525,10 @@ impl SettingsView {
     /// `Some(None)` when it does and nothing sets it.
     #[must_use]
     pub fn effort_of(&self, provider: &str) -> Option<Effort> {
-        let key = format!("providers.{provider}.reasoning_effort");
-        let entry = self.entries.iter().find(|entry| *entry.key == key)?;
+        let entry = self.entries.iter().find(|entry| {
+            entry.provider.as_deref() == Some(provider)
+                && entry.path.last().is_some_and(|field| field == EFFORT)
+        })?;
         Some(
             entry
                 .value
@@ -1100,8 +1106,29 @@ mod tests {
     #[test]
     fn the_effort_a_provider_has_is_read_from_the_list() {
         let mut state = SettingsState::default();
-        let mut entries = vec![entry("providers.local.reasoning_effort", "\"xhigh\"")];
-        entries.push(unset("providers.box.reasoning_effort"));
+        let of = |provider: &str, path: &[&str], entry: Entry| Entry {
+            provider: Some(Arc::from(provider)),
+            path: path.iter().map(|part| (*part).to_owned()).collect(),
+            ..entry
+        };
+        let entries = vec![
+            of(
+                "local",
+                &["providers", "local", EFFORT],
+                entry("providers.local.reasoning_effort", "\"xhigh\""),
+            ),
+            // A further model has an effort of its own.
+            of(
+                "local/big",
+                &["providers", "local", "models", "big", EFFORT],
+                entry("providers.local.models.big.reasoning_effort", "\"low\""),
+            ),
+            of(
+                "box",
+                &["providers", "box", EFFORT],
+                unset("providers.box.reasoning_effort"),
+            ),
+        ];
         state.apply(Event::Listed {
             revision: 0,
             file: None,
@@ -1110,6 +1137,10 @@ mod tests {
 
         let view = state.view();
         assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::XHigh)));
+        assert_eq!(
+            view.effort_of("local/big"),
+            Some(Some(ReasoningEffort::Low))
+        );
         assert_eq!(view.effort_of("box"), Some(None));
         assert_eq!(view.effort_of("plan"), None);
     }

@@ -405,6 +405,20 @@ pub fn counts_line(entry: &Entry, caps: &Caps, offers: &[models::Offer]) -> Opti
         )
 }
 
+/// What the line of a cap on a provider with several models says: that they
+/// count together.
+#[must_use]
+pub fn together_line(entry: &Entry, offers: &[models::Offer]) -> Option<&'static str> {
+    let [table, kind, provider] = &*entry.path else {
+        return None;
+    };
+    let has_more = offers
+        .iter()
+        .any(|offer| offer.service.as_ref() == Some(provider));
+    (table == "budget" && matches!(kind.as_str(), "providers" | "provider_tokens") && has_more)
+        .then_some("It counts all models of this provider together.")
+}
+
 /// What the line of a cap in dollars on one provider says: what that
 /// provider has spent against it.
 #[must_use]
@@ -1021,6 +1035,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
         .children(
             counts_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
         )
+        .children(together_line(entry, &shown.running.offers).map(|line| note(line, palette)))
         .children(offered(entry, shown, palette, cx))
 }
 
@@ -1642,6 +1657,19 @@ mod tests {
         assert!(!alone(&cap("provider_tokens", "plan"), &held));
         assert!(!alone(&cap("provider_tokens", "local"), &free));
         assert!(!alone(&cap("providers", "plan"), &free));
+
+        // A provider with a further model counts both.
+        let with_another = [models::Offer {
+            provider: "local/big".to_owned(),
+            service: Some("local".to_owned()),
+            ..models::scripted()
+        }];
+        let together =
+            |kind, provider| together_line(&cap(kind, provider), &with_another).is_some();
+        assert!(together("provider_tokens", "local"));
+        assert!(together("providers", "local"));
+        assert!(!together("providers", "local/big"));
+        assert!(!together("providers", "plan"));
 
         // In dollars, it is the provider's own spending.
         let spent = Dollars::exact(420_000, Some(2_000_000));

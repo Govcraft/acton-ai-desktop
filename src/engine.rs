@@ -95,7 +95,9 @@ fn where_to_change(key: &[&str]) -> String {
     let place = match key {
         // Which model answers, and how much it reasons, is picked where
         // the next message is written.
-        ["default_provider"] | ["providers", _, "model" | "reasoning_effort"] => {
+        ["default_provider"]
+        | ["providers", _, "model" | "reasoning_effort"]
+        | ["providers", _, "models", _, "reasoning_effort"] => {
             "They pick the model and its effort under the message box."
         }
         _ => {
@@ -1657,12 +1659,12 @@ pub async fn open_counting(
     let on_plan = signed
         .iter()
         .find(|(name, _)| answering.as_deref() == Some(name.as_str()))
-        .map(|(_, provider)| provider.model.clone());
+        .map(|(_, model)| model.clone());
     let needs_sign_in = !signed.is_empty();
     let refused = |reason: String| Problem::Plan {
         model: on_plan
             .clone()
-            .or_else(|| signed.first().map(|(_, first)| first.model.clone()))
+            .or_else(|| signed.first().map(|(_, first)| first.clone()))
             .unwrap_or_default(),
         reason,
         capped_in: None,
@@ -2212,6 +2214,7 @@ mod tests {
             &["default_provider"][..],
             &["providers", "local", "model"],
             &["providers", "local", "reasoning_effort"],
+            &["providers", "local", "models", "big", "reasoning_effort"],
         ] {
             assert!(
                 where_to_change(picked).contains("under the message box"),

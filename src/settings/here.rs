@@ -143,14 +143,14 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             }
         }
         [key] if key == "default_provider" => Offer::Pick(Picked::Model),
-        [table, _, name] if table == "providers" => match name.as_str() {
-            "reasoning_effort" if own => Offer::Pick(Picked::Effort),
-            "temperature" if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
+        [table, rest @ ..] if table == "providers" => match field_of(rest) {
+            Some("reasoning_effort") if own => Offer::Pick(Picked::Effort),
+            Some("temperature") if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
                 Offer::Change
             }
             // The engine counts with the new price at once, for what was
             // used before as well.
-            "pricing" if entry.at_once && entry.takes == Takes::Price => Offer::Change,
+            Some("pricing") if entry.at_once && entry.takes == Takes::Price => Offer::Change,
             _ => Offer::Nothing,
         },
         // The engine applies a cap itself, for whichever model answers,
@@ -163,6 +163,17 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             Offer::Change
         }
         _ => Offer::Nothing,
+    }
+}
+
+/// Which field of a provider this key under `[providers]` is: the
+/// provider's own, or the one of a further model that is written in a table
+/// of its own.
+fn field_of(key: &[String]) -> Option<&str> {
+    match key {
+        [_, field] => Some(field),
+        [_, models, _, field] if models == "models" => Some(field),
+        _ => None,
     }
 }
 
@@ -289,6 +300,33 @@ mod tests {
                 .collect(),
             ..of_provider(provider, &format!("providers.{provider}.{name}"))
         }
+    }
+
+    #[test]
+    fn a_setting_of_a_further_model_is_changed_like_one_of_its_provider() {
+        let answers = answered_by("claude/big", None);
+        let in_its_table = |field: &str, like: Entry| Entry {
+            path: ["providers", "claude", "models", "big", field]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            provider: Some(Arc::from("claude/big")),
+            ..like
+        };
+
+        let varied = in_its_table("temperature", temperature("claude"));
+        assert_eq!(offered(&varied, &answers), Offer::Change);
+        let effort = in_its_table("reasoning_effort", listed("claude", "reasoning_effort"));
+        assert_eq!(offered(&effort, &answers), Offer::Pick(Picked::Effort));
+        // The table itself is no field.
+        let table = Entry {
+            path: ["providers", "claude", "models"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..temperature("claude")
+        };
+        assert_eq!(offered(&table, &answers), Offer::Nothing);
     }
 
     fn temperature(provider: &str) -> Entry {

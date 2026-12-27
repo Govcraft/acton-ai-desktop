@@ -20,8 +20,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acton_ai::config::{ActonAIConfig, ActonAIDefaults, CliFileConfig};
-use acton_ai::prelude::ProviderConfig;
+use acton_ai::config::{
+    ActonAIConfig, ActonAIDefaults, CliFileConfig, NamedProviderConfig, model_name,
+};
 use acton_ai::record::DEFAULT_RECORDS_LIMIT_MB;
 
 use crate::account::Choice;
@@ -393,26 +394,54 @@ pub fn counts_here<Part: AsRef<str>>(key: &[Part]) -> bool {
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
 const SIGNED_TYPE: &str = "chatgpt";
 
-/// The providers that send their requests with the ChatGPT sign-in: the
-/// ones the setup gives the type `chatgpt`, and one for each of these
-/// models of the person's plan. Sorted by name.
+/// The further models a setup gives its provider `entry`, each by the name
+/// the engine has for it as a provider and by its own.
+///
+/// A provider of a setup has a main model, and can have more of them in
+/// tables of their own under `models`. The engine makes each a provider.
+pub fn further_models<'a>(
+    entry: &'a str,
+    provider: &'a NamedProviderConfig,
+) -> impl Iterator<Item = (String, &'a str)> {
+    provider
+        .models
+        .keys()
+        .map(move |model| (model_name(entry, model), model.as_str()))
+}
+
+/// Whether the engine has a provider called `name` with this setup: one of
+/// the setup's own, or a further model of one.
+fn has_provider(config: &ActonAIConfig, name: &str) -> bool {
+    config.providers.contains_key(name)
+        || config
+            .providers
+            .iter()
+            .any(|(entry, provider)| further_models(entry, provider).any(|(own, _)| own == name))
+}
+
+/// The providers that send their requests with the ChatGPT sign-in, each
+/// with its model: the ones the setup gives the type `chatgpt` with their
+/// further models, and one for each of these models of the person's plan.
+/// Sorted by name.
 ///
 /// A model of the plan goes by the name [`plan_provider`] gives it. A
 /// provider of that name in the setup gives way to it for this run.
 #[must_use]
-pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String, ProviderConfig)> {
-    let of_plan: Vec<(String, ProviderConfig)> = plan
+pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String, String)> {
+    let of_plan: Vec<(String, String)> = plan
         .iter()
-        .map(|model| (plan_provider(model), ProviderConfig::chatgpt_plan(model)))
+        .map(|model| (plan_provider(model), model.clone()))
         .collect();
     let mut signed: Vec<_> = config
         .providers
         .iter()
-        .filter(|(name, provider)| {
-            provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE)
-                && !of_plan.iter().any(|(taken, _)| taken == *name)
+        .filter(|(_, provider)| provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE))
+        .flat_map(|(name, provider)| {
+            std::iter::once((name.clone(), provider.model.clone())).chain(
+                further_models(name, provider).map(|(further, model)| (further, model.to_owned())),
+            )
         })
-        .map(|(name, provider)| (name.clone(), provider.to_provider_config()))
+        .filter(|(name, _)| !of_plan.iter().any(|(taken, _)| taken == name))
         .collect();
     signed.extend(of_plan);
     signed.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -420,15 +449,15 @@ pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String,
 }
 
 /// The name of the provider that answers: the plan's model or the setup's
-/// provider the person picked, and otherwise the one the setup makes the
-/// default. A provider they picked that the setup no longer has is no
-/// pick. `None` when the setup leaves the default open, which the engine
+/// provider the person picked, which can be a further model of one, and
+/// otherwise the one the setup makes the default. A provider they picked
+/// that the setup no longer has is no pick. `None` when the setup leaves the default open, which the engine
 /// refuses.
 #[must_use]
 pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
     match choice {
         Choice::Plan { model } => return Some(plan_provider(model)),
-        Choice::Provider { name } if config.providers.contains_key(name) => {
+        Choice::Provider { name } if has_provider(config, name) => {
             return Some(name.clone());
         }
         Choice::Provider { .. } | Choice::Setup => {}
@@ -1107,10 +1136,10 @@ model = "gpt-from-the-file"
         }
     }
 
-    fn named(signed: &[(String, ProviderConfig)]) -> Vec<(&str, &str)> {
+    fn named(signed: &[(String, String)]) -> Vec<(&str, &str)> {
         signed
             .iter()
-            .map(|(name, provider)| (name.as_str(), provider.model.as_str()))
+            .map(|(name, model)| (name.as_str(), model.as_str()))
             .collect()
     }
 
@@ -1175,6 +1204,35 @@ model = "gpt-from-the-file"
         assert_eq!(
             answering(&config, &Choice::Setup).as_deref(),
             Some("chatgpt plan: gpt-picked")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_further_model_of_a_provider_is_one_the_setup_has() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = acton_ai::config::from_str(&format!(
+            "{TWO_PROVIDERS}\n[providers.plan.models.gpt-other]\n[providers.local.models.\"big/one\"]\n"
+        ))?;
+
+        assert_eq!(
+            named(&signed_providers(&config, &[])),
+            [
+                ("plan", "gpt-from-the-file"),
+                ("plan/gpt-other", "gpt-other")
+            ]
+        );
+        let pick = |name: &str| Choice::Provider {
+            name: name.to_owned(),
+        };
+        assert_eq!(
+            answering(&config, &pick("local/big/one")).as_deref(),
+            Some("local/big/one")
+        );
+        // A model that was taken out of the setup is no pick.
+        assert_eq!(
+            answering(&config, &pick("local/gone")).as_deref(),
+            Some("local")
         );
         Ok(())
     }

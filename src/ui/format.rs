@@ -880,7 +880,11 @@ pub fn answering(offer: &Offer, running: &Running, home: Option<&Path>) -> Strin
                 .map_or_else(String::new, |unread| {
                     format!(" · {} in this folder is not read", file_name(unread))
                 });
-            format!("{} · {}{file}{unread}", offer.model, offer.provider)
+            format!(
+                "{} · {}{file}{unread}",
+                offer.model,
+                offer.reached_through()
+            )
         }
     }
 }
@@ -933,8 +937,8 @@ pub fn offer_note(offer: &Offer) -> String {
     match (offer.origin, &offer.place) {
         (Origin::Script, _) => "built into the app, no network".to_owned(),
         (Origin::Plan, place) => whereabouts(place),
-        (Origin::Setup, Place::Here) => format!("{} · on this machine", offer.provider),
-        (Origin::Setup, place) => format!("{} · {}", offer.provider, whereabouts(place)),
+        (Origin::Setup, Place::Here) => format!("{} · on this machine", offer.reached_through()),
+        (Origin::Setup, place) => format!("{} · {}", offer.reached_through(), whereabouts(place)),
     }
 }
 
@@ -2066,6 +2070,7 @@ mod tests {
     fn offer(origin: Origin, provider: &str, model: &str, place: Place) -> Offer {
         Offer {
             provider: provider.to_owned(),
+            service: None,
             model: model.to_owned(),
             name: model.to_owned(),
             origin,
