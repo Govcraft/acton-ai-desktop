@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
+use acton_ai::instructions::InstructionsView;
 use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::ProposalId;
@@ -39,7 +40,7 @@ use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
 use crate::engine::Shutdown;
 use crate::instructions::{
-    Feed as FilesFeed, InstructionsView, Intent as FilesIntent, Intents as FilesIntents,
+    Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
 use crate::library::{
     ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
@@ -232,6 +233,8 @@ pub struct ChatWindow {
     /// The `AGENTS.md` files, as the instructions actor last published
     /// them.
     files: InstructionsView,
+    /// Why this chat uses no such file, where it does not.
+    files_off: Option<FilesOff>,
     /// Where the window says what the person answers about them.
     file_answers: FilesIntents,
     /// The project's memory, as this chat was given it.
@@ -391,6 +394,7 @@ impl ChatWindow {
         let facts = facts
             .map(|facts| cx.new(|cx| FactsPanel::new(facts, settings_focus.clone(), window, cx)));
         let files_now = steering.latest();
+        let files_off = steering.off();
         // The files follow the actor that reads them.
         let reading = cx.spawn(async move |this, cx| {
             while steering.changed().await {
@@ -554,6 +558,7 @@ impl ChatWindow {
             settings: settings_now,
             changes,
             files: files_now,
+            files_off,
             file_answers,
             memory,
             facts,
@@ -1804,7 +1809,7 @@ impl ChatWindow {
             )
             .children(
                 [
-                    guidance::in_use(&self.files),
+                    guidance::in_use(self.files.files.iter().map(|file| file.standing)),
                     remembered::in_use(&self.memory),
                 ]
                 .into_iter()
@@ -1897,6 +1902,7 @@ impl ChatWindow {
             answers: &self.answers,
             tools: &self.tools,
             files: &self.files,
+            files_off: self.files_off,
             memory: &self.memory,
             facts: self.facts.as_ref(),
             own_instructions: self.own_instructions.as_deref(),

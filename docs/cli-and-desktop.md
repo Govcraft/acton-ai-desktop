@@ -43,7 +43,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See all of a long output | Ctrl+O | Click the call, then **Show all** |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
-| Have the model remember something about the project | Ask "Remember that the next release is called Grey Wagtail", then say yes. Needs 0.44 or newer | The same request, then **Allow once**. The two share what is remembered: open a chat about the same project in the other one and ask for it |
+| Have the model remember something about the project | Ask "Remember that the next release is called Grey Wagtail", then say yes. Needs 0.44 or newer | The same request, then **Allow once**. The two share what is remembered: open a chat about the same project in the other one and ask for it. A command started with `--config FILE` is an exception: it keeps its facts beside that file, where the app does not look, unless `memory_path` under `[persistence]` names the shared file |
 | Correct or forget a fact | Ask for it, then answer the question, which shows what the fact says now | The same |
 | Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget**. Tags are shown and can't be set there |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |

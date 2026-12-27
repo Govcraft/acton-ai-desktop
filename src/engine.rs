@@ -14,6 +14,7 @@ use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
 use acton_ai::conversation::Conversation;
+use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::launch::LaunchEvent;
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::memory::{FactStoreConfig, MemoryTools};
@@ -33,7 +34,7 @@ use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row};
-use crate::instructions::{self, InstructionsView, Wanted};
+use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Shelf};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
@@ -124,8 +125,8 @@ async fn settings_tool(ai: &ActonAI, asker: &SupervisedChild) -> Option<StartedS
 struct Steering {
     /// The way to them for a turn. `None` for an engine that uses none.
     guided: Option<session::Guided>,
-    /// Where they are published.
-    files: watch::Sender<InstructionsView>,
+    /// Where a window reads them.
+    files: instructions::Feed,
     /// Where a window answers about them.
     answered: instructions::Intents,
 }
@@ -141,24 +142,26 @@ async fn steer(
     base: Arc<str>,
     memory: Option<Remembering>,
 ) -> anyhow::Result<Steering> {
-    let (answered, inlet) = instructions::actor::intents();
+    let (answered, inlet) = instructions::intents();
     let places = match wanted {
         Wanted::On(places) => places,
         Wanted::Off(why) => {
             return Ok(Steering {
                 guided: None,
-                files: watch::Sender::new(InstructionsView::off(why)),
+                files: instructions::Feed::none(why),
                 answered,
             });
         }
     };
-    let files = watch::Sender::new(InstructionsView::default());
-    let start = instructions::Start {
-        folder,
-        own: places.own,
-        agreements: Agreements::spawn(runtime, places.answers).await,
-        feed: files.clone(),
-    };
+    let (published, files) = watch::channel(InstructionsView::default());
+    let agreements = Agreements::spawn(runtime, places.answers).await;
+    let mut chat = InstructionFilesConfig::new(agreements).publishing_to(published);
+    if let Some(folder) = folder {
+        chat = chat.for_folder(folder);
+    }
+    if let Some(own) = places.own {
+        chat = chat.with_own_file(own);
+    }
     let config = ActorConfig::for_supervised_child(
         "instructions",
         (**workspace).clone(),
@@ -166,8 +169,8 @@ async fn steer(
     )
     .context("the instructions could not be named")?;
     let by = workspace
-        .supervise_with::<instructions::actor::Instructions, _>(runtime, config, move |actor| {
-            instructions::configure(actor, &start);
+        .supervise_with::<InstructionFiles, _>(runtime, config, move |files| {
+            InstructionFiles::configure(files, &chat);
         })
         .await
         .context("the instructions did not start")?;
@@ -175,11 +178,11 @@ async fn steer(
     drop(
         workspace
             .tracker()
-            .spawn(instructions::actor::carry(inlet, by.clone())),
+            .spawn(instructions::carry(inlet, by.clone())),
     );
     Ok(Steering {
         guided: Some(session::Guided { by, base, memory }),
-        files,
+        files: instructions::Feed::of(files),
         answered,
     })
 }
@@ -259,8 +262,8 @@ pub struct Engine {
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
     changes_asked: settings::Intents,
-    /// Where the instructions actor publishes the `AGENTS.md` files.
-    files: watch::Sender<InstructionsView>,
+    /// Where a window reads the `AGENTS.md` files.
+    files: instructions::Feed,
     /// Where the window says what the person answers about them.
     files_answered: instructions::Intents,
     /// For telling the intent carrier that the app is closing.
@@ -1159,7 +1162,7 @@ impl Engine {
     /// to read.
     #[must_use]
     pub fn instructions(&self) -> instructions::Feed {
-        instructions::Feed::of(&self.files)
+        self.files.clone()
     }
 
     /// Where a window says what the person answers about a file.

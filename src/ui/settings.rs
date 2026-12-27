@@ -16,6 +16,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use acton_ai::instructions::InstructionsView;
 use acton_ai::session::note::Dollars;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -31,7 +32,7 @@ use super::reveal::Reveal;
 use super::window::ChatWindow;
 use crate::caps::TokenCaps;
 use crate::chat::state::Answers;
-use crate::instructions::InstructionsView;
+use crate::instructions::Off as FilesOff;
 use crate::memory::MemoryView;
 use crate::models::Running;
 use crate::settings::{
@@ -62,6 +63,8 @@ pub(super) struct Shown<'a> {
     pub(super) tools: &'a Tools,
     /// The `AGENTS.md` files and where each stands.
     pub(super) files: &'a InstructionsView,
+    /// Why the chat uses no such file, where it does not.
+    pub(super) files_off: Option<FilesOff>,
     /// The project's memory, as the chat was given it.
     pub(super) memory: &'a MemoryView,
     /// Where the person goes through it, where there is any to go through.
@@ -1023,7 +1026,13 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                 .child(servers(shown.tools, palette))
                 .child(skills(shown.tools, shown.home, palette))
                 .children(guidance::own(shown.own_instructions, palette))
-                .child(guidance::list(shown.files, shown.home, palette, cx))
+                .child(guidance::list(
+                    shown.files,
+                    shown.files_off,
+                    shown.home,
+                    palette,
+                    cx,
+                ))
                 .child(
                     remembered::section(shown.memory, shown.tools, shown.home, palette)
                         .children(shown.facts.cloned()),
