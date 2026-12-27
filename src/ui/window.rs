@@ -1932,8 +1932,32 @@ impl ChatWindow {
             .and_then(|editing| editing.fields.still_to_type(input, cx));
         match to_type {
             Some(second) => second.update(cx, |input, cx| input.focus(window, cx)),
-            None => self.change_setting(Keep::ThisRun, cx),
+            None => self.change_setting(self.keeps_on_enter(), cx),
         }
+    }
+
+    /// How Enter keeps what is typed for the setting that is open: for now,
+    /// which writes nothing, and in the file only where there is no other
+    /// way.
+    fn keeps_on_enter(&self) -> Keep {
+        let open = self.editing.as_ref().and_then(|editing| {
+            let mut entries = self.settings.entries.iter();
+            entries.find(|entry| entry.key == editing.key)
+        });
+        if open.is_some_and(|entry| !entry.at_once) {
+            Keep::Saved
+        } else {
+            Keep::ThisRun
+        }
+    }
+
+    /// Asks the engine for the way back from the value of the setting under
+    /// `key`.
+    pub(super) fn take_setting_back(&mut self, key: &Arc<str>, cx: &mut Context<Self>) {
+        self.changes.send(SettingsIntent::Back {
+            key: Arc::clone(key),
+        });
+        cx.notify();
     }
 
     /// Asks the engine for the change that was typed. The field stays

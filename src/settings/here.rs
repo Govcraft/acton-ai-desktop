@@ -16,13 +16,19 @@
 //! The same care goes for a change. The engine marks a setting as one a
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
-//! it out ([`offer`]): a provider's temperature and its price, and a cap,
-//! a first one too, where the engine itself follows a change to it, and the rule
-//! about calls that can change something, which the session holds and
-//! the engine is told as its approval setting. The window has two such
-//! rules, to ask and to refuse, and offers no other ([`taken_here`]).
+//! it out ([`offer`]): a provider's temperature and its price, how much of
+//! a conversation a model is sent, how many rounds of tools a turn may take,
+//! and a cap, a first one too, where the engine itself follows a change to
+//! it, and the rule about calls that can change something, which the session
+//! holds and the engine is told as its approval setting. The window has two
+//! such rules, to ask and to refuse, and offers no other ([`taken_here`]).
+//!
+//! Some settings are read as an engine starts, which the app does for each
+//! chat that is opened. A change to one of those counts from the next one,
+//! so it is offered where it can be saved, and only to be saved: a change
+//! for now would count nowhere.
 
-use super::state::{Entry, Takes};
+use super::state::{Back, Entry, Takes, Value};
 use crate::chat::state::Answers;
 use crate::trust::{self, Changes, Tools};
 
@@ -100,6 +106,17 @@ pub fn taken_here(key: &str, takes: Takes) -> Takes {
                 .cloned()
                 .collect(),
         ),
+        // What is on or off is changed here only where the page offers it.
+        Takes::OneOf(choices)
+            if choices
+                .iter()
+                .any(|choice| matches!(choice.value, Value::Switch(_)))
+                && !key
+                    .split_once('.')
+                    .is_some_and(|(table, name)| is_a_switch(table, name)) =>
+        {
+            Takes::Other
+        }
         takes => takes,
     }
 }
@@ -152,8 +169,18 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             // The engine counts with the new price at once, for what was
             // used before as well.
             Some("pricing") if entry.at_once && entry.takes == Takes::Price => Offer::Change,
+            Some("context_window_tokens" | "max_tokens") => counted(entry),
             _ => Offer::Nothing,
         },
+        [table, name] if is_a_count(table, name) => counted(entry),
+        [table, name] if is_a_switch(table, name) => {
+            let choice = matches!(&entry.takes, Takes::OneOf(choices) if !choices.is_empty());
+            if choice && can_count(entry) {
+                Offer::Choose
+            } else {
+                Offer::Nothing
+            }
+        }
         // The engine applies a cap itself, for whichever model answers,
         // and a first one as well as a change to the one there is.
         // That goes for a cap on one provider and on the ChatGPT sign-in
@@ -165,6 +192,59 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
         }
         _ => Offer::Nothing,
     }
+}
+
+/// Whether a change to `entry` can count at all: something that runs takes
+/// it, or it can be saved for the next engine to read.
+const fn can_count(entry: &Entry) -> bool {
+    entry.at_once || entry.saves
+}
+
+/// A field for a setting that is a whole number.
+const fn counted(entry: &Entry) -> Offer {
+    if can_count(entry) && matches!(entry.takes, Takes::Whole { .. }) {
+        Offer::Change
+    } else {
+        Offer::Nothing
+    }
+}
+
+/// Whether the setting under this key is a whole number the page has a field
+/// for, beside those of a provider: how many rounds of tools a turn may take,
+/// and how much room the records and the copies of files may.
+fn is_a_count(table: &str, name: &str) -> bool {
+    matches!(
+        (table, name),
+        ("defaults", "max_tool_rounds") | ("cli", "record_chat_max_mb" | "keep_changes_max_mb")
+    )
+}
+
+/// Whether the setting under this key is on or off and the app goes by it.
+fn is_a_switch(table: &str, name: &str) -> bool {
+    matches!(
+        (table, name),
+        ("context", "auto_compact")
+            | ("defaults", "date_in_prompt")
+            | ("cli", "keep_changes" | "notify")
+            | ("web_search", "latest_release")
+    )
+}
+
+/// The way back the page offers from the value of `entry`, where it offers a
+/// change to it at all.
+///
+/// A cap or a price that the file has is not taken out of it here: without
+/// it more can be spent, and that is done in the file. The rule about
+/// changes has none, since each of its two is there to pick.
+#[must_use]
+pub fn back(entry: &Entry) -> Option<Back> {
+    if &*entry.key == APPROVAL {
+        return None;
+    }
+    let holds_spending = matches!(entry.takes, Takes::Tokens | Takes::Dollars | Takes::Price);
+    entry
+        .back()
+        .filter(|back| *back == Back::ToTheFile || !holds_spending)
 }
 
 /// Which field of a provider this key under `[providers]` is: the
@@ -249,7 +329,7 @@ mod tests {
     use crate::account::Effort;
     use crate::missing::Missing;
     use crate::number::Finite;
-    use crate::settings::state::Choice;
+    use crate::settings::state::{Came, Choice, Next};
     use crate::trust::{Confinement, NoFolder, Safeguards};
 
     fn entry(key: &str, shown: &str) -> Entry {
@@ -384,6 +464,7 @@ mod tests {
                     .iter()
                     .map(|word| Choice {
                         word: Arc::from(*word),
+                        value: Value::Word(Arc::from(*word)),
                         means: Arc::default(),
                     })
                     .collect(),
@@ -596,8 +677,8 @@ mod tests {
             ..temperature("local")
         };
         assert_eq!(offered(&unknown, &answers), Offer::Nothing);
-        // The engine says a running program can take these too, and the
-        // app does not carry them out yet.
+        // The engine says a running program can take these too, in a way
+        // the page has no field for.
         for name in ["model", "max_tokens", "context_window_tokens"] {
             let entry = Entry {
                 at_once: true,
@@ -611,6 +692,124 @@ mod tests {
             ..entry("cli.approval", "ask")
         };
         assert_eq!(offered(&approval, &answers), Offer::Nothing);
+    }
+
+    /// A setting under `path` that takes a whole number, or is on or off.
+    fn plain(path: &[&str], takes: Takes) -> Entry {
+        Entry {
+            path: path.iter().map(|part| (*part).to_owned()).collect(),
+            takes,
+            ..entry(&path.join("."), "")
+        }
+    }
+
+    fn whole() -> Takes {
+        Takes::Whole {
+            least: 0,
+            most: 1000,
+        }
+    }
+
+    fn switch() -> Takes {
+        let choice = |word: &str, on| Choice {
+            word: Arc::from(word),
+            value: Value::Switch(on),
+            means: Arc::default(),
+        };
+        Takes::OneOf(Arc::from([choice("on", true), choice("off", false)]))
+    }
+
+    #[test]
+    fn a_number_or_a_switch_is_changed_where_something_takes_the_change() {
+        let answers = answered_by("local", None);
+        let numbers = [
+            &["providers", "local", "context_window_tokens"][..],
+            &["providers", "local", "max_tokens"],
+            &[
+                "providers",
+                "local",
+                "models",
+                "big",
+                "context_window_tokens",
+            ],
+            &["defaults", "max_tool_rounds"],
+            &["cli", "record_chat_max_mb"],
+            &["cli", "keep_changes_max_mb"],
+        ];
+        let switches = [
+            &["context", "auto_compact"][..],
+            &["defaults", "date_in_prompt"],
+            &["cli", "keep_changes"],
+            &["cli", "notify"],
+            &["web_search", "latest_release"],
+        ];
+        let numbers = numbers.map(|path| (plain(path, whole()), Offer::Change));
+        let switches = switches.map(|path| (plain(path, switch()), Offer::Choose));
+        for (entry, wanted) in numbers.into_iter().chain(switches) {
+            // Nothing that runs takes it, and there is no file to save to.
+            assert_eq!(offered(&entry, &answers), Offer::Nothing, "{}", entry.key);
+            let at_once = Entry {
+                at_once: true,
+                ..entry.clone()
+            };
+            assert_eq!(offered(&at_once, &answers), wanted, "{}", entry.key);
+            let saves = Entry {
+                saves: true,
+                ..entry.clone()
+            };
+            assert_eq!(offered(&saves, &answers), wanted, "{}", entry.key);
+        }
+    }
+
+    #[test]
+    fn a_switch_the_app_does_not_go_by_or_that_guards_something_is_left_to_the_file() {
+        let answers = answered_by("local", None);
+        for path in [
+            &["sandbox", "enabled"][..],
+            &["cli", "agents_md"],
+            &["cli", "suggestions"],
+            &["budget", "allow_unpriced"],
+        ] {
+            let entry = Entry {
+                at_once: true,
+                saves: true,
+                ..plain(path, switch())
+            };
+            assert_eq!(offered(&entry, &answers), Offer::Nothing, "{path:?}");
+            // Nor is a change to it taken, should one be asked for.
+            assert_eq!(taken_here(&entry.key, switch()), Takes::Other, "{path:?}");
+        }
+        assert_eq!(taken_here("cli.notify", switch()), switch());
+    }
+
+    #[test]
+    fn a_change_for_now_goes_back_and_a_cap_of_the_file_is_not_taken_out_of_it() {
+        let for_now = |entry: Entry| Entry {
+            came: Came::ThisRun,
+            next: Some(Next {
+                shown: Arc::default(),
+                source: Arc::default(),
+                came: Came::File,
+                value: Some(Value::Whole(5)),
+            }),
+            ..entry
+        };
+        let of_the_file = |entry: Entry| Entry {
+            came: Came::File,
+            resets: true,
+            saves: true,
+            ..entry
+        };
+        let rounds = || plain(&["defaults", "max_tool_rounds"], whole());
+        let tokens = || plain(&["budget", "chatgpt_tokens"], Takes::Tokens);
+        assert_eq!(back(&for_now(rounds())), Some(Back::ToTheFile));
+        assert_eq!(back(&for_now(tokens())), Some(Back::ToTheFile));
+        assert_eq!(back(&of_the_file(rounds())), Some(Back::ToTheDefault));
+        assert_eq!(back(&of_the_file(tokens())), None);
+        // A default has nothing to go back to.
+        assert_eq!(back(&rounds()), None);
+        // Each of the two rules is there to pick.
+        assert_eq!(back(&of_the_file(the_rule(&["ask", "deny"]))), None);
     }
 
     #[test]

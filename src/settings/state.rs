@@ -14,7 +14,7 @@
 //! The actor feeds all of it in as [`Event`]s and carries out each
 //! [`Effect`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ use acton_ai::types::SettingsTicket;
 use super::held::{ForEyes, Held};
 use crate::account::Effort;
 use crate::number::Finite;
-use crate::setup::Candidate;
+use crate::setup::{self, Candidate};
 
 /// How many changes the record keeps. An engine that runs for days does
 /// not fill memory with them, and the window shows the newest.
@@ -51,8 +51,21 @@ pub struct Entry {
     pub shown: Arc<str>,
     /// Where the value came from, in the engine's words.
     pub source: Arc<str>,
+    /// The same, as far as the page goes by it.
+    pub came: Came,
+    /// The value in force, as a change would give it. `None` where the page
+    /// has no such change.
+    pub stands: Option<Value>,
     /// What the next start will have, when that is not what is in force.
     pub next: Option<Next>,
+    /// Whether it was changed for this run to what the file has anyway.
+    pub like_the_file: bool,
+    /// Whether its key can be taken out of the file, which puts the
+    /// engine's default back.
+    pub resets: bool,
+    /// Whether a change to it can be written to the app's own file: whether
+    /// the engine was started from that.
+    pub saves: bool,
     /// The provider it belongs to, for a setting kept under a provider.
     pub provider: Option<Arc<str>>,
     /// The key in parts, one for each table of the setup file, as the
@@ -65,6 +78,30 @@ pub struct Entry {
     /// to it. That is the engine's word on the setting, and not yet a
     /// promise: whoever owns the value has to carry the change out.
     pub at_once: bool,
+}
+
+/// Where a value came from, as far as the page goes by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Came {
+    /// The setup file.
+    File,
+    /// A change for this run, which is in no file.
+    ThisRun,
+    /// Nothing sets it, so a default applies.
+    Default,
+    /// Anywhere else.
+    #[default]
+    Elsewhere,
+}
+
+/// The way from a setting's value back to the one it would have without a
+/// change made here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// To what the setup file has, after a change for this run.
+    ToTheFile,
+    /// To the engine's default: the key is taken out of the app's own file.
+    ToTheDefault,
 }
 
 /// What the engine calls how much a model reasons, in the table of the
@@ -90,6 +127,13 @@ pub enum Takes {
         /// The most it may be.
         most: Finite,
     },
+    /// A whole number in this range, which is the engine's own.
+    Whole {
+        /// The least it may be.
+        least: u64,
+        /// The most it may be.
+        most: u64,
+    },
     /// A whole number of tokens, above zero.
     Tokens,
     /// An amount in dollars, above zero.
@@ -104,8 +148,10 @@ pub enum Takes {
 /// One of the values a setting takes, where it takes one of a few.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
-    /// The value, as a change gives it: `ask`.
+    /// What it is called: `ask`, or `on`.
     pub word: Arc<str>,
+    /// The value a change to it gives the setting.
+    pub value: Value,
     /// What it means, in the engine's words. Empty where the word says
     /// it.
     pub means: Arc<str>,
@@ -131,8 +177,32 @@ pub enum Value {
     Whole(u64),
     /// One of the words the setting takes.
     Word(Arc<str>),
+    /// On or off.
+    Switch(bool),
     /// What a million tokens cost.
     Price(Price),
+    /// None: the key is taken out, and the default applies.
+    Unset,
+}
+
+impl Value {
+    /// The value a setup file writes as `text`: a word in quotes, a switch
+    /// or a number. `None` for anything else.
+    #[must_use]
+    pub fn in_a_file(text: &str) -> Option<Self> {
+        let word = text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .filter(|word| !word.contains(['"', '\\']));
+        match (word, text) {
+            (Some(word), _) => Some(Self::Word(Arc::from(word))),
+            (None, "true") => Some(Self::Switch(true)),
+            (None, "false") => Some(Self::Switch(false)),
+            (None, text) => whole_number(text)
+                .map(Self::Whole)
+                .or_else(|| Finite::written(text).map(Self::Number)),
+        }
+    }
 }
 
 /// What a provider's tokens cost, in dollars for a million of them.
@@ -265,15 +335,26 @@ pub const GIVEN_BACK: &str = "Nothing was changed. The change was waiting for yo
 pub const NOT_KNOWN: &str = "The engine did not answer, so it is not known whether the change \
     was made. Look at the value above.";
 
+/// What the page says to a change for now of a setting that is read when an
+/// engine starts: nothing that runs would take it.
+pub const READ_AT_A_START: &str = "This is read when a chat is opened, so a change to it has to \
+    be saved to count.";
+
 /// What the page says to an answer this build does not know.
 pub const NOT_UNDERSTOOD: &str =
     "The engine answered in a way this version does not know. Look at the value above.";
 
-/// A count of tokens as a person writes one: digits, which may be set
-/// apart by commas, underscores or spaces. `None` for anything else, for
-/// nothing and for more than a setup file can hold.
+/// A count of tokens as a person writes one: a whole number above zero.
 #[must_use]
 pub fn whole_tokens(written: &str) -> Option<u64> {
+    whole_number(written).filter(|tokens| *tokens > 0)
+}
+
+/// A whole number as a person writes one: digits, which may be set apart by
+/// commas, underscores or spaces. `None` for anything else, for nothing and
+/// for more than a setup file can hold.
+#[must_use]
+pub fn whole_number(written: &str) -> Option<u64> {
     let digits: String = written
         .chars()
         .filter(|sign| !matches!(sign, ',' | '_') && !sign.is_whitespace())
@@ -281,8 +362,8 @@ pub fn whole_tokens(written: &str) -> Option<u64> {
     if digits.is_empty() || !digits.chars().all(|sign| sign.is_ascii_digit()) {
         return None;
     }
-    let tokens = digits.parse::<u64>().ok()?;
-    (tokens > 0 && i64::try_from(tokens).is_ok()).then_some(tokens)
+    let number = digits.parse::<u64>().ok()?;
+    i64::try_from(number).is_ok().then_some(number)
 }
 
 /// The least of a dollar the engine counts.
@@ -338,6 +419,43 @@ pub struct Next {
     pub shown: Arc<str>,
     /// Where it will come from, in the engine's words.
     pub source: Arc<str>,
+    /// The same, as far as the page goes by it.
+    pub came: Came,
+    /// The value, as a change would give it. `None` where the page has no
+    /// such change.
+    pub value: Option<Value>,
+}
+
+impl Next {
+    /// What the next start has for a setting nobody changed for this run:
+    /// what is in force.
+    fn as_it_stands(entry: &Entry) -> Self {
+        Self {
+            shown: Arc::clone(&entry.shown),
+            source: Arc::clone(&entry.source),
+            came: entry.came,
+            value: entry.stands.clone(),
+        }
+    }
+}
+
+impl Entry {
+    /// The way back from the value in force, where there is one.
+    ///
+    /// The engine's own rule holds for it as for any change: where going
+    /// back loosens something, the engine asks for its word first.
+    #[must_use]
+    pub fn back(&self) -> Option<Back> {
+        match self.came {
+            Came::ThisRun => self
+                .next
+                .as_ref()
+                .is_some_and(|next| next.value.is_some())
+                .then_some(Back::ToTheFile),
+            Came::File => (self.resets && self.saves).then_some(Back::ToTheDefault),
+            Came::Default | Came::Elsewhere => None,
+        }
+    }
 }
 
 /// The settings under one heading, in the engine's order.
@@ -550,6 +668,11 @@ pub enum Event {
         /// How long to keep it.
         keep: Keep,
     },
+    /// The person asked for a setting to go back: [`Entry::back`].
+    Back {
+        /// The setting.
+        key: Arc<str>,
+    },
     /// The person typed this for the word of the change that is held.
     Typed(ForEyes<Arc<str>>),
     /// The person left the change as it is, or the page it was on is
@@ -630,6 +753,9 @@ pub struct SettingsState {
     saves_to: Option<PathBuf>,
     /// In the keeper's order.
     entries: Vec<Entry>,
+    /// What each setting had before it was changed for this run, by its
+    /// key, which is what the next start has.
+    before: BTreeMap<Arc<str>, Next>,
     record: VecDeque<Change>,
     file_news: Option<FileNews>,
     asked: Option<Asked>,
@@ -664,6 +790,7 @@ impl SettingsState {
     pub fn after(mut self, published: &SettingsView) -> Self {
         self.record = published.record.iter().cloned().collect();
         self.file_news.clone_from(&published.file_news);
+        self.before = before(&published.entries).collect();
         // The answer to a change that was waiting went to the incarnation
         // that asked, which is gone.
         //
@@ -696,6 +823,7 @@ impl SettingsState {
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Wanted { key, written, keep } => self.wanted(key, &written, keep),
+            Event::Back { key } => self.goes_back(key),
             Event::Typed(typed) => self.typed(typed),
             Event::LeftAlone => self.left_alone(),
             Event::Answered { ask, outcome } => self.answered(ask, outcome),
@@ -712,7 +840,7 @@ impl SettingsState {
                 self.listing = Listing::Listed;
                 self.revision = revision;
                 self.saves_to = file;
-                self.entries = entries;
+                self.list(entries);
                 Vec::new()
             }
             Event::Changed {
@@ -729,6 +857,35 @@ impl SettingsState {
                 vec![Effect::Read]
             }
         }
+    }
+
+    /// Takes in the keeper's list, and says of each setting what the keeper
+    /// does not: whether a change can be saved, and what the file has for one
+    /// that was changed for this run.
+    ///
+    /// The keeper says what the file has where it was told of the file. The
+    /// `acton-ai` command's it is not told of, and there it is what the
+    /// setting had before the change.
+    fn list(&mut self, entries: Vec<Entry>) {
+        let saves = self.saves_to.is_some();
+        self.before.extend(before(&entries));
+        self.entries = entries
+            .into_iter()
+            .map(|entry| {
+                let changed = entry.came == Came::ThisRun && setup::handed_on(&entry.path);
+                let had = self.before.get(&entry.key).filter(|_| changed && !saves);
+                let next = had
+                    .filter(|had| had.shown != entry.shown)
+                    .cloned()
+                    .or_else(|| entry.next.clone());
+                Entry {
+                    like_the_file: changed && next.is_none() && (saves || had.is_some()),
+                    saves,
+                    next,
+                    ..entry
+                }
+            })
+            .collect();
     }
 
     /// What the setting under `key` holds, as a setup file writes it.
@@ -749,6 +906,35 @@ impl SettingsState {
     /// there is no file to save to. Everything else is the keeper's to
     /// judge.
     fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
+        let judged = self.judge(&key, written, keep);
+        self.ask(key, keep, judged)
+    }
+
+    /// The person asked for `key` to go back.
+    fn goes_back(&mut self, key: Arc<str>) -> Vec<Effect> {
+        let found = self.entries.iter().find(|entry| entry.key == key);
+        let way = found.and_then(|entry| {
+            let (value, keep) = match entry.back()? {
+                Back::ToTheFile => (entry.next.as_ref()?.value.clone()?, Keep::ThisRun),
+                Back::ToTheDefault => (Value::Unset, Keep::Saved),
+            };
+            Some((Arc::clone(&entry.path), value, keep))
+        });
+        // The page offers the way back only where there is one. It may be
+        // gone by the time the person's click is here.
+        let Some((path, value, keep)) = way else {
+            return Vec::new();
+        };
+        self.ask(key, keep, Ok((path, value)))
+    }
+
+    /// Asks the keeper for the change that was `judged`, or says why not.
+    fn ask(
+        &mut self,
+        key: Arc<str>,
+        keep: Keep,
+        judged: Result<(Arc<[String]>, Value), String>,
+    ) -> Vec<Effect> {
         // One at a time, so the line under the setting is about one
         // change.
         if self.waits() {
@@ -761,7 +947,6 @@ impl SettingsState {
             .map(Effect::Withdraw)
             .into_iter()
             .collect::<Vec<_>>();
-        let judged = self.judge(&key, written, keep);
         let standing = match judged {
             Ok((path, value)) => {
                 effects.push(Effect::Change {
@@ -891,17 +1076,15 @@ impl SettingsState {
         if keep == Keep::Saved && self.saves_to.is_none() {
             return Err("There is no file of the app's own to save to.".to_owned());
         }
+        if keep == Keep::ThisRun && !entry.at_once && entry.takes != Takes::Other {
+            return Err(READ_AT_A_START.to_owned());
+        }
         match &entry.takes {
             Takes::Other => Err("This setting is not changed here.".to_owned()),
             Takes::OneOf(choices) => choices
                 .iter()
                 .find(|choice| &*choice.word == written.trim())
-                .map(|choice| {
-                    (
-                        Arc::clone(&entry.path),
-                        Value::Word(Arc::clone(&choice.word)),
-                    )
-                })
+                .map(|choice| (Arc::clone(&entry.path), choice.value.clone()))
                 .ok_or_else(|| {
                     let words: Vec<&str> = choices.iter().map(|choice| &*choice.word).collect();
                     format!(
@@ -910,6 +1093,21 @@ impl SettingsState {
                         words.join(" or ")
                     )
                 }),
+            Takes::Whole { least, most } => {
+                let number = whole_number(written).ok_or_else(|| {
+                    format!(
+                        "\"{}\" is not a whole number. It takes one from {least} to {most}.",
+                        written.trim()
+                    )
+                })?;
+                if (*least..=*most).contains(&number) {
+                    Ok((Arc::clone(&entry.path), Value::Whole(number)))
+                } else {
+                    Err(format!(
+                        "{number} is outside what it takes: a whole number from {least} to {most}."
+                    ))
+                }
+            }
             Takes::Tokens => whole_tokens(written)
                 .map(|tokens| (Arc::clone(&entry.path), Value::Whole(tokens)))
                 .ok_or_else(|| {
@@ -1016,6 +1214,19 @@ impl SettingsState {
             asked: self.asked.clone(),
         }
     }
+}
+
+/// What the next start has for each of `entries`, as far as they say it: what
+/// is in force, where nobody changed it for this run.
+fn before(entries: &[Entry]) -> impl Iterator<Item = (Arc<str>, Next)> + '_ {
+    entries.iter().filter_map(|entry| {
+        let had = match (&entry.next, entry.came) {
+            (_, Came::ThisRun) if entry.like_the_file => Next::as_it_stands(entry),
+            (next, Came::ThisRun) => next.clone()?,
+            _ => Next::as_it_stands(entry),
+        };
+        Some((Arc::clone(&entry.key), had))
+    })
 }
 
 #[cfg(test)]
@@ -1812,12 +2023,230 @@ mod tests {
         );
     }
 
+    const ROUNDS: &str = "defaults.max_tool_rounds";
+
+    /// How many rounds of tools a turn may take, with this value from there.
+    fn rounds(value: u64, came: Came) -> Entry {
+        Entry {
+            path: ["defaults", "max_tool_rounds"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            shown: Arc::from(format!("{value} a turn")),
+            came,
+            stands: Some(match came {
+                Came::Default => Value::Unset,
+                _ => Value::Whole(value),
+            }),
+            resets: true,
+            takes: Takes::Whole {
+                least: 1,
+                most: 100,
+            },
+            at_once: true,
+            ..entry(ROUNDS, &value.to_string())
+        }
+    }
+
+    /// The keeper's list of one setting, as it has it with `file` for the
+    /// app's own.
+    fn one(revision: u64, file: Option<&str>, entry: Entry) -> Event {
+        Event::Listed {
+            revision,
+            file: file.map(PathBuf::from),
+            entries: vec![entry],
+        }
+    }
+
+    fn back(key: &str) -> Event {
+        Event::Back {
+            key: Arc::from(key),
+        }
+    }
+
+    /// The value and how it is kept, of the change `effects` ask for.
+    fn asks_for(effects: &[Effect]) -> Option<(Value, Keep)> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Change { value, keep, .. } => Some((value.clone(), *keep)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_whole_number_is_held_to_the_range_the_engine_gives() {
+        for (written, wanted) in [("40", Some(40)), (" 1_00 ", Some(100)), ("1", Some(1))] {
+            let mut state = SettingsState::default();
+            state.apply(one(0, None, rounds(20, Came::Default)));
+            let effects = state.apply(wanted_change(ROUNDS, written));
+            assert_eq!(
+                asks_for(&effects),
+                wanted.map(|number| (Value::Whole(number), Keep::ThisRun)),
+                "{written}"
+            );
+        }
+        for written in ["0", "101", "", "2.5", "many"] {
+            let mut state = SettingsState::default();
+            state.apply(one(0, None, rounds(20, Came::Default)));
+            assert!(state.apply(wanted_change(ROUNDS, written)).is_empty());
+            let Some(Standing::Refused(why)) = standing(&state) else {
+                panic!("{written} was taken");
+            };
+            assert!(why.contains("from 1 to 100"), "{why}");
+        }
+    }
+
+    fn wanted_change(key: &str, written: &str) -> Event {
+        wanted(key, written, Keep::ThisRun)
+    }
+
+    #[test]
+    fn what_is_read_as_a_chat_opens_is_changed_only_to_be_saved() {
+        let date = Entry {
+            path: ["defaults", "date_in_prompt"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            takes: Takes::OneOf(Arc::from([
+                Choice {
+                    word: Arc::from("on"),
+                    value: Value::Switch(true),
+                    means: Arc::default(),
+                },
+                Choice {
+                    word: Arc::from("off"),
+                    value: Value::Switch(false),
+                    means: Arc::default(),
+                },
+            ])),
+            ..entry("defaults.date_in_prompt", "true")
+        };
+        let mut state = SettingsState::default();
+        state.apply(one(0, Some("/home/dana/own.toml"), date));
+
+        assert!(
+            state
+                .apply(wanted_change("defaults.date_in_prompt", "off"))
+                .is_empty()
+        );
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(READ_AT_A_START)))
+        );
+
+        let effects = state.apply(wanted("defaults.date_in_prompt", "off", Keep::Saved));
+        assert_eq!(
+            asks_for(&effects),
+            Some((Value::Switch(false), Keep::Saved))
+        );
+    }
+
+    #[test]
+    fn a_change_for_now_goes_back_to_what_the_file_has() {
+        // The keeper knows the app's own file, and says what it has.
+        let next = Next {
+            shown: Arc::from("20 a turn"),
+            source: Arc::from("config file"),
+            came: Came::File,
+            value: Some(Value::Whole(20)),
+        };
+        let mut state = SettingsState::default();
+        state.apply(one(
+            0,
+            Some("/home/dana/own.toml"),
+            Entry {
+                next: Some(next),
+                ..rounds(40, Came::ThisRun)
+            },
+        ));
+        assert_eq!(state.view().entries[0].back(), Some(Back::ToTheFile));
+        assert_eq!(
+            asks_for(&state.apply(back(ROUNDS))),
+            Some((Value::Whole(20), Keep::ThisRun))
+        );
+
+        // It has the same now, and there is nothing left to go back to.
+        state.apply(one(
+            1,
+            Some("/home/dana/own.toml"),
+            rounds(20, Came::ThisRun),
+        ));
+        let entry = &state.view().entries[0];
+        assert!(entry.like_the_file);
+        assert_eq!(entry.back(), None);
+    }
+
+    #[test]
+    fn a_change_for_now_goes_back_where_the_keeper_was_told_of_no_file() {
+        for (came, wanted) in [
+            (Came::File, Value::Whole(20)),
+            (Came::Default, Value::Unset),
+        ] {
+            let mut state = SettingsState::default();
+            state.apply(one(0, None, rounds(20, came)));
+            state.apply(one(1, None, rounds(40, Came::ThisRun)));
+            state.apply(one(2, None, rounds(60, Came::ThisRun)));
+
+            // Two changes on, it is still what the file has.
+            let entry = &state.view().entries[0];
+            assert_eq!(
+                entry.next.as_ref().map(|next| &*next.shown),
+                Some("20 a turn")
+            );
+            assert_eq!(entry.back(), Some(Back::ToTheFile));
+
+            // An actor that is started again knows it from what was shown.
+            let mut again = SettingsState::default().after(&state.view());
+            again.apply(one(3, None, rounds(60, Came::ThisRun)));
+            for state in [&mut state, &mut again] {
+                assert_eq!(
+                    asks_for(&state.apply(back(ROUNDS))),
+                    Some((wanted.clone(), Keep::ThisRun))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_of_the_apps_own_file_goes_back_to_the_default_by_being_taken_out() {
+        let mut state = SettingsState::default();
+        state.apply(one(0, Some("/home/dana/own.toml"), rounds(5, Came::File)));
+        assert_eq!(state.view().entries[0].back(), Some(Back::ToTheDefault));
+        assert_eq!(
+            asks_for(&state.apply(back(ROUNDS))),
+            Some((Value::Unset, Keep::Saved))
+        );
+
+        // Nothing is taken out of a file that is not the app's own.
+        let mut state = SettingsState::default();
+        state.apply(one(0, None, rounds(5, Came::File)));
+        assert_eq!(state.view().entries[0].back(), None);
+        assert!(state.apply(back(ROUNDS)).is_empty());
+        assert_eq!(standing(&state), None);
+    }
+
+    #[test]
+    fn a_value_is_read_the_way_a_setup_file_writes_it() {
+        for (text, wanted) in [
+            ("true", Some(Value::Switch(true))),
+            ("false", Some(Value::Switch(false))),
+            ("0", Some(Value::Whole(0))),
+            ("40", Some(Value::Whole(40))),
+            ("0.5", Finite::written("0.5").map(Value::Number)),
+            ("\"ask\"", Some(Value::Word(Arc::from("ask")))),
+            ("{ a = 1 }", None),
+            ("\"a\\\"b\"", None),
+        ] {
+            assert_eq!(Value::in_a_file(text), wanted, "{text}");
+        }
+    }
+
     const APPROVAL: &str = "cli.approval";
 
     /// A list with the rule about changes, as the window takes it.
     fn with_the_rule() -> SettingsState {
         let choice = |word: &str| Choice {
             word: Arc::from(word),
+            value: Value::Word(Arc::from(word)),
             means: Arc::default(),
         };
         let mut state = SettingsState::default();

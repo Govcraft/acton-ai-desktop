@@ -21,13 +21,14 @@
 //! it: the person left it, the page closed, the answer came after its
 //! time, or the actor was started again.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::config::{
     Caller, ChangeSettings, ConfigChanged, ConfigFileInvalid, ConfigReloaded, ConfirmChange,
-    KeepSetting, ListSettings, SettingChange, SettingEntry, SettingKind, SettingWhen,
-    SettingsList as Listed, SettingsOutcome, WithdrawChange,
+    KeepSetting, ListSettings, SettingChange, SettingEntry, SettingKind, SettingSource,
+    SettingWhen, SettingsList as Listed, SettingsOutcome, WithdrawChange,
 };
 use acton_ai::types::SettingsTicket;
 use acton_reactive::prelude::runtime::mpsc;
@@ -37,8 +38,8 @@ use acton_reactive::prelude::*;
 use super::held::{ForEyes, Held};
 use super::here;
 use super::state::{
-    By, Choice, Effect, Entry, Event, FileNews, Found, Keep, Kept, Next, NotTaken, Outcome, Price,
-    SettingsState, SettingsView, Takes, Value,
+    By, Came, Choice, Effect, Entry, Event, FileNews, Found, Keep, Kept, Next, NotTaken, Outcome,
+    Price, SettingsState, SettingsView, Takes, Value,
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
@@ -54,6 +55,12 @@ pub enum Intent {
         written: Arc<str>,
         /// How long to keep it.
         keep: Keep,
+    },
+    /// Go back from a setting's value to what the file has, or to the
+    /// engine's default ([`Entry::back`]).
+    Back {
+        /// The setting, by the key the page shows it under.
+        key: Arc<str>,
     },
     /// Go ahead with the change the keeper holds, with what the person
     /// typed for its word. Only what a person typed is ever sent here.
@@ -176,6 +183,10 @@ pub struct Start {
     pub source: Option<Candidate>,
     /// Whether that file lists the tools that may run.
     pub lists_tools: bool,
+    /// The keys whose values the app read from a file the keeper is not told
+    /// of, the `acton-ai` command's. The keeper can only say of those that
+    /// the program set them.
+    pub from_the_file: Arc<BTreeSet<String>>,
     /// Where the window reads the settings from.
     pub feed: watch::Sender<SettingsView>,
 }
@@ -214,6 +225,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
     settings.model.keeper = Some(start.keeper.clone());
     settings.model.answer_within = start.answer_within;
     let lists_tools = start.lists_tools;
+    let from_the_file = Arc::clone(&start.from_the_file);
 
     settings
         .mutate_on::<Listed>(move |actor, ctx| {
@@ -221,13 +233,14 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             let event = Event::Listed {
                 revision: listed.revision,
                 file: listed.file.clone(),
-                entries: entries(listed, lists_tools),
+                entries: entries(listed, lists_tools, &from_the_file),
             };
             Reply::pending(deliver(advance(actor, event)))
         })
         .mutate_on::<Intent>(|actor, ctx| {
             let event = match ctx.message().clone() {
                 Intent::Change { key, written, keep } => Event::Wanted { key, written, keep },
+                Intent::Back { key } => Event::Back { key },
                 Intent::Confirm { typed } => Event::Typed(typed),
                 Intent::Leave => Event::LeftAlone,
             };
@@ -321,6 +334,8 @@ pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
         // A count the page took is one a setup file can hold.
         Value::Whole(whole) => SettingChange::set(key, i64::try_from(whole).unwrap_or(i64::MAX)),
         Value::Word(word) => SettingChange::set(key, word.to_string()),
+        Value::Switch(on) => SettingChange::set(key, on),
+        Value::Unset => SettingChange::unset(key),
         // Prices for cached input that stand beside the two stay.
         Value::Price(price) => SettingChange::set(
             key,
@@ -516,6 +531,13 @@ fn entry(setting: &SettingEntry) -> Entry {
         value: written(setting),
         shown: Arc::from(setting.shown.as_str()),
         source: Arc::from(setting.source.shown()),
+        came: came(&setting.source),
+        stands: would_give(
+            &setting.kind,
+            &setting.source,
+            setting.value.as_ref().map(ToString::to_string).as_deref(),
+            |name| Some(setting.value.as_ref()?.get(name)?.to_string()),
+        ),
         next: setting
             .next
             .as_ref()
@@ -523,7 +545,18 @@ fn entry(setting: &SettingEntry) -> Entry {
             .map(|next| Next {
                 shown: Arc::from(next.shown.as_str()),
                 source: Arc::from(next.source.shown()),
+                came: came(&next.source),
+                value: would_give(
+                    &setting.kind,
+                    &next.source,
+                    next.value.as_ref().map(ToString::to_string).as_deref(),
+                    |name| Some(next.value.as_ref()?.get(name)?.to_string()),
+                ),
             }),
+        resets: setting.resets,
+        // Whether there is a file to write to is said beside the list.
+        like_the_file: false,
+        saves: false,
         provider: setting
             .provider
             .as_ref()
@@ -543,12 +576,16 @@ fn entry(setting: &SettingEntry) -> Entry {
 /// knows nothing, so what it concludes about a next start would not be
 /// true here. `lists_tools` says whether the setup lists the tools that
 /// may run, which the next start goes by where it does not refuse.
-fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
+/// `from_the_file` has the keys of [`Start::from_the_file`].
+fn entries(listed: &Listed, lists_tools: bool, from_the_file: &BTreeSet<String>) -> Vec<Entry> {
     listed
         .entries
         .iter()
         .map(|setting| {
-            let listed_as = entry(setting);
+            let mut listed_as = entry(setting);
+            if setting.source == SettingSource::Host && from_the_file.contains(&*listed_as.key) {
+                listed_as.came = Came::File;
+            }
             if &*listed_as.key != here::APPROVAL {
                 return listed_as;
             }
@@ -565,6 +602,10 @@ fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
                     Some(Next {
                         shown: Arc::from(rule.label()),
                         source: Arc::from(next.source.shown()),
+                        came: came(&next.source),
+                        // One of the two rules is picked for this one, and
+                        // it goes back no other way.
+                        value: None,
                     })
                 });
             Entry { next, ..listed_as }
@@ -579,12 +620,44 @@ fn written(setting: &SettingEntry) -> Option<Arc<str>> {
     if setting.kind != SettingKind::Price {
         return Some(Arc::from(value.to_string()));
     }
-    let amount = |name| Finite::written(&value.get(name)?.to_string());
-    let price = Price {
+    let price = price_of(|name| Some(value.get(name)?.to_string()))?;
+    Some(Arc::from(price.to_string()))
+}
+
+/// The price a setup file has in a table whose fields `field` reads.
+fn price_of(field: impl Fn(&str) -> Option<String>) -> Option<Price> {
+    let amount = |name| Finite::written(&field(name)?);
+    Some(Price {
         input: amount("input_per_mtok")?,
         output: amount("output_per_mtok")?,
-    };
-    Some(Arc::from(price.to_string()))
+    })
+}
+
+/// Where the engine says a value came from, as far as the page goes by it.
+fn came(source: &SettingSource) -> Came {
+    match source {
+        SettingSource::File => Came::File,
+        SettingSource::ThisRun => Came::ThisRun,
+        SettingSource::Default | SettingSource::Because(_) => Came::Default,
+        _ => Came::Elsewhere,
+    }
+}
+
+/// What a change would have to give a setting of this `kind` for it to have
+/// the value that came from `source`, which a setup file writes as `text`,
+/// or in a table with a `field` for each amount of a price. `None` where the
+/// page has no such change.
+fn would_give(
+    kind: &SettingKind,
+    source: &SettingSource,
+    text: Option<&str>,
+    field: impl Fn(&str) -> Option<String>,
+) -> Option<Value> {
+    match (came(source), kind) {
+        (Came::Default, _) => Some(Value::Unset),
+        (_, SettingKind::Price) => price_of(field).map(Value::Price),
+        _ => Value::in_a_file(text?),
+    }
 }
 
 /// What a change to a setting of this kind takes, as far as the page has
@@ -599,19 +672,32 @@ pub fn takes(kind: &SettingKind) -> Takes {
                 _ => Takes::Other,
             }
         }
+        SettingKind::Whole { least, most } => Takes::Whole {
+            least: *least,
+            most: *most,
+        },
         SettingKind::Tokens => Takes::Tokens,
         SettingKind::Dollars => Takes::Dollars,
         SettingKind::Price => Takes::Price,
         SettingKind::Choice(choices) => choices
             .iter()
             .map(|choice| {
+                let (word, value) = match choice.value.as_bool() {
+                    // The engine's list calls the two on and off.
+                    Some(on) => (choice.label.as_str(), Value::Switch(on)),
+                    None => {
+                        let word = choice.value.as_str()?;
+                        (word, Value::Word(Arc::from(word)))
+                    }
+                };
                 Some(Choice {
-                    word: Arc::from(choice.value.as_str()?),
+                    word: Arc::from(word),
+                    value,
                     means: Arc::from(choice.note.as_str()),
                 })
             })
             .collect::<Option<Arc<[Choice]>>>()
-            // A choice that is not between words has no control here.
+            // A choice between anything else has no control here.
             .map_or(Takes::Other, Takes::OneOf),
         _ => Takes::Other,
     }
@@ -754,7 +840,7 @@ mod tests {
         assert_eq!(takes(&SettingKind::Price), Takes::Price);
         assert_eq!(
             takes(&SettingKind::Whole { least: 1, most: 9 }),
-            Takes::Other
+            Takes::Whole { least: 1, most: 9 }
         );
     }
 

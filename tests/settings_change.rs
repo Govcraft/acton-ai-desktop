@@ -25,8 +25,8 @@ use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::settings::actor::Settings;
 use acton_ai_desktop::settings::{
-    self, By, Entry, Feed, ForEyes, Found, GIVEN_BACK, Held, Intent, Intents, Keep, Kept, Listing,
-    Offer, SettingsView, Standing, offer,
+    self, Back, By, Came, Entry, Feed, ForEyes, Found, GIVEN_BACK, Held, Intent, Intents, Keep,
+    Kept, Listing, Offer, READ_AT_A_START, SettingsView, Standing, back, offer,
 };
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::NoFolder;
@@ -1452,6 +1452,7 @@ async fn a_change_the_keeper_holds_after_its_time_was_up_is_given_back() -> Outc
             answer_within: WAITED,
             source: None,
             lists_tools: false,
+            from_the_file: Arc::default(),
             feed: publish.clone(),
         },
     );
@@ -1497,4 +1498,206 @@ fn raise(key: &str) -> Remedy {
     Remedy::RaiseCap {
         setting: key.split('.').map(str::to_owned).collect(),
     }
+}
+
+const ROUNDS: &str = "defaults.max_tool_rounds";
+const WINDOW: &str = "providers.local.context_window_tokens";
+const DATE: &str = "defaults.date_in_prompt";
+
+/// What the page offers for `key` as it stands.
+fn offered(page: &mut Page, key: &str) -> Result<Offer, Box<dyn std::error::Error>> {
+    let view = page.settings.latest();
+    let entry = setting(&view, key).ok_or_else(|| format!("{key} is not listed"))?;
+    Ok(offer(
+        entry,
+        &page.said.latest().answers,
+        &page.engine.tools(),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_setup_file_says_is_listed_as_from_it_whosever_it_is() -> Outcome {
+    // The keeper is not told of the command's file, and says of what it has
+    // that the program set it.
+    for origin in [Origin::Own, Origin::Shared] {
+        let rig = Rig::start().await?;
+        let mut page = rig.open(origin).await?;
+        let view = shown(&mut page.settings, "the list", |view| {
+            view.listing == Listing::Listed
+        })
+        .await?;
+        let came = |key: &str| setting(&view, key).map(|entry| entry.came);
+        assert_eq!(came("default_provider"), Some(Came::File), "{origin:?}");
+        assert_eq!(came("providers.local.model"), Some(Came::File));
+        assert_eq!(came(TEMPERATURE), Some(Came::File), "{origin:?}");
+        // The file says nothing about these.
+        assert_eq!(came(ROUNDS), Some(Came::Default), "{origin:?}");
+        assert_eq!(came(DATE), Some(Came::Elsewhere), "{origin:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_for_now_goes_back_to_what_the_setup_file_has() -> Outcome {
+    // The keeper is told of the app's own file, and not of the command's.
+    for origin in [Origin::Own, Origin::Shared] {
+        let rig = Rig::start().await?;
+        let mut page = rig.open(origin).await?;
+        for (key, written) in [
+            (TEMPERATURE, "0.2"),
+            (ROUNDS, "7"),
+            (WINDOW, "32,000"),
+            ("context.auto_compact", "off"),
+        ] {
+            assert_ne!(offered(&mut page, key)?, Offer::Nothing, "{origin:?} {key}");
+            let before = setting(&page.settings.latest(), key)
+                .ok_or("not listed")?
+                .clone();
+
+            page.change(key, written, Keep::ThisRun);
+            let view = shown(&mut page.settings, "the change", |view| {
+                setting(view, key).is_some_and(|entry| entry.came == Came::ThisRun)
+            })
+            .await?;
+            let changed = setting(&view, key).ok_or("not listed")?;
+            assert_ne!(changed.shown, before.shown, "{origin:?} {key}");
+            assert_eq!(back(changed), Some(Back::ToTheFile), "{origin:?} {key}");
+            let next = changed.next.as_ref().ok_or("nothing on the next start")?;
+            assert_eq!(next.shown, before.shown, "{origin:?} {key}");
+            page.answered().await?;
+
+            page.changes.send(Intent::Back {
+                key: Arc::from(key),
+            });
+            let view = shown(&mut page.settings, "the way back", |view| {
+                setting(view, key).is_some_and(|entry| entry.shown == before.shown)
+            })
+            .await?;
+            let there = setting(&view, key).ok_or("not listed")?;
+            assert_eq!(back(there), None, "{origin:?} {key}: {there:?}");
+            page.answered().await?;
+        }
+        // None of it is in the file.
+        assert_eq!(rig.written()?, rig.text());
+        page.engine.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_read_as_a_chat_opens_is_saved_and_counts_in_the_next_one() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    assert!(page.engine.tells_the_date());
+
+    for (key, written) in [
+        (DATE, "off"),
+        ("cli.record_chat_max_mb", "0"),
+        ("cli.keep_changes", "off"),
+        ("cli.keep_changes_max_mb", "50"),
+        ("cli.notify", "off"),
+        ("providers.local.max_tokens", "900"),
+    ] {
+        assert_ne!(offered(&mut page, key)?, Offer::Nothing, "{key}");
+        page.change(key, written, Keep::ThisRun);
+        let refused = Standing::Refused(Arc::from(READ_AT_A_START));
+        shown(&mut page.settings, "that it has to be saved", |view| {
+            let asked = view.asked.as_ref();
+            asked.is_some_and(|asked| &*asked.key == key && asked.standing == refused)
+        })
+        .await?;
+
+        page.change(key, written, Keep::Saved);
+        let view = shown(&mut page.settings, "the saved change", |view| {
+            view.record.iter().any(|change| &*change.key == key)
+                && view
+                    .asked
+                    .as_ref()
+                    .is_some_and(|asked| matches!(asked.standing, Standing::Made { .. }))
+        })
+        .await?;
+        assert!(view.record.iter().all(|change| change.kept == Kept::Saved));
+    }
+    // The chat that is open goes on with what it started with.
+    assert!(page.engine.tells_the_date());
+    page.engine.shutdown().await?;
+
+    let file = rig.file();
+    let written = rig.written()?;
+    let setup = setup::read(&[Candidate {
+        origin: Origin::Own,
+        file,
+    }])
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert_eq!(setup::records_limit(&setup.config), Some(0), "{written}");
+    assert_eq!(setup::copies_limit(&setup.config), None, "{written}");
+    assert!(!setup::calls_back(&setup.config), "{written}");
+    let Opened { engine, .. } = engine::open_signed(
+        Some(setup),
+        &Remembered::default(),
+        None,
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert!(!engine.tells_the_date(), "{written}");
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_value_is_taken_out_of_the_apps_own_file_to_go_back() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = setting(&page.settings.latest(), ROUNDS)
+        .ok_or("not listed")?
+        .clone();
+    assert_eq!(back(&before), None);
+
+    page.change(ROUNDS, "7", Keep::Saved);
+    let view = shown(&mut page.settings, "the saved change", |view| {
+        setting(view, ROUNDS).is_some_and(|entry| entry.came == Came::File)
+    })
+    .await?;
+    assert!(rig.written()?.contains("max_tool_rounds = 7"));
+    let saved = setting(&view, ROUNDS).ok_or("not listed")?;
+    assert_eq!(back(saved), Some(Back::ToTheDefault));
+    page.answered().await?;
+
+    page.changes.send(Intent::Back {
+        key: Arc::from(ROUNDS),
+    });
+    let view = shown(&mut page.settings, "the default", |view| {
+        setting(view, ROUNDS).is_some_and(|entry| entry.came == Came::Default)
+    })
+    .await?;
+    assert_eq!(
+        setting(&view, ROUNDS).map(|entry| &entry.shown),
+        Some(&before.shown)
+    );
+    assert!(!rig.written()?.contains("max_tool_rounds"));
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_file_of_the_apps_own_what_is_read_as_a_chat_opens_is_only_shown() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Shared).await?;
+    for key in [
+        DATE,
+        "cli.record_chat_max_mb",
+        "cli.keep_changes",
+        "cli.notify",
+        "providers.local.max_tokens",
+    ] {
+        assert_eq!(offered(&mut page, key)?, Offer::Nothing, "{key}");
+    }
+    // What a running chat takes can be changed for now.
+    for key in [ROUNDS, WINDOW, "context.auto_compact"] {
+        assert_ne!(offered(&mut page, key)?, Offer::Nothing, "{key}");
+    }
+    page.engine.shutdown().await?;
+    Ok(())
 }

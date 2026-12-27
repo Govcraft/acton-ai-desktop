@@ -36,9 +36,9 @@ use crate::instructions::Off as FilesOff;
 use crate::memory::MemoryView;
 use crate::models::{self, Running};
 use crate::settings::{
-    APPROVAL, Asked, By, Change, Choice, Entry, FileNews, Found, Group, Held, Keep, Kept, Listing,
-    NOT_KNOWN, Offer, Picked, Price, SIGN_IN_CAP, SettingsView, Standing, Takes, Was, grouped,
-    here, offer,
+    APPROVAL, Asked, Back, By, Came, Change, Choice, Entry, FileNews, Found, Group, Held, Keep,
+    Kept, Listing, NOT_KNOWN, Offer, Picked, Price, SIGN_IN_CAP, SettingsView, Standing, Takes,
+    Was, back, grouped, here, offer,
 };
 use crate::setup::{Candidate, Origin};
 use crate::skills::SkillsView;
@@ -119,7 +119,9 @@ pub const fn whose(source: Option<&Candidate>) -> &'static str {
         Some(Candidate {
             origin: Origin::Own,
             ..
-        }) => "The app's own file.",
+        }) => {
+            "The app's own file. While it is there, the file of the acton-ai command is not read."
+        }
         Some(Candidate {
             origin: Origin::Shared,
             ..
@@ -175,17 +177,53 @@ pub fn change_meta(change: &Change, now_seconds: u64) -> String {
 
 /// Where a setting's value came from, and what the next start will have
 /// when that is something else: the engine's words for both.
+///
+/// A value of the setup file is said to be of `file`, by whose it is: there
+/// can be two on the computer, the app's own and the `acton-ai` command's,
+/// and the app reads one of them.
 #[must_use]
-pub fn came_from(entry: &Entry) -> String {
-    entry.next.as_ref().map_or_else(
-        || entry.source.to_string(),
-        |next| {
-            format!(
-                "{} · at the next start: {}, {}",
-                entry.source, next.shown, next.source
-            )
-        },
+pub fn came_from(entry: &Entry, file: Option<Origin>) -> String {
+    let of = |came: Came, source: &str| match (came, file) {
+        (Came::File, Some(Origin::Own)) => "the app's own file".to_owned(),
+        (Came::File, Some(Origin::Shared)) => "the acton-ai command's file".to_owned(),
+        _ => source.to_owned(),
+    };
+    let source = of(entry.came, &entry.source);
+    match &entry.next {
+        Some(next) => format!(
+            "{source} · at the next start: {}, {}",
+            next.shown,
+            of(next.came, &next.source)
+        ),
+        // The rule about changes is read the window's way, so what the
+        // engine holds can be written another way in the file.
+        None if entry.like_the_file && *entry.key != *APPROVAL => {
+            format!("{source}, the same as at the next start")
+        }
+        None => source,
+    }
+}
+
+/// What the line of a setting that is read when a chat is opened says once a
+/// change to it was saved: the chat that is open goes on without it.
+#[must_use]
+pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
+    let saved = record
+        .iter()
+        .any(|change| change.key == entry.key && change.kept == Kept::Saved);
+    (!entry.at_once && saved).then_some(
+        "The chat that is open goes on with what it started with. This counts in the next chat \
+         you open, and from the app's next start.",
     )
+}
+
+/// The button for the way back from a setting's value.
+#[must_use]
+pub const fn back_label(back: Back) -> &'static str {
+    match back {
+        Back::ToTheFile => "Back to what the file has",
+        Back::ToTheDefault => "Back to the default",
+    }
 }
 
 /// What a setting is called: the engine's name for it, and the provider it
@@ -244,6 +282,9 @@ impl Fields {
 pub fn takes_line(takes: &Takes) -> String {
     match takes {
         Takes::Number { least, most } => format!("{least} to {most}"),
+        Takes::Whole { least, most } => {
+            format!("{} to {}", format::count(*least), format::count(*most))
+        }
         Takes::Tokens => "tokens, above zero".to_owned(),
         Takes::Dollars => "dollars, above zero".to_owned(),
         Takes::Price => "dollars".to_owned(),
@@ -272,6 +313,25 @@ pub const fn keeps_note(saves: bool) -> &'static str {
         "It counts from your next message and lasts until you open another chat or close the \
          app. A change of model can end it sooner. It cannot be saved: the app writes only to \
          a file of its own."
+    }
+}
+
+/// The same, for a setting that is read when a chat is opened, where the
+/// file is the app's own. There is one way to keep such a change.
+pub const READ_NOTE: &str = "It counts in the next chat you open, new or saved, and from the \
+    app's next start. The chat that is open goes on as it is. It is written to the app's own \
+    file, so there is no way to use it for now only.";
+
+/// How long a change to `entry` lasts and from when it counts, under its
+/// field or its choices.
+#[must_use]
+pub fn lasts_note(entry: &Entry) -> &'static str {
+    if *entry.key == *APPROVAL {
+        rule_note(entry.saves)
+    } else if entry.at_once {
+        keeps_note(entry.saves)
+    } else {
+        READ_NOTE
     }
 }
 
@@ -314,18 +374,21 @@ pub const RULE_HELD: &str = "To go from deny back to ask, the engine has you typ
     first, so that nothing but you can do it. Auto is not offered: in this window nothing but \
     a list of tools in your setup file lets a change run without asking.";
 
-/// From when a change to the setting under `key` counts.
-const fn counts_from(approval: bool) -> &'static str {
+/// From when a change to a setting counts, which something that runs takes
+/// `at_once` or which is read when a chat is opened.
+const fn counts_from(approval: bool, at_once: bool) -> &'static str {
     if approval {
         "It counts from the next call that can change something."
-    } else {
+    } else if at_once {
         "It counts from your next message."
+    } else {
+        "It counts in the next chat you open."
     }
 }
 
 /// What became of the change the person asked for, in a sentence.
 #[must_use]
-pub fn standing_line(asked: &Asked) -> String {
+pub fn standing_line(asked: &Asked, at_once: bool) -> String {
     match (&asked.standing, asked.keep) {
         (Standing::Asking, _) => "Asking the engine".to_owned(),
         (Standing::Made { note }, keep) => {
@@ -333,7 +396,7 @@ pub fn standing_line(asked: &Asked) -> String {
                 Keep::ThisRun => "Changed for now.",
                 Keep::Saved => "Changed and saved.",
             };
-            let counts = counts_from(&*asked.key == APPROVAL);
+            let counts = counts_from(&*asked.key == APPROVAL, at_once);
             note.as_ref().map_or_else(
                 || format!("{kept} {counts}"),
                 |note| format!("{kept} {counts} {note}"),
@@ -576,10 +639,21 @@ pub fn file_news(news: &FileNews, entries: &[Entry], now_seconds: u64) -> Vec<St
 }
 
 /// What can be changed on the page, said at its top.
-pub const CAN_BE_CHANGED: &str = "Four kinds of setting can be changed here so far: a \
-    model's temperature, what its tokens cost, a cap in tokens or in dollars, and whether you are asked \
-    before a change or every change is refused. The model and the effort are picked under the \
-    message box. The other settings are shown and cannot be changed here yet.";
+/// Where the engine was started from another file than the app's own, a
+/// change can't be saved, and what is read only when a chat is opened can't
+/// be changed.
+#[must_use]
+pub const fn can_be_changed(saves: bool) -> &'static str {
+    if saves {
+        "A setting with a button under it can be changed here. The model and the effort are \
+         picked under the message box. The other settings are changed in the app's own file."
+    } else {
+        "A setting with a button under it can be changed here, for now: the app writes only to a \
+         file of its own, and there is none. The model and the effort are picked under the \
+         message box. The other settings are read when a chat is opened, and are changed in the \
+         setup file."
+    }
+}
 
 /// What the field for a cap says about lowering and raising it.
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
@@ -603,7 +677,7 @@ pub fn value_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
         Takes::Tokens | Takes::Dollars if entry.value.is_some() => Some(CAP_NOTE),
         Takes::Tokens | Takes::Dollars => (!lasts).then_some(FIRST_CAP_NOTE),
         Takes::Price => Some(PRICE_NOTE),
-        Takes::Number { .. } | Takes::OneOf(_) | Takes::Other => None,
+        Takes::Number { .. } | Takes::Whole { .. } | Takes::OneOf(_) | Takes::Other => None,
     }
 }
 
@@ -698,7 +772,7 @@ fn editor(
                                 .child(Input::new(input).xsmall().aria_label(says)),
                         )
                 }))
-                .child(
+                .children(entry.at_once.then(|| {
                     Button::new(SharedString::from(format!("setting-use-{key}")))
                         .label(FOR_NOW)
                         .accessibility_label(format!("Use this {name} for now"))
@@ -707,8 +781,8 @@ fn editor(
                         .disabled(asking)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.change_setting(Keep::ThisRun, cx);
-                        })),
-                )
+                        }))
+                }))
                 .children(saves.then(|| {
                     Button::new(SharedString::from(format!("setting-save-{key}")))
                         .label("Save to the app's file")
@@ -731,7 +805,7 @@ fn editor(
                         })),
                 ),
         )
-        .child(note(keeps_note(saves), palette))
+        .child(note(lasts_note(entry), palette))
         .children(value_note(entry, shown.running.ledger.is_some()).map(|says| note(says, palette)))
 }
 
@@ -766,7 +840,7 @@ fn chooser(
                         .typeset(Type::SMALL)
                         .child(SharedString::from(choice_line(choice))),
                 )
-                .child(
+                .children(entry.at_once.then(|| {
                     Button::new(SharedString::from(format!("setting-use-{key}-{word}")))
                         .label(FOR_NOW)
                         .accessibility_label(format!("Use {word} for {name} for now"))
@@ -775,8 +849,8 @@ fn chooser(
                         .disabled(asking)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_setting(&for_now, Keep::ThisRun, cx);
-                        })),
-                )
+                        }))
+                }))
                 .children(saves.then(|| {
                     Button::new(SharedString::from(format!("setting-save-{key}-{word}")))
                         .label("Save to the app's file")
@@ -803,7 +877,7 @@ fn chooser(
                     })),
             ),
         )
-        .child(note(rule_note(saves), palette))
+        .child(note(lasts_note(entry), palette))
         .children((&*entry.key == APPROVAL).then(|| note(RULE_HELD, palette)))
 }
 
@@ -873,6 +947,23 @@ fn word_box(
 const NOTHING_YET: &str = "Nothing is changed until then. What you type goes to the engine as \
     you typed it, and the engine decides whether it is the word.";
 
+/// The button for the way back from a setting's value.
+fn the_way_back(entry: &Entry, back: Back, shown: &Shown<'_>, cx: &Context<ChatWindow>) -> Button {
+    let key = Arc::clone(&entry.key);
+    let asking = shown
+        .view
+        .asked
+        .as_ref()
+        .is_some_and(|asked| asked.standing == Standing::Asking);
+    Button::new(SharedString::from(format!("setting-back-{key}")))
+        .label(back_label(back))
+        .accessibility_label(format!("{}: {}", called(entry), back_label(back)))
+        .ghost()
+        .xsmall()
+        .disabled(asking)
+        .on_click(cx.listener(move |this, _, _, cx| this.take_setting_back(&key, cx)))
+}
+
 /// What the page offers to do about a setting, under its line.
 fn offered(
     entry: &Entry,
@@ -921,16 +1012,24 @@ fn offered(
             };
             let control = open.unwrap_or_else(|| {
                 let entry_key = Arc::clone(key);
-                h_flex().child(
-                    Button::new(SharedString::from(format!("setting-change-{key}")))
-                        .label(change_label(entry))
-                        .accessibility_label(format!("{} {}", change_label(entry), called(entry)))
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.edit_setting(&entry_key, window, cx);
-                        })),
-                )
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .child(
+                        Button::new(SharedString::from(format!("setting-change-{key}")))
+                            .label(change_label(entry))
+                            .accessibility_label(format!(
+                                "{} {}",
+                                change_label(entry),
+                                called(entry)
+                            ))
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_setting(&entry_key, window, cx);
+                            })),
+                    )
+                    .children(back(entry).map(|way| the_way_back(entry, way, shown, cx)))
             });
             Some(
                 shown.reveal.part(
@@ -944,7 +1043,7 @@ fn offered(
                             div()
                                 .typeset(Type::SMALL)
                                 .text_color(if amiss { palette.warn } else { palette.mute })
-                                .child(SharedString::from(standing_line(asked)))
+                                .child(SharedString::from(standing_line(asked, entry.at_once)))
                         }))
                         .children(reached_line(entry, shown.caps).map(|reached| {
                             div()
@@ -994,7 +1093,10 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
             div()
                 .typeset(Type::META)
                 .text_color(palette.mute)
-                .child(SharedString::from(came_from(entry))),
+                .child(SharedString::from(came_from(
+                    entry,
+                    shown.view.source.as_ref().map(|source| source.origin),
+                ))),
         )
         .children(here(entry, shown.answers, shown.tools).map(|here| {
             let said = div()
@@ -1040,6 +1142,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
             counts_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
         )
         .children(together_line(entry, &shown.running.offers).map(|line| note(line, palette)))
+        .children(not_yet(entry, &shown.view.record).map(|line| note(line, palette)))
         .children(offered(entry, shown, palette, cx))
 }
 
@@ -1230,7 +1333,7 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                         .bg(palette.surf)
                         .border_1()
                         .border_color(palette.line)
-                        .child(note(CAN_BE_CHANGED, palette)),
+                        .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
                 )
                 .child(held(shown, palette, cx))
                 .child(servers(shown.tools, palette))
@@ -1260,7 +1363,7 @@ mod tests {
     use acton_ai::session::note::TokenCap;
 
     use super::*;
-    use crate::settings::NotTaken;
+    use crate::settings::{NotTaken, Value};
 
     fn candidate(origin: Origin, file: &str) -> Candidate {
         Candidate {
@@ -1284,6 +1387,7 @@ mod tests {
     fn a_choice_is_its_word_and_what_the_engine_says_it_means() {
         let choice = |word: &str, means: &str| Choice {
             word: Arc::from(word),
+            value: Value::Word(Arc::from(word)),
             means: Arc::from(means),
         };
         assert_eq!(
@@ -1348,11 +1452,11 @@ mod tests {
             standing: Standing::Made { note: None },
         };
         assert_eq!(
-            standing_line(&rule(Keep::ThisRun)),
+            standing_line(&rule(Keep::ThisRun), true),
             "Changed for now. It counts from the next call that can change something."
         );
         assert_eq!(
-            standing_line(&rule(Keep::Saved)),
+            standing_line(&rule(Keep::Saved), true),
             "Changed and saved. It counts from the next call that can change something."
         );
     }
@@ -1389,7 +1493,8 @@ mod tests {
         let shared = candidate(Origin::Shared, "/home/dana/.config/acton-ai/config.toml");
         assert!(whose(Some(&shared)).contains("never writes"));
         let own = candidate(Origin::Own, "/home/dana/own.toml");
-        assert_eq!(whose(Some(&own)), "The app's own file.");
+        assert!(whose(Some(&own)).starts_with("The app's own file."));
+        assert!(whose(Some(&own)).contains("command is not read"));
         assert!(whose(None).contains("without a setup file"));
     }
 
@@ -1414,15 +1519,90 @@ mod tests {
     #[test]
     fn where_a_value_came_from_is_said_and_what_the_next_start_has() {
         let mut entry = listed("temperature", "this run");
-        assert_eq!(came_from(&entry), "this run");
+        assert_eq!(came_from(&entry, None), "this run");
         entry.next = Some(crate::settings::Next {
             shown: Arc::from("0.7"),
             source: Arc::from("config file"),
+            came: Came::File,
+            value: None,
         });
         assert_eq!(
-            came_from(&entry),
+            came_from(&entry, None),
             "this run · at the next start: 0.7, config file"
         );
+        // With a file, it is said whose it is.
+        assert_eq!(
+            came_from(&entry, Some(Origin::Own)),
+            "this run · at the next start: 0.7, the app's own file"
+        );
+        entry.next = None;
+        entry.like_the_file = true;
+        assert_eq!(
+            came_from(&entry, Some(Origin::Own)),
+            "this run, the same as at the next start"
+        );
+    }
+
+    #[test]
+    fn a_value_of_the_setup_file_is_said_to_be_of_the_file_that_was_read() {
+        let entry = Entry {
+            came: Came::File,
+            ..listed("temperature", "config file")
+        };
+        assert_eq!(came_from(&entry, Some(Origin::Own)), "the app's own file");
+        assert_eq!(
+            came_from(&entry, Some(Origin::Shared)),
+            "the acton-ai command's file"
+        );
+        assert_eq!(came_from(&entry, None), "config file");
+        // A default is of no file, whichever was read.
+        let entry = Entry {
+            came: Came::Default,
+            ..listed("temperature", "default")
+        };
+        assert_eq!(came_from(&entry, Some(Origin::Own)), "default");
+    }
+
+    #[test]
+    fn a_saved_change_the_open_chat_does_not_have_says_when_it_counts() {
+        let entry = listed("today's date", "config file");
+        let change = |kept| Change {
+            key: Arc::clone(&entry.key),
+            kept,
+            ..changed(Was::Value(Arc::from("")), None)
+        };
+        assert_eq!(not_yet(&entry, &[]), None);
+        assert_eq!(not_yet(&entry, &[change(Kept::ThisRun)]), None);
+        let line = not_yet(&entry, &[change(Kept::Saved)]).expect("a line");
+        assert!(line.contains("the next chat you open"));
+        let at_once = Entry {
+            at_once: true,
+            ..entry.clone()
+        };
+        assert_eq!(not_yet(&at_once, &[change(Kept::Saved)]), None);
+    }
+
+    #[test]
+    fn a_setting_read_when_a_chat_opens_is_not_said_to_count_from_the_next_message() {
+        let entry = Entry {
+            saves: true,
+            ..listed("today's date", "default")
+        };
+        assert_eq!(lasts_note(&entry), READ_NOTE);
+        assert_eq!(
+            standing_line(&asked(Keep::Saved, Standing::Made { note: None }), false),
+            "Changed and saved. It counts in the next chat you open."
+        );
+        let at_once = Entry {
+            at_once: true,
+            ..entry.clone()
+        };
+        assert_eq!(lasts_note(&at_once), keeps_note(true));
+        let rule = Entry {
+            key: Arc::from(APPROVAL),
+            ..at_once
+        };
+        assert_eq!(lasts_note(&rule), rule_note(true));
     }
 
     fn asked(keep: Keep, standing: Standing) -> Asked {
@@ -1436,32 +1616,38 @@ mod tests {
     #[test]
     fn what_became_of_a_change_is_said_in_a_sentence() {
         assert_eq!(
-            standing_line(&asked(Keep::ThisRun, Standing::Asking)),
+            standing_line(&asked(Keep::ThisRun, Standing::Asking), true),
             "Asking the engine"
         );
         assert_eq!(
-            standing_line(&asked(Keep::ThisRun, Standing::Made { note: None })),
+            standing_line(&asked(Keep::ThisRun, Standing::Made { note: None }), true),
             "Changed for now. It counts from your next message."
         );
         assert_eq!(
-            standing_line(&asked(
-                Keep::Saved,
-                Standing::Made {
-                    note: Some(Arc::from("Written without a lock."))
-                }
-            )),
+            standing_line(
+                &asked(
+                    Keep::Saved,
+                    Standing::Made {
+                        note: Some(Arc::from("Written without a lock."))
+                    }
+                ),
+                true
+            ),
             "Changed and saved. It counts from your next message. Written without a lock."
         );
         assert_eq!(
-            standing_line(&asked(Keep::Saved, Standing::Unknown)),
+            standing_line(&asked(Keep::Saved, Standing::Unknown), true),
             NOT_KNOWN
         );
         // A refusal is the reason as it was given, and nothing around it.
         assert_eq!(
-            standing_line(&asked(
-                Keep::Saved,
-                Standing::Refused(Arc::from("5 is outside what it takes."))
-            )),
+            standing_line(
+                &asked(
+                    Keep::Saved,
+                    Standing::Refused(Arc::from("5 is outside what it takes."))
+                ),
+                true
+            ),
             "5 is outside what it takes."
         );
     }
@@ -1513,7 +1699,7 @@ mod tests {
              the field: raise"
         );
         // The line under the setting does not repeat the word.
-        let line = standing_line(&asked(Keep::ThisRun, Standing::Held(held())));
+        let line = standing_line(&asked(Keep::ThisRun, Standing::Held(held())), true);
         assert_eq!(line, "Nothing is changed until you have typed it.");
         assert!(NOTHING_YET.contains("as you typed it"));
         assert!(CAP_NOTE.contains("asks you to type"));
@@ -1723,10 +1909,12 @@ mod tests {
 
     #[test]
     fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
-        assert!(CAN_BE_CHANGED.contains("temperature"));
-        assert!(CAN_BE_CHANGED.contains("a cap in tokens or in dollars"));
-        assert!(CAN_BE_CHANGED.contains("asked before a change"));
-        assert!(CAN_BE_CHANGED.contains("under the message box"));
+        for saves in [true, false] {
+            assert!(can_be_changed(saves).contains("a button under it"));
+            assert!(can_be_changed(saves).contains("under the message box"));
+        }
+        assert!(can_be_changed(true).contains("the app's own file"));
+        assert!(can_be_changed(false).contains("there is none"));
         assert_eq!(
             pick_label(Picked::Model),
             "Pick the model under the message box"

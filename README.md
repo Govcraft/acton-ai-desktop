@@ -159,15 +159,25 @@ The model can propose nothing else. For any other setting it is told where in th
 
 **Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
 
-- The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
-- The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the config file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
+- The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read only where the app has none of its own, and never written to.
+- The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the app's own file, the `acton-ai` command's file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
 - A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Four kinds of setting can be changed on the page so far: a model's temperature, what a provider's tokens cost, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
+A setting that can be changed on the page has **Change** on its line, which opens a field or a few choices. Some count from your next message:
 
-- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. The list of models says so while a cap on your ChatGPT sign-in is set this way. `Enter` in the field does the same.
+- a model's temperature, and what a provider's tokens cost
+- a model's context window (**window**), and whether older messages are summed up as it fills (**summaries**)
+- how many rounds of tools a turn may take (**tool rounds**)
+- a cap in tokens or in dollars, and whether you are asked before a change
+
+The others are read when a chat is opened: the longest answer a model may give (**answer limit**), whether it is told **today's date**, the room for **turn records**, whether copies of changed files are kept and in how much room (**file copies**, **copies limit**), notifications (**notify**), and whether a web search looks for **latest releases**. A change to one of those counts in the next chat you open, new or saved, and from the app's next start, and the page says so while the open chat goes on without it. It can only be saved, so it is offered when the engine was started from the app's own file.
+
+How long a change lasts is yours to pick:
+
+- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. The list of models says so while a cap on your ChatGPT sign-in is set this way. `Enter` in the field does the same, and saves where saving is the only way.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
+- **Back to what the file has** ends a change you used for now. **Back to the default** takes a value out of the app's own file, so that the default counts again.
 - A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
 - The temperature of a model that does not answer now can be changed too. It counts once you pick that model.
@@ -199,7 +209,7 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 - The choice is not offered when the model has no tools in this chat.
 - Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. That also holds for a chat that was opened with deny in the file.
 
-A cap or a price is not taken away here. That is done in the setup file.
+A cap or a price that the setup file has is not taken away here. That is done in the file.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file.
 
