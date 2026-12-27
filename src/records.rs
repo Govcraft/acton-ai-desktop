@@ -238,7 +238,7 @@ impl Keeping {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use acton_ai::record::RunRecord;
+    use acton_ai::record::{RoundRecord, RunRecord};
 
     use super::*;
 
@@ -274,6 +274,13 @@ pub(crate) mod tests {
             "tool_calls": [],
         }))
         .expect("a record")
+    }
+
+    /// A request that `provider` answered with `model`, and that says
+    /// nothing of what it used.
+    pub(crate) fn request(provider: &str, model: &str) -> RoundRecord {
+        let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
+        serde_json::from_value(round(provider, model, &usage)).expect("a request")
     }
 
     fn round(provider: &str, model: &str, usage: &serde_json::Value) -> serde_json::Value {

@@ -138,8 +138,8 @@ output_per_mtok = 15.0
 - A model on this machine, the models of a ChatGPT plan and the model built into the app show no dollars. They have no price and miss none. When one of them has answered in a run that also spent money, the run's figure says that such a model adds nothing to it.
 - A service without a price never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it. **Set a price** on the settings page ends it.
 - Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
-- Where the file names other providers to try when the first cannot answer (`failover`), receipts show no dollars, because the app is not told which of them answered. The run's figure counts each request at the prices of the one that did.
-- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
+- Where the file names other providers to try when the first cannot answer (`failover`), a receipt counts each request at the prices of the provider that took it. The app reads that from the record of the turn, so a chat without records shows no dollars there. When one of them has no price, or did not say what it used, the receipt names no figure, because the rest would be less than the answer cost.
+- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts. The figure from a record is not saved with the chat yet: with `failover` in the file, it is gone once you close the app.
 
 The app remembers the model and the effort for its next start.
 

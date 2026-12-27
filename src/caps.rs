@@ -18,19 +18,21 @@
 //! engine's estimate, and the count is then shown as "about".
 //!
 //! Dollars are the engine's as well. Where the setup gives a provider a
-//! price, the engine says what an answer cost ([`Books::cost`]) and what
-//! was spent so far, against the setup's spend cap when it has one
-//! ([`spent`]). The app prices nothing itself: a provider with no price
-//! has no cost here, and that is never shown as zero.
+//! price, the engine's session says on the receipt what an answer cost.
+//! It says nothing where another provider may have answered, and there the
+//! record of the turn has what each request cost ([`cost_of`]). The engine
+//! also says what was spent so far, against the setup's spend cap when it
+//! has one ([`spent`]). The app prices nothing itself: a provider with no
+//! price has no cost here, and that is never shown as zero.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::accounting::UsageSnapshot;
-use acton_ai::messages::Usage;
 use acton_ai::prelude::ActonAI;
-use acton_ai::session::note::{Cost, Dollars, Sent, TokenCap};
+use acton_ai::record::RoundRecord;
+use acton_ai::session::note::{Cost, Dollars, TokenCap};
 use acton_reactive::prelude::*;
 
 /// How long the broker has to hand on what the providers reported.
@@ -85,27 +87,48 @@ impl Caps {
     }
 }
 
-/// What an answer cost: `priced` is what the engine's rates make of
-/// `usage`, the tokens its provider reported, and `place` is where
-/// the turn was sent.
+/// What an answer cost, from the requests its turn made: the engine priced
+/// each of them at the rates of the provider it went to.
 ///
-/// A price in the setup is taken at its word wherever the model runs.
-/// Without one, an answer from another machine or a service by name
-/// cost something nobody here can name. One from this machine, from
-/// the app's own model or on a ChatGPT plan is not paid for by the
-/// token, and one from a place nobody can name is not guessed about.
+/// `is_priced` says whether the setup gives a provider a price, and
+/// `unpriced` names the ones without a price whose answers cost money. An
+/// answer that one of those had a part in cost something nobody here can
+/// name. A model on this machine or on a plan is not paid for by the token,
+/// and where one had a part nothing is said: the rest is not the whole.
 ///
-/// A usage of nothing at all means that the provider reported none,
-/// never that none was used. The engine then prices nothing, and that
-/// is not what the answer cost.
+/// A request that was answered and reports no usage at all is one whose
+/// provider did not say, never one that used nothing. One that failed and
+/// reports none cost nothing that is known, and is passed over.
+///
+/// What an agent used for the turn is left out, as it is from the tokens
+/// beside the figure.
 #[must_use]
-pub const fn cost_of(priced: Option<u64>, usage: &Usage, place: &Sent) -> Cost {
-    match (priced, place) {
-        (Some(_), _) if usage.is_empty() => Cost::NotReported,
-        (Some(micros), _) => Cost::Micros(micros),
-        (None, Sent::Host(_)) => Cost::NoPrice,
-        (None, _) => Cost::NotShown,
+pub fn cost_of(
+    requests: &[RoundRecord],
+    is_priced: impl Fn(&str) -> bool,
+    unpriced: &[String],
+) -> Cost {
+    let counted: Vec<&RoundRecord> = requests
+        .iter()
+        .filter(|request| request.delegated_by.is_none())
+        .filter(|request| request.error.is_none() || !request.usage.is_empty())
+        .collect();
+    let any = |such: &dyn Fn(&RoundRecord) -> bool| counted.iter().any(|request| such(request));
+    if any(&|request| unpriced.contains(&request.provider)) {
+        return Cost::NoPrice;
     }
+    if counted.is_empty() || any(&|request| !is_priced(&request.provider)) {
+        return Cost::NotShown;
+    }
+    if any(&|request| request.usage.is_empty()) {
+        return Cost::NotReported;
+    }
+    // Each has a cost now, unless its price was set after it was made.
+    counted
+        .iter()
+        .map(|request| request.cost.map(|cost| cost.total_microusd))
+        .try_fold(0_u64, |sum, cost| cost.map(|cost| sum.saturating_add(cost)))
+        .map_or(Cost::NotShown, Cost::Micros)
 }
 
 /// What the engine says was spent so far in this run: what its own
@@ -361,34 +384,19 @@ impl Books {
         Some(Counted::of(&usage, &plans))
     }
 
-    /// What an answer to a turn sent to `provider`, at `place`, cost at
-    /// the setup's prices for `usage`.
-    ///
-    /// The rates and the arithmetic are the engine's, the ones its own
-    /// count is made with. The engine keeps them at hand and follows a
-    /// change to them itself, so this asks no actor and waits for nothing.
-    ///
-    /// Where the setup names others to try when `provider` cannot answer,
-    /// nothing is said: the engine does not tell which of them a turn's
-    /// tokens went to, and `provider`'s prices may be the wrong ones. The
-    /// run's figure is right there too, because the engine counts each
-    /// request at the prices of the provider that answered it.
+    /// What the answer cost that these requests made ([`cost_of`]). The
+    /// engine keeps its prices at hand, so this asks no actor and waits for
+    /// nothing.
     #[must_use]
-    pub fn cost(&self, provider: &str, usage: &Usage, place: &Sent) -> Cost {
-        if self.ai.provider_failover(provider).is_some() {
-            return Cost::NotShown;
-        }
-        let priced = self
-            .ai
-            .pricing()
-            .cost_for(provider, usage)
-            .map(|cost| cost.total_microusd);
-        cost_of(priced, usage, place)
+    pub fn cost(&self, requests: &[RoundRecord], unpriced: &[String]) -> Cost {
+        cost_of(requests, |provider| self.ai.is_priced(provider), unpriced)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::accounting::CostBreakdown;
+    use acton_ai::messages::Usage;
     use acton_ai::session::note::Bill;
 
     use super::*;
@@ -492,45 +500,75 @@ mod tests {
         serde_json::json!({ "providers": { "plan": handed_on() } })
     }
 
-    #[test]
-    fn an_answer_costs_what_the_engine_priced_or_is_said_to_have_no_price() {
-        let far = Sent::Host("api.example.com".to_owned());
-        let used = Usage {
-            input_tokens: 14_210,
-            output_tokens: 1_932,
-            ..Usage::default()
-        };
-        // A price is taken at its word, wherever the model runs.
-        for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(cost_of(Some(42_100), &used, place), Cost::Micros(42_100));
-        }
-        // An answer the setup prices at nothing cost nothing, and says so.
-        assert_eq!(cost_of(Some(0), &used, &Sent::Here), Cost::Micros(0));
-        // No price for a service: not known, which is not nothing.
-        assert_eq!(cost_of(None, &used, &far), Cost::NoPrice);
-        // No price for what is not paid for by the token: nothing is said.
-        for place in [Sent::Here, Sent::BuiltIn, Sent::ChatGptPlan, Sent::Unknown] {
-            assert_eq!(cost_of(None, &used, &place), Cost::NotShown, "{place:?}");
-        }
+    /// A request that `provider` answered. `cost` is what the engine made
+    /// of its thirty tokens, and one without `reported` gave no usage.
+    fn request(provider: &str, cost: Option<u64>, reported: bool) -> RoundRecord {
+        let mut request = crate::records::tests::request(provider, "model-a");
+        request.usage.input_tokens = if reported { 30 } else { 0 };
+        request.cost = cost.map(|total_microusd| CostBreakdown {
+            total_microusd,
+            ..CostBreakdown::default()
+        });
+        request
+    }
+
+    fn failed(provider: &str) -> RoundRecord {
+        let mut request = request(provider, None, false);
+        request.error = Some("it is overloaded".to_owned());
+        request
+    }
+
+    /// `first` and `second` have a price, and `service` should have one.
+    fn costs(requests: &[RoundRecord]) -> Cost {
+        let is_priced = |provider: &str| ["first", "second"].contains(&provider);
+        cost_of(requests, is_priced, &["service".to_owned()])
     }
 
     #[test]
-    fn an_answer_whose_tokens_were_not_reported_is_not_said_to_be_free() {
-        let far = Sent::Host("api.example.com".to_owned());
-        let silent = Usage::default();
-        // The engine prices no tokens at nothing. That is not the cost.
-        for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(cost_of(Some(0), &silent, place), Cost::NotReported);
-        }
-        // Without a price it is the price that is missing, or nothing is.
-        assert_eq!(cost_of(None, &silent, &far), Cost::NoPrice);
-        assert_eq!(cost_of(None, &silent, &Sent::Here), Cost::NotShown);
-        // Tokens from a cache alone are a report.
-        let cached = Usage {
-            cache_read_tokens: 10,
-            ..silent
-        };
-        assert_eq!(cost_of(Some(3), &cached, &far), Cost::Micros(3));
+    fn an_answer_costs_what_each_provider_that_had_a_part_in_it_took() {
+        let answered = request("second", Some(40), true);
+        assert_eq!(
+            costs(&[failed("first"), answered.clone()]),
+            Cost::Micros(40)
+        );
+        let both = [request("first", Some(300), true), answered.clone()];
+        assert_eq!(costs(&both), Cost::Micros(340));
+        // An answer the setup prices at nothing cost nothing, and says so.
+        assert_eq!(costs(&[request("first", Some(0), true)]), Cost::Micros(0));
+
+        // What an agent used is not in the tokens beside the figure either.
+        let mut agents = request("first", Some(9_000), true);
+        agents.delegated_by = Some("turn".to_owned());
+        assert_eq!(costs(&[answered, agents]), Cost::Micros(40));
+    }
+
+    #[test]
+    fn a_part_that_is_not_known_is_never_left_out_of_what_an_answer_cost() {
+        let known = || request("first", Some(300), true);
+        // A service without a price: not known, which is not nothing.
+        assert_eq!(
+            costs(&[known(), request("service", None, true)]),
+            Cost::NoPrice
+        );
+        // A model that is not paid for by the token: nothing is said.
+        assert_eq!(
+            costs(&[known(), request("here", None, true)]),
+            Cost::NotShown
+        );
+        // A provider that did not say what it used.
+        assert_eq!(
+            costs(&[known(), request("second", None, false)]),
+            Cost::NotReported
+        );
+        // A price that was set while the turn ran.
+        assert_eq!(
+            costs(&[known(), request("second", None, true)]),
+            Cost::NotShown
+        );
+        // One that only failed had no part in the answer.
+        assert_eq!(costs(&[failed("service"), known()]), Cost::Micros(300));
+        assert_eq!(costs(&[failed("first")]), Cost::NotShown);
+        assert_eq!(costs(&[]), Cost::NotShown);
     }
 
     #[test]

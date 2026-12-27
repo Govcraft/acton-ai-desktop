@@ -8,9 +8,9 @@
 //! the run has spent.
 //!
 //! The servers are on this machine, so a model without a price is one that
-//! runs here: it shows no dollars and is not said to miss a price. What a
-//! service without a price says is decided from where a turn was sent, in
-//! `caps::cost_of`, and is tested there.
+//! runs here: it shows no dollars and is not said to miss a price. No chat
+//! here is saved, so no turn leaves a record. What an answer says of its
+//! cost by the record is in `tests/turn_records.rs`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -400,8 +400,9 @@ async fn an_answer_another_provider_may_have_given_is_not_priced_at_the_first_on
     let mut chat = first(&source, &keeper).await?;
     let view = ask(&mut chat.bridge, 1).await;
     assert_eq!(other.request_count(), 1);
-    // The receipt names no dollars. The run's figure is the engine's, at
-    // the prices of the one that answered.
+    // The chat is saved nowhere, so no record says which one answered, and
+    // the receipt names no dollars. The run's figure is the engine's, at the
+    // prices of the one that did.
     assert_eq!(billed(&view)?, Bill::default());
     assert_eq!(view.spend, Some(Dollars::exact(EACH / 10, None)));
 

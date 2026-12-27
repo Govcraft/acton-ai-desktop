@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::record::{ContextAt, ContextSent, SetupPart};
+use acton_ai::session::note::{Bill, Cost};
 use acton_ai::types::TurnId;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
@@ -434,6 +435,59 @@ async fn a_turn_that_is_asked_another_way_than_the_last_one_says_so() -> Outcome
     engine.shutdown().await?;
 
     drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+/// A model with a price that hands over to `other`, which has `pricing`.
+fn handing_over(first: &MockServer, other: &MockServer, pricing: &str) -> Fallible<Model> {
+    let text = format!(
+        "default_provider = \"first\"\n\n{}\nfailover = [\"other\"]\n\n\
+         [providers.first.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\n{}\n{pricing}",
+        first.provider_toml("first", "a-dear-model"),
+        other.provider_toml("other", "a-cheaper-model"),
+    );
+    let config = acton_ai::config::from_str(&text)?;
+    Ok(Model::Configured(Box::new(setup::chat_only(config))))
+}
+
+/// The bill on the receipt of the last answer.
+fn billed(view: &ChatView) -> Option<Bill> {
+    Some(view.settled.last()?.receipt.as_ref()?.bill)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_says_what_the_provider_that_took_over_charged() -> Outcome {
+    let first = MockServer::start_looping(vec![Round::server_error()]).await;
+    let used = Round::text("Hi.").with_usage(30_000, 10_000);
+    let other = MockServer::start_looping(vec![used]).await;
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+
+    // At a tenth of the first one's price.
+    let price = "[providers.other.pricing]\ninput_per_mtok = 0.3\noutput_per_mtok = 1.5\n";
+    let chat = library.shelf.new_chat(None);
+    let model = handing_over(&first, &other, price)?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+    let view = ask(&mut bridge, "Hello?", 1).await?;
+    let cost = Some(Bill::of(Cost::Micros(24_000), None));
+    assert_eq!(other.request_count(), 1);
+    assert_eq!(billed(&view), cost);
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // The next engine draws the row as it was. Its stand-in has no price
+    // and runs on this machine, so its own answer says nothing of dollars.
+    let model = handing_over(&first, &other, "")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, Some(carried))).await?;
+    let view = ask(&mut bridge, "And now?", 2).await?;
+    assert_eq!(billed(&view), Some(Bill::default()));
+    let earlier = view.settled[1].receipt.as_ref().map(|receipt| receipt.bill);
+    assert_eq!(earlier, cost);
+
+    engine.shutdown().await?;
     closing.close().await;
     Ok(())
 }
