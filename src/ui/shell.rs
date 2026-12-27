@@ -13,7 +13,6 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window, div, px};
 
 use super::account::Picked;
-use super::named::Taken;
 use super::window::{
     Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen,
     NewChat, Reasoning,
@@ -80,6 +79,9 @@ pub struct Shell {
     /// What the next chat window has from the last one: above all what the
     /// person had written and not sent when that was replaced.
     brought: Brought,
+    /// Looks for what the draft names in the folder the window left, and
+    /// puts it into `brought`. The next chat window waits for it.
+    naming: Option<Task<()>>,
     /// Whether a saved chat the person picked is being taken and read.
     /// Another pick waits for that one.
     picking: bool,
@@ -102,6 +104,7 @@ impl Shell {
             start,
             carried: None,
             brought: Brought::default(),
+            naming: None,
             picking: false,
             screen,
         }
@@ -188,32 +191,21 @@ impl Shell {
         }
     }
 
-    /// The same for a chat in another folder. What the draft names behind
-    /// an `@` was picked in the folder the window leaves.
-    fn chat_elsewhere(chat: &ChatWindow, cx: &App) -> Brought {
-        let Taken {
-            text,
-            dropped,
-            mut names,
-        } = chat.taken_from_here(&chat.unsent(cx));
-        names.extend(chat.names_from_before());
-        Brought {
-            draft: text,
-            dropped,
-            names,
-            at: chat.opens_at(),
-            ..Brought::default()
-        }
-    }
-
     /// Goes to `folder` with the next engine, and brings along what the
     /// person had written in `chat`.
-    fn move_to(&mut self, folder: Folder, chat: &ChatWindow, cx: &App) {
-        self.brought = if folder == self.start.folder {
-            Self::another_chat(chat, cx)
-        } else {
-            Self::chat_elsewhere(chat, cx)
-        };
+    fn move_to(&mut self, folder: Folder, chat: &Entity<ChatWindow>, cx: &mut Context<Self>) {
+        self.brought = Self::another_chat(chat.read(cx), cx);
+        if folder != self.start.folder {
+            // What the draft names behind an `@` was picked in the folder
+            // the window leaves. The disk may be a slow one, so the window
+            // looks beside its own work, while the next engine starts.
+            let taking = chat.read(cx).taking_from_here(self.brought.draft.clone());
+            let looking = cx.background_spawn(async move { taking() });
+            self.naming = Some(cx.spawn(async move |this, cx| {
+                let taken = looking.await;
+                let _ = this.update(cx, |this, _| this.brought.takes(taken));
+            }));
+        }
         self.start.folder = folder;
         self.folder = chrome::folder_named(self.start.folder.as_deref().ok());
     }
@@ -231,10 +223,11 @@ impl Shell {
         }
     }
 
-    /// Starts over in the folder the person picked, or without tools where
-    /// they go back to none: the engine that runs is
-    /// stopped and another is started with its tools in that folder. The
-    /// window says it is loading in between, as it did the first time.
+    /// Starts over in the folder the person picked, which the window has
+    /// looked at, or without tools where they go back to none: the engine
+    /// that runs is stopped and another is started with its tools in that
+    /// folder. The window says it is loading in between, as it did the
+    /// first time.
     fn start_in(
         &mut self,
         chat: &Entity<ChatWindow>,
@@ -245,8 +238,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        let folder = folder.and_then(|folder| engine::folder_here(Some(&folder)));
-        self.move_to(folder, chat.read(cx), cx);
+        self.move_to(folder, chat, cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
@@ -361,9 +353,10 @@ impl Shell {
             return;
         };
         let from = self.start.folder.clone();
-        let to = folder.map_or_else(|| from.clone(), |folder| engine::folder_here(Some(&folder)));
+        // It was looked at when the chat was read, and after a question.
+        let to = folder.map_or_else(|| from.clone(), Ok);
         let moves = to != from;
-        self.move_to(to, chat.read(cx), cx);
+        self.move_to(to, chat, cx);
         self.brought.from = moves.then_some(from);
         let carried = Carried::from(reopened);
         self.carried = (!carried.is_empty()).then(|| carried.clone());
@@ -437,6 +430,10 @@ impl Shell {
 
         let engine = cx.spawn_in(window, async move |this, cx| {
             let opened = engine.opened().await;
+            // What the person had written is there before the window is.
+            if let Ok(Some(naming)) = this.update(cx, |this, _| this.naming.take()) {
+                naming.await;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.screen = match opened {
                     Ok(Opened {

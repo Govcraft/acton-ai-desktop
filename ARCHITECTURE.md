@@ -12,7 +12,7 @@ An open chat runs in the engine's own chat session (`acton_ai::session`), which 
 2. **Work and results are messages.** What the person does, a new view of the session, a tick of the clock, a line a command printed and a count of the engine's all reach the front as messages.
 3. **Nothing waits inside a handler.** A handler of the front decides and returns. The only thing one of them awaits is the delivery of what it has decided, to the session or to a caller that is waiting for it. Waiting on the model happens in the session, waiting on a disk or on another actor's answer happens in a task the front tracks, and waiting on the person happens nowhere: the question is state, and the answer is a later message.
 4. **No shared locks.** There is no `Mutex` or `RwLock` in the crate's own code.
-5. **GPUI owns the main thread.** The actors run on their own workers. One bridge joins the two, and neither side ever blocks the other.
+5. **GPUI owns the main thread.** The actors run on their own workers. One bridge joins the two, and neither side ever blocks the other. A look at the person's folders can take long too, on a disk that is slow or behind a network. The window has it done beside its own thread and goes on when the answer is there.
 6. **No answer means no.** A tool call that can change something runs only on an answer the person gave to that very question. Every way of not getting one refuses the call.
 
 ## Patterns in the window

@@ -61,7 +61,7 @@ use crate::chat::{
     Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, NotTaken, Queue, Returned, Stands,
     Step, ToolCall, Verdict, WasSent, Went,
 };
-use crate::engine::Shutdown;
+use crate::engine::{self, Shutdown};
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
@@ -266,6 +266,22 @@ pub struct Brought {
     /// Where the chat may be sent without a question, if anything was said
     /// in it.
     pub at: Option<Place>,
+}
+
+impl Brought {
+    /// The same with a draft that was taken out of the folder it was
+    /// written in.
+    pub(super) fn takes(&mut self, taken: Taken) {
+        let Taken {
+            text,
+            dropped,
+            mut names,
+        } = taken;
+        self.draft = text;
+        self.dropped = dropped;
+        names.append(&mut self.names);
+        self.names = names;
+    }
 }
 
 /// A model that takes over when the answer that is arriving has finished.
@@ -1109,7 +1125,43 @@ impl ChatWindow {
             return;
         }
         // The folder may have gone while the question stood, or be back.
-        let started = asked.started.again();
+        // The disk may be a slow one, so the window looks beside its own
+        // work, and the chat is on its way here until then.
+        self.fetching = true;
+        let agreed = self.stakes().asks();
+        let before = asked.started.clone();
+        let looking = cx.background_spawn(async move { before.again() });
+        cx.spawn_in(window, async move |this, cx| {
+            let started = looking.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_in(asked, started, agreed, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Goes on with the chat the person said yes to, now that its folder
+    /// was looked at. Asks again when something is not as the question
+    /// said. `agreed` says whether the question named something that stops.
+    fn open_in(
+        &mut self,
+        asked: Opening,
+        started: StartedIn,
+        agreed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetching = false;
+        cx.notify();
+        if self.is_moving() || self.shutdown.is_none() {
+            self.joined(window, cx);
+            return;
+        }
+        // The question shows what stops as it is now.
+        if !agreed && self.stakes().asks() {
+            self.opening = Some(asked);
+            return;
+        }
         if started != asked.started {
             self.opening = Some(Opening {
                 was_lost: asked.was_lost || matches!(started, StartedIn::Lost(_)),
@@ -1148,15 +1200,15 @@ impl ChatWindow {
     }
 
     /// Starts a chat with nothing in it, unless this is one.
-    pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.turns.is_empty() {
-            self.go(Going::New, cx);
+            self.go(Going::New, window, cx);
         }
     }
 
     /// Leaves this chat for another, after a question when that would stop
     /// something.
-    fn go(&mut self, to: Going, cx: &mut Context<Self>) {
+    fn go(&mut self, to: Going, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_moving() || self.fetching || self.shutdown.is_none() {
             return;
         }
@@ -1168,17 +1220,41 @@ impl ChatWindow {
             self.going = Some(to);
             cx.notify();
         } else {
-            self.gone(to, cx);
+            self.gone(to, false, window, cx);
         }
     }
 
-    /// Tells whoever listens where the person goes.
-    fn gone(&mut self, to: Going, cx: &mut Context<Self>) {
+    /// Tells whoever listens where the person goes. A folder is looked at
+    /// first. The disk may be a slow one, so that is done beside the
+    /// window's own work. `agreed` says whether the person said yes to what
+    /// stops here.
+    fn gone(&mut self, to: Going, agreed: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.going = None;
-        match to {
-            Going::New => cx.emit(NewChat),
-            Going::Folder(folder) => cx.emit(FolderChosen(folder)),
-        }
+        let folder = match to {
+            Going::New => return cx.emit(NewChat),
+            Going::Folder(Err(none)) => return cx.emit(FolderChosen(Err(none))),
+            Going::Folder(Ok(folder)) => folder,
+        };
+        self.fetching = true;
+        cx.notify();
+        let looking = cx.background_spawn(async move { engine::folder_here(Some(&folder)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = looking.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.fetching = false;
+                cx.notify();
+                if this.is_moving() || this.shutdown.is_none() {
+                    this.joined(window, cx);
+                } else if !agreed && this.stakes().asks() {
+                    // Something was started meanwhile.
+                    this.asking = None;
+                    this.going = Some(Going::Folder(folder));
+                } else {
+                    cx.emit(FolderChosen(folder));
+                }
+            });
+        })
+        .detach();
     }
 
     /// The person's answer to whether this chat may be left. The question
@@ -1189,7 +1265,7 @@ impl ChatWindow {
         };
         cx.notify();
         if leave && !self.is_moving() && self.shutdown.is_some() {
-            self.gone(to, cx);
+            self.gone(to, true, window, cx);
         } else {
             self.joined(window, cx);
         }
@@ -1331,21 +1407,23 @@ impl ChatWindow {
 
     /// Asks the person for a folder and tells whoever listens which one
     /// they picked. Nothing changes if they pick none.
-    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Use this folder".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(folders))) = picked.await else {
                 return;
             };
             let Some(folder) = folders.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.go(Going::Folder(Ok(folder)), cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.go(Going::Folder(Ok(folder)), window, cx);
+            });
         })
         .detach();
     }
@@ -1713,7 +1791,7 @@ impl ChatWindow {
                 }
             }
             Fix::PickModel => self.show_the_pick(window, cx),
-            Fix::NewChat => self.new_chat(cx),
+            Fix::NewChat => self.new_chat(window, cx),
         }
     }
 
@@ -2159,7 +2237,7 @@ impl ChatWindow {
             .label(moved::back(from, self.tools_folder(), home))
             .outline()
             .disabled(self.is_moving() || self.fetching)
-            .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)));
+            .on_click(cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)));
         let read = Button::new("moved-ok")
             .label("OK")
             .accessibility_label("Put the note about the folder away")
@@ -2978,10 +3056,12 @@ impl ChatWindow {
     }
 
     /// `text` on its way to another folder than the one the tools work in.
-    pub(super) fn taken_from_here(&self, text: &str) -> Taken {
+    /// The answer reads the disk, so it is not for the window's own thread.
+    pub(super) fn taking_from_here(&self, text: String) -> impl FnOnce() -> Taken + Send + use<> {
         let files = self.picks.as_ref();
         let pictures = files.map_or_else(Vec::new, |files| files.drops.mentions());
-        named::taken(text, &pictures, self.tools_folder())
+        let folder = self.tools_folder().map(Path::to_path_buf);
+        move || named::taken(&text, &pictures, folder.as_deref())
     }
 
     /// What the draft names of the folder the window was in before.
@@ -3689,7 +3769,9 @@ impl ChatWindow {
                         .tooltip("Starts a new chat with tools in the folder you pick")
                         .outline()
                         .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                        ),
                 ),
         }
     }

@@ -606,7 +606,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .disabled(shown.moving || fresh)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.back_to_the_chat(window, cx);
-                    this.new_chat(cx);
+                    this.new_chat(window, cx);
                 })),
         )
         .child(open_card(shown, palette, cx))

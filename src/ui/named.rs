@@ -153,6 +153,27 @@ mod tests {
     }
 
     #[test]
+    fn what_was_named_two_folders_ago_is_still_told_of() {
+        use crate::ui::window::Brought;
+
+        let folder = project();
+        let draft = "See @a.png, @notes.md and @older.md";
+        let mut brought = Brought {
+            draft: draft.to_owned(),
+            names: vec!["@older.md".to_owned()],
+            ..Brought::default()
+        };
+        brought.takes(taken(draft, &pictures(), Some(folder.path())));
+        let picture = folder.path().join("a.png");
+        assert_eq!(
+            brought.draft,
+            format!("See {}, @notes.md and @older.md", picture.display())
+        );
+        assert_eq!(brought.names, ["@notes.md", "@older.md"]);
+        assert_eq!(brought.dropped.len(), 1);
+    }
+
+    #[test]
     fn an_at_sign_that_names_no_file_is_left_alone() {
         let folder = project();
         for text in ["ask @dana", "me@a.png", "@\"notes.md", "@", "!cat @a.png"] {
