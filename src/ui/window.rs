@@ -83,10 +83,6 @@ actions!(
     ]
 );
 
-/// How much sooner a model's long name is cut short under the message box
-/// than the place its requests go to, which stands beside it.
-const NAME_GIVES_WAY: f32 = 100.0;
-
 /// How long a model may take to join again before the window says that it
 /// does. Most are there sooner, and a line that comes and goes is noise.
 const SAID_AFTER: Duration = Duration::from_secs(1);
@@ -3428,8 +3424,10 @@ impl ChatWindow {
                 .unwrap_or_else(|| turns::idle_hint(self.picks.is_some()).to_owned())
         };
         // What is happening now takes a line of its own where both do not
-        // fit on one. A model's name that is too long even then is cut short,
-        // and what stands after it is not.
+        // fit on one. In a narrow window what answers goes on over more lines
+        // too, so the address does not push the model's name away. A name
+        // that is too long even for a line of its own is cut short, and what
+        // stands after it is not.
         h_flex()
             .flex_wrap()
             .justify_between()
@@ -3439,9 +3437,10 @@ impl ChatWindow {
             .text_color(palette.mute)
             .child(
                 h_flex()
+                    .flex_wrap()
                     .min_w_0()
                     .max_w_full()
-                    .gap(space::S3)
+                    .gap_x(space::S3)
                     .child(
                         Button::new("answers")
                             .accessibility_label(format!("{model} · {effort}"))
@@ -3449,7 +3448,7 @@ impl ChatWindow {
                             .ghost()
                             .xsmall()
                             .min_w_0()
-                            .flex_shrink(NAME_GIVES_WAY)
+                            .max_w_full()
                             .child(
                                 h_flex()
                                     .min_w_0()
@@ -3460,7 +3459,9 @@ impl ChatWindow {
                                 cx.listener(|this, _, window, cx| this.toggle_models(window, cx)),
                             ),
                     )
-                    .children(place.map(|place| div().min_w_0().truncate().child(place)))
+                    .children(
+                        place.map(|place| div().min_w_0().max_w_full().truncate().child(place)),
+                    )
                     .children(self.takes_over_next().map(|name| {
                         div()
                             .flex_none()
