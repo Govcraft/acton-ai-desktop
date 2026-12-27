@@ -47,8 +47,49 @@ pub enum Stands {
     Going,
     /// It is done.
     Done(Done),
-    /// It could not be done, and why.
+    /// Nothing was done, and why.
     Failed(Arc<str>),
+    /// Nobody said in time which files went back. Some may have, and some
+    /// may be on their way.
+    Unknown,
+}
+
+/// Why there is no [`Done`] to show for a going back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotDone {
+    /// No file was touched, and why.
+    NotTried(Arc<str>),
+    /// Files may have gone back, but nobody said which.
+    Unknown,
+}
+
+impl NotDone {
+    /// What the model is told of it before the next question. `None` when no
+    /// file was touched.
+    ///
+    /// The files cannot be named, so it has to look at each one again.
+    #[must_use]
+    pub fn note(&self, going: &Going) -> Option<String> {
+        match self {
+            Self::NotTried(_) => None,
+            Self::Unknown => {
+                let wanted = match going.did {
+                    Did::PutBack => format!(
+                        "The person had files put back to how they were before the message \"{}\".",
+                        excerpt(&going.message)
+                    ),
+                    Did::Undid => {
+                        "The person had an earlier putting back of files undone.".to_owned()
+                    }
+                };
+                Some(format!(
+                    "{wanted} It is not known which files that changed. Files you wrote or edited \
+                     may be different on disk now, or gone: read each one again before you change \
+                     it."
+                ))
+            }
+        }
+    }
 }
 
 /// What the person can pick from.
@@ -329,7 +370,7 @@ impl Returning {
         let before = match &open.stands {
             Stands::Offered(offer) => offer.undo.clone(),
             Stands::Done(done) => done.undo.clone(),
-            Stands::Looking | Stands::Going | Stands::Failed(_) => None,
+            Stands::Looking | Stands::Going | Stands::Failed(_) | Stands::Unknown => None,
         }?;
         open.stands = Stands::Going;
         Some(Going {
@@ -341,15 +382,20 @@ impl Returning {
     }
 
     /// The files are back, or are not. Says whether this was waited for.
-    pub(super) fn came(&mut self, result: Result<Done, Arc<str>>) -> bool {
+    pub(super) fn came(&mut self, result: Result<Done, NotDone>) -> bool {
         if !self.is_going() {
             return false;
         }
         if let Some(open) = self.open.as_mut() {
-            self.told |= result.as_ref().is_ok_and(|done| !done.files.is_empty());
+            self.told |= match &result {
+                Ok(done) => !done.files.is_empty(),
+                Err(NotDone::NotTried(_)) => false,
+                Err(NotDone::Unknown) => true,
+            };
             open.stands = match result {
                 Ok(done) => Stands::Done(done),
-                Err(why) => Stands::Failed(why),
+                Err(NotDone::NotTried(why)) => Stands::Failed(why),
+                Err(NotDone::Unknown) => Stands::Unknown,
             };
         }
         true
@@ -549,6 +595,28 @@ mod tests {
         assert!(!undone.contains("No longer"));
         // Nothing changed, so there is nothing to tell.
         assert_eq!(done(Did::PutBack, &[]).note("Write both."), None);
+    }
+
+    #[test]
+    fn a_going_back_nobody_heard_the_end_of_is_told_as_one() {
+        let going = |did| Going {
+            before: TurnId::new(),
+            also: Vec::new(),
+            did,
+            message: Arc::from("Write both."),
+        };
+        for did in [Did::PutBack, Did::Undid] {
+            let note = NotDone::Unknown
+                .note(&going(did))
+                .expect("files may differ");
+            assert!(note.contains("not known which files"), "{note}");
+            assert!(
+                note.contains("read each one again before you change it"),
+                "{note}"
+            );
+        }
+        let untouched = NotDone::NotTried(Arc::from("no list"));
+        assert_eq!(untouched.note(&going(Did::PutBack)), None);
     }
 
     #[test]

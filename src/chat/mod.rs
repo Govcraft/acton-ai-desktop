@@ -12,7 +12,7 @@ pub mod state;
 pub mod tools;
 mod turn;
 
-pub use back::{Back, Did, Done, Going, Offer, PutFile, Stands, offer};
+pub use back::{Back, Did, Done, Going, NotDone, Offer, PutFile, Stands, offer};
 pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
 pub use session::Intent;

@@ -28,6 +28,11 @@ use crate::theme::{Palette, Type, Typeset as _, size, space};
 /// What the button on a message says.
 pub const NAME: &str = "Go back";
 
+/// What the card says when nobody said in time what went back.
+const UNKNOWN: &str = "It is not known which files went back: there was no answer in time. Some \
+                       may still be on their way. The model is told to read files again before it \
+                       changes them. Looking again shows how they are now.";
+
 /// What the transcript needs to draw going back in a chat that has it.
 #[derive(Clone)]
 pub struct Returns {
@@ -235,6 +240,19 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
             note(format!("Not done: {}", make_safe(why)), palette),
             row([close("Close")]),
         ],
+        Stands::Unknown => {
+            let at = at.clone();
+            let look = press(
+                format!("back-look-{turn}"),
+                "Look again",
+                tooling,
+                move |this, app, cx| this.go_back(at.clone(), app, cx),
+            )
+            .outline()
+            .small()
+            .disabled(returns.busy);
+            vec![note(UNKNOWN, palette), row([look, close("Close")])]
+        }
         Stands::Done(done) => {
             let left = done
                 .left

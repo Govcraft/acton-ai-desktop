@@ -27,7 +27,7 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::Queue;
-use super::back::{Back, Done, Going, Returning, Stands};
+use super::back::{Back, Done, Going, NotDone, Returning, Stands};
 use super::look::{Look, WasSent};
 use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
@@ -832,7 +832,7 @@ pub enum Event {
     /// what the model is told about it.
     FilesPutBack {
         /// What came of it.
-        result: Result<Done, Arc<str>>,
+        result: Result<Done, NotDone>,
         /// When.
         at: Instant,
     },
@@ -2714,7 +2714,7 @@ mod tests {
     fn a_going_back_that_fails_says_why_and_lets_the_chat_go_on() {
         let mut state = returning(Stands::Going);
         let why: Arc<str> = Arc::from("the disk is gone");
-        let result = Err(Arc::clone(&why));
+        let result = Err(NotDone::NotTried(Arc::clone(&why)));
         state.apply(Event::FilesPutBack {
             result,
             at: Instant::now(),
@@ -2723,6 +2723,26 @@ mod tests {
         assert_eq!(back.stands, Stands::Failed(why));
         assert!(!state.view().told);
         assert!(!submit(&mut state, "two", Instant::now()).1.is_empty());
+    }
+
+    #[test]
+    fn a_going_back_nobody_heard_the_end_of_is_not_a_failed_one() {
+        let at = Instant::now();
+        let mut state = returning(Stands::Going);
+        state.apply(Event::FilesPutBack {
+            result: Err(NotDone::Unknown),
+            at,
+        });
+        let back = state.view().back.expect("the card says so");
+        assert_eq!(back.stands, Stands::Unknown);
+        // The model was told that files may differ.
+        assert!(state.view().told);
+        // Nothing is known that could be undone, but the person can look.
+        assert_eq!(state.apply(Event::UndoRequested), []);
+        let looks = state.apply(Event::GoingBack {
+            at: back.at.clone(),
+        });
+        assert_eq!(looks, [Effect::ListChanges { at: back.at }]);
     }
 
     fn waiting(state: &ChatState) -> Vec<String> {

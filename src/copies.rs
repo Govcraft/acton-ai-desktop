@@ -25,7 +25,7 @@ use acton_ai::prelude::ActonAI;
 use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
 
-use crate::chat::Going;
+use crate::chat::{Going, NotDone};
 use crate::library::{CopiesPlace, OpenChat};
 
 /// How long the engine gets to answer about the copies. A question waits
@@ -125,18 +125,18 @@ impl Copies {
     ///
     /// # Errors
     ///
-    /// Says why when nothing was tried, and when the engine does not say
-    /// in time what came of it. Files may have gone back then, and looking
-    /// at the changes once more shows it.
-    pub async fn put_back(&self, going: &Going) -> Result<Restored, Arc<str>> {
+    /// Says why when nothing was tried. That is told apart from an engine
+    /// that does not say in time what came of it: files may have gone back
+    /// then, and looking at the changes once more shows it.
+    pub async fn put_back(&self, going: &Going) -> Result<Restored, NotDone> {
         let back = PutBack::new(self.chat.conversation().clone(), going.before.clone());
         let back = going.also.iter().fold(back, PutBack::and);
         self.kept
             .ask_with_timeout(back, WAIT_FOR_FILES)
             .await
-            .map_err(|error| Arc::from(error.to_string()))?
+            .map_err(|error| unheard(&error))?
             .result
-            .map_err(|error| Arc::from(error.to_string()))
+            .map_err(|error| NotDone::NotTried(Arc::from(error.to_string())))
     }
 
     /// Lets go of the chat, for the engine that is about to stop. No turn of
@@ -146,6 +146,38 @@ impl Copies {
         let let_go = LetGoOfFiles::new(chat.conversation().clone());
         if let Err(error) = kept.ask_with_timeout(let_go, WAIT).await {
             tracing::warn!(%error, "the copies of a chat's files may still be held");
+        }
+    }
+}
+
+/// What no answer says about the files that were to go back. Only a request
+/// that never reached the engine's actor is sure to have changed nothing.
+fn unheard(error: &AskError) -> NotDone {
+    match error {
+        AskError::Undeliverable | AskError::Cancelled => {
+            NotDone::NotTried(Arc::from(error.to_string()))
+        }
+        _ => {
+            tracing::warn!(%error, "it is not known which files went back");
+            NotDone::Unknown
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_request_that_never_arrived_changed_nothing() {
+        for error in [AskError::Undeliverable, AskError::Cancelled] {
+            assert!(matches!(unheard(&error), NotDone::NotTried(_)));
+        }
+        let late = AskError::TimedOut {
+            after: WAIT_FOR_FILES,
+        };
+        for error in [AskError::NoReply, late] {
+            assert_eq!(unheard(&error), NotDone::Unknown);
         }
     }
 }

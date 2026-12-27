@@ -177,7 +177,7 @@ async fn went(bridge: &mut Bridge, intent: Intent, did: Did) -> Fallible<Done> {
     let view = until(bridge, |view| {
         view.back.as_ref().is_some_and(|back| match &back.stands {
             Stands::Done(done) => done.did == did,
-            Stands::Failed(_) => true,
+            Stands::Failed(_) | Stands::Unknown => true,
             _ => false,
         })
     })
