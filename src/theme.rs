@@ -344,8 +344,23 @@ pub mod size {
     /// The most height a text gets that is read before a question about it
     /// is answered. A longer one scrolls.
     pub const READING: Pixels = px(200.0);
+    /// The most of the window's height the questions that belong to no answer
+    /// take together. More of them scroll.
+    pub const QUESTIONS_SHARE: f32 = 0.55;
+    /// The most height the list of what is left of deleted chats takes from
+    /// the saved ones. A longer one scrolls.
+    pub const REMAINS: Pixels = px(160.0);
+    /// The height of a picture beside the message box.
+    pub const PICTURE: Pixels = px(56.0);
+    /// The most width it takes there.
+    pub const PICTURE_WIDEST: Pixels = px(112.0);
     /// The width of the keys and names on the help page.
     pub const HELP_WITH: Pixels = px(210.0);
+    /// The most width a page of figures takes, so that a figure stays near
+    /// what it is the figure of.
+    pub const FIGURES: Pixels = px(640.0);
+    /// The most of an answer that is shown at once where it is checked.
+    pub const ANSWER: Pixels = px(260.0);
     /// The least of it that a low window leaves.
     pub const READING_LEAST: Pixels = px(72.0);
 }

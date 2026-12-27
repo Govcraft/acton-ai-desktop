@@ -4,14 +4,19 @@
 //! back to the window as a call, and from there to the library as an
 //! intent or to the shell as an event: the sidebar changes nothing itself.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use acton_ai::attention::Standing;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, Entity, SharedString, Stateful, div};
+use gpui_kit::{ClipboardItem, Context, Div, Entity, SharedString, Stateful, div};
 
-use super::format;
-use super::window::ChatWindow;
+use super::found::{self, Finding, Found};
+use super::window::{ChatWindow, Way};
+use super::{calling, format};
 use crate::library::{ChatId, LibraryView, Listed};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -29,14 +34,29 @@ pub(super) struct Shown<'a> {
     pub(super) folder_note: Option<String>,
     /// How many turns the chat that is open has.
     pub(super) turns: usize,
-    /// Whether an answer is arriving. The chat stays until it has.
-    pub(super) busy: bool,
+    /// How the chat that is open stands.
+    pub(super) standing: Standing,
+    /// Whether the chat goes back or to another engine just now. It stays
+    /// until that is done.
+    pub(super) moving: bool,
+    /// Whether something runs in the chat, so that leaving it is asked
+    /// about first.
+    pub(super) asks: bool,
     /// The chat the person asked to delete, until they say yes or no.
     pub(super) confirming: Option<&'a ChatId>,
     /// The chat the person is giving a title, and the field they type in.
     pub(super) renaming: Option<(&'a ChatId, &'a Entity<InputState>)>,
     /// Why a chat was not opened, until the person has read it.
     pub(super) note: Option<&'a SharedString>,
+    /// The chats whose earlier versions are shown.
+    pub(super) unfolded: &'a HashSet<ChatId>,
+    /// Whether there are chats to find.
+    pub(super) can_find: bool,
+    /// The field that finds a chat.
+    pub(super) finding: &'a Finding,
+    /// What is typed there, and what it finds. `None` when nothing is
+    /// typed.
+    pub(super) found: Option<(SharedString, Found<'a>)>,
     /// The time now, in seconds since 1970, for saying how long ago.
     pub(super) now: u64,
 }
@@ -97,7 +117,18 @@ fn renaming<'a>(shown: &Shown<'a>, chat: &ChatId) -> Option<&'a Entity<InputStat
 /// The chat that is open, as a card. It is always there, also for a chat
 /// in which nothing was said yet and which is therefore not saved. Once
 /// it is saved it can be given a title here.
+///
+/// How the chat stands takes the place of how long it is, while there is
+/// something to say about it.
 fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let state = calling::mark(shown.standing, palette).unwrap_or_else(|| {
+        div()
+            .min_w_0()
+            .truncate()
+            .typeset(Type::META)
+            .text_color(palette.mute)
+            .child(format::turn_count(shown.turns))
+    });
     let card = v_flex()
         .px(space::S4)
         .py(space::S3)
@@ -107,12 +138,9 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
         .border_1()
         .border_color(palette.line);
     let Some(open) = shown.open else {
-        return card.child(name_line(&shown.title, Type::UI_STRONG)).child(
-            div()
-                .typeset(Type::META)
-                .text_color(palette.mute)
-                .child(format::turn_count(shown.turns)),
-        );
+        return card
+            .child(name_line(&shown.title, Type::UI_STRONG))
+            .child(state);
     };
     if let Some(input) = renaming(shown, &open.id) {
         return card.child(title_field(&open.id, input, &shown.title, cx));
@@ -129,14 +157,7 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
             h_flex()
                 .gap(space::S2)
                 .justify_between()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .typeset(Type::META)
-                        .text_color(palette.mute)
-                        .child(format::turn_count(shown.turns)),
-                )
+                .child(state)
                 .child(
                     Button::new("rename-open-chat")
                         .label("Rename")
@@ -158,7 +179,13 @@ fn name_line(name: &str, face: Type) -> Div {
 }
 
 /// The question a deletion asks before anything is gone.
-fn confirm(chat: &Listed, name: &str, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+fn confirm(
+    chat: &Listed,
+    name: &str,
+    stays: Option<String>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
     let gone = chat.id.clone();
     v_flex()
         .gap(space::S2)
@@ -168,6 +195,12 @@ fn confirm(chat: &Listed, name: &str, palette: Palette, cx: &Context<ChatWindow>
                 .text_color(palette.warn)
                 .child("Delete this chat? It cannot be brought back."),
         )
+        .children(stays.map(|stays| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(stays)
+        }))
         .child(
             h_flex()
                 .gap(space::S3)
@@ -190,46 +223,82 @@ fn confirm(chat: &Listed, name: &str, palette: Palette, cx: &Context<ChatWindow>
         )
 }
 
+/// What a chat that was found shows beside what every row does.
+struct Hit {
+    /// Whether the keys are at it.
+    marked: bool,
+    /// Why it was found, where its name does not say it.
+    why: Vec<String>,
+}
+
 /// One saved chat. The whole row opens it for a pointer, and the buttons
 /// do the same for the keyboard and for a screen reader.
 fn row(
     chat: &Listed,
+    hit: Option<&Hit>,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> Stateful<Div> {
-    let name = format::chat_name(chat);
+    let name = format::entry_name(chat);
     let row = v_flex()
         .id(SharedString::from(format!("chat-{}", chat.id)))
         .px(space::S4)
         .py(space::S3)
         .gap(space::S1)
-        .rounded(size::RADIUS);
+        .rounded(size::RADIUS)
+        .when(hit.is_some_and(|hit| hit.marked), |row| {
+            row.bg(palette.wash(palette.ink))
+        });
     if let Some(input) = renaming(shown, &chat.id) {
         return row
             .bg(palette.surf)
             .child(title_field(&chat.id, input, &name, cx));
     }
-    let row = row.child(name_line(&name, Type::UI));
+    let row = match hit {
+        // What was found may be at the end of the name.
+        Some(_) => row.child(
+            div()
+                .typeset(Type::UI)
+                .child(SharedString::from(name.clone())),
+        ),
+        None => row.child(name_line(&name, Type::UI)),
+    };
     if shown.confirming == Some(&chat.id) {
-        return row
-            .bg(palette.wash(palette.warn))
-            .child(confirm(chat, &name, palette, cx));
+        return row.bg(palette.wash(palette.warn)).child(confirm(
+            chat,
+            &name,
+            stays(shown, chat),
+            palette,
+            cx,
+        ));
     }
     let (picked, by_button, asked) = (chat.clone(), chat.clone(), chat.id.clone());
     let renamed = chat.clone();
-    let tooltip = if shown.busy {
-        "After the answer that is arriving. Stop it to switch now."
+    let tooltip = if shown.moving {
+        "In a moment. This chat is still being changed."
+    } else if chat.elsewhere {
+        // It can still be tried: the other window may have closed since.
+        "Another window has this chat open. Close it there first."
+    } else if shown.asks {
+        "Goes on with this chat. Asks first, because something still runs."
     } else {
         "Goes on with this chat. The one that is open stays saved."
     };
+    let why = hit.map(|hit| hit.why.as_slice()).unwrap_or_default();
     let row = row
+        .children(why.iter().map(|why| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.text)
+                .child(SharedString::from(why.clone()))
+        }))
         .child(
             div()
                 .truncate()
                 .typeset(Type::META)
                 .text_color(palette.mute)
-                .child(format::chat_meta(chat, shown.now)),
+                .child(format::entry_meta(chat, shown.now)),
         )
         .child(
             h_flex()
@@ -241,7 +310,7 @@ fn row(
                         .tooltip(tooltip)
                         .ghost()
                         .xsmall()
-                        .disabled(shown.busy)
+                        .disabled(shown.moving)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // The row under the button hears the same
                             // click.
@@ -274,7 +343,7 @@ fn row(
                         })),
                 ),
         );
-    if shown.busy {
+    if shown.moving {
         return row;
     }
     row.cursor_pointer()
@@ -283,6 +352,65 @@ fn row(
             this.back_to_the_chat(window, cx);
             this.open_saved(&picked, cx);
         }))
+}
+
+/// Which chats stay with some of the messages of one that is deleted.
+fn stays(shown: &Shown<'_>, chat: &Listed) -> Option<String> {
+    let shared = shown
+        .saved
+        .shared
+        .as_ref()
+        .filter(|shared| shared.chat == chat.id)?;
+    let chats = shown.saved.chats.iter();
+    let names: Vec<String> = chats
+        .filter(|chat| shared.also_in.contains(&chat.id))
+        .map(format::entry_name)
+        .collect();
+    format::stays(&names)
+}
+
+/// The earlier versions of a chat, behind a button that says how many
+/// there are. `None` for a chat without any.
+fn versions(
+    of: &ChatId,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Option<Div> {
+    let chats = shown.saved.chats.iter();
+    let earlier: Vec<&Listed> = chats
+        .filter(|chat| chat.under.as_ref() == Some(of))
+        // The one that is open has its card.
+        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id))
+        .collect();
+    if earlier.is_empty() {
+        return None;
+    }
+    let open = shown.unfolded.contains(of);
+    let chat = of.clone();
+    Some(
+        v_flex()
+            .pl(space::S4)
+            .gap(space::S1)
+            .child(
+                h_flex().child(
+                    Button::new(SharedString::from(format!("versions-{of}")))
+                        .label(format::versions(earlier.len(), open))
+                        .tooltip("What the chat held before you went back to an earlier message.")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.unfold_versions(&chat, cx);
+                        })),
+                ),
+            )
+            .children(
+                earlier
+                    .into_iter()
+                    .filter(|_| open)
+                    .map(|chat| row(chat, None, shown, palette, cx)),
+            ),
+    )
 }
 
 /// What went wrong last, with a way to put it away.
@@ -317,18 +445,146 @@ fn notice(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opti
     )
 }
 
+/// What is left of the chats the person deleted, every path of it, with a
+/// way to take the list along and one to put it away.
+fn remains(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option<Div> {
+    let left = &shown.saved.remains;
+    if left.is_empty() {
+        return None;
+    }
+    let copied = left.join("\n");
+    Some(
+        v_flex()
+            .px(space::S3)
+            .gap(space::S2)
+            .typeset(Type::SMALL)
+            .child(
+                div()
+                    .text_color(palette.warn)
+                    .child(format::remains(left.len())),
+            )
+            .child(
+                v_flex()
+                    .id("chat-remains")
+                    .max_h(size::REMAINS)
+                    .overflow_y_scroll()
+                    .gap(space::S2)
+                    .text_color(palette.text)
+                    .children(
+                        left.iter()
+                            .map(|said| div().child(SharedString::from(Arc::clone(said)))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(space::S2)
+                    .child(
+                        Button::new("chat-remains-copy")
+                            .label("Copy the list")
+                            .accessibility_label("Copy the list of what is left of deleted chats")
+                            .outline()
+                            .xsmall()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            }),
+                    )
+                    .child(
+                        Button::new("chat-remains-read")
+                            .label("OK")
+                            .accessibility_label("Put the list of what is left away")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, _| this.read_remains())),
+                    ),
+            ),
+    )
+}
+
+/// The field that finds a saved chat, with what there is to say of what it
+/// found. The keys go through the list while the person types.
+fn finder(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let says = shown.found.as_ref().map(|(_, found)| found.says());
+    v_flex()
+        .px(space::S3)
+        .gap(space::S2)
+        .child(
+            div()
+                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    this.step_found(Way::Up, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    this.step_found(Way::Down, cx);
+                }))
+                .child(
+                    Input::new(&shown.finding.input)
+                        .xsmall()
+                        .aria_label(found::FIND),
+                ),
+        )
+        .children(says.map(|says| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(says)
+        }))
+}
+
+/// The chats that were found, each by itself, with the one the keys are at.
+fn hits(
+    words: &str,
+    found: &Found<'_>,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Vec<Stateful<Div>> {
+    let at = found.place(shown.finding.marked.as_ref());
+    let chats = found.chats.iter().enumerate();
+    chats
+        .map(|(place, chat)| {
+            let hit = Hit {
+                marked: place == at,
+                why: found::why(chat, &format::entry_name(chat), words),
+            };
+            row(chat, Some(&hit), shown, palette, cx)
+        })
+        .collect()
+}
+
+/// The saved chats, the one used last first, each with its earlier
+/// versions. The one that is open has its card.
+fn all(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Vec<Div> {
+    let chats = shown.saved.chats.iter();
+    chats
+        .filter(|chat| chat.under.is_none())
+        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id))
+        .map(|chat| {
+            v_flex()
+                .child(row(chat, None, shown, palette, cx))
+                .children(versions(&chat.id, shown, palette, cx))
+        })
+        .collect()
+}
+
 /// The chats, as they stand in the sidebar between the folder and the
 /// sign-in: a way to a new chat, the chat that is open, and the saved
 /// ones, the one used last first.
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A chat in which nothing was said is a new chat already.
     let fresh = shown.turns == 0;
-    let others = shown
-        .saved
-        .chats
-        .iter()
-        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id));
-    let rows: Vec<Stateful<Div>> = others.map(|chat| row(chat, shown, palette, cx)).collect();
+    let list = v_flex()
+        .id("saved-chats")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&shown.finding.scrolled)
+        .gap(space::S1);
+    let list = match &shown.found {
+        Some((words, found)) => list.children(hits(words, found, shown, palette, cx)),
+        None => list.children(all(shown, palette, cx)),
+    };
+    let of_the_open = shown
+        .open
+        .and_then(|open| versions(&open.id, shown, palette, cx));
     v_flex()
         .flex_1()
         .min_h_0()
@@ -336,22 +592,25 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .child(
             Button::new("new-chat")
                 .label("New chat")
-                .tooltip(if shown.busy {
-                    "After the answer that is arriving. Stop it to start one now."
+                .tooltip(if shown.moving {
+                    "In a moment. This chat is still being changed."
                 } else if fresh {
                     "This is a new chat already."
+                } else if shown.asks {
+                    "Starts a chat with nothing in it. Asks first, because something still runs."
                 } else {
                     "Starts a chat with nothing in it. The one that is open stays saved."
                 })
                 .outline()
                 .small()
-                .disabled(shown.busy || fresh)
+                .disabled(shown.moving || fresh)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.back_to_the_chat(window, cx);
-                    this.new_chat(cx);
+                    this.new_chat(window, cx);
                 })),
         )
         .child(open_card(shown, palette, cx))
+        .children(of_the_open)
         .children(format::keeps_note(shown.saved.keeps).map(|note| {
             div()
                 .px(space::S3)
@@ -360,19 +619,16 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .child(note)
         }))
         .children(notice(shown, palette, cx))
-        .children((!rows.is_empty()).then(|| {
-            div()
-                .px(space::S3)
-                .pt(space::S3)
-                .child(label("SAVED CHATS", palette))
-        }))
-        .child(
-            v_flex()
-                .id("saved-chats")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .gap(space::S1)
-                .children(rows),
-        )
+        .children(remains(shown, palette, cx))
+        .when(shown.can_find, |panel| {
+            panel
+                .child(
+                    div()
+                        .px(space::S3)
+                        .pt(space::S3)
+                        .child(label("SAVED CHATS", palette)),
+                )
+                .child(finder(shown, palette, cx))
+        })
+        .child(list)
 }

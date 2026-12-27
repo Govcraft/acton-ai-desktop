@@ -6,8 +6,8 @@
 //! returned, and clicking again closes it.
 //!
 //! A call that waits for a yes is open and stays open. It shows what will
-//! run, where, and what the sandbox really keeps in, above the three answers
-//! the `acton-ai` command also offers. A long command or change shows its
+//! run, where, and what the sandbox really keeps in, above the answers the
+//! `acton-ai` command also offers. A long command or change shows its
 //! start and its end with a count of what is between, and all of it on a
 //! click. A call too long to show in full cannot be allowed from here.
 //!
@@ -22,7 +22,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use acton_ai::approval::{Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, outcome};
+use acton_ai::approval::{
+    Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, make_safe, outcome,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
@@ -31,12 +33,15 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
 use serde_json::Value;
 
+use super::back::Returns;
 use super::came::{self, Seen};
 use super::format;
+use super::reason::{self, Reasons};
+use super::remedy::Fix;
 use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
-use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, ToolCall};
+use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, Said, ToolCall};
 use crate::servers::{self, Server};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -49,6 +54,24 @@ pub type CallKey = SharedString;
 /// The key of the call at `index` of an answer.
 pub fn key(answer: &EntryId, index: usize) -> CallKey {
     format!("{answer}-call-{index}").into()
+}
+
+/// The key of the call at `index` among those the person was asked about
+/// for the agents of an answer.
+pub fn agents_key(answer: &EntryId, index: usize) -> CallKey {
+    format!("{answer}-agent-{index}").into()
+}
+
+/// The key of the skill a message started: the question of `row`, or what
+/// was said at the place `said` of the answer `row`.
+pub fn skill_key(row: &EntryId, said: Option<usize>) -> CallKey {
+    let place = said.map_or_else(String::new, |said| format!("-said-{said}"));
+    format!("{row}{place}-skill").into()
+}
+
+/// The key of a question that belongs to no answer.
+pub fn alone_key(approval: &ApprovalId) -> CallKey {
+    format!("{approval}-alone").into()
 }
 
 /// Names what a call returned, which is opened in full apart from what the
@@ -72,6 +95,18 @@ pub struct Tooling {
     /// The MCP servers whose tools the model has. Neither the folder nor
     /// the sandbox holds a call to one of those.
     pub servers: Arc<[Server]>,
+    /// What the person is writing to go with a no.
+    pub reasons: Rc<Reasons>,
+    /// Whether there is anything to show of what the last turn sent.
+    pub sent: bool,
+    /// Whether the answers in this chat can be checked.
+    pub checks: bool,
+    /// What there is to say about the records of the turns.
+    pub records: Option<SharedString>,
+    /// What the window can do about the last turn, where it failed.
+    pub fixes: Rc<[Fix]>,
+    /// What going back shows. `None` in a chat whose files have no copies.
+    pub returns: Option<Returns>,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
 }
@@ -97,12 +132,14 @@ pub enum Standing {
 #[must_use]
 pub const fn standing(tool: &ToolCall) -> Standing {
     match (&tool.consent, &tool.progress) {
-        (Consent::Declined | Consent::Unanswered, _) => Standing::DidNotRun,
+        (Consent::Declined { .. } | Consent::DeclinedAlready | Consent::Unanswered, _) => {
+            Standing::DidNotRun
+        }
         (Consent::Asking { .. }, Progress::Running) => Standing::Asking,
         (_, Progress::Running) => Standing::Running,
         (_, Progress::Finished { success: true, .. }) => Standing::Succeeded,
         (_, Progress::Finished { success: false, .. }) => Standing::Failed,
-        (_, Progress::Unfinished) => Standing::Unknown,
+        (_, Progress::Unfinished | Progress::CutOff) => Standing::Unknown,
     }
 }
 
@@ -132,9 +169,16 @@ const SUMMARY_MAX: usize = 72;
 /// went.
 #[must_use]
 pub fn note(tool: &ToolCall) -> String {
-    let allowed = match tool.consent {
+    let allowed = match &tool.consent {
         Consent::Asking { .. } => return "needs your OK".to_owned(),
-        Consent::Declined => return "declined by you · did not run".to_owned(),
+        Consent::Declined { words: Some(words) } => {
+            return format!("declined by you: {}", shown::one_line(words, SUMMARY_MAX));
+        }
+        Consent::Declined { words: None } => return "declined by you · did not run".to_owned(),
+        Consent::DeclinedAlready => return "already declined by you · did not run".to_owned(),
+        Consent::Unanswered if tool.progress == Progress::CutOff => {
+            return "not answered yet · most likely did not run".to_owned();
+        }
         Consent::Unanswered => return "not answered · did not run".to_owned(),
         Consent::NotAsked => None,
         Consent::Allowed => Some("allowed by you"),
@@ -142,7 +186,12 @@ pub fn note(tool: &ToolCall) -> String {
     };
     let came = match &tool.progress {
         Progress::Running => "running".to_owned(),
+        // What came of it is the agent's to know.
+        Progress::Unfinished if tool.agent.is_some() => {
+            return allowed.unwrap_or("allowed").to_owned();
+        }
         Progress::Unfinished => "the turn ended first".to_owned(),
+        Progress::CutOff => "may have partly run".to_owned(),
         Progress::Finished {
             success,
             summary,
@@ -191,15 +240,28 @@ pub enum Part<'a> {
     Text(&'a str),
     /// The call at this place in the answer's list of calls.
     Call(usize),
+    /// The call at this place among those the person was asked about for an
+    /// agent.
+    ForAgent(usize),
+    /// What the person said meanwhile, by its place in the answer's list.
+    Said(usize),
 }
 
-/// An answer's text and its calls in the order they happened.
+/// An answer's text, its calls and what the person said meanwhile, in the
+/// order they happened.
 ///
-/// Each call says how much text had arrived when it was made. The text is
-/// cut there. Text that is only white space is left out: it is the gap the
-/// model left around its call.
+/// Each call says how much text had arrived when it was made, and so does
+/// what the person said, which also knows how many calls came before it.
+/// The text is cut there. Text that is only white space is left out: it is
+/// the gap the model left around its call. A call of an agent's comes after
+/// everything else at its place, so after the call that started the agent.
 #[must_use]
-pub fn parts<'a>(text: &'a str, tools: &[ToolCall]) -> Vec<Part<'a>> {
+pub fn parts<'a>(
+    text: &'a str,
+    tools: &[ToolCall],
+    for_agents: &[ToolCall],
+    said: &[Said],
+) -> Vec<Part<'a>> {
     let mut parts = Vec::new();
     let mut from = 0;
     let push_text = |parts: &mut Vec<Part<'a>>, piece: &'a str| {
@@ -207,19 +269,51 @@ pub fn parts<'a>(text: &'a str, tools: &[ToolCall]) -> Vec<Part<'a>> {
             parts.push(Part::Text(piece));
         }
     };
-    for (index, tool) in tools.iter().enumerate() {
+    for (at, part) in with_agents(places(tools, said), for_agents) {
         // Never backwards, never past the end, and never inside a character.
-        let mut at = tool.at.clamp(from, text.len());
+        let mut at = at.clamp(from, text.len());
         while !text.is_char_boundary(at) {
             at -= 1;
         }
         let at = at.max(from);
         push_text(&mut parts, &text[from..at]);
-        parts.push(Part::Call(index));
+        parts.push(part);
         from = at;
     }
     push_text(&mut parts, &text[from..]);
     parts
+}
+
+/// The calls and what the person said between them, in order, each with
+/// how much of the text stands before it.
+fn places<'a>(tools: &[ToolCall], said: &[Said]) -> Vec<(usize, Part<'a>)> {
+    let mut said = said.iter().enumerate().peekable();
+    let mut places = Vec::new();
+    for (index, tool) in tools.iter().enumerate() {
+        while let Some((place, said)) = said.next_if(|(_, said)| said.after <= index) {
+            places.push((said.at, Part::Said(place)));
+        }
+        places.push((tool.at, Part::Call(index)));
+    }
+    places.extend(said.map(|(place, said)| (said.at, Part::Said(place))));
+    places
+}
+
+/// The `places` with the calls of agents among them.
+fn with_agents<'a>(
+    places: Vec<(usize, Part<'a>)>,
+    for_agents: &[ToolCall],
+) -> Vec<(usize, Part<'a>)> {
+    let mut agents = for_agents.iter().enumerate().peekable();
+    let mut all = Vec::with_capacity(places.len() + for_agents.len());
+    for (at, part) in places {
+        while let Some((index, call)) = agents.next_if(|(_, call)| call.at < at) {
+            all.push((call.at, Part::ForAgent(index)));
+        }
+        all.push((at, part));
+    }
+    all.extend(agents.map(|(index, call)| (call.at, Part::ForAgent(index))));
+    all
 }
 
 /// What decides how tall a call is drawn, apart from whether it is open.
@@ -398,7 +492,7 @@ pub(super) fn extent_note(
     key: &CallKey,
     whose: &str,
     what: &str,
-    turn: usize,
+    turn: Option<usize>,
     seen: Seen,
     tooling: &Tooling,
     palette: Palette,
@@ -447,7 +541,7 @@ pub(super) fn extent_note(
 fn details(
     key: &CallKey,
     tool: &ToolCall,
-    turn: usize,
+    turn: Option<usize>,
     tooling: &Tooling,
     palette: Palette,
 ) -> (Div, Seen) {
@@ -459,10 +553,20 @@ fn details(
         }
     };
     let (given, seen) = given(key, tool, extent(key), palette);
+    // What came back of a no with words is those words once more.
+    let said = match &tool.consent {
+        Consent::Declined { words: Some(words) } => Some(
+            v_flex()
+                .gap(space::S1)
+                .child(label("YOU SAID", palette))
+                .child(block(format!("{key}-said"), &make_safe(words))),
+        ),
+        _ => None,
+    };
     let returned = match &tool.progress {
         Progress::Finished {
             summary, output, ..
-        } => {
+        } if said.is_none() => {
             let key = result_key(key);
             let (text, seen) = came::result(output.as_deref(), summary, extent(&key));
             Some(
@@ -475,7 +579,9 @@ fn details(
                     )),
             )
         }
-        Progress::Running | Progress::Unfinished => None,
+        Progress::Finished { .. } | Progress::Running | Progress::Unfinished | Progress::CutOff => {
+            None
+        }
     };
     // A call of a chat that was opened again, of which the chat kept
     // only the start: nobody should take that start for all of it.
@@ -486,8 +592,19 @@ fn details(
                 .text_color(palette.warn)
                 .child(says)
         });
+    let agent = tool.agent.as_deref().filter(|_| !tool.is_asking());
+    let agent = agent.map(|agent| {
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(format!(
+                "The agent {} asked for this. What came of it went to the agent.",
+                shown::name(agent)
+            ))
+    });
     let details = v_flex()
         .gap(space::S3)
+        .children(agent)
         .children(
             tool.fact
                 .as_deref()
@@ -497,6 +614,7 @@ fn details(
         .children(extent_note(
             key, &tool.name, "call", turn, seen, tooling, palette,
         ))
+        .children(said)
         .children(returned)
         .children(saved);
     (details, seen)
@@ -517,10 +635,14 @@ struct Question<'a> {
 /// person is asked about every time has no "always".
 ///
 /// `readable` says whether all of the call can be shown. One that cannot be
-/// read in full cannot be allowed: only "Deny" answers it.
+/// read in full cannot be allowed: only a no answers it.
+///
+/// While the person writes what goes with a no, the field stands in place
+/// of the buttons.
 fn answers(
     question: Question<'_>,
     tool: &ToolCall,
+    turn: Option<usize>,
     readable: bool,
     tooling: &Tooling,
     palette: Palette,
@@ -547,12 +669,17 @@ fn answers(
             .disabled(!open || (allows && !readable))
             .on_click(move |_, view, cx| {
                 let _ = window.update(cx, |this, cx| {
-                    this.answer(approval.clone(), answer, view, cx);
+                    this.answer(approval.clone(), answer.clone(), view, cx);
                 });
             })
     };
-    v_flex()
+    let card = v_flex()
         .gap(space::S3)
+        .children(tool.agent.as_deref().map(|agent| {
+            div()
+                .typeset(Type::SMALL)
+                .child(format::asked_by(agent, turn.is_none()))
+        }))
         .child(
             div()
                 .typeset(Type::SMALL)
@@ -571,39 +698,62 @@ fn answers(
                         .child(name.clone()),
                 )
                 .child("to run this?"),
-        )
-        .child(
-            h_flex()
-                .gap(space::S3)
-                .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
-                .children((!each_time).then(|| {
-                    button(
-                        "always",
-                        "Always allow this tool".to_owned(),
-                        Answer::Always,
-                    )
-                    .outline()
-                }))
-                .child(button("no", "Deny".to_owned(), Answer::No).ghost()),
-        )
-        .child(
-            div()
-                .typeset(Type::SMALL)
-                .text_color(palette.mute)
-                .child(format::answers_note(readable, each_time)),
-        )
+        );
+    if let Some(written) = tooling.reasons.get(approval) {
+        return card.child(reason::field(
+            approval,
+            &name,
+            written,
+            &tooling.window,
+            palette,
+        ));
+    }
+    let say = (tooling.window.clone(), approval.clone());
+    card.child(
+        h_flex()
+            .flex_wrap()
+            .gap(space::S3)
+            .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
+            .children((!each_time).then(|| {
+                button(
+                    "always",
+                    "Always allow this tool".to_owned(),
+                    Answer::Always,
+                )
+                .outline()
+            }))
+            .child(button("no", "Deny".to_owned(), Answer::No).ghost())
+            .child(
+                Button::new(SharedString::from(format!("{approval}-why")))
+                    .label("Deny and say why")
+                    .ghost()
+                    .small()
+                    .disabled(!open)
+                    .on_click(move |_, view, cx| {
+                        let (window, approval) = &say;
+                        let _ = window.update(cx, |this, cx| {
+                            this.write_no(approval.clone(), turn, view, cx);
+                        });
+                    }),
+            ),
+    )
+    .child(
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(format::answers_note(readable, each_time, turn.is_none())),
+    )
 }
 
-/// One call of an answer.
+/// One call, named `key`: of an answer, or a question that belongs to none.
+/// `turn` is the turn it stands in, as the transcript counts them.
 pub fn call(
-    answer: &EntryId,
-    index: usize,
-    turn: usize,
+    key: CallKey,
+    turn: Option<usize>,
     tool: &ToolCall,
     tooling: &Tooling,
     palette: Palette,
 ) -> AnyElement {
-    let key = key(answer, index);
     let standing = marked(tool);
     let asking = match &tool.consent {
         Consent::Asking {
@@ -645,6 +795,13 @@ pub fn call(
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .child(shown::name(&tool.name)),
         )
+        .children(tool.agent.as_deref().map(|agent| {
+            div()
+                .min_w_0()
+                .max_w(gpui_kit::relative(0.3))
+                .truncate()
+                .child(format!("for {}", shown::name(agent)))
+        }))
         .child(
             div()
                 .flex_1()
@@ -655,7 +812,7 @@ pub fn call(
         )
         .child(
             div()
-                .flex_none()
+                .min_w_0()
                 .max_w(gpui_kit::relative(0.5))
                 .truncate()
                 .text_color(note_color)
@@ -697,26 +854,27 @@ pub fn call(
             })
     };
 
-    let body = opened.then(|| {
-        let border = if asking.is_some() {
-            palette.warn
-        } else {
-            palette.line
-        };
-        let (details, seen) = details(&key, tool, turn, tooling, palette);
-        v_flex()
-            .ml(size::INDENT)
-            .mt(space::S3)
-            .p(space::S4)
-            .gap(space::S4)
-            .rounded(size::RADIUS)
-            .border_1()
-            .border_color(border)
-            .child(details)
-            .children(
-                asking.map(|question| answers(question, tool, seen.readable(), tooling, palette)),
-            )
-    });
+    let body =
+        opened.then(|| {
+            let border = if asking.is_some() {
+                palette.warn
+            } else {
+                palette.line
+            };
+            let (details, seen) = details(&key, tool, turn, tooling, palette);
+            v_flex()
+                .ml(size::INDENT)
+                .mt(space::S3)
+                .p(space::S4)
+                .gap(space::S4)
+                .rounded(size::RADIUS)
+                .border_1()
+                .border_color(border)
+                .child(details)
+                .children(asking.map(|question| {
+                    answers(question, tool, turn, seen.readable(), tooling, palette)
+                }))
+        });
 
     // Said without opening the call: the search did not happen, and only
     // the person can change that.
@@ -746,6 +904,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::mention::Attached;
 
     fn tool(at: usize, consent: Consent, progress: Progress) -> ToolCall {
         ToolCall {
@@ -757,6 +916,7 @@ mod tests {
             progress,
             shortened: crate::chat::Shortened::default(),
             fact: None,
+            agent: None,
         }
     }
 
@@ -821,7 +981,7 @@ mod tests {
         let tools = [tool(14, Consent::NotAsked, Progress::Running)];
 
         assert_eq!(
-            parts(text, &tools),
+            parts(text, &tools, &[], &[]),
             [
                 Part::Text("I will look.\n\n"),
                 Part::Call(0),
@@ -838,10 +998,48 @@ mod tests {
         ];
 
         assert_eq!(
-            parts("First", &tools),
+            parts("First", &tools, &[], &[]),
             [Part::Text("First"), Part::Call(0), Part::Call(1)]
         );
-        assert_eq!(parts("", &tools), [Part::Call(0), Part::Call(1)]);
+        assert_eq!(parts("", &tools, &[], &[]), [Part::Call(0), Part::Call(1)]);
+    }
+
+    /// What the person said after `after` calls and `at` bytes of text.
+    fn said(at: usize, after: usize) -> Said {
+        Said {
+            text: Arc::from("And the tests."),
+            at,
+            after,
+            attached: Attached::default(),
+            skill: None,
+        }
+    }
+
+    #[test]
+    fn what_the_person_said_meanwhile_sits_where_it_went_in() {
+        let text = "I will look.Two files.";
+        let tools = [
+            tool(12, Consent::NotAsked, Progress::Running),
+            tool(12, Consent::NotAsked, Progress::Running),
+        ];
+
+        assert_eq!(
+            parts(text, &tools, &[], &[said(12, 1), said(12, 2), said(12, 2)]),
+            [
+                Part::Text("I will look."),
+                Part::Call(0),
+                Part::Said(0),
+                Part::Call(1),
+                Part::Said(1),
+                Part::Said(2),
+                Part::Text("Two files."),
+            ]
+        );
+        // More calls than there are, and past the end of the text.
+        assert_eq!(
+            parts(text, &[], &[], &[said(99, 7)]),
+            [Part::Text(text), Part::Said(0)]
+        );
     }
 
     #[test]
@@ -854,13 +1052,13 @@ mod tests {
             tool(999, Consent::NotAsked, Progress::Running),
         ];
 
-        let parts = parts(text, &tools);
+        let parts = parts(text, &tools, &[], &[]);
 
         let written: String = parts
             .iter()
             .filter_map(|part| match part {
                 Part::Text(text) => Some(*text),
-                Part::Call(_) => None,
+                Part::Call(_) | Part::ForAgent(_) | Part::Said(_) => None,
             })
             .collect();
         assert_eq!(written, text);
@@ -887,8 +1085,24 @@ mod tests {
         );
         assert_eq!(line(asking(), Progress::Running), "needs your OK");
         assert_eq!(
-            line(Consent::Declined, finished(false, "refused")),
+            line(
+                Consent::Declined { words: None },
+                finished(false, "refused")
+            ),
             "declined by you · did not run"
+        );
+        assert_eq!(
+            line(
+                Consent::Declined {
+                    words: Some(Arc::from("use spaces,\nnot tabs")),
+                },
+                finished(false, "refused")
+            ),
+            "declined by you: use spaces, not tabs"
+        );
+        assert_eq!(
+            line(Consent::DeclinedAlready, finished(false, "refused")),
+            "already declined by you · did not run"
         );
         assert_eq!(
             line(Consent::Unanswered, Progress::Unfinished),
@@ -897,6 +1111,14 @@ mod tests {
         assert_eq!(
             line(Consent::NotAsked, Progress::Unfinished),
             "the turn ended first"
+        );
+        assert_eq!(
+            line(Consent::Allowed, Progress::CutOff),
+            "allowed by you · may have partly run"
+        );
+        assert_eq!(
+            line(Consent::Unanswered, Progress::CutOff),
+            "not answered yet · most likely did not run"
         );
     }
 
@@ -930,7 +1152,11 @@ mod tests {
         assert_eq!(marked(&ended(1)), Standing::Failed);
         assert_eq!(note(&ended(1)), "exit 1");
         // What the person refused stays that, whatever came back.
-        let refused = tool(0, Consent::Declined, finished(false, "refused"));
+        let refused = tool(
+            0,
+            Consent::Declined { words: None },
+            finished(false, "refused"),
+        );
         assert_eq!(marked(&refused), Standing::DidNotRun);
     }
 
@@ -952,12 +1178,68 @@ mod tests {
             Standing::Failed
         );
         assert_eq!(
-            stands(Consent::Declined, finished(false, "")),
+            stands(Consent::Declined { words: None }, finished(false, "")),
             Standing::DidNotRun
         );
         assert_eq!(
             stands(Consent::NotAsked, Progress::Unfinished),
             Standing::Unknown
         );
+    }
+
+    #[test]
+    fn an_agents_call_comes_after_what_stood_there_when_it_asked() {
+        let text = "I will look.Two files.";
+        let tools = [
+            tool(12, Consent::NotAsked, Progress::Running),
+            tool(22, Consent::NotAsked, Progress::Running),
+        ];
+        let of_agents = [
+            tool(12, asking(), Progress::Running),
+            tool(22, asking(), Progress::Running),
+        ];
+        assert_eq!(
+            parts(text, &tools, &of_agents, &[said(12, 1)]),
+            [
+                Part::Text("I will look."),
+                Part::Call(0),
+                Part::Said(0),
+                Part::ForAgent(0),
+                Part::Text("Two files."),
+                Part::Call(1),
+                Part::ForAgent(1),
+            ]
+        );
+        assert_eq!(
+            parts("", &[], &of_agents, &[]),
+            [Part::ForAgent(0), Part::ForAgent(1)]
+        );
+    }
+
+    #[test]
+    fn of_an_agents_call_only_the_answer_is_known() {
+        let noted = |consent| {
+            note(&ToolCall {
+                agent: Some("scout".into()),
+                ..tool(0, consent, Progress::Unfinished)
+            })
+        };
+        assert_eq!(noted(Consent::Allowed), "allowed by you");
+        assert_eq!(noted(Consent::AlwaysAllowed), "always allowed");
+        assert_eq!(noted(Consent::NotAsked), "allowed");
+        assert_eq!(noted(Consent::Unanswered), "not answered · did not run");
+        assert_eq!(
+            noted(Consent::Declined { words: None }),
+            "declined by you · did not run"
+        );
+    }
+
+    #[test]
+    fn no_two_calls_share_a_name_on_screen() {
+        let answer = EntryId::new();
+        assert_ne!(key(&answer, 0), agents_key(&answer, 0));
+        assert_ne!(agents_key(&answer, 0), agents_key(&answer, 1));
+        let (one, two) = (ApprovalId::new(), ApprovalId::new());
+        assert_ne!(alone_key(&one), alone_key(&two));
     }
 }

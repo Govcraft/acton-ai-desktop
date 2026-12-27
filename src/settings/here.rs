@@ -16,16 +16,21 @@
 //! The same care goes for a change. The engine marks a setting as one a
 //! running program can take, and leaves it to the program to carry the
 //! change out. So the page offers a change only where the app does carry
-//! it out ([`offer`]): a provider's temperature and a cap, a first one
-//! too, where the engine itself follows a change to it, and the rule
-//! about calls that can change something, which the session holds and
-//! the engine is told as its approval setting. The window has two such
-//! rules, to ask and to refuse, and offers no other ([`taken_here`]).
+//! it out ([`offer`]): a provider's temperature and its price, how much of
+//! a conversation a model is sent, how many rounds of tools a turn may take,
+//! and a cap, a first one too, where the engine itself follows a change to
+//! it, and the rule about calls that can change something, which the session
+//! holds and the engine is told as its approval setting. The window has two
+//! such rules, to ask and to refuse, and offers no other ([`taken_here`]).
+//!
+//! Some settings are read as an engine starts, which the app does for each
+//! chat that is opened. A change to one of those counts from the next one,
+//! so it is offered where it can be saved, and only to be saved: a change
+//! for now would count nowhere.
 
-use super::state::{Entry, Takes};
+use super::state::{Back, Entry, Takes, Value};
 use crate::chat::state::Answers;
-use crate::models::{self, Origin};
-use crate::trust::{Changes, Tools};
+use crate::trust::{self, Changes, Tools};
 
 /// What the window does where it does not go by the engine's setting,
 /// in a sentence. `None` for a setting the window goes by as listed.
@@ -39,12 +44,15 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         "cli.approval" => Some(asks(tools).to_owned()),
         "sandbox.enabled" => Some(match tools {
             Tools::Off(_) => NO_TOOLS_RUN.to_owned(),
-            Tools::On { confinement, .. } => format!("In this chat: {}.", confinement.meaning()),
+            Tools::On { confinement, .. } => {
+                format!("In this chat: {}.", trust::holds(*confinement))
+            }
         }),
-        // The app starts every engine with the date on, over the file. The
-        // engine's list reads the file, so it may say otherwise.
-        "defaults.date_in_prompt" => (*entry.shown != *"on").then(|| TELLS_THE_DATE.to_owned()),
         "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
+        "cli.notify" => Some(OF_THE_CALLS.to_owned()),
+        "cli.suggestions" => Some(OF_THE_CHECKS.to_owned()),
+        "cli.record_chat_max_mb" => Some(OF_THE_RECORDS.to_owned()),
+        "cli.keep_changes" | "cli.keep_changes_max_mb" => Some(OF_THE_COPIES.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
         _ => {
             let effort = answers.effort?;
@@ -99,6 +107,17 @@ pub fn taken_here(key: &str, takes: Takes) -> Takes {
                 .cloned()
                 .collect(),
         ),
+        // What is on or off is changed here only where the page offers it.
+        Takes::OneOf(choices)
+            if choices
+                .iter()
+                .any(|choice| matches!(choice.value, Value::Switch(_)))
+                && !key
+                    .split_once('.')
+                    .is_some_and(|(table, name)| is_a_switch(table, name)) =>
+        {
+            Takes::Other
+        }
         takes => takes,
     }
 }
@@ -143,28 +162,32 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
             }
         }
         [key] if key == "default_provider" => Offer::Pick(Picked::Model),
-        [table, _, name] if table == "providers" => match name.as_str() {
-            "reasoning_effort" if own => Offer::Pick(Picked::Effort),
-            "temperature" if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
+        [table, rest @ ..] if table == "providers" => match field_of(rest) {
+            Some("reasoning_effort") if own => Offer::Pick(Picked::Effort),
+            Some("temperature") if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
                 Offer::Change
             }
+            // The engine counts with the new price at once, for what was
+            // used before as well.
+            Some("pricing") if entry.at_once && entry.takes == Takes::Price => Offer::Change,
+            Some("context_window_tokens" | "max_tokens") => counted(entry),
             _ => Offer::Nothing,
         },
+        [table, name] if is_a_count(table, name) => counted(entry),
+        [table, name] if is_a_switch(table, name) => {
+            let choice = matches!(&entry.takes, Takes::OneOf(choices) if !choices.is_empty());
+            if choice && can_count(entry) {
+                Offer::Choose
+            } else {
+                Offer::Nothing
+            }
+        }
         // The engine applies a cap itself, for whichever model answers,
         // and a first one as well as a change to the one there is.
-        [table, name]
-            if table == "budget"
-                && name == "total_usd"
-                && entry.at_once
-                && entry.takes == Takes::Dollars =>
-        {
-            Offer::Change
-        }
-        [table, kind, _]
-            if table == "budget"
-                && kind == "provider_tokens"
-                && entry.at_once
-                && entry.takes == Takes::Tokens =>
+        // That goes for a cap on one provider and on the ChatGPT sign-in
+        // as it does for the one on all spending.
+        [table, rest @ ..]
+            if table == "budget" && entry.at_once && is_a_cap(rest, &entry.takes) =>
         {
             Offer::Change
         }
@@ -172,31 +195,81 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
     }
 }
 
-/// Whether a first cap for `entry` has to wait until another model is
-/// picked, because the one that answers would go around it.
-///
-/// A cap in tokens covers the provider it names. A model picked from the
-/// plan's list is a provider of its own and uses the same plan, so while
-/// one answers, a cap on a ChatGPT provider of the setup would look as if
-/// it held and count nothing. Once there is a cap, no such model can be
-/// picked (`Menu::counting`).
-#[must_use]
-pub fn waits_for_another_model(entry: &Entry, answers: &Answers, models: &[models::Offer]) -> bool {
-    let [table, kind, provider] = &*entry.path else {
-        return false;
-    };
-    table == "budget"
-        && kind == "provider_tokens"
-        && entry.value.is_none()
-        && models::is_from_plan(&answers.provider)
-        && models.iter().any(|model| {
-            model.origin == Origin::Setup && model.signed && model.provider == *provider
-        })
+/// Whether a change to `entry` can count at all: something that runs takes
+/// it, or it can be saved for the next engine to read.
+const fn can_count(entry: &Entry) -> bool {
+    entry.at_once || entry.saves
 }
 
-/// What the page says where [`waits_for_another_model`] holds.
-pub const PICK_ANOTHER_FIRST: &str = "This chat is answered by a model from your plan's list, \
-    which this cap would not cover. Pick another model under the message box to set it.";
+/// A field for a setting that is a whole number.
+const fn counted(entry: &Entry) -> Offer {
+    if can_count(entry) && matches!(entry.takes, Takes::Whole { .. }) {
+        Offer::Change
+    } else {
+        Offer::Nothing
+    }
+}
+
+/// Whether the setting under this key is a whole number the page has a field
+/// for, beside those of a provider: how many rounds of tools a turn may take,
+/// and how much room the records and the copies of files may.
+fn is_a_count(table: &str, name: &str) -> bool {
+    matches!(
+        (table, name),
+        ("defaults", "max_tool_rounds") | ("cli", "record_chat_max_mb" | "keep_changes_max_mb")
+    )
+}
+
+/// Whether the setting under this key is on or off and the app goes by it.
+fn is_a_switch(table: &str, name: &str) -> bool {
+    matches!(
+        (table, name),
+        ("context", "auto_compact")
+            | ("defaults", "date_in_prompt")
+            | ("cli", "keep_changes" | "notify" | "suggestions")
+            | ("web_search", "latest_release")
+    )
+}
+
+/// The way back the page offers from the value of `entry`, where it offers a
+/// change to it at all.
+///
+/// A cap or a price that the file has is not taken out of it here: without
+/// it more can be spent, and that is done in the file. The rule about
+/// changes has none, since each of its two is there to pick.
+#[must_use]
+pub fn back(entry: &Entry) -> Option<Back> {
+    if &*entry.key == APPROVAL {
+        return None;
+    }
+    let holds_spending = matches!(entry.takes, Takes::Tokens | Takes::Dollars | Takes::Price);
+    entry
+        .back()
+        .filter(|back| *back == Back::ToWhatItWas || !holds_spending)
+}
+
+/// Which field of a provider this key under `[providers]` is: the
+/// provider's own, or the one of a further model that is written in a table
+/// of its own.
+fn field_of(key: &[String]) -> Option<&str> {
+    match key {
+        [_, field] => Some(field),
+        [_, models, _, field] if models == "models" => Some(field),
+        _ => None,
+    }
+}
+
+/// Whether the setting under `[budget]` with this key is one of the caps
+/// the page has a field for, in dollars or in tokens.
+fn is_a_cap(key: &[String], takes: &Takes) -> bool {
+    match key {
+        [name] if name == "total_usd" => *takes == Takes::Dollars,
+        [name] if name == "chatgpt_tokens" => *takes == Takes::Tokens,
+        [kind, _] if kind == "providers" => *takes == Takes::Dollars,
+        [kind, _] if kind == "provider_tokens" => *takes == Takes::Tokens,
+        _ => false,
+    }
+}
 
 /// What the window does about a tool call that can change something.
 const fn asks(tools: &Tools) -> &'static str {
@@ -225,14 +298,28 @@ const fn asks(tools: &Tools) -> &'static str {
 
 const NO_TOOLS_RUN: &str = "The model has no tools in this chat, so nothing runs.";
 
-/// The app's own way with today's date, where the list says otherwise.
-pub const TELLS_THE_DATE: &str =
-    "This window always tells the model today's date, whatever this says.";
-
 /// The engine is not told what the file says about this: the app reads the
 /// files itself, after asking.
 const OF_THE_FILES: &str = "In this window you are asked before a project's file is used. The files \
     and where each stands are listed further down.";
+
+/// The engine is told what the file says, and the app goes by it. How the
+/// chat stands is shown either way: that calls nobody.
+const OF_THE_CALLS: &str = "This window sends notifications by it. The mark beside the chat and in \
+    the window's title is there either way.";
+
+/// The same, for what a model is asked beside the chat.
+const OF_THE_CHECKS: &str = "This window goes by it: off, the page that checks an answer does not \
+    offer to ask the model what a right one must have. It never asks without a press.";
+
+/// The engine is told what the file says, and the app goes by it, in a
+/// folder of its own.
+const OF_THE_RECORDS: &str = "This window keeps the records of its own chats by it, in a folder \
+    beside them. The command's records are counted apart.";
+
+/// The same, for the copies of the files a chat changes.
+const OF_THE_COPIES: &str = "This window keeps copies for its own chats by it, in a folder beside \
+    them. The command's copies are counted apart.";
 
 const OF_THE_COMMAND: &str = "A setting of the acton-ai command. This window does not use it.";
 
@@ -245,8 +332,9 @@ mod tests {
 
     use super::*;
     use crate::account::Effort;
+    use crate::missing::Missing;
     use crate::number::Finite;
-    use crate::settings::state::Choice;
+    use crate::settings::state::{Came, Choice, Next};
     use crate::trust::{Confinement, NoFolder, Safeguards};
 
     fn entry(key: &str, shown: &str) -> Entry {
@@ -279,7 +367,7 @@ mod tests {
             changes,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
-            skills: None,
+            missing: Missing::default(),
         }
     }
 
@@ -292,29 +380,6 @@ mod tests {
         offer(entry, answers, &no_tools())
     }
 
-    #[test]
-    fn the_date_line_says_what_the_window_does_where_the_list_reads_off() {
-        let answers = Answers::default();
-        assert_eq!(
-            here(
-                &entry("defaults.date_in_prompt", "off"),
-                &answers,
-                &no_tools()
-            )
-            .as_deref(),
-            Some(TELLS_THE_DATE)
-        );
-        // A list that agrees with the window needs no sentence.
-        assert_eq!(
-            here(
-                &entry("defaults.date_in_prompt", "on"),
-                &answers,
-                &no_tools()
-            ),
-            None
-        );
-    }
-
     /// A provider's setting as the engine lists it, with its key in parts.
     fn listed(provider: &str, name: &str) -> Entry {
         Entry {
@@ -324,6 +389,33 @@ mod tests {
                 .collect(),
             ..of_provider(provider, &format!("providers.{provider}.{name}"))
         }
+    }
+
+    #[test]
+    fn a_setting_of_a_further_model_is_changed_like_one_of_its_provider() {
+        let answers = answered_by("claude/big", None);
+        let in_its_table = |field: &str, like: Entry| Entry {
+            path: ["providers", "claude", "models", "big", field]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            provider: Some(Arc::from("claude/big")),
+            ..like
+        };
+
+        let varied = in_its_table("temperature", temperature("claude"));
+        assert_eq!(offered(&varied, &answers), Offer::Change);
+        let effort = in_its_table("reasoning_effort", listed("claude", "reasoning_effort"));
+        assert_eq!(offered(&effort, &answers), Offer::Pick(Picked::Effort));
+        // The table itself is no field.
+        let table = Entry {
+            path: ["providers", "claude", "models"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..temperature("claude")
+        };
+        assert_eq!(offered(&table, &answers), Offer::Nothing);
     }
 
     fn temperature(provider: &str) -> Entry {
@@ -377,6 +469,7 @@ mod tests {
                     .iter()
                     .map(|word| Choice {
                         word: Arc::from(*word),
+                        value: Value::Word(Arc::from(*word)),
                         means: Arc::default(),
                     })
                     .collect(),
@@ -413,7 +506,7 @@ mod tests {
         // A refusal comes before the setup's list too.
         for changes in [Changes::Ask, Changes::Refuse, Changes::AsListed] {
             assert_eq!(
-                offer(&rule, &answers, &tools(changes, Confinement::Kernel)),
+                offer(&rule, &answers, &tools(changes, Confinement::System)),
                 Offer::Choose,
                 "{changes:?}"
             );
@@ -425,7 +518,7 @@ mod tests {
             at_once: false,
             ..the_rule(&["ask", "deny"])
         };
-        let asks = tools(Changes::Ask, Confinement::Kernel);
+        let asks = tools(Changes::Ask, Confinement::System);
         assert_eq!(offer(&at_the_start, &answers, &asks), Offer::Nothing);
         // Nothing to choose between.
         assert_eq!(offer(&the_rule(&[]), &answers, &asks), Offer::Nothing);
@@ -472,7 +565,7 @@ mod tests {
         let answers = Answers::default();
         let rule = the_rule(&["ask", "deny"]);
         let said = |changes| {
-            here(&rule, &answers, &tools(changes, Confinement::Kernel)).unwrap_or_default()
+            here(&rule, &answers, &tools(changes, Confinement::System)).unwrap_or_default()
         };
         assert!(said(Changes::Ask).contains("asked before each change"));
         assert!(said(Changes::Ask).contains("auto is not followed here"));
@@ -525,42 +618,52 @@ mod tests {
         ] {
             assert_eq!(offered(&not_offered, &answers), Offer::Nothing);
         }
-        // A cap on what one provider may spend is not listed as a setting
-        // the page knows, and is not taken for the cap on everything.
-        let one_provider = Entry {
-            path: ["budget", "providers", "local"]
+        // What a provider's tokens cost, whichever model answers.
+        let price = Entry {
+            takes: Takes::Price,
+            path: ["providers", "other", "pricing"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            ..dollars
-        };
-        assert_eq!(offered(&one_provider, &answers), Offer::Nothing);
-    }
-
-    #[test]
-    fn a_first_cap_on_the_plan_waits_while_a_model_of_its_list_answers() {
-        let setups = |provider: &str, signed| models::Offer {
-            provider: provider.to_owned(),
-            origin: Origin::Setup,
-            signed,
-            ..models::scripted()
-        };
-        let models = [setups("plan", true), setups("local", false)];
-        let first = |provider| Entry {
             value: None,
-            ..cap(provider)
+            at_once: true,
+            ..entry("providers.other.pricing", "none")
         };
-        let waits =
-            |entry: &Entry, answers: &Answers| waits_for_another_model(entry, answers, &models);
-        let from_the_list = answered_by(&models::plan_provider("gpt-stand-in"), None);
-
-        assert!(waits(&first("plan"), &from_the_list));
-        // Another provider's cap has nothing to do with the plan.
-        assert!(!waits(&first("local"), &from_the_list));
-        // The setup's own model on the plan is the one the cap covers.
-        assert!(!waits(&first("plan"), &answered_by("plan", None)));
-        // A cap that is there can always be changed.
-        assert!(!waits(&cap("plan"), &from_the_list));
+        assert_eq!(offered(&price, &answers), Offer::Change);
+        let at_the_start = Entry {
+            at_once: false,
+            ..price
+        };
+        assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
+        // A cap on what one provider may spend, and the one on everything
+        // that uses the ChatGPT sign-in.
+        let at = |path: &[&str], takes| Entry {
+            path: path.iter().map(|&part| part.to_owned()).collect(),
+            takes,
+            ..dollars.clone()
+        };
+        let one_provider = ["budget", "providers", "local"];
+        let sign_in = ["budget", "chatgpt_tokens"];
+        for (path, takes) in [
+            (&one_provider[..], Takes::Dollars),
+            (&sign_in[..], Takes::Tokens),
+        ] {
+            let cap = at(path, takes);
+            assert_eq!(offered(&cap, &answers), Offer::Change, "{path:?}");
+            let at_the_start = Entry {
+                at_once: false,
+                ..cap
+            };
+            assert_eq!(offered(&at_the_start, &answers), Offer::Nothing);
+        }
+        // Each cap has its own unit, and the page knows no other.
+        for (path, takes) in [
+            (&one_provider[..], Takes::Tokens),
+            (&sign_in[..], Takes::Dollars),
+            (&["budget", "warn_at_percent"][..], Takes::Tokens),
+        ] {
+            assert_eq!(offered(&at(path, takes), &answers), Offer::Nothing);
+        }
     }
 
     #[test]
@@ -579,8 +682,8 @@ mod tests {
             ..temperature("local")
         };
         assert_eq!(offered(&unknown, &answers), Offer::Nothing);
-        // The engine says a running program can take these too, and the
-        // app does not carry them out yet.
+        // The engine says a running program can take these too, in a way
+        // the page has no field for.
         for name in ["model", "max_tokens", "context_window_tokens"] {
             let entry = Entry {
                 at_once: true,
@@ -594,6 +697,124 @@ mod tests {
             ..entry("cli.approval", "ask")
         };
         assert_eq!(offered(&approval, &answers), Offer::Nothing);
+    }
+
+    /// A setting under `path` that takes a whole number, or is on or off.
+    fn plain(path: &[&str], takes: Takes) -> Entry {
+        Entry {
+            path: path.iter().map(|part| (*part).to_owned()).collect(),
+            takes,
+            ..entry(&path.join("."), "")
+        }
+    }
+
+    fn whole() -> Takes {
+        Takes::Whole {
+            least: 0,
+            most: 1000,
+        }
+    }
+
+    fn switch() -> Takes {
+        let choice = |word: &str, on| Choice {
+            word: Arc::from(word),
+            value: Value::Switch(on),
+            means: Arc::default(),
+        };
+        Takes::OneOf(Arc::from([choice("on", true), choice("off", false)]))
+    }
+
+    #[test]
+    fn a_number_or_a_switch_is_changed_where_something_takes_the_change() {
+        let answers = answered_by("local", None);
+        let numbers = [
+            &["providers", "local", "context_window_tokens"][..],
+            &["providers", "local", "max_tokens"],
+            &[
+                "providers",
+                "local",
+                "models",
+                "big",
+                "context_window_tokens",
+            ],
+            &["defaults", "max_tool_rounds"],
+            &["cli", "record_chat_max_mb"],
+            &["cli", "keep_changes_max_mb"],
+        ];
+        let switches = [
+            &["context", "auto_compact"][..],
+            &["defaults", "date_in_prompt"],
+            &["cli", "keep_changes"],
+            &["cli", "notify"],
+            &["cli", "suggestions"],
+            &["web_search", "latest_release"],
+        ];
+        let numbers = numbers.map(|path| (plain(path, whole()), Offer::Change));
+        let switches = switches.map(|path| (plain(path, switch()), Offer::Choose));
+        for (entry, wanted) in numbers.into_iter().chain(switches) {
+            // Nothing that runs takes it, and there is no file to save to.
+            assert_eq!(offered(&entry, &answers), Offer::Nothing, "{}", entry.key);
+            let at_once = Entry {
+                at_once: true,
+                ..entry.clone()
+            };
+            assert_eq!(offered(&at_once, &answers), wanted, "{}", entry.key);
+            let saves = Entry {
+                saves: true,
+                ..entry.clone()
+            };
+            assert_eq!(offered(&saves, &answers), wanted, "{}", entry.key);
+        }
+    }
+
+    #[test]
+    fn a_switch_the_app_does_not_go_by_or_that_guards_something_is_left_to_the_file() {
+        let answers = answered_by("local", None);
+        for path in [
+            &["sandbox", "enabled"][..],
+            &["cli", "agents_md"],
+            &["cli", "record"],
+            &["budget", "allow_unpriced"],
+        ] {
+            let entry = Entry {
+                at_once: true,
+                saves: true,
+                ..plain(path, switch())
+            };
+            assert_eq!(offered(&entry, &answers), Offer::Nothing, "{path:?}");
+            // Nor is a change to it taken, should one be asked for.
+            assert_eq!(taken_here(&entry.key, switch()), Takes::Other, "{path:?}");
+        }
+        assert_eq!(taken_here("cli.notify", switch()), switch());
+    }
+
+    #[test]
+    fn a_change_for_now_goes_back_and_a_cap_of_the_file_is_not_taken_out_of_it() {
+        let for_now = |entry: Entry| Entry {
+            came: Came::ThisRun,
+            next: Some(Next {
+                shown: Arc::default(),
+                source: Arc::default(),
+                came: Came::File,
+            }),
+            ..entry
+        };
+        let of_the_file = |entry: Entry| Entry {
+            came: Came::File,
+            resets: true,
+            saves: true,
+            ..entry
+        };
+        let rounds = || plain(&["defaults", "max_tool_rounds"], whole());
+        let tokens = || plain(&["budget", "chatgpt_tokens"], Takes::Tokens);
+        assert_eq!(back(&for_now(rounds())), Some(Back::ToWhatItWas));
+        assert_eq!(back(&for_now(tokens())), Some(Back::ToWhatItWas));
+        assert_eq!(back(&of_the_file(rounds())), Some(Back::ToTheDefault));
+        assert_eq!(back(&of_the_file(tokens())), None);
+        // A default has nothing to go back to.
+        assert_eq!(back(&rounds()), None);
+        // Each of the two rules is there to pick.
+        assert_eq!(back(&of_the_file(the_rule(&["ask", "deny"]))), None);
     }
 
     #[test]
@@ -667,13 +888,13 @@ mod tests {
         let answers = Answers::default();
         let said = |tools: &Tools| here(&approval, &answers, tools).expect("a sentence");
 
-        let asks = said(&tools(Changes::Ask, Confinement::Kernel));
+        let asks = said(&tools(Changes::Ask, Confinement::System));
         assert!(asks.contains("you are asked before each change"), "{asks}");
         // A file that says auto is shown and plainly not followed.
         assert!(asks.contains("auto is not followed here"), "{asks}");
-        assert!(said(&tools(Changes::Refuse, Confinement::Kernel)).contains("refused"));
+        assert!(said(&tools(Changes::Refuse, Confinement::System)).contains("refused"));
         assert!(
-            said(&tools(Changes::AsListed, Confinement::Kernel)).contains("the setup file lists")
+            said(&tools(Changes::AsListed, Confinement::System)).contains("the setup file lists")
         );
         assert!(said(&no_tools()).contains("no tools"));
     }
@@ -684,9 +905,9 @@ mod tests {
         let answers = Answers::default();
         let said = |tools: &Tools| here(&sandbox, &answers, tools).expect("a sentence");
 
-        assert!(said(&tools(Changes::Ask, Confinement::Kernel)).contains("sandbox on"));
+        assert!(said(&tools(Changes::Ask, Confinement::System)).contains("sandbox on"));
         // The engine's list can say on where the system gives less.
-        assert!(said(&tools(Changes::Ask, Confinement::Apart)).contains("sandbox partial"));
+        assert!(said(&tools(Changes::Ask, Confinement::Process)).contains("sandbox partial"));
         assert!(said(&tools(Changes::Ask, Confinement::None)).contains("sandbox off"));
         assert!(said(&no_tools()).contains("nothing runs"));
     }
@@ -697,6 +918,21 @@ mod tests {
         let command = here(&entry("cli.record", "on"), &answers, &no_tools());
         assert!(command.is_some_and(|said| said.contains("does not use it")));
         // One of them the app goes by, in its own way.
+        let calls = here(&entry("cli.notify", "on"), &answers, &no_tools());
+        assert_eq!(calls.as_deref(), Some(OF_THE_CALLS));
+        let checks = here(&entry("cli.suggestions", "on"), &answers, &no_tools());
+        assert_eq!(checks.as_deref(), Some(OF_THE_CHECKS));
+        let records = here(
+            &entry("cli.record_chat_max_mb", "1024"),
+            &answers,
+            &no_tools(),
+        );
+        assert_eq!(records.as_deref(), Some(OF_THE_RECORDS));
+        for key in ["cli.keep_changes", "cli.keep_changes_max_mb"] {
+            let copies = here(&entry(key, "200"), &answers, &no_tools());
+            assert_eq!(copies.as_deref(), Some(OF_THE_COPIES));
+        }
+
         let files = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
         assert!(files.is_some_and(|said| said.contains("you are asked")));
         // The limits of a turn are given to the engine, and count as listed.

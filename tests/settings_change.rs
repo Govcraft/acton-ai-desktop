@@ -16,7 +16,8 @@ use acton_ai::config::{
     SettingsOutcome, WithdrawChange,
 };
 use acton_ai::llm::ReasoningEffort;
-use acton_ai::session::note::{Dollars, TokenCap};
+use acton_ai::prelude::Remedy;
+use acton_ai::session::note::{Cost, Dollars, TokenCap};
 use acton_ai::types::SettingsTicket;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Feed as ChatFeed;
@@ -24,8 +25,8 @@ use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::settings::actor::Settings;
 use acton_ai_desktop::settings::{
-    self, Entry, Feed, ForEyes, GIVEN_BACK, Held, Intent, Intents, Keep, Kept, Listing, Offer,
-    SettingsView, Standing, offer,
+    self, Back, By, Came, Entry, Feed, ForEyes, Found, GIVEN_BACK, Held, Intent, Intents, Keep,
+    Kept, Listing, Offer, READ_AT_A_START, SettingsView, Standing, back, offer,
 };
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::NoFolder;
@@ -355,8 +356,14 @@ impl Page {
 
 const CAP: &str = "budget.provider_tokens.local";
 
+/// The key of what `local` costs.
+const PRICE: &str = "providers.local.pricing";
+
 /// The key of the setup's spend cap.
 const SPEND: &str = "budget.total_usd";
+
+/// The key of the cap on what `local` alone may spend.
+const ONE_SPENDS: &str = "budget.providers.local";
 
 /// What each answer costs in [`Rig::spending`], in millionths of a
 /// dollar.
@@ -518,6 +525,125 @@ async fn a_saved_temperature_is_written_to_the_apps_own_file_and_counts_at_once(
     Ok(())
 }
 
+/// What waits of an edit to the file, once the page tells it.
+async fn waits(
+    page: &mut Page,
+    what: &str,
+) -> Result<(Vec<String>, Vec<String>), Box<dyn std::error::Error>> {
+    let view = shown(&mut page.settings, what, |view| {
+        matches!(
+            view.file_news.as_ref().map(|news| &news.found),
+            Some(Found::Waiting { .. })
+        )
+    })
+    .await?;
+    let Some(Found::Waiting { loosens, later }) = view.file_news.map(|news| news.found) else {
+        return Err("nothing waits".into());
+    };
+    Ok((
+        loosens.iter().map(|one| one.key.to_string()).collect(),
+        later.iter().map(ToString::to_string).collect(),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_to_the_setup_file_counts_from_the_next_message() -> Outcome {
+    // The `acton-ai` command's file is followed as the app's own is.
+    for origin in [Origin::Own, Origin::Shared] {
+        let rig = Rig::start().await?;
+        let mut page = rig.open(origin).await?;
+
+        std::fs::write(
+            rig.file(),
+            rig.text().replace(
+                "temperature = 0.7",
+                "temperature = 1.5\nreasoning_effort = \"high\"",
+            ),
+        )?;
+        let view = page.holds(TEMPERATURE, "1.5").await?;
+        let change = view
+            .record
+            .iter()
+            .find(|change| &*change.key == TEMPERATURE)
+            .ok_or("the change is on record")?;
+        assert_eq!(change.by, By::File);
+        let view = page
+            .holds("providers.local.reasoning_effort", "\"high\"")
+            .await?;
+        assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::High)));
+        assert_eq!(view.file_news, None, "all of the edit counts");
+        page.ask("first").await?;
+
+        assert!(
+            asked_for(&rig.local.requests()[0], 1.5),
+            "{:?}",
+            rig.local.requests()[0]
+        );
+        page.engine.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_edit_to_the_file_loosens_is_told_and_not_taken() -> Outcome {
+    let rig = Rig::capped(100).await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    let edited = rig
+        .text()
+        .replace("local = 100", "local = 100000")
+        .replace("model-b", "model-c");
+    std::fs::write(rig.file(), edited)?;
+    let (loosens, later) = waits(&mut page, "what the edit loosens").await?;
+
+    assert_eq!(loosens, ["budget.provider_tokens.local"]);
+    assert_eq!(later, ["providers.other.model"]);
+    let view = page.settings.latest();
+    let cap = setting(&view, "budget.provider_tokens.local").ok_or("the cap is listed")?;
+    assert_eq!(cap.value.as_deref(), Some("100"));
+    assert!(view.record.is_empty(), "{:?}", view.record);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_can_no_longer_be_read_is_told_and_changes_nothing() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+
+    std::fs::write(rig.file(), "temperature = = 1.5")?;
+    let view = shown(&mut page.settings, "that the file is broken", |view| {
+        view.file_news.is_some()
+    })
+    .await?;
+    let found = view.file_news.map(|news| news.found);
+    assert!(
+        matches!(&found, Some(Found::Unusable(why)) if !why.is_empty()),
+        "{found:?}"
+    );
+    assert!(view.record.is_empty(), "{:?}", view.record);
+    page.ask("first").await?;
+    assert!(
+        asked_for(&rig.local.requests()[0], 0.7),
+        "{:?}",
+        rig.local.requests()[0]
+    );
+
+    // An edit that can be read, and counts whole, ends the notice.
+    std::fs::write(
+        rig.file(),
+        rig.text().replace("temperature = 0.7", "temperature = 1.5"),
+    )?;
+    page.holds(TEMPERATURE, "1.5").await?;
+    shown(&mut page.settings, "that the file is well again", |view| {
+        view.file_news.is_none()
+    })
+    .await?;
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_that_is_refused_changes_nothing() -> Outcome {
     let rig = Rig::start().await?;
@@ -650,7 +776,7 @@ async fn a_session_that_starts_again_goes_on_with_the_changed_temperature() -> O
 
     // The session ends and its supervisor starts another, which has
     // heard of no change.
-    let mut session = page.engine.session();
+    let mut session = page.engine.front();
     let previous = session.wait_running().await?;
     let next = session.status().generation().next();
     previous.stop().await?;
@@ -766,6 +892,63 @@ async fn a_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outcome {
     })
     .await?;
     assert_eq!(rig.local.requests().len(), 1);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+/// A cap on what one provider may spend is set, counted and named like
+/// the one on all spending, and holds only that provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_in_dollars_on_one_provider_holds_that_provider() -> Outcome {
+    let rig = Rig::spending("5.0").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let view = page.settings.latest();
+    let cap = setting(&view, ONE_SPENDS).ok_or("no line for the cap")?;
+    assert_eq!(cap.value, None);
+    assert_eq!(
+        offer(cap, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
+    page.ask("first").await?;
+
+    // Below what the provider has spent already, which a first cap counts.
+    page.change(ONE_SPENDS, "0.10", Keep::Saved);
+    page.answered().await?;
+    let view = said(&mut page.said, "the provider's cap", |view| {
+        view.caps.dollars.contains_key("local")
+    })
+    .await?;
+    assert_eq!(
+        view.caps.dollars.get("local"),
+        Some(&Dollars::exact(COSTS, Some(100_000)))
+    );
+    assert!(!view.spend.is_some_and(Dollars::reached));
+    assert!(rig.written()?.contains("[budget.providers]"));
+
+    // The provider's next message is refused, by that cap's name.
+    page.chat.send(ChatIntent::Submit {
+        text: "second".to_owned(),
+    });
+    let view = said(&mut page.said, "the refused message", |view| {
+        view.live.is_none() && view.settled.len() > 2
+    })
+    .await?;
+    assert_eq!(rig.local.requests().len(), 1);
+    assert_eq!(view.remedies[..], [raise(ONE_SPENDS)]);
+
+    // The other provider goes on.
+    page.chat.send(ChatIntent::AnswerWith {
+        provider: "other".to_owned(),
+    });
+    page.chat.send(ChatIntent::Submit {
+        text: "third".to_owned(),
+    });
+    said(&mut page.said, "the other's answer", |view| {
+        view.live.is_none() && view.settled.len() > 4
+    })
+    .await?;
+    assert_eq!(rig.other.requests().len(), 1);
 
     page.engine.shutdown().await?;
     Ok(())
@@ -922,6 +1105,114 @@ async fn a_spend_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outco
     })
     .await?;
     assert_eq!(rig.local.requests().len(), 1);
+    // The chat names the setting that refused it, for the window to offer.
+    assert_eq!(page.said.latest().remedies[..], [raise(SPEND)]);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_price_counts_for_what_was_used_before_and_for_the_next_answer() -> Outcome {
+    let rig = Rig {
+        budget: String::new(),
+        ..Rig::spending("5.0").await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+
+    let view = page.settings.latest();
+    let price = setting(&view, PRICE).ok_or("no price is listed")?;
+    assert_eq!(price.value, None);
+    assert_eq!(
+        offer(price, &page.said.latest().answers, &page.engine.tools()),
+        Offer::Change
+    );
+    assert_eq!(page.ask("first").await?.spend, None);
+
+    // Without a cap in dollars a price holds nothing back, so it is set
+    // without a word.
+    page.change(PRICE, "3/15", Keep::ThisRun);
+    let view = page.answered().await?;
+    assert_eq!(
+        view.asked.map(|asked| asked.standing),
+        Some(Standing::Made { note: None })
+    );
+    let view = said(&mut page.said, "the count at the price", |view| {
+        view.spend.is_some()
+    })
+    .await?;
+    assert_eq!(view.spend, Some(Dollars::exact(COSTS, None)));
+    // The list says what the page shows and what its fields start with.
+    let view = shown(&mut page.settings, "the price", |view| {
+        setting(view, PRICE).is_some_and(|entry| entry.value.is_some())
+    })
+    .await?;
+    let price = setting(&view, PRICE).ok_or("no price is listed")?;
+    assert_eq!(price.value.as_deref(), Some("3/15"));
+
+    let view = page.ask("second").await?;
+    assert_eq!(view.spend, Some(Dollars::exact(2 * COSTS, None)));
+    let receipt = view.settled[3].receipt.as_ref().ok_or("no receipt")?;
+    assert_eq!(receipt.bill.cost, Cost::Micros(COSTS));
+    assert_eq!(rig.written()?, before);
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_price_that_goes_down_under_a_cap_waits_for_the_word_the_person_types() -> Outcome {
+    let rig = Rig::spending("5.0").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    page.ask("first").await?;
+    assert_eq!(page.may_spend(5_000_000).await?.spent, COSTS);
+
+    let held = page.held_for(PRICE, "$0.30/$1.50", Keep::Saved).await?;
+    assert!(!held.word.shown().is_empty());
+    assert!(!held.means.shown().is_empty());
+    assert_eq!(
+        page.said.latest().spend.map(|spend| spend.spent),
+        Some(COSTS)
+    );
+
+    let typed = held.word.shown().to_string();
+    page.type_word(&typed);
+    assert!(matches!(
+        page.after_the_word().await?,
+        Standing::Made { .. }
+    ));
+    // A tenth of the price is a tenth of what was spent.
+    said(&mut page.said, "the count at the price", |view| {
+        view.spend.is_some_and(|spend| spend.spent == COSTS / 10)
+    })
+    .await?;
+    let written = rig.written()?;
+    assert!(written.contains("input_per_mtok = 0.3"), "{written}");
+    assert!(written.contains("output_per_mtok = 1.5"), "{written}");
+
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_with_no_price_is_named_until_it_has_one() -> Outcome {
+    // Nothing is ever asked of it: the name leads nowhere.
+    let rig = Rig {
+        budget: "\n[providers.far]\ntype = \"openai\"\nmodel = \"model-c\"\n\
+                 base_url = \"https://models.example.invalid/v1\"\n\
+                 context_window_tokens = 32000\n"
+            .to_owned(),
+        ..Rig::start().await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    assert_eq!(&*page.said.latest().unpriced, ["far"]);
+
+    page.change("providers.far.pricing", "3/15", Keep::ThisRun);
+    said(&mut page.said, "that no price is missing", |view| {
+        view.unpriced.is_empty()
+    })
+    .await?;
 
     page.engine.shutdown().await?;
     Ok(())
@@ -1200,6 +1491,213 @@ async fn a_change_the_keeper_holds_after_its_time_was_up_is_given_back() -> Outc
     );
 
     app.shutdown_all().await?;
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+/// The step for a message that the cap under `key` refused.
+fn raise(key: &str) -> Remedy {
+    Remedy::RaiseCap {
+        setting: key.split('.').map(str::to_owned).collect(),
+    }
+}
+
+const ROUNDS: &str = "defaults.max_tool_rounds";
+const WINDOW: &str = "providers.local.context_window_tokens";
+const DATE: &str = "defaults.date_in_prompt";
+
+/// What the page offers for `key` as it stands.
+fn offered(page: &mut Page, key: &str) -> Result<Offer, Box<dyn std::error::Error>> {
+    let view = page.settings.latest();
+    let entry = setting(&view, key).ok_or_else(|| format!("{key} is not listed"))?;
+    Ok(offer(
+        entry,
+        &page.said.latest().answers,
+        &page.engine.tools(),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_setup_file_says_is_listed_as_from_it_whosever_it_is() -> Outcome {
+    for origin in [Origin::Own, Origin::Shared] {
+        let rig = Rig::start().await?;
+        let mut page = rig.open(origin).await?;
+        let view = shown(&mut page.settings, "the list", |view| {
+            view.listing == Listing::Listed
+        })
+        .await?;
+        let came = |key: &str| setting(&view, key).map(|entry| entry.came);
+        assert_eq!(came("default_provider"), Some(Came::File), "{origin:?}");
+        assert_eq!(came("providers.local.model"), Some(Came::File));
+        assert_eq!(came(TEMPERATURE), Some(Came::File), "{origin:?}");
+        // The file says nothing about these.
+        assert_eq!(came(ROUNDS), Some(Came::Default), "{origin:?}");
+        assert_eq!(came(DATE), Some(Came::Elsewhere), "{origin:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_for_now_goes_back_to_what_the_setup_file_has() -> Outcome {
+    for origin in [Origin::Own, Origin::Shared] {
+        let rig = Rig::start().await?;
+        let mut page = rig.open(origin).await?;
+        for (key, written) in [
+            (TEMPERATURE, "0.2"),
+            (ROUNDS, "7"),
+            (WINDOW, "32,000"),
+            ("context.auto_compact", "off"),
+        ] {
+            assert_ne!(offered(&mut page, key)?, Offer::Nothing, "{origin:?} {key}");
+            let before = setting(&page.settings.latest(), key)
+                .ok_or("not listed")?
+                .clone();
+
+            page.change(key, written, Keep::ThisRun);
+            let view = shown(&mut page.settings, "the change", |view| {
+                setting(view, key).is_some_and(|entry| entry.came == Came::ThisRun)
+            })
+            .await?;
+            let changed = setting(&view, key).ok_or("not listed")?;
+            assert_ne!(changed.shown, before.shown, "{origin:?} {key}");
+            assert_eq!(back(changed), Some(Back::ToWhatItWas), "{origin:?} {key}");
+            let next = changed.next.as_ref().ok_or("nothing on the next start")?;
+            assert_eq!(next.shown, before.shown, "{origin:?} {key}");
+            page.answered().await?;
+
+            page.changes.send(Intent::Back {
+                key: Arc::from(key),
+            });
+            let view = shown(&mut page.settings, "the way back", |view| {
+                setting(view, key).is_some_and(|entry| entry.shown == before.shown)
+            })
+            .await?;
+            let there = setting(&view, key).ok_or("not listed")?;
+            // The change ended, and with it all there was to say about it.
+            assert_eq!(there, &before, "{origin:?} {key}");
+            page.answered().await?;
+        }
+        // None of it is in the file.
+        assert_eq!(rig.written()?, rig.text());
+        page.engine.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_read_as_a_chat_opens_is_saved_and_counts_in_the_next_one() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    assert!(page.engine.tells_the_date());
+
+    for (key, written) in [
+        (DATE, "off"),
+        ("cli.record_chat_max_mb", "0"),
+        ("cli.keep_changes", "off"),
+        ("cli.keep_changes_max_mb", "50"),
+        ("cli.notify", "off"),
+        ("providers.local.max_tokens", "900"),
+    ] {
+        assert_ne!(offered(&mut page, key)?, Offer::Nothing, "{key}");
+        page.change(key, written, Keep::ThisRun);
+        let refused = Standing::Refused(Arc::from(READ_AT_A_START));
+        shown(&mut page.settings, "that it has to be saved", |view| {
+            let asked = view.asked.as_ref();
+            asked.is_some_and(|asked| &*asked.key == key && asked.standing == refused)
+        })
+        .await?;
+
+        page.change(key, written, Keep::Saved);
+        let view = shown(&mut page.settings, "the saved change", |view| {
+            view.record.iter().any(|change| &*change.key == key)
+                && view
+                    .asked
+                    .as_ref()
+                    .is_some_and(|asked| matches!(asked.standing, Standing::Made { .. }))
+        })
+        .await?;
+        assert!(view.record.iter().all(|change| change.kept == Kept::Saved));
+    }
+    // The chat that is open goes on with what it started with.
+    assert!(page.engine.tells_the_date());
+    page.engine.shutdown().await?;
+
+    let file = rig.file();
+    let written = rig.written()?;
+    let setup = setup::read(&[Candidate {
+        origin: Origin::Own,
+        file,
+    }])
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert_eq!(setup::records_limit(&setup.config), Some(0), "{written}");
+    assert_eq!(setup::copies_limit(&setup.config), None, "{written}");
+    assert!(!setup::calls_back(&setup.config), "{written}");
+    let Opened { engine, .. } = engine::open_signed(
+        Some(setup),
+        &Remembered::default(),
+        None,
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    assert!(!engine.tells_the_date(), "{written}");
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_value_is_taken_out_of_the_apps_own_file_to_go_back() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let before = setting(&page.settings.latest(), ROUNDS)
+        .ok_or("not listed")?
+        .clone();
+    assert_eq!(back(&before), None);
+
+    page.change(ROUNDS, "7", Keep::Saved);
+    let view = shown(&mut page.settings, "the saved change", |view| {
+        setting(view, ROUNDS).is_some_and(|entry| entry.came == Came::File)
+    })
+    .await?;
+    assert!(rig.written()?.contains("max_tool_rounds = 7"));
+    let saved = setting(&view, ROUNDS).ok_or("not listed")?;
+    assert_eq!(back(saved), Some(Back::ToTheDefault));
+    page.answered().await?;
+
+    page.changes.send(Intent::Back {
+        key: Arc::from(ROUNDS),
+    });
+    let view = shown(&mut page.settings, "the default", |view| {
+        setting(view, ROUNDS).is_some_and(|entry| entry.came == Came::Default)
+    })
+    .await?;
+    assert_eq!(
+        setting(&view, ROUNDS).map(|entry| &entry.shown),
+        Some(&before.shown)
+    );
+    assert!(!rig.written()?.contains("max_tool_rounds"));
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_file_of_the_apps_own_what_is_read_as_a_chat_opens_is_only_shown() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Shared).await?;
+    for key in [
+        DATE,
+        "cli.record_chat_max_mb",
+        "cli.keep_changes",
+        "cli.notify",
+        "providers.local.max_tokens",
+    ] {
+        assert_eq!(offered(&mut page, key)?, Offer::Nothing, "{key}");
+    }
+    // What a running chat takes can be changed for now.
+    for key in [ROUNDS, WINDOW, "context.auto_compact"] {
+        assert_ne!(offered(&mut page, key)?, Offer::Nothing, "{key}");
+    }
     page.engine.shutdown().await?;
     Ok(())
 }

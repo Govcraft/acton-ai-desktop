@@ -6,8 +6,8 @@
 //!
 //! - [`Intents`] carries what the person did, in order, from the window to
 //!   the actors. Sending never blocks the main thread.
-//! - [`Feed`] carries the newest [`ChatView`] from the session actor to the
-//!   window. It holds only the latest one: when pieces of an answer arrive
+//! - [`Feed`] carries the newest [`ChatView`] from the actors to the window.
+//!   It holds only the latest one: when pieces of an answer arrive
 //!   faster than the window draws, the window skips straight to the newest
 //!   and no backlog builds up.
 
@@ -35,7 +35,7 @@ impl Intents {
         self.deliver(Inbound::Intent(intent));
     }
 
-    /// Ends the queue: nothing sent after this is carried to the session.
+    /// Ends the queue: nothing sent after this is carried to the chat.
     pub(crate) fn close(&self) {
         self.deliver(Inbound::Closed);
     }
@@ -80,7 +80,7 @@ pub struct Bridge {
 /// Opens the bridge.
 ///
 /// Returns the window's ends, and the actors' ends: where intents arrive and
-/// where the session publishes the conversation.
+/// where the conversation is published as it is drawn.
 #[must_use]
 pub fn open() -> (Bridge, Inlet, watch::Sender<ChatView>) {
     let (intents, inlet) = mpsc::unbounded_channel();

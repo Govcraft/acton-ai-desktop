@@ -170,7 +170,13 @@ pub fn card(proposal: &Proposal, turn: usize, tooling: &Tooling, palette: Palett
                 .child(block(format!("{key}-reason"), &reason))
         }))
         .children(extent_note(
-            &key, "model's", "proposal", turn, seen, tooling, palette,
+            &key,
+            "model's",
+            "proposal",
+            Some(turn),
+            seen,
+            tooling,
+            palette,
         ))
         .child(h_flex().flex_wrap().gap(space::S3).children(buttons))
         .child(

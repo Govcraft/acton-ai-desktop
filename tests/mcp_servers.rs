@@ -240,7 +240,10 @@ async fn a_no_never_reaches_the_server() -> Outcome {
     ask(&opened.bridge);
     let view = answer(&mut opened.bridge, Answer::No).await?;
 
-    assert_eq!(view.settled[1].tools[0].consent, Consent::Declined);
+    assert_eq!(
+        view.settled[1].tools[0].consent,
+        Consent::Declined { words: None }
+    );
     assert_eq!(rig.log(), ["started"]);
     opened.engine.shutdown().await?;
     Ok(())
@@ -286,19 +289,31 @@ async fn a_model_with_no_tools_gets_no_server() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_that_does_not_start_is_named() -> Outcome {
+async fn a_chat_goes_on_without_a_server_that_does_not_start_and_names_it() -> Outcome {
     let rig = Rig::start().await?;
+    // One program is not there, and nobody listens at the address.
+    let gone = "[mcp_servers.gone]\ncommand = \"/no/such/server\"\n\
+                [mcp_servers.silent]\nurl = \"http://127.0.0.1:1/mcp?key=not-to-be-shown\"\n";
 
-    let problem = rig
-        .open("[mcp_servers.notes]\ncommand = \"/no/such/server\"\n")
+    let mut opened = rig
+        .open(&format!("{}{gone}", rig.section()))
         .await
-        .err()
-        .ok_or("the engine started without the server")?;
+        .map_err(|problem| format!("{problem:?}"))?;
 
-    let Problem::Unusable { reason, .. } = problem else {
-        panic!("expected a setup that cannot be used, got {problem:?}");
-    };
-    assert!(reason.contains("notes"), "{reason}");
+    // The one that works is there all the same.
+    let names: Vec<&str> = opened.tools.servers().iter().map(|it| &*it.name).collect();
+    assert_eq!(names, ["notes"]);
+    let missing = opened.tools.missing().ok_or("two servers are missing")?;
+    let names: Vec<&str> = missing.servers.iter().map(|it| &*it.name).collect();
+    assert_eq!(names, ["gone", "silent"]);
+    assert!(missing.servers.iter().all(|it| it.why.contains(&*it.name)));
+    assert!(!format!("{missing:?}").contains("not-to-be-shown"));
+
+    ask(&opened.bridge);
+    answer(&mut opened.bridge, Answer::Yes).await?;
+    assert_eq!(rig.log(), ["started", "called"]);
+    assert!(rig.offered()?);
+    opened.engine.shutdown().await?;
     Ok(())
 }
 

@@ -13,17 +13,19 @@
 //! engine fills that list with ([`of_setup`], [`of_plan`]). The app works
 //! out none of it from an address itself.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
-use acton_ai::providers::{ProviderInfo, ProviderLocation, reasoning_efforts};
-use acton_ai::session::note::{Sent, TokenCap};
+use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
+use acton_ai::session::note::{AnsweredBy, Dollars, NewPlace, Sent, TokenCap, new_place};
 
-use crate::account::{AccountView, Choice, Models, Phase, PlanModel};
+use crate::account::{AccountView, Choice, Effort, Further, Models, Phase, PlanModel};
+use crate::caps::Caps;
 use crate::scripted;
+use crate::setup::further_models;
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
 const SIGNED_TYPE: &str = "chatgpt";
@@ -38,13 +40,6 @@ const PLAN_PREFIX: &str = "chatgpt plan: ";
 #[must_use]
 pub fn plan_provider(model: &str) -> String {
     format!("{PLAN_PREFIX}{model}")
-}
-
-/// Whether `provider` is a model picked from the plan's list, by the
-/// engine's name for it.
-#[must_use]
-pub fn is_from_plan(provider: &str) -> bool {
-    provider.starts_with(PLAN_PREFIX)
 }
 
 /// Where a model's requests go.
@@ -118,6 +113,9 @@ pub enum Origin {
 pub struct Offer {
     /// The name the engine knows its provider by.
     pub provider: String,
+    /// The provider of the setup it is a further model of. `None` for the
+    /// main model of a provider, and for a model of no setup.
+    pub service: Option<String>,
     /// The model, as a request names it.
     pub model: String,
     /// The name to show for it.
@@ -126,8 +124,9 @@ pub struct Offer {
     pub origin: Origin,
     /// Where its requests go.
     pub place: Place,
-    /// The reasoning efforts a request to it can carry, least first. Empty
-    /// when its provider is sent none.
+    /// The reasoning efforts to offer for it, least first, as the engine
+    /// knows them: the model's own where they are known, and every level
+    /// there is where only the server can say. Empty when it takes none.
     pub efforts: Vec<ReasoningEffort>,
     /// The effort the setup file sets for it, which goes out when the
     /// person picks none.
@@ -137,6 +136,12 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// The provider of the setup it is reached through, by its name.
+    #[must_use]
+    pub fn reached_through(&self) -> &str {
+        self.service.as_deref().unwrap_or(&self.provider)
+    }
+
     /// What picking it makes the app remember.
     #[must_use]
     pub fn choice(&self) -> Choice {
@@ -146,18 +151,65 @@ impl Offer {
             },
             Origin::Setup => Choice::Provider {
                 name: self.provider.clone(),
+                further: self.service.clone().map(|provider| Further {
+                    provider,
+                    model: self.model.clone(),
+                }),
             },
             Origin::Script => Choice::Setup,
         }
     }
+
+    /// Whether there is no effort to pick for the model, by the engine's
+    /// own check. The engine sends such a model none.
+    #[must_use]
+    pub fn takes_no_effort(&self) -> bool {
+        providers::takes_no_effort(&self.efforts)
+    }
+
+    /// Whether a message sent with `effort` is refused, by the engine's own
+    /// check. No effort asked for always fits, and a model that takes none
+    /// is sent none.
+    #[must_use]
+    pub fn lacks(&self, effort: Effort) -> bool {
+        !self.takes_no_effort()
+            && effort.is_some_and(|level| {
+                providers::check_effort(&self.model, &self.efforts, level).is_err()
+            })
+    }
+}
+
+/// The efforts to offer for the model that answers, least first, after the
+/// one that leaves it to the model.
+///
+/// The effort in force is always among them, also when the model has no
+/// such level: a pick the person cannot see is one they cannot undo. For a
+/// model that is not among the offers every level is offered.
+#[must_use]
+pub fn levels(answering: Option<&Offer>, picked: Effort) -> Vec<Effort> {
+    let taken = answering.map_or(&ReasoningEffort::ALL[..], |offer| {
+        if offer.takes_no_effort() {
+            &[]
+        } else {
+            &offer.efforts
+        }
+    });
+    std::iter::once(None)
+        .chain(
+            ReasoningEffort::ALL
+                .into_iter()
+                .filter(|level| taken.contains(level) || picked == Some(*level))
+                .map(Some),
+        )
+        .collect()
 }
 
 /// A provider of a setup, with the facts the engine gives a provider that
 /// is configured this way.
 ///
-/// The efforts are the ones a request to it can carry. Which of them a
-/// given model accepts is not known to the engine: the provider refuses
-/// the ones it does not take, and the window shows that refusal.
+/// The efforts are the engine's for the model by its name. An Ollama
+/// server says itself which levels a model has, so the engine that runs
+/// can know better: see [`as_running`].
 fn of_provider(
     name: &str,
     provider: &ProviderConfig,
@@ -166,6 +218,7 @@ fn of_provider(
 ) -> Offer {
     Offer {
         provider: name.to_owned(),
+        service: None,
         model: provider.model.clone(),
         name: provider.model.clone(),
         origin: Origin::Setup,
@@ -174,7 +227,7 @@ fn of_provider(
         } else {
             Place::of(&ProviderLocation::of(provider))
         },
-        efforts: reasoning_efforts(&provider.provider_type),
+        efforts: provider.reasoning_efforts(),
         own_effort,
         signed,
     }
@@ -183,8 +236,11 @@ fn of_provider(
 /// Where a request on the person's plan goes, as the window names it.
 const PLAN_PLACE: &str = "OpenAI, on your ChatGPT plan";
 
-/// The models of a setup: one for each of its providers. The setup's
-/// default comes first and the others follow by name.
+/// The main models of a setup: one for each of its providers. The one with
+/// the setup's default comes first and the others follow by name.
+///
+/// The further models of a provider come from the engine that runs
+/// ([`as_running`]), which works out what each takes over from its provider.
 #[must_use]
 pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
     let mut offers: Vec<Offer> = config
@@ -201,12 +257,14 @@ pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
         })
         .collect();
     let default = config.default_provider.as_deref();
-    offers.sort_by_key(|offer| {
-        (
-            Some(offer.provider.as_str()) != default,
-            offer.provider.clone(),
-        )
-    });
+    let has_the_default = |offer: &Offer| {
+        default == Some(&offer.provider)
+            || config.providers.get(&offer.provider).is_some_and(|entry| {
+                further_models(&offer.provider, entry)
+                    .any(|(name, _)| default == Some(name.as_str()))
+            })
+    };
+    offers.sort_by_key(|offer| (!has_the_default(offer), offer.provider.clone()));
     offers
 }
 
@@ -217,18 +275,20 @@ pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
         .iter()
         .map(|model| Offer {
             provider: plan_provider(&model.slug),
+            service: None,
             model: model.slug.to_string(),
             name: model.name.to_string(),
             origin: Origin::Plan,
             place: Place::Away(PLAN_PLACE.to_owned()),
-            efforts: reasoning_efforts(&ProviderConfig::chatgpt_plan(&*model.slug).provider_type),
+            efforts: ProviderConfig::chatgpt_plan(&*model.slug).reasoning_efforts(),
             own_effort: None,
             signed: true,
         })
         .collect()
 }
 
-/// The same models, as the engine that runs lists the ones it has.
+/// The same models, as the engine that runs lists the ones it has, with the
+/// further models of a provider after its main one.
 ///
 /// The engine's list says what the next request will do, so for a provider
 /// it has, its word on where requests go and which efforts they carry
@@ -250,7 +310,30 @@ pub fn as_running(offers: Vec<Offer>, listed: &[ProviderInfo]) -> Vec<Offer> {
             }
             offer
         })
+        .flat_map(|offer| {
+            let further: Vec<Offer> = listed
+                .iter()
+                .filter(|info| info.service == offer.provider && info.name != offer.provider)
+                .map(|info| further(&offer, info))
+                .collect();
+            std::iter::once(offer).chain(further)
+        })
         .collect()
+}
+
+/// A further model of the provider whose main model is `main`, as the
+/// engine that runs lists it.
+fn further(main: &Offer, info: &ProviderInfo) -> Offer {
+    Offer {
+        provider: info.name.clone(),
+        service: Some(main.provider.clone()),
+        model: info.model.clone(),
+        name: info.model.clone(),
+        efforts: info.reasoning_efforts.clone(),
+        // The engine's list of settings says it ([`Menu::reasoning`]).
+        own_effort: None,
+        ..main.clone()
+    }
 }
 
 /// The model built into the app.
@@ -258,6 +341,7 @@ pub fn as_running(offers: Vec<Offer>, listed: &[ProviderInfo]) -> Vec<Offer> {
 pub fn scripted() -> Offer {
     Offer {
         provider: scripted::PROVIDER.to_owned(),
+        service: None,
         model: scripted::MODEL.to_owned(),
         name: scripted::MODEL.to_owned(),
         origin: Origin::Script,
@@ -276,12 +360,9 @@ pub struct Running {
     /// The names of the providers the engine was started with. Only these
     /// can take over a chat without a new engine.
     pub providers: BTreeSet<String>,
-    /// The setup file whose cap keeps the plan's listed models out, if it
-    /// has one, and the kind of cap.
-    pub capped_in: Option<Capped>,
-    /// Whether the setup says that requests without a price are all right
-    /// under a cap in dollars.
-    pub allows_unpriced: bool,
+    /// The setup file whose cap in dollars keeps the plan's listed models
+    /// out, if it has one.
+    pub capped_in: Option<PathBuf>,
     /// The file the setup's cap keeps its count in, if it names one. A
     /// cap without one is counted by the engine that runs, from nothing.
     pub ledger: Option<PathBuf>,
@@ -291,32 +372,24 @@ pub struct Running {
     pub file: Option<PathBuf>,
     /// A setup file that came with the folder and was not read.
     pub unread: Option<PathBuf>,
-    /// The providers the engine sends to another machine or a service
-    /// and that the setup gives no price for, by name. What their
-    /// answers cost is not known.
-    pub unpriced: Vec<String>,
 }
 
-/// The kind of cap that keeps the plan's listed models out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlanCap {
-    /// A cap in dollars. The plan has no prices, so the engine does not
-    /// start with both.
-    Dollars,
-    /// A cap in tokens on a ChatGPT provider of the setup. It covers the
-    /// provider it names. A model picked from the plan's list is another
-    /// provider, and would use the same plan with no cap.
-    Tokens,
-}
-
-/// The setup file whose cap keeps the plan's listed models out, and the
-/// kind of cap.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Capped {
-    /// The file.
-    pub file: PathBuf,
-    /// The kind of cap.
-    pub cap: PlanCap,
+impl Running {
+    /// The same, for a list drawn after the setup was given a cap on the
+    /// ChatGPT sign-in, which `held` says it has at the next start. That
+    /// cap holds the plan's models where one in dollars cannot, so they
+    /// are not kept out any more.
+    #[must_use]
+    pub fn with_the_sign_in(&self, held: bool) -> Cow<'_, Self> {
+        if held && self.capped_in.is_some() {
+            Cow::Owned(Self {
+                capped_in: None,
+                ..self.clone()
+            })
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
 }
 
 /// Why a model cannot be picked right now.
@@ -325,11 +398,11 @@ pub enum Blocked {
     /// Its requests need the ChatGPT sign-in, and nobody is signed in with
     /// a plan.
     SignIn,
-    /// The setup has a cap, which the requests of a model from the
-    /// plan's list cannot be counted against.
-    Capped(Capped),
-    /// The same, of a first cap that was set while the engine runs.
-    CapSetHere(PlanCap),
+    /// This setup file has a cap in dollars, which the requests of a model
+    /// from the plan's list cannot be counted against.
+    Capped(PathBuf),
+    /// The same, of a cap that was set while the engine runs.
+    CapSetHere,
     /// It needs a new engine, which has to wait for the answer in flight.
     Busy,
 }
@@ -364,9 +437,11 @@ pub struct Line {
     pub offer: Offer,
     /// What picking it does.
     pub standing: Standing,
-    /// Where its tokens stand against the setup's cap on them, when the
-    /// setup caps it in tokens and the engine has said.
+    /// Where its tokens stand against the cap on them it reaches first,
+    /// when one holds it and the engine has said.
     pub cap: Option<TokenCap>,
+    /// What it has spent against a cap in dollars of its own.
+    pub spent: Option<Dollars>,
 }
 
 /// What the picker says about the person's ChatGPT plan.
@@ -412,38 +487,100 @@ impl Menu {
             .find(|line| line.standing == Standing::Answering)
     }
 
-    /// The same list, with the caps the engine counts against now: where
-    /// each capped provider's tokens stand, and no model of the plan's
-    /// list to pick where a cap would not cover it.
-    ///
-    /// A first cap can be set while the engine runs, so what the setup
-    /// said at the start (`Running::capped_in`) is not the last word.
-    /// `in_dollars` says that a cap in dollars is in force, which requests
-    /// without a price are held against unless the setup allows them.
+    /// The model that answers, by the name to show. The provider it is
+    /// reached through is named too when another one has a model of that
+    /// name. A model of the plan needs no more, for where it runs is said
+    /// beside it.
     #[must_use]
-    pub fn counting(mut self, caps: &BTreeMap<Arc<str>, TokenCap>, in_dollars: bool) -> Self {
-        for line in &mut self.lines {
-            line.cap = caps.get(line.offer.provider.as_str()).copied();
-        }
-        let on_the_plan = self.lines.iter().any(|line| {
-            line.offer.origin == Origin::Setup && line.offer.signed && line.cap.is_some()
-        });
-        let kept_out = if on_the_plan {
-            Some(PlanCap::Tokens)
-        } else {
-            in_dollars.then_some(PlanCap::Dollars)
+    pub fn who_answers(&self) -> Option<String> {
+        let offer = &self.answering()?.offer;
+        let through = offer.reached_through();
+        let same = |line: &Line| {
+            line.offer.model == offer.model && line.offer.reached_through() != through
         };
-        if let Some(cap) = kept_out {
-            for line in &mut self.lines {
-                if line.offer.origin == Origin::Plan
-                    && !matches!(
+        let twice = offer.origin == Origin::Setup && self.lines.iter().any(same);
+        Some(if twice {
+            format!("{} from {through}", offer.name)
+        } else {
+            offer.name.clone()
+        })
+    }
+
+    /// The same list, with the caps the engine counts against now: where
+    /// each model stands, and no model of the plan's list to pick where
+    /// the engine would refuse to start it.
+    ///
+    /// A cap can be set while the engine runs, so what the setup said at
+    /// the start ([`Running::capped_in`]) is not the last word.
+    #[must_use]
+    pub fn held_to(mut self, caps: &Caps) -> Self {
+        for line in &mut self.lines {
+            let provider = line.offer.provider.as_str();
+            // The engine counts only for the models it was started with. The
+            // cap on the sign-in waits for the plan's other ones as well.
+            line.cap = caps
+                .first
+                .get(provider)
+                .copied()
+                .or_else(|| caps.sign_in.filter(|_| line.offer.origin == Origin::Plan));
+            line.spent = caps.spent.get(provider).copied();
+            if caps.keeps_the_plan_out()
+                && line.offer.origin == Origin::Plan
+                && !matches!(
+                    line.standing,
+                    Standing::Answering | Standing::Blocked(Blocked::SignIn | Blocked::Capped(_))
+                )
+            {
+                line.standing = Standing::Blocked(Blocked::CapSetHere);
+            }
+        }
+        self
+    }
+
+    /// The name of a ChatGPT provider of the setup whose cap in tokens is
+    /// its own, where the list also has models of the same plan that no
+    /// cap holds. A cap is on the provider it names, so somebody who
+    /// thinks of it as a cap on their plan has to be told.
+    #[must_use]
+    pub fn capped_alone(&self) -> Option<&str> {
+        self.lines
+            .iter()
+            .any(|line| line.offer.origin == Origin::Plan && line.cap.is_none())
+            .then_some(())?;
+        self.lines
+            .iter()
+            .find(|line| {
+                line.offer.origin == Origin::Setup && line.offer.signed && line.cap.is_some()
+            })
+            .map(|line| line.offer.provider.as_str())
+    }
+
+    /// Whether the cap on the ChatGPT sign-in that counts now would end
+    /// with a pick from this list. It does where it was set for this run
+    /// only, which `kept` says is not so, and a model of the plan's list
+    /// needs a new engine.
+    #[must_use]
+    pub fn ends_the_sign_ins_cap(&self, caps: &Caps, kept: bool) -> bool {
+        caps.sign_in.is_some()
+            && !kept
+            && self.lines.iter().any(|line| {
+                line.offer.origin == Origin::Plan
+                    && matches!(
                         line.standing,
-                        Standing::Answering
-                            | Standing::Blocked(Blocked::SignIn | Blocked::Capped(_))
+                        Standing::Restart | Standing::Blocked(Blocked::Busy)
                     )
-                {
-                    line.standing = Standing::Blocked(Blocked::CapSetHere(cap));
-                }
+            })
+    }
+
+    /// The menu with the efforts the setup sets as they are now. The file
+    /// can be edited while the engine runs, and the engine takes another
+    /// effort from it. `of` says what a provider has, and `None` for one
+    /// the engine lists none for.
+    #[must_use]
+    pub fn reasoning(mut self, of: impl Fn(&str) -> Option<Effort>) -> Self {
+        for line in &mut self.lines {
+            if let Some(effort) = of(&line.offer.provider) {
+                line.offer.own_effort = effort;
             }
         }
         self
@@ -468,7 +605,7 @@ impl Menu {
         let line = self.line(provider).ok_or(Missed::Gone)?;
         match &line.standing {
             Standing::Blocked(
-                why @ (Blocked::SignIn | Blocked::Capped(_) | Blocked::CapSetHere(_)),
+                why @ (Blocked::SignIn | Blocked::Capped(_) | Blocked::CapSetHere),
             ) => Err(Missed::Blocked(why.clone())),
             // Still busy means it goes on waiting, which picking it does.
             Standing::Blocked(Blocked::Busy)
@@ -498,6 +635,7 @@ pub fn menu(running: &Running, account: Option<&AccountView>, answering: &str, b
                 offer,
                 standing,
                 cap: None,
+                spent: None,
             }
         })
         .collect();
@@ -551,24 +689,21 @@ fn standing(
     }
 }
 
-/// The place a chat would be sent to that it has not been sent to by the
-/// model that answers now, if `to` takes over from `from`.
+/// Whether a chat that may go to `at` reaches somebody new at `to`.
 ///
 /// The whole chat goes to the model that answers next. A chat that moves
 /// to this machine, or between two models of one place, reaches nobody
 /// new. One that moves from this machine to a service does, and so does
-/// one that moves from one service to another.
+/// one that moves from one service to another. With no `at` it is not
+/// known where the chat may go, and any place but this machine is new.
 #[must_use]
-pub fn leaves_for<'a>(from: &Offer, to: &'a Offer) -> Option<&'a str> {
-    match &to.place {
-        Place::Away(place) if from.place != to.place => Some(place),
-        _ => None,
-    }
+pub fn is_new_place(at: Option<&Place>, to: &Place) -> bool {
+    !to.is_here() && at != Some(to)
 }
 
 /// What the window says for the place of a model it cannot find among
 /// the ones it lists.
-const UNLISTED: &str = "a place the app cannot name";
+pub const UNLISTED: &str = "a place the app cannot name";
 
 /// Where a turn that `offer` answers is sent, as a saved chat keeps it.
 ///
@@ -590,23 +725,16 @@ pub fn sent(offer: &Offer) -> Sent {
     }
 }
 
-/// The providers among `running` whose answers cost money that the
-/// setup gives no price for, by name: the ones the engine has, that send
-/// to another machine or a service by name, and that `priced` says have
-/// no price. A model on this machine, in the app or on a plan is not one
-/// of them.
+/// The providers among `running` whose answers cost money, by name: the
+/// ones the engine has that send to another machine or a service by name.
+/// A model on this machine, in the app or on a plan is not one of them.
 #[must_use]
-pub fn unpriced(
-    running: &[Offer],
-    has: &BTreeSet<String>,
-    priced: impl Fn(&str) -> bool,
-) -> Vec<String> {
+pub fn paid(running: &[Offer], has: &BTreeSet<String>) -> Vec<String> {
     let names: BTreeSet<&str> = running
         .iter()
         .filter(|offer| has.contains(&offer.provider))
         .filter(|offer| matches!(sent(offer), Sent::Host(_)))
         .map(|offer| offer.provider.as_str())
-        .filter(|name| !priced(name))
         .collect();
     names.into_iter().map(str::to_owned).collect()
 }
@@ -659,6 +787,17 @@ fn placed<'a>(
     places
 }
 
+/// Where an answer's question went. The engine does not know where a client
+/// of the app's own sends anything, and the app does: the built-in model
+/// sends nothing anywhere.
+#[must_use]
+pub fn went_to(by: &AnsweredBy) -> Sent {
+    match &by.place {
+        Sent::Unknown if by.provider == scripted::PROVIDER => Sent::BuiltIn,
+        place => place.clone(),
+    }
+}
+
 /// The place a saved chat says it was sent to, as the window names
 /// places. `None` when the chat does not say.
 #[must_use]
@@ -680,8 +819,10 @@ pub struct Leaves {
     /// under. `None` for a model the app cannot find among the listed
     /// ones.
     pub model: Option<String>,
-    /// Where its requests go.
+    /// Where its requests go, as the window names it.
     pub place: Place,
+    /// The same as the engine tells places apart.
+    new: NewPlace,
 }
 
 /// The place a saved chat would be sent to with the next message, if the
@@ -689,26 +830,23 @@ pub struct Leaves {
 /// nobody new.
 ///
 /// `last` is where the chat's latest question was sent, as the chat's
-/// own record says, and `None` when it does not say. With a model on
-/// this machine nothing leaves. With any other the whole chat goes to
-/// that model's place, and that is new unless the latest question went
-/// to the same place. An earlier question's place does not count: what
-/// was said after it may never have been there. A model that is not
-/// among the listed ones is not known to be here.
+/// own record says, and `None` when it does not say. What is new is the
+/// engine's to say ([`new_place`]), as for the `acton-ai` command. A model
+/// that is not among the listed ones is not known to be here.
 #[must_use]
 pub fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Leaves> {
-    match answering {
-        None => Some(Leaves {
-            model: None,
-            place: Place::Away(UNLISTED.to_owned()),
-        }),
-        Some(offer) if offer.place.is_here() => None,
-        Some(offer) if last.is_some_and(|last| last.is(&sent(offer))) => None,
-        Some(offer) => Some(Leaves {
-            model: Some(offer.name.clone()),
-            place: offer.place.clone(),
-        }),
-    }
+    let by = answering.map_or_else(
+        || AnsweredBy::new("", "", Sent::Unknown),
+        |offer| AnsweredBy::new(&offer.provider, &offer.name, sent(offer)),
+    );
+    Some(Leaves {
+        new: new_place(&by, last)?,
+        model: answering.map(|offer| offer.name.clone()),
+        place: answering.map_or_else(
+            || Place::Away(UNLISTED.to_owned()),
+            |offer| offer.place.clone(),
+        ),
+    })
 }
 
 /// The place a saved chat would be sent to, when a model was picked a
@@ -732,18 +870,21 @@ pub fn opens_away_between(
 /// when the chat may be opened, or what to ask about instead.
 ///
 /// The question named a place. If what answers has changed since and the
-/// chat would go somewhere else, the yes was not for that place.
+/// chat would go somewhere else, the yes was not for that place. Two places
+/// that nobody can name are one only when the same provider is there.
 #[must_use]
-pub fn asks_again(asked: &Place, now: Option<Leaves>) -> Option<Leaves> {
-    now.filter(|leaves| leaves.place != *asked)
+pub fn asks_again(asked: &Leaves, now: Option<Leaves>) -> Option<Leaves> {
+    now.filter(|leaves| !leaves.new.is_settled_by(&asked.new))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use acton_ai::session::note::TokenCap;
+
     use super::*;
-    use crate::account::{EFFORTS, Who};
+    use crate::account::Who;
 
     fn offered(name: &str, place: Place) -> Offer {
         Offer {
@@ -754,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_without_a_price_is_one_that_costs_money_and_has_none() {
+    fn an_answer_costs_money_from_a_service_or_another_machine_by_name() {
         let named = |provider: &str, place: Place| Offer {
             provider: provider.to_owned(),
             ..offered(provider, place)
@@ -762,10 +903,9 @@ mod tests {
         let far = || Place::Away("api.example.com".to_owned());
         let offers = [
             named("zeta", far()),
-            named("priced", far()),
             named("local", Place::Here),
             named("built-in", Place::BuiltIn),
-            // Its requests go on the plan, which has no prices to miss.
+            // Its requests go on the plan, which is not paid for by the token.
             Offer {
                 signed: true,
                 ..named("plan", far())
@@ -783,19 +923,30 @@ mod tests {
             .collect();
 
         // By name, in order.
-        assert_eq!(
-            unpriced(&offers, &has, |name| name == "priced"),
-            ["alpha", "zeta"]
-        );
-        // With a price for each, nothing is missing.
-        assert!(unpriced(&offers, &has, |_| true).is_empty());
+        assert_eq!(paid(&offers, &has), ["alpha", "zeta"]);
     }
 
-    fn leaves(model: &str, place: &Place) -> Option<Leaves> {
-        Some(Leaves {
-            model: Some(model.to_owned()),
-            place: place.clone(),
-        })
+    /// What the question names: the model and the place.
+    type Named = (Option<String>, Place);
+
+    fn leaves(model: &str, place: &Place) -> Option<Named> {
+        Some((Some(model.to_owned()), place.clone()))
+    }
+
+    fn named(leaves: Option<Leaves>) -> Option<Named> {
+        leaves.map(|leaves| (leaves.model, leaves.place))
+    }
+
+    fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Named> {
+        named(super::opens_away(answering, last))
+    }
+
+    fn opens_away_between(
+        answering: Option<&Offer>,
+        picked: Option<&Offer>,
+        last: Option<&Sent>,
+    ) -> Option<Named> {
+        named(super::opens_away_between(answering, picked, last))
     }
 
     #[test]
@@ -817,10 +968,7 @@ mod tests {
             leaves("llama", &network)
         );
         // A model the app cannot find is not known to be here.
-        let unlisted = Some(Leaves {
-            model: None,
-            place: Place::Away(UNLISTED.to_owned()),
-        });
+        let unlisted = Some((None, Place::Away(UNLISTED.to_owned())));
         assert_eq!(opens_away(None, None), unlisted);
         // Wherever the chat says it was.
         assert_eq!(opens_away(None, Some(&Sent::Here)), unlisted);
@@ -1062,17 +1210,33 @@ mod tests {
 
     #[test]
     fn a_yes_counts_only_for_the_place_that_was_asked_about() {
-        let asked = Place::Away("api.example.com".to_owned());
-        // Still the same place: the chat may go.
-        assert_eq!(asks_again(&asked, leaves("far", &asked)), None);
+        let at = |provider: &str, place: &str| {
+            let offer = Offer {
+                provider: provider.to_owned(),
+                ..offered(provider, Place::Away(place.to_owned()))
+            };
+            super::opens_away(Some(&offer), None).expect("it is somewhere else")
+        };
+        let asked = at("far", "api.example.com");
+        // Still the same place, whichever model is there: the chat may go.
+        assert_eq!(asks_again(&asked, Some(asked.clone())), None);
+        assert_eq!(
+            asks_again(&asked, Some(at("another", "api.example.com"))),
+            None
+        );
         // What answers is on this machine by now: nothing leaves.
         assert_eq!(asks_again(&asked, None), None);
         // What answers changed to another place: that one is asked about.
-        let other = Place::Away(PLAN_PLACE.to_owned());
-        assert_eq!(
-            asks_again(&asked, leaves("gpt", &other)),
-            leaves("gpt", &other)
-        );
+        let other = at("gpt", PLAN_PLACE);
+        assert_eq!(asks_again(&asked, Some(other.clone())), Some(other));
+
+        // Two places nobody can name look the same and may not be.
+        let odd = at("odd", UNKNOWN);
+        assert_eq!(asks_again(&odd, Some(odd.clone())), None);
+        let another = at("another", UNKNOWN);
+        assert_eq!(asks_again(&odd, Some(another.clone())), Some(another));
+        let unlisted = super::opens_away(None, None).expect("it may be anywhere");
+        assert_eq!(asks_again(&unlisted, Some(unlisted.clone())), None);
     }
 
     fn setup(toml: &str) -> ActonAIConfig {
@@ -1190,6 +1354,38 @@ base_url = "http://gpu-box.lan:8000/v1"
     }
 
     #[test]
+    fn only_the_levels_a_model_has_are_offered() {
+        use ReasoningEffort::{High, Low, Minimal};
+
+        let with = |efforts: &[ReasoningEffort]| Offer {
+            efforts: efforts.to_vec(),
+            ..offered("one", Place::Here)
+        };
+        let two = with(&[Low, High]);
+        assert_eq!(levels(Some(&two), None), [None, Some(Low), Some(High)]);
+        assert!(!two.lacks(None));
+        assert!(!two.lacks(Some(High)));
+
+        // A pick from another model stays in view, so it can be undone.
+        assert!(two.lacks(Some(Minimal)));
+        assert_eq!(
+            levels(Some(&two), Some(Minimal)),
+            [None, Some(Minimal), Some(Low), Some(High)]
+        );
+
+        // Nothing to pick from: none is sent, so nothing is refused.
+        for bare in [with(&[]), with(&[ReasoningEffort::None])] {
+            assert!(bare.takes_no_effort());
+            assert!(!bare.lacks(Some(High)));
+            assert_eq!(levels(Some(&bare), None), [None]);
+            assert_eq!(levels(Some(&bare), Some(High)), [None, Some(High)]);
+        }
+
+        // Nothing is known of a model that is not listed.
+        assert_eq!(levels(None, None).len(), 1 + ReasoningEffort::ALL.len());
+    }
+
+    #[test]
     fn an_effort_the_setup_sets_for_a_provider_is_known() {
         let config = setup(
             r#"
@@ -1221,22 +1417,54 @@ base_url = "http://127.0.0.1:11434"
         let local = &offers[0];
         assert_eq!(local.model, "gemma3");
         assert_eq!(local.place, Place::Here);
-        assert_eq!(local.efforts, EFFORTS);
+        assert_eq!(local.efforts, ReasoningEffort::ALL);
         assert_eq!(
             local.choice(),
             Choice::Provider {
-                name: "local".to_owned()
+                name: "local".to_owned(),
+                further: None,
             }
         );
 
-        // An Anthropic provider is sent no effort, and its service is not
-        // this machine.
+        // The levels are the model's own where its name says them, and a
+        // hosted service is not this machine.
         let claude = &offers[2];
-        assert!(claude.efforts.is_empty());
+        assert!(claude.efforts.contains(&ReasoningEffort::High));
+        assert!(!claude.efforts.contains(&ReasoningEffort::Minimal));
         assert_eq!(claude.place, Place::Away("api.anthropic.com".to_owned()));
 
         // A machine on the same network is another machine.
         assert_eq!(offers[1].place, Place::Away("gpu-box.lan".to_owned()));
+    }
+
+    #[test]
+    fn a_model_two_providers_have_is_named_with_the_one_that_answers() {
+        let offers = of_setup(&setup(
+            r#"
+[providers.box]
+type = "openai"
+model = "qwen"
+base_url = "http://127.0.0.1:8000/v1"
+
+[providers.local]
+type = "ollama"
+model = "qwen"
+
+[providers.small]
+type = "ollama"
+model = "gemma3"
+"#,
+        ));
+        let running = Running {
+            offers,
+            ..Running::default()
+        };
+        let named = |provider: &str| menu(&running, None, provider, false).who_answers();
+
+        assert_eq!(named("box").as_deref(), Some("qwen from box"));
+        assert_eq!(named("local").as_deref(), Some("qwen from local"));
+        assert_eq!(named("small").as_deref(), Some("gemma3"));
+        assert_eq!(named("other"), None);
     }
 
     #[test]
@@ -1377,10 +1605,7 @@ model = "gpt-stand-in"
         );
 
         // A spend cap that came between keeps it out.
-        let file = Capped {
-            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
-            cap: PlanCap::Dollars,
-        };
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
         let capped = Running {
             capped_in: Some(file.clone()),
             ..running(&["local"])
@@ -1399,10 +1624,7 @@ model = "gpt-stand-in"
     #[test]
     fn a_spend_cap_keeps_the_plans_models_out_and_says_where_it_is() {
         let account = signed_in(listed());
-        let file = Capped {
-            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
-            cap: PlanCap::Dollars,
-        };
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
         let capped = Running {
             capped_in: Some(file.clone()),
             ..running(&["box", "claude", "local"])
@@ -1428,35 +1650,133 @@ model = "gpt-stand-in"
             signed: true,
             ..scripted()
         });
-        let caps = |provider: &str| {
-            BTreeMap::from([(Arc::<str>::from(provider), TokenCap::exact(0, 100))])
-        };
-        let kept_out = |cap| Standing::Blocked(Blocked::CapSetHere(cap));
+        let kept_out = Standing::Blocked(Blocked::CapSetHere);
         let listing = || super::menu(&running, Some(&account), "local", false);
+        let sign_in = Some(TokenCap::exact(0, 100));
 
-        // Without a cap, or with one that has nothing to do with the plan.
-        for (caps, in_dollars) in [(BTreeMap::new(), false), (caps("local"), false)] {
-            let menu = listing().counting(&caps, in_dollars);
+        // Without a cap in dollars nothing keeps them out, and beside one
+        // the cap on the sign-in holds them.
+        for caps in [
+            Caps::default(),
+            Caps {
+                sign_in,
+                ..Caps::default()
+            },
+            Caps {
+                sign_in,
+                needs_prices: true,
+                ..Caps::default()
+            },
+        ] {
+            let menu = listing().held_to(&caps);
             assert_eq!(standing_of(&menu, &from_the_list), Standing::Ready);
         }
-        let menu = listing().counting(&caps("plan"), false);
-        assert_eq!(
-            standing_of(&menu, &from_the_list),
-            kept_out(PlanCap::Tokens)
-        );
-        // The provider the cap names is the way to the plan.
-        assert_eq!(standing_of(&menu, "plan"), Standing::Ready);
+        let in_dollars = Caps {
+            needs_prices: true,
+            ..Caps::default()
+        };
+        let menu = listing().held_to(&in_dollars);
+        assert_eq!(standing_of(&menu, &from_the_list), kept_out);
+        assert_eq!(standing_of(&menu, "local"), Standing::Answering);
         // One that was picked during an answer does not take over.
         assert_eq!(
             menu.after_waiting(&from_the_list).err(),
-            Some(Missed::Blocked(Blocked::CapSetHere(PlanCap::Tokens)))
+            Some(Missed::Blocked(Blocked::CapSetHere))
         );
-        let menu = listing().counting(&BTreeMap::new(), true);
-        assert_eq!(
-            standing_of(&menu, &from_the_list),
-            kept_out(PlanCap::Dollars)
-        );
-        assert_eq!(standing_of(&menu, "local"), Standing::Answering);
+    }
+
+    #[test]
+    fn a_cap_on_one_provider_of_the_plan_is_said_to_leave_the_others_free() {
+        let account = signed_in(listed());
+        let from_the_list = plan_provider("gpt-stand-in");
+        let mut running = running(&["local", "plan", &from_the_list]);
+        running.offers.push(Offer {
+            provider: "plan".to_owned(),
+            origin: Origin::Setup,
+            signed: true,
+            ..scripted()
+        });
+        let own = |provider: &str| (Arc::<str>::from(provider), TokenCap::exact(0, 100));
+        let menu_of =
+            |caps: &Caps| super::menu(&running, Some(&account), "local", false).held_to(caps);
+        let held_to = |first: &[(Arc<str>, TokenCap)]| {
+            menu_of(&Caps {
+                first: first.iter().cloned().collect(),
+                ..Caps::default()
+            })
+        };
+
+        let menu = held_to(&[own("plan")]);
+        assert_eq!(menu.capped_alone(), Some("plan"));
+        // The cap is no reason to keep the others from being picked.
+        assert_eq!(standing_of(&menu, &from_the_list), Standing::Ready);
+        // One cap on the whole sign-in leaves nothing free, also not a
+        // model that the engine was not started with and doesn't count for.
+        let whole = TokenCap::exact(40, 90).of_the_whole_sign_in();
+        let menu = menu_of(&Caps {
+            sign_in: Some(whole),
+            first: [own("plan"), (Arc::from(&*from_the_list), whole)].into(),
+            ..Caps::default()
+        });
+        assert_eq!(menu.capped_alone(), None);
+        for provider in [&from_the_list, &plan_provider("gpt-other")] {
+            assert!(
+                menu.line(provider)
+                    .and_then(|line| line.cap)
+                    .is_some_and(|cap| cap.whole_sign_in),
+                "{provider}"
+            );
+        }
+        assert_eq!(menu.line("local").and_then(|line| line.cap), None);
+        // Nor is there anything to say of a cap on a provider that is not
+        // on the plan, or of none.
+        assert_eq!(held_to(&[own("local")]).capped_alone(), None);
+        assert_eq!(held_to(&[]).capped_alone(), None);
+    }
+
+    #[test]
+    fn a_cap_on_the_sign_in_for_this_run_ends_with_a_pick_that_needs_a_start() {
+        let account = signed_in(listed());
+        let capped = Caps {
+            sign_in: Some(TokenCap::exact(10, 40)),
+            ..Caps::default()
+        };
+        let ends = |busy, caps: &Caps, kept| {
+            super::menu(&running(&["local"]), Some(&account), "local", busy)
+                .held_to(caps)
+                .ends_the_sign_ins_cap(caps, kept)
+        };
+
+        assert!(ends(false, &capped, false));
+        assert!(ends(true, &capped, false));
+        // It is in the file, there is none, or nothing needs a start.
+        assert!(!ends(false, &capped, true));
+        assert!(!ends(false, &Caps::default(), false));
+        let alone = super::menu(&running(&["local"]), None, "local", false);
+        assert!(!alone.held_to(&capped).ends_the_sign_ins_cap(&capped, false));
+    }
+
+    #[test]
+    fn a_cap_on_the_sign_in_in_the_setup_lets_the_plans_models_in() {
+        let account = signed_in(listed());
+        let from_the_list = plan_provider("gpt-stand-in");
+        let running = Running {
+            capped_in: Some(PathBuf::from("/x")),
+            ..running(&["local"])
+        };
+        let standing = |held| {
+            let running = running.with_the_sign_in(held);
+            standing_of(
+                &super::menu(&running, Some(&account), "local", false),
+                &from_the_list,
+            )
+        };
+
+        assert!(matches!(
+            standing(false),
+            Standing::Blocked(Blocked::Capped(_))
+        ));
+        assert_eq!(standing(true), Standing::Restart);
     }
 
     #[test]
@@ -1521,16 +1841,30 @@ model = "gpt-stand-in"
             name: Arc::from("GPT stand-in"),
         }])[0];
 
-        assert_eq!(leaves_for(local, claude), Some("api.anthropic.com"));
-        assert_eq!(leaves_for(local, remote), Some("gpu-box.lan"));
-        assert_eq!(leaves_for(local, plan), Some(PLAN_PLACE));
-        assert_eq!(leaves_for(&scripted(), plan), Some(PLAN_PLACE));
-        // From one service to another is somewhere new too.
-        assert_eq!(leaves_for(claude, plan), Some(PLAN_PLACE));
+        let scripted = &scripted();
+        let moves = |from: &Offer, to: &Offer| is_new_place(Some(&from.place), &to.place);
+
+        for (from, to) in [
+            (local, claude),
+            (local, remote),
+            (local, plan),
+            (scripted, plan),
+            // From one service to another is somewhere new too.
+            (claude, plan),
+        ] {
+            assert!(moves(from, to), "{} to {}", from.name, to.name);
+        }
         // Coming home, staying, or another model of the same place is not.
-        assert_eq!(leaves_for(claude, local), None);
-        assert_eq!(leaves_for(local, local), None);
-        assert_eq!(leaves_for(plan, plan), None);
-        assert_eq!(leaves_for(local, &scripted()), None);
+        for (from, to) in [
+            (claude, local),
+            (local, local),
+            (plan, plan),
+            (local, scripted),
+        ] {
+            assert!(!moves(from, to), "{} to {}", from.name, to.name);
+        }
+        // Not knowing where the chat has been is not a yes.
+        assert!(is_new_place(None, &claude.place));
+        assert!(!is_new_place(None, &local.place));
     }
 }

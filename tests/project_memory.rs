@@ -153,9 +153,10 @@ impl Chat {
                         questions.push(call.clone());
                     }
                     if let Consent::Asking { approval, .. } = call.consent {
-                        self.bridge
-                            .intents
-                            .send(Intent::Answer { approval, answer });
+                        self.bridge.intents.send(Intent::Answer {
+                            approval,
+                            answer: answer.clone(),
+                        });
                     }
                 }
                 if !self.bridge.feed.changed().await {
@@ -266,7 +267,10 @@ async fn a_no_leaves_nothing_behind() -> Outcome {
 
     chat.ask(Answer::No).await?;
 
-    assert_eq!(chat.last()?.tools[0].consent, Consent::Declined);
+    assert_eq!(
+        chat.last()?.tools[0].consent,
+        Consent::Declined { words: None }
+    );
     chat.close().await?;
     let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
     let next = rig.open(&model).await?;
@@ -286,12 +290,13 @@ async fn an_open_chat_is_told_once_what_another_one_saved() -> Outcome {
     chat.ask(Answer::No).await?;
 
     assert!(told(&model)?.contains(FACT));
-    let news = Checked::News {
+    let one_is_new = Checked::News {
         saved: 1,
         corrected: 0,
         forgotten: 0,
+        not_shown: 0,
     };
-    assert_eq!(chat.last()?.memory.checked, Some(news));
+    assert_eq!(chat.last()?.memory.checked, Some(one_is_new));
     // The person said nothing of it, so no question of theirs is on screen.
     assert_eq!(chat.bridge.feed.latest().settled.len(), 4);
 

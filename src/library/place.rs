@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use acton_ai::agreements::shared_file;
+use acton_ai::record::ChatFiles;
 
 use super::owner;
 use crate::setup::APP;
@@ -28,6 +29,10 @@ const STAND_IN_ANSWERS: &str = "agreed-files-stand-in.jsonl";
 /// The file a trial keeps the facts about its projects in, beside its
 /// chats.
 const FACTS: &str = "project-memory.db";
+
+/// What the folders beside the chats of a run against a stand-in for OpenAI
+/// have after their names.
+const STAND_IN_FOLDER: &str = "-stand-in";
 
 /// The variable that names a folder to keep the chats in instead.
 pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
@@ -52,6 +57,55 @@ pub enum Place {
     File(PathBuf),
     /// Nowhere: they are gone when the app closes.
     Memory(Unsaved),
+}
+
+/// Where the copies of the files that chats change are kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopiesPlace {
+    /// The folder, which has one for each conversation.
+    pub folder: PathBuf,
+    /// The file of the chats they belong to.
+    pub chats: PathBuf,
+}
+
+impl Place {
+    /// The folders of what is kept of the chats beside their file: the
+    /// records of their turns, the copies of the files they changed, and
+    /// whatever else the engine keeps of a chat. They have the names the
+    /// engine gives them, and a run against a stand-in has its own. `None`
+    /// where the chats are kept nowhere, because each of them holds what was
+    /// said or what was in a file.
+    #[must_use]
+    pub fn files(&self) -> Option<ChatFiles> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        let mut files = ChatFiles::beside(file);
+        if file.file_name().is_some_and(|name| name == STAND_IN_FILE) {
+            for folder in [
+                &mut files.turns,
+                &mut files.runs,
+                &mut files.kept_files,
+                &mut files.typed,
+            ] {
+                folder.as_mut_os_string().push(STAND_IN_FOLDER);
+            }
+        }
+        Some(files)
+    }
+
+    /// Where the copies of the files that the chats' tools change are kept.
+    /// `None` where the chats are kept nowhere.
+    #[must_use]
+    pub fn copies(&self) -> Option<CopiesPlace> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        Some(CopiesPlace {
+            folder: self.files()?.kept_files,
+            chats: file.clone(),
+        })
+    }
 }
 
 /// What kind of run this is.
@@ -183,9 +237,15 @@ pub fn answers_here(scripted: bool) -> Option<PathBuf> {
     )
 }
 
+/// The file in the command's folder that held the answers about projects'
+/// setup files before there was one for all of them.
+const AGREED_BEFORE: &str = "agreed-project-configs";
+
 /// The folders of the app's own files and of what the person agreed to,
 /// whatever this run uses: the app's folder in `data_dir`, the one that was
-/// `named` instead, and the one of the file `shared` with the command.
+/// `named` instead, the one of the file `shared` with the command, and the
+/// file in the command's own folder `config` where it kept such answers
+/// before. The command still reads that one.
 ///
 /// The chats are there, and what the person answered about a project's
 /// files. An answer counts in every later chat, so no chat's file tools may
@@ -195,12 +255,14 @@ pub fn folders(
     data_dir: Option<&Path>,
     named: Option<&Path>,
     shared: Option<&Path>,
+    config: Option<&Path>,
 ) -> Vec<PathBuf> {
     data_dir
         .map(|dir| dir.join(APP))
         .into_iter()
         .chain(named.map(Path::to_path_buf))
         .chain(shared.and_then(Path::parent).map(Path::to_path_buf))
+        .chain(config.map(|dir| dir.join(AGREED_BEFORE)))
         .collect()
 }
 
@@ -212,6 +274,7 @@ pub fn folders_here() -> Vec<PathBuf> {
         dirs::data_dir().as_deref(),
         named_here().as_deref(),
         shared_file().as_deref(),
+        acton_ai::config::xdg_config_dir().as_deref(),
     )
 }
 
@@ -339,18 +402,24 @@ mod tests {
         let named = Path::new("/trial");
 
         assert_eq!(
-            folders(Some(Path::new(DATA)), None, None),
+            folders(Some(Path::new(DATA)), None, None, None),
             std::slice::from_ref(&own)
         );
         assert_eq!(
             folders(
                 Some(Path::new(DATA)),
                 Some(named),
-                Some(Path::new("/config/agreed/files.jsonl"))
+                Some(Path::new("/config/agreed/files.jsonl")),
+                Some(Path::new("/config")),
             ),
-            [own, named.to_path_buf(), PathBuf::from("/config/agreed")]
+            [
+                own,
+                named.to_path_buf(),
+                PathBuf::from("/config/agreed"),
+                PathBuf::from("/config/agreed-project-configs"),
+            ]
         );
-        assert!(folders(None, None, None).is_empty());
+        assert!(folders(None, None, None, None).is_empty());
     }
 
     #[test]
@@ -435,6 +504,69 @@ mod tests {
                 "/home/dana/.local/share/acton-ai-desktop/chats-stand-in.db"
             ))
         );
+    }
+
+    #[test]
+    fn what_is_kept_of_the_chats_is_beside_the_file_they_are_in() {
+        let folders_of = |named, run| {
+            place(Some(Path::new(DATA)), named, run)
+                .files()
+                .map(|files| files.all().map(Path::to_path_buf))
+        };
+        let named = |folder: &Path, names: [&str; 4]| Some(names.map(|name| folder.join(name)));
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+        let app = Path::new(DATA).join(APP);
+
+        let names = ["turns", "again", "kept", "typed"];
+        assert_eq!(folders_of(None, own()), named(&app, names));
+        assert_eq!(
+            folders_of(None, stand_in),
+            named(
+                &app,
+                [
+                    "turns-stand-in",
+                    "again-stand-in",
+                    "kept-stand-in",
+                    "typed-stand-in"
+                ]
+            )
+        );
+        let trial = Path::new("/tmp/trial");
+        assert_eq!(folders_of(Some(trial), own()), named(trial, names));
+        // The tools are kept out of the folder they are in.
+        let closed = folders(Some(Path::new(DATA)), None, None, None);
+        assert!(closed.contains(&app));
+        // Chats that are kept nowhere leave nothing beside them either.
+        assert_eq!(Place::Memory(Unsaved::Driven).files(), None);
+    }
+
+    #[test]
+    fn the_copies_of_changed_files_are_beside_the_chats_they_are_of() {
+        let copies = |run| place(Some(Path::new(DATA)), None, run).copies();
+        let app = Path::new(DATA).join(APP);
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+
+        assert_eq!(
+            copies(own()),
+            Some(CopiesPlace {
+                folder: app.join("kept"),
+                chats: app.join("chats.db"),
+            })
+        );
+        assert_eq!(
+            copies(stand_in),
+            Some(CopiesPlace {
+                folder: app.join("kept-stand-in"),
+                chats: app.join("chats-stand-in.db"),
+            })
+        );
+        assert_eq!(Place::Memory(Unsaved::Driven).copies(), None);
     }
 
     #[test]

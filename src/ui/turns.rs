@@ -7,9 +7,13 @@
 use std::sync::Arc;
 
 use acton_ai::shell::MARK;
+use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
 
-use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall};
+use crate::chat::{
+    ApprovalId, ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Said, Step, ToolCall,
+    WentWithout,
+};
 use crate::memory::Checked;
 
 /// The answer half of a turn.
@@ -92,6 +96,38 @@ impl Turn {
         }
     }
 
+    /// Which skills changed before this turn's question, as the model was
+    /// told it.
+    #[must_use]
+    pub fn skills_changed(&self) -> Option<&SkillsTold> {
+        match &self.answer {
+            Answer::Live(live) => live.skills_changed.as_deref(),
+            Answer::Settled(row) => row.skills.as_deref(),
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
+        }
+    }
+
+    /// What else this turn's question went to the model without.
+    #[must_use]
+    pub fn without(&self) -> &[WentWithout] {
+        match &self.answer {
+            Answer::Live(live) => &live.without,
+            Answer::Settled(row) => &row.without,
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => &[],
+        }
+    }
+
+    /// What the person said while the model worked on the question, over
+    /// all the tries at it, in the order it went in.
+    pub fn meanwhile(&self) -> impl Iterator<Item = &Said> {
+        let answer = match &self.answer {
+            Answer::Live(live) => &live.said[..],
+            Answer::Settled(row) => &row.said[..],
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => &[],
+        };
+        self.earlier.iter().flat_map(|row| &*row.said).chain(answer)
+    }
+
     /// The command the person ran, if the turn is one.
     #[must_use]
     pub fn command(&self) -> Option<&str> {
@@ -103,12 +139,39 @@ impl Turn {
     }
 }
 
+/// The number of the turn the engine calls `turn`. `None` where the window
+/// does not know: a turn that did not run to its end keeps no name here.
+#[must_use]
+pub fn number_of(turns: &[Turn], turn: &str) -> Option<usize> {
+    let is_it = |row: &Row| {
+        row.receipt
+            .as_ref()
+            .is_some_and(|receipt| *receipt.turn == *turn)
+    };
+    turns
+        .iter()
+        .find(|it| {
+            matches!(&it.answer, Answer::Settled(row) if is_it(row)) || it.earlier.iter().any(is_it)
+        })
+        .map(|it| it.number)
+}
+
 impl Turn {
-    /// What is happening in this turn, for the status row.
+    /// What is happening in this turn, for the status row. `None` for one
+    /// that is over.
     #[must_use]
-    pub fn status(&self) -> String {
-        self.progress()
-            .map_or_else(idle_hint, |progress| format!("{progress} · Esc stops"))
+    pub fn status(&self) -> Option<String> {
+        let progress = self.progress()?;
+        Some(match &self.answer {
+            // A narrow window has no margin that says what it waits for.
+            Answer::Live(live) if live.step == Step::Stopping => {
+                match super::format::still_running(live) {
+                    Some(tool) => format!("{progress} · waiting for {tool}"),
+                    None => progress,
+                }
+            }
+            _ => format!("{progress} · Esc stops"),
+        })
     }
 
     /// Whether this turn waits for the person's yes or no, to a call or to
@@ -117,6 +180,15 @@ impl Turn {
     #[must_use]
     pub fn asks(&self) -> bool {
         matches!(&self.answer, Answer::Live(live) if live.step == Step::Asking)
+    }
+
+    /// Whether the question `approval` is up in this turn.
+    pub fn puts(&self, approval: &ApprovalId) -> bool {
+        let Answer::Live(live) = &self.answer else {
+            return false;
+        };
+        let mut calls = live.tools.iter().chain(&*live.for_agents);
+        calls.any(|tool| tool.asking() == Some(approval))
     }
 
     /// What this turn is doing and for how long, while its answer is
@@ -141,18 +213,27 @@ impl Turn {
     /// What decides how tall the turn is drawn: how its answer stands, how
     /// much text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
-    /// it offers another or speaks of the project's memory. Of a command, how much it printed.
+    /// it offers another or speaks of the project's memory, of the skills
+    /// that changed, of pictures or
+    /// of what the question went without.
+    /// Of a command, how much it printed.
     fn shape(&self) -> Shape<'_> {
-        let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
+        let calls = |tools: &[ToolCall], agents: &[ToolCall]| {
+            let calls = tools.iter().chain(agents);
+            calls.map(super::calls::shape).collect()
+        };
         let (stands, text, calls, proposal) = match &self.answer {
             Answer::Missing => (0, 0, Vec::new(), None),
             Answer::Live(live) => (
                 1,
                 live.text.len(),
-                calls(&live.tools),
+                calls(&live.tools, &live.for_agents),
                 live.proposal.as_ref().map(|proposal| &proposal.id),
             ),
-            Answer::Settled(row) => (2, row.text.len(), calls(&row.tools), None),
+            Answer::Settled(row) => {
+                let calls = calls(&row.tools, &row.for_agents);
+                (2, row.text.len(), calls, None)
+            }
             Answer::Running(running) => {
                 let printed = running.output.dropped + running.output.lines.len();
                 (3, printed, Vec::new(), None)
@@ -172,6 +253,20 @@ impl Turn {
             earlier: self.earlier.len(),
             offers: self.retry.is_some(),
             checked: self.checked().is_some(),
+            skills_changed: self.skills_changed().is_some(),
+            without: self.without().len(),
+            attached: self
+                .question
+                .as_ref()
+                .map_or(0, |question| question.attached.says()),
+            skill: self
+                .question
+                .as_ref()
+                .is_some_and(|question| question.skill.is_some()),
+            meanwhile: self
+                .meanwhile()
+                .map(|said| (said.text.len(), said.attached.says(), said.skill.is_some()))
+                .collect(),
         }
     }
 }
@@ -187,6 +282,11 @@ struct Shape<'a> {
     earlier: usize,
     offers: bool,
     checked: bool,
+    skills_changed: bool,
+    without: usize,
+    attached: usize,
+    skill: bool,
+    meanwhile: Vec<(usize, usize, bool)>,
 }
 
 /// What a chat is named after: its first question, or the first command of
@@ -201,13 +301,19 @@ pub fn opening(turns: &[Turn]) -> Option<String> {
 }
 
 /// What the person sent in these turns, oldest first, the way they would
-/// type it: a command has its mark in front.
+/// type it: a command has its mark in front. A picture that was sent without
+/// a word is nothing they typed.
 pub fn sent(turns: &[Turn]) -> impl Iterator<Item = Arc<str>> + '_ {
-    turns.iter().filter_map(|turn| {
-        turn.question
+    turns.iter().flat_map(|turn| {
+        let first = turn
+            .question
             .as_ref()
             .map(|row| Arc::clone(&row.text))
-            .or_else(|| Some(Arc::from(format!("{MARK}{}", turn.command()?))))
+            .or_else(|| Some(Arc::from(format!("{MARK}{}", turn.command()?))));
+        first
+            .into_iter()
+            .chain(turn.meanwhile().map(|said| Arc::clone(&said.text)))
+            .filter(|text| !text.trim().is_empty())
     })
 }
 
@@ -239,11 +345,16 @@ pub fn last_failure(turns: &[Turn]) -> Option<&str> {
     }
 }
 
-/// What the status row says when nothing is running.
+/// What the status row says when nothing is running. `files` is whether an
+/// `@` names one: not every model has the project's files.
 #[must_use]
-pub fn idle_hint() -> String {
-    "Enter sends · Shift Enter for a new line · Up for earlier messages · ! runs a command"
-        .to_owned()
+pub const fn idle_hint(files: bool) -> &'static str {
+    if files {
+        "Enter sends · Shift Enter for a new line · Up for earlier messages · @ names a file · \
+         ! runs a command"
+    } else {
+        "Enter sends · Shift Enter for a new line · Up for earlier messages · ! runs a command"
+    }
 }
 
 /// How the list of turns changed between two published views, in the terms
@@ -333,8 +444,27 @@ mod tests {
     fn view(rows: &[(Role, &str)], live: Option<&str>) -> ChatView {
         ChatView {
             caps: Arc::default(),
+            choosing: false,
+            not_made: None,
+            not_taken: None,
             spend: None,
+            unpriced: Arc::default(),
+            remedies: Arc::default(),
             changes: None,
+            context: None,
+            sent: None,
+            records: None,
+            goes_back: false,
+            back: None,
+            came: None,
+            opening: 0,
+            again: crate::opening::Again::No,
+            told: false,
+            leaving: None,
+            saved: false,
+            always: Arc::default(),
+            typed_elsewhere: None,
+            check: None,
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))
@@ -343,13 +473,19 @@ mod tests {
                 id: EntryId::new(),
                 text: Arc::from(text),
                 tools: Arc::default(),
+                for_agents: Arc::default(),
+                said: Arc::default(),
                 checked: None,
+                skills_changed: None,
+                without: Arc::default(),
                 proposal: None,
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),
             }),
             running: None,
+            alone: Arc::default(),
             queue: crate::chat::Queue::default(),
+            returned: Arc::default(),
             answers: crate::chat::state::Answers::default(),
         }
     }
@@ -388,7 +524,10 @@ mod tests {
         assert_eq!(busy.len(), 3);
         assert!(busy[2].is_live());
         assert_eq!(busy[2].retry, None);
-        assert_eq!(busy[2].status(), "Running your command · 0:03 · Esc stops");
+        assert_eq!(
+            busy[2].status().as_deref(),
+            Some("Running your command · 0:03 · Esc stops")
+        );
     }
 
     #[test]
@@ -452,7 +591,10 @@ mod tests {
             last.progress().as_deref(),
             Some("Writing the answer · 0:01")
         );
-        assert_eq!(last.status(), "Writing the answer · 0:01 · Esc stops");
+        assert_eq!(
+            last.status().as_deref(),
+            Some("Writing the answer · 0:01 · Esc stops")
+        );
 
         if let Some(live) = running.live.as_mut() {
             live.step = Step::Asking;
@@ -641,7 +783,22 @@ mod tests {
     fn the_status_row_names_the_step_and_the_time() {
         let turns = turns(&view(&[(Role::User, "one")], Some("fir")));
 
-        assert_eq!(turns[0].status(), "Writing the answer · 0:01 · Esc stops");
+        assert_eq!(
+            turns[0].status().as_deref(),
+            Some("Writing the answer · 0:01 · Esc stops")
+        );
+    }
+
+    #[test]
+    fn the_status_row_of_a_stopped_turn_offers_no_second_stop() {
+        let mut stopping = view(&[(Role::User, "one")], Some(""));
+        if let Some(live) = stopping.live.as_mut() {
+            live.step = Step::Stopping;
+        }
+        assert_eq!(
+            turns(&stopping)[0].status().as_deref(),
+            Some("Stopping · 0:01")
+        );
     }
 
     #[test]
@@ -670,6 +827,34 @@ mod tests {
             .collect();
         assert_eq!(last_failure(&turns(&said)), None);
         assert_eq!(last_failure(&[]), None);
+    }
+
+    #[test]
+    fn what_was_said_meanwhile_comes_after_its_question_among_what_was_sent() {
+        let mut said = view(&[(Role::User, "one"), (Role::Assistant, "first")], None);
+        let first = Row {
+            said: [Said {
+                text: Arc::from("and also"),
+                at: 0,
+                after: 1,
+                attached: crate::mention::Attached::default(),
+                skill: None,
+            }]
+            .into(),
+            ..Row::complete(Role::Assistant, "first")
+        };
+        said.settled = [
+            Row::complete(Role::User, "one"),
+            first,
+            Row::complete(Role::User, "two"),
+        ]
+        .into();
+
+        let texts: Vec<_> = sent(&turns(&said)).collect();
+        assert_eq!(
+            texts.iter().map(|text| &**text).collect::<Vec<_>>(),
+            ["one", "and also", "two"]
+        );
     }
 
     #[test]
@@ -730,5 +915,39 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(question(&turns[0]), None);
         assert_eq!(question(&turns[1]), Some("one"));
+    }
+
+    #[test]
+    fn a_turn_is_found_by_the_name_the_engine_gave_it() {
+        let named = |name: &str| Row {
+            receipt: Some(crate::chat::Receipt {
+                elapsed: std::time::Duration::from_secs(1),
+                input_tokens: 1,
+                cached_tokens: 0,
+                output_tokens: 1,
+                turn: Arc::from(name),
+                model: Arc::from("model-a"),
+                cap: None,
+                bill: acton_ai::session::note::Bill::default(),
+            }),
+            ..Row::complete(Role::Assistant, "Yes.")
+        };
+        let question = || Row::complete(Role::User, "Is it?");
+        let mut view = view(&[], None);
+        // The second question was asked twice.
+        view.settled = [
+            question(),
+            named("turn_a"),
+            question(),
+            named("turn_b"),
+            named("turn_c"),
+        ]
+        .into();
+        let turns = turns(&view);
+
+        assert_eq!(number_of(&turns, "turn_a"), Some(1));
+        assert_eq!(number_of(&turns, "turn_b"), Some(2));
+        assert_eq!(number_of(&turns, "turn_c"), Some(2));
+        assert_eq!(number_of(&turns, "turn_d"), None);
     }
 }

@@ -13,16 +13,18 @@ mod chat;
 pub mod desk;
 pub mod facts;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
-use acton_ai::memory::{FactInQuestion, FactStoreConfig, MemoryNews, MemoryTold};
+use acton_ai::memory::{
+    FactStoreConfig, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL, MemoryChanges, MemoryTold,
+};
+use serde_json::Value;
 
 pub use chat::{ForChat, Remembering, open};
 
 use crate::library::place::Facts;
-use crate::trust::{self, Reach};
 
 /// Why a chat has no project memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,13 +85,11 @@ impl Wanted {
     /// only through the memory tools, where the person sees what it says.
     /// That holds in a chat that uses none of the facts too.
     ///
-    /// `None` where the tools work inside that folder: closing it would
-    /// leave them nothing to work on.
+    /// `None` for facts that are in no file.
     #[must_use]
-    pub fn closed_to(&self, tools: Option<&Path>) -> Option<PathBuf> {
-        let kept = self.kept()?.file()?.parent()?.to_path_buf();
-        let inside = trust::reach(tools?, std::slice::from_ref(&kept)) == Reach::Inside;
-        (!kept.as_os_str().is_empty() && !inside).then_some(kept)
+    pub fn kept_in(&self) -> Option<PathBuf> {
+        let folder = self.kept()?.file()?.parent()?;
+        (!folder.as_os_str().is_empty()).then(|| folder.to_path_buf())
     }
 }
 
@@ -163,18 +163,21 @@ pub enum Checked {
         corrected: usize,
         /// How many are gone.
         forgotten: usize,
+        /// How many more changes the model was not shown, only told of.
+        not_shown: usize,
     },
     /// It could not be found out, for the reason given. The question went
     /// out all the same.
     Failed(Arc<str>),
 }
 
-impl From<&MemoryNews> for Checked {
-    fn from(news: &MemoryNews) -> Self {
+impl From<&MemoryChanges> for Checked {
+    fn from(changes: &MemoryChanges) -> Self {
         Self::News {
-            saved: news.saved.len(),
-            corrected: news.changed.len(),
-            forgotten: news.forgotten.len(),
+            saved: changes.saved,
+            corrected: changes.corrected,
+            forgotten: changes.forgotten,
+            not_shown: changes.not_shown,
         }
     }
 }
@@ -199,18 +202,101 @@ pub struct InQuestion {
     pub becomes: Option<Arc<str>>,
 }
 
-impl From<FactInQuestion> for InQuestion {
-    fn from(found: FactInQuestion) -> Self {
-        Self {
-            now: Arc::from(found.now.content),
-            becomes: found.becomes.map(Arc::from),
-        }
+/// The names the engine's approval desk shows a fact's text under among the
+/// arguments of a call: what it says, where the call leaves the text alone
+/// or forgets it.
+const FACT: &str = "fact";
+/// What it says before a correction.
+const FACT_WAS: &str = "fact was";
+/// What it says after one. The desk shows it in the place of the argument
+/// that the model gave the new text in.
+const FACT_WILL_BE: &str = "fact will be";
+/// That argument.
+const NEW_TEXT: &str = "content";
+
+/// Splits what the engine's approval desk shows of a call into the
+/// arguments the model gave and the fact the call is about.
+///
+/// The desk takes arguments of these names out of a call before it adds its
+/// own, so what is found here is what the store says and never what a model
+/// wrote. That holds for the two tools that change a fact. The arguments of
+/// any other call are left as they are, and so are those of a call whose
+/// fact the store did not say in time.
+#[must_use]
+pub fn lifted_fact(tool: &str, mut arguments: Value) -> (Value, Option<InQuestion>) {
+    if ![MEMORY_UPDATE_TOOL, MEMORY_FORGET_TOOL].contains(&tool) {
+        return (arguments, None);
     }
+    let Some(shown) = arguments.as_object_mut() else {
+        return (arguments, None);
+    };
+    let mut taken = |name: &str| match shown.remove(name) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    let (says, was, will_be) = (taken(FACT), taken(FACT_WAS), taken(FACT_WILL_BE));
+    let becomes = will_be.as_deref().map(Arc::from);
+    if let Some(text) = will_be {
+        shown.insert(NEW_TEXT.to_owned(), Value::String(text));
+    }
+    let fact = was.or(says).map(|now| InQuestion {
+        now: Arc::from(now),
+        becomes,
+    });
+    (arguments, fact)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_fact_is_lifted_out_of_what_the_desk_shows() {
+        let fact = |becomes: Option<&str>| {
+            Some(InQuestion {
+                now: Arc::from("It is grey."),
+                becomes: becomes.map(Arc::from),
+            })
+        };
+        // A correction: the new text goes back to where the model gave it.
+        assert_eq!(
+            lifted_fact(
+                MEMORY_UPDATE_TOOL,
+                json!({ "id": "a", "fact was": "It is grey.", "fact will be": "It is pied." })
+            ),
+            (
+                json!({ "id": "a", "content": "It is pied." }),
+                fact(Some("It is pied."))
+            )
+        );
+        // One of the tags alone, and a fact that goes.
+        for (tool, given) in [
+            (MEMORY_UPDATE_TOOL, json!({ "id": "a", "tags": ["cat"] })),
+            (MEMORY_FORGET_TOOL, json!({ "id": "a" })),
+        ] {
+            let mut shown = given.clone();
+            shown["fact"] = json!("It is grey.");
+            assert_eq!(lifted_fact(tool, shown), (given, fact(None)), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_call_with_no_fact_to_show_stays_as_it_is() {
+        for (tool, given) in [
+            // The store did not answer in time.
+            (
+                MEMORY_UPDATE_TOOL,
+                json!({ "id": "a", "content": "It is pied." }),
+            ),
+            (MEMORY_FORGET_TOOL, Value::Null),
+            // Another tool may have an argument of that name.
+            ("add_note", json!({ "fact": "It is grey." })),
+        ] {
+            assert_eq!(lifted_fact(tool, given.clone()), (given, None), "{tool}");
+        }
+    }
 
     fn at(file: &str) -> Wanted {
         Wanted::On(FactStoreConfig::at(file))
@@ -222,33 +308,20 @@ mod tests {
         let barred = at("/data/m.db").allowed_by(false);
         assert_eq!(barred, Wanted::Barred(facts));
         // The tools stay out of the facts all the same.
-        assert_eq!(
-            barred.closed_to(Some(Path::new("/work"))),
-            Some(PathBuf::from("/data"))
-        );
+        assert_eq!(barred.kept_in(), Some(PathBuf::from("/data")));
         assert_eq!(at("/data/m.db").allowed_by(true), at("/data/m.db"));
         // A run without it says so, whatever the setup has.
         assert_eq!(Wanted::default().allowed_by(false), Wanted::default());
     }
 
     #[test]
-    fn the_folder_of_the_facts_is_closed_to_the_tools() {
-        let closed = |tools: Option<&str>| at("/data/m.db").closed_to(tools.map(Path::new));
-
-        assert_eq!(closed(Some("/work")), Some(PathBuf::from("/data")));
-        // The facts lie inside the folder the tools work in.
-        assert_eq!(closed(Some("/")), Some(PathBuf::from("/data")));
-        assert_eq!(closed(Some("/data")), None);
-        assert_eq!(closed(Some("/data/project")), None);
-        assert_eq!(closed(None), None);
-    }
-
-    #[test]
     fn facts_that_are_in_no_file_close_no_folder() {
         let unsaved = Wanted::On(FactStoreConfig::in_memory());
 
-        assert_eq!(unsaved.closed_to(Some(Path::new("/work"))), None);
-        assert_eq!(Wanted::default().closed_to(Some(Path::new("/work"))), None);
+        assert_eq!(at("/data/m.db").kept_in(), Some(PathBuf::from("/data")));
+        assert_eq!(at("m.db").kept_in(), None);
+        assert_eq!(unsaved.kept_in(), None);
+        assert_eq!(Wanted::default().kept_in(), None);
     }
 
     #[test]
@@ -260,7 +333,10 @@ mod tests {
         let Wanted::On(facts) = wanted(Facts::Shared, || Ok(Some(config))) else {
             panic!("the run has memory");
         };
-        assert_eq!(facts.file(), Some(Path::new("/elsewhere/facts.db")));
+        assert_eq!(
+            facts.file(),
+            Some(std::path::Path::new("/elsewhere/facts.db"))
+        );
     }
 
     #[test]

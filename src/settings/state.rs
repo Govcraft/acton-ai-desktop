@@ -18,9 +18,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use acton_ai::llm::ReasoningEffort;
 use acton_ai::types::SettingsTicket;
 
 use super::held::{ForEyes, Held};
+use crate::account::Effort;
 use crate::number::Finite;
 use crate::setup::Candidate;
 
@@ -40,15 +42,27 @@ pub struct Entry {
     /// The engine's sentence on what it does.
     pub about: Arc<str>,
     /// The value in force as a setup file writes it, which is how a
-    /// change is announced too. `None` when nothing sets it, and always
+    /// change is announced too. A price is written as a person types it
+    /// ([`Price`]), since the engine takes it as one setting and a file
+    /// has a key for each amount. `None` when nothing sets it, and always
     /// for a credential.
     pub value: Option<Arc<str>>,
     /// The value in force, in the engine's words for a list.
     pub shown: Arc<str>,
     /// Where the value came from, in the engine's words.
     pub source: Arc<str>,
+    /// The same, as far as the page goes by it.
+    pub came: Came,
     /// What the next start will have, when that is not what is in force.
     pub next: Option<Next>,
+    /// Whether it was changed for this run to what the file has anyway.
+    pub like_the_file: bool,
+    /// Whether its key can be taken out of the file, which puts the
+    /// engine's default back.
+    pub resets: bool,
+    /// Whether a change to it can be written to the app's own file: whether
+    /// the engine was started from that.
+    pub saves: bool,
     /// The provider it belongs to, for a setting kept under a provider.
     pub provider: Option<Arc<str>>,
     /// The key in parts, one for each table of the setup file, as the
@@ -62,6 +76,39 @@ pub struct Entry {
     /// promise: whoever owns the value has to carry the change out.
     pub at_once: bool,
 }
+
+/// Where a value came from, as far as the page goes by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Came {
+    /// The setup file.
+    File,
+    /// A change for this run, which is in no file.
+    ThisRun,
+    /// Nothing sets it, so a default applies.
+    Default,
+    /// Anywhere else.
+    #[default]
+    Elsewhere,
+}
+
+/// The way from a setting's value back to the one it would have without a
+/// change made here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// To what it was before it was changed for this run. The engine ends
+    /// the change.
+    ToWhatItWas,
+    /// To the engine's default: the key is taken out of the app's own file.
+    ToTheDefault,
+}
+
+/// What the engine calls how much a model reasons, in the table of the
+/// provider or of its further model.
+const EFFORT: &str = "reasoning_effort";
+
+/// The engine's key for the cap in tokens on everything that uses the
+/// ChatGPT sign-in.
+pub const SIGN_IN_CAP: &str = "budget.chatgpt_tokens";
 
 /// What a change to a setting takes, as far as the page can ask for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,10 +125,20 @@ pub enum Takes {
         /// The most it may be.
         most: Finite,
     },
+    /// A whole number in this range, which is the engine's own.
+    Whole {
+        /// The least it may be.
+        least: u64,
+        /// The most it may be.
+        most: u64,
+    },
     /// A whole number of tokens, above zero.
     Tokens,
     /// An amount in dollars, above zero.
     Dollars,
+    /// What a million tokens cost: two amounts in dollars, each zero or
+    /// more, for input and for output. A change gives both.
+    Price,
     /// One of these, as far as the window takes them.
     OneOf(Arc<[Choice]>),
 }
@@ -89,8 +146,10 @@ pub enum Takes {
 /// One of the values a setting takes, where it takes one of a few.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
-    /// The value, as a change gives it: `ask`.
+    /// What it is called: `ask`, or `on`.
     pub word: Arc<str>,
+    /// The value a change to it gives the setting.
+    pub value: Value,
     /// What it means, in the engine's words. Empty where the word says
     /// it.
     pub means: Arc<str>,
@@ -116,6 +175,79 @@ pub enum Value {
     Whole(u64),
     /// One of the words the setting takes.
     Word(Arc<str>),
+    /// On or off.
+    Switch(bool),
+    /// What a million tokens cost.
+    Price(Price),
+    /// None: the key is taken out, and the default applies.
+    Unset,
+}
+
+/// What a provider's tokens cost, in dollars for a million of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Price {
+    /// Of what is sent to the model.
+    pub input: Finite,
+    /// Of what the model writes.
+    pub output: Finite,
+}
+
+/// What stands between the two amounts of a price where it is written as
+/// one text: `3/15`.
+const BETWEEN: char = '/';
+
+impl Price {
+    /// The two amounts as a person typed each, as the one text a change
+    /// is asked for with. Nothing is checked here: [`Price::written`]
+    /// reads it and says what is amiss.
+    #[must_use]
+    pub fn typed(input: &str, output: &str) -> String {
+        format!("{}{BETWEEN}{}", input.trim(), output.trim())
+    }
+
+    /// The two amounts of a price that is written as one text, each as it
+    /// stands there. The second is empty where there is only one.
+    #[must_use]
+    pub fn amounts(written: &str) -> (&str, &str) {
+        written
+            .split_once(BETWEEN)
+            .map_or((written, ""), |(input, output)| {
+                (input.trim(), output.trim())
+            })
+    }
+
+    /// A price as a person writes one: `3/15`, `$0.50/$2`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a sentence that names the amount that is not one. Half
+    /// a price is none: what the other half costs would count as nothing.
+    pub fn written(text: &str) -> Result<Self, String> {
+        let (input, output) = Self::amounts(text);
+        let amount = |written: &str, of: &str| {
+            if written.is_empty() {
+                return Err(format!(
+                    "A price has two amounts, and the one for {of} is missing."
+                ));
+            }
+            dollar_rate(written).ok_or_else(|| {
+                format!(
+                    "\"{written}\" is not what a million tokens of {of} cost: an amount in \
+                     dollars, zero or more, such as 3 or 0.25."
+                )
+            })
+        };
+        Ok(Self {
+            input: amount(input, "input")?,
+            output: amount(output, "output")?,
+        })
+    }
+}
+
+impl std::fmt::Display for Price {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{BETWEEN}{}", self.input, self.output)
+    }
 }
 
 /// A change the person asked for on the page, and what became of it.
@@ -181,15 +313,26 @@ pub const GIVEN_BACK: &str = "Nothing was changed. The change was waiting for yo
 pub const NOT_KNOWN: &str = "The engine did not answer, so it is not known whether the change \
     was made. Look at the value above.";
 
+/// What the page says to a change for now of a setting that is read when an
+/// engine starts: nothing that runs would take it.
+pub const READ_AT_A_START: &str = "This is read when a chat is opened, so a change to it has to \
+    be saved to count.";
+
 /// What the page says to an answer this build does not know.
 pub const NOT_UNDERSTOOD: &str =
     "The engine answered in a way this version does not know. Look at the value above.";
 
-/// A count of tokens as a person writes one: digits, which may be set
-/// apart by commas, underscores or spaces. `None` for anything else, for
-/// nothing and for more than a setup file can hold.
+/// A count of tokens as a person writes one: a whole number above zero.
 #[must_use]
 pub fn whole_tokens(written: &str) -> Option<u64> {
+    whole_number(written).filter(|tokens| *tokens > 0)
+}
+
+/// A whole number as a person writes one: digits, which may be set apart by
+/// commas, underscores or spaces. `None` for anything else, for nothing and
+/// for more than a setup file can hold.
+#[must_use]
+pub fn whole_number(written: &str) -> Option<u64> {
     let digits: String = written
         .chars()
         .filter(|sign| !matches!(sign, ',' | '_') && !sign.is_whitespace())
@@ -197,21 +340,36 @@ pub fn whole_tokens(written: &str) -> Option<u64> {
     if digits.is_empty() || !digits.chars().all(|sign| sign.is_ascii_digit()) {
         return None;
     }
-    let tokens = digits.parse::<u64>().ok()?;
-    (tokens > 0 && i64::try_from(tokens).is_ok()).then_some(tokens)
+    let number = digits.parse::<u64>().ok()?;
+    i64::try_from(number).is_ok().then_some(number)
 }
+
+/// The least of a dollar the engine counts.
+const MICRO: f64 = 0.000_001;
 
 /// An amount in dollars as a person writes one: `5`, `$5.00`, `1,250.50`.
 /// `None` for anything else, for nothing, and for less than a millionth
 /// of a dollar, which is the least the engine counts.
-///
-/// A comma sets thousands apart and is taken only where it does. `5,00`
-/// is five for one person and five hundred for another, and a cap is not
-/// the place to guess.
 #[must_use]
 pub fn dollar_amount(written: &str) -> Option<Finite> {
-    /// The least the engine counts.
-    const MICRO: f64 = 0.000_001;
+    dollars(written).filter(|amount| amount.get() >= MICRO)
+}
+
+/// What a million tokens cost, as a person writes it. Zero is a price: of
+/// a service that charges for one half only. Less than the engine counts
+/// would be taken for zero, so it is not taken.
+fn dollar_rate(written: &str) -> Option<Finite> {
+    let names_an_amount = written.chars().any(|sign| sign.is_ascii_digit());
+    dollars(written).filter(|rate| names_an_amount && (rate.get() >= MICRO || rate.get() == 0.0))
+}
+
+/// Dollars as a person writes them. What has no digit in it at all, such
+/// as nothing, reads as zero.
+///
+/// A comma sets thousands apart and is taken only where it does. `5,00`
+/// is five for one person and five hundred for another, and neither a cap
+/// nor a price is the place to guess.
+fn dollars(written: &str) -> Option<Finite> {
     let digits = |part: &str| part.chars().all(|sign| sign.is_ascii_digit());
 
     let written = written.trim();
@@ -229,9 +387,7 @@ pub fn dollar_amount(written: &str) -> Option<Finite> {
     if !fits {
         return None;
     }
-    // Nothing written reads as zero here, which is not above zero.
     Finite::written(&format!("0{}.{part}0", whole.replace(',', "")))
-        .filter(|amount| amount.get() >= MICRO)
 }
 
 /// What the next start of the engine will have for a setting.
@@ -241,6 +397,23 @@ pub struct Next {
     pub shown: Arc<str>,
     /// Where it will come from, in the engine's words.
     pub source: Arc<str>,
+    /// The same, as far as the page goes by it.
+    pub came: Came,
+}
+
+impl Entry {
+    /// The way back from the value in force, where there is one.
+    ///
+    /// The engine's own rule holds for it as for any change: where going
+    /// back loosens something, the engine asks for its word first.
+    #[must_use]
+    pub fn back(&self) -> Option<Back> {
+        match self.came {
+            Came::ThisRun => Some(Back::ToWhatItWas),
+            Came::File => (self.resets && self.saves).then_some(Back::ToTheDefault),
+            Came::Default | Came::Elsewhere => None,
+        }
+    }
 }
 
 /// The settings under one heading, in the engine's order.
@@ -302,6 +475,9 @@ pub enum By {
     Model,
     /// The program that runs the engine: this app.
     Program,
+    /// The setup file, which was edited while the engine ran. Nobody
+    /// knows by whom.
+    File,
     /// The engine named a caller this build does not know.
     Other,
 }
@@ -336,6 +512,42 @@ pub struct Change {
     pub by: By,
 }
 
+/// A setting the file was changed to loosen, which the engine did not take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotTaken {
+    /// The key.
+    pub key: Arc<str>,
+    /// What the engine says taking it would mean, a sentence for each
+    /// thing it loosens.
+    pub means: Arc<[Arc<str>]>,
+}
+
+/// What the engine found in an edited setup file that does not count yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// The file could not be used, so nothing of it counts. Why, in the
+    /// engine's words.
+    Unusable(Arc<str>),
+    /// The file was read. What it changed that counts at once is among
+    /// the changes of the run, and the rest is here.
+    Waiting {
+        /// What loosens something. The engine does not know who edited
+        /// the file, so it keeps what it has.
+        loosens: Arc<[NotTaken]>,
+        /// The keys that nothing takes while the engine runs.
+        later: Arc<[Arc<str>]>,
+    },
+}
+
+/// The last edit to the setup file of which something does not count yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileNews {
+    /// When the app heard of it, in seconds since 1970.
+    pub at: u64,
+    /// What was found.
+    pub found: Found,
+}
+
 /// The settings as the window draws them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsView {
@@ -353,9 +565,53 @@ pub struct SettingsView {
     pub entries: Arc<[Entry]>,
     /// The changes announced in this run, oldest first.
     pub record: Arc<[Change]>,
+    /// What an edit to the setup file brought that does not count yet.
+    pub file_news: Option<FileNews>,
     /// The change the person last asked for on the page, and what became
     /// of it.
     pub asked: Option<Asked>,
+}
+
+impl FileNews {
+    /// Whether there is anything to tell. A file whose every change counts
+    /// already has nothing.
+    #[must_use]
+    fn says_something(&self) -> bool {
+        match &self.found {
+            Found::Unusable(_) => true,
+            Found::Waiting { loosens, later } => !loosens.is_empty() || !later.is_empty(),
+        }
+    }
+}
+
+impl SettingsView {
+    /// Whether the setup has a cap on the ChatGPT sign-in that the next
+    /// engine starts with. One that was set for now does not count: a new
+    /// engine reads the file, which doesn't have it.
+    #[must_use]
+    pub fn keeps_the_sign_in(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| *entry.key == *SIGN_IN_CAP)
+            .is_some_and(|entry| entry.value.is_some() && entry.next.is_none())
+    }
+
+    /// The effort the setup sets for `provider`, as the engine holds it
+    /// now. `None` when the engine lists no effort for it, and
+    /// `Some(None)` when it does and nothing sets it.
+    #[must_use]
+    pub fn effort_of(&self, provider: &str) -> Option<Effort> {
+        let entry = self.entries.iter().find(|entry| {
+            entry.provider.as_deref() == Some(provider)
+                && entry.path.last().is_some_and(|field| field == EFFORT)
+        })?;
+        Some(
+            entry
+                .value
+                .as_deref()
+                .and_then(|value| ReasoningEffort::from_name(value.trim_matches('"'))),
+        )
+    }
 }
 
 /// Something the keeper said, or the person asked for.
@@ -369,6 +625,11 @@ pub enum Event {
         written: Arc<str>,
         /// How long to keep it.
         keep: Keep,
+    },
+    /// The person asked for a setting to go back: [`Entry::back`].
+    Back {
+        /// The setting.
+        key: Arc<str>,
     },
     /// The person typed this for the word of the change that is held.
     Typed(ForEyes<Arc<str>>),
@@ -406,6 +667,8 @@ pub enum Event {
         /// Who asked for it.
         by: By,
     },
+    /// It read the setup file again, because someone edited it.
+    FileRead(FileNews),
 }
 
 /// What the actor does about an event.
@@ -425,6 +688,14 @@ pub enum Effect {
         /// How long to keep it.
         keep: Keep,
     },
+    /// Ask the keeper to end what was changed about a setting for this run,
+    /// as the person.
+    End {
+        /// The number the answer comes back under.
+        ask: u64,
+        /// The setting's key in parts.
+        path: Arc<[String]>,
+    },
     /// Hand the keeper what the person typed for the word of a held
     /// change. The keeper compares it. The app does not.
     Confirm {
@@ -439,6 +710,14 @@ pub enum Effect {
     Withdraw(SettingsTicket),
 }
 
+/// What the person wants done about a setting.
+enum Wish {
+    /// It is to have this value.
+    Have(Value),
+    /// What was changed about it for this run is to end.
+    End,
+}
+
 /// What the engine holds, as far as the keeper has said.
 #[derive(Clone, Debug, Default)]
 pub struct SettingsState {
@@ -449,6 +728,7 @@ pub struct SettingsState {
     /// In the keeper's order.
     entries: Vec<Entry>,
     record: VecDeque<Change>,
+    file_news: Option<FileNews>,
     asked: Option<Asked>,
     /// How many changes the keeper was asked for. The last one's number
     /// is the one an answer has to carry.
@@ -480,6 +760,7 @@ impl SettingsState {
     #[must_use]
     pub fn after(mut self, published: &SettingsView) -> Self {
         self.record = published.record.iter().cloned().collect();
+        self.file_news.clone_from(&published.file_news);
         // The answer to a change that was waiting went to the incarnation
         // that asked, which is gone.
         //
@@ -512,6 +793,7 @@ impl SettingsState {
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Wanted { key, written, keep } => self.wanted(key, &written, keep),
+            Event::Back { key } => self.goes_back(key),
             Event::Typed(typed) => self.typed(typed),
             Event::LeftAlone => self.left_alone(),
             Event::Answered { ask, outcome } => self.answered(ask, outcome),
@@ -527,8 +809,14 @@ impl SettingsState {
                 }
                 self.listing = Listing::Listed;
                 self.revision = revision;
+                // The keeper says which file a change is saved to beside
+                // the list, and the page asks it of each setting.
+                let saves = file.is_some();
                 self.saves_to = file;
-                self.entries = entries;
+                self.entries = entries
+                    .into_iter()
+                    .map(|entry| Entry { saves, ..entry })
+                    .collect();
                 Vec::new()
             }
             Event::Changed {
@@ -538,7 +826,23 @@ impl SettingsState {
                 kept,
                 by,
             } => self.changed(at, revision, changes, kept, by),
+            Event::FileRead(news) => {
+                self.file_news = Some(news).filter(FileNews::says_something);
+                // What the next start will have may be another value now,
+                // and no change is announced for that.
+                vec![Effect::Read]
+            }
         }
+    }
+
+    /// What the setting under `key` holds, as a setup file writes it.
+    #[must_use]
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| &*entry.key == key)?
+            .value
+            .as_deref()
     }
 
     /// The person asked for `key` to be `written`.
@@ -549,6 +853,36 @@ impl SettingsState {
     /// there is no file to save to. Everything else is the keeper's to
     /// judge.
     fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
+        let judged = self.judge(&key, written, keep);
+        let judged = judged.map(|(path, value)| (path, Wish::Have(value)));
+        self.ask(key, keep, judged)
+    }
+
+    /// The person asked for `key` to go back.
+    fn goes_back(&mut self, key: Arc<str>) -> Vec<Effect> {
+        let found = self.entries.iter().find(|entry| entry.key == key);
+        let way = found.and_then(|entry| {
+            let (wish, keep) = match entry.back()? {
+                Back::ToWhatItWas => (Wish::End, Keep::ThisRun),
+                Back::ToTheDefault => (Wish::Have(Value::Unset), Keep::Saved),
+            };
+            Some((Arc::clone(&entry.path), wish, keep))
+        });
+        // The page offers the way back only where there is one. It may be
+        // gone by the time the person's click is here.
+        let Some((path, wish, keep)) = way else {
+            return Vec::new();
+        };
+        self.ask(key, keep, Ok((path, wish)))
+    }
+
+    /// Asks the keeper for what was `judged`, or says why not.
+    fn ask(
+        &mut self,
+        key: Arc<str>,
+        keep: Keep,
+        judged: Result<(Arc<[String]>, Wish), String>,
+    ) -> Vec<Effect> {
         // One at a time, so the line under the setting is about one
         // change.
         if self.waits() {
@@ -561,14 +895,17 @@ impl SettingsState {
             .map(Effect::Withdraw)
             .into_iter()
             .collect::<Vec<_>>();
-        let judged = self.judge(&key, written, keep);
         let standing = match judged {
-            Ok((path, value)) => {
-                effects.push(Effect::Change {
-                    ask: self.next_ask(false),
-                    path,
-                    value,
-                    keep,
+            Ok((path, wish)) => {
+                let ask = self.next_ask(false);
+                effects.push(match wish {
+                    Wish::Have(value) => Effect::Change {
+                        ask,
+                        path,
+                        value,
+                        keep,
+                    },
+                    Wish::End => Effect::End { ask, path },
                 });
                 Standing::Asking
             }
@@ -691,17 +1028,15 @@ impl SettingsState {
         if keep == Keep::Saved && self.saves_to.is_none() {
             return Err("There is no file of the app's own to save to.".to_owned());
         }
+        if keep == Keep::ThisRun && !entry.at_once && entry.takes != Takes::Other {
+            return Err(READ_AT_A_START.to_owned());
+        }
         match &entry.takes {
             Takes::Other => Err("This setting is not changed here.".to_owned()),
             Takes::OneOf(choices) => choices
                 .iter()
                 .find(|choice| &*choice.word == written.trim())
-                .map(|choice| {
-                    (
-                        Arc::clone(&entry.path),
-                        Value::Word(Arc::clone(&choice.word)),
-                    )
-                })
+                .map(|choice| (Arc::clone(&entry.path), choice.value.clone()))
                 .ok_or_else(|| {
                     let words: Vec<&str> = choices.iter().map(|choice| &*choice.word).collect();
                     format!(
@@ -710,6 +1045,21 @@ impl SettingsState {
                         words.join(" or ")
                     )
                 }),
+            Takes::Whole { least, most } => {
+                let number = whole_number(written).ok_or_else(|| {
+                    format!(
+                        "\"{}\" is not a whole number. It takes one from {least} to {most}.",
+                        written.trim()
+                    )
+                })?;
+                if (*least..=*most).contains(&number) {
+                    Ok((Arc::clone(&entry.path), Value::Whole(number)))
+                } else {
+                    Err(format!(
+                        "{number} is outside what it takes: a whole number from {least} to {most}."
+                    ))
+                }
+            }
             Takes::Tokens => whole_tokens(written)
                 .map(|tokens| (Arc::clone(&entry.path), Value::Whole(tokens)))
                 .ok_or_else(|| {
@@ -726,6 +1076,9 @@ impl SettingsState {
                         written.trim()
                     )
                 }),
+            Takes::Price => {
+                Price::written(written).map(|price| (Arc::clone(&entry.path), Value::Price(price)))
+            }
             Takes::Number { least, most } => {
                 let number = Finite::written(written).ok_or_else(|| {
                     format!(
@@ -809,6 +1162,7 @@ impl SettingsState {
             saves_to: self.saves_to.clone(),
             entries: self.entries.iter().cloned().collect(),
             record: self.record.iter().cloned().collect(),
+            file_news: self.file_news.clone(),
             asked: self.asked.clone(),
         }
     }
@@ -870,6 +1224,76 @@ mod tests {
         ("default_provider", "\"local\""),
         ("providers.local.temperature", "0.7"),
     ];
+
+    #[test]
+    fn an_edited_file_is_told_until_an_edit_that_counts_whole() {
+        let mut state = SettingsState::default();
+        let news = |found| FileNews { at: 5, found };
+        let broken = news(Found::Unusable(Arc::from("it is not text")));
+
+        // The list is asked for again: the next start may differ now.
+        assert_eq!(state.apply(Event::FileRead(broken.clone())), [Effect::Read]);
+        assert_eq!(state.view().file_news, Some(broken));
+
+        let waits = news(Found::Waiting {
+            loosens: Arc::from([]),
+            later: Arc::from([Arc::from("mcp_servers.files.command")]),
+        });
+        state.apply(Event::FileRead(waits.clone()));
+        assert_eq!(state.view().file_news, Some(waits.clone()));
+
+        // An actor that is started again still tells it.
+        let again = SettingsState::default().after(&state.view());
+        assert_eq!(again.view().file_news, Some(waits));
+
+        state.apply(Event::FileRead(news(Found::Waiting {
+            loosens: Arc::from([]),
+            later: Arc::from([]),
+        })));
+        assert_eq!(state.view().file_news, None);
+    }
+
+    #[test]
+    fn the_effort_a_provider_has_is_read_from_the_list() {
+        let mut state = SettingsState::default();
+        let of = |provider: &str, path: &[&str], entry: Entry| Entry {
+            provider: Some(Arc::from(provider)),
+            path: path.iter().map(|part| (*part).to_owned()).collect(),
+            ..entry
+        };
+        let entries = vec![
+            of(
+                "local",
+                &["providers", "local", EFFORT],
+                entry("providers.local.reasoning_effort", "\"xhigh\""),
+            ),
+            // A further model has an effort of its own.
+            of(
+                "local/big",
+                &["providers", "local", "models", "big", EFFORT],
+                entry("providers.local.models.big.reasoning_effort", "\"low\""),
+            ),
+            of(
+                "box",
+                &["providers", "box", EFFORT],
+                unset("providers.box.reasoning_effort"),
+            ),
+        ];
+        state.apply(Event::Listed {
+            revision: 0,
+            file: None,
+            entries,
+        });
+
+        let view = state.view();
+        assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::XHigh)));
+        assert_eq!(
+            view.effort_of("local/big"),
+            Some(Some(ReasoningEffort::Low))
+        );
+        assert_eq!(view.effort_of("box"), Some(None));
+        assert_eq!(view.effort_of("plan"), None);
+    }
 
     #[test]
     fn nothing_is_listed_until_the_keeper_has_answered() {
@@ -1287,6 +1711,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_price_is_two_amounts_and_the_one_that_is_not_is_named() {
+        let price = |written: &str| Price::written(written).map(|price| price.to_string());
+        for (written, is) in [
+            ("3/15", "3/15"),
+            (" $0.50 / $2 ", "0.5/2"),
+            ("1,250/0", "1250/0"),
+            ("0/0.0", "0/0"),
+        ] {
+            assert_eq!(price(written).as_deref(), Ok(is), "{written}");
+        }
+
+        for (written, of) in [
+            ("", "input"),
+            ("/", "input"),
+            ("/15", "input"),
+            ("3", "output"),
+            ("3/", "output"),
+            ("x/15", "input"),
+            ("$/15", "input"),
+            ("./15", "input"),
+            ("3/-15", "output"),
+            ("3/15/2", "output"),
+            ("3/1,5", "output"),
+            // The engine would count it as nothing.
+            ("0.0000001/15", "input"),
+        ] {
+            let why = price(written).expect_err(written);
+            assert!(why.contains(of), "{written}: {why}");
+        }
+
+        // Two fields come to the same one text, and it is read back into
+        // the two.
+        assert_eq!(Price::typed(" 3 ", "15"), "3/15");
+        assert_eq!(Price::amounts("3/15"), ("3", "15"));
+        assert_eq!(Price::amounts(""), ("", ""));
+        // A slash typed in a field is no third amount.
+        assert!(price(&Price::typed("3/4", "15")).is_err());
+    }
+
+    #[test]
+    fn a_price_goes_to_the_keeper_as_two_amounts() {
+        const PRICE: &str = "providers.local.pricing";
+        let mut state = SettingsState::default();
+        state.apply(Event::Listed {
+            revision: 0,
+            file: Some(PathBuf::from("/home/dana/own.toml")),
+            entries: vec![Entry {
+                path: ["providers", "local", "pricing"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                takes: Takes::Price,
+                at_once: true,
+                ..entry(PRICE, "1/2")
+            }],
+        });
+
+        assert!(state.apply(wanted(PRICE, "3/", Keep::ThisRun)).is_empty());
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(
+                "A price has two amounts, and the one for output is missing."
+            )))
+        );
+
+        let sent = state.apply(wanted(PRICE, "3/15", Keep::Saved));
+        let [
+            Effect::Change {
+                value: Value::Price(price),
+                keep: Keep::Saved,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(price.to_string(), "3/15");
+    }
+
     const CAP: &str = "budget.provider_tokens.local";
 
     /// A list with a cap in tokens the page can change.
@@ -1458,12 +1962,175 @@ mod tests {
         );
     }
 
+    const ROUNDS: &str = "defaults.max_tool_rounds";
+
+    /// How many rounds of tools a turn may take, with this value from there.
+    fn rounds(value: u64, came: Came) -> Entry {
+        Entry {
+            path: ["defaults", "max_tool_rounds"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            shown: Arc::from(format!("{value} a turn")),
+            came,
+            resets: true,
+            takes: Takes::Whole {
+                least: 1,
+                most: 100,
+            },
+            at_once: true,
+            ..entry(ROUNDS, &value.to_string())
+        }
+    }
+
+    /// The keeper's list of one setting, as it has it with `file` for the
+    /// app's own.
+    fn one(revision: u64, file: Option<&str>, entry: Entry) -> Event {
+        Event::Listed {
+            revision,
+            file: file.map(PathBuf::from),
+            entries: vec![entry],
+        }
+    }
+
+    fn back(key: &str) -> Event {
+        Event::Back {
+            key: Arc::from(key),
+        }
+    }
+
+    /// The value and how it is kept, of the change `effects` ask for.
+    fn asks_for(effects: &[Effect]) -> Option<(Value, Keep)> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Change { value, keep, .. } => Some((value.clone(), *keep)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_whole_number_is_held_to_the_range_the_engine_gives() {
+        for (written, wanted) in [("40", Some(40)), (" 1_00 ", Some(100)), ("1", Some(1))] {
+            let mut state = SettingsState::default();
+            state.apply(one(0, None, rounds(20, Came::Default)));
+            let effects = state.apply(wanted_change(ROUNDS, written));
+            assert_eq!(
+                asks_for(&effects),
+                wanted.map(|number| (Value::Whole(number), Keep::ThisRun)),
+                "{written}"
+            );
+        }
+        for written in ["0", "101", "", "2.5", "many"] {
+            let mut state = SettingsState::default();
+            state.apply(one(0, None, rounds(20, Came::Default)));
+            assert!(state.apply(wanted_change(ROUNDS, written)).is_empty());
+            let Some(Standing::Refused(why)) = standing(&state) else {
+                panic!("{written} was taken");
+            };
+            assert!(why.contains("from 1 to 100"), "{why}");
+        }
+    }
+
+    fn wanted_change(key: &str, written: &str) -> Event {
+        wanted(key, written, Keep::ThisRun)
+    }
+
+    #[test]
+    fn what_is_read_as_a_chat_opens_is_changed_only_to_be_saved() {
+        let date = Entry {
+            path: ["defaults", "date_in_prompt"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            takes: Takes::OneOf(Arc::from([
+                Choice {
+                    word: Arc::from("on"),
+                    value: Value::Switch(true),
+                    means: Arc::default(),
+                },
+                Choice {
+                    word: Arc::from("off"),
+                    value: Value::Switch(false),
+                    means: Arc::default(),
+                },
+            ])),
+            ..entry("defaults.date_in_prompt", "true")
+        };
+        let mut state = SettingsState::default();
+        state.apply(one(0, Some("/home/dana/own.toml"), date));
+
+        assert!(
+            state
+                .apply(wanted_change("defaults.date_in_prompt", "off"))
+                .is_empty()
+        );
+        assert_eq!(
+            standing(&state),
+            Some(Standing::Refused(Arc::from(READ_AT_A_START)))
+        );
+
+        let effects = state.apply(wanted("defaults.date_in_prompt", "off", Keep::Saved));
+        assert_eq!(
+            asks_for(&effects),
+            Some((Value::Switch(false), Keep::Saved))
+        );
+    }
+
+    #[test]
+    fn a_change_for_now_ends_whichever_file_the_engine_was_started_from() {
+        for file in [Some("/home/dana/own.toml"), None] {
+            let mut state = SettingsState::default();
+            state.apply(one(0, file, rounds(40, Came::ThisRun)));
+            assert_eq!(state.view().entries[0].back(), Some(Back::ToWhatItWas));
+
+            // What it goes back to is the keeper's to know.
+            let effects = state.apply(back(ROUNDS));
+            let path = ["defaults", "max_tool_rounds"].map(str::to_owned);
+            assert_eq!(
+                effects,
+                [Effect::End {
+                    ask: 1,
+                    path: path.into_iter().collect()
+                }]
+            );
+            assert_eq!(standing(&state), Some(Standing::Asking));
+
+            // Ended, it is as the keeper lists it again.
+            let answered = Outcome::Changed { note: None };
+            state.apply(Event::Answered {
+                ask: 1,
+                outcome: answered,
+            });
+            state.apply(one(1, file, rounds(20, Came::Default)));
+            assert_eq!(state.view().entries[0].back(), None);
+            assert!(state.apply(back(ROUNDS)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_value_of_the_apps_own_file_goes_back_to_the_default_by_being_taken_out() {
+        let mut state = SettingsState::default();
+        state.apply(one(0, Some("/home/dana/own.toml"), rounds(5, Came::File)));
+        assert_eq!(state.view().entries[0].back(), Some(Back::ToTheDefault));
+        assert_eq!(
+            asks_for(&state.apply(back(ROUNDS))),
+            Some((Value::Unset, Keep::Saved))
+        );
+
+        // Nothing is taken out of a file that is not the app's own.
+        let mut state = SettingsState::default();
+        state.apply(one(0, None, rounds(5, Came::File)));
+        assert_eq!(state.view().entries[0].back(), None);
+        assert!(state.apply(back(ROUNDS)).is_empty());
+        assert_eq!(standing(&state), None);
+    }
+
     const APPROVAL: &str = "cli.approval";
 
     /// A list with the rule about changes, as the window takes it.
     fn with_the_rule() -> SettingsState {
         let choice = |word: &str| Choice {
             word: Arc::from(word),
+            value: Value::Word(Arc::from(word)),
             means: Arc::default(),
         };
         let mut state = SettingsState::default();

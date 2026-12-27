@@ -10,6 +10,8 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
 
+use super::back::GoesBack;
+use super::check;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
 use crate::memory::MemoryView;
@@ -38,33 +40,23 @@ const fn entry(with: &'static str, does: &'static str) -> Entry {
     Entry { with, does }
 }
 
-/// The page for a chat with these tools and this memory.
+/// The page for a chat with these tools and this memory, in which this can
+/// go back to an earlier message.
 #[must_use]
-pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
+pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<Section> {
     let asking = asking(tools, memory);
     [
         Some(Section {
             name: "IN THE MESSAGE BOX",
-            entries: vec![
-                entry("Enter", "Sends the message."),
-                entry("Shift Enter", "Starts a new line."),
-                entry(
-                    "Up, Down",
-                    "Bring back what you sent earlier in this chat, and go the other way.",
-                ),
-                entry(
-                    "!git status",
-                    "Runs a command of your own, as you. The model reads it and its output with \
-                     your next message.",
-                ),
-            ],
+            entries: in_the_box(tools),
         }),
         Some(Section {
             name: "WHILE THE MODEL WORKS",
             entries: vec![
                 entry(
                     "Enter",
-                    "Queues the next message. It goes when the answer has ended.",
+                    "Queues the next message. The model reads it at its next step, or when the \
+                     answer has ended. A command with ! in front waits for the end.",
                 ),
                 entry(
                     "Up in the empty box",
@@ -79,21 +71,7 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
         }),
         Some(Section {
             name: "IN THE CHAT",
-            entries: vec![
-                entry(
-                    "A line that names a tool",
-                    "Click it to see what the model asked for and what came back.",
-                ),
-                entry(
-                    "Try again, Ask again",
-                    "Under the last question: goes on after a stop or a failure, or asks once \
-                     more. You can pick another model first.",
-                ),
-                entry(
-                    "Sources",
-                    "Under an answer that searched the web: the pages it drew on.",
-                ),
-            ],
+            entries: in_the_chat(tools, goes_back),
         }),
         Some(Section {
             name: "AROUND THE CHAT",
@@ -104,12 +82,18 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
                 ),
                 entry(
                     "The side column",
-                    "Starts a new chat and opens, renames or deletes an earlier one.",
+                    "Starts a new chat and opens, renames or deletes an earlier one. The earlier \
+                     versions of a chat are under it.",
                 ),
                 entry(
                     "Settings",
                     "What the setup decides: when you are asked, the servers, the skills, the \
                      instructions and what is remembered.",
+                ),
+                entry(
+                    "F3",
+                    "Goes to the field over the saved chats, which finds one by its title or by \
+                     its first or last question.",
                 ),
                 entry("F1", "Opens this page, and closes it."),
             ],
@@ -118,6 +102,114 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// What the message box of a chat with these tools takes.
+fn in_the_box(tools: &Tools) -> Vec<Entry> {
+    // The files are the ones the model's tools reach.
+    let files = matches!(tools, Tools::On { .. });
+    [
+        Some(entry("Enter", "Sends the message.")),
+        Some(entry("Shift Enter", "Starts a new line.")),
+        Some(entry(
+            "Up, Down",
+            "Bring back what you sent earlier in this chat, and go the other way.",
+        )),
+        Some(entry(
+            "Ctrl R",
+            "Finds a message you sent earlier by some letters of it, in this chat and in the other \
+             saved ones.",
+        )),
+        files.then_some(entry(
+            "@",
+            "Names a file or a folder of the project, from a list that follows what you type. A \
+             picture goes along with the message.",
+        )),
+        files.then_some(entry(
+            "/name",
+            "Starts the skill of that name, with what you write behind it. A list of the names \
+             follows what you type.",
+        )),
+        Some(entry(
+            "Paste",
+            "Takes a picture you copied, too. It goes along with the message.",
+        )),
+        Some(entry(
+            "!git status",
+            "Runs a command of your own, as you. The model reads it and its output with your \
+             next message.",
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What the lines and the buttons of a chat with these tools do.
+fn in_the_chat(tools: &Tools, goes_back: GoesBack) -> Vec<Entry> {
+    let asks = matches!(
+        tools,
+        Tools::On {
+            changes: Changes::Ask,
+            ..
+        }
+    );
+    [
+        Some(entry(
+            "A line that names a tool",
+            "Click it to see what the model asked for and what came back.",
+        )),
+        asks.then_some(entry(
+            "Deny and say why",
+            "Under a call that waits for your answer: says no, and tells the model why or \
+             what to do instead.",
+        )),
+        Some(entry(
+            "Try again, Ask again",
+            "Under the last question: goes on after a stop or a failure, or asks once \
+             more. You can pick another model first.",
+        )),
+        Some(entry(
+            "What the model was sent",
+            "Under the last question: what the request carried, and what of the chat the \
+             model no longer had. It says where the turn's record is. Earlier turns are \
+             there too when they are on record.",
+        )),
+        Some(entry(
+            check::NAME,
+            "Under the last question, when it is on record: write down what a right answer must \
+             have and see whether this one has it. You can keep that with the question in \
+             cases.jsonl, for acton-ai eval to ask again. Earlier turns are there too.",
+        )),
+        going_back(goes_back).map(|does| entry("Go back", does)),
+        Some(entry(
+            "Sources",
+            "Under an answer that searched the web: the pages it drew on.",
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What going back to an earlier message does. `None` where nothing can.
+const fn going_back(goes_back: GoesBack) -> Option<&'static str> {
+    match (goes_back.chat, goes_back.files) {
+        (false, false) => None,
+        (true, true) => Some(
+            "At a message: takes the chat back to before it, puts back the files the model \
+             changed from there on, or both, as you pick. What the chat held is kept as an \
+             earlier version. What a command changed is not put back.",
+        ),
+        (true, false) => Some(
+            "At a message: takes the chat back to before it. What the chat held is kept as an \
+             earlier version. Files stay as they are.",
+        ),
+        (false, true) => Some(
+            "At a message: shows the files the model changed from there on, and puts them back \
+             when you say so. That can be undone. What a command changed is not put back.",
+        ),
+    }
 }
 
 /// What to ask the model for in a chat with these tools and this memory.
@@ -242,16 +334,22 @@ mod tests {
 
     use super::*;
     use crate::memory::{Given, Off};
+    use crate::missing::Missing;
     use crate::trust::{Confinement, NoFolder, Safeguards};
+
+    const ALL: GoesBack = GoesBack {
+        chat: true,
+        files: true,
+    };
 
     fn on(changes: Changes) -> Tools {
         Tools::On {
             folder: PathBuf::from("/home/dana/work"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers: [].into(),
-            skills: None,
+            missing: Missing::default(),
         }
     }
 
@@ -265,7 +363,7 @@ mod tests {
 
     /// What the page suggests to ask for.
     fn suggested(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
-        sections(tools, memory)
+        sections(tools, memory, ALL)
             .into_iter()
             .find(|section| section.name == "THINGS TO ASK FOR")
             .map(|section| section.entries)
@@ -277,9 +375,54 @@ mod tests {
         assert!(suggested(&Tools::Off(NoFolder::Home), &remembering()).is_empty());
         // The keys and the buttons are there all the same.
         assert_eq!(
-            sections(&Tools::Off(NoFolder::Home), &remembering()).len(),
-            sections(&on(Changes::Ask), &remembering()).len() - 1
+            sections(&Tools::Off(NoFolder::Home), &remembering(), ALL).len(),
+            sections(&on(Changes::Ask), &remembering(), ALL).len() - 1
         );
+    }
+
+    #[test]
+    fn naming_a_file_is_offered_only_where_there_are_files() {
+        let named = |tools| {
+            sections(&tools, &remembering(), ALL)
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| entry.with == "@")
+        };
+
+        assert!(named(on(Changes::Ask)));
+        assert!(!named(Tools::Off(NoFolder::Home)));
+    }
+
+    #[test]
+    fn a_no_with_words_is_named_only_where_the_person_is_asked() {
+        let named = |changes| {
+            sections(&on(changes), &remembering(), ALL)
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| entry.with == "Deny and say why")
+        };
+
+        assert!(named(Changes::Ask));
+        assert!(!named(Changes::Refuse));
+        assert!(!named(Changes::AsListed));
+    }
+
+    #[test]
+    fn going_back_is_said_to_reach_only_what_it_does() {
+        let says = |chat, files| {
+            sections(&on(Changes::Ask), &remembering(), GoesBack { chat, files })
+                .into_iter()
+                .flat_map(|section| section.entries)
+                .find(|entry| entry.with == "Go back")
+                .map(|entry| entry.does)
+        };
+
+        assert_eq!(says(false, false), None);
+        let chat_alone = says(true, false).expect("the chat can");
+        assert!(chat_alone.contains("Files stay as they are"));
+        let files_alone = says(false, true).expect("the files can");
+        assert!(!files_alone.contains("earlier version"));
+        assert!(says(true, true).is_some_and(|does| does.contains("or both")));
     }
 
     #[test]

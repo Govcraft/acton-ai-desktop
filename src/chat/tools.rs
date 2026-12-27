@@ -1,12 +1,13 @@
 //! The tool calls of a turn, as the conversation holds them.
 //!
-//! Plain data: the session's state machine decides what happens to a call,
-//! and the window draws it.
+//! Plain data: the engine's session decides what happens to a call, and the
+//! window draws it.
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::approval::desk::WORDS_MAX_CHARS;
 use acton_ai::session::note::TurnSources;
 use acton_ai::stream::ExecutedToolCall;
 use acton_ai::tools::builtins::{SetupHint, WEB_SEARCH_TOOL, setup_hint};
@@ -50,7 +51,7 @@ impl fmt::Display for ApprovalId {
 
 /// What the person answered. The choices and their meaning are the
 /// `acton-ai` command's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// Run this call.
     Yes,
@@ -60,6 +61,33 @@ pub enum Answer {
     Always,
     /// Do not run this call.
     No,
+    /// Do not run this call, and tell the model this: why not, or what to
+    /// do instead. It reads the words at once and goes on from them, and
+    /// may then ask about the same call again.
+    NoSaying(Arc<str>),
+}
+
+impl Answer {
+    /// The most characters that go with a no, by the engine's rule.
+    pub const WORDS_MAX: usize = WORDS_MAX_CHARS;
+
+    /// A no with what the person wrote to go with it. Nothing written is a
+    /// no and no more.
+    #[must_use]
+    pub fn no_saying(words: &str) -> Self {
+        let words = words.trim();
+        if words.is_empty() {
+            Self::No
+        } else {
+            Self::NoSaying(Arc::from(words))
+        }
+    }
+
+    /// How many characters of `words` are too many to go with a no.
+    #[must_use]
+    pub fn too_many(words: &str) -> usize {
+        words.trim().chars().count().saturating_sub(Self::WORDS_MAX)
+    }
 }
 
 /// Who let a call run, or did not.
@@ -86,8 +114,15 @@ pub enum Consent {
     /// The person said "always" for this tool, now or earlier.
     AlwaysAllowed,
     /// The person said no.
-    Declined,
-    /// The turn ended before the person answered.
+    Declined {
+        /// What they said with it. A turn that was saved before a chat
+        /// kept them has them only in what the model was told.
+        words: Option<Arc<str>>,
+    },
+    /// The person had said no to this very call earlier in the turn, so
+    /// the engine refused it without asking them again.
+    DeclinedAlready,
+    /// Nobody answered: the turn ended first, or there was nobody to ask.
     Unanswered,
 }
 
@@ -107,6 +142,9 @@ pub enum Progress {
     },
     /// The turn ended first, so what came of it is not known.
     Unfinished,
+    /// The program ended while the turn ran, and there is no result. A call
+    /// that ran by then may have done a part of its work.
+    CutOff,
 }
 
 /// How much of a call a saved chat holds, when that is not all of it.
@@ -150,6 +188,10 @@ pub struct ToolCall {
     /// The remembered fact it corrects or forgets, for a call the person
     /// was asked about while the chat was open.
     pub fact: Option<Arc<InQuestion>>,
+    /// The agent that made it, for a call that is not the chat's own
+    /// model's. What it returned went to the agent, so nothing here says
+    /// what came of it.
+    pub agent: Option<Arc<str>>,
 }
 
 impl ToolCall {
@@ -167,10 +209,28 @@ impl ToolCall {
         self
     }
 
+    /// The call as it stands when the program ended while its turn ran.
+    #[must_use]
+    pub fn cut_off(mut self) -> Self {
+        if self.progress == Progress::Unfinished {
+            self.progress = Progress::CutOff;
+        }
+        self
+    }
+
     /// Whether the person is being asked about this call now.
     #[must_use]
     pub const fn is_asking(&self) -> bool {
-        matches!(self.consent, Consent::Asking { .. })
+        self.asking().is_some()
+    }
+
+    /// The question the person is being asked about this call now.
+    #[must_use]
+    pub const fn asking(&self) -> Option<&ApprovalId> {
+        match &self.consent {
+            Consent::Asking { approval, .. } => Some(approval),
+            _ => None,
+        }
     }
 
     /// The call as the engine records one that returned. `None` for a

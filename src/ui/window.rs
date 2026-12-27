@@ -1,59 +1,95 @@
 //! The chat window.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
-use acton_ai::input::{Recall, sent_list};
-use acton_ai::instructions::InstructionsView;
-use acton_ai::session::note::{self, Dollars, Sent};
+use acton_ai::config::conversation::NotChosen;
+use acton_ai::input::{Recall, chats_searched, sent_list};
+use acton_ai::instructions::{InstructionsView, LeftOutNews};
+use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
+use acton_ai::messages::Image;
+use acton_ai::prelude::Remedy;
+use acton_ai::session::note::{Dollars, Sent};
+use acton_ai::session::row::Question;
+use acton_ai::session::view::Leaving;
 use acton_ai::shell;
-use acton_ai::types::ProposalId;
+use acton_ai::types::{ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, EventEmitter, FocusHandle, KeyBinding, PathPromptOptions,
+    App, Context, Div, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable as _, KeyBinding, PathPromptOptions, Pixels, PlatformInput, ScrollHandle,
     SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
+use super::back::{self, GoesBack, Returns};
+use super::calling;
 use super::calls::{CallKey, Tooling};
+use super::check::{self, CheckPage};
+use super::copied::{self, Beside, Looked, Unsent};
+use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
+use super::found::{self, Finding, Found};
+use super::leaving::{Going, Stakes};
+use super::more::More;
+use super::named::{self, Taken};
 use super::picker::{self, Shown};
-use super::queued::{self, WaitsFor};
+use super::queued::{self, Waits, WaitsFor};
+use super::reason::{self, Reason, Written};
+use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
+use super::searching::{self, Searching};
+use super::skills::{Skills, Then};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
-use super::{chrome, format, guidance, help, own_command, settings, sidebar, transcript};
+use super::{
+    alone, chrome, format, guidance, help, mentions, moved, own_command, sent, settings, sidebar,
+    transcript,
+};
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
-use crate::caps::TokenCaps;
+use crate::calling::{Bridge as CallsBridge, Calls};
+use crate::caps::Caps;
+use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
-use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict};
-use crate::engine::Shutdown;
+use crate::chat::{
+    Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, NotTaken, Queue, Returned, Stands,
+    Step, ToolCall, Verdict, WasSent, Went, Which,
+};
+use crate::engine::{self, Shutdown};
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
 use crate::library::{
-    ChatId, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened, Reopened,
+    ChatId, Held, LibraryBridge, LibraryIntent, LibraryIntents, LibraryView, Listed, NotOpened,
+    Reopened,
 };
 use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
-use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
+use crate::mention;
+use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
+use crate::opening;
+use crate::records::News;
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
-    SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
+    Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
+    offer,
 };
+use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
-use crate::trust::Tools;
+use crate::trust::started::StartedIn;
+use crate::trust::{Folder, Tools};
 
 actions!(
     chat,
@@ -61,13 +97,17 @@ actions!(
         /// Stop the turn in flight.
         StopTurn,
         /// Open the page that says what a person can do, or close it.
-        ToggleHelp
+        ToggleHelp,
+        /// Go to the field that finds a saved chat.
+        FindChat,
+        /// Find a message that was sent earlier, or the one before it.
+        FindMessage
     ]
 );
 
-/// How much sooner a model's long name is cut short under the message box
-/// than the place its requests go to, which stands beside it.
-const NAME_GIVES_WAY: f32 = 100.0;
+/// How long a model may take to join again before the window says that it
+/// does. Most are there sooner, and a line that comes and goes is noise.
+const SAID_AFTER: Duration = Duration::from_secs(1);
 
 /// What the empty message box says.
 const ASK: &str = "Message the model";
@@ -83,6 +123,8 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT)),
         KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),
+        KeyBinding::new("f3", FindChat, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-r", FindMessage, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -95,6 +137,10 @@ enum Front {
     Settings,
     /// What a person can do.
     Help,
+    /// What the model was sent.
+    Sent,
+    /// An answer, and what a right one must have.
+    Check,
 }
 
 impl Front {
@@ -105,9 +151,10 @@ impl Front {
     }
 }
 
-/// The person picked a folder for the model's tools to work in.
+/// The person picked a folder for the model's tools to work in, or goes
+/// back to where there was none.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderChosen(pub std::path::PathBuf);
+pub struct FolderChosen(pub Folder);
 
 impl EventEmitter<FolderChosen> for ChatWindow {}
 
@@ -138,10 +185,16 @@ pub struct ChatPicked(pub Listed);
 
 impl EventEmitter<ChatPicked> for ChatWindow {}
 
-/// The person said that a saved chat may be sent where the model that
-/// answers runs. The chat has been read and is held open for this window.
+/// A saved chat may be gone on with: there was nothing to ask, or the
+/// person said yes. The chat has been read and is held open for this window.
 #[derive(Clone, Debug)]
-pub struct ChatAllowed(pub Reopened);
+pub struct ChatAllowed {
+    /// The chat.
+    pub reopened: Reopened,
+    /// The other folder it goes on in, where it was started. `None` when
+    /// the window stays in the folder it is in.
+    pub folder: Option<PathBuf>,
+}
 
 impl EventEmitter<ChatAllowed> for ChatWindow {}
 
@@ -150,6 +203,14 @@ impl EventEmitter<ChatAllowed> for ChatWindow {}
 pub struct NewChat;
 
 impl EventEmitter<NewChat> for ChatWindow {}
+
+/// What can go back to an earlier message in the chat a view is of.
+const fn goes_back(view: &ChatView) -> GoesBack {
+    GoesBack {
+        chat: view.saved,
+        files: view.goes_back,
+    }
+}
 
 /// The running engine a chat window is built on.
 #[derive(Debug)]
@@ -160,20 +221,33 @@ pub struct Behind {
     pub shutdown: Shutdown,
     /// What the engine can answer with.
     pub running: Running,
+    /// The model that was picked and that this engine has to take in once
+    /// more.
+    pub joins_again: Option<Wanted>,
     /// The tools the model has.
     pub tools: Tools,
     /// What the engine holds, as its settings actor publishes it.
     pub settings: SettingsFeed,
     /// Where the window says what the person does on the settings page.
     pub changes: SettingsIntents,
+    /// Every model the setup's providers have, and the way to have one
+    /// more of them answer.
+    pub catalog: catalog::Bridge,
     /// The `AGENTS.md` files, as the instructions actor publishes them.
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
     pub answers: FilesIntents,
+    /// The skills there are, and the way to answer about a project's.
+    pub skills: skills::Bridge,
+    /// How the chat stands and what the person is to be told, and where
+    /// the window says whether they are at it.
+    pub calls: CallsBridge,
     /// The project's memory, as this chat was given it.
     pub memory: MemoryView,
     /// The window's ends of the project's facts, where it has any.
     pub facts: Option<FactsBridge>,
+    /// The window's ends of the project's files, where the model has any.
+    pub mentions: Option<mention::Bridge>,
     /// What the person's setup has the model told with every message.
     pub own_instructions: Option<Arc<str>>,
 }
@@ -187,6 +261,45 @@ pub struct Chats {
     pub open: Option<ChatId>,
 }
 
+/// What a chat window brings along from the one before it.
+#[derive(Clone, Debug, Default)]
+pub struct Brought {
+    /// What was typed and not sent.
+    pub draft: String,
+    /// What the person dropped or pasted of the pictures the draft names,
+    /// with where it stands in the draft when it stands there as a path.
+    pub dropped: Vec<(Option<usize>, ReadPaste)>,
+    /// The pictures beside the draft.
+    pub pictures: Vec<Unsent>,
+    /// What the draft names behind an `@` as it was in another folder.
+    pub names: Vec<String>,
+    /// Where the window worked before the chat was opened in the folder it
+    /// was started in. `None` when the window has not moved for it.
+    pub from: Option<Folder>,
+    /// What the person sent in this chat until then, the oldest first, also
+    /// what is not part of the chat any more. Empty for another chat.
+    pub typed: Vec<Arc<str>>,
+    /// Where the chat may be sent without a question, if anything was said
+    /// in it.
+    pub at: Option<Place>,
+}
+
+impl Brought {
+    /// The same with a draft that was taken out of the folder it was
+    /// written in.
+    pub(super) fn takes(&mut self, taken: Taken) {
+        let Taken {
+            text,
+            dropped,
+            mut names,
+        } = taken;
+        self.draft = text;
+        self.dropped = dropped;
+        names.append(&mut self.names);
+        self.names = names;
+    }
+}
+
 /// A model that takes over when the answer that is arriving has finished.
 struct Waiting {
     /// The engine's name for it.
@@ -197,9 +310,19 @@ struct Waiting {
 
 /// A way through the message box and the earlier messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Way {
+pub(super) enum Way {
     Up,
     Down,
+}
+
+/// What a change of the card about going back means for the list of turns,
+/// which are counted from 0.
+#[derive(Default)]
+struct CardMoved {
+    /// The turns that are drawn taller or shorter for it.
+    resized: Vec<usize>,
+    /// The turn whose card has something new to say.
+    shown: Option<usize>,
 }
 
 /// The chat window.
@@ -215,17 +338,24 @@ pub struct ChatWindow {
     running: Running,
     /// What answers the next message, as the session last published it.
     answers: Answers,
-    /// Where the setup's caps in tokens stand, as the session last
+    /// Where the setup's caps stand, as the session last
     /// published it.
-    caps: TokenCaps,
+    caps: Arc<Caps>,
     /// What was spent so far, as the session last published it.
     spend: Option<Dollars>,
+    /// The providers whose answers cost money and that have no price, as
+    /// the session last published it.
+    unpriced: Arc<[String]>,
+    /// What may put the last turn right, where it failed.
+    remedies: Arc<[Remedy]>,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
     account_intents: Option<AccountIntents>,
     /// Whether the list of models is open.
     listing: bool,
+    /// The models the setup's providers have besides the ones in it.
+    more: More,
     /// What the engine holds, as the settings actor last published it.
     settings: SettingsView,
     /// Where the window says what the person does on the settings page.
@@ -237,15 +367,26 @@ pub struct ChatWindow {
     files_off: Option<FilesOff>,
     /// Where the window says what the person answers about them.
     file_answers: FilesIntents,
+    /// How the chat stands, and what the person was last to be told.
+    calls: Calls,
     /// The project's memory, as this chat was given it.
     memory: MemoryView,
     /// Where the person goes through what is remembered.
     facts: Option<Entity<FactsPanel>>,
+    /// The list of files for what is typed behind an `@`. `None` where the
+    /// model has no files.
+    picks: Option<mentions::Files>,
+    /// The skills, the list of their names while one is typed, and the
+    /// question about one of the project's.
+    skills: Skills,
     /// The person's own instructions, as the model has them.
     own_instructions: Option<Arc<str>>,
     /// The file the window asks about, and since when. A question that has
     /// only just appeared takes no answer yet.
     file_asked: Option<(FileShown, Instant)>,
+    /// What the person is writing to go with a no, by the question it
+    /// answers.
+    reasons: HashMap<ApprovalId, Reason>,
     /// The setting the person is changing, with what they have typed.
     editing: Option<Editing>,
     /// The setting whose choices are open, by its key, where a setting
@@ -261,6 +402,36 @@ pub struct ChatWindow {
     front: Front,
     /// What has the keyboard while the help is open.
     help_focus: FocusHandle,
+    /// What has the keyboard while the page of figures is open.
+    sent_focus: FocusHandle,
+    /// What a turn sent the model: the last one, or the one the person
+    /// looks at.
+    sent: Option<WasSent>,
+    /// The page that checks an answer.
+    check: Entity<CheckPage>,
+    /// What has the keyboard while that page is open and nothing is written
+    /// on it.
+    check_focus: FocusHandle,
+    /// Whether an answer in this chat can be checked.
+    checks: bool,
+    /// What there is to say about the records of the turns.
+    records: Option<News>,
+    /// What can go back to an earlier message in this chat.
+    goes_back: GoesBack,
+    /// The message the person thinks of going back to.
+    back: Option<Rc<Back>>,
+    /// The files the person marked to go back although somebody else
+    /// changed them.
+    marked: Vec<PathBuf>,
+    /// Whether the chat goes back now, or is being opened again after that.
+    going_back: bool,
+    /// What came of taking the chat back, until the person has read it or
+    /// sends something.
+    came: Option<Came>,
+    /// How often the chat was opened again, as the turns on screen have it.
+    reopened: usize,
+    /// Why the chat could not be opened again after it went back.
+    not_reopened: Option<Arc<str>>,
     /// What has the keyboard while the settings are open, so that the
     /// window's shortcuts go on working with the message box away.
     settings_focus: FocusHandle,
@@ -270,21 +441,50 @@ pub struct ChatWindow {
     queued: Option<Waiting>,
     /// Whether the session was told to keep what waits for that model.
     pausing: bool,
-    /// The model the chat is moving to, from the moment the session is
-    /// told to get ready until it is. Nothing is sent in between: what is
-    /// typed stays in the box and goes along.
+    /// The model that was picked last, while this engine does not have it,
+    /// and since when that is so.
+    again: Option<(Again, Instant)>,
+    /// What the chat is moving to, from the moment the session is told to
+    /// get ready until it is. Nothing is sent in between: what is typed
+    /// stays in the box and goes along.
     leaving: Option<Choice>,
     /// The messages that wait for their turn, as the session last
     /// published them.
     queue: Queue,
+    /// See [`ChatView::choosing`].
+    picking: bool,
+    /// See [`ChatView::not_made`].
+    not_made: Option<Arc<NotChosen>>,
+    /// Which of the picks that were not taken the window has told of.
+    not_taken: usize,
     /// The message the person wants back, until the session has taken it
     /// out of the queue or has sent it.
     awaited: Option<EntryId>,
     /// Where the person is among the messages they sent earlier.
     recall: Recall,
+    /// What the person sent in this chat before this window had it, and
+    /// how many of its turns are among that.
+    typed: (Vec<Arc<str>>, usize),
+    /// What was being written when a message that was found took its place,
+    /// each with how many messages had been sent by then.
+    aside: Vec<(usize, Arc<str>)>,
+    /// The search for an earlier message, while the person is in one.
+    searching: Option<Searching>,
+    /// The chats whose earlier versions the person wants to see.
+    unfolded: HashSet<ChatId>,
+    /// The field that finds a saved chat, and where the person is in what
+    /// it finds.
+    finding: Finding,
     /// Why a model that waited did not take over, until the person has
     /// read it or does something else about the model.
     missed: Option<String>,
+    /// Why the message that was put back in the box did not go, or what was
+    /// pasted can't.
+    not_sent: Option<String>,
+    /// The pictures beside the message box.
+    beside: Beside,
+    /// How many of the messages the chat gave back are in the box, or were.
+    given_back: usize,
     /// The tools the model has.
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
@@ -311,23 +511,43 @@ pub struct ChatWindow {
     /// The chat the person is giving a title, with what they have typed.
     renaming: Option<Renaming>,
     /// The saved chat the person picked, read and held open, while the
-    /// window asks whether it may be sent where the model that answers
-    /// runs.
+    /// window asks whether this one may be left for it, or whether it may
+    /// be sent where the model that answers runs.
     opening: Option<Opening>,
+    /// Where else the person wants to go, while the window asks whether
+    /// this chat may be left.
+    going: Option<Going>,
+    /// What leaving this chat now would cut short, as the engine says.
+    cut_short: Option<Leaving>,
+    /// Where the saved chat that is opened next may be sent without a
+    /// question.
+    opens_at: Option<Place>,
+    /// Where the window worked before it went to the folder this chat was
+    /// started in, until the person has read that it did.
+    from: Option<Folder>,
+    /// What came along in the message box that names files of the folder
+    /// before this one.
+    names: Vec<String>,
     /// Whether a saved chat is being read to go on with.
     fetching: bool,
     /// The model the person picked a moment ago, until the engine says
     /// that it answers. Either may get the next message until then.
     handed: Option<Offer>,
     turns: Rc<[Turn]>,
+    /// The questions that belong to none of them.
+    alone: Arc<[ToolCall]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     _feed: Task<()>,
     _settings: Task<()>,
     _files: Task<()>,
+    _skills: Task<()>,
+    _calls: Task<()>,
     _signed: Option<Task<()>>,
     _saved: Task<()>,
     _composer_events: Subscription,
+    _composer_moves: Subscription,
+    _finding: Option<Task<()>>,
     _activation: Subscription,
 }
 
@@ -337,20 +557,25 @@ struct Opening {
     listed: Listed,
     /// The chat, read and held open for this window. Letting go of this
     /// lets go of the chat.
-    reopened: Reopened,
+    reopened: Held,
     /// Where its latest question was answered, if its own record says.
     last: Option<Sent>,
     /// Where all of it would be sent and by which model, as the question
-    /// says.
-    leaves: Leaves,
+    /// says. `None` when it would reach nobody new.
+    leaves: Option<Leaves>,
+    /// Where it was started, seen from here.
+    started: StartedIn,
+    /// Whether the person was told that this folder can't be used. It may
+    /// be back since.
+    was_lost: bool,
 }
 
 /// A setting that is being given a new value.
 struct Editing {
     /// The setting, by the key the page shows it under.
     key: Arc<str>,
-    input: Entity<InputState>,
-    _events: Subscription,
+    fields: settings::Fields,
+    _events: Vec<Subscription>,
 }
 
 /// The field for the word of a change the engine holds. It starts empty
@@ -373,7 +598,7 @@ impl ChatWindow {
         behind: Behind,
         account: Option<&AccountBridge>,
         chats: Chats,
-        unsent: String,
+        brought: Brought,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -381,15 +606,42 @@ impl ChatWindow {
             bridge: Bridge { intents, mut feed },
             shutdown,
             running,
+            joins_again,
             tools,
             settings: mut held,
             changes,
+            catalog,
             files: mut steering,
             answers: file_answers,
+            skills:
+                skills::Bridge {
+                    answers: skill_answers,
+                    feed: mut skills,
+                },
+            calls:
+                CallsBridge {
+                    here,
+                    feed: mut calls,
+                },
             memory,
             facts,
+            mentions,
             own_instructions,
         } = behind;
+        here.is(calling::presence(window));
+        let calls_now = calls.latest();
+        // The mark, the title and the notifications follow the caller.
+        let listening = cx.spawn_in(window, async move |this, cx| {
+            while calls.changed().await {
+                let view = calls.latest();
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.called(view, window, cx);
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
         let settings_focus = cx.focus_handle();
         let facts = facts
             .map(|facts| cx.new(|cx| FactsPanel::new(facts, settings_focus.clone(), window, cx)));
@@ -409,6 +661,19 @@ impl ChatWindow {
                 }
             }
         });
+        let skills_now = Skills::new(skills.latest(), skill_answers);
+        let following = cx.spawn_in(window, async move |this, cx| {
+            while skills.changed().await {
+                let view = skills.latest();
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.show_skills(view, window, cx);
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut more = More::new(catalog, window, cx);
         let settings_now = held.latest();
         // The settings follow the engine's own keeper, through the actor
         // that listens to it.
@@ -459,8 +724,10 @@ impl ChatWindow {
         // Another window of the app may have saved or deleted a chat
         // since, and nothing tells this one. Coming back to the window is
         // when the person looks at the list again.
-        let activation = cx.observe_window_activation(window, |this, window, _| {
+        let activation = cx.observe_window_activation(window, move |this, window, cx| {
+            here.is(calling::presence(window));
             if window.is_window_active() {
+                calling::take_back(cx);
                 this.library.send(LibraryIntent::Refresh);
                 // A file may have been written in an editor meanwhile.
                 this.file_answers.send(FilesIntent::Look);
@@ -488,6 +755,18 @@ impl ChatWindow {
         });
         let view = feed.latest();
         let first: Rc<[Turn]> = turns::turns(&view).into();
+        let (goes_back, going_back) = (goes_back(&view), view.is_putting_back());
+        let Brought {
+            draft,
+            dropped,
+            pictures,
+            names,
+            from,
+            typed,
+            at,
+        } = brought;
+        // Without a list from before, the turns say all there is.
+        let before = if typed.is_empty() { 0 } else { first.len() };
 
         let scroller = cx.new(|cx| MessageScrollerState::new(first.len(), cx));
         cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
@@ -508,18 +787,55 @@ impl ChatWindow {
                     // and an earlier message that is changed is a new one.
                     InputEvent::Change => {
                         this.recall.forget();
+                        this.beside.goes_on();
+                        // A name that is typed here is meant for here.
+                        let text = this.composer.read(cx).value();
+                        if !named::names_any(&text, &this.names) {
+                            this.names.clear();
+                        }
                         cx.notify();
                     }
+                    // The person went on writing.
+                    InputEvent::Focus => this.leave_the_search(cx),
                     _ => {}
                 }
             },
         );
         composer.update(cx, |composer, cx| composer.focus(window, cx));
-        // The chat came from another engine, and its messages with it.
-        if view.queue.is_paused() {
+        // Which mention the cursor is in changes with the text and with the
+        // cursor alone.
+        let composer_moves = cx.observe(&composer, |this, _, cx| this.follow_the_cursor(cx));
+        let (picks, finding) = mentions
+            .map(|mentions| {
+                let mention::Bridge { intents, mut feed } = mentions;
+                let finding = cx.spawn_in(window, async move |this, cx| {
+                    while feed.changed().await {
+                        let Some(found) = feed.latest() else {
+                            continue;
+                        };
+                        let shown = this.update_in(cx, |this, window, cx| {
+                            this.show_files(found, window, cx);
+                        });
+                        if shown.is_err() {
+                            break;
+                        }
+                    }
+                });
+                (mentions::Files::new(intents), finding)
+            })
+            .unzip();
+        let again = joins_again.map(|wanted| (Again::new(wanted, at), Instant::now()));
+        if let Some((again, _)) = &again {
+            // What the person sends is for the model they picked, and that
+            // is not there yet.
+            intents.send(Intent::Pause);
+            more.add(again.wanted().clone());
+        } else if view.queue.is_paused() {
+            // The chat came from another engine, and its messages with it.
             intents.send(Intent::GoOn);
         }
 
+        let check = cx.new(|_| CheckPage::new(intents.clone()));
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
         // last one.
@@ -552,32 +868,64 @@ impl ChatWindow {
             answers: view.answers,
             caps: view.caps,
             spend: view.spend,
+            unpriced: view.unpriced,
+            remedies: view.remedies,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
+            more,
             settings: settings_now,
             changes,
             files: files_now,
             files_off,
             file_answers,
+            calls: calls_now,
             memory,
             facts,
+            picks,
+            skills: skills_now,
             own_instructions,
             file_asked: None,
+            reasons: HashMap::new(),
             editing: None,
             choosing: None,
             wording: None,
             reveal: Reveal::default(),
             front: Front::Chat,
             help_focus: cx.focus_handle(),
+            sent_focus: cx.focus_handle(),
+            check,
+            check_focus: cx.focus_handle(),
+            checks: view.check.is_some(),
+            sent: view.sent,
+            records: view.records,
+            goes_back,
+            back: view.back.map(Rc::new),
+            marked: Vec::new(),
+            going_back,
+            came: view.came,
+            reopened: view.opening,
+            not_reopened: None,
             settings_focus,
             queued: None,
-            pausing: false,
+            pausing: again.is_some(),
+            again,
             leaving: None,
             queue: view.queue,
+            picking: view.choosing,
+            not_made: view.not_made,
+            not_taken: view.not_taken.map_or(0, |last| last.nth),
             awaited: None,
             recall: Recall::default(),
+            typed: (typed, before),
+            aside: Vec::new(),
+            searching: None,
             missed: None,
+            not_sent: None,
+            beside: Beside::default(),
+            given_back: 0,
+            unfolded: HashSet::new(),
+            finding: Self::finding(window, cx),
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
@@ -591,21 +939,49 @@ impl ChatWindow {
             chat_note: None,
             renaming: None,
             opening: None,
+            going: None,
+            cut_short: view.leaving,
+            opens_at: None,
+            from,
+            names,
             fetching: false,
             handed: None,
             turns: first,
+            alone: Arc::clone(&view.alone),
             scroller,
             composer,
             _feed: feed,
             _settings: holding,
             _files: reading,
+            _skills: following,
+            _calls: listening,
             _signed: signing,
             _saved: listing,
             _composer_events: composer_events,
+            _composer_moves: composer_moves,
+            _finding: finding,
             _activation: activation,
         };
         this.ask_about_the_next_file(cx);
-        this.write(&unsent, window, cx);
+        this.say_that_it_joins(cx);
+        this.write(&draft, window, cx);
+        for (at, paste) in dropped {
+            this.ask_about(at, paste, window, cx);
+        }
+        this.put_pictures(pictures, false, window, cx);
+        cx.on_release(|this, cx| {
+            this.take_pictures(cx);
+        })
+        .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            // A button or a field on a page went away as it was used, and
+            // the keyboard with it. The page has it back, so that Escape
+            // still leaves it.
+            if this.front != Front::Chat {
+                this.focus_front(window, cx);
+            }
+        })
+        .detach();
         this
     }
 
@@ -652,6 +1028,18 @@ impl ChatWindow {
         self.back_to_the_chat(window, cx);
     }
 
+    /// The person decides about a project's `AGENTS.md` later.
+    pub(super) fn put_off(&mut self, shown: FileShown, cx: &mut Context<Self>) {
+        self.file_answers.send(FilesIntent::Later { shown });
+        cx.notify();
+    }
+
+    /// The person has read which `AGENTS.md` files cannot be used.
+    pub(super) fn has_read_about_files(&mut self, news: LeftOutNews, cx: &mut Context<Self>) {
+        self.file_answers.send(FilesIntent::Told { news });
+        cx.notify();
+    }
+
     /// The question about a project's `AGENTS.md`, while one waits for an
     /// answer.
     fn file_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -660,6 +1048,45 @@ impl ChatWindow {
             .as_ref()
             .is_some_and(|(_, since)| since.elapsed() >= OPENS_AFTER);
         guidance::card(&self.files, open, chrome::home().as_deref(), palette, cx)
+    }
+
+    /// Draws once more when the model that joins again has taken long
+    /// enough to say so.
+    fn say_that_it_joins(&self, cx: &Context<Self>) {
+        if self.kept_for().is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAID_AFTER).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The model that was picked last, while what the person sends is kept
+    /// back for it.
+    fn kept_for(&self) -> Option<&Again> {
+        self.again
+            .as_ref()
+            .map(|(again, _)| again)
+            .filter(|again| again.holds())
+    }
+
+    /// Where the chat may be sent without a question: where it was let
+    /// through for, or else where the model runs that answers.
+    pub(super) fn stands_at(&self) -> Option<Place> {
+        if let Some(again) = self.kept_for() {
+            return again.at().cloned();
+        }
+        self.handed.as_ref().map_or_else(
+            || self.menu().answering().map(|line| line.offer.place.clone()),
+            |handed| Some(handed.place.clone()),
+        )
+    }
+
+    /// The same of the saved chat that is opened next.
+    pub(super) fn opens_at(&self) -> Option<Place> {
+        self.opens_at.clone()
     }
 
     /// Hands over the engine's stop, for whoever replaces this chat with
@@ -671,10 +1098,9 @@ impl ChatWindow {
 
     /// Goes on with a saved chat. The shell takes it from here: it reads
     /// the chat, which holds it open for this window, and hands it back
-    /// to [`read`](Self::read). Not while an answer is arriving, which
-    /// would be cut off.
+    /// to [`read`](Self::read). What runs here goes on until then.
     pub(super) fn open_saved(&mut self, chat: &Listed, cx: &mut Context<Self>) {
-        if self.is_working() || self.fetching || self.shutdown.is_none() {
+        if self.is_moving() || self.fetching || self.shutdown.is_none() {
             return;
         }
         self.confirming = None;
@@ -682,6 +1108,7 @@ impl ChatWindow {
         self.chat_note = None;
         // A chat that was being asked about is let go.
         self.opening = None;
+        self.going = None;
         self.fetching = true;
         cx.notify();
         cx.emit(ChatPicked(chat.clone()));
@@ -695,27 +1122,39 @@ impl ChatWindow {
     /// With a model on this machine nothing leaves. With any other the
     /// person is asked, as the picker asks, unless the chat's own record
     /// says that its latest question was answered from the same place.
-    /// Nothing is sent and no engine is started on the chat until they
-    /// say yes.
+    /// They are asked too when something still runs here, which leaving
+    /// would stop, and when the chat can't go on in the folder it was
+    /// started in. Nothing is sent and no engine is started on the chat
+    /// until they say yes.
     pub(super) fn read(
         &mut self,
         listed: Listed,
         reopened: Reopened,
+        started: StartedIn,
         cx: &mut Context<Self>,
-    ) -> Option<Reopened> {
+    ) -> Option<ChatAllowed> {
         self.fetching = false;
         cx.notify();
-        let last = note::latest(&reopened.said, &reopened.notes);
-        let Some(leaves) = self.opens_away(last.as_ref()) else {
-            return Some(reopened);
-        };
+        let last = reopened.last_sent();
+        let leaves = self.opens_away(last.as_ref());
+        let lost = matches!(started, StartedIn::Lost(_));
+        if leaves.is_none() && !self.stakes().asks() && !lost {
+            self.opens_at = self.answers_next().map(|offer| offer.place);
+            return Some(ChatAllowed {
+                reopened,
+                folder: started.elsewhere().map(Path::to_path_buf),
+            });
+        }
         // One question at a time.
         self.asking = None;
+        self.going = None;
         self.opening = Some(Opening {
             listed,
-            reopened,
+            reopened: Held::new(reopened, self.library.clone()),
             last,
             leaves,
+            started,
+            was_lost: lost,
         });
         None
     }
@@ -726,40 +1165,203 @@ impl ChatWindow {
     /// anything new.
     fn opens_away(&self, last: Option<&Sent>) -> Option<Leaves> {
         let menu = self.menu();
-        models::opens_away_between(
-            menu.answering().map(|line| &line.offer),
-            self.handed.as_ref(),
-            last,
-        )
+        let answering = menu.answering().map(|line| &line.offer);
+        let next = self.answers_next();
+        // A model that is not there yet may not come. Either gets the chat.
+        models::opens_away_between(answering, next.as_ref(), last)
     }
 
-    /// The person's answer to whether a saved chat may be gone on with
-    /// although the model that answers would be sent all of it somewhere
-    /// new. A no lets go of the chat.
-    fn settle_opening(&mut self, send: bool, cx: &mut Context<Self>) {
+    /// The model that answers the next message, as far as the window
+    /// knows: the one that was picked, although the engine has not said so
+    /// yet or does not have it yet, or else the one that answers.
+    fn answers_next(&self) -> Option<Offer> {
+        if let Some(handed) = &self.handed {
+            return Some(handed.clone());
+        }
+        let menu = self.menu();
+        let Some(again) = self.kept_for() else {
+            return menu.answering().map(|line| line.offer.clone());
+        };
+        // It runs where its provider does.
+        let wanted = again.wanted();
+        menu.line(&wanted.provider).map(|line| Offer {
+            name: wanted.model.to_string(),
+            ..line.offer.clone()
+        })
+    }
+
+    /// The person's answer to whether a saved chat may be gone on with,
+    /// although something here stops or the model that answers would be
+    /// sent all of it somewhere new. A no lets go of the chat.
+    fn settle_opening(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(asked) = self.opening.take() else {
             return;
         };
         cx.notify();
-        if !send || self.is_working() || self.shutdown.is_none() {
+        if !send || self.is_moving() || self.shutdown.is_none() {
+            self.joined(window, cx);
             return;
         }
-        // What answers may have changed while the question stood. A yes
-        // counts for the place that was named and for no other.
-        match models::asks_again(&asked.leaves.place, self.opens_away(asked.last.as_ref())) {
-            Some(leaves) => self.opening = Some(Opening { leaves, ..asked }),
-            None => cx.emit(ChatAllowed(asked.reopened)),
+        // The folder may have gone while the question stood, or be back.
+        // The disk may be a slow one, so the window looks beside its own
+        // work, and the chat is on its way here until then.
+        self.fetching = true;
+        let agreed = self.stakes().asks();
+        let before = asked.started.clone();
+        let looking = cx.background_spawn(async move { before.again() });
+        cx.spawn_in(window, async move |this, cx| {
+            let started = looking.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_in(asked, started, agreed, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Goes on with the chat the person said yes to, now that its folder
+    /// was looked at. Asks again when something is not as the question
+    /// said. `agreed` says whether the question named something that stops.
+    fn open_in(
+        &mut self,
+        asked: Opening,
+        started: StartedIn,
+        agreed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetching = false;
+        cx.notify();
+        if self.is_moving() || self.shutdown.is_none() {
+            self.joined(window, cx);
+            return;
+        }
+        // The question shows what stops as it is now.
+        if !agreed && self.stakes().asks() {
+            self.opening = Some(asked);
+            return;
+        }
+        if started != asked.started {
+            self.opening = Some(Opening {
+                was_lost: asked.was_lost || matches!(started, StartedIn::Lost(_)),
+                started,
+                ..asked
+            });
+            return;
+        }
+        // What answers may have changed too. A yes counts for the place
+        // that was named and for no other.
+        let now = self.opens_away(asked.last.as_ref());
+        let new = match &asked.leaves {
+            Some(leaves) => models::asks_again(leaves, now),
+            None => now,
+        };
+        match new {
+            Some(leaves) => {
+                self.opening = Some(Opening {
+                    leaves: Some(leaves),
+                    ..asked
+                });
+            }
+            None => {
+                self.opens_at = asked
+                    .leaves
+                    .map(|leaves| leaves.place)
+                    .or_else(|| self.answers_next().map(|offer| offer.place));
+                if let Some(reopened) = asked.reopened.go_on() {
+                    cx.emit(ChatAllowed {
+                        reopened,
+                        folder: started.elsewhere().map(Path::to_path_buf),
+                    });
+                }
+            }
         }
     }
 
     /// Starts a chat with nothing in it, unless this is one.
-    pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
-        if self.is_working() || self.turns.is_empty() || self.shutdown.is_none() {
+    pub(super) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.turns.is_empty() {
+            self.go(Going::New, window, cx);
+        }
+    }
+
+    /// Leaves this chat for another, after a question when that would stop
+    /// something.
+    fn go(&mut self, to: Going, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_moving() || self.fetching || self.shutdown.is_none() {
             return;
         }
         // A saved chat that was being asked about is let go.
         self.opening = None;
-        cx.emit(NewChat);
+        if self.stakes().asks() {
+            // One question at a time.
+            self.asking = None;
+            self.going = Some(to);
+            cx.notify();
+        } else {
+            self.gone(to, false, window, cx);
+        }
+    }
+
+    /// Tells whoever listens where the person goes. A folder is looked at
+    /// first. The disk may be a slow one, so that is done beside the
+    /// window's own work. `agreed` says whether the person said yes to what
+    /// stops here.
+    fn gone(&mut self, to: Going, agreed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.going = None;
+        let folder = match to {
+            Going::New => return cx.emit(NewChat),
+            Going::Folder(Err(none)) => return cx.emit(FolderChosen(Err(none))),
+            Going::Folder(Ok(folder)) => folder,
+        };
+        self.fetching = true;
+        cx.notify();
+        let looking = cx.background_spawn(async move { engine::folder_here(Some(&folder)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = looking.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.fetching = false;
+                cx.notify();
+                if this.is_moving() || this.shutdown.is_none() {
+                    this.joined(window, cx);
+                } else if !agreed && this.stakes().asks() {
+                    // Something was started meanwhile.
+                    this.asking = None;
+                    this.going = Some(Going::Folder(folder));
+                } else {
+                    cx.emit(FolderChosen(folder));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The person's answer to whether this chat may be left. The question
+    /// named what runs as it stood, so a yes counts for all of it.
+    fn settle_going(&mut self, leave: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = self.going.take() else {
+            return;
+        };
+        cx.notify();
+        if leave && !self.is_moving() && self.shutdown.is_some() {
+            self.gone(to, true, window, cx);
+        } else {
+            self.joined(window, cx);
+        }
+    }
+
+    /// What is at stake when this chat is left now.
+    fn stakes(&self) -> Stakes<'_> {
+        Stakes {
+            leaving: self.cut_short.as_ref(),
+            saved: self.goes_back.chat,
+            next: self.queued.as_ref().map(|waited| waited.name.as_str()),
+        }
+    }
+
+    /// Whether the chat goes back or to another engine just now. It can't
+    /// be left until that is done.
+    const fn is_moving(&self) -> bool {
+        self.going_back || self.leaving.is_some()
     }
 
     /// Asks before a chat is deleted.
@@ -774,6 +1376,8 @@ impl ChatWindow {
             self.opening = None;
         }
         self.renaming = None;
+        self.library
+            .send(LibraryIntent::ThinkOfDeleting(chat.clone()));
         self.confirming = Some(chat.clone());
         cx.notify();
     }
@@ -782,6 +1386,8 @@ impl ChatWindow {
     /// has it open.
     pub(super) fn delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
         self.confirming = None;
+        // An earlier note would stand in front of what the library says.
+        self.chat_note = None;
         self.library.send(LibraryIntent::Delete(chat.clone()));
         cx.notify();
     }
@@ -851,8 +1457,14 @@ impl ChatWindow {
 
     /// Says why the chat the person picked was not opened. The list is
     /// read again: it showed a chat that could not be had.
-    pub(super) fn not_opened(&mut self, why: &NotOpened, cx: &mut Context<Self>) {
+    pub(super) fn not_opened(
+        &mut self,
+        why: &NotOpened,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.fetching = false;
+        self.joined(window, cx);
         self.chat_note = Some(format::not_opened(why).into());
         self.library.send(LibraryIntent::Refresh);
         cx.notify();
@@ -866,23 +1478,30 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// The person has read what is left of the chats they deleted.
+    pub(super) fn read_remains(&self) {
+        self.library.send(LibraryIntent::RemainsRead);
+    }
+
     /// Asks the person for a folder and tells whoever listens which one
     /// they picked. Nothing changes if they pick none.
-    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Use this folder".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(folders))) = picked.await else {
                 return;
             };
             let Some(folder) = folders.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |_, cx| cx.emit(FolderChosen(folder)));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.go(Going::Folder(Ok(folder)), window, cx);
+            });
         })
         .detach();
     }
@@ -891,21 +1510,238 @@ impl ChatWindow {
     /// right now.
     fn menu(&self) -> Menu {
         models::menu(
-            &self.running,
+            &self
+                .running
+                .with_the_sign_in(self.settings.keeps_the_sign_in()),
             self.signed.as_ref(),
             &self.answers.provider,
             self.is_working(),
         )
-        .counting(
-            &self.caps,
-            self.spend.is_some_and(|spend| spend.cap.is_some()) && !self.running.allows_unpriced,
-        )
+        .held_to(&self.caps)
+        .reasoning(|provider| self.settings.effort_of(provider))
     }
 
     /// Opens the list of models, or closes it again.
-    pub(super) fn toggle_models(&mut self, cx: &mut Context<Self>) {
-        self.listing = !self.listing;
+    pub(super) fn toggle_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing {
+            self.stop_finding(window, cx);
+            self.listing = false;
+        } else {
+            self.list_models();
+        }
         cx.notify();
+    }
+
+    /// Gives the keyboard back to the message box where it is in the field
+    /// that finds a model, which is about to go: what is typed next would
+    /// reach nothing.
+    fn stop_finding(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.more.has_keyboard(window, cx) {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
+    }
+
+    /// Opens the list of models and has the providers' services asked
+    /// which others they have.
+    fn list_models(&mut self) {
+        self.listing = true;
+        self.more.look();
+    }
+
+    /// The catalog published what there is now. A model that joined is one
+    /// the engine has, and the one the person picked gets the chat.
+    pub(super) fn catalogued(
+        &mut self,
+        catalog: Catalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(running) = &catalog.running {
+            self.running.offers = running.offers.to_vec();
+            self.running.providers = (*running.providers).clone();
+        }
+        self.more.follow(catalog);
+        self.joined(window, cx);
+        cx.notify();
+    }
+
+    /// Goes to the model the engine took in, if there is one the chat is
+    /// to go to, or says why there is none.
+    fn joined(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A model that joins again comes by itself, so it does not take
+        // the place of a question or of a chat that is on its way here. It
+        // is looked at again after that.
+        let busy = self.fetching
+            || self.leaving.is_some()
+            || self.opening.is_some()
+            || self.going.is_some()
+            || self.asking.is_some();
+        if busy && self.kept_for().is_some() {
+            return;
+        }
+        match self.more.came() {
+            Some(Ok(name)) => {
+                self.stop_finding(window, cx);
+                let kept_out = self
+                    .menu()
+                    .after_waiting(&name)
+                    .err()
+                    .map(|why| format::missed(&name, &why));
+                match kept_out {
+                    Some(why) => self.did_not_join(why.into(), cx),
+                    None => self.pick(&name, cx),
+                }
+            }
+            Some(Err(why)) => self.did_not_join(why, cx),
+            None => {}
+        }
+    }
+
+    /// The engine did not take in the model that was picked last. The
+    /// setup's own answers, unless the chat would go somewhere new with
+    /// that: then the person is asked. The pick stays on record, so the
+    /// next engine is asked for the model again.
+    fn did_not_join(&mut self, why: Arc<str>, cx: &mut Context<Self>) {
+        // Of a pick by hand the list says why.
+        if self.kept_for().is_none() {
+            return;
+        }
+        let Some((again, since)) = self.again.take() else {
+            return;
+        };
+        let menu = self.menu();
+        let instead = menu.answering().map(|line| &line.offer.place);
+        let again = again.refused(why, instead, self.turns.is_empty());
+        if !again.holds() {
+            // What waits was for the other model, so the person says
+            // whether it goes to this one.
+            self.pausing = false;
+            self.intents.send(Intent::Hold);
+        }
+        self.again = Some((again, since));
+        cx.notify();
+    }
+
+    /// Asks the engine once more for the model that did not join.
+    fn try_joining_again(&mut self, cx: &mut Context<Self>) {
+        if let Some((again, _)) = &self.again {
+            self.join_in_place(again.wanted().clone(), cx);
+        }
+    }
+
+    /// Asks the engine for `wanted` in the place of the model that joins
+    /// again, or did not, and keeps what the person sends until it is
+    /// there.
+    fn join_in_place(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
+        let Some((again, _)) = self.again.take() else {
+            return;
+        };
+        self.again = Some((again.asks_for(wanted.clone()), Instant::now()));
+        self.pausing = true;
+        self.intents.send(Intent::Pause);
+        self.more.add(wanted);
+        self.say_that_it_joins(cx);
+        cx.notify();
+    }
+
+    /// The person has the model that answers go on, in place of the one
+    /// they had picked. That is a pick like any other.
+    fn stay_with_what_answers(&mut self, cx: &mut Context<Self>) {
+        if self.kept_for().is_some() {
+            let provider = Arc::clone(&self.answers.provider);
+            self.pick(&provider, cx);
+            return;
+        }
+        // It answers already, and only the record of the pick changes.
+        self.again = None;
+        if let Some(line) = self.menu().answering() {
+            cx.emit(Answering(line.offer.choice()));
+        }
+        cx.notify();
+    }
+
+    /// The person said that the chat may go to the model that answers. The
+    /// one they had picked stays on record: the next engine may have it.
+    fn fall_back(&mut self, cx: &mut Context<Self>) {
+        self.again = None;
+        self.more.picked_another();
+        self.go_on();
+        cx.notify();
+    }
+
+    /// The person does not want the chat sent where the model runs that
+    /// joined again. What answers goes on, if the chat may go there.
+    fn stay_away(&mut self, cx: &mut Context<Self>) {
+        self.did_not_join("You kept this chat from it.".into(), cx);
+        if self.kept_for().is_none() {
+            self.again = None;
+            self.intents.send(Intent::GoOn);
+        }
+    }
+
+    /// Whether `offer` is the model that joins again.
+    fn is_kept_for(&self, offer: &Offer) -> bool {
+        self.kept_for().is_some_and(|again| {
+            matches!(
+                offer.choice(),
+                Choice::Provider { further: Some(further), .. }
+                    if Wanted::from(&further) == *again.wanted()
+            )
+        })
+    }
+
+    /// The person went on, so what was said about a model was read.
+    fn has_read_about_models(&mut self) {
+        self.missed = None;
+        if self.kept_for().is_none() {
+            self.again = None;
+        }
+    }
+
+    /// Lists the other models of a provider in full, or puts them away.
+    pub(super) fn more_of(
+        &mut self,
+        provider: &Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_finding(window, cx);
+        self.more.toggle(provider, window, cx);
+        cx.notify();
+    }
+
+    /// The person picked a model the engine does not have yet. The chat
+    /// goes to it like to any other once the engine has taken it in.
+    pub(super) fn add(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
+        self.has_read_about_models();
+        if self.kept_for().is_some() {
+            self.join_in_place(wanted, cx);
+            return;
+        }
+        self.more.add(wanted);
+        cx.notify();
+    }
+
+    /// The person pressed Enter on a model's name.
+    pub(super) fn name_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(typed) = self.more.entered(cx) {
+            self.take_typed(typed, window, cx);
+        }
+    }
+
+    /// Goes to the model the person named: one the engine has like any
+    /// other in the list, and one it does not have once it has taken it in.
+    pub(super) fn take_typed(&mut self, typed: Typed, window: &mut Window, cx: &mut Context<Self>) {
+        match typed {
+            Typed::Nothing => {}
+            Typed::Runs(name) => {
+                self.stop_finding(window, cx);
+                self.more.put_away();
+                self.pick(&name, cx);
+            }
+            Typed::Listed(wanted) | Typed::Other(wanted) => self.add(wanted, cx),
+        }
     }
 
     /// Goes back to the chat if something else is in front. Picking a chat
@@ -927,6 +1763,23 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Help), window, cx);
     }
 
+    /// Opens the page that says what the model was sent, or goes back to
+    /// the chat.
+    pub(super) fn toggle_sent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Sent), window, cx);
+    }
+
+    /// Opens the page that checks an answer, with that of the last turn, or
+    /// goes back to the chat.
+    pub(super) fn toggle_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Check), window, cx);
+    }
+
+    /// Has the page show what another turn sent, or the last one.
+    pub(super) fn look_at(&self, turn: Option<TurnId>) {
+        self.intents.send(Intent::Look { turn });
+    }
+
     /// Puts `front` in the window. The chat goes on behind a page: an
     /// answer that is arriving keeps arriving.
     fn turn_to(&mut self, front: Front, window: &mut Window, cx: &mut Context<Self>) {
@@ -936,12 +1789,16 @@ impl ChatWindow {
         if self.front == Front::Settings {
             self.let_go_of_the_settings(cx);
         }
+        if self.front == Front::Sent {
+            // The page opens with the last turn the next time.
+            self.look_at(None);
+        }
         self.front = front;
+        self.leave_the_search(cx);
         match front {
-            Front::Chat => self
-                .composer
-                .update(cx, |composer, cx| composer.focus(window, cx)),
+            Front::Chat | Front::Help | Front::Sent => {}
             Front::Settings => {
+                self.skills.look();
                 self.reveal.rewind();
                 // A change that waits for a word is what the page is open
                 // for.
@@ -953,11 +1810,24 @@ impl ChatWindow {
                 {
                     self.reveal.show(&asked.key);
                 }
-                window.focus(&self.settings_focus, cx);
             }
-            Front::Help => window.focus(&self.help_focus, cx),
+            Front::Check => self.intents.send(Intent::Check { which: Which::Last }),
         }
+        self.focus_front(window, cx);
         cx.notify();
+    }
+
+    /// Gives the keyboard to what is in front.
+    fn focus_front(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.front {
+            Front::Chat => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+            Front::Settings => window.focus(&self.settings_focus, cx),
+            Front::Help => window.focus(&self.help_focus, cx),
+            Front::Sent => window.focus(&self.sent_focus, cx),
+            Front::Check => window.focus(&self.check_focus, cx),
+        }
     }
 
     /// Lets go of what was begun on the settings page. A value that was
@@ -978,8 +1848,47 @@ impl ChatWindow {
     /// with the list of models and the effort levels open.
     pub(super) fn show_the_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.back_to_the_chat(window, cx);
-        self.listing = true;
+        self.list_models();
         cx.notify();
+    }
+
+    /// What the window can do now about the last turn, where it failed.
+    fn fixes(&self) -> Vec<Fix> {
+        let signs_in = self.account_intents.is_some()
+            && self
+                .signed
+                .as_ref()
+                .is_some_and(|signed| signed.phase.takes_a_sign_in());
+        remedy::fixes(&self.remedies, signs_in, |key| {
+            let entry = self
+                .settings
+                .entries
+                .iter()
+                .find(|entry| *entry.key == *key);
+            entry.is_some_and(|entry| {
+                offer(entry, &self.answers, &self.tools) == SettingOffer::Change
+            })
+        })
+    }
+
+    /// Takes a step the person pressed the button of. None of them sends
+    /// the message again: that is the person's to do.
+    pub(super) fn take(&mut self, fix: &Fix, window: &mut Window, cx: &mut Context<Self>) {
+        match fix {
+            // The settings open at the cap with its field open, and the
+            // person decides what it becomes.
+            Fix::ChangeTheCap(key) => {
+                self.turn_to(Front::Settings, window, cx);
+                self.edit_setting(key, window, cx);
+            }
+            Fix::SignIn => {
+                if let Some(account) = &self.account_intents {
+                    account.send(AccountIntent::SignIn { another: false });
+                }
+            }
+            Fix::PickModel => self.show_the_pick(window, cx),
+            Fix::NewChat => self.new_chat(window, cx),
+        }
     }
 
     /// Opens a field for a new value of the setting under `key`, holding
@@ -1003,29 +1912,90 @@ impl ChatWindow {
             return;
         }
         self.choosing = None;
-        let has = entry.value.as_deref().unwrap_or_default().to_owned();
-        let takes = settings::takes_line(&entry.takes);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(SharedString::from(has))
-                .placeholder(SharedString::from(takes))
-        });
-        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.change_setting(Keep::ThisRun, cx);
+        let has = entry.value.as_deref().unwrap_or_default();
+        let (first, second) = match entry.takes {
+            SettingTakes::Price => {
+                let (input, output) = Price::amounts(has);
+                (input.to_owned(), Some(output.to_owned()))
             }
-        });
+            _ => (has.to_owned(), None),
+        };
+        let takes = SharedString::from(settings::takes_line(&entry.takes));
+        let mut events = Vec::new();
+        let mut field = |has: String| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(SharedString::from(has))
+                    .placeholder(takes.clone())
+            });
+            events.push(cx.subscribe_in(
+                &input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.enter_setting(input, window, cx);
+                    }
+                },
+            ));
+            input
+        };
+        let fields = settings::Fields {
+            first: field(first),
+            second: second.map(field),
+        };
         // The value it has is selected, so typing takes its place.
-        input.update(cx, |input, cx| {
+        fields.first.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
         self.editing = Some(Editing {
             key: Arc::clone(key),
-            input,
+            fields,
             _events: events,
         });
         self.reveal.show(key);
+        cx.notify();
+    }
+
+    /// Enter in a field of the setting that is open: on to the second
+    /// amount while that is still to be typed, and else the change.
+    fn enter_setting(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to_type = self
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.fields.still_to_type(input, cx));
+        match to_type {
+            Some(second) => second.update(cx, |input, cx| input.focus(window, cx)),
+            None => self.change_setting(self.keeps_on_enter(), cx),
+        }
+    }
+
+    /// How Enter keeps what is typed for the setting that is open: for now,
+    /// which writes nothing, and in the file only where there is no other
+    /// way.
+    fn keeps_on_enter(&self) -> Keep {
+        let open = self.editing.as_ref().and_then(|editing| {
+            let mut entries = self.settings.entries.iter();
+            entries.find(|entry| entry.key == editing.key)
+        });
+        if open.is_some_and(|entry| !entry.at_once) {
+            Keep::Saved
+        } else {
+            Keep::ThisRun
+        }
+    }
+
+    /// Asks the engine for the way back from the value of the setting under
+    /// `key`.
+    pub(super) fn take_setting_back(&mut self, key: &Arc<str>, cx: &mut Context<Self>) {
+        self.changes.send(SettingsIntent::Back {
+            key: Arc::clone(key),
+        });
         cx.notify();
     }
 
@@ -1036,10 +2006,10 @@ impl ChatWindow {
         let Some(editing) = &self.editing else {
             return;
         };
-        let written = editing.input.read(cx).value();
+        let written = editing.fields.written(cx);
         self.changes.send(SettingsIntent::Change {
             key: Arc::clone(&editing.key),
-            written: Arc::from(written.as_ref()),
+            written: Arc::from(written),
             keep,
         });
         cx.notify();
@@ -1107,7 +2077,8 @@ impl ChatWindow {
             if self.wording.take().is_some() && self.front == Front::Settings {
                 match &self.editing {
                     Some(editing) => editing
-                        .input
+                        .fields
+                        .first
                         .update(cx, |input, cx| input.focus(window, cx)),
                     None => window.focus(&self.settings_focus, cx),
                 }
@@ -1170,19 +2141,23 @@ impl ChatWindow {
         // A question about a saved chat named the model that answers. It
         // is asked again for whatever answers when the chat is picked.
         self.opening = None;
+        self.going = None;
         cx.notify();
-        self.missed = None;
+        self.has_read_about_models();
+        if self.kept_for().is_none() {
+            self.more.picked_another();
+        }
         let menu = self.menu();
         let Some(line) = menu.line(provider) else {
             return;
         };
-        let leaves = menu.answering().map_or_else(
-            // What answers now is not in the list any more, so where the
-            // chat has been is not known. Anywhere but here is new.
-            || !line.offer.place.is_here(),
-            |from| models::leaves_for(&from.offer, &line.offer).is_some(),
-        );
-        if leaves && !self.turns.is_empty() {
+        // Where what answers now is not in the list any more, it is not
+        // known where the chat has been. Anywhere but here is new then.
+        let at = match self.kept_for() {
+            Some(again) => again.at().cloned(),
+            None => menu.answering().map(|from| from.offer.place.clone()),
+        };
+        if models::is_new_place(at.as_ref(), &line.offer.place) && !self.turns.is_empty() {
             self.asking = Some(line.offer.clone());
             cx.notify();
         } else {
@@ -1192,12 +2167,18 @@ impl ChatWindow {
 
     /// The person's answer to whether the chat may be sent where the model
     /// they picked runs.
-    fn settle(&mut self, send: bool, cx: &mut Context<Self>) {
+    fn settle(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(offer) = self.asking.take() else {
             return;
         };
         cx.notify();
         if !send {
+            if self.is_kept_for(&offer) {
+                self.stay_away(cx);
+            } else {
+                // The model that joins again may be there by now.
+                self.joined(window, cx);
+            }
             return;
         }
         // What picking it does may have changed while the question stood.
@@ -1215,6 +2196,18 @@ impl ChatWindow {
                 account.send(AccountIntent::Told);
             }
         };
+        if self.kept_for().is_some() {
+            // One that cannot answer now does not take the place of the
+            // model that joins again.
+            if matches!(line.standing, Standing::Blocked(_)) {
+                return;
+            }
+            self.again = None;
+            self.more.picked_another();
+            if line.standing == Standing::Answering {
+                cx.emit(Answering(line.offer.choice()));
+            }
+        }
         // A newer pick takes the place of one that was waiting.
         self.queued = None;
         match line.standing {
@@ -1235,6 +2228,7 @@ impl ChatWindow {
                 self.intents.send(Intent::AnswerWith {
                     provider: line.offer.provider.clone(),
                 });
+                self.more.used(&line.offer.provider);
                 cx.emit(Answering(line.offer.choice()));
                 self.go_on();
             }
@@ -1282,34 +2276,310 @@ impl ChatWindow {
         }
     }
 
+    /// The chat did not take what the person picked last, so what answered
+    /// goes on answering. The window says why, unless that stands with the
+    /// messages that were meant for the model.
+    fn hear_what_was_not_taken(&mut self, last: Option<&NotTaken>) {
+        if let Some(last) = last.filter(|last| last.nth != self.not_taken) {
+            self.not_taken = last.nth;
+            let of_a_model = format::refuses_a_model(&last.why);
+            let handed = of_a_model.then(|| self.handed.take()).flatten();
+            let name = handed.as_ref().map(|handed| handed.name.as_str());
+            self.missed = Some(format::not_taken(name, &last.why));
+        }
+        if self.not_made.is_some() {
+            self.missed = None;
+        }
+    }
+
     /// Why a model that waited did not take over, with the way to put the
     /// line away.
     fn missed_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
-        let missed = self.missed.clone()?;
+        let ok = Button::new("missed-ok")
+            .accessibility_label("Put this note away")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.missed = None;
+                cx.notify();
+            }));
+        Some(note(self.missed.clone()?, ok, palette))
+    }
+
+    /// Why a message is back in the box, with the way to put the line away.
+    fn not_sent_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let ok = Button::new("not-sent-ok")
+            .accessibility_label("Put the note about your message away")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.not_sent = None;
+                cx.notify();
+            }));
+        Some(note(self.not_sent.clone()?, ok, palette))
+    }
+
+    /// A saved chat as the list has it. It can be opened once it is there,
+    /// and while it is.
+    fn as_listed(&self, id: &ChatId) -> Option<Listed> {
+        let mut chats = self.saved.chats.iter();
+        chats.find(|chat| chat.id == *id).cloned()
+    }
+
+    /// Whether nothing is on the way already that opens another chat.
+    fn can_open_another(&self) -> bool {
+        !self.is_moving() && !self.fetching
+    }
+
+    /// The chat the card about going back leads to, after an undoing.
+    fn before_it_went_back(&self) -> Option<Listed> {
+        match &self.back.as_ref()?.stands {
+            Stands::Done { earlier, .. } => self.as_listed(earlier.as_ref()?),
+            _ => None,
+        }
+    }
+
+    /// What came of taking the chat back to an earlier message, with the
+    /// way to what the chat held until then.
+    fn came_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let came = self.came.as_ref()?;
+        let (went, earlier) = match &came.went {
+            Went::Back(earlier) => (true, earlier.as_ref()),
+            Went::Stayed(_) | Went::Unknown(_) => (false, None),
+        };
+        let open = earlier.and_then(|id| self.as_listed(id)).map(|earlier| {
+            Button::new("came-open")
+                .label(back::OPEN_EARLIER)
+                .outline()
+                .disabled(!self.can_open_another())
+                .on_click(cx.listener(move |this, _, _, cx| this.open_saved(&earlier, cx)))
+        });
+        let read = Button::new("came-ok")
+            .label("OK")
+            .accessibility_label("Put the note about going back away")
+            .ghost()
+            .on_click(cx.listener(|this, _, window, cx| this.stay(window, cx)));
+        let color = if went { palette.mute } else { palette.warn };
+        Some(line_above(
+            back::came(came),
+            color,
+            open.into_iter().chain([read]),
+        ))
+    }
+
+    /// That the window went to the folder this chat was started in, with the
+    /// way back.
+    fn moved_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let from = self.from.as_ref()?;
+        let home = chrome::home();
+        let home = home.as_deref();
+        let says = moved::said(from, &self.tools, home)?;
+        let to = Going::Folder(from.clone());
+        let back = Button::new("moved-back")
+            .label(moved::back(from, self.tools_folder(), home))
+            .outline()
+            .disabled(self.is_moving() || self.fetching)
+            .on_click(cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)));
+        let read = Button::new("moved-ok")
+            .label("OK")
+            .accessibility_label("Put the note about the folder away")
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.from = None;
+                cx.notify();
+            }));
+        Some(line_above(says, palette.warn, [back, read]))
+    }
+
+    /// The folder the tools work in, if there are any.
+    fn tools_folder(&self) -> Option<&Path> {
+        match &self.tools {
+            Tools::On { folder, .. } => Some(folder),
+            Tools::Off(_) => None,
+        }
+    }
+
+    /// Why the chat is not open after it went back, with the way to try
+    /// that again.
+    fn not_reopened_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let why = self.not_reopened.as_ref()?;
+        let again = Button::new("reopen")
+            .label("Open it again")
+            .outline()
+            .disabled(self.is_working())
+            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::OpenAgain)));
+        Some(line_above(back::not_opened(why), palette.warn, [again]))
+    }
+
+    /// What there is to say of the model that was picked last, while this
+    /// engine does not have it, with the ways out.
+    fn again_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let (again, since) = self.again.as_ref()?;
+        // One question at a time.
+        if self.asking.is_some() || self.opening.is_some() || self.going.is_some() {
+            return None;
+        }
+        let model = &again.wanted().model;
+        let menu = self.menu();
+        let answering = menu.answering().map(|line| &line.offer);
+        let instead = answering.map_or(&*self.answers.model, |offer| offer.name.as_str());
+        let once_more = || {
+            Button::new("again-try")
+                .label("Try again")
+                .accessibility_label(format!("Try again to get {model} ready"))
+                .on_click(cx.listener(|this, _, _, cx| this.try_joining_again(cx)))
+        };
+        let stay = || {
+            Button::new("again-stay")
+                .label(format!("Stay with {instead}"))
+                .tooltip("New chats start with it too.")
+                .on_click(cx.listener(|this, _, _, cx| this.stay_with_what_answers(cx)))
+        };
+        let (said, color, ways) = match again.stands() {
+            Joins::Joining if since.elapsed() < SAID_AFTER => return None,
+            Joins::Joining => (
+                format::joins_again(model),
+                palette.mute,
+                h_flex().child(stay().ghost().xsmall()),
+            ),
+            Joins::FellBack(why) => (
+                format::fell_back(model, why, instead),
+                palette.warn,
+                h_flex()
+                    .child(once_more().outline().xsmall())
+                    .child(stay().ghost().xsmall()),
+            ),
+            Joins::Asks(why) => {
+                let elsewhere = Place::Away(models::UNLISTED.to_owned());
+                let place = answering.map_or(&elsewhere, |offer| &offer.place);
+                let said = format::fall_back_question(model, why, instead, place, self.turns.len());
+                let send = Button::new("again-send")
+                    .label("Send the chat there")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.fall_back(cx)));
+                return Some(Self::question(
+                    [said],
+                    send,
+                    once_more().outline().small(),
+                    palette,
+                ));
+            }
+        };
+        // The engine's reasons run to several lines, so the ways out stand
+        // under them.
         Some(
-            h_flex()
+            v_flex()
                 .flex_none()
                 .mx(space::S7)
                 .mb(space::S3)
-                .gap(space::S4)
-                .justify_between()
+                .gap(space::S2)
                 .typeset(Type::SMALL)
-                .text_color(palette.warn)
-                .child(div().min_w_0().child(missed))
-                .child(
-                    div().flex_none().child(
-                        Button::new("missed-ok")
-                            .label("OK")
-                            .accessibility_label("Put this note away")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.missed = None;
-                                cx.notify();
-                            })),
-                    ),
-                ),
+                .text_color(color)
+                .child(said)
+                .child(ways.gap(space::S3)),
         )
+    }
+
+    /// Shows the earlier versions of a chat in the list, or puts them away.
+    pub(super) fn unfold_versions(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(chat) {
+            self.unfolded.insert(chat.clone());
+        }
+        cx.notify();
+    }
+
+    /// The field that finds a saved chat, with nothing typed in it.
+    fn finding(window: &mut Window, cx: &mut Context<Self>) -> Finding {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(found::FIND));
+        let events =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.finding.rewind();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.open_found(window, cx),
+                    _ => {}
+                },
+            );
+        Finding {
+            input,
+            marked: None,
+            scrolled: ScrollHandle::new(),
+            _events: events,
+        }
+    }
+
+    /// What is typed to find a chat, and the chats it finds. `None` when
+    /// nothing is typed.
+    fn found(&self, cx: &App) -> Option<(SharedString, Found<'_>)> {
+        let words = self.finding.words(cx)?;
+        let found = Found::among(&self.saved.chats, self.open_chat.as_ref(), &words);
+        Some((words, found))
+    }
+
+    /// Whether the field that finds a chat is there: it is when there is a
+    /// chat beside the open one, and as long as something is typed.
+    fn can_find(&self, cx: &App) -> bool {
+        let open = self.open_chat.as_ref();
+        self.saved.chats.iter().any(|chat| open != Some(&chat.id))
+            || self.finding.words(cx).is_some()
+    }
+
+    /// Goes to the field that finds a saved chat. What was typed there is
+    /// selected, so typing takes its place.
+    fn find_chat(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_find(cx) {
+            self.finding.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+    }
+
+    /// Clears the field that finds a chat, or goes back to the message box
+    /// when nothing is typed in it.
+    fn leave_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.finding.input.read(cx).value().is_empty() {
+            self.finding
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.finding.rewind();
+            cx.notify();
+        } else if self.front == Front::Chat {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        } else {
+            self.back_to_the_chat(window, cx);
+        }
+    }
+
+    /// Goes to the next chat of those that were found.
+    pub(super) fn step_found(&mut self, way: Way, cx: &mut Context<Self>) {
+        let Some((_, found)) = self.found(cx) else {
+            return;
+        };
+        let place = found.step(self.finding.marked.as_ref(), way);
+        let marked = found.chats.get(place).map(|chat| chat.id.clone());
+        self.finding.marked = marked;
+        self.finding.scrolled.scroll_to_item(place);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Opens the chat the keys are at. The field keeps the keyboard, so
+    /// pressing the key once more sends no message that is still written.
+    fn open_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let marked = self.found(cx).and_then(|(_, found)| {
+            let place = found.place(self.finding.marked.as_ref());
+            found.chats.get(place).map(|chat| (*chat).clone())
+        });
+        let Some(chat) = marked else {
+            return;
+        };
+        self.back_to_the_chat(window, cx);
+        self.finding
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.open_saved(&chat, cx);
     }
 
     /// The person picked how much the model reasons.
@@ -1318,47 +2588,110 @@ impl ChatWindow {
         cx.emit(Reasoning(effort));
     }
 
-    /// The question whether the chat may be sent somewhere new, with its
-    /// two answers. Only its own buttons answer it, as with a question
-    /// about a tool call.
+    /// The question whether the chat may be left or sent somewhere new,
+    /// with its two answers. Only its own buttons answer it, as with a
+    /// question about a tool call.
     fn leave_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         if let Some(asked) = &self.opening {
-            // A saved chat that was picked: the same question, before the
-            // chat is opened.
+            // A saved chat that was picked, before it is opened: what stops
+            // here, where its tools would work, where it would be sent, or
+            // all of it.
+            let stakes = self.stakes();
+            let leaves = asked.leaves.as_ref();
+            let (here, home) = (self.tools_folder(), chrome::home());
+            let home = home.as_deref();
+            let lost = match &asked.started {
+                StartedIn::Lost(lost) => Some(lost),
+                StartedIn::Here | StartedIn::Elsewhere(_) => None,
+            };
+            let stops = stakes.asks() || (leaves.is_none() && !asked.was_lost);
+            let is_back = (asked.was_lost && lost.is_none()).then(|| moved::BACK.to_owned());
+            let folder = lost.map(|lost| moved::lost(lost, here, home));
+            let moves = asked
+                .started
+                .elsewhere()
+                .map(|to| moved::would_move(to, here, home));
             let last = asked.last.as_ref().and_then(models::place_of);
-            let said = format::open_question(
-                asked.leaves.model.as_deref(),
-                &asked.leaves.place,
-                &format::chat_name(&asked.listed),
-                last.as_ref(),
-            );
+            let sent = leaves.map(|leaves| {
+                format::open_question(
+                    leaves.model.as_deref(),
+                    &leaves.place,
+                    &format::chat_name(&asked.listed),
+                    last.as_ref(),
+                )
+            });
+            let said = stops
+                .then(|| stakes.said())
+                .into_iter()
+                .flatten()
+                .chain(folder.into_iter().flatten())
+                .chain(is_back)
+                .chain(moves)
+                .chain(sent);
+            let yes = match (stops, leaves) {
+                _ if lost.is_some() => moved::open_here(here, stops, leaves.is_some(), home),
+                (true, Some(_)) => "Leave and send the chat there".to_owned(),
+                (true, None) => "Leave and open the chat".to_owned(),
+                (false, Some(_)) => "Send the chat there".to_owned(),
+                (false, None) => "Open the chat".to_owned(),
+            };
             let send = Button::new("open-send")
-                .label("Send the chat there")
+                .label(yes)
                 .small()
-                .on_click(cx.listener(|this, _, _, cx| this.settle_opening(true, cx)));
+                .on_click(cx.listener(|this, _, window, cx| this.settle_opening(true, window, cx)));
             let stay = Button::new("open-stay")
-                .label("Leave it closed")
+                .label(if stops {
+                    "Stay here"
+                } else {
+                    "Leave it closed"
+                })
                 .outline()
                 .small()
-                .on_click(cx.listener(|this, _, _, cx| this.settle_opening(false, cx)));
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.settle_opening(false, window, cx)),
+                );
             return Some(Self::question(said, send, stay, palette));
+        }
+        if let Some(to) = &self.going {
+            let leave = Button::new("going-leave")
+                .label(to.yes())
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.settle_going(true, window, cx)));
+            let stay = Button::new("going-stay")
+                .label("Stay here")
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.settle_going(false, window, cx)));
+            return Some(Self::question(self.stakes().said(), leave, stay, palette));
         }
         let offer = self.asking.as_ref()?;
         let said = format::leave_question(&offer.name, &offer.place, self.turns.len());
         let send = Button::new("leave-send")
             .label("Send the chat there")
             .small()
-            .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.settle(true, window, cx)));
+        // With a model still on its way, a no is no word on which answers.
+        let stays = if self.kept_for().is_some() && !self.is_kept_for(offer) {
+            "Don't send it".to_owned()
+        } else {
+            format!("Stay with {}", self.answers.model)
+        };
         let stay = Button::new("leave-stay")
-            .label(format!("Stay with {}", self.answers.model))
+            .label(stays)
             .outline()
             .small()
-            .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx)));
-        Some(Self::question(said, send, stay, palette))
+            .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
+        Some(Self::question([said], send, stay, palette))
     }
 
-    /// A question about sending a chat somewhere, with its yes and its no.
-    fn question(said: String, send: Button, stay: Button, palette: Palette) -> Div {
+    /// A question about leaving a chat or sending it somewhere, with its
+    /// yes and its no.
+    fn question(
+        said: impl IntoIterator<Item = String>,
+        send: Button,
+        stay: Button,
+        palette: Palette,
+    ) -> Div {
         h_flex()
             .flex_none()
             .flex_wrap()
@@ -1372,7 +2705,13 @@ impl ChatWindow {
             .bg(palette.surf)
             .border_1()
             .border_color(palette.warn)
-            .child(div().min_w_0().typeset(Type::UI).child(said))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap(space::S1)
+                    .typeset(Type::UI)
+                    .children(said.into_iter().map(|line| div().child(line))),
+            )
             .child(h_flex().flex_none().gap(space::S3).child(send).child(stay))
     }
 
@@ -1383,7 +2722,9 @@ impl ChatWindow {
         }
         let menu = self.menu();
         let home = chrome::home();
+        let kept = self.settings.keeps_the_sign_in();
         let shown = Shown {
+            ends_the_cap: menu.ends_the_sign_ins_cap(&self.caps, kept),
             menu: &menu,
             effort: self.answers.effort,
             queued: self
@@ -1399,6 +2740,8 @@ impl ChatWindow {
             home: home.as_deref(),
             ledger: self.running.ledger.as_deref(),
             spend: self.spend,
+            more: &self.more,
+            answers: &self.answers.provider,
         };
         Some(picker::panel(&shown, palette, cx))
     }
@@ -1422,18 +2765,59 @@ impl ChatWindow {
     }
 
     fn is_working(&self) -> bool {
-        self.turns.last().is_some_and(Turn::is_live)
+        self.turns.last().is_some_and(Turn::is_live) || self.going_back
+    }
+
+    /// Marks how the chat stands, and tells the person what there is to
+    /// tell.
+    fn called(&mut self, calls: Calls, window: &mut Window, cx: &mut Context<Self>) {
+        if calls.standing != self.calls.standing {
+            window.set_window_title(&calling::title(calls.standing, &self.folder));
+        }
+        // Someone who came back in this very moment sees it for themself.
+        if let Some(call) = calls.last.filter(|_| calls.last != self.calls.last)
+            && !window.is_window_active()
+        {
+            calling::call(call.about, &self.folder, cx);
+        }
+        self.calls = calls;
+        cx.notify();
     }
 
     /// Draws what the session published.
     fn show(&mut self, view: &ChatView, window: &mut Window, cx: &mut Context<Self>) {
         let was_working = self.is_working();
         let turns: Rc<[Turn]> = turns::turns(view).into();
-        let change = turns::Change::between(&self.turns, &turns);
+        let change = if self.reopened == view.opening {
+            turns::Change::between(&self.turns, &turns)
+        } else {
+            // What came after the message is not in the chat any more, and
+            // the person can still bring it back to the box.
+            self.typed = (self.sent_here(), turns.len());
+            self.aside.clear();
+            self.reopened = view.opening;
+            turns::Change::Replaced { count: turns.len() }
+        };
         self.turns = turns;
+        self.alone = Arc::clone(&view.alone);
+        self.cut_short.clone_from(&view.leaving);
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
+        self.unpriced = Arc::clone(&view.unpriced);
+        self.remedies = Arc::clone(&view.remedies);
+        self.sent.clone_from(&view.sent);
+        self.checks = view.check.is_some();
+        let turns = Rc::clone(&self.turns);
+        self.check.update(cx, |page, cx| {
+            let number = |turn: &TurnId| turns::number_of(&turns, &turn.to_string());
+            page.take(view.check.as_ref(), number, window, cx);
+        });
+        self.records.clone_from(&view.records);
+        if let (Some(searching), Some(typed)) = (&mut self.searching, &view.typed_elsewhere) {
+            searching.hears(typed);
+        }
+        let card = self.follow_back(view, window, cx);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
         if let Some(changes) = view.changes {
@@ -1448,7 +2832,12 @@ impl ChatWindow {
             self.handed = None;
         }
         self.queue = view.queue.clone();
+        self.picking = view.choosing;
+        self.not_made.clone_from(&view.not_made);
+        self.hear_what_was_not_taken(view.not_taken.as_ref());
         self.receive(window, cx);
+        self.get_back(&view.returned, window, cx);
+        self.drop_reasons(window, cx);
         if self.is_working() != was_working {
             let says = if was_working { ASK } else { ASK_NEXT };
             self.composer.update(cx, |composer, cx| {
@@ -1466,16 +2855,21 @@ impl ChatWindow {
                 if added > 0 {
                     let _ = scroller.append(added, cx);
                 }
-                if let Some(index) = resized {
+                for index in resized.into_iter().chain(card.resized) {
                     let _ = scroller.remeasure_items(index..index + 1, cx);
+                }
+                // What the card has to say may be out of sight: below the
+                // window as it opens, above it once it is shorter.
+                if let Some(index) = card.shown {
+                    let _ = scroller.scroll_to_item(index, cx);
                 }
             }
         });
         cx.notify();
     }
 
-    /// Moves the chat to the engine of the model the person picked, once
-    /// the session is ready for it.
+    /// Moves the chat to the engine it goes on behind, once the session is
+    /// ready for that.
     fn move_on(&mut self, cx: &mut Context<Self>) {
         if self.leaving.is_none() {
             return;
@@ -1499,17 +2893,37 @@ impl ChatWindow {
         }
         let text = self.composer.read(cx).value();
         let sent = text.trim();
-        if sent.is_empty() {
+        if sent.is_empty() && self.beside.is_empty() {
             self.send_next(window, cx);
             return;
         }
-        if shell::command_in(sent) == Some("") {
+        let command = shell::command_in(sent);
+        if command == Some("") {
             return;
         }
+        // The person reads a project's skill before the model does.
+        if command.is_none() && self.skills.asks_first(sent) {
+            self.not_sent = None;
+            self.open_the_card_in_time(cx);
+            return;
+        }
+        if command.is_none() && self.beside.has_to_wait() {
+            cx.notify();
+            return;
+        }
+        let pictures = match command {
+            Some(_) => Vec::new(),
+            None => self.take_pictures(cx),
+        };
         self.recall.forget();
-        self.missed = None;
-        self.intents.send(Intent::Submit {
-            text: text.to_string(),
+        self.not_sent = None;
+        self.has_read_about_models();
+        self.from = None;
+        let text = text.to_string();
+        self.intents.send(if pictures.is_empty() {
+            Intent::Submit { text }
+        } else {
+            Intent::SubmitWith { text, pictures }
         });
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
@@ -1520,7 +2934,7 @@ impl ChatWindow {
         if self.is_working() || self.leaving.is_some() || !self.queue.is_held() {
             return;
         }
-        self.missed = None;
+        self.has_read_about_models();
         self.intents.send(Intent::SendNext);
         // The button goes away with the press.
         self.composer
@@ -1558,32 +2972,452 @@ impl ChatWindow {
             .queue
             .taken()
             .filter(|message| &message.id == awaited)
-            .map(|message| Arc::clone(&message.text));
-        if let Some(text) = taken {
+            .cloned();
+        if let Some(message) = taken {
             self.awaited = None;
             self.recall.forget();
             let typed = self.composer.read(cx).value();
-            self.write(&queued::joined(&text, &typed), window, cx);
+            self.write(&queued::joined(&message.text, &typed), window, cx);
+            self.put_beside(Question::from(message).attached(), window, cx);
         } else if self
             .queue
             .waiting()
             .iter()
             .all(|message| &message.id != awaited)
+            || self.queue.is_on_the_way(awaited)
         {
-            // It has been sent.
+            // It has been sent, or is on its way into the answer.
             self.awaited = None;
         }
     }
 
+    /// Puts the messages the chat did not take back in the box, in front of
+    /// what the person typed since, and says why.
+    fn get_back(&mut self, returned: &[Returned], window: &mut Window, cx: &mut Context<Self>) {
+        let news = returned.get(self.given_back..).unwrap_or_default();
+        let Some(last) = news.last() else {
+            return;
+        };
+        self.given_back = returned.len();
+        self.not_sent = Some(format::not_sent(&last.why));
+        self.recall.forget();
+        let typed = self.composer.read(cx).value().to_string();
+        let text = news.iter().rev().fold(typed, |behind, returned| {
+            queued::joined(&returned.text, &behind)
+        });
+        self.write(&text, window, cx);
+        let pictures = news.iter().flat_map(|returned| returned.pictures.clone());
+        self.put_beside(pictures.collect(), window, cx);
+    }
+
+    /// Puts the pictures of messages that came back before the others.
+    fn put_beside(&mut self, pictures: Vec<Image>, window: &Window, cx: &mut Context<Self>) {
+        let pictures = pictures.into_iter().map(Unsent::Ready).collect();
+        self.put_pictures(pictures, true, window, cx);
+    }
+
+    /// Puts pictures beside the message box and has them looked at, which
+    /// takes a while for a large one.
+    fn put_pictures(
+        &mut self,
+        pictures: Vec<Unsent>,
+        first: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (id, picture) in self.beside.put(pictures, first) {
+            let looking = cx.background_spawn(async move { picture.look() });
+            cx.spawn_in(window, async move |this, cx| {
+                let looked = looking.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.has_looked(id, looked, window, cx);
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// The picture `id` beside the message box was looked at. A message
+    /// that waited for it goes.
+    fn has_looked(
+        &mut self,
+        id: usize,
+        looked: Result<Looked, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let looked = match looked {
+            Ok(looked) => Some(looked),
+            Err(why) => {
+                self.not_sent = Some(why);
+                None
+            }
+        };
+        if let Some(small) = looked.as_ref().and_then(|looked| looked.small.as_ref()) {
+            small.claim_asset(cx);
+        }
+        let (goes, gone) = self.beside.looked(id, looked);
+        if let Some(gone) = gone {
+            gone.release_asset(cx);
+        }
+        if goes {
+            self.submit(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes the pictures from beside the message box, to be sent.
+    fn take_pictures(&mut self, cx: &mut App) -> Vec<Image> {
+        let (pictures, drawn) = self.beside.take();
+        for drawn in drawn {
+            drawn.release_asset(cx);
+        }
+        pictures
+    }
+
+    /// The person takes a picture away again.
+    pub(super) fn remove_picture(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(drawn) = self.beside.remove(id) {
+            drawn.release_asset(cx);
+        }
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The pictures beside the message box, for the window after this one.
+    pub(super) fn pictures_beside(&self) -> Vec<Unsent> {
+        self.beside.unsent().collect()
+    }
+
+    /// The pictures of everything that was not sent: of the messages that
+    /// wait, and the ones beside the message box.
+    pub(super) fn unsent_pictures(&self) -> Vec<Unsent> {
+        let waiting = queued::pictures(self.queue.waiting()).map(Unsent::Ready);
+        waiting.chain(self.beside.unsent()).collect()
+    }
+
     /// Puts `text` in the message box, with the cursor behind it.
-    fn write(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn write(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = SharedString::from(text.to_owned());
         self.composer.update(cx, |composer, cx| {
             composer.set_value(text, window, cx);
             let end = composer.value().len();
             composer.set_selections(vec![(end..end, false)], cx);
         });
+        let composer = self.composer.read(cx);
+        if let Some(files) = &mut self.picks {
+            files.put_there(&composer.value(), composer.cursor());
+        }
+        self.skills.put_there(&composer.value());
         cx.notify();
+    }
+
+    /// The text or the cursor of the message box may have changed: a list
+    /// of files or of skills opens, follows what is typed, or closes.
+    fn follow_the_cursor(&mut self, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx);
+        let (text, cursor) = (composer.value(), composer.cursor());
+        let skills = self.skills.follow(&text);
+        let files = self.picks.as_mut();
+        if files.is_some_and(|files| files.follow(&text, cursor)) || skills {
+            cx.notify();
+        }
+    }
+
+    /// Shows the files that were found, and does what a key asked for that
+    /// was faster than they were.
+    fn show_files(&mut self, found: FilesFound, window: &mut Window, cx: &mut Context<Self>) {
+        match self.picks.as_mut().and_then(|files| files.found(found)) {
+            Some((Pick::Put(put), _)) => self.put_file(put, window, cx),
+            Some((Pick::Nothing, true)) => self.submit(window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Enter or Tab was pressed in the message box, before the box has seen
+    /// it. While skills or files are listed it picks one. Behind one that
+    /// is written out already, and where none fits, it does what it always
+    /// does: Enter `sends` the message.
+    fn pick_by_key(&mut self, sends: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pick_skill(None, sends, window, cx) || self.pick_file(None, sends, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Puts the name of the skill at `place` of the list in the message, or
+    /// of the chosen one. `sends` is whether the key for it sends the
+    /// message where there is none. Whether one is picked.
+    pub(super) fn pick_skill(
+        &mut self,
+        place: Option<usize>,
+        sends: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(call) = self.skills.pick(place, sends) else {
+            return false;
+        };
+        self.write(&call, window, cx);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        true
+    }
+
+    /// The skills changed: a look found something else than before, or an
+    /// answer of the person's was kept, or not. The message that waited for
+    /// it goes.
+    fn show_skills(&mut self, view: SkillsView, window: &mut Window, cx: &mut Context<Self>) {
+        match self.skills.show(view) {
+            Some(Then::Send(name)) => {
+                let typed = self.composer.read(cx).value();
+                if self.skills.starts(&typed, &name) {
+                    self.submit(window, cx);
+                }
+            }
+            Some(Then::Keep(name)) => self.not_sent = Some(format::skill_is_left_out(&name)),
+            None => {}
+        }
+        self.open_the_card_in_time(cx);
+    }
+
+    /// Draws now, and once more when the card about a skill can be
+    /// answered.
+    fn open_the_card_in_time(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.skills.asks() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(OPENS_AFTER).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+
+    /// The person answered about the project's skill they are shown.
+    pub(super) fn answer_about_skill(&mut self, answer: FileAnswer, cx: &mut Context<Self>) {
+        self.skills.answer(answer);
+        cx.notify();
+    }
+
+    /// The person decides about the skill later. The message stays.
+    pub(super) fn put_off_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skills.put_off();
+        // The button goes away with the press.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The person wants to look at a project's skill that is not in use:
+    /// the chat asks about it, so the window goes back there.
+    pub(super) fn ask_again_about_skill(
+        &mut self,
+        shown: &FileShown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.skills.ask_again(shown);
+        self.back_to_the_chat(window, cx);
+        self.open_the_card_in_time(cx);
+    }
+
+    /// The person wants a project's skill left out from now on.
+    pub(super) fn leave_out_skill(&mut self, shown: FileShown, cx: &mut Context<Self>) {
+        self.skills.leave_out(shown);
+        cx.notify();
+    }
+
+    /// Puts the file at `place` of the list in the message, or the chosen
+    /// one. `sends` is whether the key for it sends the message where there
+    /// is none. Whether a file is picked, now or as soon as it is found.
+    pub(super) fn pick_file(
+        &mut self,
+        place: Option<usize>,
+        sends: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pick = self.picks.as_mut().map(|files| files.pick(place, sends));
+        match pick {
+            Some(Pick::Put(put)) => {
+                self.put_file(put, window, cx);
+                true
+            }
+            Some(Pick::Waits) => true,
+            _ => false,
+        }
+    }
+
+    fn put_file(&self, put: Put, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selections(vec![(put.range, false)], cx);
+            composer.replace(put.text, window, cx);
+            composer.set_selections(vec![(put.cursor..put.cursor, false)], cx);
+            composer.focus(window, cx);
+        });
+    }
+
+    /// Something is about to be pasted into the message box, before the box
+    /// has seen it. Text is put there by the box. Files that were copied are
+    /// what they would be if they were dropped.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        match Pasted::of(item) {
+            Pasted::Text => {
+                if let Some(files) = &mut self.picks {
+                    files.pasting();
+                }
+                let [(selected, _)] = &self.composer.read(cx).selections()[..] else {
+                    return;
+                };
+                let at = selected.start;
+                cx.defer_in(window, move |this, window, cx| {
+                    this.look_at_paste(at, window, cx);
+                });
+            }
+            Pasted::Files(files) => {
+                cx.stop_propagation();
+                self.drop_files(&files, window, cx);
+            }
+            Pasted::Pictures(pictures) => {
+                cx.stop_propagation();
+                self.not_sent = None;
+                let pictures = pictures.into_iter().map(|it| Unsent::Raw(Arc::new(it)));
+                self.put_pictures(pictures.collect(), false, window, cx);
+            }
+            Pasted::Nothing => {}
+        }
+    }
+
+    /// Files are dragged over the window. After a key was pressed gpui takes
+    /// nothing to be under the pointer until it moves, and a drag from
+    /// another window doesn't count as that. A message that was just typed
+    /// could then be given no file, so the drag is made to count.
+    fn files_are_over(
+        &mut self,
+        dragged: &DragMoveEvent<ExternalPaths>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.last_input_was_keyboard() {
+            let moved = PlatformInput::MouseMove(dragged.event.clone());
+            window.defer(cx, move |window, cx| {
+                window.dispatch_event(moved, cx);
+            });
+        }
+    }
+
+    /// Puts the paths of `dropped` in the message box, where its cursor is.
+    fn drop_files(&mut self, dropped: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(files) = &mut self.picks {
+            files.pasting();
+        }
+        let at = self.composer.update(cx, |composer, cx| {
+            let text = composer.value();
+            let selected = composer.selections().into_iter().next();
+            let selected = selected.map_or(0..0, |(selected, _)| selected);
+            let before = text.get(..selected.start).unwrap_or_default();
+            let in_command = shell::command_in(text.trim()).is_some();
+            let written = drops::written(dropped, before, in_command);
+            let at = selected.start + written.len() - written.trim_start().len();
+            composer.set_selections(vec![(selected, false)], cx);
+            composer.replace(written, window, cx);
+            composer.focus(window, cx);
+            at
+        });
+        self.look_at_paste(at, window, cx);
+    }
+
+    /// What was pasted or dropped stands in the message box from byte `at` to
+    /// the cursor. Asks the engine about it if it may be pictures. In a
+    /// command a path is a path.
+    fn look_at_paste(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx);
+        let text = composer.value();
+        if shell::command_in(text.trim()).is_some() {
+            return;
+        }
+        let pasted = text.get(at..composer.cursor()).unwrap_or_default();
+        if let Some(paste) = ReadPaste::new(pasted) {
+            self.ask_about(Some(at), paste, window, cx);
+        }
+    }
+
+    /// Asks the engine whether `paste` is of pictures. They may be sent from
+    /// then on, and where the paste stands in the box a mention takes its
+    /// place.
+    fn ask_about(
+        &mut self,
+        at: Option<usize>,
+        paste: ReadPaste,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(files) = &mut self.picks else {
+            return;
+        };
+        let reading = files.ask_about(at, paste.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let read = reading.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let composer = this.composer.read(cx);
+                let (text, cursor) = (composer.value(), composer.cursor());
+                let Some(files) = &mut this.picks else {
+                    return;
+                };
+                let put = match read {
+                    Some(read) => files.drops.read(&read, &text, cursor),
+                    None => {
+                        files.drops.unanswered(&paste);
+                        None
+                    }
+                };
+                if let Some(put) = put {
+                    files.pasting();
+                    this.put_file(put, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What the person dropped or pasted of the pictures `text` names.
+    pub(super) fn dropped_in(&self, text: &str) -> Vec<(Option<usize>, ReadPaste)> {
+        let files = self.picks.as_ref();
+        let named = files.map_or_else(Vec::new, |files| files.drops.named_in(text));
+        named.into_iter().map(|paste| (None, paste)).collect()
+    }
+
+    /// `text` on its way to another folder than the one the tools work in.
+    /// The answer reads the disk, so it is not for the window's own thread.
+    pub(super) fn taking_from_here(&self, text: String) -> impl FnOnce() -> Taken + Send + use<> {
+        let files = self.picks.as_ref();
+        let pictures = files.map_or_else(Vec::new, |files| files.drops.mentions());
+        let folder = self.tools_folder().map(Path::to_path_buf);
+        move || named::taken(&text, &pictures, folder.as_deref())
+    }
+
+    /// What the draft names of the folder the window was in before.
+    pub(super) fn names_from_before(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    /// Where the window was before it went to this chat's folder, until the
+    /// person has read that.
+    pub(super) fn came_from(&self) -> Option<Folder> {
+        self.from.clone()
     }
 
     /// What is typed and not sent.
@@ -1594,16 +3428,12 @@ impl ChatWindow {
     /// Everything the person wrote that was not sent: the messages that
     /// wait, and what is typed.
     pub(super) fn unsent(&self, cx: &App) -> String {
-        self.queue
-            .waiting()
-            .iter()
-            .rfold(self.draft(cx), |after, message| {
-                queued::joined(&message.text, &after)
-            })
+        queued::unsent(self.queue.waiting(), self.draft(cx))
     }
 
     /// Up or Down was pressed in the message box, before the box has seen
     /// it. Up in an empty box takes the last message that waits back.
+    /// While skills or files are listed it goes through them.
     /// Anything else is the box's, which moves its cursor. Where there is
     /// no line to move to, the key goes through the earlier messages.
     fn step(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
@@ -1611,10 +3441,16 @@ impl ChatWindow {
             cx.stop_propagation();
             return;
         }
+        if self.skills.step(way) || self.picks.as_mut().is_some_and(|files| files.step(way)) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let composer = self.composer.read(cx);
         if way == Way::Up
             && composer.value().is_empty()
             && let Some(last) = self.queue.waiting().last().map(|last| last.id.clone())
+            && !self.queue.is_on_the_way(&last)
         {
             cx.stop_propagation();
             self.take_back(&last, window, cx);
@@ -1628,10 +3464,103 @@ impl ChatWindow {
         });
     }
 
+    /// What the person sent in this chat, the oldest first, also what came
+    /// after a message the chat went back to.
+    pub(super) fn sent_here(&self) -> Vec<Arc<str>> {
+        searching::with_aside(self.really_sent(), &self.aside)
+    }
+
+    /// The same without what was only written and then put aside.
+    fn really_sent(&self) -> Vec<Arc<str>> {
+        let (typed, known) = &self.typed;
+        let since = self.turns.get(*known..).unwrap_or_default();
+        sent_list(typed.iter().cloned().chain(turns::sent(since)))
+    }
+
+    /// Begins to look for an earlier message, or goes to the one before the
+    /// one that is shown.
+    fn find_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(searching) = &mut self.searching {
+            searching.older();
+            cx.notify();
+            return;
+        }
+        self.back_to_the_chat(window, cx);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(searching::FIND));
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value();
+                    if let Some(searching) = &mut this.searching {
+                        searching.typed(&text);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.take_found(window, cx),
+                _ => {}
+            },
+        );
+        let folder = self.tools_folder().map(Path::to_string_lossy);
+        let chats = &self.saved.chats;
+        let open = chats
+            .iter()
+            .find(|chat| self.open_chat.as_ref() == Some(&chat.id))
+            .map(|chat| &chat.conversation);
+        let others = chats_searched(chats.iter(), open, folder.as_deref(), |chat| (*chat).into());
+        let searching = Searching::new(input.clone(), &self.sent_here(), &others, events);
+        self.intents.send(Intent::ReadTyped {
+            of: searching.looks_in(),
+        });
+        self.searching = Some(searching);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Ends the search. The message box is as it was before.
+    fn leave_the_search(&mut self, cx: &mut Context<Self>) {
+        if self.searching.take().is_some() {
+            self.intents.send(Intent::ReadTyped { of: Vec::new() });
+            cx.notify();
+        }
+    }
+
+    /// Goes to the message before the one that is shown, or to the one
+    /// after it.
+    pub(super) fn step_search(&mut self, way: Way, cx: &mut Context<Self>) {
+        if let Some(searching) = &mut self.searching {
+            match way {
+                Way::Up => searching.older(),
+                Way::Down => searching.newer(),
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Puts the message that was found in the box. Sending it is up to the
+    /// person, and what they were writing is one Up away.
+    pub(super) fn take_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.searching.as_ref().and_then(Searching::found) else {
+            return;
+        };
+        self.leave_the_search(cx);
+        let written = self.composer.read(cx).value();
+        if !written.trim().is_empty() {
+            let sent = self.really_sent().len();
+            self.aside.push((sent, Arc::from(written.as_ref())));
+        }
+        self.recall.forget();
+        self.write(&text, window, cx);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     /// Puts an earlier message in the box, or what was being written
     /// before the first of them.
     fn bring_back(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
-        let sent = sent_list(turns::sent(&self.turns));
+        let sent = self.sent_here();
         let text = match way {
             Way::Up => self
                 .recall
@@ -1650,15 +3579,127 @@ impl ChatWindow {
         if self.is_working() || self.leaving.is_some() {
             return;
         }
-        self.missed = None;
+        self.has_read_about_models();
         self.intents.send(Intent::Retry);
         // The button goes away with the press.
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    /// Takes over what the session says of going back.
+    fn follow_back(
+        &mut self,
+        view: &ChatView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CardMoved {
+        self.goes_back = goes_back(view);
+        self.going_back = view.is_putting_back();
+        self.not_reopened = match &view.again {
+            opening::Again::Failed(why) => Some(Arc::clone(why)),
+            _ => None,
+        };
+        let is_news = |came: &&Came| self.came.as_ref().is_none_or(|it| it.at != came.at);
+        let news = view.came.as_ref().filter(is_news);
+        if let Some(came) = news.filter(|came| matches!(came.went, Went::Back(_))) {
+            // The message is the person's to change and send again.
+            let typed = self.composer.read(cx).value();
+            let text = queued::joined(&came.message, &typed);
+            self.recall.forget();
+            self.write(&text, window, cx);
+            self.put_beside(came.pictures.clone(), window, cx);
+        }
+        self.came.clone_from(&view.came);
+        if self.back.as_deref() == view.back.as_ref() {
+            return CardMoved::default();
+        }
+        let next = view.back.clone().map(Rc::new);
+        let before = std::mem::replace(&mut self.back, next);
+        // A mark is about the list it was made on.
+        self.marked.clear();
+        let turn = |back: &Rc<Back>| {
+            self.turns
+                .iter()
+                .position(|turn| turn.question.as_ref().is_some_and(|row| row.id == back.at))
+        };
+        let changed = [before.as_ref(), self.back.as_ref()];
+        CardMoved {
+            resized: changed.into_iter().flatten().filter_map(turn).collect(),
+            shown: self
+                .back
+                .as_ref()
+                .filter(|back| !matches!(back.stands, Stands::Looking | Stands::Going))
+                .and_then(turn),
+        }
+    }
+
+    /// Shows what going back to before a message would do.
+    pub(super) fn go_back(&mut self, at: EntryId, _: &mut Window, _: &mut Context<Self>) {
+        if !self.is_working() && self.leaving.is_none() {
+            self.intents.send(Intent::GoBack { at });
+        }
+    }
+
+    /// Marks a file that somebody else changed to go back too, or takes the
+    /// mark away.
+    pub(super) fn mark(&mut self, path: &Path, turn: usize, cx: &mut Context<Self>) {
+        let before = self.marked.len();
+        self.marked.retain(|marked| marked != path);
+        if self.marked.len() == before {
+            self.marked.push(path.to_owned());
+        }
+        self.resized(Some(turn), cx);
+    }
+
+    /// Has the chat go on from before the message, and leaves the files.
+    /// Only the card's own button gets here.
+    pub(super) fn take_the_chat_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        self.intents.send(Intent::TakeTheChatBack);
+        self.focus_the_box(window, cx);
+    }
+
+    /// Puts the files back, as the card says, and has the chat follow them
+    /// if the person picked that. Only the card's own buttons get here.
+    pub(super) fn put_back(
+        &mut self,
+        and_the_chat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        let also = self.marked.clone();
+        self.intents.send(Intent::PutBack { also, and_the_chat });
+        self.focus_the_box(window, cx);
+    }
+
+    /// Undoes the last going back.
+    pub(super) fn undo_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        self.intents.send(Intent::Undo);
+        self.focus_the_box(window, cx);
+    }
+
+    /// Closes the card about going back, and the line about the last one.
+    pub(super) fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.intents.send(Intent::Stay);
+        self.focus_the_box(window, cx);
+    }
+
+    /// The button that was pressed goes away with the press.
+    fn focus_the_box(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     /// Opens a tool call, or closes it again.
-    pub(super) fn toggle(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle(&mut self, call: CallKey, turn: Option<usize>, cx: &mut Context<Self>) {
         if !self.opened.remove(&call) {
             self.opened.insert(call);
         }
@@ -1666,19 +3707,21 @@ impl ChatWindow {
     }
 
     /// Shows all of a tool call's long parts, or shortens them again.
-    pub(super) fn unfold(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+    pub(super) fn unfold(&mut self, call: CallKey, turn: Option<usize>, cx: &mut Context<Self>) {
         if !self.whole.remove(&call) {
             self.whole.insert(call);
         }
         self.resized(turn, cx);
     }
 
-    /// A turn is drawn taller or shorter than it was.
-    fn resized(&mut self, turn: usize, cx: &mut Context<Self>) {
-        let index = turn.saturating_sub(1);
-        self.scroller.update(cx, |scroller, cx| {
-            let _ = scroller.remeasure_items(index..index + 1, cx);
-        });
+    /// A turn is drawn taller or shorter than it was. `None` is for what
+    /// stands outside the transcript, which nobody has to measure.
+    fn resized(&mut self, turn: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(index) = turn.and_then(|turn| turn.checked_sub(1)) {
+            self.scroller.update(cx, |scroller, cx| {
+                let _ = scroller.remeasure_items(index..index + 1, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -1698,6 +3741,126 @@ impl ChatWindow {
         self.intents.send(Intent::Answer { approval, answer });
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// Opens the field for what goes with a no, on the card of the
+    /// question it answers.
+    pub(super) fn write_no(
+        &mut self,
+        approval: ApprovalId,
+        turn: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder(reason::PLACEHOLDER)
+                .submit_on_enter(true)
+        });
+        let answers = approval.clone();
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send_no(&answers, window, cx),
+                // The field grows with what is typed.
+                InputEvent::Change => this.resized(turn, cx),
+                _ => {}
+            },
+        );
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let reason = Reason {
+            turn,
+            input,
+            _events: events,
+        };
+        self.reasons.insert(approval, reason);
+        self.resized(turn, cx);
+    }
+
+    /// Answers no with what was written. Nothing written is a plain no.
+    pub(super) fn send_no(
+        &mut self,
+        approval: &ApprovalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reason) = self.reasons.get(approval) else {
+            return;
+        };
+        let words = reason.input.read(cx).value();
+        if !reason::fits(&words) {
+            return;
+        }
+        let turn = reason.turn;
+        self.reasons.remove(approval);
+        self.answer(approval.clone(), Answer::no_saying(&words), window, cx);
+        self.resized(turn, cx);
+    }
+
+    /// Goes back to the answers. What was written is dropped, and the
+    /// question stays.
+    pub(super) fn leave_no(
+        &mut self,
+        approval: &ApprovalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.reasons.remove(approval) {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+            self.resized(reason.turn, cx);
+        }
+    }
+
+    /// The question whose field has the keyboard.
+    fn writing_no(&self, window: &Window, cx: &App) -> Option<ApprovalId> {
+        self.reasons
+            .iter()
+            .find(|(_, reason)| reason.input.focus_handle(cx).is_focused(window))
+            .map(|(approval, _)| approval.clone())
+    }
+
+    /// Puts away the fields of questions that are no longer up. Words
+    /// nobody waits for go to the message box, if nothing is in it.
+    fn drop_reasons(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let turns = Rc::clone(&self.turns);
+        let alone = Arc::clone(&self.alone);
+        let up = |approval: &ApprovalId| {
+            turns.last().is_some_and(|turn| turn.puts(approval))
+                || alone.iter().any(|call| call.asking() == Some(approval))
+        };
+        let gone: Vec<Reason> = self
+            .reasons
+            .extract_if(|approval, _| !up(approval))
+            .map(|(_, reason)| reason)
+            .collect();
+        for reason in gone {
+            let had_keyboard = reason.input.focus_handle(cx).is_focused(window);
+            let words = reason.input.read(cx).value();
+            if let Some(words) = reason::kept(&words, &self.draft(cx)) {
+                self.write(words, window, cx);
+            }
+            if had_keyboard {
+                self.composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
+            }
+        }
+    }
+
+    /// The open fields for what goes with a no, as the cards draw them.
+    fn written(&self, cx: &App) -> reason::Reasons {
+        self.reasons
+            .iter()
+            .map(|(approval, reason)| {
+                let written = Written {
+                    input: reason.input.clone(),
+                    too_many: Answer::too_many(&reason.input.read(cx).value()),
+                };
+                (approval.clone(), written)
+            })
+            .collect()
     }
 
     /// Sends the person's answer to the change of a setting the model
@@ -1720,12 +3883,32 @@ impl ChatWindow {
         self.answers.effort
     }
 
-    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Escape leaves what is in front first.
-        if self.front != Front::Chat {
+    /// The Stop button was pressed.
+    fn stop_answer(&self) {
+        self.intents.send(Intent::Stop);
+    }
+
+    /// Escape was pressed. It leaves what is in front first, then a field
+    /// that is being written in, and only then stops the answer.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finding.is_focused(window, cx) {
+            self.leave_finding(window, cx);
+        } else if self.searching.is_some() {
+            self.leave_the_search(cx);
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        } else if self.front != Front::Chat {
             self.back_to_the_chat(window, cx);
+        } else if let Some(approval) = self.writing_no(window, cx) {
+            self.leave_no(&approval, window, cx);
+        } else if self.skills.close() || self.picks.as_mut().is_some_and(mentions::Files::close) {
+            cx.notify();
+        } else if self.skills.asks() {
+            self.put_off_skill(window, cx);
         } else if self.is_working() {
-            self.intents.send(Intent::Stop);
+            self.stop_answer();
+        } else if self.back.is_some() {
+            self.stay(window, cx);
         } else {
             cx.propagate();
         }
@@ -1780,13 +3963,19 @@ impl ChatWindow {
                 chrome::home().as_deref(),
             ),
             turns: self.turns.len(),
-            busy: self.is_working(),
+            standing: self.calls.standing,
+            moving: self.is_moving(),
+            asks: self.stakes().asks(),
             confirming: self.confirming.as_ref(),
             renaming: self
                 .renaming
                 .as_ref()
                 .map(|renaming| (&renaming.chat, &renaming.input)),
             note: self.chat_note.as_ref(),
+            unfolded: &self.unfolded,
+            can_find: self.can_find(cx),
+            finding: &self.finding,
+            found: self.found(cx),
             now: format::now(),
         };
         v_flex()
@@ -1869,22 +4058,53 @@ impl ChatWindow {
             )
     }
 
-    /// The chat behind a page, while a turn is in flight.
+    /// The chat behind a page, while a turn is in flight or a question
+    /// waits that belongs to none.
     fn behind(&self) -> Option<settings::Behind> {
-        self.turns.last().and_then(|turn| {
-            Some(settings::Behind {
-                doing: turn.progress()?,
-                asks: turn.asks(),
-            })
+        let last = self.turns.last();
+        let doing = last.and_then(Turn::progress);
+        let asks = !self.alone.is_empty();
+        let doing = doing.or_else(|| asks.then(|| Step::Asking.label().to_owned()))?;
+        Some(settings::Behind {
+            doing,
+            asks: asks || last.is_some_and(Turn::asks),
         })
     }
 
     /// What a person can do, in the place of the chat.
     fn help_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         help::pane(
-            &help::sections(&self.tools, &self.memory),
+            &help::sections(&self.tools, &self.memory, self.goes_back),
             self.behind().as_ref(),
             &self.help_focus,
+            palette,
+            cx,
+        )
+    }
+
+    /// What the model was sent, in the place of the chat.
+    fn sent_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        let number = self
+            .sent
+            .as_ref()
+            .and_then(|sent| turns::number_of(&self.turns, &sent.at.turn.to_string()));
+        sent::pane(
+            self.sent.as_ref(),
+            number,
+            self.behind().as_ref(),
+            chrome::home().as_deref(),
+            &self.sent_focus,
+            palette,
+            cx,
+        )
+    }
+
+    /// The answer that is checked, in the place of the chat.
+    fn check_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        check::pane(
+            &self.check,
+            self.behind().as_ref(),
+            &self.check_focus,
             palette,
             cx,
         )
@@ -1901,6 +4121,7 @@ impl ChatWindow {
             now: format::now(),
             answers: &self.answers,
             tools: &self.tools,
+            skills: self.skills.view(),
             files: &self.files,
             files_off: self.files_off,
             memory: &self.memory,
@@ -1909,12 +4130,13 @@ impl ChatWindow {
             editing: self
                 .editing
                 .as_ref()
-                .map(|editing| (&*editing.key, &editing.input)),
+                .map(|editing| (&*editing.key, &editing.fields)),
             choosing: self.choosing.as_deref(),
             wording: self.wording.as_ref().map(|wording| &wording.input),
             reveal: &self.reveal,
             caps: &self.caps,
             spend: self.spend,
+            unpriced: &self.unpriced,
             running: &self.running,
         };
         settings::pane(&shown, palette, cx)
@@ -1930,8 +4152,10 @@ impl ChatWindow {
             .border_b_1()
             .border_color(palette.line)
             .child(
+                // A long title gives way to the note about the tools.
                 div()
-                    .min_w_0()
+                    .flex_1()
+                    .min_w(px(72.0))
                     .truncate()
                     .typeset(Type::HEADING)
                     .child(self.title()),
@@ -1942,9 +4166,11 @@ impl ChatWindow {
     /// What keeps a command from a ChatGPT sign-in saved inside the
     /// tools' folder, under the header for as long as the chat is open:
     /// it is why a command cannot do something here, or why each one is
-    /// asked about.
-    fn safeguard_note(&self, palette: Palette) -> Option<Div> {
-        let lines = format::safeguard_lines(&self.tools);
+    /// asked about. What the setup names and the chat goes without is said
+    /// there too.
+    fn chat_notes(&self, palette: Palette) -> Option<Div> {
+        let mut lines = format::safeguard_lines(&self.tools);
+        lines.extend(format::missing_line(&self.tools));
         if lines.is_empty() {
             return None;
         }
@@ -1980,6 +4206,7 @@ impl ChatWindow {
                 .child(
                     div()
                         .min_w_0()
+                        .max_w(px(320.0))
                         .truncate()
                         .child(format!("· in {}", self.folder)),
                 ),
@@ -1992,7 +4219,9 @@ impl ChatWindow {
                         .tooltip("Starts a new chat with tools in the folder you pick")
                         .outline()
                         .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                        ),
                 ),
         }
     }
@@ -2044,19 +4273,52 @@ impl ChatWindow {
             )
     }
 
+    /// What the calls in the chat need from the window to be drawn.
+    fn tooling(&self, cx: &Context<Self>) -> Tooling {
+        Tooling {
+            opened: Rc::new(self.opened.clone()),
+            whole: Rc::new(self.whole.clone()),
+            place: self.place.clone(),
+            servers: self.tools.servers().into(),
+            reasons: Rc::new(self.written(cx)),
+            sent: self.sent.is_some(),
+            checks: self.checks,
+            records: self
+                .records
+                .as_ref()
+                .map(|news| format::records_news(news).into()),
+            fixes: self.fixes().into(),
+            returns: self.goes_back.any().then(|| Returns {
+                chat: self.goes_back.chat,
+                open: self.back.clone(),
+                marked: self.marked.as_slice().into(),
+                folder: match &self.tools {
+                    Tools::On { folder, .. } => Some(folder.as_path().into()),
+                    Tools::Off(_) => None,
+                },
+                home: chrome::home().map(Into::into),
+                busy: self.is_working() || self.leaving.is_some(),
+                earlier: self.before_it_went_back().map(Rc::new),
+                opens: self.can_open_another(),
+            }),
+            window: cx.weak_entity(),
+        }
+    }
+
+    /// The questions that belong to no turn, while there are any.
+    fn questions_alone(&self, window: Pixels, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        (!self.alone.is_empty())
+            .then(|| alone::card(&self.alone, window, &self.tooling(cx), palette))
+            .flatten()
+    }
+
     fn transcript(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let body = div().flex_1().min_h_0();
         if self.turns.is_empty() {
             return body.child(self.start(palette));
         }
         let turns = Rc::clone(&self.turns);
-        let tooling = Tooling {
-            opened: Rc::new(self.opened.clone()),
-            whole: Rc::new(self.whole.clone()),
-            place: self.place.clone(),
-            servers: self.tools.servers().into(),
-            window: cx.weak_entity(),
-        };
+        let tooling = self.tooling(cx);
         body.child(
             MessageScroller::new(
                 "transcript",
@@ -2074,31 +4336,72 @@ impl ChatWindow {
         )
     }
 
+    /// The model that answers once it can, if one was picked that cannot
+    /// yet.
+    fn takes_over_next(&self) -> Option<&str> {
+        if let Some(waiting) = &self.queued {
+            return Some(&waiting.name);
+        }
+        self.kept_for()
+            .filter(|again| *again.stands() == Joins::Joining)
+            .map(|again| &*again.wanted().model)
+    }
+
     /// What the messages in the queue wait for.
     fn waits_for(&self) -> WaitsFor<'_> {
         if let Some(waiting) = &self.queued {
             return WaitsFor::Model(&waiting.name);
+        }
+        if let Some(again) = self.kept_for() {
+            return match again.stands() {
+                Joins::Joining => WaitsFor::Model(&again.wanted().model),
+                Joins::Asks(_) | Joins::FellBack(_) => WaitsFor::Choice,
+            };
         }
         // A command of the person's own does not let go what is held.
         let running = self
             .turns
             .last()
             .is_some_and(|turn| turn.command().is_some());
-        if self.queue.is_held() && (running || !self.is_working()) {
-            return WaitsFor::Person {
-                failed: turns::last_failure(&self.turns).is_some(),
-            };
+        let now = !self.is_working();
+        // What is held on purpose stays held, whatever is answered meanwhile.
+        if self.queue.is_kept() {
+            let why = self.not_made.as_deref();
+            let why = why.map_or(Waits::Otherwise, |why| Waits::NotMoved {
+                why,
+                instead: &self.answers.model,
+            });
+            return WaitsFor::Person { why, now };
         }
-        WaitsFor::Turn
+        if self.queue.is_held() && (running || now) {
+            let why = match turns::last_failure(&self.turns) {
+                Some(_) => Waits::Failed,
+                None => Waits::Otherwise,
+            };
+            return WaitsFor::Person { why, now };
+        }
+        if self.picking {
+            return WaitsFor::Pick;
+        }
+        queued::while_running(&self.queue, !running)
     }
 
     fn composer(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let working = self.is_working();
         let typed = self.composer.read(cx).value();
         let command = own_command::drafted(&typed, &self.folder, working);
+        let pictures = self
+            .picks
+            .as_ref()
+            .filter(|_| command.is_none())
+            .and_then(|files| files.drops.says(&typed));
+        let copies = self.beside.says(command.is_some()).map(str::to_owned);
+        let names = (command.is_none() && named::names_any(&typed, &self.names))
+            .then(|| moved::names(&self.tools, chrome::home().as_deref()));
         let send = match (working, command.is_some()) {
             (false, false) => "Send",
             (false, true) => "Run",
+            (true, false) if self.waits_for() == WaitsFor::Step => "Send at the model's next step",
             (true, false) => "Send when this is done",
             (true, true) => "Run when this is done",
         };
@@ -2107,11 +4410,12 @@ impl ChatWindow {
                 .label("Stop")
                 .outline()
                 .small()
-                .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
+                .on_click(cx.listener(|this, _, _, _| this.stop_answer()))
         });
         // While something runs there is one more button only when there is
         // something to queue.
-        let send = (!working || !typed.trim().is_empty()).then(|| {
+        let writes = !typed.trim().is_empty() || !self.beside.is_empty();
+        let send = (!working || writes).then(|| {
             Button::new("send")
                 .icon(IconName::ArrowUp)
                 .accessibility_label(send)
@@ -2120,6 +4424,17 @@ impl ChatWindow {
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         });
+        let files = self
+            .picks
+            .as_ref()
+            .and_then(mentions::Files::list)
+            .map(|picker| mentions::list(picker, palette, cx))
+            .or_else(|| self.skills.list(palette, cx))
+            .filter(|_| self.searching.is_none());
+        let search = self
+            .searching
+            .as_ref()
+            .map(|searching| searching::panel(searching, palette, cx));
         v_flex()
             .flex_none()
             .px(space::S7)
@@ -2128,45 +4443,77 @@ impl ChatWindow {
             .border_t_1()
             .border_color(palette.line)
             .children(queued::list(&self.queue, self.waits_for(), palette, cx))
+            .children(copied::row(&self.beside, palette, cx))
             .child(
-                h_flex()
-                    .capture_action(
-                        cx.listener(|this, _: &MoveUp, window, cx| this.step(Way::Up, window, cx)),
-                    )
-                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                        this.step(Way::Down, window, cx);
-                    }))
-                    .items_end()
-                    .gap(space::S3)
-                    .px(space::S4)
-                    .py(space::S3)
-                    .rounded(size::RADIUS)
-                    .bg(palette.surf)
-                    .border_1()
-                    .border_color(palette.line)
+                // The keys of the search are not the ones of the message box.
+                div()
+                    .relative()
                     .child(
-                        div()
-                            .flex_none()
-                            .pb(space::S2)
-                            .typeset(Type::PROMPT)
-                            .text_color(palette.ink)
-                            .child("›"),
+                        h_flex()
+                            .relative()
+                            .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                                if !enter.shift && !enter.secondary {
+                                    this.pick_by_key(true, window, cx);
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                this.pick_by_key(false, window, cx);
+                            }))
+                            .capture_action(
+                                cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)),
+                            )
+                            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                this.step(Way::Up, window, cx)
+                            }))
+                            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                                this.step(Way::Down, window, cx);
+                            }))
+                            .items_end()
+                            .gap(space::S3)
+                            .px(space::S4)
+                            .py(space::S3)
+                            .rounded(size::RADIUS)
+                            .bg(palette.surf)
+                            .border_1()
+                            .border_color(palette.line)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .pb(space::S2)
+                                    .typeset(Type::PROMPT)
+                                    .text_color(palette.ink)
+                                    .child("›"),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.composer)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .aria_label("Message the model"),
+                                ),
+                            )
+                            .children(send)
+                            .children(stop)
+                            .children(files),
                     )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Textarea::new(&self.composer)
-                                .appearance(false)
-                                .bordered(false)
-                                .aria_label("Message the model"),
-                        ),
-                    )
-                    .children(send)
-                    .children(stop),
+                    .children(search),
             )
             .children(command.map(|says| {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
+                    .child(says)
+            }))
+            .children(names.map(|says| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.warn)
+                    .child(says)
+            }))
+            .children(pictures.into_iter().chain(copies).map(|says| {
+                div()
+                    .typeset(Type::SMALL)
+                    .text_color(palette.mute)
                     .child(says)
             }))
             .child(self.status(palette, cx))
@@ -2177,26 +4524,24 @@ impl ChatWindow {
     fn status(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let menu = self.menu();
         let answering = menu.answering().map(|line| &line.offer);
-        let model = answering.map_or_else(
-            || self.answers.model.to_string(),
-            |offer| offer.name.clone(),
-        );
-        let effort = format::effort_next(
-            self.answers.effort,
-            answering.and_then(|offer| offer.own_effort),
-            answering.is_none_or(|offer| !offer.efforts.is_empty()),
-        );
+        let model = menu
+            .who_answers()
+            .unwrap_or_else(|| self.answers.model.to_string());
+        let effort = format::effort_next(self.answers.effort, answering);
         let place = answering.map(|offer| format::whereabouts(&offer.place));
         let now = if self.shutdown.is_none() {
             "Closing".to_owned()
         } else {
             self.turns
                 .last()
-                .map_or_else(turns::idle_hint, turns::Turn::status)
+                .and_then(turns::Turn::status)
+                .unwrap_or_else(|| turns::idle_hint(self.picks.is_some()).to_owned())
         };
         // What is happening now takes a line of its own where both do not
-        // fit on one. A model's name that is too long even then is cut short,
-        // and what stands after it is not.
+        // fit on one. In a narrow window what answers goes on over more lines
+        // too, so the address does not push the model's name away. A name
+        // that is too long even for a line of its own is cut short, and what
+        // stands after it is not.
         h_flex()
             .flex_wrap()
             .justify_between()
@@ -2206,9 +4551,10 @@ impl ChatWindow {
             .text_color(palette.mute)
             .child(
                 h_flex()
+                    .flex_wrap()
                     .min_w_0()
                     .max_w_full()
-                    .gap(space::S3)
+                    .gap_x(space::S3)
                     .child(
                         Button::new("answers")
                             .accessibility_label(format!("{model} · {effort}"))
@@ -2216,21 +4562,25 @@ impl ChatWindow {
                             .ghost()
                             .xsmall()
                             .min_w_0()
-                            .flex_shrink(NAME_GIVES_WAY)
+                            .max_w_full()
                             .child(
                                 h_flex()
                                     .min_w_0()
                                     .child(div().min_w_0().truncate().child(model))
                                     .child(div().flex_none().child(format!(" · {effort}"))),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_models(window, cx)),
+                            ),
                     )
-                    .children(place.map(|place| div().min_w_0().truncate().child(place)))
-                    .children(self.queued.as_ref().map(|waiting| {
+                    .children(
+                        place.map(|place| div().min_w_0().max_w_full().truncate().child(place)),
+                    )
+                    .children(self.takes_over_next().map(|name| {
                         div()
                             .flex_none()
                             .text_color(palette.ok)
-                            .child(format::waiting(&waiting.name))
+                            .child(format::waiting(name))
                     }))
                     // The setup file by its name, which is the way to
                     // everything else it sets.
@@ -2253,14 +4603,43 @@ impl ChatWindow {
     }
 }
 
+/// A line above the message box, with the button that puts it away.
+fn note(says: String, ok: Button, palette: Palette) -> Div {
+    line_above(says, palette.warn, [ok.label("OK").ghost()])
+}
+
+/// A line above the message box, with what can be done about it.
+fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item = Button>) -> Div {
+    h_flex()
+        .flex_none()
+        .mx(space::S7)
+        .mb(space::S3)
+        .gap(space::S4)
+        .justify_between()
+        .typeset(Type::SMALL)
+        .text_color(color)
+        .child(div().min_w_0().child(says))
+        .child(
+            h_flex()
+                .flex_none()
+                .gap(space::S3)
+                .children(does.into_iter().map(Button::xsmall)),
+        )
+}
+
 impl Render for ChatWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
+        let height = window.viewport_size().height;
         v_flex()
             .size_full()
             .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.stop(window, cx)))
+            .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleHelp, window, cx| this.toggle_help(window, cx)))
+            .on_action(cx.listener(|this, _: &FindChat, window, cx| this.find_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &FindMessage, window, cx| {
+                this.find_message(window, cx);
+            }))
             .bg(palette.bg)
             .text_color(palette.text)
             .typeset(Type::UI)
@@ -2282,17 +4661,52 @@ impl Render for ChatWindow {
                             .min_w_0()
                             .h_full()
                             .child(self.help_pane(palette, cx)),
+                        Front::Sent => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.sent_pane(palette, cx)),
+                        Front::Check => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.check_pane(palette, cx)),
                         Front::Chat => v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .on_drag_move(cx.listener(Self::files_are_over))
+                            .drag_over::<ExternalPaths>(move |pane, _, _, _| {
+                                pane.bg(palette.wash(palette.ink))
+                            })
+                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                                this.drop_files(dropped.paths(), window, cx);
+                            }))
                             .child(self.header(palette, cx))
-                            .children(self.safeguard_note(palette))
+                            .children(self.chat_notes(palette))
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
-                            .children(self.file_question(palette, cx))
+                            .children(self.questions_alone(height, palette, cx))
+                            // One question about a file at a time, and the
+                            // one the person's message waits for first.
+                            .children(if self.skills.asks() {
+                                self.skills.card(chrome::home().as_deref(), palette, cx)
+                            } else {
+                                self.file_question(palette, cx)
+                            })
+                            .children(guidance::news(
+                                &self.files,
+                                chrome::home().as_deref(),
+                                palette,
+                                cx,
+                            ))
                             .children(self.leave_question(palette, cx))
+                            .children(self.again_note(palette, cx))
                             .children(self.missed_note(palette, cx))
+                            .children(self.moved_note(palette, cx))
+                            .children(self.came_note(palette, cx))
+                            .children(self.not_reopened_note(palette, cx))
+                            .children(self.not_sent_note(palette, cx))
                             .child(self.composer(palette, cx)),
                     }),
             )

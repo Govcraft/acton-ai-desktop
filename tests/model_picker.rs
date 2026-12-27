@@ -122,6 +122,7 @@ fn spoken(request: &Value) -> Vec<String> {
 fn provider(name: &str) -> Choice {
     Choice::Provider {
         name: name.to_owned(),
+        further: None,
     }
 }
 
@@ -180,8 +181,74 @@ async fn a_model_picked_mid_chat_gets_the_whole_chat_with_the_next_message() -> 
     Ok(())
 }
 
+/// A provider of the setup can have more models than its main one. Each is
+/// offered after it, answers when it is picked, and is remembered.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_name_the_engine_does_not_have_changes_nothing() -> Outcome {
+async fn a_further_model_of_a_provider_is_picked_like_any_other() -> Outcome {
+    let two = Two::start().await?;
+    let text = format!(
+        "default_provider = \"a\"\n\n{}\n[providers.a.models.\"model/big\"]\n\n{}",
+        two.a.provider_toml("a", "model-a"),
+        two.b.provider_toml("b", "model-b")
+    );
+    let open = async |picked: Remembered| {
+        let setup = setup_file(two.folder.path(), &text)?;
+        engine::open_signed(Some(setup), &picked, None, Err(NoFolder::Home), None)
+            .await
+            .map_err(|problem| Box::<dyn std::error::Error>::from(format!("{problem:?}")))
+    };
+
+    let opened = open(Remembered::default()).await?;
+    let offered: Vec<(&str, &str, Option<&str>)> = opened
+        .running
+        .offers
+        .iter()
+        .map(|offer| {
+            (
+                offer.provider.as_str(),
+                offer.model.as_str(),
+                offer.service.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            ("a", "model-a", None),
+            ("a/model/big", "model/big", Some("a")),
+            ("b", "model-b", None)
+        ]
+    );
+    assert_eq!(opened.running.offers[1].place, Place::Here);
+
+    let Bridge { intents, mut feed } = opened.bridge;
+    intents.send(Intent::AnswerWith {
+        provider: "a/model/big".to_owned(),
+    });
+    ask(&intents, "first");
+    let view = answered(&mut feed, 1).await?;
+    assert_eq!(&*view.answers.provider, "a/model/big");
+    assert_eq!(&*view.answers.model, "model/big");
+    assert_eq!(two.a.requests()[0]["model"], "model/big");
+    opened.engine.shutdown().await?;
+
+    // The next run starts on what was picked.
+    let opened = open(Remembered {
+        choice: provider("a/model/big"),
+        effort: None,
+    })
+    .await?;
+    assert_eq!(opened.using.model, "model/big");
+    let Bridge { intents, mut feed } = opened.bridge;
+    ask(&intents, "again");
+    answered(&mut feed, 1).await?;
+    assert_eq!(two.a.requests()[1]["model"], "model/big");
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_for_a_model_the_engine_does_not_have_waits_for_the_person() -> Outcome {
     let two = Two::start().await?;
     let opened = two.open(&Remembered::default()).await?;
     let Bridge { intents, mut feed } = opened.bridge;
@@ -190,6 +257,14 @@ async fn a_name_the_engine_does_not_have_changes_nothing() -> Outcome {
         provider: "nobody".to_owned(),
     });
     ask(&intents, "first");
+    said(&mut feed, "the message that waits", |view| {
+        view.queue.is_held() && !view.queue.is_empty()
+    })
+    .await?;
+    assert_eq!(two.a.request_count(), 0);
+
+    // It goes to the model that answers once they send it all the same.
+    intents.send(Intent::SendNext);
     let view = answered(&mut feed, 1).await?;
 
     // Nothing is shown as answering that cannot answer.

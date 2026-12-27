@@ -22,7 +22,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Entity, FocusHandle, SharedString, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
 use super::facts::FactsPanel;
 use super::format;
@@ -30,17 +30,18 @@ use super::guidance;
 use super::remembered;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
-use crate::caps::TokenCaps;
+use crate::caps::Caps;
 use crate::chat::state::Answers;
 use crate::instructions::Off as FilesOff;
 use crate::memory::MemoryView;
-use crate::models::Running;
+use crate::models::{self, Running};
 use crate::settings::{
-    APPROVAL, Asked, By, Change, Choice, Entry, Group, Held, Keep, Kept, Listing, NOT_KNOWN, Offer,
-    PICK_ANOTHER_FIRST, Picked, SettingsView, Standing, Takes, Was, grouped, here, offer,
-    waits_for_another_model,
+    APPROVAL, Asked, Back, By, Came, Change, Choice, Entry, FileNews, Found, Group, Held, Keep,
+    Kept, Listing, NOT_KNOWN, Offer, Picked, Price, SIGN_IN_CAP, SettingsView, Standing, Takes,
+    Was, back, grouped, here, offer,
 };
 use crate::setup::{Candidate, Origin};
+use crate::skills::SkillsView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Tools, shown};
 
@@ -61,6 +62,8 @@ pub(super) struct Shown<'a> {
     pub(super) answers: &'a Answers,
     /// The tools the model has in this chat.
     pub(super) tools: &'a Tools,
+    /// The skills there are.
+    pub(super) skills: &'a SkillsView,
     /// The `AGENTS.md` files and where each stands.
     pub(super) files: &'a InstructionsView,
     /// Why the chat uses no such file, where it does not.
@@ -73,7 +76,7 @@ pub(super) struct Shown<'a> {
     pub(super) own_instructions: Option<&'a str>,
     /// The setting the person is changing, by its key, and the field
     /// they type its new value in.
-    pub(super) editing: Option<(&'a str, &'a Entity<InputState>)>,
+    pub(super) editing: Option<(&'a str, &'a Fields)>,
     /// The setting whose choices are open, by its key, where a setting
     /// takes one of a few words.
     pub(super) choosing: Option<&'a str>,
@@ -82,9 +85,11 @@ pub(super) struct Shown<'a> {
     /// Where the page is scrolled to, and what is to be brought into view.
     pub(super) reveal: &'a Reveal,
     /// Where the setup's caps in tokens stand in this run.
-    pub(super) caps: &'a TokenCaps,
+    pub(super) caps: &'a Caps,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
+    /// The providers whose answers cost money and that have no price.
+    pub(super) unpriced: &'a [String],
     /// What the engine was started with.
     pub(super) running: &'a Running,
 }
@@ -114,7 +119,9 @@ pub const fn whose(source: Option<&Candidate>) -> &'static str {
         Some(Candidate {
             origin: Origin::Own,
             ..
-        }) => "The app's own file.",
+        }) => {
+            "The app's own file. While it is there, the file of the acton-ai command is not read."
+        }
         Some(Candidate {
             origin: Origin::Shared,
             ..
@@ -162,6 +169,7 @@ pub fn change_meta(change: &Change, now_seconds: u64) -> String {
         By::Person => "by you",
         By::Model => "by the model",
         By::Program => "by the app",
+        By::File => "by an edit to the file",
         By::Other => "by a caller this version does not know",
     };
     format!("{kept} · {by} · {}", format::since(change.at, now_seconds))
@@ -169,17 +177,53 @@ pub fn change_meta(change: &Change, now_seconds: u64) -> String {
 
 /// Where a setting's value came from, and what the next start will have
 /// when that is something else: the engine's words for both.
+///
+/// A value of the setup file is said to be of `file`, by whose it is: there
+/// can be two on the computer, the app's own and the `acton-ai` command's,
+/// and the app reads one of them.
 #[must_use]
-pub fn came_from(entry: &Entry) -> String {
-    entry.next.as_ref().map_or_else(
-        || entry.source.to_string(),
-        |next| {
-            format!(
-                "{} · at the next start: {}, {}",
-                entry.source, next.shown, next.source
-            )
-        },
+pub fn came_from(entry: &Entry, file: Option<Origin>) -> String {
+    let of = |came: Came, source: &str| match (came, file) {
+        (Came::File, Some(Origin::Own)) => "the app's own file".to_owned(),
+        (Came::File, Some(Origin::Shared)) => "the acton-ai command's file".to_owned(),
+        _ => source.to_owned(),
+    };
+    let source = of(entry.came, &entry.source);
+    match &entry.next {
+        Some(next) => format!(
+            "{source} · at the next start: {}, {}",
+            next.shown,
+            of(next.came, &next.source)
+        ),
+        // The rule about changes is read the window's way, so what the
+        // engine holds can be written another way in the file.
+        None if entry.like_the_file && *entry.key != *APPROVAL => {
+            format!("{source}, the same as at the next start")
+        }
+        None => source,
+    }
+}
+
+/// What the line of a setting that is read when a chat is opened says once a
+/// change to it was saved: the chat that is open goes on without it.
+#[must_use]
+pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
+    let saved = record
+        .iter()
+        .any(|change| change.key == entry.key && change.kept == Kept::Saved);
+    (!entry.at_once && saved).then_some(
+        "The chat that is open goes on with what it started with. This counts in the next chat \
+         you open, and from the app's next start.",
     )
+}
+
+/// The button for the way back from a setting's value.
+#[must_use]
+pub const fn back_label(back: Back) -> &'static str {
+    match back {
+        Back::ToWhatItWas => "Back to what it was",
+        Back::ToTheDefault => "Back to the default",
+    }
 }
 
 /// What a setting is called: the engine's name for it, and the provider it
@@ -192,13 +236,58 @@ pub fn called(entry: &Entry) -> String {
     )
 }
 
+/// What the new value of a setting is typed in: one field, or two for a
+/// price, whose amounts for input and output are changed together.
+pub(super) struct Fields {
+    /// The value, or the first of the two amounts.
+    pub(super) first: Entity<InputState>,
+    /// The second amount.
+    pub(super) second: Option<Entity<InputState>>,
+}
+
+impl Fields {
+    /// What the person typed, as the settings take it.
+    pub(super) fn written(&self, cx: &App) -> String {
+        let first = self.first.read(cx).value();
+        self.second.as_ref().map_or_else(
+            || first.to_string(),
+            |second| Price::typed(&first, &second.read(cx).value()),
+        )
+    }
+
+    /// The second amount's field, where Enter in the first leads to it:
+    /// while it is empty.
+    pub(super) fn still_to_type(
+        &self,
+        entered: &Entity<InputState>,
+        cx: &App,
+    ) -> Option<Entity<InputState>> {
+        self.second
+            .as_ref()
+            .filter(|second| *entered == self.first && second.read(cx).value().trim().is_empty())
+            .cloned()
+    }
+
+    /// The fields in order, each with what stands before it.
+    fn named(&self) -> Vec<(Option<&'static str>, &Entity<InputState>)> {
+        self.second.as_ref().map_or_else(
+            || vec![(None, &self.first)],
+            |second| vec![(Some("input"), &self.first), (Some("output"), second)],
+        )
+    }
+}
+
 /// What a field for a setting's new value says while it is empty.
 #[must_use]
 pub fn takes_line(takes: &Takes) -> String {
     match takes {
         Takes::Number { least, most } => format!("{least} to {most}"),
+        Takes::Whole { least, most } => {
+            format!("{} to {}", format::count(*least), format::count(*most))
+        }
         Takes::Tokens => "tokens, above zero".to_owned(),
         Takes::Dollars => "dollars, above zero".to_owned(),
+        Takes::Price => "dollars".to_owned(),
         // One of a few words is picked, not typed.
         Takes::OneOf(_) | Takes::Other => String::new(),
     }
@@ -224,6 +313,25 @@ pub const fn keeps_note(saves: bool) -> &'static str {
         "It counts from your next message and lasts until you open another chat or close the \
          app. A change of model can end it sooner. It cannot be saved: the app writes only to \
          a file of its own."
+    }
+}
+
+/// The same, for a setting that is read when a chat is opened, where the
+/// file is the app's own. There is one way to keep such a change.
+pub const READ_NOTE: &str = "It counts in the next chat you open, new or saved, and from the \
+    app's next start. The chat that is open goes on as it is. It is written to the app's own \
+    file, so there is no way to use it for now only.";
+
+/// How long a change to `entry` lasts and from when it counts, under its
+/// field or its choices.
+#[must_use]
+pub fn lasts_note(entry: &Entry) -> &'static str {
+    if *entry.key == *APPROVAL {
+        rule_note(entry.saves)
+    } else if entry.at_once {
+        keeps_note(entry.saves)
+    } else {
+        READ_NOTE
     }
 }
 
@@ -266,18 +374,21 @@ pub const RULE_HELD: &str = "To go from deny back to ask, the engine has you typ
     first, so that nothing but you can do it. Auto is not offered: in this window nothing but \
     a list of tools in your setup file lets a change run without asking.";
 
-/// From when a change to the setting under `key` counts.
-const fn counts_from(approval: bool) -> &'static str {
+/// From when a change to a setting counts, which something that runs takes
+/// `at_once` or which is read when a chat is opened.
+const fn counts_from(approval: bool, at_once: bool) -> &'static str {
     if approval {
         "It counts from the next call that can change something."
-    } else {
+    } else if at_once {
         "It counts from your next message."
+    } else {
+        "It counts in the next chat you open."
     }
 }
 
 /// What became of the change the person asked for, in a sentence.
 #[must_use]
-pub fn standing_line(asked: &Asked) -> String {
+pub fn standing_line(asked: &Asked, at_once: bool) -> String {
     match (&asked.standing, asked.keep) {
         (Standing::Asking, _) => "Asking the engine".to_owned(),
         (Standing::Made { note }, keep) => {
@@ -285,7 +396,7 @@ pub fn standing_line(asked: &Asked) -> String {
                 Keep::ThisRun => "Changed for now.",
                 Keep::Saved => "Changed and saved.",
             };
-            let counts = counts_from(&*asked.key == APPROVAL);
+            let counts = counts_from(&*asked.key == APPROVAL, at_once);
             note.as_ref().map_or_else(
                 || format!("{kept} {counts}"),
                 |note| format!("{kept} {counts} {note}"),
@@ -314,19 +425,76 @@ pub fn word_line(held: &Held) -> String {
 /// What the line of a cap in tokens says once the cap is reached, as
 /// after a change that put it below what the run has already used.
 #[must_use]
-pub fn reached_line(entry: &Entry, caps: &TokenCaps) -> Option<String> {
-    let [table, kind, provider] = &*entry.path else {
-        return None;
+pub fn reached_line(entry: &Entry, caps: &Caps) -> Option<String> {
+    let (cap, refused) = match &*entry.path {
+        [table, kind, provider] if table == "budget" && kind == "provider_tokens" => (
+            caps.tokens.get(provider.as_str())?,
+            "this model's next message is refused",
+        ),
+        _ if *entry.key == *SIGN_IN_CAP => (
+            caps.sign_in.as_ref()?,
+            "the next message to any model of your ChatGPT plan is refused",
+        ),
+        _ => return None,
     };
-    let cap = caps
-        .get(provider.as_str())
-        .filter(|_| table == "budget" && kind == "provider_tokens")?;
     cap.reached().then(|| {
         format!(
-            "{}. The cap is reached, so this model's next message is refused.",
+            "{}. The cap is reached, so {refused}.",
             format::tokens_against(*cap)
         )
     })
+}
+
+/// What the line of a cap in tokens says of what it counts, where that is
+/// not what somebody may think.
+///
+/// A cap on one ChatGPT provider leaves the other models of the same
+/// sign-in free where no cap holds those. And the cap on the sign-in counts
+/// nothing in a chat whose models do not use it.
+#[must_use]
+pub fn counts_line(entry: &Entry, caps: &Caps, offers: &[models::Offer]) -> Option<&'static str> {
+    if *entry.key == *SIGN_IN_CAP {
+        return caps.waits.then_some(
+            "Nothing in this chat uses your ChatGPT sign-in, so there is nothing to count yet.",
+        );
+    }
+    let [table, kind, provider] = &*entry.path else {
+        return None;
+    };
+    let on_the_plan = offers
+        .iter()
+        .any(|offer| offer.signed && offer.provider == *provider);
+    (table == "budget" && kind == "provider_tokens" && on_the_plan && caps.sign_in.is_none())
+        .then_some(
+            "It counts this provider alone. The other models of your ChatGPT plan are held only \
+             by a cap on the sign-in.",
+        )
+}
+
+/// What the line of a cap on a provider with several models says: that they
+/// count together.
+#[must_use]
+pub fn together_line(entry: &Entry, offers: &[models::Offer]) -> Option<&'static str> {
+    let [table, kind, provider] = &*entry.path else {
+        return None;
+    };
+    let has_more = offers
+        .iter()
+        .any(|offer| offer.service.as_ref() == Some(provider));
+    (table == "budget" && matches!(kind.as_str(), "providers" | "provider_tokens") && has_more)
+        .then_some("It counts all models of this provider together.")
+}
+
+/// What the line of a cap in dollars on one provider says: what that
+/// provider has spent against it.
+#[must_use]
+pub fn provider_spend<'a>(entry: &Entry, caps: &'a Caps) -> Option<&'a Dollars> {
+    match &*entry.path {
+        [table, kind, provider] if table == "budget" && kind == "providers" => {
+            caps.dollars.get(provider.as_str())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `entry` is the setup's spend cap, which is where the page
@@ -357,6 +525,7 @@ pub fn spent_lines(entry: &Entry, spend: Option<Dollars>, unpriced: &[String]) -
 pub const fn change_label(entry: &Entry) -> &'static str {
     match entry.takes {
         Takes::Tokens | Takes::Dollars if entry.value.is_none() => "Set a cap",
+        Takes::Price if entry.value.is_none() => "Set a price",
         _ => "Change",
     }
 }
@@ -425,11 +594,66 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
         }))
 }
 
+/// When something in the file counts that no running engine takes.
+const LATER: &str = "when you open another chat or start the app again";
+
+/// What an edit to the setup file brought that does not count yet, a line
+/// for each thing to know.
+#[must_use]
+pub fn file_news(news: &FileNews, entries: &[Entry], now_seconds: u64) -> Vec<String> {
+    let since = format::since(news.at, now_seconds);
+    let named = |key: &str| {
+        entries
+            .iter()
+            .find(|entry| &*entry.key == key)
+            .map_or_else(|| key.to_owned(), called)
+    };
+    let (loosens, later) = match &news.found {
+        Found::Unusable(why) => {
+            return vec![
+                format!("The file was edited {since} and could not be used, so nothing changed."),
+                why.to_string(),
+            ];
+        }
+        Found::Waiting { loosens, later } => (loosens, later),
+    };
+    let mut lines = vec![format!("The file was edited {since}.")];
+    if !loosens.is_empty() {
+        let names: Vec<String> = loosens.iter().map(|one| named(&one.key)).collect();
+        lines.push(format!(
+            "Not taken in this chat, because it loosens something and the app can't tell who \
+             made the edit: {}. It counts {LATER}.",
+            names.join(", ")
+        ));
+        lines.extend(
+            loosens
+                .iter()
+                .flat_map(|one| one.means.iter().map(ToString::to_string)),
+        );
+    }
+    if !later.is_empty() {
+        let names: Vec<String> = later.iter().map(|key| named(key)).collect();
+        lines.push(format!("Counts {LATER}: {}.", names.join(", ")));
+    }
+    lines
+}
+
 /// What can be changed on the page, said at its top.
-pub const CAN_BE_CHANGED: &str = "Three kinds of setting can be changed here so far: a \
-    model's temperature, a cap in tokens or in dollars, and whether you are asked \
-    before a change or every change is refused. The model and the effort are picked under the \
-    message box. The other settings are shown and cannot be changed here yet.";
+/// Where the engine was started from another file than the app's own, a
+/// change can't be saved, and what is read only when a chat is opened can't
+/// be changed.
+#[must_use]
+pub const fn can_be_changed(saves: bool) -> &'static str {
+    if saves {
+        "A setting with a button under it can be changed here. The model and the effort are \
+         picked under the message box. The other settings are changed in the app's own file."
+    } else {
+        "A setting with a button under it can be changed here, for now: the app writes only to a \
+         file of its own, and there is none. The model and the effort are picked under the \
+         message box. The other settings are read when a chat is opened, and are changed in the \
+         setup file."
+    }
+}
 
 /// What the field for a cap says about lowering and raising it.
 pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the engine asks you \
@@ -439,20 +663,28 @@ pub const CAP_NOTE: &str = "A lower cap counts at once. For a higher one the eng
 /// the setup names no file for the count.
 pub const FIRST_CAP_NOTE: &str = "Your earlier chats since the app was started count too.";
 
+/// What the fields for a price say about the amounts and about how a
+/// change to them counts.
+pub const PRICE_NOTE: &str = "In dollars for a million tokens. What was used since the app was \
+    started is counted again at the new price. Under a cap in dollars, the engine asks you to \
+    type something first for a price that goes down.";
+
 /// What the field for a setting says about how a change to it counts,
-/// where that is a cap. `lasts` says that the count is kept in a file.
+/// where that is a cap or a price. `lasts` says that the count is kept in a file.
 #[must_use]
-pub fn cap_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
+pub fn value_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
     match entry.takes {
         Takes::Tokens | Takes::Dollars if entry.value.is_some() => Some(CAP_NOTE),
         Takes::Tokens | Takes::Dollars => (!lasts).then_some(FIRST_CAP_NOTE),
-        Takes::Number { .. } | Takes::OneOf(_) | Takes::Other => None,
+        Takes::Price => Some(PRICE_NOTE),
+        Takes::Number { .. } | Takes::Whole { .. } | Takes::OneOf(_) | Takes::Other => None,
     }
 }
 
-/// What the pane says while the model waits for the person's yes or no.
+/// What the pane says while something in the chat waits for the person's
+/// yes or no.
 pub const WAITS: &str =
-    "The model asks you something in the chat. Nothing goes on until you answer.";
+    "There is a question for you in the chat. What it is about waits until you answer.";
 
 /// The chat's question, above the pane wherever the pane is scrolled to.
 /// All of it leads back to the chat, where the question is answered.
@@ -504,7 +736,7 @@ pub(super) fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>)
 /// The field and the buttons for a setting's new value.
 fn editor(
     entry: &Entry,
-    input: &Entity<InputState>,
+    fields: &Fields,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -521,16 +753,26 @@ fn editor(
         .gap(space::S2)
         .child(
             h_flex()
+                .flex_wrap()
                 .gap(space::S3)
                 .items_center()
-                .child(
-                    div().w(px(120.0)).flex_none().child(
-                        Input::new(input)
-                            .xsmall()
-                            .aria_label(format!("A new value for {name}")),
-                    ),
-                )
-                .child(
+                .children(fields.named().into_iter().map(|(which, input)| {
+                    let says = which.map_or_else(
+                        || format!("A new value for {name}"),
+                        |which| format!("A new value for {name}, {which}"),
+                    );
+                    h_flex()
+                        .gap(space::S2)
+                        .items_center()
+                        .children(which.map(|which| note(which, palette)))
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_none()
+                                .child(Input::new(input).xsmall().aria_label(says)),
+                        )
+                }))
+                .children(entry.at_once.then(|| {
                     Button::new(SharedString::from(format!("setting-use-{key}")))
                         .label(FOR_NOW)
                         .accessibility_label(format!("Use this {name} for now"))
@@ -539,8 +781,8 @@ fn editor(
                         .disabled(asking)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.change_setting(Keep::ThisRun, cx);
-                        })),
-                )
+                        }))
+                }))
                 .children(saves.then(|| {
                     Button::new(SharedString::from(format!("setting-save-{key}")))
                         .label("Save to the app's file")
@@ -563,8 +805,8 @@ fn editor(
                         })),
                 ),
         )
-        .child(note(keeps_note(saves), palette))
-        .children(cap_note(entry, shown.running.ledger.is_some()).map(|says| note(says, palette)))
+        .child(note(lasts_note(entry), palette))
+        .children(value_note(entry, shown.running.ledger.is_some()).map(|says| note(says, palette)))
 }
 
 /// The choices of a setting that takes one of a few words, each with the
@@ -598,7 +840,7 @@ fn chooser(
                         .typeset(Type::SMALL)
                         .child(SharedString::from(choice_line(choice))),
                 )
-                .child(
+                .children(entry.at_once.then(|| {
                     Button::new(SharedString::from(format!("setting-use-{key}-{word}")))
                         .label(FOR_NOW)
                         .accessibility_label(format!("Use {word} for {name} for now"))
@@ -607,8 +849,8 @@ fn chooser(
                         .disabled(asking)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_setting(&for_now, Keep::ThisRun, cx);
-                        })),
-                )
+                        }))
+                }))
                 .children(saves.then(|| {
                     Button::new(SharedString::from(format!("setting-save-{key}-{word}")))
                         .label("Save to the app's file")
@@ -635,7 +877,7 @@ fn chooser(
                     })),
             ),
         )
-        .child(note(rule_note(saves), palette))
+        .child(note(lasts_note(entry), palette))
         .children((&*entry.key == APPROVAL).then(|| note(RULE_HELD, palette)))
 }
 
@@ -705,6 +947,23 @@ fn word_box(
 const NOTHING_YET: &str = "Nothing is changed until then. What you type goes to the engine as \
     you typed it, and the engine decides whether it is the word.";
 
+/// The button for the way back from a setting's value.
+fn the_way_back(entry: &Entry, back: Back, shown: &Shown<'_>, cx: &Context<ChatWindow>) -> Button {
+    let key = Arc::clone(&entry.key);
+    let asking = shown
+        .view
+        .asked
+        .as_ref()
+        .is_some_and(|asked| asked.standing == Standing::Asking);
+    Button::new(SharedString::from(format!("setting-back-{key}")))
+        .label(back_label(back))
+        .accessibility_label(format!("{}: {}", called(entry), back_label(back)))
+        .ghost()
+        .xsmall()
+        .disabled(asking)
+        .on_click(cx.listener(move |this, _, _, cx| this.take_setting_back(&key, cx)))
+}
+
 /// What the page offers to do about a setting, under its line.
 fn offered(
     entry: &Entry,
@@ -713,9 +972,6 @@ fn offered(
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let key = &entry.key;
-    if waits_for_another_model(entry, shown.answers, &shown.running.offers) {
-        return Some(div().child(note(PICK_ANOTHER_FIRST, palette)));
-    }
     match offer(entry, shown.answers, shown.tools) {
         Offer::Nothing => None,
         Offer::Pick(picked) => Some(
@@ -752,20 +1008,28 @@ fn offered(
                 _ => shown
                     .editing
                     .filter(|(editing, _)| *editing == &**key)
-                    .map(|(_, input)| editor(entry, input, shown, palette, cx)),
+                    .map(|(_, fields)| editor(entry, fields, shown, palette, cx)),
             };
             let control = open.unwrap_or_else(|| {
                 let entry_key = Arc::clone(key);
-                h_flex().child(
-                    Button::new(SharedString::from(format!("setting-change-{key}")))
-                        .label(change_label(entry))
-                        .accessibility_label(format!("{} {}", change_label(entry), called(entry)))
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.edit_setting(&entry_key, window, cx);
-                        })),
-                )
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .child(
+                        Button::new(SharedString::from(format!("setting-change-{key}")))
+                            .label(change_label(entry))
+                            .accessibility_label(format!(
+                                "{} {}",
+                                change_label(entry),
+                                called(entry)
+                            ))
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_setting(&entry_key, window, cx);
+                            })),
+                    )
+                    .children(back(entry).map(|way| the_way_back(entry, way, shown, cx)))
             });
             Some(
                 shown.reveal.part(
@@ -779,7 +1043,7 @@ fn offered(
                             div()
                                 .typeset(Type::SMALL)
                                 .text_color(if amiss { palette.warn } else { palette.mute })
-                                .child(SharedString::from(standing_line(asked)))
+                                .child(SharedString::from(standing_line(asked, entry.at_once)))
                         }))
                         .children(reached_line(entry, shown.caps).map(|reached| {
                             div()
@@ -829,7 +1093,10 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
             div()
                 .typeset(Type::META)
                 .text_color(palette.mute)
-                .child(SharedString::from(came_from(entry))),
+                .child(SharedString::from(came_from(
+                    entry,
+                    shown.view.source.as_ref().map(|source| source.origin),
+                ))),
         )
         .children(here(entry, shown.answers, shown.tools).map(|here| {
             let said = div()
@@ -846,7 +1113,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
             }
         }))
         .children(
-            spent_lines(entry, shown.spend, &shown.running.unpriced)
+            spent_lines(entry, shown.spend, shown.unpriced)
                 .into_iter()
                 .map(|line| {
                     div()
@@ -861,6 +1128,21 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
                         .child(SharedString::from(line))
                 }),
         )
+        .children(provider_spend(entry, shown.caps).map(|spend| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(if spend.reached() {
+                    palette.warn
+                } else {
+                    palette.ink
+                })
+                .child(SharedString::from(format::provider_spend_line(*spend)))
+        }))
+        .children(
+            counts_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
+        )
+        .children(together_line(entry, &shown.running.offers).map(|line| note(line, palette)))
+        .children(not_yet(entry, &shown.view.record).map(|line| note(line, palette)))
         .children(offered(entry, shown, palette, cx))
 }
 
@@ -948,26 +1230,41 @@ fn servers(tools: &Tools, palette: Palette) -> Div {
                         .map(|said| note(said.to_string(), palette)),
                 )
         }))
+        .children(tools.missing().into_iter().flat_map(|missing| {
+            let gone = missing.servers.iter();
+            gone.map(|server| not_there(shown::name(&server.name), &server.why, palette))
+        }))
         .child(note(format::servers_note(tools), palette))
 }
 
-/// The setup's skills: what each is for and the file it was read from.
-fn skills(tools: &Tools, home: Option<&Path>, palette: Palette) -> Div {
-    v_flex()
-        .gap(space::S4)
-        .child(label("SKILLS", palette))
-        .children(tools.skills().iter().map(|skill| {
-            v_flex()
-                .min_w_0()
-                .child(
-                    div()
-                        .typeset(Type::META)
-                        .child(SharedString::from(shown::name(&skill.name))),
-                )
-                .child(note(format::skill_purpose(skill), palette))
-                .child(note(format::folder(&skill.file, home), palette))
+/// The skills, and the places the setup names for some that are not there.
+fn skills(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let Shown {
+        tools,
+        skills,
+        home,
+        ..
+    } = *shown;
+    super::skills::section(skills, home, palette, cx)
+        .children(tools.missing().into_iter().flat_map(|missing| {
+            let gone = missing.skills.iter();
+            gone.map(|skills| not_there(format::folder(&skills.path, home), &skills.why, palette))
         }))
-        .child(note(format::skills_note(tools), palette))
+        .child(note(format::skills_note(tools, skills), palette))
+        .children(format::when_skills_are_read(tools, skills).map(|when| note(when, palette)))
+}
+
+/// Something the setup names that this chat goes without, and why.
+fn not_there(name: String, why: &str, palette: Palette) -> Div {
+    v_flex()
+        .min_w_0()
+        .child(div().typeset(Type::META).child(SharedString::from(name)))
+        .child(
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(format::why_missing(why)),
+        )
 }
 
 /// The changes made since the engine started, the newest first.
@@ -1012,6 +1309,23 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
             v_flex()
                 .gap(space::S6)
                 .child(head(shown, palette, cx))
+                .children(shown.view.file_news.as_ref().map(|news| {
+                    let lines = file_news(news, &shown.view.entries, shown.now);
+                    v_flex()
+                        .gap(space::S2)
+                        .px(space::S4)
+                        .py(space::S3)
+                        .rounded(size::RADIUS)
+                        .bg(palette.surf)
+                        .border_1()
+                        .border_color(palette.warn)
+                        .children(lines.into_iter().map(|line| {
+                            div()
+                                .min_w_0()
+                                .typeset(Type::SMALL)
+                                .child(SharedString::from(line))
+                        }))
+                }))
                 .child(
                     div()
                         .px(space::S4)
@@ -1020,11 +1334,11 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyEle
                         .bg(palette.surf)
                         .border_1()
                         .border_color(palette.line)
-                        .child(note(CAN_BE_CHANGED, palette)),
+                        .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
                 )
                 .child(held(shown, palette, cx))
                 .child(servers(shown.tools, palette))
-                .child(skills(shown.tools, shown.home, palette))
+                .child(skills(shown, palette, cx))
                 .children(guidance::own(shown.own_instructions, palette))
                 .child(guidance::list(
                     shown.files,
@@ -1050,6 +1364,7 @@ mod tests {
     use acton_ai::session::note::TokenCap;
 
     use super::*;
+    use crate::settings::{NotTaken, Value};
 
     fn candidate(origin: Origin, file: &str) -> Candidate {
         Candidate {
@@ -1073,6 +1388,7 @@ mod tests {
     fn a_choice_is_its_word_and_what_the_engine_says_it_means() {
         let choice = |word: &str, means: &str| Choice {
             word: Arc::from(word),
+            value: Value::Word(Arc::from(word)),
             means: Arc::from(means),
         };
         assert_eq!(
@@ -1087,6 +1403,49 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_file_is_told_with_what_does_not_count_yet() {
+        let news = |found| FileNews { at: 1_000, found };
+        let cap = Entry {
+            key: Arc::from("budget.provider_tokens.local"),
+            name: Arc::from("token cap"),
+            provider: Some(Arc::from("local")),
+            ..Entry::default()
+        };
+        assert_eq!(
+            file_news(
+                &news(Found::Unusable(Arc::from("line 3 is not TOML"))),
+                &[],
+                1_000
+            ),
+            [
+                "The file was edited just now and could not be used, so nothing changed.",
+                "line 3 is not TOML",
+            ]
+        );
+        assert_eq!(
+            file_news(
+                &news(Found::Waiting {
+                    loosens: Arc::from([NotTaken {
+                        key: cap.key.clone(),
+                        means: Arc::from([Arc::from("The model can use more tokens.")]),
+                    }]),
+                    later: Arc::from([Arc::from("skills.paths")]),
+                }),
+                &[cap],
+                1_120
+            ),
+            [
+                "The file was edited 2 min ago.",
+                "Not taken in this chat, because it loosens something and the app can't tell \
+                 who made the edit: token cap · local. It counts when you open another chat or \
+                 start the app again.",
+                "The model can use more tokens.",
+                "Counts when you open another chat or start the app again: skills.paths.",
+            ]
+        );
+    }
+
+    #[test]
     fn a_changed_rule_is_said_to_count_from_the_next_call() {
         let rule = |keep| Asked {
             key: Arc::from(APPROVAL),
@@ -1094,11 +1453,11 @@ mod tests {
             standing: Standing::Made { note: None },
         };
         assert_eq!(
-            standing_line(&rule(Keep::ThisRun)),
+            standing_line(&rule(Keep::ThisRun), true),
             "Changed for now. It counts from the next call that can change something."
         );
         assert_eq!(
-            standing_line(&rule(Keep::Saved)),
+            standing_line(&rule(Keep::Saved), true),
             "Changed and saved. It counts from the next call that can change something."
         );
     }
@@ -1135,7 +1494,8 @@ mod tests {
         let shared = candidate(Origin::Shared, "/home/dana/.config/acton-ai/config.toml");
         assert!(whose(Some(&shared)).contains("never writes"));
         let own = candidate(Origin::Own, "/home/dana/own.toml");
-        assert_eq!(whose(Some(&own)), "The app's own file.");
+        assert!(whose(Some(&own)).starts_with("The app's own file."));
+        assert!(whose(Some(&own)).contains("command is not read"));
         assert!(whose(None).contains("without a setup file"));
     }
 
@@ -1160,15 +1520,89 @@ mod tests {
     #[test]
     fn where_a_value_came_from_is_said_and_what_the_next_start_has() {
         let mut entry = listed("temperature", "this run");
-        assert_eq!(came_from(&entry), "this run");
+        assert_eq!(came_from(&entry, None), "this run");
         entry.next = Some(crate::settings::Next {
             shown: Arc::from("0.7"),
             source: Arc::from("config file"),
+            came: Came::File,
         });
         assert_eq!(
-            came_from(&entry),
+            came_from(&entry, None),
             "this run · at the next start: 0.7, config file"
         );
+        // With a file, it is said whose it is.
+        assert_eq!(
+            came_from(&entry, Some(Origin::Own)),
+            "this run · at the next start: 0.7, the app's own file"
+        );
+        entry.next = None;
+        entry.like_the_file = true;
+        assert_eq!(
+            came_from(&entry, Some(Origin::Own)),
+            "this run, the same as at the next start"
+        );
+    }
+
+    #[test]
+    fn a_value_of_the_setup_file_is_said_to_be_of_the_file_that_was_read() {
+        let entry = Entry {
+            came: Came::File,
+            ..listed("temperature", "config file")
+        };
+        assert_eq!(came_from(&entry, Some(Origin::Own)), "the app's own file");
+        assert_eq!(
+            came_from(&entry, Some(Origin::Shared)),
+            "the acton-ai command's file"
+        );
+        assert_eq!(came_from(&entry, None), "config file");
+        // A default is of no file, whichever was read.
+        let entry = Entry {
+            came: Came::Default,
+            ..listed("temperature", "default")
+        };
+        assert_eq!(came_from(&entry, Some(Origin::Own)), "default");
+    }
+
+    #[test]
+    fn a_saved_change_the_open_chat_does_not_have_says_when_it_counts() {
+        let entry = listed("today's date", "config file");
+        let change = |kept| Change {
+            key: Arc::clone(&entry.key),
+            kept,
+            ..changed(Was::Value(Arc::from("")), None)
+        };
+        assert_eq!(not_yet(&entry, &[]), None);
+        assert_eq!(not_yet(&entry, &[change(Kept::ThisRun)]), None);
+        let line = not_yet(&entry, &[change(Kept::Saved)]).expect("a line");
+        assert!(line.contains("the next chat you open"));
+        let at_once = Entry {
+            at_once: true,
+            ..entry.clone()
+        };
+        assert_eq!(not_yet(&at_once, &[change(Kept::Saved)]), None);
+    }
+
+    #[test]
+    fn a_setting_read_when_a_chat_opens_is_not_said_to_count_from_the_next_message() {
+        let entry = Entry {
+            saves: true,
+            ..listed("today's date", "default")
+        };
+        assert_eq!(lasts_note(&entry), READ_NOTE);
+        assert_eq!(
+            standing_line(&asked(Keep::Saved, Standing::Made { note: None }), false),
+            "Changed and saved. It counts in the next chat you open."
+        );
+        let at_once = Entry {
+            at_once: true,
+            ..entry.clone()
+        };
+        assert_eq!(lasts_note(&at_once), keeps_note(true));
+        let rule = Entry {
+            key: Arc::from(APPROVAL),
+            ..at_once
+        };
+        assert_eq!(lasts_note(&rule), rule_note(true));
     }
 
     fn asked(keep: Keep, standing: Standing) -> Asked {
@@ -1182,32 +1616,38 @@ mod tests {
     #[test]
     fn what_became_of_a_change_is_said_in_a_sentence() {
         assert_eq!(
-            standing_line(&asked(Keep::ThisRun, Standing::Asking)),
+            standing_line(&asked(Keep::ThisRun, Standing::Asking), true),
             "Asking the engine"
         );
         assert_eq!(
-            standing_line(&asked(Keep::ThisRun, Standing::Made { note: None })),
+            standing_line(&asked(Keep::ThisRun, Standing::Made { note: None }), true),
             "Changed for now. It counts from your next message."
         );
         assert_eq!(
-            standing_line(&asked(
-                Keep::Saved,
-                Standing::Made {
-                    note: Some(Arc::from("Written without a lock."))
-                }
-            )),
+            standing_line(
+                &asked(
+                    Keep::Saved,
+                    Standing::Made {
+                        note: Some(Arc::from("Written without a lock."))
+                    }
+                ),
+                true
+            ),
             "Changed and saved. It counts from your next message. Written without a lock."
         );
         assert_eq!(
-            standing_line(&asked(Keep::Saved, Standing::Unknown)),
+            standing_line(&asked(Keep::Saved, Standing::Unknown), true),
             NOT_KNOWN
         );
         // A refusal is the reason as it was given, and nothing around it.
         assert_eq!(
-            standing_line(&asked(
-                Keep::Saved,
-                Standing::Refused(Arc::from("5 is outside what it takes."))
-            )),
+            standing_line(
+                &asked(
+                    Keep::Saved,
+                    Standing::Refused(Arc::from("5 is outside what it takes."))
+                ),
+                true
+            ),
             "5 is outside what it takes."
         );
     }
@@ -1238,6 +1678,8 @@ mod tests {
         );
         assert_eq!(takes_line(&Takes::Tokens), "tokens, above zero");
         assert_eq!(takes_line(&Takes::Dollars), "dollars, above zero");
+        // Zero is a price, so nothing is said of what it has to be above.
+        assert_eq!(takes_line(&Takes::Price), "dollars");
         assert_eq!(takes_line(&Takes::Other), "");
     }
 
@@ -1257,7 +1699,7 @@ mod tests {
              the field: raise"
         );
         // The line under the setting does not repeat the word.
-        let line = standing_line(&asked(Keep::ThisRun, Standing::Held(held())));
+        let line = standing_line(&asked(Keep::ThisRun, Standing::Held(held())), true);
         assert_eq!(line, "Nothing is changed until you have typed it.");
         assert!(NOTHING_YET.contains("as you typed it"));
         assert!(CAP_NOTE.contains("asks you to type"));
@@ -1270,12 +1712,27 @@ mod tests {
                 value: Some(Arc::from("5")),
                 ..first.clone()
             };
-            assert_eq!(cap_note(&there, false), Some(CAP_NOTE));
-            assert_eq!(cap_note(&first, false), Some(FIRST_CAP_NOTE));
+            assert_eq!(value_note(&there, false), Some(CAP_NOTE));
+            assert_eq!(value_note(&first, false), Some(FIRST_CAP_NOTE));
             // A file has its own count, which can be older than this run.
-            assert_eq!(cap_note(&first, true), None);
+            assert_eq!(value_note(&first, true), None);
         }
-        assert_eq!(cap_note(&Entry::default(), false), None);
+        assert_eq!(value_note(&Entry::default(), false), None);
+        // A price goes down only with the word, and the button says when
+        // there is none yet.
+        let first = Entry {
+            takes: Takes::Price,
+            ..Entry::default()
+        };
+        let there = Entry {
+            value: Some(Arc::from("3/15")),
+            ..first.clone()
+        };
+        for price in [&first, &there] {
+            assert_eq!(value_note(price, false), Some(PRICE_NOTE));
+        }
+        assert_eq!(change_label(&first), "Set a price");
+        assert_eq!(change_label(&there), "Change");
     }
 
     #[test]
@@ -1288,12 +1745,11 @@ mod tests {
                 .collect(),
             ..Entry::default()
         };
-        let stands = |used, cap| {
-            TokenCaps::new(
-                [(Arc::from("local"), TokenCap::exact(used, cap))]
-                    .into_iter()
-                    .collect(),
-            )
+        let stands = |used, cap| Caps {
+            tokens: [(Arc::from("local"), TokenCap::exact(used, cap))]
+                .into_iter()
+                .collect(),
+            ..Caps::default()
         };
 
         // Lowered below what the run has used.
@@ -1324,6 +1780,90 @@ mod tests {
             ..cap
         };
         assert_eq!(reached_line(&temperature, &stands(40, 30)), None);
+
+        // The cap on the sign-in speaks for every model of the plan.
+        let sign_in = Entry {
+            key: Arc::from(SIGN_IN_CAP),
+            path: ["budget", "chatgpt_tokens"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        let stands = |used| Caps {
+            sign_in: Some(TokenCap::exact(used, 30)),
+            ..Caps::default()
+        };
+        assert_eq!(
+            reached_line(&sign_in, &stands(40)).as_deref(),
+            Some(
+                "40 of 30 tokens used. The cap is reached, so the next message to any model of \
+                 your ChatGPT plan is refused."
+            )
+        );
+        assert_eq!(reached_line(&sign_in, &stands(20)), None);
+        // It says where nothing can count against it.
+        assert_eq!(counts_line(&sign_in, &stands(0), &[]), None);
+        let waits = Caps {
+            waits: true,
+            ..stands(0)
+        };
+        assert!(
+            counts_line(&sign_in, &waits, &[])
+                .is_some_and(|line| line.contains("nothing to count"))
+        );
+        assert_eq!(reached_line(&sign_in, &Caps::default()), None);
+    }
+
+    #[test]
+    fn a_cap_on_one_provider_says_what_it_counts() {
+        let cap = |kind: &str, provider: &str| Entry {
+            path: ["budget", kind, provider]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Entry::default()
+        };
+        let offers = [("plan", true), ("local", false)].map(|(provider, signed)| models::Offer {
+            provider: provider.to_owned(),
+            signed,
+            ..models::scripted()
+        });
+        let alone = |entry: &Entry, caps: &Caps| counts_line(entry, caps, &offers).is_some();
+        let free = Caps::default();
+        let held = Caps {
+            sign_in: Some(TokenCap::exact(0, 30)),
+            ..Caps::default()
+        };
+
+        assert!(alone(&cap("provider_tokens", "plan"), &free));
+        assert!(!alone(&cap("provider_tokens", "plan"), &held));
+        assert!(!alone(&cap("provider_tokens", "local"), &free));
+        assert!(!alone(&cap("providers", "plan"), &free));
+
+        // A provider with a further model counts both.
+        let with_another = [models::Offer {
+            provider: "local/big".to_owned(),
+            service: Some("local".to_owned()),
+            ..models::scripted()
+        }];
+        let together =
+            |kind, provider| together_line(&cap(kind, provider), &with_another).is_some();
+        assert!(together("provider_tokens", "local"));
+        assert!(together("providers", "local"));
+        assert!(!together("providers", "local/big"));
+        assert!(!together("providers", "plan"));
+
+        // In dollars, it is the provider's own spending.
+        let spent = Dollars::exact(420_000, Some(2_000_000));
+        let caps = Caps {
+            dollars: [(Arc::from("local"), spent)].into_iter().collect(),
+            ..Caps::default()
+        };
+        let of = |entry: &Entry| provider_spend(entry, &caps).copied();
+        assert_eq!(of(&cap("providers", "local")), Some(spent));
+        assert_eq!(of(&cap("providers", "plan")), None);
+        assert_eq!(of(&cap("provider_tokens", "local")), None);
     }
 
     #[test]
@@ -1369,10 +1909,12 @@ mod tests {
 
     #[test]
     fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
-        assert!(CAN_BE_CHANGED.contains("temperature"));
-        assert!(CAN_BE_CHANGED.contains("a cap in tokens or in dollars"));
-        assert!(CAN_BE_CHANGED.contains("asked before a change"));
-        assert!(CAN_BE_CHANGED.contains("under the message box"));
+        for saves in [true, false] {
+            assert!(can_be_changed(saves).contains("a button under it"));
+            assert!(can_be_changed(saves).contains("under the message box"));
+        }
+        assert!(can_be_changed(true).contains("the app's own file"));
+        assert!(can_be_changed(false).contains("there is none"));
         assert_eq!(
             pick_label(Picked::Model),
             "Pick the model under the message box"

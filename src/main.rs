@@ -18,6 +18,7 @@ use acton_ai_desktop::memory;
 use acton_ai_desktop::options::{self, Asked};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
+use acton_ai_desktop::skills;
 use acton_ai_desktop::spent;
 use acton_ai_desktop::theme;
 use acton_ai_desktop::ui::{self, Shell, Start};
@@ -35,7 +36,7 @@ fn source(account: Option<&AccountBridge>, background: Background) -> Source {
             answer_with: remembered.choice,
             effort: remembered.effort,
             account: account.plan.clone(),
-            background,
+            background: Box::new(background),
         }
     })
 }
@@ -85,6 +86,11 @@ fn main() -> anyhow::Result<ExitCode> {
         library::place::answers_here(asked.scripted),
         dirs::home_dir().as_deref(),
     );
+    // So does what they answer about a project's skills.
+    let skills = skills::wanted(
+        library::place::answers_here(asked.scripted),
+        dirs::home_dir().as_deref(),
+    );
     // What is remembered about projects is the command's too: the person's
     // own run finds it where the command keeps it.
     let remembered = memory::wanted(
@@ -101,6 +107,7 @@ fn main() -> anyhow::Result<ExitCode> {
             Background {
                 instructions: steering,
                 memory: remembered,
+                skills,
             },
         ),
         folder: engine::folder_here(asked.workspace.as_deref()),
@@ -123,6 +130,7 @@ fn main() -> anyhow::Result<ExitCode> {
             gpui_kit::init(cx);
             theme::install(cx);
             ui::init(cx);
+            cx.set_app_identity(env!("CARGO_PKG_NAME"), ui::APP_NAME);
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
             let options = WindowOptions {

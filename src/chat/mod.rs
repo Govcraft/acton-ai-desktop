@@ -1,18 +1,25 @@
 //! One conversation: its state machine and the actors that run it.
 
-mod command;
-pub mod gate;
+mod back;
+mod checking;
+pub mod drawing;
+pub mod front;
+mod intent;
+mod look;
 pub mod noted;
+mod outbox;
 pub mod proposal;
-pub mod session;
 pub mod state;
 pub mod tools;
-mod turn;
 
+pub use back::{Back, Came, Offer, Stands, Went};
+pub use checking::{Checking, Keeping, Proposing, Which};
+pub use intent::Intent;
+pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
-pub use session::Intent;
 pub use state::{
-    ChatView, Ending, EntryId, LiveView, Receipt, Retry, Role, Row, RunningView, Step,
+    ChatView, Ending, EntryId, LiveView, NotSent, NotTaken, Receipt, Retry, Returned, Role, Row,
+    RunningView, Said, Step, WentWithout,
 };
 pub use tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 

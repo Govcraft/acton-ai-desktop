@@ -6,26 +6,27 @@
 
 use std::time::{Duration, Instant};
 
+use acton_ai::attention::Standing;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window, div, px};
 
 use super::account::Picked;
 use super::window::{
-    Answering, Behind, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen, NewChat,
-    Reasoning,
+    Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen,
+    NewChat, Reasoning,
 };
 use super::wordmark::wordmark;
-use super::{ChatWindow, SetupNeeded, chrome, format};
+use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
-use crate::chat::{Queue, noted};
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
-use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
+use crate::library::{LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
 use crate::spent::Keeper;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::Folder;
+use crate::trust::started::StartedIn;
 
 /// How often the running time of a start is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -75,9 +76,12 @@ pub struct Shell {
     /// It is kept until an engine has started, so a start that fails does
     /// not end the chat.
     carried: Option<Carried>,
-    /// What the person had written and not sent when the last chat window
-    /// was replaced. The next one has it in its message box.
-    unsent: String,
+    /// What the next chat window has from the last one: above all what the
+    /// person had written and not sent when that was replaced.
+    brought: Brought,
+    /// Looks for what the draft names in the folder the window left, and
+    /// puts it into `brought`. The next chat window waits for it.
+    naming: Option<Task<()>>,
     /// Whether a saved chat the person picked is being taken and read.
     /// Another pick waits for that one.
     picking: bool,
@@ -93,12 +97,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        calling::bring_back(window, cx);
         let screen = Self::opening(opening, &start, false, window, cx);
         Self {
             folder: chrome::folder_named(start.folder.as_deref().ok()),
             start,
             carried: None,
-            unsent: String::new(),
+            brought: Brought::default(),
+            naming: None,
             picking: false,
             screen,
         }
@@ -111,6 +117,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
+        // Until there is a chat, nothing is known about how it stands.
+        let folder = chrome::folder_named(start.folder.as_deref().ok());
+        window.set_window_title(&calling::title(Standing::Quiet, &folder));
         match opening {
             Opening::Refused(problem) => Self::setup(&problem, start, keeps_chat, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
@@ -154,7 +163,7 @@ impl Shell {
         };
         self.remember(choice);
         // The messages that wait go with the chat.
-        self.unsent = chat.read(cx).draft(cx);
+        self.brought = Self::the_same_chat(chat.read(cx), cx);
         let carried = shutdown.carried();
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         // The chat goes on with the effort it has. That is not always the
@@ -170,28 +179,74 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
-    /// Starts over in the folder the person picked: the engine that runs is
-    /// stopped and another is started with its tools in that folder. The
-    /// window says it is loading in between, as it did the first time.
+    /// What a window brings along for another chat than the one it has.
+    fn another_chat(chat: &ChatWindow, cx: &App) -> Brought {
+        let draft = chat.unsent(cx);
+        Brought {
+            dropped: chat.dropped_in(&draft),
+            draft,
+            pictures: chat.unsent_pictures(),
+            names: chat.names_from_before(),
+            at: chat.opens_at(),
+            ..Brought::default()
+        }
+    }
+
+    /// Goes to `folder` with the next engine, and brings along what the
+    /// person had written in `chat`.
+    fn move_to(&mut self, folder: Folder, chat: &Entity<ChatWindow>, cx: &mut Context<Self>) {
+        self.brought = Self::another_chat(chat.read(cx), cx);
+        if folder != self.start.folder {
+            // What the draft names behind an `@` was picked in the folder
+            // the window leaves. The disk may be a slow one, so the window
+            // looks beside its own work, while the next engine starts.
+            let taking = chat.read(cx).taking_from_here(self.brought.draft.clone());
+            let looking = cx.background_spawn(async move { taking() });
+            self.naming = Some(cx.spawn(async move |this, cx| {
+                let taken = looking.await;
+                let _ = this.update(cx, |this, _| this.brought.takes(taken));
+            }));
+        }
+        self.start.folder = folder;
+        self.folder = chrome::folder_named(self.start.folder.as_deref().ok());
+    }
+
+    /// What a window brings along for the chat it has.
+    fn the_same_chat(chat: &ChatWindow, cx: &App) -> Brought {
+        let draft = chat.draft(cx);
+        Brought {
+            dropped: chat.dropped_in(&draft),
+            draft,
+            pictures: chat.pictures_beside(),
+            names: chat.names_from_before(),
+            from: chat.came_from(),
+            typed: chat.sent_here(),
+            at: chat.stands_at(),
+        }
+    }
+
+    /// Starts over in the folder the person picked, which the window has
+    /// looked at, or without tools where they go back to none: the engine
+    /// that runs is stopped and another is started with its tools in that
+    /// folder. The window says it is loading in between, as it did the
+    /// first time.
     fn start_in(
         &mut self,
         chat: &Entity<ChatWindow>,
-        folder: &std::path::Path,
+        folder: Folder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.unsent = chat.read(cx).unsent(cx);
-        self.start.folder = engine::folder_here(Some(folder));
+        self.move_to(folder, chat, cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
             self.start.folder.clone(),
             Some(&self.start.library.shelf),
         );
-        self.folder = chrome::folder_named(self.start.folder.as_deref().ok());
         self.show(opening, window, cx);
     }
 
@@ -202,7 +257,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.unsent = chat.read(cx).unsent(cx);
+        self.brought = Self::another_chat(chat.read(cx), cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
@@ -229,10 +284,20 @@ impl Shell {
         self.picking = true;
         let shelf = self.start.library.shelf.clone();
         let picked = listed.clone();
-        let taking = self
-            .start
-            .workers
-            .spawn(async move { shelf.open(&picked).await });
+        let here = self.start.folder.clone().ok();
+        let taking = self.start.workers.spawn(async move {
+            let reopened = shelf.open(&picked).await?;
+            // The disk may be a slow one, and nothing waits here.
+            let folder = reopened.chat.folder().map(str::to_owned);
+            let kept = folder.clone();
+            let looking = tokio::task::spawn_blocking(move || {
+                StartedIn::of(folder.as_deref(), here.as_deref())
+            });
+            let started = looking
+                .await
+                .unwrap_or_else(|error| StartedIn::unseen(kept, error.to_string()));
+            Ok((reopened, started))
+        });
         let chat = chat.downgrade();
         cx.spawn_in(window, async move |this, cx| {
             let taken = taking
@@ -242,53 +307,60 @@ impl Shell {
                 this.picking = false;
                 // The window that asked has gone: the chat is let go.
                 let Some(chat) = chat.upgrade() else {
+                    if let Ok((reopened, _)) = taken {
+                        this.let_go(&reopened);
+                    }
                     return;
                 };
                 match taken {
                     // The window says whether the chat may go on at once.
                     // If the person has to be asked first, the window
                     // keeps the chat and says so with `ChatAllowed`.
-                    Ok(reopened) => {
-                        let allowed = chat.update(cx, |chat, cx| chat.read(listed, reopened, cx));
-                        if let Some(reopened) = allowed {
-                            this.go_on_with(&chat, reopened, window, cx);
+                    Ok((reopened, started)) => {
+                        let allowed =
+                            chat.update(cx, |chat, cx| chat.read(listed, reopened, started, cx));
+                        if let Some(allowed) = allowed {
+                            this.go_on_with(&chat, allowed, window, cx);
                         }
                     }
-                    Err(why) => chat.update(cx, |chat, cx| chat.not_opened(&why, cx)),
+                    Err(why) => {
+                        chat.update(cx, |chat, cx| chat.not_opened(&why, window, cx));
+                    }
                 }
             });
         })
         .detach();
     }
 
+    /// Lets go of a saved chat that was opened and that nobody goes on with.
+    fn let_go(&self, reopened: &Reopened) {
+        let chat = reopened.chat.id().clone();
+        self.start.library.intents.send(LibraryIntent::LetGo(chat));
+    }
+
     /// Goes on with a saved chat: the engine that runs is stopped and
     /// another is started that has the chat, as it does for a model the
-    /// engine was not started with.
+    /// engine was not started with. The next engine has its tools in the
+    /// folder the chat was started in, where that can be used.
     fn go_on_with(
         &mut self,
         chat: &Entity<ChatWindow>,
-        reopened: Reopened,
+        ChatAllowed { reopened, folder }: ChatAllowed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The engine was taken meanwhile, for another model or folder. The
-        // chat that was picked is let go with `reopened`.
+        // The engine was taken meanwhile, for another model or folder.
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+            self.let_go(&reopened);
             return;
         };
-        self.unsent = chat.read(cx).unsent(cx);
-        let Reopened {
-            chat,
-            said,
-            history,
-            notes,
-        } = reopened;
-        let carried = Carried {
-            messages: history,
-            rows: noted::drawn(&said, &notes),
-            queue: Queue::default(),
-            saved: Some(chat),
-        };
+        let from = self.start.folder.clone();
+        // It was looked at when the chat was read, and after a question.
+        let to = folder.map_or_else(|| from.clone(), Ok);
+        let moves = to != from;
+        self.move_to(to, chat, cx);
+        self.brought.from = moves.then_some(from);
+        let carried = Carried::from(reopened);
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         let opening = engine::reopen_carrying(
             shutdown,
@@ -360,6 +432,10 @@ impl Shell {
 
         let engine = cx.spawn_in(window, async move |this, cx| {
             let opened = engine.opened().await;
+            // What the person had written is there before the window is.
+            if let Ok(Some(naming)) = this.update(cx, |this, _| this.naming.take()) {
+                naming.await;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.screen = match opened {
                     Ok(Opened {
@@ -367,6 +443,7 @@ impl Shell {
                         bridge,
                         tools,
                         running,
+                        joins_again,
                         ..
                     }) => {
                         // The chat that was between two engines is in
@@ -380,19 +457,24 @@ impl Shell {
                             bridge,
                             settings: engine.settings(),
                             changes: engine.settings_intents(),
+                            catalog: engine.catalog(),
                             files: engine.instructions(),
                             answers: engine.instruction_intents(),
+                            skills: engine.skills(),
+                            calls: engine.calls(),
                             memory: engine.memory(),
                             facts: engine.facts(),
+                            mentions: engine.mentions(),
                             own_instructions: engine.own_instructions(),
                             shutdown: Shutdown::new(engine, workers),
                             running,
                             tools,
+                            joins_again,
                         };
                         let account = this.start.account.clone();
-                        let unsent = std::mem::take(&mut this.unsent);
+                        let brought = std::mem::take(&mut this.brought);
                         let chat = cx.new(|cx| {
-                            ChatWindow::new(behind, account.as_ref(), chats, unsent, window, cx)
+                            ChatWindow::new(behind, account.as_ref(), chats, brought, window, cx)
                         });
                         cx.subscribe_in(
                             &chat,
@@ -405,8 +487,8 @@ impl Shell {
                         cx.subscribe_in(
                             &chat,
                             window,
-                            |this, chat, ChatAllowed(reopened), window, cx| {
-                                this.go_on_with(chat, reopened.clone(), window, cx);
+                            |this, chat, allowed: &ChatAllowed, window, cx| {
+                                this.go_on_with(chat, allowed.clone(), window, cx);
                             },
                         )
                         .detach();
@@ -434,7 +516,7 @@ impl Shell {
                             &chat,
                             window,
                             |this, chat, FolderChosen(folder), window, cx| {
-                                this.start_in(chat, folder, window, cx);
+                                this.start_in(chat, folder.clone(), window, cx);
                             },
                         )
                         .detach();

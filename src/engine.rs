@@ -3,51 +3,64 @@
 //! This is wiring only: the engine, the actors and the bridge are connected
 //! here and nothing is decided here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::agreements::Agreements;
+use acton_ai::approval::desk::Approvals;
+use acton_ai::attention::Attention;
 use acton_ai::chatgpt::ChatGpt;
-use acton_ai::config::ActonAIConfig;
-use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unasked};
-use acton_ai::conversation::Conversation;
+use acton_ai::config::conversation::ConversationSettings;
+use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
+use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::launch::LaunchEvent;
+use acton_ai::memory::FactStoreConfig;
 use acton_ai::memory::facts::window_holds_memory;
-use acton_ai::memory::{FactStoreConfig, MemoryTools};
 use acton_ai::messages::Message;
-use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
+use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig, SamplingParams};
 use acton_ai::providers::ProviderInfo;
-use acton_ai::shell::{Shell, ShellOptions};
+use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
+use acton_ai::safe_defaults::{SafeStart, WorkFolder};
+use acton_ai::session::row;
+use acton_ai::session::sessions::{Session, Sessions};
+use acton_ai::shell::ShellOptions;
+use acton_ai::types::ConversationId;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
+use crate::calling::{self, Caller};
 use crate::caps::{Books, Counted};
-use crate::chat::gate::Gate;
-use crate::chat::proposal::{self, Asker};
-use crate::chat::session::{self, Session};
+use crate::catalog::{self, Catalog};
+use crate::chat::drawing::finished;
+use crate::chat::front::{self, Front};
 use crate::chat::state::Answers;
-use crate::chat::{ChatView, Queue, Row};
+use crate::chat::{ChatView, Queue, Row, WasSent};
+use crate::copies;
 use crate::instructions::{self, Wanted};
-use crate::library::{ChatId, OpenChat, Shelf};
+use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
-use crate::models::{self, Capped, PlanCap, Running};
+use crate::mention;
+use crate::missing::Missing;
+use crate::models::{self, Running};
+use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
+use crate::records;
+use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
-use crate::skills::{self, Skill};
+use crate::skills;
 use crate::spent::{self, Keeper, Spent};
-use crate::trust::{
-    self, Changes, Closed, Confinement, Folder, NoFolder, Reach, Safeguards, Sandbox, Tools,
-};
+use crate::trust::{self, Changes, Closed, Folder, NoFolder, Safeguards, Sandbox, Tools};
+use crate::typed;
 
 /// What the model is told it is, where the person says nothing about it.
 const ROLE: &str = "You are a helpful assistant in a desktop app.";
@@ -80,51 +93,11 @@ fn system_prompt(own: Option<&str>, tools: &ToolSetup, of_skills: Option<&str>) 
     }
 }
 
-/// What the model is told about a setting that only the person can change:
-/// where in the window they do it. The engine has said before this that
-/// nothing changed and that the person was not asked.
-///
-/// `key` is the setting's place in a setup file, and empty for a name the
-/// engine does not know.
-fn where_to_change(key: &[&str]) -> String {
-    let place = match key {
-        // Which model answers, and how much it reasons, is picked where
-        // the next message is written.
-        ["default_provider"] | ["providers", _, "model" | "reasoning_effort"] => {
-            "They pick the model and its effort under the message box."
-        }
-        _ => {
-            "The Settings page, at the foot of the sidebar, lists every setting and says how each \
-             one is changed."
-        }
-    };
-    format!("Tell them where it is done. {place}")
-}
-
-/// Starts the tool a model looks up its settings with and proposes changes
-/// to them.
-///
-/// The provider is left out of what it may propose: which one answers
-/// decides where the chat is sent, and the window asks about that itself.
-async fn settings_tool(ai: &ActonAI, asker: &SupervisedChild) -> Option<StartedSettingsTool> {
-    let asker = asker.current()?;
-    Some(
-        SettingsTool::for_runtime(ai)
-            .asker(asker)
-            .may_propose([Proposable::Effort, Proposable::Temperature])
-            .for_the_person(|unasked: &Unasked| {
-                let key: Vec<&str> = unasked.key.iter().flatten().map(String::as_str).collect();
-                where_to_change(&key)
-            })
-            .start()
-            .await,
-    )
-}
-
 /// What an engine has of the `AGENTS.md` files.
 struct Steering {
-    /// The way to them for a turn. `None` for an engine that uses none.
-    guided: Option<session::Guided>,
+    /// The engine's actor that has them. `None` for an engine that uses
+    /// none.
+    by: Option<ActorHandle>,
     /// Where a window reads them.
     files: instructions::Feed,
     /// Where a window answers about them.
@@ -132,22 +105,19 @@ struct Steering {
 }
 
 /// Starts what finds the `AGENTS.md` files of a chat whose tools work in
-/// `folder`, and has the person asked about them. `base` is what the model
-/// is told before any of them, and what `memory` told it stands after them.
+/// `folder`, and has the person asked about them.
 async fn steer(
     runtime: &mut ActorRuntime,
     workspace: &SupervisorHandle,
     wanted: Wanted,
     folder: Option<PathBuf>,
-    base: Arc<str>,
-    memory: Option<Remembering>,
 ) -> anyhow::Result<Steering> {
     let (answered, inlet) = instructions::intents();
     let places = match wanted {
         Wanted::On(places) => places,
         Wanted::Off(why) => {
             return Ok(Steering {
-                guided: None,
+                by: None,
                 files: instructions::Feed::none(why),
                 answered,
             });
@@ -181,7 +151,7 @@ async fn steer(
             .spawn(instructions::carry(inlet, by.clone())),
     );
     Ok(Steering {
-        guided: Some(session::Guided { by, base, memory }),
+        by: by.current(),
         files: instructions::Feed::of(files),
         answered,
     })
@@ -216,12 +186,19 @@ async fn remember(
         },
         window,
     };
-    memory::open(runtime, &facts, ai.time_source().clone(), folder, chat)
-        .await
-        .map_err(|why| {
-            tracing::warn!(%why, "the chat goes on without project memory");
-            memory::Off::Unopened(Arc::from(why))
-        })
+    memory::open(
+        runtime,
+        &facts,
+        ai.secret_source(),
+        ai.time_source().clone(),
+        folder,
+        chat,
+    )
+    .await
+    .map_err(|why| {
+        tracing::warn!(%why, "the chat goes on without project memory");
+        memory::Off::Unopened(Arc::from(why))
+    })
 }
 
 /// Starts what the person goes through the project's facts with. `None`
@@ -237,7 +214,7 @@ async fn facts_of(
 ) -> Option<FactsBridge> {
     let store = match remembering {
         Some(memory) => desk::Store::Held(memory.store().clone()),
-        None => desk::Store::At(kept?, ai.time_source().clone()),
+        None => desk::Store::At(kept?, ai.secret_source(), ai.time_source().clone()),
     };
     desk::start(runtime, workspace, folder?, store)
         .await
@@ -245,8 +222,24 @@ async fn facts_of(
         .ok()
 }
 
-/// The root of the app's own actors. It starts each conversation's session
-/// and starts it again if it ever ends by accident.
+/// Starts what finds the project's files for an `@`, and reads the pictures
+/// a message names. `None` where the model works in no folder: it could
+/// read none of them.
+async fn files_of(
+    runtime: &ActorRuntime,
+    workspace: &SupervisorHandle,
+    ai: &ActonAI,
+    folder: Option<&Path>,
+) -> Option<(mention::Files, mention::Bridge)> {
+    folder?;
+    mention::start(runtime, workspace, ai.project_files())
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "no file can be named with an @"))
+        .ok()
+}
+
+/// The root of the app's own actors. It starts each of them again if one
+/// ever ends by accident.
 #[acton_actor]
 struct Workspace;
 
@@ -254,31 +247,37 @@ struct Workspace;
 #[derive(Debug)]
 pub struct Engine {
     ai: ActonAI,
-    /// The engine's side of the chat: its history and what answers it.
-    conversation: Conversation,
-    /// Where the session publishes the chat as the window draws it.
+    /// The chat as it is open now. Its session closes before the engine
+    /// stops.
+    standing: watch::Receiver<Standing>,
+    /// Where the front publishes the chat as the window draws it.
     published: watch::Sender<ChatView>,
     /// Where the settings actor publishes what the engine holds.
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
     changes_asked: settings::Intents,
+    /// Where the catalog publishes the models each provider has.
+    catalog: watch::Sender<Catalog>,
+    /// Where the window says what the person does with them.
+    models_asked: catalog::Intents,
     /// Where a window reads the `AGENTS.md` files.
     files: instructions::Feed,
     /// Where the window says what the person answers about them.
     files_answered: instructions::Intents,
     /// For telling the intent carrier that the app is closing.
     intents: Intents,
-    /// The session, across its restarts.
-    session: SupervisedChild,
+    /// The way to say whether the person is there, and to read what they
+    /// are to be told.
+    calls: calling::Bridge,
+    /// What stands between the window and the session, across its restarts.
+    front: SupervisedChild,
     /// The settings actor, across its restarts.
     listing: SupervisedChild,
-    /// The tool the model looks up its settings with, where it has tools.
-    settings_tool: Option<StartedSettingsTool>,
     /// The root of the app's own actors, which stops before the engine.
     workspace: ActorHandle,
-    /// What every call that can change something has to pass, when the
-    /// window is the one that decides.
-    gate: Option<Gate>,
+    /// The engine's approval desk, which every call that can change
+    /// something has to pass. `None` when the model has no tools.
+    approvals: Option<Approvals>,
     /// What the setup said about changes.
     changes: Option<Changes>,
     /// Why the model has no tools, when it has none.
@@ -287,16 +286,22 @@ pub struct Engine {
     safeguards: Safeguards,
     /// The MCP servers this engine is connected to.
     servers: Arc<[Server]>,
-    /// The skills this engine has read, where the setup says to look.
-    skills: Option<Arc<[Skill]>>,
+    /// The way to the skills this engine has read, and for what the person
+    /// answers about a project's.
+    skills: skills::Bridge,
+    /// What the setup names and this engine started without.
+    missing: Missing,
     /// What is remembered about the project, or why this chat has none.
     memory: Result<Remembering, memory::Off>,
     /// The way to the project's facts, for the person to go through.
     facts: Option<FactsBridge>,
+    /// The way to the project's files, for the person to name one in a
+    /// message.
+    mentions: Option<mention::Bridge>,
     /// What the person's setup has the model told with every message.
     own_instructions: Option<Arc<str>>,
-    /// The saved chat this engine writes to, held open for as long as the
-    /// engine or one that takes the chat over is there.
+    /// Which of the saved chats this is. The store has it claimed for this
+    /// engine until its session closes.
     saved: Option<OpenChat>,
     /// Where this run's count against the caps is kept between engines.
     /// It is told what this engine used when the engine stops.
@@ -380,17 +385,18 @@ impl ToolSetup {
     }
 
     /// The same tools, unless nothing would keep them out of
-    /// one of `closed`: then none, with that reason. See
+    /// one of `closed`: then none, with that reason. `lists` says whether
+    /// the setup lists tools that run without a question. See
     /// [`trust::apart_from`].
     #[must_use]
-    pub fn kept_from(self, closed: &Closed) -> Self {
+    pub fn kept_from(self, closed: &Closed, lists: bool) -> Self {
         match self {
             Self::In {
                 folder,
                 changes,
                 sandbox,
             } => Self::of(
-                trust::apart_from(Ok(folder), closed, changes),
+                trust::apart_from(Ok(folder), closed, lists),
                 changes,
                 sandbox,
             ),
@@ -407,12 +413,33 @@ impl ToolSetup {
         }
     }
 
-    /// How the tools' folder lies to the folders of `kept`.
-    fn reach(&self, kept: &[PathBuf]) -> Reach {
-        match self {
-            Self::In { folder, .. } => trust::reach(folder, kept),
-            Self::Off(_) => Reach::Apart,
-        }
+    /// The engine's safe start for these tools: what it closes to them
+    /// besides what it closes by itself, and the settings `file` it lets
+    /// them read and not change.
+    ///
+    /// The engine knows the folders of the ChatGPT sign-ins, what the
+    /// person agreed to, and their settings in the usual places. The app
+    /// names what is its own.
+    ///
+    /// Every call that could change something goes to `approvals`, the
+    /// engine's desk for that, which refuses it until somebody staffs it.
+    fn start(
+        &self,
+        closed: &Closed,
+        file: Option<&Path>,
+        approvals: Option<&Approvals>,
+    ) -> SafeStart {
+        let start = match self {
+            Self::In { folder, .. } => closed
+                .own
+                .iter()
+                .fold(SafeStart::new(folder), SafeStart::own_files),
+            // Without tools there is nothing to keep out of them.
+            Self::Off(_) => SafeStart::without_tools(),
+        };
+        let start = approvals.into_iter().fold(start, SafeStart::ask_through);
+        let start = closed.sign_ins.iter().fold(start, SafeStart::sign_in);
+        file.into_iter().fold(start, SafeStart::settings_file)
     }
 }
 
@@ -421,19 +448,34 @@ impl ToolSetup {
 /// A provider is fixed when an engine starts, so a model the engine was
 /// not started with needs a new engine. The chat is not ended for that:
 /// its history goes to the new engine's conversation, and its rows to the
-/// new session, as they were drawn.
+/// new session and, as they were drawn, to the window.
+///
+/// It holds nothing. The engine it came from lets go of a saved chat as it
+/// stops, and the next one takes it as it starts.
 #[derive(Clone, Debug, Default)]
 pub struct Carried {
     /// The engine's history of the chat.
     pub messages: Vec<Message>,
-    /// The finished rows, as the window drew them.
+    /// Those of the messages that the person added to the chat's last
+    /// question while the model worked on it. The engine has to know them
+    /// to find the question when it is tried again.
+    pub added: Vec<Message>,
+    /// What is over in the chat, as the engine's session has it.
+    pub said: Arc<[row::Row]>,
+    /// The same, as the window drew it. Empty for a chat it has not drawn
+    /// yet, which is drawn as the engine starts.
     pub rows: Arc<[Row]>,
     /// What the person sent that waits for its turn. It goes on waiting
     /// behind the new engine, and goes when that has started.
     pub queue: Queue,
-    /// The saved chat it is, held open for writing. `None` for a chat
-    /// that is not saved.
+    /// What the last turn sent the model.
+    pub context: Option<Arc<ContextAt>>,
+    /// Which saved chat it is. `None` for a chat that is not saved.
     pub saved: Option<OpenChat>,
+    /// The conversation the store had for it when an engine last took it.
+    /// It has another one after somebody went back in the chat. `None`
+    /// where no engine could take it yet.
+    pub conversation: Option<ConversationId>,
 }
 
 impl Carried {
@@ -442,6 +484,101 @@ impl Carried {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.queue.is_empty()
     }
+}
+
+/// A saved chat the person opened: its rows are drawn anew, and nothing
+/// waits in it.
+impl From<Reopened> for Carried {
+    fn from(reopened: Reopened) -> Self {
+        let Reopened { chat, taken, rows } = reopened;
+        Self {
+            conversation: Some(taken.opened.session.conversation_id),
+            messages: taken.opened.history,
+            added: taken.opened.added,
+            said: rows,
+            saved: Some(chat),
+            ..Self::default()
+        }
+    }
+}
+
+/// Takes the saved chat an engine is to go on with. `None` where it cannot
+/// be saved, and then the chat goes on all the same: the list of chats says
+/// why, and an engine after this one tries again.
+///
+/// Nobody had the chat since the engine before, so another window may have
+/// gone on with it. What is carried knows nothing of that, and stays out of
+/// it: it goes on as a chat of its own, and the list says so.
+async fn taken(carried: Option<&mut Carried>) -> Option<Taken> {
+    let carried = carried?;
+    let chat = carried.saved.clone()?;
+    let taken = claimed(&chat).await?;
+    match went_on(&taken, carried).await {
+        Ok(false) => Some(taken),
+        Ok(true) => {
+            chat.leave().await;
+            chat.went_on_elsewhere().await;
+            let own = chat.another();
+            carried.saved = Some(own.clone());
+            carried.conversation = None;
+            claimed(&own).await
+        }
+        Err(why) => {
+            tracing::warn!(%why, chat = %chat.id(), "a chat goes on without being saved");
+            chat.leave().await;
+            chat.was_not_saved(why).await;
+            None
+        }
+    }
+}
+
+/// Whether somebody else went on with the chat `taken` for `carried`, or
+/// went back in it. A chat with nothing in it is one the store made anew.
+async fn went_on(taken: &Taken, carried: &Carried) -> Result<bool, Arc<str>> {
+    let Taken { opened, store } = taken;
+    if opened.history.is_empty() {
+        return Ok(false);
+    }
+    let now = &opened.session.conversation_id;
+    if carried.conversation.as_ref().is_some_and(|it| it != now) {
+        return Ok(true);
+    }
+    let kept = opened.rows(store).await;
+    let kept = kept.map_err(|error| Arc::<str>::from(error.to_string()))?;
+    Ok(holds_more(&kept, &carried.said))
+}
+
+/// Has the store open `chat` for this app, or says why it does not.
+async fn claimed(chat: &OpenChat) -> Option<Taken> {
+    match chat.take().await {
+        Ok(taken) => Some(taken),
+        Err(why) => {
+            tracing::warn!(?why, chat = %chat.id(), "a chat goes on without being saved");
+            chat.was_not_saved(opening::refused(&why)).await;
+            None
+        }
+    }
+}
+
+/// What the person asked for in the window, over what the chat was saved
+/// with: `provider` answers, and with `effort` where they picked one.
+fn asked_for(taken: Option<&Taken>, provider: &str, effort: Effort) -> ConversationSettings {
+    let kept = taken.map(|taken| taken.opened.settings.clone());
+    kept.unwrap_or_default()
+        .asked_for(Some(provider.to_owned()), sampling(effort))
+}
+
+/// The sampling settings a chat is opened with: the effort the person
+/// picked, if they picked one.
+///
+/// Whatever is left unset is the provider's own, which is where a setup
+/// file's settings for it are and where the engine makes a change to them.
+/// What is set here wins over the provider's own and would hide a later
+/// change, so a temperature is never set.
+fn sampling(effort: Effort) -> SamplingParams {
+    effort.map_or_else(SamplingParams::default, |effort| {
+        SamplingParams::default().with_reasoning_effort(effort)
+    })
 }
 
 /// What to start the engine with.
@@ -475,6 +612,9 @@ pub struct Launch {
     pub instructions: Wanted,
     /// Whether the chat has project memory, and which facts it uses.
     pub memory: memory::Wanted,
+    /// Where the person and a project keep skills by custom. `None` reads
+    /// only the ones the setup names.
+    pub skills: Option<skills::Places>,
     /// The person's own instructions, which the model is given with every
     /// message. `None` leaves it at the app's few words.
     pub own_instructions: Option<Arc<str>>,
@@ -498,6 +638,7 @@ impl Launch {
             spent: None,
             instructions: Wanted::Off(instructions::Off::ThisRun),
             memory: memory::Wanted::Off(memory::Off::ThisRun),
+            skills: None,
             own_instructions: None,
         }
     }
@@ -526,31 +667,54 @@ async fn starts_with(spent: Option<&Keeper>, model: &Model) -> Spent {
 /// The file the engine may write a saved setting to: the setup file, when
 /// it is the app's own.
 ///
-/// The engine's configuration keeper writes to the file it is told the
-/// configuration came from. The app only reads the `acton-ai` command's
-/// file, so the keeper is never told of that one, and an engine started
-/// from it can change a setting for its own run and no further.
+/// The app only reads the `acton-ai` command's file, so an engine started
+/// from that one can change a setting for its own run and no further.
 fn written_by_the_keeper(source: Option<&Candidate>) -> Option<&Path> {
     source
         .filter(|source| source.origin == Origin::Own)
         .map(|source| source.file.as_path())
 }
 
+/// Names the setup file to the engine, whose configuration keeper then says
+/// which values are the file's and follows its edits. It writes a saved
+/// setting to the app's own file only: any other is given to it as somebody
+/// else's, which it reads and never writes.
+fn started_from(builder: ActonAIBuilder, source: Option<&Candidate>) -> ActonAIBuilder {
+    let Some(source) = source else {
+        return builder;
+    };
+    let builder = builder.config_file(&source.file);
+    if written_by_the_keeper(Some(source)).is_some() {
+        builder
+    } else {
+        builder.config_file_is_only_read()
+    }
+}
+
 /// Takes what the engine says while it starts.
 ///
-/// What it says about a sign-in inside the tools' folder goes to the
-/// window, through `said`. The rest is written to the log, as the engine
-/// writes it when nobody listens.
+/// What it says about a server or skills it starts without goes to the
+/// window through `said`. What it says about a sign-in inside the tools'
+/// folder is asked of the engine once it runs (`ActonAI::safeguards`).
+/// The rest is written to the log, as the engine writes it when nobody
+/// listens.
 fn hearing(
     builder: ActonAIBuilder,
-    said: runtime::mpsc::UnboundedSender<Arc<str>>,
+    said: runtime::mpsc::UnboundedSender<LaunchEvent>,
 ) -> ActonAIBuilder {
     builder.launch_reporter(move |event| match event {
-        LaunchEvent::Safeguard { text } => {
-            tracing::warn!("{text}");
-            // The engine that started is the only one that reads these.
-            // One that did not start has nobody to tell.
-            let _ = said.send(Arc::from(text));
+        LaunchEvent::Safeguard { text } => tracing::warn!("{text}"),
+        // The engine that started is the only one that reads these. One
+        // that did not start has nobody to tell.
+        //
+        // Why it failed may name a key, so it is not logged from here.
+        LaunchEvent::McpServerFailed { ref server, .. } => {
+            tracing::warn!(server, "an MCP server did not start");
+            let _ = said.send(event);
+        }
+        LaunchEvent::SkillPathFailed { ref path, .. } => {
+            tracing::warn!(path = %path.display(), "a path for skills could not be read");
+            let _ = said.send(event);
         }
         LaunchEvent::Waiting {
             provider,
@@ -558,6 +722,8 @@ fn hearing(
             text,
         } => tracing::warn!(provider, model, "{text}"),
         LaunchEvent::Notice { provider, text } => tracing::warn!(provider, "{text}"),
+        // The settings page says it beside the cap (`caps::Caps::waits`).
+        LaunchEvent::BudgetNotice { text } => tracing::info!("{text}"),
         LaunchEvent::McpNotice { server, text } => tracing::info!(server, "{text}"),
         other => tracing::warn!(?other, "the engine said something while it started"),
     })
@@ -578,9 +744,10 @@ fn with_model(
     builder: ActonAIBuilder,
     model: Model,
     tools: &ToolSetup,
+    start: SafeStart,
     answer_with: Option<&str>,
 ) -> anyhow::Result<ActonAIBuilder> {
-    let builder = with_providers(builder, model, tools)?;
+    let builder = with_providers(builder, model, tools, start)?;
     Ok(match answer_with {
         Some(provider) => builder.default_provider(provider),
         None => builder,
@@ -592,17 +759,18 @@ fn with_providers(
     builder: ActonAIBuilder,
     model: Model,
     tools: &ToolSetup,
+    start: SafeStart,
 ) -> anyhow::Result<ActonAIBuilder> {
     match model {
         // The built-in model reads no file. The engine is still told the
         // window's rule about changes, so the settings page can change it.
-        Model::Scripted(pace) => Ok(configured(builder, ActonAIConfig::default(), tools)?
+        Model::Scripted(pace) => Ok(configured(builder, ActonAIConfig::default(), tools, start)?
             .provider_client(
                 scripted::PROVIDER,
                 ProviderConfig::custom(scripted::MODEL),
                 Arc::new(ScriptedModel::new(pace)),
             )),
-        Model::Configured(config) => configured(builder, *config, tools),
+        Model::Configured(config) => configured(builder, *config, tools, start),
         Model::Signed(signed) => {
             let Signed {
                 config,
@@ -610,7 +778,7 @@ fn with_providers(
                 plan,
                 apart,
             } = *signed;
-            let builder = configured(builder, config, tools)?.chatgpt_service(service);
+            let builder = configured(builder, config, tools, start)?.chatgpt_service(service);
             // A provider serves one model, so each of the plan's models is
             // a provider of its own.
             let builder = plan.into_iter().fold(builder, |builder, model| {
@@ -628,67 +796,47 @@ fn with_providers(
 }
 
 /// Gives the builder the providers and the rules of a setup, and the
-/// model its tools where it has any.
+/// model its tools where it has any, by the engine's safe `start` for them:
+/// confined to their folder, and in the default sandbox where the setup has
+/// no `[sandbox]` section.
+///
+/// For a model without tools the start leaves out the setup's sandbox, its
+/// rules for tools, its servers and its skills.
 fn configured(
     builder: ActonAIBuilder,
-    mut config: ActonAIConfig,
+    config: ActonAIConfig,
     tools: &ToolSetup,
+    start: SafeStart,
 ) -> anyhow::Result<ActonAIBuilder> {
-    let applied = match tools {
+    let config = match tools {
         ToolSetup::In {
             folder,
             changes,
             sandbox,
         } => {
             // The engine is told the window's own rule about changes, the
-            // one the gate starts with, so that the settings page can
-            // change it while the engine runs. It is never told what the
-            // file says.
+            // one its approval desk starts with, so that the settings page
+            // can change it while the engine runs. It is never told what
+            // the file says.
             let config = setup::with_approval(config, *changes);
             let config = servers::started_in(config, folder);
             let config = skills::looked_for_in(config, folder);
-            trust::confine(builder, config, folder, *sandbox)
+            match sandbox {
+                Sandbox::AsSetUp => config,
+                Sandbox::Off => ActonAIConfig {
+                    sandbox: Some(SandboxFileConfig {
+                        enabled: Some(false),
+                        ..SandboxFileConfig::default()
+                    }),
+                    ..config
+                },
+            }
         }
-        // The setup's rules for tools mean nothing to a model that has
-        // none, and a sandbox nobody uses must not stop the app starting.
-        // The servers are left out too: their tools are tools, and nobody
-        // is asked about a call here. So are the skills, which the model
-        // reads with tools and which are mostly about using them.
-        ToolSetup::Off(_) => {
-            config.mcp_servers.clear();
-            config.skills = None;
-            config.sandbox = None;
-            config.tool_policy = None;
-            builder.apply_config(config)
-        }
+        ToolSetup::Off(_) => config,
     };
-    applied.context("the setup could not be applied")
-}
-
-/// Gives the builder the gate every call that can change something has to
-/// pass, where the model has tools.
-fn with_gate(builder: ActonAIBuilder, tools: &ToolSetup) -> (ActonAIBuilder, Option<Gate>) {
-    let ToolSetup::In { changes, .. } = tools else {
-        return (builder, None);
-    };
-    // A setup that lists the tools that may run has approved them in
-    // writing. The engine's own rules refuse every other call, and nobody
-    // is asked. The gate is there all the same, for the person can refuse
-    // changes on the settings page, and that comes before the list.
-    //
-    // In any other chat every command waits for the person, or is refused.
-    // The engine is told so: where nothing else keeps a command from a
-    // sign-in saved inside the folder, it relies on that and says so when
-    // it has started, and the session then takes no "always" for the
-    // shell.
-    let builder = builder.shell_asked_each_time(*changes != Changes::AsListed);
-    let gate = Gate::new(*changes);
-    let asked = gate.clone();
-    let builder = builder.on_tool_approval(move |invocation| {
-        let gate = asked.clone();
-        async move { gate.decide(invocation).await }
-    });
-    (builder, Some(gate))
+    builder
+        .safe_start(config, start)
+        .context("the setup could not be applied")
 }
 
 impl Engine {
@@ -703,6 +851,21 @@ impl Engine {
     ///
     /// Fails if the engine or one of the actors cannot start.
     pub async fn launch(launch: impl Into<Launch>) -> anyhow::Result<(Self, Bridge)> {
+        let mut launch = launch.into();
+        let taken = taken(launch.carried.as_mut()).await;
+        let saved = launch.carried.as_ref();
+        let saved = saved.and_then(|carried| carried.saved.clone());
+        let holds = taken.is_some();
+        let started = Self::with_chat(launch, taken).await;
+        // No session has the chat then, so nobody else would let go of it.
+        if let (true, Err(_), Some(chat)) = (holds, &started, saved) {
+            chat.leave().await;
+        }
+        started
+    }
+
+    /// Starts the engine with the chat `taken` for it.
+    async fn with_chat(launch: Launch, taken: Option<Taken>) -> anyhow::Result<(Self, Bridge)> {
         let Launch {
             model,
             tools,
@@ -714,38 +877,51 @@ impl Engine {
             spent,
             instructions,
             memory: remembered,
+            skills: places,
             own_instructions,
-        } = launch.into();
+        } = launch;
+        // Whether the setup lists the tools that may run.
+        let lists_tools = match &model {
+            Model::Scripted(_) => false,
+            Model::Configured(config) => trust::lists_tools(config),
+            Model::Signed(signed) => trust::lists_tools(&signed.config),
+        };
         // No engine's tools read a saved ChatGPT sign-in, whatever model
-        // answers: its tokens are files. The engine keeps every tool out of
-        // the folders those are in, and the tools are taken away where that
-        // is not enough. Its file tools also refuse the app's own files and
-        // what the person answered about a project's files, whether or not
-        // this engine uses any: a later one does.
+        // answers: its tokens are files. The engine's safe start keeps every
+        // tool out of the folders those are in, and the tools are taken away
+        // where that is not enough. Its file tools also refuse the app's own
+        // files and what the person answered about a project's files, whether
+        // or not this engine uses any: a later one does.
         let closed = closed_here().and(closed).and(Closed {
             own: instructions
                 .kept_in()
-                .map(Path::to_path_buf)
                 .into_iter()
+                .chain(places.as_ref().and_then(skills::Places::kept_in))
+                .map(Path::to_path_buf)
                 .collect(),
             ..Closed::default()
         });
-        let tools = tools.kept_from(&closed);
-        let reach = tools.reach(&closed.sign_ins);
+        let tools = tools.kept_from(&closed, lists_tools);
         let folder = tools.folder().map(Path::to_path_buf);
+        // A setup may let every call run unasked. The app never does, and a
+        // person is always there to ask. Where the setup lists the tools
+        // that may run, the desk lets those run, unless changes are
+        // refused: that comes before the list.
+        let approvals = tools
+            .folder()
+            .map(|_| Approvals::as_configured().never_unasked());
         // Nor do the file tools reach into the file of the facts. That is
         // no reason to take them away: the memory tools change the same
-        // facts.
-        let facts_kept = remembered.closed_to(folder.as_deref());
-        // The model is told today's date with every question. Without it a
-        // model takes the end of its training data for the present.
-        let builder = ActonAI::builder().app_name(setup::APP).date_in_prompt(true);
-        // The app's sign-in, whichever model answers: its tokens are taken
-        // out of every turn that is saved.
-        let sign_in = match &model {
-            Model::Signed(signed) => Some(signed.service.clone()),
-            Model::Configured(_) | Model::Scripted(_) => None,
-        };
+        // facts. So it is closed to them here, and not above.
+        let start = tools.start(
+            &closed.and(Closed {
+                own: remembered.kept_in().into_iter().collect(),
+                ..Closed::default()
+            }),
+            source.as_ref().map(|source| source.file.as_path()),
+            approvals.as_ref(),
+        );
+        let builder = ActonAI::builder().app_name(setup::APP);
         // The models of the setup, for saying where each provider's turns
         // are sent.
         let offers = match &model {
@@ -760,13 +936,45 @@ impl Engine {
             Model::Configured(config) => servers::named(config),
             Model::Signed(signed) => servers::named(&signed.config),
         };
-        // Whether the setup lists the tools that may run, for saying what
-        // the next start does.
-        let lists_tools = match &model {
-            Model::Scripted(_) => false,
-            Model::Configured(config) => trust::lists_tools(config),
-            Model::Signed(signed) => trust::lists_tools(&signed.config),
+        // Whether the setup wants the person called back to a chat they
+        // have looked away from.
+        let calls_back = match &model {
+            Model::Scripted(_) => true,
+            Model::Configured(config) => setup::calls_back(config),
+            Model::Signed(signed) => setup::calls_back(&signed.config),
         };
+        // Whether it lets the model be asked what a right answer must have.
+        let suggests = match &model {
+            Model::Scripted(_) => true,
+            Model::Configured(config) => setup::suggests(config),
+            Model::Signed(signed) => setup::suggests(&signed.config),
+        };
+        // How much room the records of the turns may take, where the setup
+        // wants them kept.
+        let records_limit = match &model {
+            Model::Scripted(_) => Some(DEFAULT_RECORDS_LIMIT_MB),
+            Model::Configured(config) => setup::records_limit(config),
+            Model::Signed(signed) => setup::records_limit(&signed.config),
+        };
+        // How much room the copies of changed files may take, where the
+        // setup wants them made.
+        let copies_limit = match &model {
+            Model::Scripted(_) => Some(DEFAULT_KEPT_LIMIT_MB),
+            Model::Configured(config) => setup::copies_limit(config),
+            Model::Signed(signed) => setup::copies_limit(&signed.config),
+        };
+        // Where the engine looks for skills besides the places the setup
+        // names. A model without tools could not read one.
+        let places = places.filter(|_| match &model {
+            Model::Scripted(_) => true,
+            Model::Configured(config) => skills::by_custom(config),
+            Model::Signed(signed) => skills::by_custom(&signed.config),
+        });
+        let found_in = places
+            .as_ref()
+            .zip(folder.as_deref())
+            .map(|(places, folder)| places.folders(folder));
+        let by_custom = found_in.is_some();
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -775,41 +983,26 @@ impl Engine {
         } else {
             builder.spend_carried(before)
         };
-        let builder = with_model(builder, model, &tools, answer_with.as_deref())?;
-        let builder = match written_by_the_keeper(source.as_ref()) {
-            Some(file) => builder.config_file(file),
+        let builder = with_model(builder, model, &tools, start, answer_with.as_deref())?;
+        let builder = started_from(builder, source.as_ref());
+        let builder = match found_in {
+            Some(folders) => builder.skill_folders(folders),
             None => builder,
         };
-        let (builder, gate) = with_gate(builder, &tools);
-        let builder = closed
-            .sign_ins
-            .iter()
-            .fold(builder, |builder, folder| builder.keep_tools_out_of(folder));
-        let builder = closed
-            .own
-            .iter()
-            .chain(&facts_kept)
-            .fold(builder, |builder, folder| builder.shield_from_tools(folder));
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
+            .start_without_what_failed()
             .launch()
             .await
             .context("the engine did not start")?;
-        let safeguards = Safeguards {
-            shell_each_time: trust::shell_each_time(
-                ai.shell_needs_asking(),
-                reach,
-                Confinement::in_force(
-                    ai.sandbox_config().map(|sandbox| sandbox.hardening),
-                    trust::system_confines(),
-                ),
-            ),
-            // The engine has started, so it has said all it will.
-            notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
-        };
+        // The engine has started, so it has said all it will.
+        let heard: Vec<LaunchEvent> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
+        let safeguards = Safeguards::of(&ai.safeguards());
+        let secrets = ai.secrets().await;
+        let missing = Missing::told_by(&heard, |text| secrets.taken_out_of(text));
 
         let servers = servers::connected(&ai, &named);
-        let skills = skills::read(&ai);
+        let (skills, skills_answered) = skills::open(&ai, by_custom);
 
         // Where the count stands as the engine starts: where the engines
         // before it in this run left it. One that keeps its count in a
@@ -819,22 +1012,24 @@ impl Engine {
 
         let Carried {
             messages,
+            added,
+            said,
             rows,
             queue,
+            context,
             saved,
+            conversation: kept_before,
         } = carried.unwrap_or_default();
-        let carried = (!messages.is_empty()).then_some((rows, messages.len()));
+        let rows = if rows.is_empty() {
+            finished(&said)
+        } else {
+            rows
+        };
         let prompt = system_prompt(
             own_instructions.as_deref(),
             &tools,
-            skills::told(skills.as_deref().unwrap_or_default()),
+            skills::told(ai.skills().as_deref()),
         );
-        let saving = saved.clone().map(|chat| session::Saving {
-            chat,
-            prompt: Arc::from(prompt.as_str()),
-            sign_in,
-        });
-
         let mut runtime = ai.runtime().clone();
         let workspace = runtime
             .new_supervisor_with_name::<Workspace>(
@@ -843,27 +1038,6 @@ impl Engine {
             )
             .start()
             .await;
-        // The one the engine puts a model's proposals to. It is there
-        // before the conversation, whose tool sends to it, and is told of
-        // the session when there is one.
-        let config = ActorConfig::for_supervised_child(
-            "asker",
-            (*workspace).clone(),
-            Some(runtime.broker()),
-        )
-        .context("the asker could not be named")?
-        // The engine holds the address of this one incarnation, so a
-        // second would never be sent anything.
-        .with_restart_policy(RestartPolicy::Temporary);
-        let asker = workspace
-            .supervise_with::<Asker, _>(&runtime, config, proposal::configure_asker)
-            .await
-            .context("the asker did not start")?;
-        let settings_tool = match &tools {
-            ToolSetup::In { .. } => settings_tool(&ai, &asker).await,
-            ToolSetup::Off(_) => None,
-        };
-
         // What earlier chats, here and in the terminal, found worth
         // keeping about the project. It is read anew by each engine and
         // never saved with the chat.
@@ -887,60 +1061,18 @@ impl Engine {
         )
         .await;
 
-        // The files that steer the model, which every question asks for.
-        let steering = steer(
-            &mut runtime,
-            &workspace,
-            instructions,
-            folder.clone(),
-            Arc::from(prompt.as_str()),
-            remembering.cloned(),
-        )
-        .await?;
+        let (pictures, mentions) = files_of(&runtime, &workspace, &ai, folder.as_deref())
+            .await
+            .unzip();
 
-        let (prompt, messages) = match remembering.map(Remembering::told) {
-            Some(told) => (told.after(&prompt), told.resume(messages)),
-            None => (prompt, messages),
-        };
-        let conversation = ai
-            .conversation()
-            .system(prompt)
-            // Only a picked effort. The temperature is the provider's own,
-            // from the start and after every change.
-            .sampling(session::sampling(effort))
-            .restore(messages);
-        // A setup that lists the tools that may run is left as it is: the
-        // engine does not offer this one to the model unless it is listed.
-        let conversation = match &settings_tool {
-            Some(tool) => tool
-                .install(conversation)
-                .context("the model could not be given its settings")?,
-            None => conversation,
-        };
-        let conversation = match remembering {
-            Some(memory) => MemoryTools::new(memory.handle().clone())
-                .install(conversation)
-                .context("the model could not be given its memory")?,
-            None => conversation,
-        };
-        let conversation = conversation.build().await;
+        // The files that steer the model, which every question asks for.
+        let steering = steer(&mut runtime, &workspace, instructions, folder.clone()).await?;
+
         let (bridge, inlet, publish) = bridge::open();
         let published = publish.clone();
 
-        let providers: BTreeMap<String, String> = ai
-            .provider_names()
-            .map(|name| {
-                let model = ai.provider_model(name).unwrap_or_default();
-                (name.to_owned(), model.to_owned())
-            })
-            .collect();
-        let rooms = providers
-            .keys()
-            .filter_map(|name| {
-                let window = ai.context_window_for(name)?;
-                Some((name.clone(), window.available_tokens()))
-            })
-            .collect();
+        let roster = Roster::of(&ai, offers);
+        let known = roster.known();
         // Runs what the person sends with a `!` in front, in the folder the
         // tools work in. Where the model has no tools the person's own
         // commands still run, in the folder the app was started in.
@@ -948,18 +1080,81 @@ impl Engine {
             Some(folder) => ShellOptions::new().dir(folder),
             None => ShellOptions::new(),
         };
-        let shell = Shell::start(&mut runtime, options).await;
         let answering = ai.default_provider_name();
-        let start = session::Start {
-            answers: Answers {
-                provider: Arc::from(answering),
-                model: Arc::from(providers.get(answering).map_or("", String::as_str)),
-                effort,
-            },
-            providers: Arc::new(providers),
-            carried,
-            saving,
-            places: Arc::new(models::places(offers, &ai.providers())),
+        let unpriced = roster.unpriced(&known);
+        // Keeps a record of each turn of a saved chat, beside the chats.
+        let about = records::About {
+            workspace: folder
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default(),
+            memory: remembering.map(|memory| MemoryUse::of(memory.told())),
+        };
+        let kept = saved.as_ref().filter(|_| taken.is_some());
+        let records = records::Keeper::start(&ai, kept, records_limit, about, suggests).await;
+        let typed = typed::start(&ai, kept).await;
+        // Only the tools change files, so a chat without them has no use
+        // for copies.
+        let copies = match (&tools, &taken) {
+            (ToolSetup::In { .. }, Some(_)) => {
+                copies::start(&ai, saved.as_ref(), copies_limit).await
+            }
+            _ => None,
+        };
+        // A question about a remembered fact shows what the fact says.
+        if let (Some(desk), Some(memory)) = (&approvals, remembering) {
+            desk.show_facts_of(memory.handle());
+        }
+        let settings = asked_for(taken.as_ref(), answering, effort);
+        let answers = Answers {
+            provider: Arc::from(answering),
+            model: Arc::from(known.models.get(answering).map_or("", String::as_str)),
+            effort: settings.sampling().reasoning_effort,
+        };
+        let goes_back = copies.is_some();
+        let opener = Opener {
+            sessions: Sessions::start(&ai).await,
+            ai: ai.clone(),
+            chat: saved.clone().filter(|_| taken.is_some()),
+            prompt,
+            commands: options,
+            tools: matches!(tools, ToolSetup::In { .. }),
+            memory: remembering.cloned(),
+            instructions: steering.by.clone(),
+            copies,
+            records,
+            typed,
+        };
+        let before = Before {
+            messages,
+            added,
+            rows: said,
+            queue: queue.clone(),
+            settings,
+            saved_as: kept_before,
+        };
+        let open = opener.open(0, taken.as_ref(), before).await?;
+        let is_saved = open.session.name().is_some();
+        let (stands, standing) = watch::channel(Standing::from(open));
+        let config = ActorConfig::for_supervised_child(
+            "opening",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("what opens the chat again could not be named")?;
+        let opener = Arc::new(opener);
+        let opening = workspace
+            .supervise_with::<Reopener, _>(&runtime, config, move |opening| {
+                opening::configure(opening, &opener, &stands);
+            })
+            .await
+            .context("what opens the chat again did not start")?;
+        let start = front::Start {
+            ai: ai.clone(),
+            standing: standing.clone(),
+            reopener: Some(opening),
+            chat: saved.clone().filter(|_| taken.is_some()),
+            roster: roster.clone(),
             each_time: if safeguards.shell_each_time {
                 Arc::from([Arc::from(trust::SHELL)])
             } else {
@@ -970,62 +1165,64 @@ impl Engine {
             spend,
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
-            proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
-            guided: steering.guided,
-            memory: remembering.cloned(),
-            shell: Some(shell),
-            rooms: Arc::new(rooms),
+            by_list: lists_tools,
+            pictures,
+            remembers: remembering.is_some(),
+            goes_back,
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
-        // the session publishes the same when it has started.
+        // the front publishes the same when it has started.
         publish.send_replace(ChatView {
-            settled: start
-                .carried
-                .as_ref()
-                .map(|(rows, _)| Arc::clone(rows))
-                .unwrap_or_default(),
+            settled: rows,
             live: None,
             running: None,
+            alone: Arc::default(),
             queue,
-            answers: start.answers.clone(),
+            choosing: false,
+            not_made: None,
+            not_taken: None,
+            returned: Arc::default(),
+            answers,
             caps,
             spend,
+            unpriced,
+            remedies: Arc::default(),
             changes: start.changes,
+            sent: context.clone().map(WasSent::last),
+            context,
+            records: None,
+            goes_back,
+            saved: is_saved,
+            back: None,
+            opening: 0,
+            again: Again::No,
+            came: None,
+            told: false,
+            leaving: None,
+            always: Arc::default(),
+            typed_elsewhere: None,
+            check: None,
         });
 
         let config = ActorConfig::for_supervised_child(
-            "session",
+            "front",
             (*workspace).clone(),
             Some(runtime.broker()),
         )
-        .context("the session could not be named")?;
-        let chat = conversation.clone();
-        let session = workspace
-            .supervise_with::<Session, _>(&runtime, config, move |session| {
-                session::configure(session, &chat, &publish, &start);
+        .context("the front could not be named")?;
+        let front = workspace
+            .supervise_with::<Front, _>(&runtime, config, move |front| {
+                front::configure(front, &publish, &start);
             })
             .await
-            .context("the session did not start")?;
-        // From here on a call that can change something has someone to ask.
-        if let Some(gate) = &gate {
-            gate.staff(session.clone());
-            if let Some(memory) = remembering {
-                gate.remember(memory.clone());
-            }
-        }
-        // And a proposal has someone to be put to.
-        if let Some(asker) = asker.current() {
-            asker
-                .send(proposal::Staffed {
-                    session: session.clone(),
-                })
-                .await;
-        }
+            .context("the front did not start")?;
 
         // What the engine holds, for the window to list: asked of the
         // engine's own keeper, which also announces every change to it.
         let (settings, _) = watch::channel(SettingsView::default());
+        // A model a person adds is only ever written to the app's own file.
+        let writes = written_by_the_keeper(source.as_ref()).is_some();
         let listing = settings::Start {
             keeper: ai.config_keeper().clone(),
             answer_within: settings::ANSWER_DEADLINE,
@@ -1046,11 +1243,57 @@ impl Engine {
             .await
             .context("the settings did not start")?;
 
+        // Every model the setup's providers have, for the person to pick
+        // one the setup does not name.
+        let (catalog, _) = watch::channel(Catalog::default());
+        let looking = catalog::Start {
+            registry: ai.provider_registry().clone(),
+            keeper: ai.config_keeper().clone(),
+            asks: roster.asks(),
+            roster,
+            writes,
+            feed: catalog.clone(),
+        };
+        let config = ActorConfig::for_supervised_child(
+            "catalog",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("the catalog could not be named")?;
+        let looked = workspace
+            .supervise_with::<catalog::actor::Models, _>(&runtime, config, move |actor| {
+                catalog::configure(actor, &looking);
+            })
+            .await
+            .context("the catalog did not start")?;
+
+        // When the person is told something is the library's to decide. The
+        // caller looks at what is published anyway and says what happened.
+        let attention = Attention::start(&mut runtime).await;
+        let (calls, calling) = calling::open(
+            attention.handle().clone(),
+            published.subscribe(),
+            steering.files.published(),
+            calls_back,
+        );
+        let config = ActorConfig::for_supervised_child(
+            "caller",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("the caller could not be named")?;
+        workspace
+            .supervise_with::<Caller, _>(&runtime, config, move |caller| {
+                calling::configure(caller, &calling);
+            })
+            .await
+            .context("the caller did not start")?;
+
         // Tracked by the workspace, so they are part of its shutdown.
         drop(
             workspace
                 .tracker()
-                .spawn(carry_intents(inlet, session.clone())),
+                .spawn(carry_intents(inlet, front.clone())),
         );
         let (changes_asked, asked) = settings::actor::intents();
         drop(
@@ -1058,7 +1301,13 @@ impl Engine {
                 .tracker()
                 .spawn(settings::actor::carry(asked, listed.clone())),
         );
-
+        let (models_asked, asked) = catalog::actor::intents();
+        drop(
+            workspace
+                .tracker()
+                .spawn(catalog::actor::carry(asked, looked)),
+        );
+        drop(workspace.tracker().spawn(skills_answered.carry(ai.clone())));
         let intents = bridge.intents.clone();
         let (changes, no_tools) = match tools {
             ToolSetup::In { changes, .. } => (Some(changes), None),
@@ -1067,25 +1316,29 @@ impl Engine {
         Ok((
             Self {
                 ai,
-                conversation,
+                standing,
                 published,
                 settings,
                 changes_asked,
+                catalog,
+                models_asked,
                 files: steering.files,
                 files_answered: steering.answered,
                 intents,
-                session,
+                calls,
+                front,
                 listing: listed,
-                settings_tool,
                 workspace: (*workspace).clone(),
-                gate,
+                approvals,
                 changes,
                 no_tools,
                 safeguards,
                 servers,
                 skills,
+                missing,
                 memory,
                 facts,
+                mentions,
                 own_instructions,
                 saved,
                 spent,
@@ -1097,8 +1350,8 @@ impl Engine {
     /// What the engine asks before a call that can change something runs.
     /// `None` when the model has no tools.
     #[must_use]
-    pub fn gate(&self) -> Option<Gate> {
-        self.gate.clone()
+    pub const fn approvals(&self) -> Option<&Approvals> {
+        self.approvals.as_ref()
     }
 
     /// The tools the model has, as the engine itself reports them: the
@@ -1108,14 +1361,11 @@ impl Engine {
         match (self.ai.workspace(), self.changes, &self.no_tools) {
             (Some(folder), Some(changes), _) => Tools::On {
                 folder: folder.to_owned(),
-                confinement: Confinement::in_force(
-                    self.ai.sandbox_config().map(|sandbox| sandbox.hardening),
-                    trust::system_confines(),
-                ),
+                confinement: self.ai.safeguards().confinement,
                 changes,
                 safeguards: self.safeguards.clone(),
                 servers: Arc::clone(&self.servers),
-                skills: self.skills.clone(),
+                missing: self.missing.clone(),
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
             _ => Tools::Off(NoFolder::Unusable(
@@ -1141,7 +1391,7 @@ impl Engine {
     }
 
     /// The names of the providers this engine can answer with.
-    pub fn providers(&self) -> impl Iterator<Item = &str> {
+    pub fn providers(&self) -> impl Iterator<Item = String> {
         self.ai.provider_names()
     }
 
@@ -1158,6 +1408,16 @@ impl Engine {
         self.changes_asked.clone()
     }
 
+    /// Every model the setup's providers have, and the way to have one
+    /// more of them answer, for a window.
+    #[must_use]
+    pub fn catalog(&self) -> catalog::Bridge {
+        catalog::Bridge {
+            intents: self.models_asked.clone(),
+            feed: catalog::Feed::of(&self.catalog),
+        }
+    }
+
     /// The `AGENTS.md` files there are and where each stands, for a window
     /// to read.
     #[must_use]
@@ -1169,6 +1429,13 @@ impl Engine {
     #[must_use]
     pub fn instruction_intents(&self) -> instructions::Intents {
         self.files_answered.clone()
+    }
+
+    /// The skills there are and the way to answer about a project's, for a
+    /// window.
+    #[must_use]
+    pub fn skills(&self) -> skills::Bridge {
+        self.skills.clone()
     }
 
     /// What the model was told of the project's memory as this engine
@@ -1194,6 +1461,13 @@ impl Engine {
         self.facts.clone()
     }
 
+    /// The way to the project's files, for the person to name one in a
+    /// message with `@`. `None` where the model can read none.
+    #[must_use]
+    pub fn mentions(&self) -> Option<mention::Bridge> {
+        self.mentions.clone()
+    }
+
     /// The engine's configuration keeper: the actor that holds what the
     /// engine runs on and makes every change to it.
     #[must_use]
@@ -1204,35 +1478,74 @@ impl Engine {
     /// The saved chat this engine writes to, if its chat is saved.
     #[must_use]
     pub fn chat(&self) -> Option<&ChatId> {
-        self.saved.as_ref().map(OpenChat::id)
+        self.saved
+            .as_ref()
+            .filter(|_| self.is_saved())
+            .map(OpenChat::id)
+    }
+
+    fn is_saved(&self) -> bool {
+        self.standing.borrow().open.session.name().is_some()
     }
 
     /// The chat as it stands, for an engine that takes it over: the
     /// history the engine holds, and the rows and the waiting messages the
-    /// session last published. The messages go in the new engine with
+    /// front last published. The messages go in the new engine with
     /// [`Intent::GoOn`](crate::chat::Intent::GoOn).
     ///
     /// Taken between turns. A turn in flight would be cut off by the stop
     /// that follows, and what it had written so far is not in the history.
+    /// Never while the chat goes back to an earlier message either: these
+    /// would be its rows from before. The front hands the chat over only once
+    /// it is open again, and the window asks for another engine only then.
     #[must_use]
     pub fn carried(&self) -> Carried {
-        let (rows, queue) = {
+        let (rows, queue, context) = {
             let view = self.published.borrow();
-            (Arc::clone(&view.settled), view.queue.carried())
+            (
+                Arc::clone(&view.settled),
+                view.queue.carried(),
+                view.context.clone(),
+            )
         };
+        let open = self.standing.borrow().open.clone();
         Carried {
-            messages: self.conversation.history(),
+            messages: open.conversation.history(),
+            added: open.conversation.added_while_it_worked(),
+            said: open.session.view().rows,
             rows,
             queue,
+            context,
             saved: self.saved.clone(),
+            conversation: open.saved_as,
         }
     }
 
-    /// The session as its supervisor sees it: whether it runs, and which
-    /// incarnation of it. It follows the session across a restart.
+    /// The way to say whether the person is at the window, and to read how
+    /// the chat stands and what they are to be told.
     #[must_use]
-    pub fn session(&self) -> SupervisedChild {
-        self.session.clone()
+    pub fn calls(&self) -> calling::Bridge {
+        self.calls.clone()
+    }
+
+    /// The engine's session of the chat, which any front end can use beside
+    /// the window. It is another one after the chat went back.
+    #[must_use]
+    pub fn session(&self) -> Session {
+        self.standing.borrow().open.session.clone()
+    }
+
+    /// The chat as it is open now, and each time it is opened again.
+    #[must_use]
+    pub fn standing(&self) -> watch::Receiver<Standing> {
+        self.standing.clone()
+    }
+
+    /// What stands between the window and the session, as its supervisor
+    /// sees it. It follows the front across a restart.
+    #[must_use]
+    pub fn front(&self) -> SupervisedChild {
+        self.front.clone()
     }
 
     /// The settings actor as its supervisor sees it. It follows the actor
@@ -1248,13 +1561,6 @@ impl Engine {
         self.ai.default_date_in_prompt()
     }
 
-    /// Whether the setup gives `provider` a price, so that the engine can
-    /// say what its answers cost.
-    #[must_use]
-    pub fn is_priced(&self, provider: &str) -> bool {
-        self.ai.is_priced(provider)
-    }
-
     /// Whether a spend cap is in force for every request this engine sends.
     #[must_use]
     pub fn enforces_spend_cap(&self) -> bool {
@@ -1266,26 +1572,55 @@ impl Engine {
     /// # Errors
     ///
     /// Fails if something did not stop in time.
-    pub async fn shutdown(self) -> anyhow::Result<()> {
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        // A chat that is being opened again has nobody to let go of it
+        // until it is open.
+        let opened = self
+            .standing
+            .wait_for(|standing| standing.again != Again::Opening);
+        if !matches!(
+            tokio::time::timeout(CLOSE_DEADLINE, opened).await,
+            Ok(Ok(_))
+        ) {
+            tracing::warn!("the engine stops while its chat is being opened again");
+        }
+        // The chat closes while the engine still answers. Its session hangs
+        // up the turn, saves what is not saved, has the last record written
+        // and lets go of the chat. Stopped side by side with the engine,
+        // the turn could end with whatever error a provider that is going
+        // away gave it, and be saved as a failure.
+        let Open {
+            nth: closed,
+            session,
+            ..
+        } = self.standing.borrow().open.clone();
+        let left = session.close(CLOSE_DEADLINE).await;
+        if let Some(why) = &left.unsaved.why {
+            tracing::warn!(%why, "the end of a chat is not saved");
+        }
+        // One in which nothing was said is not kept.
+        if let Some(chat) = self.saved.as_ref().filter(|_| self.is_saved()) {
+            chat.left().await;
+        }
         // Each carrier waits on a queue of the window's. Closing the queue
         // ends it, so the workspace that tracks it can stop.
         self.intents.close();
         self.changes_asked.close();
+        self.models_asked.close();
         self.files_answered.close();
+        self.skills.answers.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();
         }
-        // The app's own actors stop while the engine still answers. The
-        // session hangs up its turn and waits for the task that ran it,
-        // which settles the history and hands the turn to the saved chats
-        // as after any stop. Stopped side by side with the engine, the
-        // turn could end with whatever error a provider that is going
-        // away gave it, and be saved as a failure.
+        if let Some(mentions) = &self.mentions {
+            mentions.intents.close();
+        }
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
         }
-        if let Some(tool) = &self.settings_tool {
-            tool.stop().await;
+        // The chat may have been opened again since it was closed above.
+        if self.standing.borrow().open.nth != closed {
+            self.session().close(CLOSE_DEADLINE).await;
         }
         // No turn runs any more, so nothing asks it anything.
         if let Ok(memory) = &self.memory {
@@ -1333,6 +1668,10 @@ pub struct Opened {
     pub tools: Tools,
     /// What it can answer with, for the picker.
     pub running: Running,
+    /// The model that was picked and that the engine did not start with,
+    /// because the setup does not name it and is not the app's to write.
+    /// It is there once it is asked for again.
+    pub joins_again: Option<catalog::Wanted>,
 }
 
 /// Starts the engine on the scripted model.
@@ -1358,15 +1697,12 @@ pub async fn open_scripted(
     let tools = engine.tools();
     let running = Running {
         offers: models::as_running(vec![models::scripted()], &engine.listed()),
-        providers: engine.providers().map(str::to_owned).collect(),
+        providers: engine.providers().collect(),
         capped_in: None,
-        allows_unpriced: false,
         ledger: None,
         signs_in: false,
         file: None,
         unread: None,
-        // The app's own model costs nothing.
-        unpriced: Vec::new(),
     };
     Ok(Opened {
         engine,
@@ -1377,13 +1713,9 @@ pub async fn open_scripted(
         },
         tools,
         running,
+        joins_again: None,
     })
 }
-
-/// Why a model picked from the plan's list is not started under a cap in
-/// tokens on the plan.
-const UNCOUNTED: &str = "the setup file caps a ChatGPT provider in tokens, and a model picked \
-                         from your plan's list is not that provider, so the cap would not count it";
 
 /// Starts the engine on the model of a setup.
 ///
@@ -1443,6 +1775,7 @@ pub async fn open_counting(
     let Background {
         instructions,
         memory,
+        skills: places,
     } = background;
     // Closed to the file tools also where the setup wants no such files.
     let answers = instructions.kept_in().map(Path::to_path_buf);
@@ -1472,30 +1805,17 @@ pub async fn open_counting(
     // Decided here as the engine's start decides it, because a model of
     // the plan that has no tools is given an empty folder of its own.
     let everywhere = closed_here().and(closed.clone());
-    let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp).kept_from(&everywhere);
+    let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp)
+        .kept_from(&everywhere, trust::lists_tools(&config));
     let answering = setup::answering(&config, &picked.choice);
+    let joins_again = source
+        .as_ref()
+        .and_then(|source| setup::joins_again(source.origin, &config, &picked.choice))
+        .map(catalog::Wanted::from);
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
-    let capped = config.budget.is_some();
-    let allows_unpriced = setup::allows_unpriced(&config);
-    let plan_cap = setup::plan_kept_out(&config);
-    let capped_in = file
-        .clone()
-        .zip(plan_cap)
-        .map(|(file, cap)| Capped { file, cap });
+    let capped_in = file.clone().filter(|_| setup::plan_kept_out(&config));
     let ledger = setup::ledger(&config).map(Path::to_path_buf);
-    // A cap in tokens is on the provider the setup names. A model picked
-    // from the plan's list is another provider, which the engine would
-    // start beside it with no cap at all, so the app does not start it.
-    if let (Some(model), Some(capped_in)) = (picked.choice.plan(), &capped_in)
-        && capped_in.cap == PlanCap::Tokens
-    {
-        return Err(Problem::Plan {
-            model: model.to_owned(),
-            reason: UNCOUNTED.to_owned(),
-            capped_in: Some(capped_in.clone()),
-        });
-    }
 
     // The model on the plan that answers, when the plan is what answers.
     let wanted: Vec<String> = picked
@@ -1508,12 +1828,12 @@ pub async fn open_counting(
     let on_plan = signed
         .iter()
         .find(|(name, _)| answering.as_deref() == Some(name.as_str()))
-        .map(|(_, provider)| provider.model.clone());
+        .map(|(_, model)| model.clone());
     let needs_sign_in = !signed.is_empty();
     let refused = |reason: String| Problem::Plan {
         model: on_plan
             .clone()
-            .or_else(|| signed.first().map(|(_, first)| first.model.clone()))
+            .or_else(|| signed.first().map(|(_, first)| first.clone()))
             .unwrap_or_default(),
         reason,
         capped_in: None,
@@ -1573,6 +1893,7 @@ pub async fn open_counting(
         spent,
         instructions,
         memory,
+        skills: places,
         own_instructions,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
@@ -1581,10 +1902,7 @@ pub async fn open_counting(
             (Some(model), _) => Problem::Plan {
                 model: model.clone(),
                 reason,
-                capped_in: file.clone().filter(|_| capped).map(|file| Capped {
-                    file,
-                    cap: plan_cap.unwrap_or(PlanCap::Dollars),
-                }),
+                capped_in: capped_in.clone(),
             },
             (None, Some(file)) => Problem::Unusable {
                 file: file.clone(),
@@ -1597,13 +1915,11 @@ pub async fn open_counting(
     let tools = engine.tools();
     // The engine that runs has the last word on its own providers.
     let offers = models::as_running(offers, &engine.listed());
-    let providers: BTreeSet<String> = engine.providers().map(str::to_owned).collect();
+    let providers: BTreeSet<String> = engine.providers().collect();
     let running = Running {
-        unpriced: models::unpriced(&offers, &providers, |name| engine.is_priced(name)),
         offers,
         providers,
         capped_in,
-        allows_unpriced,
         ledger,
         signs_in: account.is_some(),
         file: file.clone(),
@@ -1620,6 +1936,7 @@ pub async fn open_counting(
         using: Using { model, via },
         tools,
         running,
+        joins_again,
     })
 }
 
@@ -1627,7 +1944,7 @@ pub async fn open_counting(
 /// a ChatGPT sign-in can be kept in, and those of the app's own files.
 fn closed_here() -> Closed {
     Closed {
-        sign_ins: crate::account::service::sign_ins_here(),
+        sign_ins: acton_ai::safe_defaults::sign_in_folders(),
         own: crate::library::place::folders_here(),
     }
 }
@@ -1661,6 +1978,9 @@ pub struct Background {
     pub instructions: Wanted,
     /// Whether its chats have project memory, and which facts they use.
     pub memory: memory::Wanted,
+    /// Where the person and a project keep skills by custom, which count
+    /// besides the ones a setup names.
+    pub skills: Option<skills::Places>,
 }
 
 /// Which model to start the engine on.
@@ -1682,7 +2002,7 @@ pub enum Source {
         /// Where the engine gets its client for the plan.
         account: Plan,
         /// What the model is given besides the chat.
-        background: Background,
+        background: Box<Background>,
     },
 }
 
@@ -1746,7 +2066,7 @@ pub fn folder_here(named: Option<&Path>) -> Folder {
     trust::folder(
         named,
         std::env::current_dir().ok().as_deref(),
-        dirs::home_dir().as_deref(),
+        WorkFolder::of,
     )
 }
 
@@ -1849,7 +2169,7 @@ pub fn chat_folder(folder: &Folder) -> Option<Arc<str>> {
 
 /// Gives the chat an engine starts with a place among the saved chats,
 /// unless it has one: a new chat in `folder`, which the store hears of
-/// when its first turn ends. With no shelf the chat is left as it is.
+/// when the engine takes it. With no shelf the chat is left as it is.
 async fn on_shelf(
     first: impl Future<Output = Option<Carried>> + Send,
     shelf: Option<Shelf>,
@@ -1861,7 +2181,7 @@ async fn on_shelf(
     };
     let mut carried = carried.unwrap_or_default();
     if carried.saved.is_none() {
-        carried.saved = Some(shelf.new_chat(folder).await);
+        carried.saved = Some(shelf.new_chat(folder));
     }
     Some(carried)
 }
@@ -1939,7 +2259,7 @@ fn start(
                 workers: workers.clone(),
             });
         }
-        Source::Files(files) => (files, Remembered::default(), None, Background::default()),
+        Source::Files(files) => (files, Remembered::default(), None, Box::default()),
         Source::Picked {
             files,
             answer_with,
@@ -1969,7 +2289,7 @@ fn start(
     let engine = workers.spawn(async move {
         let carried = first.await;
         let account = account.as_ref();
-        open_counting(setup, &picked, account, folder, carried, spent, background).await
+        open_counting(setup, &picked, account, folder, carried, spent, *background).await
     });
     Opening::Starting(Starting {
         source,
@@ -1979,7 +2299,11 @@ fn start(
 }
 
 /// How long the actors get to stop before the app quits without them.
-const STOP_DEADLINE: Duration = Duration::from_secs(3);
+const STOP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How much of that the chat gets to save what is not saved and to let go
+/// of what it holds. The rest of the stop still has its time.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How long an engine that stops waits for its open requests to end
 /// before it reads its count. A provider closes a stopped request at once,
@@ -2029,15 +2353,15 @@ impl Shutdown {
     }
 }
 
-/// Carries what the person did from the window to the session, in order.
+/// Carries what the person did from the window to the front, in order.
 ///
-/// It follows the session across a restart, because a handle names only one
+/// It follows the front across a restart, because a handle names only one
 /// incarnation of an actor.
-async fn carry_intents(mut inlet: Inlet, session: SupervisedChild) {
+async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
     while let Some(Inbound::Intent(intent)) = inlet.recv().await {
-        match session.current() {
-            Some(session) => session.send(intent).await,
-            None => tracing::warn!(?intent, "no session is running to take this"),
+        match front.current() {
+            Some(front) => front.send(intent).await,
+            None => tracing::warn!(?intent, "no front is running to take this"),
         }
     }
 }
@@ -2045,6 +2369,7 @@ async fn carry_intents(mut inlet: Inlet, session: SupervisedChild) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::library::{self, Place, Unsaved};
 
     #[test]
@@ -2063,32 +2388,12 @@ mod tests {
     }
 
     #[test]
-    fn the_model_can_say_where_the_person_changes_a_setting() {
-        for picked in [
-            &["default_provider"][..],
-            &["providers", "local", "model"],
-            &["providers", "local", "reasoning_effort"],
-        ] {
-            assert!(
-                where_to_change(picked).contains("under the message box"),
-                "{picked:?}"
-            );
-        }
-        for listed in [&["cli", "approval"][..], &["sandbox", "enabled"], &[]] {
-            assert!(
-                where_to_change(listed).contains("Settings page"),
-                "{listed:?}"
-            );
-        }
-    }
-
-    #[test]
     fn the_same_folder_is_kept_as_the_same_text() -> std::io::Result<()> {
         let work = tempfile::tempdir()?;
-        let folder = trust::folder(Some(work.path()), None, None);
+        let folder = trust::folder(Some(work.path()), None, WorkFolder::of);
         let kept = chat_folder(&folder).expect("the folder is usable");
         // Another way to spell the folder names the same one.
-        let again = trust::folder(Some(&work.path().join(".")), None, None);
+        let again = trust::folder(Some(&work.path().join(".")), None, WorkFolder::of);
         assert_eq!(chat_folder(&again), Some(kept));
         // A model with no tools' folder has no folder to keep.
         assert_eq!(chat_folder(&Err(NoFolder::Home)), None);

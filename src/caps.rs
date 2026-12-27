@@ -6,54 +6,129 @@
 //! engine where the count stands and shows it. It keeps no count of its
 //! own, so what it shows is what the engine will act on.
 //!
+//! One cap can also hold everything that uses the person's ChatGPT
+//! sign-in: the setup's ChatGPT providers and each model of the plan's
+//! list, which is a provider of its own. A provider can be held by that
+//! cap and by one of its own. The engine says which of them it reaches
+//! first, and that is the one it is shown against
+//! ([`TokenCap::whole_sign_in`]).
+//!
 //! The count goes on from one engine of a run to the next: see
 //! [`crate::spent`]. A provider that reports no usage is counted by the
 //! engine's estimate, and the count is then shown as "about".
 //!
 //! Dollars are the engine's as well. Where the setup gives a provider a
-//! price, the engine says what an answer cost ([`Books::cost`]) and what
-//! was spent so far, against the setup's spend cap when it has one
-//! ([`spent`]). The app prices nothing itself: a provider with no price
-//! has no cost here, and that is never shown as zero.
+//! price, the engine's session says on the receipt what an answer cost.
+//! It says nothing where another provider may have answered, and there the
+//! record of the turn has what each request cost ([`cost_of`]). The engine
+//! also says what was spent so far, against the setup's spend cap when it
+//! has one ([`spent`]). The app prices nothing itself: a provider with no
+//! price has no cost here, and that is never shown as zero.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::accounting::UsageSnapshot;
-use acton_ai::messages::Usage;
 use acton_ai::prelude::ActonAI;
-use acton_ai::session::note::{Cost, Dollars, Sent, TokenCap};
+use acton_ai::record::RoundRecord;
+use acton_ai::session::note::{Cost, Dollars, TokenCap};
 use acton_reactive::prelude::*;
 
 /// How long the broker has to hand on what the providers reported.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// The providers of an engine that are capped in tokens, by the engine's
-/// name for each, and where each stands.
-pub type TokenCaps = Arc<BTreeMap<Arc<str>, TokenCap>>;
+/// The caps an engine counts against, other than the one on all spending
+/// ([`Counted::spend`]), and where each stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// The providers with a cap in tokens of their own.
+    pub tokens: BTreeMap<Arc<str>, TokenCap>,
+    /// The providers with a cap in dollars of their own. A cap on a
+    /// provider counts its further models as well, here and in
+    /// [`tokens`](Self::tokens).
+    pub dollars: BTreeMap<Arc<str>, Dollars>,
+    /// The cap in tokens on everything that uses the ChatGPT sign-in.
+    pub sign_in: Option<TokenCap>,
+    /// Whether that cap has nothing to count yet, because no provider the
+    /// engine was started with uses the sign-in.
+    pub waits: bool,
+    /// Each provider that a cap in tokens holds, against the one it
+    /// reaches first.
+    pub first: BTreeMap<Arc<str>, TokenCap>,
+    /// Each provider that a cap in dollars of its own or of the provider
+    /// it is a further model of holds, against the one with the least left.
+    pub spent: BTreeMap<Arc<str>, Dollars>,
+    /// Whether the engine refuses what has no price and no cap in tokens,
+    /// because a cap in dollars could not count it.
+    pub needs_prices: bool,
+}
 
-/// What an answer cost: `priced` is what the engine's rates make of
-/// `usage`, the tokens its provider reported, and `place` is where
-/// the turn was sent.
-///
-/// A price in the setup is taken at its word wherever the model runs.
-/// Without one, an answer from another machine or a service by name
-/// cost something nobody here can name. One from this machine, from
-/// the app's own model or on a ChatGPT plan is not paid for by the
-/// token, and one from a place nobody can name is not guessed about.
-///
-/// A usage of nothing at all means that the provider reported none,
-/// never that none was used. The engine then prices nothing, and that
-/// is not what the answer cost.
-#[must_use]
-pub const fn cost_of(priced: Option<u64>, usage: &Usage, place: &Sent) -> Cost {
-    match (priced, place) {
-        (Some(_), _) if usage.is_empty() => Cost::NotReported,
-        (Some(micros), _) => Cost::Micros(micros),
-        (None, Sent::Host(_)) => Cost::NoPrice,
-        (None, _) => Cost::NotShown,
+impl Caps {
+    /// Whether there is nothing here to go by: no such cap, and none on
+    /// all spending either that keeps anything out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
+
+    /// Where `provider` stands against the cap in tokens that it reaches
+    /// first. `None` for one that no such cap holds.
+    #[must_use]
+    pub fn get(&self, provider: &str) -> Option<&TokenCap> {
+        self.first.get(provider)
+    }
+
+    /// Whether a model of the plan's list is kept out by a cap in dollars.
+    /// The plan has no prices, so only a cap on the sign-in can hold it.
+    #[must_use]
+    pub const fn keeps_the_plan_out(&self) -> bool {
+        self.needs_prices && self.sign_in.is_none()
+    }
+}
+
+/// What an answer cost, from the requests its turn made: the engine priced
+/// each of them at the rates of the provider it went to.
+///
+/// `is_priced` says whether the setup gives a provider a price, and
+/// `unpriced` names the ones without a price whose answers cost money. An
+/// answer that one of those had a part in cost something nobody here can
+/// name. A model on this machine or on a plan is not paid for by the token,
+/// and where one had a part nothing is said: the rest is not the whole.
+///
+/// A request that was answered and reports no usage at all is one whose
+/// provider did not say, never one that used nothing. One that failed and
+/// reports none cost nothing that is known, and is passed over.
+///
+/// What an agent used for the turn is left out, as it is from the tokens
+/// beside the figure.
+#[must_use]
+pub fn cost_of(
+    requests: &[RoundRecord],
+    is_priced: impl Fn(&str) -> bool,
+    unpriced: &[String],
+) -> Cost {
+    let counted: Vec<&RoundRecord> = requests
+        .iter()
+        .filter(|request| request.delegated_by.is_none())
+        .filter(|request| request.error.is_none() || !request.usage.is_empty())
+        .collect();
+    let any = |such: &dyn Fn(&RoundRecord) -> bool| counted.iter().any(|request| such(request));
+    if any(&|request| unpriced.contains(&request.provider)) {
+        return Cost::NoPrice;
+    }
+    if counted.is_empty() || any(&|request| !is_priced(&request.provider)) {
+        return Cost::NotShown;
+    }
+    if any(&|request| request.usage.is_empty()) {
+        return Cost::NotReported;
+    }
+    // Each has a cost now, unless its price was set after it was made.
+    counted
+        .iter()
+        .map(|request| request.cost.map(|cost| cost.total_microusd))
+        .try_fold(0_u64, |sum, cost| cost.map(|cost| sum.saturating_add(cost)))
+        .map_or(Cost::NotShown, Cost::Micros)
 }
 
 /// What the engine says was spent so far in this run: what its own
@@ -99,44 +174,129 @@ const fn dollars(spent: u64, cap: Option<u64>, estimated: bool, partial: bool) -
     figure
 }
 
-/// Where the engine's count stands: its caps in tokens, and its dollars.
+/// Where the engine's count stands: its caps, and its dollars.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counted {
-    /// The providers capped in tokens, and where each stands.
-    pub caps: TokenCaps,
+    /// The caps on one provider or on the sign-in, and where each stands.
+    pub caps: Arc<Caps>,
     /// What was spent so far, where the engine can say.
     pub spend: Option<Dollars>,
 }
 
 impl Counted {
-    /// The count as the engine's account of what it used gives it.
+    /// The count as the engine's account of what it used gives it, where
+    /// `plans` are the names of its providers on the ChatGPT sign-in.
     #[must_use]
-    pub fn of(usage: &UsageSnapshot) -> Self {
+    pub fn of(usage: &UsageSnapshot, plans: &[&str]) -> Self {
         Self {
-            caps: Arc::new(counted(usage)),
+            caps: Arc::new(counted(usage, plans)),
             spend: spent(usage),
         }
     }
 }
 
-/// Where each capped provider stands, from the engine's account of what
-/// it used. Empty for an engine with no cap, or with none in tokens.
+/// Where each cap stands, from the engine's account of what it used.
+/// `plans` are the names of the providers on the ChatGPT sign-in. Empty
+/// for an engine with no cap on a provider or on the sign-in.
 #[must_use]
-pub fn counted(usage: &UsageSnapshot) -> BTreeMap<Arc<str>, TokenCap> {
-    usage
+pub fn counted(usage: &UsageSnapshot, plans: &[&str]) -> Caps {
+    let Some(budget) = &usage.budget else {
+        return Caps::default();
+    };
+    let count = |used, cap, about: bool| {
+        let count = TokenCap::exact(used, cap);
+        if about { count.about() } else { count }
+    };
+    // What counts for the whole sign-in is a guess where any part is.
+    let guessed = plans.iter().any(|plan| estimated(usage, plan));
+    let tokens: BTreeMap<Arc<str>, TokenCap> = budget
+        .provider_tokens
+        .iter()
+        .map(|(provider, standing)| {
+            let about = estimated(usage, provider);
+            (
+                Arc::from(provider.as_str()),
+                count(standing.spent_tokens, standing.limit_tokens, about),
+            )
+        })
+        .collect();
+    let dollars: BTreeMap<Arc<str>, Dollars> = budget
+        .providers
+        .iter()
+        .map(|(provider, standing)| {
+            let spent = dollars(
+                standing.spent_microusd,
+                Some(standing.limit_microusd),
+                estimated(usage, provider),
+                false,
+            );
+            (Arc::from(provider.as_str()), spent)
+        })
+        .collect();
+    let whole = usage.sign_in_use(plans.iter().copied());
+    let own = nearest(&tokens, &budget.services, |cap| cap.left());
+    // Which of its two caps a provider on the sign-in reaches first is
+    // the engine's to say.
+    let signed = usage
+        .plan_use(plans.iter().copied())
+        .into_iter()
+        .filter(|(_, used)| used.shared)
+        .filter_map(|(provider, used)| {
+            let stands = count(used.used_tokens, used.cap_tokens?, guessed);
+            Some((Arc::from(provider), stands.of_the_whole_sign_in()))
+        });
+    let sign_in = whole
+        .cap_tokens
+        .map(|cap| count(whole.used_tokens, cap, guessed).of_the_whole_sign_in());
+    Caps {
+        first: own.into_iter().chain(signed).collect(),
+        spent: nearest(&dollars, &budget.services, |cap| {
+            cap.cap
+                .map_or(u64::MAX, |cap_at| cap_at.saturating_sub(cap.spent))
+        }),
+        tokens,
+        dollars,
+        sign_in,
+        waits: sign_in.is_some() && plans.is_empty(),
+        needs_prices: !budget.allow_unpriced
+            && (budget.total.is_some() || !budget.providers.is_empty()),
+    }
+}
+
+/// The cap that holds each provider: of the one on it and the one on the
+/// provider it is a further model of, the one with the least `left`. `caps`
+/// has them by the name each is on, and `services` says which provider a
+/// further model belongs to.
+fn nearest<Cap: Copy>(
+    caps: &BTreeMap<Arc<str>, Cap>,
+    services: &BTreeMap<String, String>,
+    left: impl Fn(&Cap) -> u64,
+) -> BTreeMap<Arc<str>, Cap> {
+    let further = services.iter().filter_map(|(model, service)| {
+        let holds = [model, service]
+            .into_iter()
+            .filter_map(|name| caps.get(name.as_str()))
+            .min_by_key(|cap| left(cap))?;
+        Some((Arc::from(model.as_str()), *holds))
+    });
+    caps.iter()
+        .map(|(name, cap)| (Arc::clone(name), *cap))
+        .chain(further)
+        .collect()
+}
+
+/// Whether part of what the engine counts against a cap on `provider` is
+/// an estimate: of its own requests, or of those of a further model.
+fn estimated(usage: &UsageSnapshot, provider: &str) -> bool {
+    let further = usage
         .budget
         .iter()
-        .flat_map(|budget| &budget.provider_tokens)
-        .map(|(provider, standing)| {
-            let count = TokenCap::exact(standing.spent_tokens, standing.limit_tokens);
-            let count = if estimated(usage, provider) {
-                count.about()
-            } else {
-                count
-            };
-            (Arc::from(provider.as_str()), count)
-        })
-        .collect()
+        .flat_map(|budget| &budget.services)
+        .filter(|(_, service)| *service == provider)
+        .map(|(model, _)| model.as_str());
+    std::iter::once(provider)
+        .chain(further)
+        .any(|name| estimated_alone(usage, name))
 }
 
 /// Whether part of what the engine counts for `provider` is an estimate:
@@ -147,7 +307,7 @@ pub fn counted(usage: &UsageSnapshot) -> BTreeMap<Arc<str>, TokenCap> {
 /// which provider. So it counts for every provider that anything was
 /// handed on for: "about" on an exact count misleads less than an exact
 /// figure on a guessed one.
-fn estimated(usage: &UsageSnapshot, provider: &str) -> bool {
+fn estimated_alone(usage: &UsageSnapshot, provider: &str) -> bool {
     let here = usage
         .providers
         .get(provider)
@@ -214,37 +374,29 @@ impl Books {
     /// Where the count stands now. `None` when the engine did not say,
     /// as one that is closing.
     pub async fn count(&self) -> Option<Counted> {
-        usage(&self.ai).await.map(|usage| Counted::of(&usage))
+        let usage = usage(&self.ai).await?;
+        let plans: Vec<String> = self
+            .ai
+            .provider_names()
+            .filter(|provider| self.ai.uses_chatgpt_plan(provider))
+            .collect();
+        let plans: Vec<&str> = plans.iter().map(String::as_str).collect();
+        Some(Counted::of(&usage, &plans))
     }
 
-    /// What an answer to a turn sent to `provider`, at `place`, cost at
-    /// the setup's prices for `usage`.
-    ///
-    /// The rates and the arithmetic are the engine's, the ones its own
-    /// count is made with. They are fixed when the engine starts, so this
-    /// asks no actor and waits for nothing.
-    ///
-    /// Where the setup names others to try when `provider` cannot answer,
-    /// nothing is said: the engine does not tell which of them a turn's
-    /// tokens went to, and `provider`'s prices may be the wrong ones. The
-    /// run's figure is right there too, because the engine counts each
-    /// request at the prices of the provider that answered it.
+    /// What the answer cost that these requests made ([`cost_of`]). The
+    /// engine keeps its prices at hand, so this asks no actor and waits for
+    /// nothing.
     #[must_use]
-    pub fn cost(&self, provider: &str, usage: &Usage, place: &Sent) -> Cost {
-        if self.ai.provider_failover(provider).is_some() {
-            return Cost::NotShown;
-        }
-        let priced = self
-            .ai
-            .pricing()
-            .cost_for(provider, usage)
-            .map(|cost| cost.total_microusd);
-        cost_of(priced, usage, place)
+    pub fn cost(&self, requests: &[RoundRecord], unpriced: &[String]) -> Cost {
+        cost_of(requests, |provider| self.ai.is_priced(provider), unpriced)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::accounting::CostBreakdown;
+    use acton_ai::messages::Usage;
     use acton_ai::session::note::Bill;
 
     use super::*;
@@ -348,45 +500,75 @@ mod tests {
         serde_json::json!({ "providers": { "plan": handed_on() } })
     }
 
-    #[test]
-    fn an_answer_costs_what_the_engine_priced_or_is_said_to_have_no_price() {
-        let far = Sent::Host("api.example.com".to_owned());
-        let used = Usage {
-            input_tokens: 14_210,
-            output_tokens: 1_932,
-            ..Usage::default()
-        };
-        // A price is taken at its word, wherever the model runs.
-        for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(cost_of(Some(42_100), &used, place), Cost::Micros(42_100));
-        }
-        // An answer the setup prices at nothing cost nothing, and says so.
-        assert_eq!(cost_of(Some(0), &used, &Sent::Here), Cost::Micros(0));
-        // No price for a service: not known, which is not nothing.
-        assert_eq!(cost_of(None, &used, &far), Cost::NoPrice);
-        // No price for what is not paid for by the token: nothing is said.
-        for place in [Sent::Here, Sent::BuiltIn, Sent::ChatGptPlan, Sent::Unknown] {
-            assert_eq!(cost_of(None, &used, &place), Cost::NotShown, "{place:?}");
-        }
+    /// A request that `provider` answered. `cost` is what the engine made
+    /// of its thirty tokens, and one without `reported` gave no usage.
+    fn request(provider: &str, cost: Option<u64>, reported: bool) -> RoundRecord {
+        let mut request = crate::records::tests::request(provider, "model-a");
+        request.usage.input_tokens = if reported { 30 } else { 0 };
+        request.cost = cost.map(|total_microusd| CostBreakdown {
+            total_microusd,
+            ..CostBreakdown::default()
+        });
+        request
+    }
+
+    fn failed(provider: &str) -> RoundRecord {
+        let mut request = request(provider, None, false);
+        request.error = Some("it is overloaded".to_owned());
+        request
+    }
+
+    /// `first` and `second` have a price, and `service` should have one.
+    fn costs(requests: &[RoundRecord]) -> Cost {
+        let is_priced = |provider: &str| ["first", "second"].contains(&provider);
+        cost_of(requests, is_priced, &["service".to_owned()])
     }
 
     #[test]
-    fn an_answer_whose_tokens_were_not_reported_is_not_said_to_be_free() {
-        let far = Sent::Host("api.example.com".to_owned());
-        let silent = Usage::default();
-        // The engine prices no tokens at nothing. That is not the cost.
-        for place in [&far, &Sent::Here, &Sent::Unknown] {
-            assert_eq!(cost_of(Some(0), &silent, place), Cost::NotReported);
-        }
-        // Without a price it is the price that is missing, or nothing is.
-        assert_eq!(cost_of(None, &silent, &far), Cost::NoPrice);
-        assert_eq!(cost_of(None, &silent, &Sent::Here), Cost::NotShown);
-        // Tokens from a cache alone are a report.
-        let cached = Usage {
-            cache_read_tokens: 10,
-            ..silent
-        };
-        assert_eq!(cost_of(Some(3), &cached, &far), Cost::Micros(3));
+    fn an_answer_costs_what_each_provider_that_had_a_part_in_it_took() {
+        let answered = request("second", Some(40), true);
+        assert_eq!(
+            costs(&[failed("first"), answered.clone()]),
+            Cost::Micros(40)
+        );
+        let both = [request("first", Some(300), true), answered.clone()];
+        assert_eq!(costs(&both), Cost::Micros(340));
+        // An answer the setup prices at nothing cost nothing, and says so.
+        assert_eq!(costs(&[request("first", Some(0), true)]), Cost::Micros(0));
+
+        // What an agent used is not in the tokens beside the figure either.
+        let mut agents = request("first", Some(9_000), true);
+        agents.delegated_by = Some("turn".to_owned());
+        assert_eq!(costs(&[answered, agents]), Cost::Micros(40));
+    }
+
+    #[test]
+    fn a_part_that_is_not_known_is_never_left_out_of_what_an_answer_cost() {
+        let known = || request("first", Some(300), true);
+        // A service without a price: not known, which is not nothing.
+        assert_eq!(
+            costs(&[known(), request("service", None, true)]),
+            Cost::NoPrice
+        );
+        // A model that is not paid for by the token: nothing is said.
+        assert_eq!(
+            costs(&[known(), request("here", None, true)]),
+            Cost::NotShown
+        );
+        // A provider that did not say what it used.
+        assert_eq!(
+            costs(&[known(), request("second", None, false)]),
+            Cost::NotReported
+        );
+        // A price that was set while the turn ran.
+        assert_eq!(
+            costs(&[known(), request("second", None, true)]),
+            Cost::NotShown
+        );
+        // One that only failed had no part in the answer.
+        assert_eq!(costs(&[failed("service"), known()]), Cost::Micros(300));
+        assert_eq!(costs(&[failed("first")]), Cost::NotShown);
+        assert_eq!(costs(&[]), Cost::NotShown);
     }
 
     #[test]
@@ -651,9 +833,9 @@ mod tests {
 
     #[test]
     fn the_engines_count_is_taken_as_it_is() {
-        let caps = counted(&account(&capped(), 0, &nothing_carried()));
+        let caps = counted(&account(&capped(), 0, &nothing_carried()), &[]);
 
-        assert_eq!(caps.len(), 2);
+        assert_eq!(caps.first.len(), 2);
         assert_eq!(caps.get("plan"), Some(&TokenCap::exact(412_300, 2_000_000)));
         assert_eq!(caps.get("local"), Some(&TokenCap::exact(9_000, 500_000)));
     }
@@ -661,7 +843,7 @@ mod tests {
     #[test]
     fn a_count_the_engine_estimated_is_said_to_be_about() {
         // The provider reported no usage for one request of this engine.
-        let caps = counted(&account(&capped(), 1, &nothing_carried()));
+        let caps = counted(&account(&capped(), 1, &nothing_carried()), &[]);
 
         assert_eq!(
             caps.get("plan"),
@@ -677,7 +859,7 @@ mod tests {
             "providers": { "local": handed_on() },
             "estimated": true,
         });
-        let caps = counted(&account(&capped(), 0, &carried));
+        let caps = counted(&account(&capped(), 0, &carried), &[]);
 
         assert_eq!(
             caps.get("local"),
@@ -690,7 +872,7 @@ mod tests {
         let exact = serde_json::json!({
             "providers": { "local": handed_on() },
         });
-        let caps = counted(&account(&capped(), 0, &exact));
+        let caps = counted(&account(&capped(), 0, &exact), &[]);
         assert_eq!(caps.get("local"), Some(&TokenCap::exact(9_000, 500_000)));
     }
 
@@ -698,10 +880,128 @@ mod tests {
     fn an_engine_without_a_cap_in_tokens_has_none_to_show() {
         // A cap that counts dollars only, and no cap at all.
         let dollars_only = account(&serde_json::json!({}), 0, &nothing_carried());
-        assert!(counted(&dollars_only).is_empty());
+        assert!(counted(&dollars_only, &[]).is_empty());
         let mut uncapped = dollars_only;
         uncapped.budget = None;
-        assert!(counted(&uncapped).is_empty());
+        assert!(counted(&uncapped, &[]).is_empty());
+    }
+
+    /// The account of an engine whose ChatGPT sign-in is capped, with
+    /// what the sign-in used and the cap on it.
+    fn signed(used: u64, cap: u64, estimated: u64) -> UsageSnapshot {
+        let mut usage = account(&capped(), estimated, &nothing_carried());
+        let budget = usage.budget.as_mut().expect("the account has a budget");
+        budget.shared_tokens = serde_json::from_value(serde_json::json!({
+            acton_ai::accounting::CHATGPT_SIGN_IN: { "limit_tokens": cap, "spent_tokens": used },
+        }))
+        .expect("a cap on the sign-in");
+        usage
+    }
+
+    #[test]
+    fn a_provider_on_the_sign_in_stands_against_the_cap_it_reaches_first() {
+        let plans = ["plan", "listed"];
+
+        // The sign-in has less left than the provider's own cap, and a
+        // model with no cap of its own is held by it as well.
+        let caps = counted(&signed(500_000, 600_000, 0), &plans);
+        let whole = TokenCap::exact(500_000, 600_000).of_the_whole_sign_in();
+        assert_eq!(caps.sign_in, Some(whole));
+        assert_eq!(caps.get("plan"), Some(&whole));
+        assert_eq!(caps.get("listed"), Some(&whole));
+        assert!(!caps.waits);
+        // The provider's own cap still has its own count.
+        let own = TokenCap::exact(412_300, 2_000_000);
+        assert_eq!(caps.tokens.get("plan"), Some(&own));
+        // One that is not on the plan has nothing to do with it.
+        let local = TokenCap::exact(9_000, 500_000);
+        assert_eq!(caps.get("local"), Some(&local));
+
+        // With more left on the sign-in, the provider's own comes first.
+        let caps = counted(&signed(500_000, 9_000_000, 0), &plans);
+        assert_eq!(caps.get("plan"), Some(&own));
+
+        // An estimate for one of them is one in the count of them all.
+        let caps = counted(&signed(500_000, 600_000, 1), &plans);
+        assert_eq!(caps.sign_in, Some(whole.about()));
+        assert_eq!(caps.get("listed"), Some(&whole.about()));
+    }
+
+    #[test]
+    fn a_cap_on_a_provider_holds_its_further_models() {
+        let mut usage = account(&capped(), 1, &nothing_carried());
+        let budget = usage.budget.as_mut().expect("the account has a budget");
+        budget.services = [
+            ("local/big", "local"),
+            ("plan/big", "plan"),
+            ("free/big", "free"),
+        ]
+        .map(|(model, service)| (model.to_owned(), service.to_owned()))
+        .into();
+        budget.providers = serde_json::from_value(serde_json::json!({
+            "local": { "limit_microusd": 2_000_000, "spent_microusd": 420_000 },
+            "local/big": { "limit_microusd": 500_000, "spent_microusd": 400_000 },
+        }))
+        .expect("caps in dollars");
+
+        let caps = counted(&usage, &[]);
+
+        let local = TokenCap::exact(9_000, 500_000);
+        assert_eq!(caps.get("local/big"), Some(&local));
+        assert_eq!(caps.get("local"), Some(&local));
+        // An estimate for the main model is one in the count of them all.
+        let plan = TokenCap::exact(412_300, 2_000_000).about();
+        assert_eq!(caps.get("plan/big"), Some(&plan));
+        assert_eq!(caps.get("free/big"), None);
+        // The cap on the one model is nearer than the one on them all.
+        let spent = |provider| caps.spent.get(provider).copied();
+        assert_eq!(
+            spent("local/big"),
+            Some(Dollars::exact(400_000, Some(500_000)))
+        );
+        assert_eq!(
+            spent("local"),
+            Some(Dollars::exact(420_000, Some(2_000_000)))
+        );
+        // The page lists the caps there are, and no more.
+        assert_eq!(caps.tokens.len(), 2);
+        assert_eq!(caps.dollars.len(), 2);
+    }
+
+    #[test]
+    fn a_cap_on_the_sign_in_waits_where_no_provider_uses_it() {
+        let caps = counted(&signed(0, 600_000, 0), &[]);
+
+        assert!(caps.waits);
+        assert_eq!(caps.sign_in.map(|cap| cap.used), Some(0));
+        // It holds nothing, and it is no cap on the others.
+        assert!(caps.first.values().all(|cap| !cap.whole_sign_in));
+        // Without such a cap there is nothing that waits.
+        assert!(!counted(&account(&capped(), 0, &nothing_carried()), &[]).waits);
+    }
+
+    #[test]
+    fn a_cap_in_dollars_keeps_the_plan_out_unless_something_else_holds_it() {
+        let with = |usage: &mut UsageSnapshot, allowed| {
+            let budget = usage.budget.as_mut().expect("the account has a budget");
+            budget.providers = serde_json::from_value(serde_json::json!({
+                "local": { "limit_microusd": 2_000_000, "spent_microusd": 420_000 },
+            }))
+            .expect("a cap in dollars");
+            budget.allow_unpriced = allowed;
+            counted(usage, &["plan"])
+        };
+        let mut plain = account(&serde_json::json!({}), 0, &nothing_carried());
+        assert!(!counted(&plain, &["plan"]).keeps_the_plan_out());
+
+        let caps = with(&mut plain, false);
+        assert!(caps.keeps_the_plan_out());
+        assert_eq!(
+            caps.dollars.get("local"),
+            Some(&Dollars::exact(420_000, Some(2_000_000)))
+        );
+        assert!(!with(&mut plain, true).keeps_the_plan_out());
+        assert!(!with(&mut signed(0, 100, 0), false).keeps_the_plan_out());
     }
 
     #[test]

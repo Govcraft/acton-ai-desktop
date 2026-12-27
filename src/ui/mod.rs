@@ -1,34 +1,52 @@
 //! The window: everything GPUI draws.
 //!
-//! Data flows one way. The session actor publishes the conversation, the
-//! window draws exactly that, and what the person does goes back as an
+//! Data flows one way. The actors publish the conversation, the window
+//! draws exactly that, and what the person does goes back as an
 //! intent. The window keeps no copy of the conversation to edit and decides
 //! nothing about it.
 
 mod account;
+mod alone;
+mod back;
+mod calling;
 mod calls;
 mod came;
+mod check;
 mod chrome;
+mod copied;
+mod drops;
 mod facts;
 mod first_model;
 mod format;
+mod found;
 mod guidance;
 mod help;
+mod leaving;
+mod mentions;
+mod more;
+mod moved;
+mod named;
 mod own_command;
 mod picker;
 mod proposal;
 mod queued;
+mod reason;
+mod remedy;
 mod remembered;
 mod reveal;
+mod searching;
+mod sent;
 mod settings;
 mod setup;
 mod shell;
 mod sidebar;
+mod skills;
 mod transcript;
 mod turns;
 mod window;
 mod wordmark;
 
+pub use calling::APP_NAME;
 pub use setup::SetupNeeded;
 pub use shell::{Shell, Start};
 pub use window::{ChatWindow, init};

@@ -136,8 +136,12 @@ async fn a_second_question_waits_and_goes_when_the_turn_is_stopped() -> anyhow::
     bridge.intents.send(Intent::Submit {
         text: "two".to_owned(),
     });
+    // The person stops the turn they see run.
+    until(&mut bridge.feed, "the second question waited", |view| {
+        view.live.is_some() && !view.queue.is_empty()
+    })
+    .await;
     bridge.intents.send(Intent::Stop);
-    // Intents arrive in order, so the second question met a running turn.
     let view = until(&mut bridge.feed, "the second turn started", |view| {
         view.live.is_some() && view.settled.len() == 3
     })

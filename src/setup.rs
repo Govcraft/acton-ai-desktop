@@ -20,11 +20,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acton_ai::config::{ActonAIConfig, ActonAIDefaults, CliFileConfig};
-use acton_ai::prelude::ProviderConfig;
+use acton_ai::config::{
+    ActonAIConfig, ActonAIDefaults, CliFileConfig, NamedProviderConfig, model_name,
+};
+use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
+use acton_ai::record::DEFAULT_RECORDS_LIMIT_MB;
 
-use crate::account::Choice;
-use crate::models::{Capped, PlanCap, plan_provider};
+use crate::account::{Choice, Further};
+use crate::models::plan_provider;
 use crate::trust::Changes;
 
 /// The app's name, for its own files and for the engine.
@@ -151,14 +154,21 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 ///
 /// The limits of a turn are kept too: how many times it may call tools, how
 /// often it may repeat itself, and how long one tool may take. Someone who
-/// set one expects it to count. The rest of `[defaults]` is left out: the
-/// window always tells the model the date and always counts what is used.
+/// set one expects it to count. So is whether the model is told the date.
+/// The rest of `[defaults]` is left out: the window always counts what is
+/// used.
 ///
-/// Everything else is left out on purpose. The `acton-ai` command's own
-/// settings, `[cli]`, are the command's. Four of them are read on their
-/// own: what the window does about a change ([`Changes::in_setup`]), whether
-/// `AGENTS.md` files are used ([`agents_md`]), whether a chat has project
-/// memory ([`memory`]), and the person's own instructions
+/// Of the `acton-ai` command's own settings, `[cli]`, what the person said
+/// about chats of any kind is kept: whether they are called back to one,
+/// whether a record of each turn is kept and how much room the records may
+/// take, the same for the copies of changed files, and whether a model is
+/// asked for suggestions.
+///
+/// Everything else is left out on purpose. The rest of `[cli]` is the
+/// command's. Four of those settings are read on their own: what the
+/// window does about a change ([`Changes::in_setup`]), whether `AGENTS.md`
+/// files are used ([`agents_md`]), whether a chat has project memory
+/// ([`memory`]), and the person's own instructions
 /// ([`own_instructions`]). Saved sessions, audit
 /// records and telemetry belong to the `acton-ai` command's own folders,
 /// which the app does not write to.
@@ -174,26 +184,109 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         mcp_servers: config.mcp_servers,
         web_search: config.web_search,
         skills: config.skills,
-        defaults: config.defaults.and_then(|defaults| turn_limits(&defaults)),
+        defaults: config.defaults.and_then(|defaults| of_a_turn(&defaults)),
+        cli: config.cli.and_then(|cli| of_chats(&cli)),
         ..ActonAIConfig::default()
     }
 }
 
-/// The limits of a turn, and nothing else of `[defaults]`. `None` when the
-/// setup sets none of them.
-fn turn_limits(defaults: &ActonAIDefaults) -> Option<ActonAIDefaults> {
+/// What `[cli]` says about chats of any kind, and nothing else of it.
+/// `None` when it says nothing about them.
+fn of_chats(cli: &CliFileConfig) -> Option<CliFileConfig> {
+    let &CliFileConfig {
+        notify,
+        record_chat,
+        record_chat_max_mb,
+        keep_changes,
+        keep_changes_max_mb,
+        suggestions,
+        ..
+    } = cli;
+    let any = [notify, record_chat, keep_changes, suggestions]
+        .iter()
+        .any(Option::is_some)
+        || [record_chat_max_mb, keep_changes_max_mb]
+            .iter()
+            .any(Option::is_some);
+    any.then(|| CliFileConfig {
+        notify,
+        record_chat,
+        record_chat_max_mb,
+        keep_changes,
+        keep_changes_max_mb,
+        suggestions,
+        ..CliFileConfig::default()
+    })
+}
+
+/// The most the records of the chats' turns may take together, in MB, as
+/// the `acton-ai` command reads it: 0 for no limit. `None` under a setup
+/// that wants no record of a chat.
+#[must_use]
+pub fn records_limit(config: &ActonAIConfig) -> Option<u64> {
+    let cli = config.cli.as_ref();
+    let wanted = cli.and_then(|cli| cli.record_chat).unwrap_or(true);
+    wanted.then(|| {
+        cli.and_then(|cli| cli.record_chat_max_mb)
+            .unwrap_or(DEFAULT_RECORDS_LIMIT_MB)
+    })
+}
+
+/// The most the copies of the files that chats change may take together, in
+/// MB, as the `acton-ai` command reads it: 0 for no limit. `None` under a
+/// setup that wants no copies.
+#[must_use]
+pub fn copies_limit(config: &ActonAIConfig) -> Option<u64> {
+    let cli = config.cli.as_ref();
+    let wanted = cli.and_then(|cli| cli.keep_changes).unwrap_or(true);
+    wanted.then(|| {
+        cli.and_then(|cli| cli.keep_changes_max_mb)
+            .unwrap_or(DEFAULT_KEPT_LIMIT_MB)
+    })
+}
+
+/// Whether a setup lets a chat call the person back when they have looked
+/// away, as the `acton-ai` command reads it.
+#[must_use]
+pub fn calls_back(config: &ActonAIConfig) -> bool {
+    config
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.notify)
+        .unwrap_or(true)
+}
+
+/// Whether a setup lets a chat ask the model for suggestions, such as what
+/// a right answer must have, as the `acton-ai` command reads it. Each is a
+/// request of its own.
+#[must_use]
+pub fn suggests(config: &ActonAIConfig) -> bool {
+    config
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.suggestions)
+        .unwrap_or(true)
+}
+
+/// The limits of a turn and whether it carries the date, and nothing else
+/// of `[defaults]`. `None` when the setup sets none of them.
+fn of_a_turn(defaults: &ActonAIDefaults) -> Option<ActonAIDefaults> {
     let &ActonAIDefaults {
         max_tool_rounds,
         max_repeated_rounds,
         tool_timeout_secs,
+        date_in_prompt,
         ..
     } = defaults;
-    let any =
-        max_tool_rounds.is_some() || max_repeated_rounds.is_some() || tool_timeout_secs.is_some();
+    let any = max_tool_rounds.is_some()
+        || max_repeated_rounds.is_some()
+        || tool_timeout_secs.is_some()
+        || date_in_prompt.is_some();
     any.then(|| ActonAIDefaults {
         max_tool_rounds,
         max_repeated_rounds,
         tool_timeout_secs,
+        date_in_prompt,
         ..ActonAIDefaults::default()
     })
 }
@@ -258,8 +351,8 @@ pub fn of_the_command() -> Result<Option<ActonAIConfig>, Arc<str>> {
 }
 
 /// Tells the engine the window's own rule for a call that can change
-/// something, as the one setting of the `acton-ai` command that the
-/// engine is given.
+/// something, beside what the setup says about calling the person back.
+/// The engine is given no other setting of the `acton-ai` command.
 ///
 /// The engine lists that setting and its keeper takes a change to it, so
 /// the settings page can change the rule while the engine runs. What the
@@ -271,7 +364,7 @@ pub fn with_approval(config: ActonAIConfig, changes: Changes) -> ActonAIConfig {
     ActonAIConfig {
         cli: Some(CliFileConfig {
             approval: Some(changes.mode()),
-            ..CliFileConfig::default()
+            ..config.cli.unwrap_or_default()
         }),
         ..config
     }
@@ -290,11 +383,23 @@ const KEPT_WHOLE: [&str; 9] = [
     "skills",
 ];
 
-/// The keys of `[defaults]` that [`chat_only`] keeps: the limits of a turn.
-const KEPT_DEFAULTS: [&str; 3] = [
+/// The keys of `[defaults]` that [`chat_only`] keeps: the limits of a turn,
+/// and whether the model is told the date.
+const KEPT_DEFAULTS: [&str; 4] = [
     "max_tool_rounds",
     "max_repeated_rounds",
     "tool_timeout_secs",
+    "date_in_prompt",
+];
+
+/// The keys of `[cli]` that [`chat_only`] keeps: what is said about chats
+/// of any kind.
+const KEPT_OF_THE_COMMAND: [&str; 5] = [
+    "notify",
+    "record_chat",
+    "record_chat_max_mb",
+    "keep_changes",
+    "keep_changes_max_mb",
 ];
 
 /// Whether the engine is given what a setup file says for `key`, the key
@@ -308,34 +413,79 @@ const KEPT_DEFAULTS: [&str; 3] = [
 pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
     match key {
         [table, ..] if KEPT_WHOLE.contains(&table.as_ref()) => true,
-        [table, name] => table.as_ref() == "defaults" && KEPT_DEFAULTS.contains(&name.as_ref()),
+        [table, name] => match table.as_ref() {
+            "defaults" => KEPT_DEFAULTS.contains(&name.as_ref()),
+            "cli" => KEPT_OF_THE_COMMAND.contains(&name.as_ref()),
+            _ => false,
+        },
         _ => false,
     }
+}
+
+/// The keys of `[cli]` that the app reads on its own, without handing them
+/// to the engine: see [`chat_only`].
+const READ_HERE: [&str; 4] = ["approval", "agents_md", "memory", "default_system_prompt"];
+
+/// Whether what a setup file says for `key` makes a difference to the app
+/// at all, through the engine or without it.
+#[must_use]
+pub fn counts_here<Part: AsRef<str>>(key: &[Part]) -> bool {
+    handed_on(key)
+        || matches!(key, [table, name]
+            if table.as_ref() == "cli" && READ_HERE.contains(&name.as_ref()))
 }
 
 /// The type a setup gives a provider that uses the person's ChatGPT plan.
 const SIGNED_TYPE: &str = "chatgpt";
 
-/// The providers that send their requests with the ChatGPT sign-in: the
-/// ones the setup gives the type `chatgpt`, and one for each of these
-/// models of the person's plan. Sorted by name.
+/// The further models a setup gives its provider `entry`, each by the name
+/// the engine has for it as a provider and by its own.
+///
+/// A provider of a setup has a main model, and can have more of them in
+/// tables of their own under `models`. The engine makes each a provider.
+pub fn further_models<'a>(
+    entry: &'a str,
+    provider: &'a NamedProviderConfig,
+) -> impl Iterator<Item = (String, &'a str)> {
+    provider
+        .models
+        .keys()
+        .map(move |model| (model_name(entry, model), model.as_str()))
+}
+
+/// Whether the engine has a provider called `name` with this setup: one of
+/// the setup's own, or a further model of one.
+fn has_provider(config: &ActonAIConfig, name: &str) -> bool {
+    config.providers.contains_key(name)
+        || config
+            .providers
+            .iter()
+            .any(|(entry, provider)| further_models(entry, provider).any(|(own, _)| own == name))
+}
+
+/// The providers that send their requests with the ChatGPT sign-in, each
+/// with its model: the ones the setup gives the type `chatgpt` with their
+/// further models, and one for each of these models of the person's plan.
+/// Sorted by name.
 ///
 /// A model of the plan goes by the name [`plan_provider`] gives it. A
 /// provider of that name in the setup gives way to it for this run.
 #[must_use]
-pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String, ProviderConfig)> {
-    let of_plan: Vec<(String, ProviderConfig)> = plan
+pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String, String)> {
+    let of_plan: Vec<(String, String)> = plan
         .iter()
-        .map(|model| (plan_provider(model), ProviderConfig::chatgpt_plan(model)))
+        .map(|model| (plan_provider(model), model.clone()))
         .collect();
     let mut signed: Vec<_> = config
         .providers
         .iter()
-        .filter(|(name, provider)| {
-            provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE)
-                && !of_plan.iter().any(|(taken, _)| taken == *name)
+        .filter(|(_, provider)| provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE))
+        .flat_map(|(name, provider)| {
+            std::iter::once((name.clone(), provider.model.clone())).chain(
+                further_models(name, provider).map(|(further, model)| (further, model.to_owned())),
+            )
         })
-        .map(|(name, provider)| (name.clone(), provider.to_provider_config()))
+        .filter(|(name, _)| !of_plan.iter().any(|(taken, _)| taken == name))
         .collect();
     signed.extend(of_plan);
     signed.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -343,15 +493,15 @@ pub fn signed_providers(config: &ActonAIConfig, plan: &[String]) -> Vec<(String,
 }
 
 /// The name of the provider that answers: the plan's model or the setup's
-/// provider the person picked, and otherwise the one the setup makes the
-/// default. A provider they picked that the setup no longer has is no
-/// pick. `None` when the setup leaves the default open, which the engine
-/// refuses.
+/// provider the person picked, which can be a further model of one, and
+/// otherwise the one the setup makes the default. A provider they picked
+/// that the setup no longer has is no pick. `None` when the setup leaves
+/// the default open, which the engine refuses.
 #[must_use]
 pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
     match choice {
         Choice::Plan { model } => return Some(plan_provider(model)),
-        Choice::Provider { name } if config.providers.contains_key(name) => {
+        Choice::Provider { name, .. } if has_provider(config, name) => {
             return Some(name.clone());
         }
         Choice::Provider { .. } | Choice::Setup => {}
@@ -365,42 +515,49 @@ pub fn answering(config: &ActonAIConfig, choice: &Choice) -> Option<String> {
     })
 }
 
-/// The kind of cap in the setup that keeps the models of the plan's list
-/// out, if one does. The app leaves the cap as it is.
+/// The model the engine has to take in once more after it has started: the
+/// one the person picked, where it is a further one of a provider of the
+/// command's setup and that file does not name it.
 ///
-/// A cap in tokens is on the provider it names. When the setup caps one
-/// of its ChatGPT providers that way, the person has put a limit on what
-/// the app uses of their plan. A model picked from the plan's list is a
-/// provider of its own, which no line of the setup names, so it would use
-/// the same plan with no cap. It is kept out, whatever else the setup
-/// says.
-///
-/// A cap in dollars counts money and the plan has no prices, so the
-/// engine refuses to start with both, unless the setup says that requests
-/// without a price are all right. The plan's models are offered only
-/// where the engine would take them.
+/// The app never writes to that file, so nothing else has the model there.
+/// A model that the app's own file does not name was taken out of it, or
+/// was never saved, and is no pick.
 #[must_use]
-pub fn plan_kept_out(config: &ActonAIConfig) -> Option<PlanCap> {
-    let budget = config.budget.as_ref()?;
-    let plan_is_capped = config.providers.iter().any(|(name, provider)| {
-        provider.provider_type.eq_ignore_ascii_case(SIGNED_TYPE)
-            && budget.provider_tokens.contains_key(name)
-    });
-    if plan_is_capped {
-        return Some(PlanCap::Tokens);
+pub fn joins_again<'a>(
+    origin: Origin,
+    config: &ActonAIConfig,
+    choice: &'a Choice,
+) -> Option<&'a Further> {
+    match (origin, choice) {
+        (
+            Origin::Shared,
+            Choice::Provider {
+                name,
+                further: Some(further),
+            },
+        ) if !has_provider(config, name) && config.providers.contains_key(&further.provider) => {
+            Some(further)
+        }
+        _ => None,
     }
-    let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
-    (in_dollars && !allows_unpriced(config)).then_some(PlanCap::Dollars)
 }
 
-/// Whether the setup says that requests without a price are all right
-/// under a cap in dollars.
+/// Whether a cap in the setup keeps the models of the plan's list out.
+/// The app leaves the cap as it is.
+///
+/// A cap in dollars counts money and the plan has no prices, so the
+/// engine refuses to start with both. It takes them together where the
+/// setup says that requests without a price are all right, or where it
+/// caps the ChatGPT sign-in in tokens, which holds every model that uses
+/// it. The plan's models are offered only where the engine would take
+/// them.
 #[must_use]
-pub fn allows_unpriced(config: &ActonAIConfig) -> bool {
-    config
-        .budget
-        .as_ref()
-        .is_some_and(|budget| budget.allow_unpriced == Some(true))
+pub fn plan_kept_out(config: &ActonAIConfig) -> bool {
+    config.budget.as_ref().is_some_and(|budget| {
+        (budget.total_usd.is_some() || !budget.providers.is_empty())
+            && budget.allow_unpriced != Some(true)
+            && budget.chatgpt_tokens.is_none()
+    })
 }
 
 /// The ledger file a setup keeps its spending in, if it has a cap that
@@ -496,9 +653,9 @@ pub enum Problem {
         model: String,
         /// What went wrong, in the engine's words.
         reason: String,
-        /// The setup file whose cap is in force for this run, if there is
-        /// one, and the kind of cap that stands in the plan's way.
-        capped_in: Option<Capped>,
+        /// The setup file whose cap in dollars stands in the plan's way,
+        /// if one does.
+        capped_in: Option<PathBuf>,
     },
 }
 
@@ -732,6 +889,70 @@ approval = "auto"
     }
 
     #[test]
+    fn a_setup_calls_the_person_back_unless_it_says_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = |text: &str| {
+            acton_ai::config::from_str(text).map(|whole| calls_back(&chat_only(whole)))
+        };
+        assert!(calls("")?);
+        assert!(calls("[cli]\napproval = \"ask\"\n")?);
+        assert!(calls("[cli]\nnotify = true\n")?);
+        assert!(!calls("[cli]\nnotify = false\n")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_has_the_model_suggest_checks_unless_it_says_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let suggests =
+            |text: &str| acton_ai::config::from_str(text).map(|whole| suggests(&chat_only(whole)));
+        assert!(suggests("")?);
+        assert!(suggests("[cli]\nnotify = false\n")?);
+        assert!(suggests("[cli]\nsuggestions = true\n")?);
+        assert!(!suggests("[cli]\nsuggestions = false\n")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_keeps_records_up_to_its_limit_unless_it_wants_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limit = |text: &str| {
+            acton_ai::config::from_str(text).map(|whole| records_limit(&chat_only(whole)))
+        };
+        assert_eq!(limit("")?, Some(DEFAULT_RECORDS_LIMIT_MB));
+        assert_eq!(limit("[cli]\nrecord_chat_max_mb = 50\n")?, Some(50));
+        // No limit is a limit of nothing, as the command has it.
+        assert_eq!(limit("[cli]\nrecord_chat_max_mb = 0\n")?, Some(0));
+        assert_eq!(
+            limit("[cli]\nrecord_chat = true\n")?,
+            Some(DEFAULT_RECORDS_LIMIT_MB)
+        );
+        assert_eq!(
+            limit("[cli]\nrecord_chat = false\nrecord_chat_max_mb = 50\n")?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_keeps_copies_up_to_its_limit_unless_it_wants_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limit = |text: &str| {
+            acton_ai::config::from_str(text).map(|whole| copies_limit(&chat_only(whole)))
+        };
+        assert_eq!(limit("")?, Some(DEFAULT_KEPT_LIMIT_MB));
+        assert_eq!(limit("[cli]\nkeep_changes_max_mb = 50\n")?, Some(50));
+        assert_eq!(limit("[cli]\nkeep_changes_max_mb = 0\n")?, Some(0));
+        assert_eq!(limit("[cli]\nkeep_changes = false\n")?, None);
+        // Neither has a say in the records.
+        assert_eq!(
+            limit("[cli]\nrecord_chat = false\n")?,
+            Some(DEFAULT_KEPT_LIMIT_MB)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn instructions_of_only_blanks_are_none() -> Result<(), Box<dyn std::error::Error>> {
         let said = |line: &str| {
             acton_ai::config::from_str(&format!("[cli]\n{line}\n"))
@@ -754,7 +975,7 @@ approval = "auto"
         let whole = acton_ai::config::from_str(
             "default_provider = \"local\"\n\n[providers.local]\ntype = \"ollama\"\n\
              model = \"a-model\"\n\n[cli]\napproval = \"auto\"\nagents_md = false\nmemory = false\n\
-             default_session = \"main\"\n",
+             default_session = \"main\"\nnotify = false\n",
         )?;
         // The file says auto. The window asks, and that is what is told.
         let changes = Changes::in_setup(&whole);
@@ -764,6 +985,7 @@ approval = "auto"
 
         let cli = told.cli.ok_or("the engine is told no rule")?;
         assert_eq!(cli.approval, Some(ApprovalMode::Ask));
+        assert_eq!(cli.notify, Some(false));
         assert_eq!(cli.agents_md, None);
         assert_eq!(cli.memory, None);
         assert_eq!(cli.default_session, None);
@@ -808,6 +1030,7 @@ date_in_prompt = true
 
 [cli]
 approval = "auto"
+notify = false
 
 [mcp_servers.files]
 command = "some-server"
@@ -839,23 +1062,36 @@ paths = ["skills"]
         // And nothing is kept that is not said to be handed on.
         for table in kept.keys().filter(|table| set(table)) {
             assert!(
-                handed_on(&[table.as_str()]) || table == "defaults",
+                handed_on(&[table.as_str()]) || ["defaults", "cli"].contains(&table.as_str()),
                 "{table} is kept and not said to be handed on"
             );
         }
         for key in KEPT_DEFAULTS {
             assert!(handed_on(&["defaults", key]), "{key}");
         }
-        assert!(!handed_on(&["defaults", "date_in_prompt"]));
+        assert!(!handed_on(&["defaults", "usage_tracking"]));
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
+        for key in KEPT_OF_THE_COMMAND {
+            assert!(handed_on(&["cli", key]), "{key}");
+        }
+        // What the app reads by itself counts too. The rest of the
+        // command's own settings do not.
+        assert!(counts_here(&["cli", "approval"]));
+        assert!(counts_here(&["cli", "memory"]));
+        assert!(counts_here(&["cli", "notify"]));
+        assert!(counts_here(&["budget", "total_usd"]));
+        assert!(!counts_here(&["cli", "theme"]));
+        assert!(!counts_here(&["defaults", "approval"]));
+        assert_eq!(kept["cli"]["notify"], false);
+        assert!(kept["cli"].get("approval").is_none());
         assert!(handed_on(&["mcp_servers", "files", "command"]));
         assert!(!handed_on::<&str>(&[]));
         Ok(())
     }
 
     #[test]
-    fn of_the_defaults_only_the_limits_of_a_turn_are_kept() -> Result<(), Box<dyn std::error::Error>>
+    fn of_the_defaults_only_what_a_turn_goes_by_is_kept() -> Result<(), Box<dyn std::error::Error>>
     {
         let full = acton_ai::config::from_str(
             r#"
@@ -872,18 +1108,19 @@ usage_tracking = false
 "#,
         )?;
 
-        let kept = chat_only(full).defaults.ok_or("the limits were dropped")?;
+        let chat = chat_only(full);
+        let kept = chat.defaults.ok_or("the limits were dropped")?;
 
         assert_eq!(kept.max_tool_rounds, Some(3));
         // Zero is an answer of its own: it turns the check off.
         assert_eq!(kept.max_repeated_rounds, Some(0));
         assert_eq!(kept.tool_timeout_secs, Some(45));
-        assert_eq!(kept.date_in_prompt, None);
+        assert_eq!(kept.date_in_prompt, Some(true));
         assert_eq!(kept.usage_tracking, None);
 
         // A file that says nothing about them hands the engine no section.
         let plain = acton_ai::config::from_str(
-            "[providers.local]\ntype = \"ollama\"\nmodel = \"qwen3:8b\"\n\n[defaults]\ndate_in_prompt = true\n",
+            "[providers.local]\ntype = \"ollama\"\nmodel = \"qwen3:8b\"\n\n[defaults]\nusage_tracking = false\n",
         )?;
         assert!(chat_only(plain).defaults.is_none());
         Ok(())
@@ -1001,10 +1238,10 @@ model = "gpt-from-the-file"
         }
     }
 
-    fn named(signed: &[(String, ProviderConfig)]) -> Vec<(&str, &str)> {
+    fn named(signed: &[(String, String)]) -> Vec<(&str, &str)> {
         signed
             .iter()
-            .map(|(name, provider)| (name.as_str(), provider.model.as_str()))
+            .map(|(name, model)| (name.as_str(), model.as_str()))
             .collect()
     }
 
@@ -1074,6 +1311,36 @@ model = "gpt-from-the-file"
     }
 
     #[test]
+    fn a_further_model_of_a_provider_is_one_the_setup_has() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = acton_ai::config::from_str(&format!(
+            "{TWO_PROVIDERS}\n[providers.plan.models.gpt-other]\n[providers.local.models.\"big/one\"]\n"
+        ))?;
+
+        assert_eq!(
+            named(&signed_providers(&config, &[])),
+            [
+                ("plan", "gpt-from-the-file"),
+                ("plan/gpt-other", "gpt-other")
+            ]
+        );
+        let pick = |name: &str| Choice::Provider {
+            name: name.to_owned(),
+            further: None,
+        };
+        assert_eq!(
+            answering(&config, &pick("local/big/one")).as_deref(),
+            Some("local/big/one")
+        );
+        // A model that was taken out of the setup is no pick.
+        assert_eq!(
+            answering(&config, &pick("local/gone")).as_deref(),
+            Some("local")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn with_no_setup_at_all_the_plan_can_still_answer() {
         let none = ActonAIConfig::default();
 
@@ -1091,6 +1358,7 @@ model = "gpt-from-the-file"
         let config = acton_ai::config::from_str(TWO_PROVIDERS)?;
         let provider = |name: &str| Choice::Provider {
             name: name.to_owned(),
+            further: None,
         };
 
         assert_eq!(
@@ -1106,61 +1374,76 @@ model = "gpt-from-the-file"
     }
 
     #[test]
-    fn a_cap_keeps_the_plan_out_unless_the_setup_allows_requests_without_a_price()
+    fn a_further_model_joins_again_only_where_its_file_is_not_the_apps_to_write()
     -> Result<(), Box<dyn std::error::Error>> {
-        let with = |budget: &str| acton_ai::config::from_str(&format!("{TWO_PROVIDERS}\n{budget}"));
+        let config = acton_ai::config::from_str(&format!(
+            "{TWO_PROVIDERS}\n[providers.local.models.\"in/file\"]\n"
+        ))?;
+        let pick = |provider: &str, model: &str| Choice::Provider {
+            name: format!("{provider}/{model}"),
+            further: Some(Further {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+            }),
+        };
+        let big = pick("local", "vendor/big");
+        let again = |origin, choice: &Choice| joins_again(origin, &config, choice).is_some();
 
-        assert_eq!(plan_kept_out(&with("")?), None);
         assert_eq!(
-            plan_kept_out(&with("[budget]\ntotal_usd = 5.0")?),
-            Some(PlanCap::Dollars)
+            joins_again(Origin::Shared, &config, &big),
+            Some(&Further {
+                provider: "local".to_owned(),
+                model: "vendor/big".to_owned(),
+            })
         );
-        assert_eq!(
-            plan_kept_out(&with("[budget]\ntotal_usd = 5.0\nallow_unpriced = false")?),
-            Some(PlanCap::Dollars)
-        );
-        assert_eq!(
-            plan_kept_out(&with("[budget.providers]\nlocal = 2.0")?),
-            Some(PlanCap::Dollars)
-        );
-        assert_eq!(
-            plan_kept_out(&with("[budget]\ntotal_usd = 5.0\nallow_unpriced = true")?),
-            None
-        );
+        // The engine starts with the setup's own model meanwhile.
+        assert_eq!(answering(&config, &big).as_deref(), Some("local"));
+
+        assert!(!again(Origin::Own, &big));
+        // The file has it, or has nothing of its provider any more.
+        assert!(!again(Origin::Shared, &pick("local", "in/file")));
+        assert!(!again(Origin::Shared, &pick("gone", "big")));
+        for other in [
+            Choice::Setup,
+            Choice::Plan {
+                model: "gpt-picked".to_owned(),
+            },
+            Choice::Provider {
+                name: "local/vendor/big".to_owned(),
+                further: None,
+            },
+        ] {
+            assert!(!again(Origin::Shared, &other));
+        }
         Ok(())
     }
 
     #[test]
-    fn a_cap_in_tokens_on_the_plan_keeps_the_plans_other_models_out()
+    fn a_cap_in_dollars_keeps_the_plan_out_where_nothing_else_holds_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let with = |budget: &str| acton_ai::config::from_str(&format!("{TWO_PROVIDERS}\n{budget}"));
+        let kept_out = |budget: &str| {
+            acton_ai::config::from_str(&format!("{TWO_PROVIDERS}\n{budget}"))
+                .map(|config| plan_kept_out(&config))
+        };
 
-        // Whatever else the setup says about requests without a price: the
-        // cap is on the plan, and a model from the list would go around it.
         for budget in [
-            "[budget.provider_tokens]\nplan = 2000000",
-            "[budget]\nallow_unpriced = true\n[budget.provider_tokens]\nplan = 2000000",
+            "[budget]\ntotal_usd = 5.0",
+            "[budget]\ntotal_usd = 5.0\nallow_unpriced = false",
+            "[budget.providers]\nlocal = 2.0",
+            // A cap on one provider of the plan is not one on its list.
             "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nplan = 2000000",
         ] {
-            assert_eq!(
-                plan_kept_out(&with(budget)?),
-                Some(PlanCap::Tokens),
-                "{budget}"
-            );
+            assert!(kept_out(budget)?, "{budget}");
         }
-        // A cap in tokens on another provider says nothing about the plan,
-        // and the engine starts the plan's models beside it.
-        assert_eq!(
-            plan_kept_out(&with("[budget.provider_tokens]\nlocal = 2000000")?),
-            None
-        );
-        // Beside a cap in dollars, the dollars still keep the plan out.
-        assert_eq!(
-            plan_kept_out(&with(
-                "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nlocal = 2000000"
-            )?),
-            Some(PlanCap::Dollars)
-        );
+        for budget in [
+            "",
+            "[budget]\ntotal_usd = 5.0\nallow_unpriced = true",
+            "[budget]\ntotal_usd = 5.0\nchatgpt_tokens = 2000000",
+            "[budget]\nchatgpt_tokens = 2000000",
+            "[budget.provider_tokens]\nplan = 2000000",
+        ] {
+            assert!(!kept_out(budget)?, "{budget}");
+        }
         Ok(())
     }
 

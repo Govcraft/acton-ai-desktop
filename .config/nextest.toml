@@ -1,0 +1,11 @@
+# The tests get folders of their own, so that nothing they start reads or
+# writes the settings, chats and locks of whoever runs them.
+nextest-version = "0.9.98"
+experimental = ["setup-scripts"]
+
+[scripts.setup.own-folders]
+command = { command-line = "tests/own-folders.sh", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+filter = "all()"
+setup = "own-folders"

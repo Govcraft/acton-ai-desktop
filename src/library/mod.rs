@@ -2,9 +2,10 @@
 //!
 //! The engine's own store keeps them, in a file of the app's. This module
 //! is the app's side of that: which sessions in the file are chats
-//! ([`id`]), where the file is ([`place`]), what is saved, listed, given a
-//! title and deleted when ([`state`]), which window may write to a chat
-//! ([`hold`]), and the actor that owns the list.
+//! ([`id`]), where the file is ([`place`]), what is listed, given a title
+//! and deleted when ([`state`]), and the actor that owns the list. What is
+//! said in a chat is saved by the engine's session of it, and the store
+//! claims a chat for whoever has it open, so that nobody else writes to it.
 //!
 //! A file that an older engine wrote is copied beside itself before the
 //! store opens it, because opening changes how the chats are kept. A file
@@ -16,38 +17,53 @@
 //!
 //! ```text
 //! standing            supervisor, restarts the library one for one
-//! ├── library         owns the list; the only one that asks for changes
+//! ├── library         owns the list, the titles and the deletions
 //! memory_store        the engine's store actor, on the app's own file
+//! records remover     the engine's own: a deleted chat takes the records of
+//!                     its turns with it, the copies of changed files and
+//!                     what was typed in it
 //! ```
+//!
+//! The records themselves are written by the engine that answers
+//! ([`crate::records`]), in a folder beside the chats, and so are the copies
+//! of the files its tools change ([`crate::copies`]) and what the person
+//! types ([`crate::typed`]).
 
 mod actor;
-pub mod hold;
 pub mod id;
+mod more;
 mod owner;
 pub mod place;
 pub mod state;
 mod store;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{InitMemoryStore, LoadConversation, LoadConversationHistory, MemoryStore};
+use acton_ai::memory::{
+    InitMemoryStore, LoadConversation, LoadConversationHistory, LoadTurnNotes, MemoryStore,
+    SessionClaim, SessionInfo,
+};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
+use acton_ai::record::{RecordsConfig, RecordsRemover};
+use acton_ai::session::open::{self as opening, OpenError, OpenErrorKind, OpenedChat};
+use acton_ai::session::row::{Row, What};
 use acton_ai::types::ConversationId;
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{oneshot, watch};
 use acton_reactive::prelude::*;
 
 pub use acton_ai::session::note::Kept;
+use acton_ai::session::note::{self, Sent};
 pub use actor::LibraryIntent;
-pub use hold::Hold;
 pub use id::ChatId;
-pub use place::{Place, Unsaved};
-pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
+pub use more::holds_more;
+pub use place::{CopiesPlace, Place, Unsaved};
+pub use state::{Aside, Findable, Keeps, LibraryView, Listed, Notice, Shared};
 
-use actor::{Left, Library, Parts, TurnEnded};
-use hold::{Claim, Locks};
+use actor::{Left, Library, Parts};
 use store::Opening;
 
 /// The root the library runs under. It holds no state: it exists so that
@@ -58,10 +74,10 @@ struct Standing;
 /// How long the store gets to open its file or to read a chat.
 const STORE_WAIT: Duration = Duration::from_secs(20);
 
-/// How long the store gets to list the chats for the clearing of lock
-/// files as the library starts. The saved chats wait for that clearing,
-/// so a store that is busy for longer keeps its lock files until the
-/// next start and holds nobody up.
+/// How long the store gets to list the chats for the clearing of empty ones
+/// as the library starts. The saved chats wait for that clearing, so a
+/// store that is busy for longer keeps them until the next start and holds
+/// nobody up.
 const TIDY_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the store gets, when the app closes, to write what is still
@@ -125,18 +141,34 @@ enum Whereabouts {
     Failed(Arc<str>),
 }
 
-/// A chat this app has open, which makes it the only place the chat is
-/// written from. Every engine that goes on with the chat has a copy, and
-/// the chat is let go when the last copy is.
+/// How often a chat that is not there is made before it is given up. Once
+/// is enough, unless another app that is just starting clears the new chat
+/// away before it is claimed.
+const TRIES: usize = 3;
+
+/// A chat of this app, by its name.
+///
+/// It says which chat an engine goes on with. It holds nothing: the store
+/// claims the chat for the engine that [takes](Self::take) it, until that
+/// engine's session closes or somebody [leaves](Self::leave) it.
 #[derive(Clone, Debug)]
 pub struct OpenChat {
     id: ChatId,
+    /// What the store knows it as when it is made. A chat that is there
+    /// already may have moved on to another one.
+    conversation: ConversationId,
     /// The folder the chat's tools work in, as its session carries it.
     folder: Option<Arc<str>>,
     shelf: Shelf,
-    /// Never read: it is the claim on the chat. `None` where the chat
-    /// could not be locked.
-    _hold: Option<Arc<Hold>>,
+}
+
+/// A chat the store has claimed for this app, as it was when it was left.
+#[derive(Clone, Debug)]
+pub struct Taken {
+    /// The chat, open in this app from here on.
+    pub opened: OpenedChat,
+    /// The store that has it.
+    pub store: ActorHandle,
 }
 
 impl OpenChat {
@@ -144,6 +176,35 @@ impl OpenChat {
     #[must_use]
     pub const fn id(&self) -> &ChatId {
         &self.id
+    }
+
+    /// The conversation it is made as. What a chat that is there already is
+    /// saved as is in what [`take`](Self::take) gives.
+    #[must_use]
+    pub const fn conversation(&self) -> &ConversationId {
+        &self.conversation
+    }
+
+    /// Where the records of the chats' turns go, with no limit yet. `None`
+    /// where the chats are kept nowhere.
+    #[must_use]
+    pub fn records(&self) -> Option<RecordsConfig> {
+        let files = self.shelf.place.files()?;
+        Some(RecordsConfig::new(files.turns))
+    }
+
+    /// Where what the person types in the chats goes. `None` where the chats
+    /// are kept nowhere.
+    #[must_use]
+    pub fn typed(&self) -> Option<PathBuf> {
+        Some(self.shelf.place.files()?.typed)
+    }
+
+    /// Where the copies of the files the chats change go. `None` where the
+    /// chats are kept nowhere.
+    #[must_use]
+    pub fn copies(&self) -> Option<CopiesPlace> {
+        self.shelf.place.copies()
     }
 
     /// The folder its tools worked in when it was started, if it had one.
@@ -168,48 +229,258 @@ impl OpenChat {
         }
     }
 
-    /// Tells the library that a turn of the chat ended, however it ended.
-    /// The library saves it.
+    /// Takes the chat to write to it, and makes it when it is not there. A
+    /// new chat is made with the engine that starts it, because the
+    /// engine's session saves into a chat that is there. It is listed once
+    /// something was said in it.
     ///
-    /// `prompt` is the instructions the chat runs under, for a chat the
-    /// store does not know yet. `record` is what the turn left, with nothing
-    /// of a sign-in in it.
+    /// # Errors
     ///
-    /// A turn that ends while the library is starting waits for it. One
-    /// that ends when there is no library is not saved, and the library's
-    /// own notice has already said that nothing is.
-    pub async fn turn_ended(&self, prompt: Arc<str>, record: TurnRecord) {
-        let turn = Turn {
-            chat: self.id.clone(),
-            prompt,
-            folder: self.folder.clone(),
-            record,
+    /// Says why not: it is open somewhere else, or the store cannot read
+    /// or make it. It is not claimed then.
+    pub async fn take(&self) -> Result<Taken, NotOpened> {
+        let (_, store) = self.shelf.found().await.map_err(NotOpened::Unread)?;
+        for _ in 0..TRIES {
+            let refused = match opened(&store, &self.id).await {
+                Ok(opened) => return Ok(Taken { opened, store }),
+                Err(refused) => refused,
+            };
+            match *refused.kind {
+                OpenErrorKind::NotFound { .. } => {
+                    self.make(&store).await.map_err(NotOpened::Unread)?;
+                }
+                // This app runs one engine at a time and stops the last one
+                // first, so the claim is one that nobody uses any more: its
+                // session was cut off before it could let go.
+                OpenErrorKind::Open { here: true, .. } => {
+                    store.send(store::release(&self.id)).await;
+                }
+                _ => return Err(refused.into()),
+            }
+        }
+        Err(NotOpened::Gone)
+    }
+
+    async fn make(&self, store: &ActorHandle) -> Result<(), String> {
+        let asked = store::create(&self.id, self.conversation.clone(), self.folder());
+        store
+            .ask_with_timeout(asked, STORE_WAIT)
+            .await
+            .map_err(|error| no_answer(&error))?
+            .result
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Lets go of a chat that was taken and that no session goes on with.
+    /// One in which nothing was ever said is gone then.
+    pub async fn leave(&self) {
+        let Ok((_, store)) = self.shelf.found().await else {
+            return;
         };
-        match self.shelf.found().await {
-            Ok((library, _)) => match library.current() {
-                Some(library) => library.send(TurnEnded(turn)).await,
-                None => tracing::warn!(chat = %turn.chat, "no library is running to save a turn"),
-            },
-            Err(why) => tracing::warn!(%why, chat = %turn.chat, "a turn was not saved"),
+        clear(&store, &self.id, Holding::Ours).await;
+    }
+
+    /// The same for a chat whose session has closed. The session let go of
+    /// it, so somebody else may have it by now, and then it stays.
+    pub async fn left(&self) {
+        let Ok((_, store)) = self.shelf.found().await else {
+            return;
+        };
+        clear(&store, &self.id, Holding::Nobodys).await;
+    }
+
+    /// Says that something of the chat was saved, so that the list is read
+    /// again.
+    pub async fn was_saved(&self) {
+        if let Some(library) = self.library().await {
+            library.send(actor::Refresh).await;
         }
     }
+
+    /// Says that something of the chat could not be saved, and why.
+    pub async fn was_not_saved(&self, why: Arc<str>) {
+        if let Some(library) = self.library().await {
+            library.send(actor::NotSaved(why)).await;
+        }
+    }
+
+    /// Says that another window went on with the chat, and that this one
+    /// goes on as a chat of its own.
+    pub async fn went_on_elsewhere(&self) {
+        if let Some(library) = self.library().await {
+            library.send(actor::WentOn).await;
+        }
+    }
+
+    async fn library(&self) -> Option<ActorHandle> {
+        let current = match self.shelf.found().await {
+            Ok((library, _)) => library.current(),
+            Err(_) => None,
+        };
+        if current.is_none() {
+            tracing::warn!(chat = %self.id, "no library is running to hear of a chat");
+        }
+        current
+    }
+
+    /// A chat nobody has yet, in the same folder and kept in the same
+    /// place.
+    #[must_use]
+    pub fn another(&self) -> Self {
+        self.shelf.new_chat(self.folder.clone())
+    }
+}
+
+/// Opens a chat at the store by its name: claims it and reads it.
+async fn opened(store: &ActorHandle, chat: &ChatId) -> Result<OpenedChat, OpenError> {
+    let opened = opening::OpenChat::named(chat.to_string())
+        .ask(store)
+        .await?;
+    if let Some(why) = &opened.unprotected {
+        tracing::warn!(%why, %chat, "a chat is not protected from a second writer");
+    }
+    Ok(opened)
+}
+
+/// Who has a chat claimed that is to be cleared away if it is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holding {
+    /// This app, for whoever asks.
+    Ours,
+    /// Nobody that is known of, so it has to be claimed first.
+    Nobodys,
+}
+
+/// Deletes a chat in which nothing was ever said, and lets go of any
+/// other. A chat that somebody else has open is left alone.
+async fn clear(store: &ActorHandle, chat: &ChatId, holding: Holding) {
+    if holding == Holding::Nobodys {
+        // One that nothing can protect may be open in another window, and
+        // an empty chat in the store harms nobody.
+        match claimed(store, chat).await {
+            Ok(SessionClaim::Held) => {}
+            Ok(_) => return,
+            Err(why) => {
+                tracing::debug!(%why, %chat, "a chat was not looked at for clearing");
+                return;
+            }
+        }
+    }
+    let empty = match resolved(store, chat).await {
+        Ok(Some(session)) => store::says_nothing(&session),
+        Ok(None) => false,
+        Err(why) => {
+            tracing::debug!(%why, %chat, "it is not known whether a chat is empty");
+            false
+        }
+    };
+    if empty {
+        match store
+            .ask_with_timeout(store::delete(chat), STORE_WAIT)
+            .await
+        {
+            // The claim went with it.
+            Ok(done) if done.result.is_ok() => return,
+            _ => tracing::debug!(%chat, "an empty chat stays in the store"),
+        }
+    }
+    // Another window may wait for the chat, so this ends once it is free.
+    let released = store.ask_with_timeout(store::release(chat), STORE_WAIT);
+    if let Err(error) = released.await {
+        tracing::warn!(%error, %chat, "it is not known whether a chat was let go of");
+    }
+}
+
+/// Claims a chat at the store, and says who has it now.
+async fn claimed(store: &ActorHandle, chat: &ChatId) -> Result<SessionClaim, String> {
+    store
+        .ask_with_timeout(store::claim(chat), STORE_WAIT)
+        .await
+        .map_err(|error| no_answer(&error))?
+        .result
+        .map_err(|error| error.to_string())
+}
+
+/// A chat's session. `None` for one the store does not have.
+async fn resolved(store: &ActorHandle, chat: &ChatId) -> Result<Option<SessionInfo>, String> {
+    store
+        .ask_with_timeout(store::named(chat), STORE_WAIT)
+        .await
+        .map_err(|error| no_answer(&error))?
+        .result
+        .map_err(|error| error.to_string())
+}
+
+fn no_answer(error: &AskError) -> String {
+    format!("the saved chats did not answer: {error}")
 }
 
 /// A saved chat, taken to go on with.
 #[derive(Clone, Debug)]
 pub struct Reopened {
-    /// The chat, open in this app from here on.
+    /// Which chat.
     pub chat: OpenChat,
-    /// Everything that was said in it, for showing. The engine's own
-    /// summaries are among the messages, as the store keeps them.
-    pub said: Vec<Message>,
-    /// The engine's history of it, to go on from: each summary stands
-    /// for the messages it covers.
-    pub history: Vec<Message>,
-    /// What the app kept of its turns besides what was said, for the
-    /// turns that have a note this version can read. In no order: each
-    /// says which question it belongs to.
-    pub notes: Vec<Kept>,
+    /// The chat as the store has it, claimed for this app.
+    pub taken: Taken,
+    /// Everything that was said in it, for showing.
+    pub rows: Arc<[Row]>,
+}
+
+impl Reopened {
+    /// Where its latest question was answered, if the chat's own record says.
+    /// All of the chat was sent there.
+    #[must_use]
+    pub fn last_sent(&self) -> Option<Sent> {
+        last_sent(&self.rows)
+    }
+}
+
+/// Where the last question among `rows` was answered. `None` where it got no
+/// answer, and where its note does not say.
+fn last_sent(rows: &[Row]) -> Option<Sent> {
+    let answer = rows.iter().rev().find_map(|row| match &row.what {
+        What::Answer(answer) => Some(Some(answer)),
+        What::Question(_) => Some(None),
+        _ => None,
+    })??;
+    let place = crate::models::went_to(answer.answered_by.as_ref()?);
+    (!matches!(place, Sent::Unknown)).then_some(place)
+}
+
+/// A saved chat that is held open while the person is asked about it. It is
+/// let go when this goes, unless somebody [goes on](Self::go_on) with it.
+#[derive(Debug)]
+pub struct Held {
+    reopened: Option<Reopened>,
+    library: LibraryIntents,
+}
+
+impl Held {
+    /// Holds a chat that was just opened.
+    #[must_use]
+    pub const fn new(reopened: Reopened, library: LibraryIntents) -> Self {
+        Self {
+            reopened: Some(reopened),
+            library,
+        }
+    }
+
+    /// The chat, for whoever goes on with it. They let go of it from here
+    /// on.
+    #[must_use]
+    pub fn go_on(mut self) -> Option<Reopened> {
+        self.reopened.take()
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(reopened) = self.reopened.take() {
+            let chat = reopened.chat.id().clone();
+            self.library.send(LibraryIntent::LetGo(chat));
+        }
+    }
 }
 
 /// Why a saved chat was not opened.
@@ -223,12 +494,23 @@ pub enum NotOpened {
     Unread(String),
 }
 
+impl From<OpenError> for NotOpened {
+    fn from(error: OpenError) -> Self {
+        match *error.kind {
+            OpenErrorKind::Open { .. } => Self::Elsewhere,
+            OpenErrorKind::NotFound { .. } => Self::Gone,
+            _ => Self::Unread(error.to_string()),
+        }
+    }
+}
+
 /// An engine's way to the saved chats: it takes a chat to write to, and
 /// reads a saved one to go on with.
 #[derive(Clone, Debug)]
 pub struct Shelf {
     whereabouts: watch::Receiver<Whereabouts>,
-    locks: Locks,
+    /// Where the chats are kept, and what belongs to them beside them.
+    place: Place,
 }
 
 impl Shelf {
@@ -246,92 +528,54 @@ impl Shelf {
         }
     }
 
-    /// A chat nobody has yet, open in this app. The store hears of it
-    /// when its first turn ends.
+    /// A chat nobody has yet. The store hears of it when an engine
+    /// [takes](OpenChat::take) it.
     ///
     /// `folder` is the folder the chat's tools work in, which is kept
     /// with the chat. Write the same folder the same way each time.
-    pub async fn new_chat(&self, folder: Option<Arc<str>>) -> OpenChat {
-        let id = ChatId::new();
-        let hold = match self.locks.claim(&id).await {
-            Claim::Held(hold) => Some(Arc::new(hold)),
-            // Nobody else knows the name of a chat that was just made.
-            Claim::Open => None,
-            Claim::Unprotected(why) => {
-                tracing::warn!(%why, chat = %id, "a chat could not be locked");
-                None
-            }
-        };
+    #[must_use]
+    pub fn new_chat(&self, folder: Option<Arc<str>>) -> OpenChat {
         OpenChat {
-            id,
+            id: ChatId::new(),
+            conversation: ConversationId::new(),
             folder,
             shelf: self.clone(),
-            _hold: hold,
         }
     }
 
     /// Takes a saved chat to go on with. From here on this app is the
-    /// only place the chat is written from, until the last copy of the
-    /// [`OpenChat`] is let go.
+    /// only place the chat is written from. Whoever asked either starts an
+    /// engine on it or [leaves](OpenChat::leave) it.
     ///
     /// The chat is claimed first and read second, so what is read is what
-    /// the chat holds: nobody else can add to it meanwhile.
+    /// the chat holds: nobody else can add to it meanwhile. It is looked up
+    /// by its name, because a list can be older than the last time the chat
+    /// went back to an earlier message.
     ///
     /// # Errors
     ///
     /// Says why not: a window has it open, it has been deleted since it
     /// was listed, or the store cannot read it. The claim is let go then.
     pub async fn open(&self, listed: &Listed) -> Result<Reopened, NotOpened> {
-        let hold = match self.locks.claim(&listed.id).await {
-            Claim::Held(hold) => Some(Arc::new(hold)),
-            Claim::Open => {
-                // The window that holds it may be deleting it, and lets
-                // go a moment after the store has. What is left of the
-                // chat says which: nothing was ever saved of a chat that
-                // is only open.
-                return Err(match self.said(&listed.conversation).await {
-                    Ok(said) if said.is_empty() => NotOpened::Gone,
-                    Ok(_) | Err(_) => NotOpened::Elsewhere,
-                });
-            }
-            Claim::Unprotected(why) => {
-                tracing::warn!(%why, chat = %listed.id, "a chat could not be locked");
-                None
-            }
+        let (_, store) = self.found().await.map_err(NotOpened::Unread)?;
+        let opened = opened(&store, &listed.id).await?;
+        let chat = OpenChat {
+            id: listed.id.clone(),
+            conversation: opened.session.conversation_id.clone(),
+            folder: listed.folder.clone(),
+            shelf: self.clone(),
         };
-        let said = self
-            .said(&listed.conversation)
-            .await
-            .map_err(NotOpened::Unread)?;
-        if said.is_empty() {
-            // A chat is saved with its first turn, so a chat with nothing
-            // in it is one that was deleted after this window listed it.
-            return Err(NotOpened::Gone);
+        match opened.rows(&store).await {
+            Ok(rows) => Ok(Reopened {
+                chat,
+                taken: Taken { opened, store },
+                rows,
+            }),
+            Err(error) => {
+                chat.leave().await;
+                Err(NotOpened::Unread(error.to_string()))
+            }
         }
-        let history = self
-            .saved(&listed.conversation)
-            .await
-            .map_err(NotOpened::Unread)?;
-        // The chat is opened without its notes sooner than not at all:
-        // what was said is all there, and where it went is then asked.
-        let notes = self
-            .noted(&listed.conversation)
-            .await
-            .unwrap_or_else(|why| {
-                tracing::warn!(%why, chat = %listed.id, "a chat's notes could not be read");
-                Vec::new()
-            });
-        Ok(Reopened {
-            chat: OpenChat {
-                id: listed.id.clone(),
-                folder: listed.folder.clone(),
-                shelf: self.clone(),
-                _hold: hold,
-            },
-            said,
-            history,
-            notes,
-        })
     }
 
     /// What the app kept of a saved chat's turns besides what was said:
@@ -344,11 +588,16 @@ impl Shelf {
     pub async fn noted(&self, conversation: &ConversationId) -> Result<Vec<Kept>, String> {
         let (_, store) = self.found().await?;
         store
-            .ask_with_timeout(store::noted(conversation.clone()), STORE_WAIT)
+            .ask_with_timeout(
+                LoadTurnNotes {
+                    conversation_id: conversation.clone(),
+                },
+                STORE_WAIT,
+            )
             .await
             .map_err(|error| format!("the saved chats did not answer: {error}"))?
             .result
-            .map(store::notes)
+            .map(|stored| stored.iter().filter_map(note::read).collect())
             .map_err(|error| error.to_string())
     }
 
@@ -447,13 +696,12 @@ pub fn begin(place: Place, workers: &tokio::runtime::Handle) -> (LibraryBridge, 
     });
     let (found, whereabouts) = watch::channel(Whereabouts::Starting);
     let intents = LibraryIntents(intents);
-    let locks = Locks::of(&place);
-    let closed = workers.spawn(run(place, keeps, publish, found, (inlet, locks.clone())));
+    let closed = workers.spawn(run(place.clone(), keeps, publish, found, inlet));
     (
         LibraryBridge {
             intents: intents.clone(),
             feed: LibraryFeed(feed),
-            shelf: Shelf { whereabouts, locks },
+            shelf: Shelf { whereabouts, place },
         },
         Closing { intents, closed },
     )
@@ -466,7 +714,7 @@ async fn run(
     keeps: Keeps,
     publish: watch::Sender<LibraryView>,
     found: watch::Sender<Whereabouts>,
-    inlet: Inlet,
+    inlet: mpsc::UnboundedReceiver<Inbound>,
 ) {
     let (host, mut runtime) = match ActorHost::launch().await {
         Ok(started) => started,
@@ -478,11 +726,15 @@ async fn run(
         }
     };
     let left = watch::Sender::new(Left::default());
-    let locks = inlet.1.clone();
     // With no store there is nothing to own: the reason is all there is
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
         Ok((store, told)) => {
+            if let Some(files) = place.files() {
+                // What is kept of a chat is written in the runtime of the
+                // engine that answers, which hears of no deletion.
+                RecordsRemover::start(&runtime, files.to_remove()).await;
+            }
             let parts = Parts {
                 store,
                 keeps,
@@ -498,12 +750,9 @@ async fn run(
     };
     match started {
         Ok((library, store, carried)) => {
-            // Before anyone is told where the library is: no turn of this
-            // run is saved yet, so the store's list is every chat that
-            // can have a lock file and no holder. Told first, a chat could
-            // be saved and let go between the list and the clearing, and
-            // lose its file to a list that did not know it.
-            tidy(&store, &locks).await;
+            // Before anyone is told where the library is, so that a chat
+            // this run is about to make is not among those it clears away.
+            tidy(&store).await;
             found.send_replace(Whereabouts::Running {
                 library: library.clone(),
                 store: store.clone(),
@@ -522,45 +771,31 @@ async fn run(
     drop(host);
 }
 
-/// Clears away the lock files of chats that were never saved, once as
-/// the library starts.
+/// Deletes the chats in which nothing was ever said and that nobody has
+/// open, once as the library starts.
 ///
-/// A new chat has a lock file from the moment it is opened, and is saved
-/// only with its first turn. So every chat in which nothing was said
-/// would leave a file behind. The store is asked which chats it has, here
-/// and not in a handler, and the files of the others that nobody holds
-/// are removed on the pool for work that blocks.
-async fn tidy(store: &ActorHandle, locks: &Locks) {
-    let kept = match store.ask_with_timeout(store::list(), TIDY_WAIT).await {
-        Ok(answer) => store::chats(&answer),
+/// Such a chat is gone when it is left. An app that did not close in order
+/// leaves it behind.
+async fn tidy(store: &ActorHandle) {
+    let empty = match store.ask_with_timeout(store::sessions(), TIDY_WAIT).await {
+        Ok(answer) => store::empty(&answer),
         Err(error) => {
             tracing::debug!(%error, "the store did not list the chats for tidying");
-            None
+            return;
         }
     };
-    // With no list every lock file stays: a chat must not lose its lock
-    // because the store was slow.
-    let Some(kept) = kept else {
-        return;
-    };
-    let cleared = locks.clear(kept).await;
-    if cleared > 0 {
-        tracing::debug!(
-            cleared,
-            "lock files of chats that were never saved are gone"
-        );
+    for chat in &empty {
+        clear(store, chat, Holding::Nobodys).await;
     }
 }
 
 /// Waits, as the app closes, until the store has answered every change
 /// the library has for it.
 ///
-/// A change can take several steps: the first turn of a chat needs its
-/// session made, the store's answer, and then the turn. Stopping the
-/// actors in the middle would leave the rest unsaved, so the library is
-/// told that the app is closing, behind everything already in its
-/// mailbox, and says when nothing is left. What is not written by the
-/// deadline is given up, and counted in the log.
+/// Stopping the actors in the middle would leave a title or a deletion
+/// undone, so the library is told that the app is closing, behind
+/// everything already in its mailbox, and says when nothing is left. What
+/// is not written by the deadline is given up, and counted in the log.
 async fn settle(library: &SupervisedChild, mut left: watch::Receiver<Left>) {
     let Some(current) = library.current() else {
         tracing::warn!("no library was running to finish saving as the app closed");
@@ -659,13 +894,10 @@ async fn copied_first(file: &std::path::Path) -> Result<Option<Notice>, Arc<str>
 
 type Started = (SupervisedChild, ActorHandle, oneshot::Receiver<()>);
 
-/// What the window sends, and where a chat it wants deleted is locked.
-type Inlet = (mpsc::UnboundedReceiver<Inbound>, Locks);
-
 async fn start(
     parts: Parts,
     (runtime, host): (&mut ActorRuntime, &ActorHost),
-    (inlet, locks): Inlet,
+    inlet: mpsc::UnboundedReceiver<Inbound>,
 ) -> Result<Started, String> {
     let store = parts.store.clone();
 
@@ -691,7 +923,7 @@ async fn start(
     // plain `spawn` from there lands on acton's shared runtime instead.
     let (carried, all_carried) = oneshot::channel();
     drop(standing.tracker().spawn_on(
-        carry(inlet, locks, library.clone(), carried),
+        carry(inlet, store.clone(), library.clone(), carried),
         host.runtime().handle(),
     ));
     Ok((library, store, all_carried))
@@ -702,11 +934,11 @@ async fn start(
 /// incarnation. It says so when the app is closing and all of it has been
 /// handed over.
 ///
-/// A chat to delete is taken here first, so the library hears of a
+/// A chat to delete is claimed here first, so the library hears of a
 /// deletion only for a chat no window has open.
 async fn carry(
     mut inlet: mpsc::UnboundedReceiver<Inbound>,
-    locks: Locks,
+    store: ActorHandle,
     library: SupervisedChild,
     carried: oneshot::Sender<()>,
 ) {
@@ -716,26 +948,74 @@ async fn carry(
             continue;
         };
         match intent {
+            // The store's own business: the list stays as it is.
+            LibraryIntent::LetGo(chat) => store.send(store::release(&chat)).await,
             LibraryIntent::Refresh => library.send(actor::Refresh).await,
             LibraryIntent::NoticeRead => library.send(actor::NoticeRead).await,
+            LibraryIntent::RemainsRead => library.send(actor::RemainsRead).await,
             // A title is not part of what was said, so no window has to
             // let go of the chat for it.
             LibraryIntent::Rename { chat, title } => {
                 library.send(actor::Rename { chat, title }).await;
             }
-            LibraryIntent::Delete(chat) => match locks.claim(&chat).await {
-                Claim::Held(hold) => {
-                    let hold = Some(Arc::new(hold));
-                    library.send(actor::Delete { chat, hold }).await;
+            LibraryIntent::ThinkOfDeleting(chat) => library.send(actor::Shares(chat)).await,
+            LibraryIntent::Delete(chat) => match claimed(&store, &chat).await {
+                Ok(SessionClaim::Held) => library.send(actor::Delete(chat)).await,
+                Ok(SessionClaim::Unprotected { why }) => {
+                    tracing::warn!(%why, %chat, "a chat is deleted without being protected");
+                    library.send(actor::Delete(chat)).await;
                 }
-                Claim::Open => library.send(actor::DeleteRefused).await,
-                Claim::Unprotected(why) => {
-                    tracing::warn!(%why, %chat, "a chat is deleted without its lock");
-                    library.send(actor::Delete { chat, hold: None }).await;
+                Ok(_) => library.send(actor::DeleteRefused).await,
+                // The library asks for the deletion all the same: the store
+                // refuses one for a chat that is open elsewhere, and what it
+                // says is what the person reads.
+                Err(why) => {
+                    tracing::warn!(%why, %chat, "a chat to delete could not be claimed");
+                    library.send(actor::Delete(chat)).await;
                 }
             },
         }
     }
     // Nobody waiting means the actors are already stopping.
     let _ = carried.send(());
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_ai::session::note::AnsweredBy;
+    use acton_ai::session::row::{Answer, Question};
+
+    use super::*;
+
+    fn asked() -> Row {
+        Row::new(What::Question(Question::new("hello")))
+    }
+
+    fn answered(by: Option<(&str, Sent)>) -> Row {
+        let mut answer = Answer::default();
+        answer.answered_by =
+            by.map(|(provider, place)| Arc::new(AnsweredBy::new(provider, "model", place)));
+        Row::new(What::Answer(Arc::new(answer)))
+    }
+
+    #[test]
+    fn a_chat_was_sent_where_its_last_question_was_answered() {
+        let host = Sent::Host("models.example".to_owned());
+        let away = answered(Some(("home", host.clone())));
+        let here = answered(Some(("local", Sent::Here)));
+        let own = answered(Some((crate::scripted::PROVIDER, Sent::Unknown)));
+        let unknown = answered(Some(("local", Sent::Unknown)));
+
+        assert_eq!(last_sent(&[]), None);
+        assert_eq!(
+            last_sent(&[asked(), here, asked(), away.clone()]),
+            Some(host)
+        );
+        assert_eq!(last_sent(&[asked(), own]), Some(Sent::BuiltIn));
+        // Nothing is said of a place that is not on record, also when an
+        // earlier question went to one that is.
+        assert_eq!(last_sent(&[asked(), away.clone(), asked()]), None);
+        assert_eq!(last_sent(&[asked(), away.clone(), asked(), unknown]), None);
+        assert_eq!(last_sent(&[asked(), away, asked(), answered(None)]), None);
+    }
 }

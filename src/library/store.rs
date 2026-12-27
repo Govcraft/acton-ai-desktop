@@ -1,32 +1,31 @@
 //! The one place where the app's saved chats meet the engine's store.
 //!
 //! Everything the library asks of the store is written here, and so is
-//! everything it reads from an answer: the list, a chat's session with
-//! its folder, a turn, a title and a deletion. So is the one thing the app
-//! does to the file itself, which is the copy it takes before a newer
-//! engine changes how the chats are kept.
+//! everything it reads from an answer: the list, a chat's session with its
+//! folder, a title and a deletion. So is the one thing the app does to the
+//! file itself, which is the copy it takes before a newer engine changes
+//! how the chats are kept.
 //!
-//! The store keeps a note of the app's own with each turn: what the
-//! window showed of the turn besides what was said. [`save`] is where a
-//! note is written into a turn and [`notes`] is where the notes of a chat
-//! are read. What a note says is [`super::note`]'s business.
+//! What is said in a chat is not here: the engine's session of the chat
+//! saves it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
-    ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries, LoadConversation,
-    LoadTurnNotes, PersistenceConfig, PersistenceError, SaveSessionTurn, SchemaState,
-    SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote, schema_state,
+    AlsoIn, ClaimSession, CreateSession, DeleteSession, ListChats, ListSessionSummaries,
+    ListedChat, OpenIn, PersistenceConfig, PersistenceError, ReleaseSession, ResolveSession,
+    SchemaState, SessionInfo, SessionSummary, SessionSummaryList, SetSessionTitle, schema_state,
+    session_entries,
 };
-use acton_ai::session::note::{self, Kept};
-use acton_ai::types::{AgentId, ConversationId, TurnId};
+use acton_ai::types::{AgentId, ConversationId};
+use acton_reactive::prelude::*;
 
 use super::id::ChatId;
 use super::place::Place;
-use super::state::{Listed, Noted, Turn, TurnRecord};
+use super::state::{Aside, Findable, Listed, Shared};
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -93,133 +92,130 @@ pub(super) async fn copy(file: &Path, copy: &Path) -> Result<(), Arc<str>> {
         .map_err(|error| said(&error))
 }
 
-/// The request for the list of sessions, as a sidebar shows them.
-pub(super) const fn list() -> ListSessionSummaries {
+/// The request for the chats of every folder, with who has each of them
+/// open. It claims none.
+pub(super) const fn list() -> ListChats {
+    ListChats { project: None }
+}
+
+/// The request for the sessions alone, for [`empty`].
+pub(super) const fn sessions() -> ListSessionSummaries {
     ListSessionSummaries
 }
 
-/// A session of the store as a chat in the list. `None` for a session the
-/// app did not make: it is not shown, and so it can never be deleted here.
-pub(super) fn listed(session: SessionSummary) -> Option<Listed> {
-    let id = ChatId::of_session(&session.name)?;
+/// Whether nothing was ever said in a chat and nobody named it.
+///
+/// Such a chat is made with each engine, because the engine's session
+/// saves into one that is there. It is not listed, and it is gone once it
+/// is left.
+const fn is_empty(messages: usize, title: Option<&String>) -> bool {
+    messages == 0 && title.is_none()
+}
+
+/// Whether nothing was ever said in this session. See [`is_empty`].
+pub(super) const fn says_nothing(session: &SessionInfo) -> bool {
+    is_empty(session.message_count, session.title.as_ref())
+}
+
+/// The sessions of the store as the chats in the list. One the app did not
+/// make is not among them, so it can never be deleted here, and neither is
+/// a chat with nothing in it.
+pub(super) fn listed(chats: Vec<ListedChat>) -> Vec<Listed> {
+    let shown = chats.iter().map(|chat| (chat.session.clone(), chat.open));
+    let mut listed = entries(shown);
+    let mut found_by: HashMap<ChatId, Findable> = chats
+        .into_iter()
+        .filter_map(|chat| Some((ChatId::of_session(&chat.session.name)?, chat.session.into())))
+        .collect();
+    for chat in &mut listed {
+        chat.findable = found_by.remove(&chat.id).unwrap_or_default();
+    }
+    listed
+}
+
+/// The same of each session and who had it open when the store looked.
+fn entries(chats: impl IntoIterator<Item = (SessionSummary, OpenIn)>) -> Vec<Listed> {
+    let (mut sessions, open): (Vec<_>, Vec<_>) = chats
+        .into_iter()
+        .map(|(session, open)| {
+            let elsewhere = (open == OpenIn::Elsewhere).then(|| session.name.clone());
+            (session, elsewhere)
+        })
+        .unzip();
+    let elsewhere: BTreeSet<String> = open.into_iter().flatten().collect();
+    // A chat is only under one that is listed itself, so the others go first.
+    sessions.retain(|session| {
+        !is_empty(session.message_count, session.title.as_ref())
+            && ChatId::of_session(&session.name).is_some()
+    });
+    session_entries(&sessions)
+        .into_iter()
+        .filter_map(|entry| {
+            let under = entry.under.map(|now| now.name.as_str());
+            Some(Listed {
+                under: under.and_then(ChatId::of_session),
+                elsewhere: elsewhere.contains(&entry.session.name),
+                ..chat_of(entry.session)?
+            })
+        })
+        .collect()
+}
+
+/// A session as a chat that stands by itself. `None` when the app did not
+/// make it.
+fn chat_of(session: &SessionSummary) -> Option<Listed> {
+    let text = |text: &String| Arc::from(text.as_str());
     Some(Listed {
-        id,
-        conversation: session.conversation_id,
-        title: session.title.map(Arc::from),
-        opening: session.opening.map(Arc::from),
-        folder: session.project.map(Arc::from),
-        created: Arc::from(session.created_at),
-        last_active: Arc::from(session.last_active),
+        id: ChatId::of_session(&session.name)?,
+        conversation: session.conversation_id.clone(),
+        title: session.title.as_ref().map(text),
+        opening: session.opening.as_ref().map(text),
+        latest: session.latest.as_ref().map(text),
+        findable: Findable::default(),
+        folder: session.project.as_ref().map(text),
+        created: text(&session.created_at),
+        last_active: text(&session.last_active),
         messages: session.message_count,
+        set_aside: session.set_aside.as_ref().map(|mark| Aside {
+            by: mark.by.clone(),
+            at: text(&mark.at),
+            before: text(&mark.before),
+        }),
+        under: None,
+        elsewhere: false,
     })
 }
 
 /// The request for a chat's session. The session is named after the chat,
-/// and its folder is stored as it is given.
-pub(super) fn create(chat: &ChatId, prompt: &str, folder: Option<&str>) -> CreateSession {
-    let session = CreateSession::named(chat.to_string(), AgentId::new()).with_system_prompt(prompt);
+/// its messages are saved as `conversation`, and its folder is stored as it
+/// is given.
+///
+/// It has no prompt: each engine tells the model what is true of the chat
+/// as it is then, and nothing reads what was true when it was made.
+pub(super) fn create(
+    chat: &ChatId,
+    conversation: ConversationId,
+    folder: Option<&str>,
+) -> CreateSession {
+    let session =
+        CreateSession::named(chat.to_string(), AgentId::new()).for_conversation(conversation);
     match folder {
         Some(folder) => session.in_project(folder),
         None => session,
     }
 }
 
-/// The request for everything the store holds of a conversation, for
-/// counting its questions.
-pub(super) const fn said(conversation: ConversationId) -> LoadConversation {
-    LoadConversation {
-        conversation_id: conversation,
-    }
-}
-
-/// How many questions the store holds of a conversation, from its answer
-/// to [`said`].
-pub(super) fn questions(answer: &ConversationLoaded) -> Result<usize, Arc<str>> {
+/// The chats that have nothing in them, from the store's answer to
+/// [`sessions`]: what an app that did not close in order left behind, and the
+/// new chats of the windows that are open.
+pub(super) fn empty(answer: &SessionSummaryList) -> Vec<ChatId> {
     answer
         .result
-        .as_ref()
-        .map(|said| note::questions(said))
-        .map_err(why)
-}
-
-/// The request for the notes of a conversation's turns.
-pub(super) const fn noted(conversation: ConversationId) -> LoadTurnNotes {
-    LoadTurnNotes {
-        conversation_id: conversation,
-    }
-}
-
-/// The notes the store gave that this version of the app can read. One
-/// it cannot read is left out, and its turn is drawn from its messages.
-pub(super) fn notes(stored: Vec<TurnNote>) -> Vec<Kept> {
-    stored
-        .into_iter()
-        .filter_map(|stored| note::read(&stored))
+        .iter()
+        .flatten()
+        .filter(|session| is_empty(session.message_count, session.title.as_ref()))
+        .filter_map(|session| ChatId::of_session(&session.name))
         .collect()
-}
-
-/// A turn's note as the store keeps it, for the question numbered
-/// `question`.
-///
-/// The store keeps a note under the name of its turn. That is the
-/// engine's own name where the engine gave one, and a new one for a turn
-/// that ended before it did. `None` for a note the store would refuse
-/// for its length: it would take the whole turn with it.
-fn written(noted: &Noted, question: usize) -> Option<TurnNote> {
-    let turn = noted
-        .engine_turn
-        .as_deref()
-        .and_then(|turn| TurnId::parse(turn).ok())
-        .unwrap_or_default();
-    noted.note.for_turn(turn, question)
-}
-
-/// The request that saves one turn, whole or not at all.
-///
-/// `question` is which question of its chat the turn is, counted from 0.
-/// With `None` the turn is saved without its note, because a note has to
-/// say which question it belongs to.
-pub(super) fn save(
-    conversation: ConversationId,
-    turn: Turn,
-    question: Option<usize>,
-) -> SaveSessionTurn {
-    let Turn {
-        chat,
-        prompt: _,
-        folder: _,
-        record:
-            TurnRecord {
-                asked,
-                again: _,
-                compactions,
-                answered,
-                note,
-            },
-    } = turn;
-    let note = note
-        .zip(question)
-        .and_then(|(noted, question)| written(&noted, question));
-    let turn = SessionTurn::new(chat.to_string(), conversation, asked, answered)
-        .with_compactions(compactions);
-    SaveSessionTurn {
-        turn: match note {
-            Some(note) => turn.with_note(note),
-            None => turn,
-        },
-    }
-}
-
-/// The chats the store has, from its answer to [`list`]. `None` when it
-/// could not list them.
-pub(super) fn chats(answer: &SessionSummaryList) -> Option<HashSet<ChatId>> {
-    let sessions = answer.result.as_ref().ok()?;
-    Some(
-        sessions
-            .iter()
-            .filter_map(|session| ChatId::of_session(&session.name))
-            .collect(),
-    )
 }
 
 /// The request that gives a chat a title, or takes it away with `None`.
@@ -231,6 +227,47 @@ pub(super) fn title(chat: &ChatId, title: Option<&str>) -> SetSessionTitle {
     }
 }
 
+/// The request for a chat's session, by its name.
+pub(super) fn named(chat: &ChatId) -> ResolveSession {
+    ResolveSession {
+        name: chat.to_string(),
+    }
+}
+
+/// The request to claim a chat, so that nobody else opens it.
+pub(super) fn claim(chat: &ChatId) -> ClaimSession {
+    ClaimSession {
+        name: chat.to_string(),
+    }
+}
+
+/// The request to let go of a chat the store claimed.
+pub(super) fn release(chat: &ChatId) -> ReleaseSession {
+    ReleaseSession {
+        name: chat.to_string(),
+    }
+}
+
+/// Asks the store which chats hold some of the same messages as `chat`. A
+/// session that is no chat of this app is left out.
+pub(super) async fn shared(store: &ActorHandle, chat: ChatId) -> Result<Shared, Arc<str>> {
+    let asked = AlsoIn {
+        session: chat.to_string(),
+    };
+    let found = store
+        .ask(asked)
+        .await
+        .map_err(|error| Arc::from(error.to_string()))?;
+    let names = found.result.map_err(|error| why(&error))?;
+    Ok(Shared {
+        also_in: names
+            .iter()
+            .filter_map(|name| ChatId::of_session(name))
+            .collect(),
+        chat,
+    })
+}
+
 /// The request that deletes a chat and everything in it.
 pub(super) fn delete(chat: &ChatId) -> DeleteSession {
     DeleteSession {
@@ -240,9 +277,6 @@ pub(super) fn delete(chat: &ChatId) -> DeleteSession {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::memory::MAX_TURN_NOTE_BYTES;
-    use acton_ai::messages::Message;
-
     use super::*;
 
     fn session(name: &str) -> SessionSummary {
@@ -256,6 +290,7 @@ mod tests {
             "last_active": "2026-12-25 10:05:00",
             "message_count": 4,
             "opening": "How do I get to Lisbon",
+            "latest": "And back?",
             "title": "Trip to Lisbon",
         }))
         .expect("a session summary as the engine writes it")
@@ -267,7 +302,11 @@ mod tests {
         let own = session(&chat.to_string());
         let conversation = own.conversation_id.clone();
 
-        let listed_chat = listed(own).expect("the app's own session is a chat");
+        // A session of the command line tool in the same file.
+        let chats = stand(vec![session("main"), own]);
+        let [listed_chat] = &chats[..] else {
+            panic!("only the app's own session is a chat: {chats:?}");
+        };
         assert_eq!(listed_chat.id, chat);
         assert_eq!(listed_chat.conversation, conversation);
         assert_eq!(listed_chat.messages, 4);
@@ -276,151 +315,115 @@ mod tests {
             listed_chat.opening.as_deref(),
             Some("How do I get to Lisbon")
         );
+        assert_eq!(listed_chat.latest.as_deref(), Some("And back?"));
         assert_eq!(listed_chat.folder.as_deref(), Some("/home/dana/project"));
-
-        // A session of the command line tool in the same file.
-        assert_eq!(listed(session("main")), None);
+        assert_eq!(listed_chat.under, None);
     }
 
-    #[test]
-    fn a_turn_is_saved_under_its_chats_name_in_its_conversation() {
-        let chat = ChatId::new();
-        let conversation = ConversationId::new();
-        let turn = Turn {
-            chat: chat.clone(),
-            prompt: Arc::from("Be brief."),
-            folder: None,
-            record: TurnRecord {
-                asked: vec![Message::user("hello")],
-                ..TurnRecord::default()
-            },
-        };
-
-        let request = save(conversation.clone(), turn, Some(0));
-        assert_eq!(request.turn.session, chat.to_string());
-        assert_eq!(request.turn.conversation_id, conversation);
-        assert_eq!(request.turn.rows(), 1);
-        assert_eq!(request.turn.note, None);
-
-        assert_eq!(delete(&chat).name, chat.to_string());
-    }
-
-    fn noted_turn(engine_turn: Option<&str>, note: note::Note) -> Turn {
-        Turn {
-            chat: ChatId::new(),
-            prompt: Arc::from("Be brief."),
-            folder: None,
-            record: TurnRecord {
-                asked: vec![Message::user("hello")],
-                note: Some(Box::new(Noted {
-                    engine_turn: engine_turn.map(Arc::from),
-                    note,
-                })),
-                ..TurnRecord::default()
-            },
-        }
-    }
-
-    fn stopped() -> note::Note {
-        note::Note::ended(note::Ending::Stopped)
-    }
-
-    #[test]
-    fn a_turns_note_is_saved_under_the_engines_name_for_the_turn_and_read_back() {
-        let engine_turn = TurnId::new();
-        let turn = noted_turn(Some(&engine_turn.to_string()), stopped());
-
-        let request = save(ConversationId::new(), turn, Some(4));
-        let stored = request.turn.note.expect("the turn has its note");
-        assert_eq!(stored.turn_id, engine_turn);
-
-        // As the store gives them back, with one that is no such note
-        // among them.
-        let other = TurnNote::new(TurnId::new(), "the tools ran fine");
-        let read = notes(vec![other, stored]);
-        assert_eq!(read, [Kept::new(4, engine_turn, stopped())]);
-    }
-
-    #[test]
-    fn a_note_this_app_wrote_under_its_own_name_is_still_read() {
-        // As the app saved a turn before the format moved to the engine.
-        let turn = TurnId::new();
-        let text = r#"{"app":"acton-ai-desktop","v":1,"turn":2,"ending":"stopped"}"#;
-        let read = notes(vec![TurnNote::new(turn.clone(), text)]);
-        assert_eq!(read, [Kept::new(2, turn, stopped())]);
-
-        // And it is saved under the engine's name from here on, which the
-        // command reads as well.
-        let request = save(ConversationId::new(), noted_turn(None, stopped()), Some(2));
-        let stored = request.turn.note.expect("the turn has its note");
-        assert!(
-            stored
-                .text
-                .starts_with(r#"{"app":"acton-ai","v":1,"turn":2"#)
+    /// What `session` holds is an earlier version of `now`.
+    fn set_aside(mut session: SessionSummary, now: &SessionSummary) -> SessionSummary {
+        session.set_aside = Some(
+            serde_json::from_value(serde_json::json!({
+                "by": now.conversation_id,
+                "at": "2026-12-25 10:05:00",
+                "before": "And back?",
+                "folded": true,
+            }))
+            .expect("a mark as the engine writes it"),
         );
+        session
+    }
+
+    /// The chats of these sessions, which nobody has open.
+    fn stand(sessions: Vec<SessionSummary>) -> Vec<Listed> {
+        entries(
+            sessions
+                .into_iter()
+                .map(|session| (session, OpenIn::Nowhere)),
+        )
     }
 
     #[test]
-    fn a_turn_the_engine_never_named_still_keeps_its_note() {
-        // Stopped before the engine said which turn it was, or named in a
-        // way that is no turn's name.
-        for engine_turn in [None, Some("not a turn")] {
-            let request = save(
-                ConversationId::new(),
-                noted_turn(engine_turn, stopped()),
-                Some(0),
-            );
-            let stored = request.turn.note.expect("the turn has its note");
-            assert!(stored.turn_id.to_string().starts_with("turn_"));
-        }
+    fn only_a_chat_that_somebody_else_has_is_open_elsewhere() {
+        let chats = [
+            OpenIn::Elsewhere,
+            OpenIn::Here,
+            OpenIn::Nowhere,
+            // The store could not tell, so nothing is said.
+            OpenIn::Unknown,
+        ]
+        .map(|open| (session(&ChatId::new().to_string()), open));
+        let elsewhere: Vec<_> = entries(chats)
+            .into_iter()
+            .map(|chat| chat.elsewhere)
+            .collect();
+        assert_eq!(elsewhere, [true, false, false, false]);
     }
 
     #[test]
-    fn a_turn_whose_question_is_not_numbered_is_saved_without_its_note() {
-        let request = save(ConversationId::new(), noted_turn(None, stopped()), None);
-        assert_eq!(request.turn.note, None);
-        assert_eq!(request.turn.rows(), 1);
+    fn an_earlier_version_is_under_the_chat_that_goes_on_if_that_is_listed() {
+        let [first, second, now, alone] = std::array::from_fn(|_| ChatId::new());
+        let going_on = session(&now.to_string());
+        let before = set_aside(session(&second.to_string()), &going_on);
+        let earliest = set_aside(session(&first.to_string()), &before);
+        // Of the command line tool, so it is no chat here.
+        let elsewhere = session("main");
+        let of_elsewhere = set_aside(session(&alone.to_string()), &elsewhere);
+
+        let chats = stand(vec![going_on, before, earliest, elsewhere, of_elsewhere]);
+        let under: Vec<_> = chats.iter().map(|chat| (&chat.id, &chat.under)).collect();
+        let top = Some(now.clone());
+        assert_eq!(
+            under,
+            [
+                (&now, &None),
+                (&second, &top),
+                (&first, &top),
+                (&alone, &None)
+            ]
+        );
+        let mark = chats[1].set_aside.as_ref().expect("it was set aside");
+        assert_eq!(&*mark.before, "And back?");
     }
 
     #[test]
-    fn a_note_the_store_would_refuse_is_left_out_and_the_turn_is_saved() {
-        // A note is cut to size before it gets here. One that was not
-        // must not take the turn with it.
-        let mut long = stopped();
-        long.shown = Some("a".repeat(MAX_TURN_NOTE_BYTES + 1));
+    fn a_chat_with_nothing_in_it_is_not_listed_until_it_is_named() {
+        let chat = ChatId::new();
+        let empty_one = |title: Option<&str>| {
+            let mut session = session(&chat.to_string());
+            session.message_count = 0;
+            session.title = title.map(str::to_owned);
+            session
+        };
+        assert_eq!(stand(vec![empty_one(None)]), []);
+        assert_eq!(stand(vec![empty_one(Some("Trip to Lisbon"))]).len(), 1);
 
-        let request = save(ConversationId::new(), noted_turn(None, long), Some(0));
-        assert_eq!(request.turn.note, None);
-        assert_eq!(request.turn.rows(), 1);
-    }
-
-    #[test]
-    fn the_questions_of_a_chat_are_counted_over_what_the_store_holds() {
-        let conversation = ConversationId::new();
-        let loaded = ConversationLoaded {
-            conversation_id: conversation.clone(),
+        let mut of_the_command = session("main");
+        of_the_command.message_count = 0;
+        of_the_command.title = None;
+        let answer = SessionSummaryList {
             result: Ok(vec![
-                Message::system("Be brief."),
-                Message::user("one"),
-                Message::assistant("First."),
-                acton_ai::memory::summary_message("They asked for one."),
-                Message::user("two"),
+                session(&ChatId::new().to_string()),
+                empty_one(None),
+                of_the_command,
             ]),
         };
-        assert_eq!(questions(&loaded), Ok(2));
-        assert_eq!(said(conversation.clone()).conversation_id, conversation);
-        assert_eq!(noted(conversation.clone()).conversation_id, conversation);
+        assert_eq!(empty(&answer), [chat]);
     }
 
     #[test]
     fn a_chats_session_carries_its_folder_as_it_is_given() {
         let chat = ChatId::new();
-        let made = create(&chat, "Be brief.", Some("/home/dana/project"));
+        let conversation = ConversationId::new();
+        let folder = Some("/home/dana/project");
+        let made = create(&chat, conversation.clone(), folder);
         assert_eq!(made.name, chat.to_string());
+        // The records of its turns are kept under the same name.
+        assert_eq!(made.conversation, Some(conversation.clone()));
         assert_eq!(made.project.as_deref(), Some("/home/dana/project"));
-        assert_eq!(made.system_prompt.as_deref(), Some("Be brief."));
+        assert_eq!(made.system_prompt, None);
         // A chat whose model has no tools has no folder.
-        assert_eq!(create(&chat, "Be brief.", None).project, None);
+        assert_eq!(create(&chat, conversation, None).project, None);
     }
 
     #[test]

@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::config::{
-    Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ListSettings, SettingChange,
-    SettingEntry, SettingKind, SettingWhen, SettingsList as Listed, SettingsOutcome,
-    WithdrawChange,
+    Caller, ChangeSettings, ConfigChanged, ConfigFileInvalid, ConfigReloaded, ConfirmChange,
+    EndForThisRun, KeepSetting, ListSettings, SettingChange, SettingEntry, SettingKind,
+    SettingSource, SettingWhen, SettingsList as Listed, SettingsOutcome, WithdrawChange,
 };
 use acton_ai::types::SettingsTicket;
 use acton_reactive::prelude::runtime::mpsc;
@@ -37,8 +37,8 @@ use acton_reactive::prelude::*;
 use super::held::{ForEyes, Held};
 use super::here;
 use super::state::{
-    By, Choice, Effect, Entry, Event, Keep, Kept, Next, Outcome, SettingsState, SettingsView,
-    Takes, Value,
+    By, Came, Choice, Effect, Entry, Event, FileNews, Found, Keep, Kept, Next, NotTaken, Outcome,
+    Price, SettingsState, SettingsView, Takes, Value,
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
@@ -54,6 +54,12 @@ pub enum Intent {
         written: Arc<str>,
         /// How long to keep it.
         keep: Keep,
+    },
+    /// Go back from a setting's value to what it was before it was changed
+    /// for this run, or to the engine's default ([`Entry::back`]).
+    Back {
+        /// The setting, by the key the page shows it under.
+        key: Arc<str>,
     },
     /// Go ahead with the change the keeper holds, with what the person
     /// typed for its word. Only what a person typed is ever sent here.
@@ -228,6 +234,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
         .mutate_on::<Intent>(|actor, ctx| {
             let event = match ctx.message().clone() {
                 Intent::Change { key, written, keep } => Event::Wanted { key, written, keep },
+                Intent::Back { key } => Event::Back { key },
                 Intent::Confirm { typed } => Event::Typed(typed),
                 Intent::Leave => Event::LeftAlone,
             };
@@ -253,6 +260,23 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
                 by: by(changed.by),
             };
             Reply::pending(deliver(advance(actor, event)))
+        })
+        // The setup file was edited while the engine ran. What counts
+        // of it at once came as a change before this.
+        .mutate_on::<ConfigReloaded>(move |actor, ctx| {
+            let rule = actor.model.state.value(here::APPROVAL);
+            let event = Event::FileRead(FileNews {
+                at: seconds_now(),
+                found: waiting(ctx.message(), rule, lists_tools),
+            });
+            Reply::pending(deliver(advance(actor, event)))
+        })
+        .mutate_on::<ConfigFileInvalid>(|actor, ctx| {
+            let event = Event::FileRead(FileNews {
+                at: seconds_now(),
+                found: Found::Unusable(Arc::from(ctx.message().why.as_str())),
+            });
+            Reply::pending(deliver(advance(actor, event)))
         });
 
     // The window may already be open, so say at once what is known. The
@@ -273,6 +297,8 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
         );
         Reply::pending(async move {
             handle.subscribe::<ConfigChanged>().await;
+            handle.subscribe::<ConfigReloaded>().await;
+            handle.subscribe::<ConfigFileInvalid>().await;
             deliver(asked).await;
         })
     });
@@ -302,11 +328,25 @@ pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
         // A count the page took is one a setup file can hold.
         Value::Whole(whole) => SettingChange::set(key, i64::try_from(whole).unwrap_or(i64::MAX)),
         Value::Word(word) => SettingChange::set(key, word.to_string()),
+        Value::Switch(on) => SettingChange::set(key, on),
+        Value::Unset => SettingChange::unset(key),
+        // Prices for cached input that stand beside the two stay.
+        Value::Price(price) => SettingChange::set(
+            key,
+            SettingKind::price(price.input.get(), price.output.get()),
+        ),
     }];
     match keep {
         Keep::ThisRun => ChangeSettings::for_this_run(change, Caller::Person),
         Keep::Saved => ChangeSettings::saved(change, Caller::Person),
     }
+}
+
+/// What the keeper is asked for the end of what was changed for this run, in
+/// the person's name.
+#[must_use]
+pub fn end(path: &[String]) -> EndForThisRun {
+    EndForThisRun::new(path.iter().cloned(), Caller::Person)
 }
 
 /// What the keeper is handed for the word of a change it holds: what the
@@ -343,6 +383,10 @@ fn carry_out(actor: &ManagedActor<Started, Settings>, effects: Vec<Effect>) -> V
                 ask_for(actor, ask, Question::Change(change(&path, value, keep)));
                 None
             }
+            Effect::End { ask, path } => {
+                ask_for(actor, ask, Question::End(end(&path)));
+                None
+            }
             Effect::Confirm { ask, ticket, typed } => {
                 ask_for(actor, ask, Question::Word(confirm(ticket, &typed)));
                 None
@@ -359,6 +403,8 @@ fn carry_out(actor: &ManagedActor<Started, Settings>, effects: Vec<Effect>) -> V
 enum Question {
     /// For a change.
     Change(ChangeSettings),
+    /// For the end of what was changed for this run.
+    End(EndForThisRun),
     /// To go ahead with a change it holds, with the person's word.
     Word(ConfirmChange),
 }
@@ -384,6 +430,7 @@ fn ask_for(actor: &ManagedActor<Started, Settings>, ask: u64, question: Question
         let answer = async move {
             let answer = match question {
                 Question::Change(change) => asked.ask_with_timeout(change, GIVE_BACK_WITHIN).await,
+                Question::End(end) => asked.ask_with_timeout(end, GIVE_BACK_WITHIN).await,
                 Question::Word(word) => asked.ask_with_timeout(word, GIVE_BACK_WITHIN).await,
             };
             answer
@@ -489,12 +536,10 @@ fn entry(setting: &SettingEntry) -> Entry {
         name: Arc::from(setting.name),
         group: Arc::from(setting.group.name()),
         about: Arc::from(setting.about),
-        value: setting
-            .value
-            .as_ref()
-            .map(|value| Arc::from(value.to_string())),
+        value: written(setting),
         shown: Arc::from(setting.shown.as_str()),
         source: Arc::from(setting.source.shown()),
+        came: came(&setting.source),
         next: setting
             .next
             .as_ref()
@@ -502,7 +547,13 @@ fn entry(setting: &SettingEntry) -> Entry {
             .map(|next| Next {
                 shown: Arc::from(next.shown.as_str()),
                 source: Arc::from(next.source.shown()),
+                came: came(&next.source),
             }),
+        resets: setting.resets,
+        // Which file the engine reads and which it writes to is said beside
+        // the list.
+        like_the_file: false,
+        saves: false,
         provider: setting
             .provider
             .as_ref()
@@ -516,39 +567,72 @@ fn entry(setting: &SettingEntry) -> Entry {
 
 /// The keeper's list as the page's entries.
 ///
-/// What the next start has for the rule about changes is the window's
-/// own reading of the file, and it is said only where the keeper has the
-/// file the app starts from: the app's own. Of any other file the keeper
-/// knows nothing, so what it concludes about a next start would not be
-/// true here. `lists_tools` says whether the setup lists the tools that
-/// may run, which the next start goes by where it does not refuse.
+/// What the next start has for the rule about changes is the window's own
+/// reading of the file. `lists_tools` says whether the setup lists the tools
+/// that may run, which the next start goes by where it does not refuse.
 fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
+    // The app's own file, or the `acton-ai` command's, which is only read.
+    let reads_a_file = listed.file.is_some() || listed.only_read.is_some();
     listed
         .entries
         .iter()
         .map(|setting| {
             let listed_as = entry(setting);
             if &*listed_as.key != here::APPROVAL {
-                return listed_as;
+                let like_the_file = reads_a_file
+                    && listed_as.came == Came::ThisRun
+                    && listed_as.next.is_none()
+                    && setup::handed_on(&setting.key);
+                return Entry {
+                    like_the_file,
+                    ..listed_as
+                };
             }
-            let next = setting
-                .next
-                .as_ref()
-                .filter(|_| listed.file.is_some())
-                .and_then(|next| {
-                    let rule = here::next_rule(
-                        setting.value.as_ref().map(ToString::to_string).as_deref(),
-                        next.value.as_ref().map(ToString::to_string).as_deref(),
-                        lists_tools,
-                    )?;
-                    Some(Next {
-                        shown: Arc::from(rule.label()),
-                        source: Arc::from(next.source.shown()),
-                    })
-                });
+            let next = setting.next.as_ref().and_then(|next| {
+                let rule = here::next_rule(
+                    setting.value.as_ref().map(ToString::to_string).as_deref(),
+                    next.value.as_ref().map(ToString::to_string).as_deref(),
+                    lists_tools,
+                )?;
+                Some(Next {
+                    shown: Arc::from(rule.label()),
+                    source: Arc::from(next.source.shown()),
+                    came: came(&next.source),
+                })
+            });
             Entry { next, ..listed_as }
         })
         .collect()
+}
+
+/// The value in force, as the page writes it: a price as its two amounts,
+/// and any other as a file has it.
+fn written(setting: &SettingEntry) -> Option<Arc<str>> {
+    let value = setting.value.as_ref()?;
+    if setting.kind != SettingKind::Price {
+        return Some(Arc::from(value.to_string()));
+    }
+    let price = price_of(|name| Some(value.get(name)?.to_string()))?;
+    Some(Arc::from(price.to_string()))
+}
+
+/// The price a setup file has in a table whose fields `field` reads.
+fn price_of(field: impl Fn(&str) -> Option<String>) -> Option<Price> {
+    let amount = |name| Finite::written(&field(name)?);
+    Some(Price {
+        input: amount("input_per_mtok")?,
+        output: amount("output_per_mtok")?,
+    })
+}
+
+/// Where the engine says a value came from, as far as the page goes by it.
+fn came(source: &SettingSource) -> Came {
+    match source {
+        SettingSource::File => Came::File,
+        SettingSource::ThisRun => Came::ThisRun,
+        SettingSource::Default | SettingSource::Because(_) => Came::Default,
+        _ => Came::Elsewhere,
+    }
 }
 
 /// What a change to a setting of this kind takes, as far as the page has
@@ -563,18 +647,32 @@ pub fn takes(kind: &SettingKind) -> Takes {
                 _ => Takes::Other,
             }
         }
+        SettingKind::Whole { least, most } => Takes::Whole {
+            least: *least,
+            most: *most,
+        },
         SettingKind::Tokens => Takes::Tokens,
         SettingKind::Dollars => Takes::Dollars,
+        SettingKind::Price => Takes::Price,
         SettingKind::Choice(choices) => choices
             .iter()
             .map(|choice| {
+                let (word, value) = match choice.value.as_bool() {
+                    // The engine's list calls the two on and off.
+                    Some(on) => (choice.label.as_str(), Value::Switch(on)),
+                    None => {
+                        let word = choice.value.as_str()?;
+                        (word, Value::Word(Arc::from(word)))
+                    }
+                };
                 Some(Choice {
-                    word: Arc::from(choice.value.as_str()?),
+                    word: Arc::from(word),
+                    value,
                     means: Arc::from(choice.note.as_str()),
                 })
             })
             .collect::<Option<Arc<[Choice]>>>()
-            // A choice that is not between words has no control here.
+            // A choice between anything else has no control here.
             .map_or(Takes::Other, Takes::OneOf),
         _ => Takes::Other,
     }
@@ -604,7 +702,42 @@ pub fn by(caller: Caller) -> By {
         Caller::Person => By::Person,
         Caller::Model => By::Model,
         Caller::Program => By::Program,
+        Caller::File => By::File,
         _ => By::Other,
+    }
+}
+
+/// What of an edited setup file does not count yet, as far as it makes a
+/// difference to the app. `rule` is what the engine holds for the rule
+/// about changes.
+///
+/// The window has its own reading of that rule: "auto" asks, like "ask".
+/// So an edit that comes to the same rule is not told, and what the engine
+/// says the edit would mean is left out.
+fn waiting(read: &ConfigReloaded, rule: Option<&str>, lists_tools: bool) -> Found {
+    let loosens = read.held.iter().filter_map(|held| {
+        let key: Arc<str> = Arc::from(held.key.join("."));
+        if &*key == here::APPROVAL {
+            let file = held.value.as_ref().map(ToString::to_string);
+            here::next_rule(rule, file.as_deref(), lists_tools)?;
+            return Some(NotTaken {
+                key,
+                means: Arc::from([]),
+            });
+        }
+        setup::counts_here(&held.key).then(|| NotTaken {
+            key,
+            means: held.means.iter().map(|one| Arc::from(&**one)).collect(),
+        })
+    });
+    Found::Waiting {
+        loosens: loosens.collect(),
+        later: read
+            .next_start
+            .iter()
+            .filter(|key| setup::counts_here(key))
+            .map(|key| Arc::from(key.join(".")))
+            .collect(),
     }
 }
 
@@ -642,6 +775,17 @@ mod tests {
                 2_000_000_i64
             )]
         );
+
+        // A price goes as the engine's own form of one.
+        let price = ["providers", "local", "pricing"].map(str::to_owned);
+        let costs = Value::Price(Price::written("3/15").expect("a price"));
+        assert_eq!(
+            change(&price, costs, Keep::ThisRun).changes,
+            [SettingChange::set(
+                ["providers", "local", "pricing"],
+                SettingKind::price(3.0, 15.0)
+            )]
+        );
     }
 
     #[test]
@@ -668,9 +812,10 @@ mod tests {
         assert_eq!(takes(&SettingKind::Text), Takes::Other);
         assert_eq!(takes(&SettingKind::Tokens), Takes::Tokens);
         assert_eq!(takes(&SettingKind::Dollars), Takes::Dollars);
+        assert_eq!(takes(&SettingKind::Price), Takes::Price);
         assert_eq!(
             takes(&SettingKind::Whole { least: 1, most: 9 }),
-            Takes::Other
+            Takes::Whole { least: 1, most: 9 }
         );
     }
 
@@ -845,5 +990,6 @@ mod tests {
         assert_eq!(by(Caller::Person), By::Person);
         assert_eq!(by(Caller::Model), By::Model);
         assert_eq!(by(Caller::Program), By::Program);
+        assert_eq!(by(Caller::File), By::File);
     }
 }

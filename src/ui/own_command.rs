@@ -139,7 +139,7 @@ fn printed(id: &EntryId, output: &Output, turn: usize, tooling: &Tooling, palett
             .xsmall()
             .on_click(move |_, _, cx| {
                 // Fails only when the window has closed.
-                let _ = window.update(cx, |this, cx| this.unfold(key.clone(), turn, cx));
+                let _ = window.update(cx, |this, cx| this.unfold(key.clone(), Some(turn), cx));
             })
     });
     let copied = output.clone();

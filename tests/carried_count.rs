@@ -13,11 +13,13 @@ use acton_ai::messages::Usage;
 use acton_ai::session::note::TokenCap;
 use acton_ai_desktop::bridge::{Bridge, Feed};
 use acton_ai_desktop::chat::{ChatView, Ending, Intent};
-use acton_ai_desktop::engine::{self, Opened, Opening, Shutdown, Source};
+use acton_ai_desktop::engine::{self, Carried, Opened, Opening, Shutdown, Source};
+use acton_ai_desktop::library::{self, Place};
 use acton_ai_desktop::settings;
 use acton_ai_desktop::setup::{Candidate, Origin, Problem};
 use acton_ai_desktop::spent::{self, Keeper, Spent};
-use acton_ai_desktop::trust::{Folder, NoFolder};
+use acton_ai_desktop::trust::started::StartedIn;
+use acton_ai_desktop::trust::{Folder, NoFolder, Tools};
 use acton_ai_testkit::{MockServer, Round};
 
 /// How long a test waits for the actors before it fails.
@@ -214,6 +216,91 @@ async fn a_new_chat_counts_on_from_where_the_last_one_stopped() -> anyhow::Resul
     assert_eq!(standing(&view), stands(3 * EACH));
 
     chat.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+/// A saved chat of another folder takes the tools to its folder. What the
+/// run used is counted on over the move, the chat keeps its folder, and
+/// nothing waits in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_goes_on_in_its_own_folder_takes_the_count_along() -> anyhow::Result<()> {
+    let server = MockServer::start_looping(vec![reporting()]).await;
+    let home = tempfile::tempdir()?;
+    let source = setup(home.path(), &server, 1_000, "")?;
+    // A test program can't be the sandbox's second copy of the app.
+    let config = home.path().join("config.toml");
+    let written = std::fs::read_to_string(&config)?;
+    std::fs::write(&config, format!("{written}\n[sandbox]\nenabled = false\n"))?;
+    let workers = tokio::runtime::Handle::current();
+    let (keeper, spending) = spent::begin(&workers);
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let stands = |used| Some(TokenCap::exact(used, 1_000));
+    let (ledger, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (ledger, other) = (ledger.path().canonicalize()?, other.path().canonicalize()?);
+    let works_in = |opened: &Opened| match &opened.tools {
+        Tools::On { folder, .. } => Some(folder.clone()),
+        Tools::Off(_) => None,
+    };
+
+    // A chat in one folder, and then a new one in another.
+    let mut chat = opened(engine::begin(
+        source.clone(),
+        Ok(ledger.clone()),
+        &workers,
+        Some(&library.shelf),
+        Some(&keeper),
+    ))
+    .await?;
+    assert_eq!(standing(&ask(&mut chat.bridge, 1).await), stands(EACH));
+    let mut chat = opened(engine::reopen(
+        Shutdown::new(chat.engine, workers.clone()),
+        source.clone(),
+        Ok(other.clone()),
+        Some(&library.shelf),
+    ))
+    .await?;
+    assert_eq!(works_in(&chat), Some(other.clone()));
+    assert_eq!(standing(&ask(&mut chat.bridge, 1).await), stands(2 * EACH));
+
+    // The first one is opened, which was started somewhere else.
+    let mut chats = library.feed.clone();
+    let listed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let listed = chats.latest().chats;
+            let first = listed
+                .iter()
+                .find(|chat| chat.folder.as_deref() == ledger.to_str());
+            if let Some(first) = first {
+                return first.clone();
+            }
+            assert!(chats.changed().await, "the library closed before the list");
+        }
+    })
+    .await?;
+    let reopened = library
+        .shelf
+        .open(&listed)
+        .await
+        .map_err(|why| anyhow::anyhow!("{why:?}"))?;
+    let started = StartedIn::of(reopened.chat.folder(), Some(&other));
+    assert_eq!(started, StartedIn::Elsewhere(ledger.clone()));
+    let mut chat = opened(engine::reopen_carrying(
+        Shutdown::new(chat.engine, workers.clone()),
+        source.clone(),
+        engine::folder_here(started.elsewhere()),
+        Carried::from(reopened),
+    ))
+    .await?;
+    assert_eq!(works_in(&chat), Some(ledger.clone()));
+    let view = chat.bridge.feed.latest();
+    assert_eq!(view.settled.len(), 2);
+    assert!(view.queue.is_empty());
+    assert_eq!(standing(&view), stands(2 * EACH));
+    assert_eq!(standing(&ask(&mut chat.bridge, 2).await), stands(3 * EACH));
+
+    chat.engine.shutdown().await?;
+    spending.close().await;
     closing.close().await;
     Ok(())
 }

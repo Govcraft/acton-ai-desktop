@@ -19,7 +19,9 @@
 use std::path::{Path, PathBuf};
 
 use acton_ai::agreements::{Answer, FileShown};
-use acton_ai::instructions::{AnswerAbout, AskAgain, InstructionsView, LookNow};
+use acton_ai::instructions::{
+    AnswerAbout, AskAgain, DecideLater, InstructionsView, LeftOutNews, LeftOutTold, LookNow,
+};
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::{ActorHandleInterface as _, SupervisedChild};
@@ -116,10 +118,22 @@ pub enum Intent {
         /// What they said.
         answer: Answer,
     },
-    /// The person wants to be asked again about a file they left out.
+    /// The person wants to decide about a file later. This chat does not
+    /// ask about it again, unless it changes.
+    Later {
+        /// The file, as they were shown it.
+        shown: FileShown,
+    },
+    /// The person wants to be asked again about a file they left out or put
+    /// off.
     AskAgain {
         /// The file.
         shown: FileShown,
+    },
+    /// The person has read which files cannot be used.
+    Told {
+        /// What they read.
+        news: LeftOutNews,
     },
     /// The files may have changed: look at them.
     Look,
@@ -181,7 +195,9 @@ pub async fn carry(mut inlet: Inlet, files: SupervisedChild) {
         };
         match intent {
             Intent::Answer { shown, answer } => files.send(AnswerAbout { shown, answer }).await,
+            Intent::Later { shown } => files.send(DecideLater { shown }).await,
             Intent::AskAgain { shown } => files.send(AskAgain { shown }).await,
+            Intent::Told { news } => files.send(LeftOutTold { news }).await,
             Intent::Look => files.send(LookNow).await,
         }
     }
@@ -209,6 +225,12 @@ impl Feed {
             off: Some(why),
             files: watch::channel(InstructionsView::default()).1,
         }
+    }
+
+    /// The files as they are published, for an actor that follows them.
+    #[must_use]
+    pub(crate) fn published(&self) -> watch::Receiver<InstructionsView> {
+        self.files.clone()
     }
 
     /// Why there are no files, for an engine that uses none.

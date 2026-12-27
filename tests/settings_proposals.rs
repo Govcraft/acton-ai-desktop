@@ -12,7 +12,7 @@ use acton_ai::approval::SETTINGS_TOOL;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::account::{Choice, Remembered};
 use acton_ai_desktop::bridge::{Feed, Intents};
-use acton_ai_desktop::chat::{About, ChatView, Intent, Proposal, Step, Verdict};
+use acton_ai_desktop::chat::{About, ChatView, Intent, Progress, Proposal, Step, Verdict};
 use acton_ai_desktop::engine::{self, Engine, Opened};
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_testkit::{MockServer, Round, tool_named, tool_results};
@@ -109,9 +109,14 @@ impl Rig {
 
     /// What the model was last told its call came to.
     fn last_result(&self) -> Fallible<Value> {
+        Ok(serde_json::from_str(&self.last_told()?)?)
+    }
+
+    /// The same, as the text it is given.
+    fn last_told(&self) -> Fallible<String> {
         let request = self.last_request()?;
-        let result = *tool_results(&request).last().ok_or("no result was sent")?;
-        Ok(serde_json::from_str(result)?)
+        let told = *tool_results(&request).last().ok_or("no result was sent")?;
+        Ok(told.to_owned())
     }
 }
 
@@ -319,8 +324,15 @@ async fn a_no_changes_nothing_and_is_not_asked_again_until_the_person_speaks() -
     page.submit("be steady");
     let asked = page.proposal().await?;
     page.judge(&asked, Verdict::No);
-    page.settled().await?;
-    assert_eq!(rig.last_result()?["changed"], false);
+    let view = page.settled().await?;
+    // The model reads of a no in plain words. The window has it as before.
+    let told = rig.last_told()?;
+    assert!(told.starts_with("The person said no"), "{told}");
+    let answer = view.settled.last().ok_or("nothing was answered")?;
+    let Progress::Finished { output, .. } = &answer.tools[0].progress else {
+        return Err("the call has no result".into());
+    };
+    assert_eq!(output.as_deref().ok_or("no result")?["changed"], false);
     assert_eq!(rig.written()?, before);
     assert_ne!(rig.last_request()?["temperature"], 0.25);
 
@@ -403,7 +415,7 @@ async fn a_session_that_was_started_again_is_asked_and_told_like_the_first() -> 
     })
     .await?;
 
-    let mut session = page.engine.session();
+    let mut session = page.engine.front();
     let previous = session.wait_running().await?;
     let next = session.status().generation().next();
     previous.stop().await?;

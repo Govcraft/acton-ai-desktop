@@ -1,0 +1,153 @@
+//! What the person can do in the window, as messages.
+
+use std::path::PathBuf;
+
+use acton_ai::case::{EarlierCalls, Expect};
+use acton_ai::messages::Image;
+use acton_ai::types::{ConversationId, ProposalId, TurnId};
+use acton_reactive::prelude::*;
+
+use super::checking::Which;
+use super::proposal::Verdict;
+#[cfg(doc)]
+use super::state::ChatView;
+use super::state::EntryId;
+use super::tools::{Answer, ApprovalId};
+use crate::account::Effort;
+
+/// Something the person did in the window.
+#[acton_message]
+pub enum Intent {
+    /// Send a question. A line that starts with `!` is a command of the
+    /// person's own instead: it is run on their computer, as them, and the
+    /// model reads what came of it with the next question. While something
+    /// runs, either waits its turn.
+    Submit {
+        /// What they wrote.
+        text: String,
+    },
+    /// Send a question with pictures that its text does not name, as ones
+    /// that were copied and are no files. This is never a command, whatever
+    /// the text starts with.
+    SubmitWith {
+        /// What they wrote. It may be nothing.
+        text: String,
+        /// The pictures, in order.
+        pictures: Vec<Image>,
+    },
+    /// Take a message back that waits. The view then has it as the one
+    /// that was taken, unless it had gone already.
+    TakeBack {
+        /// The message.
+        id: EntryId,
+    },
+    /// Send the next message that waits, although the answer before it
+    /// failed. The rest follow when it is answered.
+    SendNext,
+    /// Keep what waits: a model is about to take over that needs another
+    /// engine.
+    Pause,
+    /// Get ready to move to another engine: keep what waits, and say so in
+    /// the view. Everything sent before this is in that view.
+    HandOver,
+    /// Let what waits go again.
+    GoOn,
+    /// The model that was to answer what waits does not take over. Keep it
+    /// until the person sends it.
+    Hold,
+    /// Put the last question to the model again. One with no answer is
+    /// tried again where it stands; one that was answered is asked once
+    /// more. Does nothing while a turn runs.
+    Retry,
+    /// Stop the turn in flight, or the person's command.
+    Stop,
+    /// Answer the question of whether a call may run.
+    Answer {
+        /// The question being answered. An answer reaches only the question
+        /// it names.
+        approval: ApprovalId,
+        /// What they said.
+        answer: Answer,
+    },
+    /// Have this provider of the engine answer from the next message on.
+    /// The chat stays as it is.
+    AnswerWith {
+        /// The engine's name for the provider.
+        provider: String,
+    },
+    /// Have the model reason this much from the next message on.
+    Reason {
+        /// How much. `None` leaves it to the model.
+        effort: Effort,
+    },
+    /// Answer the model's proposal to change one of its settings.
+    Judge {
+        /// The proposal being answered. An answer reaches only the one it
+        /// names.
+        proposal: ProposalId,
+        /// What they said.
+        verdict: Verdict,
+    },
+    /// Look at what a turn sent the model. The view has it once the turn's
+    /// record is read.
+    Look {
+        /// The turn, or `None` for the last one.
+        turn: Option<TurnId>,
+    },
+    /// Have the answer of a turn at hand, to hold it to checks. The view has
+    /// it once the turn's record is read.
+    Check {
+        /// The turn.
+        which: Which,
+    },
+    /// Ask a model what a right answer to that turn's question must have.
+    /// It is a request of its own.
+    ProposeCheck,
+    /// Do not wait for that any longer.
+    SkipCheck,
+    /// Keep the turn as a case with these checks.
+    KeepCheck {
+        /// The turn. Nothing is kept when another one is at hand by now.
+        turn: TurnId,
+        /// What a right answer must have.
+        expect: Box<Expect>,
+        /// What becomes of the tool work before the turn. `None` where
+        /// there was none.
+        earlier: Option<EarlierCalls>,
+    },
+    /// Look at what going back to before a message would do. Nothing goes
+    /// back yet. Does nothing while something runs.
+    GoBack {
+        /// The message.
+        at: EntryId,
+    },
+    /// Put the files back as the view offers it. What is sent meanwhile
+    /// waits. When the chat goes back too, the view has the shorter chat
+    /// next, and what came of it ([`ChatView::came`]).
+    PutBack {
+        /// The files that go back although somebody else changed or
+        /// removed them. Any other stays as it is then.
+        also: Vec<PathBuf>,
+        /// Whether the chat goes back with them, as with
+        /// [`Self::TakeTheChatBack`].
+        and_the_chat: bool,
+    },
+    /// Have the chat go on from before the message, and leave the files.
+    /// The view has the shorter chat next, and what came of it
+    /// ([`ChatView::came`]).
+    TakeTheChatBack,
+    /// Open the chat again that went back and could not be opened
+    /// ([`ChatView::again`]).
+    OpenAgain,
+    /// Undo the last going back.
+    Undo,
+    /// Read what the person typed in other chats, to find a message in it.
+    /// The view has it once it is read ([`ChatView::typed_elsewhere`]). With no
+    /// chats the view lets go of it.
+    ReadTyped {
+        /// The conversations of those chats.
+        of: Vec<ConversationId>,
+    },
+    /// Leave the files as they are, or put away what came of a going back.
+    Stay,
+}

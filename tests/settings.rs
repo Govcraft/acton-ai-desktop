@@ -13,8 +13,9 @@ use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::chat::state::Answers;
 use acton_ai_desktop::engine::{self, Opened};
+use acton_ai_desktop::missing::Missing;
 use acton_ai_desktop::settings::{
-    By, Entry, Feed, Kept, Listing, SettingsView, TELLS_THE_DATE, Was, grouped, here,
+    By, Entry, Feed, Kept, Listing, SettingsView, Was, grouped, here,
 };
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::{Changes, Confinement, NoFolder, Safeguards, Tools};
@@ -287,7 +288,7 @@ async fn a_saved_change_is_written_to_the_apps_own_file() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_engine_is_never_told_of_the_commands_file_so_it_cannot_write_it() -> Outcome {
+async fn the_engine_only_reads_the_commands_file_so_nothing_writes_it() -> Outcome {
     let rig = Rig::start().await?;
     let opened = rig.open(Origin::Shared).await?;
     let mut feed = opened.engine.settings();
@@ -296,7 +297,7 @@ async fn the_engine_is_never_told_of_the_commands_file_so_it_cannot_write_it() -
         view.listing == Listing::Listed
     })
     .await?;
-    // The window says whose file it is. The keeper has no file at all.
+    // The window says whose file it is. The keeper has none to save to.
     assert_eq!(
         view.source,
         Some(Candidate {
@@ -361,14 +362,15 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
         here(rounds, &Answers::default(), &opened.engine.tools()),
         None
     );
-    // The app turns today's date on for every engine it starts. The list
-    // reads what the file would give, so the line has the app's sentence.
+    // A file that says nothing about today's date has the model told it,
+    // and the list reads so.
     let date = setting(&view, "defaults.date_in_prompt").ok_or("no date line")?;
     assert!(opened.engine.tells_the_date());
-    assert_eq!(&*date.shown, "off", "{date:?}");
+    assert_eq!(&*date.shown, "on", "{date:?}");
+    assert_eq!(date.next, None, "{date:?}");
     assert_eq!(
-        here(date, &Answers::default(), &opened.engine.tools()).as_deref(),
-        Some(TELLS_THE_DATE)
+        here(date, &Answers::default(), &opened.engine.tools()),
+        None
     );
     for key in ["cli.approval", "cli.agents_md"] {
         let entry = setting(&view, key).ok_or_else(|| format!("{key} is not listed"))?;
@@ -390,14 +392,34 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
     assert_eq!(changes, Changes::Refuse);
     let tools = Tools::On {
         folder: rig.folder.path().to_owned(),
-        confinement: Confinement::Kernel,
+        confinement: Confinement::System,
         changes,
         safeguards: Safeguards::default(),
         servers: Arc::default(),
-        skills: None,
+        missing: Missing::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
     assert!(said.contains("every change is refused"), "{said}");
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_keeps_the_date_from_the_model_is_followed() -> Outcome {
+    let rig = Rig::start().await?;
+    let text = format!("{}\n[defaults]\ndate_in_prompt = false\n", rig.text());
+    let opened = rig.open_on(Origin::Own, &text).await?;
+    let mut feed = opened.engine.settings();
+
+    let view = shown(&mut feed, "the keeper's list", |view| {
+        view.listing == Listing::Listed
+    })
+    .await?;
+    assert!(!opened.engine.tells_the_date());
+    let date = setting(&view, "defaults.date_in_prompt").ok_or("no date line")?;
+    assert_eq!(&*date.shown, "off", "{date:?}");
+    assert_eq!(&*date.source, "config file");
 
     opened.engine.shutdown().await?;
     Ok(())
@@ -433,11 +455,11 @@ async fn a_file_that_says_auto_is_not_said_to_count_at_the_next_start() -> Outco
     let approval = setting(&view, "cli.approval").ok_or("no approval")?;
     let tools = Tools::On {
         folder: rig.folder.path().to_owned(),
-        confinement: Confinement::Kernel,
+        confinement: Confinement::System,
         changes: Changes::Ask,
         safeguards: Safeguards::default(),
         servers: Arc::default(),
-        skills: None,
+        missing: Missing::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
     assert!(said.contains("auto is not followed here"), "{said}");

@@ -8,6 +8,8 @@
 //! Everything here is a function of a [`Turn`] and the palette, so a turn
 //! looks the same wherever it is drawn.
 
+use std::sync::Arc;
+
 use acton_ai::approval::make_safe;
 use acton_ai::tools::{HowRead, Source};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,13 +18,20 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div, px};
 
+use super::back;
 use super::calls::{self, Part, Tooling};
+use super::check;
 use super::format;
+use super::mentions;
 use super::own_command;
 use super::proposal;
 use super::remembered;
+use super::sent;
+use super::skills;
 use super::turns::{self, Answer, Turn};
-use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Step, ToolCall};
+use crate::chat::{
+    Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
+};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Whether a window this wide has room for the margin column. In a narrow
@@ -38,6 +47,8 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
     let earlier = turn.earlier.iter().flat_map(|row| {
         [
             remembered::line_before(row.memory.checked.as_ref(), palette),
+            skills::line_before(row.skills.as_deref(), palette),
+            without(&row.without, palette),
             drawn(row, turn.number, tooling, palette),
             sources(row, palette),
             remembered::line_after(&row.memory, palette),
@@ -56,27 +67,91 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .flex_1()
                 .min_w_0()
                 .gap(space::S4)
-                .child(header(turn, palette))
+                .child(header(turn, tooling, palette))
                 .children(
                     turn.command()
                         .map(|command| own_command::command(command, palette)),
                 )
-                .children(turn.question.as_ref().map(|row| question(row, palette)))
+                .children(
+                    turn.question
+                        .as_ref()
+                        .and_then(|row| question(&row.text, palette)),
+                )
+                .children(
+                    turn.question
+                        .as_ref()
+                        .and_then(|row| mentions::beside(&row.attached, palette)),
+                )
+                .children(turn.question.as_ref().and_then(|row| {
+                    let key = calls::skill_key(&row.id, None);
+                    skills::beside(row.skill.as_ref(), key, turn.number, tooling, palette)
+                }))
+                .children(
+                    turn.question
+                        .as_ref()
+                        .and_then(|row| back::card(&row.id, turn.number, tooling, palette)),
+                )
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
+                .children(skills::line_before(turn.skills_changed(), palette))
+                .children(without(turn.without(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
+                .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
+                .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
+                .children(of_the_records(turn, tooling, palette))
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
         .into_any_element()
 }
 
+/// What the question went to the model without, before the answer.
+fn without(without: &[WentWithout], palette: Palette) -> Option<Div> {
+    let lines = without.iter().map(format::went_without);
+    (!without.is_empty()).then(|| {
+        v_flex()
+            .pl(size::INDENT)
+            .gap(space::S2)
+            .typeset(Type::SMALL)
+            .text_color(palette.warn)
+            .children(lines.map(|line| div().child(line)))
+    })
+}
+
+/// What there is to say about the records of the turns, under the last one
+/// once it is over.
+fn of_the_records(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
+    turn.retry.and(tooling.records.clone()).map(|said| {
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(said)
+    })
+}
+
+/// What of the setup changed before a turn, and who took over in it.
+fn made_with(row: &Row, palette: Palette) -> Vec<Div> {
+    let said = row.made_with.as_deref().map(format::made_with);
+    said.unwrap_or_default()
+        .into_iter()
+        .map(|said| {
+            div()
+                .pl(size::INDENT)
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(said)
+        })
+        .collect()
+}
+
 /// `TURN 14`, then a hairline to the edge of the column. A command says
-/// that it is the person's own.
-fn header(turn: &Turn, palette: Palette) -> Div {
+/// that it is the person's own. A message whose files can go back has the
+/// button for that at the end.
+fn header(turn: &Turn, tooling: &Tooling, palette: Palette) -> Div {
     let whose = if turn.command().is_some() {
         " · YOUR COMMAND"
     } else {
@@ -92,11 +167,21 @@ fn header(turn: &Turn, palette: Palette) -> Div {
                 .child(format!("TURN {}{whose}", turn.number)),
         )
         .child(div().flex_1().h(px(1.0)).bg(palette.line))
+        .children(
+            turn.question
+                .as_ref()
+                .and_then(|row| back::button(&row.id, turn.number, tooling)),
+        )
 }
 
-/// What the person asked, behind the prompt mark.
-fn question(row: &Row, palette: Palette) -> Div {
-    h_flex()
+/// What the person asked, or said while the model worked, behind the
+/// prompt mark. `None` where they only gave a picture, which has a line of
+/// its own.
+fn question(text: &Arc<str>, palette: Palette) -> Option<Div> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let question = h_flex()
         .items_start()
         .typeset(Type::PROMPT)
         .child(
@@ -110,8 +195,9 @@ fn question(row: &Row, palette: Palette) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(SharedString::from(row.text.clone())),
-        )
+                .child(SharedString::from(Arc::clone(text))),
+        );
+    Some(question)
 }
 
 /// What the button that puts the question to the model again says. Under a
@@ -124,23 +210,66 @@ const fn retry_label(retry: Retry, after_command: bool) -> &'static str {
     }
 }
 
-/// The button under the last turn that puts its question to the model
-/// again.
+/// The buttons under the last turn: one puts its question to the model
+/// again, one opens what the model was sent for it and one checks its
+/// answer. After the first are the steps that may put a failure right.
 fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
-    let label = retry_label(retry, turn.command().is_some());
+    let command = turn.command().is_some();
+    let label = retry_label(retry, command);
     let turn = turn.number;
     let window = tooling.window.clone();
-    h_flex().pl(size::INDENT).child(
-        Button::new(SharedString::from(format!("retry-{turn}")))
-            .label(label)
-            .accessibility_label(format!("{label}: turn {turn}"))
+    let fixes = tooling.fixes.iter().enumerate().map(|(index, fix)| {
+        let window = tooling.window.clone();
+        let taken = fix.clone();
+        Button::new(SharedString::from(format!("fix-{turn}-{index}")))
+            .label(fix.label())
             .outline()
             .xsmall()
             .on_click(move |_, app, cx| {
                 // Fails only when the window has closed.
-                let _ = window.update(cx, |window, cx| window.retry(app, cx));
-            }),
-    )
+                let _ = window.update(cx, |window, cx| window.take(&taken, app, cx));
+            })
+    });
+    let sent = tooling.sent.then(|| {
+        let window = tooling.window.clone();
+        Button::new(SharedString::from(format!("sent-{turn}")))
+            .label(sent::NAME)
+            .ghost()
+            .xsmall()
+            .on_click(move |_, app, cx| {
+                // Fails only when the window has closed.
+                let _ = window.update(cx, |window, cx| window.toggle_sent(app, cx));
+            })
+    });
+    let checks = (tooling.checks && !command).then(|| {
+        let window = tooling.window.clone();
+        Button::new(SharedString::from(format!("check-{turn}")))
+            .label(check::NAME)
+            .ghost()
+            .xsmall()
+            .on_click(move |_, app, cx| {
+                // Fails only when the window has closed.
+                let _ = window.update(cx, |window, cx| window.toggle_check(app, cx));
+            })
+    });
+    h_flex()
+        .flex_wrap()
+        .pl(size::INDENT)
+        .gap(space::S3)
+        .child(
+            Button::new(SharedString::from(format!("retry-{turn}")))
+                .label(label)
+                .accessibility_label(format!("{label}: turn {turn}"))
+                .outline()
+                .xsmall()
+                .on_click(move |_, app, cx| {
+                    // Fails only when the window has closed.
+                    let _ = window.update(cx, |window, cx| window.retry(app, cx));
+                }),
+        )
+        .children(fixes)
+        .children(sent)
+        .children(checks)
 }
 
 /// The answer: what the model wrote as formatted text, with each tool call
@@ -159,12 +288,21 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         }
         Answer::Live(live) => live,
     };
-    let parts = calls::parts(&live.text, &live.tools);
+    let pieces = Pieces {
+        id: &live.id,
+        turn: turn.number,
+        text: &live.text,
+        tools: &live.tools,
+        for_agents: &live.for_agents,
+        said: &live.said,
+        streaming: true,
+    }
+    .drawn(tooling, palette);
     let asked = live
         .proposal
         .as_ref()
         .map(|asked| proposal::card(asked, turn.number, tooling, palette));
-    if parts.is_empty() && asked.is_none() {
+    if pieces.is_empty() && asked.is_none() {
         return Some(
             div()
                 .pl(size::INDENT)
@@ -173,27 +311,23 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
                 .child(format!("{}…", live.step.label())),
         );
     }
-    let pieces = written(
-        &live.id,
-        turn.number,
-        &parts,
-        &live.tools,
-        true,
-        tooling,
-        palette,
-    );
     Some(v_flex().gap(space::S4).children(pieces).children(asked))
 }
 
 /// An answer that has ended, or what a try that was stopped or failed left
 /// of one. Nothing when nothing had arrived.
 fn drawn(row: &Row, turn: usize, tooling: &Tooling, palette: Palette) -> Option<Div> {
-    let parts = calls::parts(&row.text, &row.tools);
-    (!parts.is_empty()).then(|| {
-        v_flex().gap(space::S4).children(written(
-            &row.id, turn, &parts, &row.tools, false, tooling, palette,
-        ))
-    })
+    let pieces = Pieces {
+        id: &row.id,
+        turn,
+        text: &row.text,
+        tools: &row.tools,
+        for_agents: &row.for_agents,
+        said: &row.said,
+        streaming: false,
+    }
+    .drawn(tooling, palette);
+    (!pieces.is_empty()).then(|| v_flex().gap(space::S4).children(pieces))
 }
 
 /// The web pages a finished answer drew on: those the turn opened, how far
@@ -267,52 +401,81 @@ fn source(id: &EntryId, place: usize, page: &Source, palette: Palette) -> Div {
         .children(open)
 }
 
-/// The parts of an answer, drawn in order.
+/// What an answer is made of: the text, the calls, and what the person
+/// said meanwhile.
+struct Pieces<'a> {
+    id: &'a EntryId,
+    turn: usize,
+    text: &'a str,
+    tools: &'a [ToolCall],
+    for_agents: &'a [ToolCall],
+    said: &'a [Said],
+    /// Whether it is still arriving.
+    streaming: bool,
+}
+
+/// Draws the parts of an answer in order.
 ///
 /// The row's id names the first text view, so the view an answer streamed
 /// into is the one that shows it once it has finished: nothing is drawn
 /// twice and nothing that was shown changes. Only the last piece of text of
 /// an answer that is still arriving fades in.
-fn written(
-    id: &EntryId,
-    turn: usize,
-    parts: &[Part<'_>],
-    tools: &[ToolCall],
-    streaming: bool,
-    tooling: &Tooling,
-    palette: Palette,
-) -> Vec<AnyElement> {
-    let last = parts.len().saturating_sub(1);
-    let mut pieces = 0_usize;
-    parts
-        .iter()
-        .enumerate()
-        .filter_map(|(place, part)| match part {
-            Part::Text(piece) => {
-                let name = if pieces == 0 {
-                    id.to_string()
-                } else {
-                    format!("{id}-text-{pieces}")
-                };
-                pieces += 1;
-                Some(
-                    div()
-                        .pl(size::INDENT)
-                        .typeset(Type::BODY)
-                        .child(text(
-                            name,
-                            (*piece).to_owned(),
-                            streaming && place == last,
-                            palette,
-                        ))
-                        .into_any_element(),
-                )
-            }
-            Part::Call(index) => tools
-                .get(*index)
-                .map(|tool| calls::call(id, *index, turn, tool, tooling, palette)),
-        })
-        .collect()
+impl Pieces<'_> {
+    fn drawn(&self, tooling: &Tooling, palette: Palette) -> Vec<AnyElement> {
+        let id = self.id;
+        let parts = calls::parts(self.text, self.tools, self.for_agents, self.said);
+        let last = parts.len().saturating_sub(1);
+        let mut pieces = 0_usize;
+        parts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(place, part)| match part {
+                Part::Text(piece) => {
+                    let name = if pieces == 0 {
+                        id.to_string()
+                    } else {
+                        format!("{id}-text-{pieces}")
+                    };
+                    pieces += 1;
+                    Some(
+                        div()
+                            .pl(size::INDENT)
+                            .typeset(Type::BODY)
+                            .child(text(
+                                name,
+                                piece.to_owned(),
+                                self.streaming && place == last,
+                                palette,
+                            ))
+                            .into_any_element(),
+                    )
+                }
+                Part::Call(index) => self.tools.get(index).map(|tool| {
+                    let key = calls::key(id, index);
+                    calls::call(key, Some(self.turn), tool, tooling, palette)
+                }),
+                Part::ForAgent(index) => self.for_agents.get(index).map(|tool| {
+                    let key = calls::agents_key(id, index);
+                    calls::call(key, Some(self.turn), tool, tooling, palette)
+                }),
+                Part::Said(index) => self.said.get(index).map(|said| {
+                    let key = calls::skill_key(id, Some(index));
+                    let skill = said.skill.as_ref();
+                    let skill = skills::beside(skill, key, self.turn, tooling, palette);
+                    meanwhile(said, palette).children(skill).into_any_element()
+                }),
+            })
+            .collect()
+    }
+}
+
+/// What the person said while the model worked, and what is known of its
+/// pictures. It looks like a question, for that is how the model reads it.
+fn meanwhile(said: &Said, palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S4)
+        .children(question(&said.text, palette))
+        .children(mentions::beside(&said.attached, palette))
 }
 
 /// Formatted text that can be selected and copied.
@@ -363,6 +526,10 @@ fn receipt_line(row: &Row) -> Option<String> {
         ),
         (Ending::Complete, None) => None,
         (Ending::Stopped, _) => Some("stopped by you · what had arrived is kept".to_owned()),
+        (Ending::Left, _) => Some("you left the chat · what had arrived is kept".to_owned()),
+        (Ending::CutOff, _) => {
+            Some("cut off when the app ended · its last words may be missing".to_owned())
+        }
         (Ending::Failed(reason), _) => Some(format!("failed · {}", format::plain(reason))),
         (Ending::Unanswered, _) => Some("no answer on record for this turn".to_owned()),
     }
@@ -374,7 +541,9 @@ fn receipt(row: &Row, palette: Palette) -> Option<Div> {
     let line = receipt_line(row)?;
     let (mark, color) = match row.ending {
         Ending::Complete => (mark(palette.ok, true), palette.mute),
-        Ending::Stopped | Ending::Unanswered => (mark(palette.warn, false), palette.mute),
+        Ending::Stopped | Ending::Left | Ending::CutOff | Ending::Unanswered => {
+            (mark(palette.warn, false), palette.mute)
+        }
         Ending::Failed(_) => (mark(palette.bad, false), palette.bad),
     };
     Some(
@@ -433,10 +602,10 @@ fn running_note(running: &RunningView, palette: Palette) -> [Div; 2] {
 
 fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
     let (color, advice) = match live.step {
-        Step::Stopping => (palette.warn, "Waiting for the engine to confirm."),
-        Step::Asking => (palette.warn, "Nothing goes on until you answer."),
+        Step::Stopping => (palette.warn, format::stopping(live)),
+        Step::Asking => (palette.warn, "Nothing goes on until you answer.".to_owned()),
         Step::Sending | Step::Thinking | Step::Answering | Step::Working => {
-            (palette.ink, "Esc stops the turn.")
+            (palette.ink, "Esc stops the turn.".to_owned())
         }
     };
     [
@@ -500,12 +669,13 @@ mod tests {
             progress: Progress::Unfinished,
             shortened: crate::chat::Shortened::default(),
             fact: None,
+            agent: None,
         };
         let row = Row {
             tools: [
                 call(Consent::NotAsked),
                 call(Consent::Allowed),
-                call(Consent::Declined),
+                call(Consent::Declined { words: None }),
             ]
             .into(),
             ..answer(
@@ -545,6 +715,18 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some("stopped by you · what had arrived is kept")
+        );
+        let line = receipt_line(&answer(Ending::Left, None));
+
+        assert_eq!(
+            line.as_deref(),
+            Some("you left the chat · what had arrived is kept")
+        );
+        let line = receipt_line(&answer(Ending::CutOff, None));
+
+        assert_eq!(
+            line.as_deref(),
+            Some("cut off when the app ended · its last words may be missing")
         );
     }
 

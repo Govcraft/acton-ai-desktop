@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: open one to go on with it, start a new one, give one a title, delete one. Recorded runs and test cases come next.
+**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: find one by typing, open one to go on with it, start a new one, give one a title, delete one. Test cases come next.
 
 The aim is that what works in `acton-ai chat` works here too. [The command and the app, feature by feature](docs/cli-and-desktop.md) says how far that is, and how to try each feature in both.
 
@@ -16,16 +16,21 @@ cargo run
 
 Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
 
-Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
+Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed, when you left the chat while it ran, or when the app was killed or crashed under it. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
-You can type the next message while the model works. `Enter` puts it in line above the message box, and it goes when the answer has ended or you have stopped it. Several go one after another, in the order you wrote them, and a command with `!` can be one of them.
+You can type the next message while the model works. `Enter` puts it in line above the message box. The model reads it at its next step: once the tools it called have returned, before it goes on. It then stands in the answer at the place where the model got it. If the model calls no more tools, the message goes when the answer has ended or you have stopped it. Several keep the order you wrote them in. A command with `!` can be one of them. It waits for the end of the answer, and so does what you send after it.
 
-- **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one.
+- **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one. One that is on its way to the model can no longer be taken back.
 - After an answer that failed, the messages stay where they are, since the next one would likely fail too. **Send**, or `Enter` in the empty box, sends the first, and the rest follow once it is answered.
 - If you pick another model meanwhile, they go to that model, after it has taken over.
 - Messages that wait are not saved. Open another chat, and their text is in the message box there. Close the app, and they are gone.
 
 `Up` in the first line of the box brings back what you sent earlier in this chat, one message at a time, and `Down` goes the other way, back to what you were writing.
+
+`Ctrl+R` finds a message by some letters of it. A field opens over the message box, and the newest message that has the letters is shown above it. `Up`, or `Ctrl+R` again, goes to an older one, and `Down` to a newer one. `Enter` puts it in the message box, where you can change it before you send it, and `Esc` goes back to what you were writing. When you take a message while the box holds one you had not sent, `Up` brings that one back.
+
+- The messages of this chat come first, then those of your other saved chats, the chat used last first. A message from another chat says which one.
+- The other chats are those of the same folder and those without one, at most the 50 used last. A chat you last opened before the app kept what you type is searched once you have opened it again.
 
 A message that starts with `!` is a command of your own, such as `!git status`. See "Your own commands" below.
 
@@ -65,11 +70,11 @@ When nothing is set up, the first screen lists what you can use, and **Use** bes
 
 The choice goes to the app's own file and never to the one of the `acton-ai` command. A file that is there is never written over.
 
-The engine tells the model today's date, so a question about dates is answered from the day you ask it.
+The engine tells the model today's date, so a question about dates is answered from the day you ask it. `date_in_prompt = false` under `[defaults]` in your setup keeps the date out, as it does for the `acton-ai` command.
 
 ### Change the model and the effort
 
-The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. That first part is a button. It opens one list of every model you can use: each provider of your setup file, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
+The row under the message box always says which model answers your next message, with what reasoning effort, and where your chat is sent: "this machine", or the name of the service. When two providers of your setup have a model of the same name, the one that answers is named too: "qwen3 from local". That first part is a button. It opens one list of every model you can use: each provider of your setup file with all of its models, and the models of your ChatGPT plan once you are signed in. Before you sign in, the list says that signing in adds your plan's models. OpenAI lists them for each account, so they cannot be shown earlier.
 
 ![The chat window with the list of models open above the message box. It lists two models of the setup, both on this machine, and one model of the ChatGPT plan, then the effort levels with "low" picked. Below it the window asks whether a chat with one turn may be sent to OpenAI, with the buttons "Send the chat there" and "Stay with local-stand-in".](docs/screenshots/models.png)
 
@@ -77,28 +82,49 @@ The row under the message box always says which model answers your next message,
 
 The whole chat is sent to whichever model answers next. So before a chat with messages in it goes to a service it has not been sent to, the window asks: from a model on this machine to a hosted one, and from one service to another. Only a model at an address of this machine itself counts as "this machine". A machine on your network is named by its address.
 
-The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". A provider that has no place for an effort in its requests, such as Anthropic's, is sent none, and the list says so. The app cannot tell which levels a model takes. If a model refuses one, the answer fails with the provider's own reason, which the list shows beside the levels so you can pick another.
-
-A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under a cap the plan's models are listed and cannot be picked, and the list names the file. Only you change the cap, under **Settings**.
-
-A provider with no price can be capped in tokens instead, which is how a ChatGPT plan is capped:
+A provider can have more models than its main one. Each gets a table of its own in the setup file, and takes the address and the key over from the provider:
 
 ```toml
-[providers.plan]
-type = "chatgpt"
-model = "gpt-5.2"
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.claude.models."claude-opus-5-5"]
+```
+
+The list shows them after the main model, and **Settings** has a price and a temperature for each. Its name there, and in `default_provider` or under `[budget]`, is `claude/claude-opus-5-5`.
+
+You don't have to write such a table yourself. Each time you open the list, the app asks your providers which models they have, and says how many more there are than the list shows. **Show** beside a provider lists them, with a field to find one by name. **Use** gets the model ready and hands the chat to it, without a new start. The provider's address and key are used for it, as for the main model.
+
+- When your setup is the app's own file, a model you use is written to it, and is in the list at the next start. The app only reads the file of the `acton-ai` command. When that is your setup, the app remembers the last model you used and gets it ready again at each start and in each new chat. The window opens without waiting for it, and what you send meanwhile goes to it once it is there. If it can't be used, the window says why, and the model of your setup answers. If that one runs somewhere this chat has not been sent, you are asked first. To have more than one such model in the list, add their tables to that file yourself.
+- If a provider does not say which models it has, the list says why. A list it gave earlier stays, with its age.
+- If a model is not on the list, type or paste its name into the same field and press **Use** or Enter. A provider with no list has **Type a name** in place of **Show**. The name goes to the provider as you typed it. If the provider gave a list without that name, the app says that it may refuse the model.
+- If the engine can't use a model, the list says why and the chat stays with the model it has. Under a cap in dollars, for example, a model needs a price first.
+
+The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". The list shows the levels the engine knows for the model: the makers' own for Anthropic and OpenAI, and what the server says for Ollama. For any other model it shows all seven. A model that takes no effort is sent none, and the list says so. If you picked a level that the next model lacks, the row and the list say it before you send a message. If a model refuses a level all the same, the answer fails with the reason, which the list shows beside the levels so you can pick another.
+
+A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under such a cap alone the plan's models are listed and cannot be picked, and the list names the file. They can be picked once the ChatGPT sign-in has a cap in tokens as well. Only you change a cap, under **Settings**.
+
+What has no price can be capped in tokens instead. One cap holds everything that uses your ChatGPT sign-in, and a provider can have one of its own:
+
+```toml
+[budget]
+chatgpt_tokens = 2000000
 
 [budget.provider_tokens]
-plan = 2000000
+local = 500000
 ```
 
 The engine counts what the provider is sent and what it writes, and refuses its next request once the count has reached the cap. The app shows the engine's count and keeps none of its own: each receipt ends with where the count stood after its turn, such as "412,300 of 2,000,000 tokens used", and the provider's line in the list of models says the same. Some servers do not say what a request used. The engine then estimates it, and the count reads "about 412,300 of 2,000,000 tokens used" from there on.
 
-- A cap in tokens covers only the provider it names. So while your file caps a ChatGPT provider in tokens, the models of your plan's list are shown and cannot be picked: each would use the same plan with no cap. To use one of them, name it as a provider in the file and give it a cap of its own.
+- `chatgpt_tokens` counts every model that uses the sign-in together: the models of your plan's list and any provider with `type = "chatgpt"` in your file. Their lines and their receipts then read "412,300 of 2,000,000 tokens used on your ChatGPT sign-in". While nobody is signed in and no provider of the file uses the sign-in, there is nothing to count, and the cap says so under **Settings**.
+- A cap under `[budget.provider_tokens]` covers only the provider it names, with all of its models together. To cap one of several models, name it: `"claude/claude-opus-5-5" = 500000`. On a ChatGPT provider of your file it leaves the models of your plan's list free, and the list says so. Where a provider has both caps, its line shows the one it reaches first.
+- `[budget.providers]` caps what one provider may spend in dollars, again with all of its models together. Its line then says where it stands: "$0.42 of the $2.00 cap on it used".
 - The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 
-**What a chat costs.** Where your setup file gives a provider a price, the app shows dollars. The prices are yours and the arithmetic is the engine's: the app works out no price itself.
+**What a chat costs.** Where a provider has a price, the app shows dollars. You give the prices, under **price** on the settings page or in your setup file, and the arithmetic is the engine's: the app works out no price itself.
 
 ```toml
 [providers.claude.pricing]
@@ -110,10 +136,10 @@ output_per_mtok = 15.0
 - What this run has spent stands once under the models in the list, and on the line of the spend cap on the settings page: "$0.42 spent in this run, at the setup's prices." It goes on across chats, models and folders, and closing the app starts it again.
 - With a spend cap in the file, the figure is what the cap counts: "$0.42 of the $5.00 spend cap used." Each receipt then ends with where the cap stood after its turn, and says when the cap is reached. A total is put on a receipt only against a cap, where it says that it is one.
 - A model on this machine, the models of a ChatGPT plan and the model built into the app show no dollars. They have no price and miss none. When one of them has answered in a run that also spent money, the run's figure says that such a model adds nothing to it.
-- A service that the file gives no price for never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it.
+- A service without a price never shows as costing nothing. The settings page names it on the line of the spend cap, and the first receipt of a chat it answers says "no price in the setup, so what it cost is not known". Later receipts of that chat do not repeat it. **Set a price** on the settings page ends it.
 - Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
-- Where the file names other providers to try when the first cannot answer (`failover`), receipts show no dollars, because the app is not told which of them answered. The run's figure counts each request at the prices of the one that did.
-- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
+- Where the file names other providers to try when the first cannot answer (`failover`), a receipt counts each request at the prices of the provider that took it. The app reads that from the record of the turn, so a chat without records shows no dollars there. When one of them has no price, or did not say what it used, the receipt names no figure, because the rest would be less than the answer cost. What agents used for the turn is in neither the figure nor the tokens of any receipt, though it counts in the run's figure.
+- A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts. The figure from a record is not saved with the chat yet: with `failover` in the file, it is gone once you close the app.
 
 The app remembers the model and the effort for its next start.
 
@@ -133,27 +159,45 @@ The model can propose nothing else. For any other setting it is told where in th
 
 **Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
 
-- The head names the setup file and whose it is. The app's own file is the only one the engine is told of. The file of the `acton-ai` command is read and never written to.
-- The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the config file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
-- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for today's date says that this window always tells the model the date. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
+- The head names the setup file and whose it is. The file of the `acton-ai` command is read only where the app has none of its own, and never written to.
+- The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the app's own file, the `acton-ai` command's file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
+- A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
 - **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
-Three kinds of setting can be changed on the page so far: a model's temperature, a cap in tokens or in dollars, and whether you are asked before a change. **Change** on its line opens a field, and the change counts from your next message.
+A setting that can be changed on the page has **Change** on its line, which opens a field or a few choices. Some count from your next message:
 
-- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. `Enter` in the field does the same.
+- a model's temperature, and what a provider's tokens cost
+- a model's context window (**window**), and whether older messages are summed up as it fills (**summaries**)
+- how many rounds of tools a turn may take (**tool rounds**)
+- a cap in tokens or in dollars, and whether you are asked before a change
+
+The others are read when a chat is opened: the longest answer a model may give (**answer limit**), whether it is told **today's date**, the room for **turn records**, whether copies of changed files are kept and in how much room (**file copies**, **copies limit**), notifications (**notify**), and whether a web search looks for **latest releases**. A change to one of those counts in the next chat you open, new or saved, and from the app's next start, and the page says so while the open chat goes on without it. It can only be saved, so it is offered when the engine was started from the app's own file.
+
+How long a change lasts is yours to pick:
+
+- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. The list of models says so while a cap on your ChatGPT sign-in is set this way. `Enter` in the field does the same, and saves where saving is the only way.
 - **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
+- **Back to what it was** ends a change you used for now. If the file was edited meanwhile, the setting gets what the file says now, unless that is looser. **Back to the default** takes a value out of the app's own file, so that the default counts again.
 - A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
 - The temperature of a model that does not answer now can be changed too. It counts once you pick that model.
 
-A cap can be set and changed here too, in tokens for each provider or in dollars for everything. Where there is none yet, the button says **Set a cap**. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. The spend cap takes an amount in dollars above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
+A cap can be set and changed here too, in dollars for everything or for one provider, and in tokens for one provider or for the ChatGPT sign-in. Where there is none yet, the button says **Set a cap**. A cap in tokens takes a whole number above zero, and commas are fine: `2,000,000`. A cap in dollars takes an amount above zero: `5`, `$12.50` or `1,250.00`. A comma sets thousands apart there, so `5,00` is not taken.
 
-- A first cap counts at once, and so does what was used before it: in this chat, and in your earlier chats since the app was started. A cap in dollars is counted with prices, so every provider of your setup needs a price or a cap in tokens first. Without one the engine refuses the cap and says which provider it is. A cap in tokens needs no price.
+- A first cap counts at once, and so does what was used before it: in this chat, and in your earlier chats since the app was started. A cap in dollars is counted with prices, so every provider of your setup needs a price or a cap in tokens first. Without one the engine refuses the cap and says which provider it is. The models of a ChatGPT plan have no price, so they need the cap on the sign-in. A cap in tokens needs no price.
 - A lower cap is changed at once, and the count in the list of models and the dollars on the page are against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
 - A higher cap is held by the engine until you agree to it. The line shows what the change means in the engine's own sentences and what to type, with a field, **Go ahead** and **Leave it as it is**. Nothing is changed until you have typed it. What you type goes to the engine as you typed it, and the engine decides. The app never fills the field in and never checks it. The same goes for a cap saved to the file above the one the file has.
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
+- When a cap refuses a message, **Change the cap** under it opens the settings at that cap, whichever of them it was.
+- A message that failed for another reason has a button for what may put it right, where the window can do that: **Sign in with ChatGPT**, **Pick another model**, or **Start a new chat** once the chat no longer fits the model. None of them sends the message again. **Try again** does.
 - What the engine asks you to type is shown on the page and nowhere else. It is not in the chat, in a saved chat or in a log, so a model cannot read it.
+
+A **price** is two amounts, in dollars for a million tokens: one for input and one for output. Where a provider has none yet, the button says **Set a price**. Zero is a price, and the amounts are written like a cap in dollars.
+
+- The engine counts everything used since the app was started once more, at the new price, so the run's figure and the count against a spend cap change at once. A receipt keeps what its answer cost when it came.
+- Under a cap in dollars, a price that goes down would leave more room, so the engine holds it until you have typed what it asks for, as it does for a higher cap.
+- Prices for cached input that your setup file gives stay as they are.
 
 **approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use for now** and **Save to the app's file**:
 
@@ -163,15 +207,20 @@ A cap can be set and changed here too, in tokens for each provider or in dollars
 - A changed rule ends every "Always allow this tool" you gave before, so `ask` asks again.
 - Saved, the choice is written to the app's own file, and the window starts with it from then on. Saved as `deny`, every change is refused at each start until you change it back on this page or in the file. Used for now, the line says what the next start will have.
 - The choice is not offered when the model has no tools in this chat.
-- Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. If the file itself said deny when the chat was opened, the window asks about each change until the next start instead.
+- Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. That also holds for a chat that was opened with deny in the file.
 
-- A cap in tokens on a ChatGPT provider of your setup does not cover the models of your plan's list. They can't be picked from the moment you set one. If one of them answers the chat, pick another model first: until then the page does not offer the cap.
+A cap or a price that the setup file has is not taken away here. That is done in the file.
 
-A cap is not taken away here. That is done in the setup file.
+The model and the effort are picked under the message box, as above. Everything else is changed in the setup file.
 
-The model and the effort are picked under the message box, as above. Everything else is changed in the setup file, and the app reads the file when it starts.
+You can edit the setup file while the app runs, the app's own or the `acton-ai` command's. It is looked at every two seconds:
 
-The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and the limits of a turn. Those are three keys under `[defaults]`: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
+- A temperature, an effort, a price, a stricter cap, a rule of `deny`, the sizes under `[context]` and how many rounds of tools a turn may take count from your next message. The page lists each under "Changes in this run", as made by an edit to the file.
+- What loosens something, such as a higher cap, is not taken, because the app can't tell who made the edit. The page names it and says what it would mean. Change it on the page, or open another chat, which starts with the file as it is then.
+- Everything else counts when you open another chat or start the app again, and the page names it.
+- A file that can't be used changes nothing, and the page says why.
+
+The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and four keys under `[defaults]`. One is whether the model is told the date (`date_in_prompt`). The others are the limits of a turn: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
 
 ### Sign in with ChatGPT
 
@@ -186,7 +235,7 @@ Once you are signed in, the models your plan offers this app join the list of mo
 A few things to know:
 
 - The app signs in under its own name, "Acton AI Desktop", and keeps its sign-in in `acton-ai-desktop/chatgpt` in your configuration folder, in files only you can read. Signing in here does not sign the `acton-ai` command in, or out.
-- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under a cap. The app shows that refusal and which file to change. A cap in tokens on a ChatGPT provider of the file is the cap for a plan: see "Change the model and the effort" above.
+- Your setup file still gives the rules when your plan answers: its sandbox, its tool rules and its spend cap. A cap counts dollars and a plan has no prices, so the engine refuses to start a plan model under that cap alone. The app shows that refusal and which file to change. A cap in tokens on the ChatGPT sign-in is the cap for a plan: see "Change the model and the effort" above.
 - A provider with `type = "chatgpt"` in your setup file uses the same sign-in.
 - No built-in tool reads or writes a ChatGPT sign-in, whichever model answers and whether or not anybody is signed in. That covers the app's own sign-in folder and the `acton-ai` command's (`acton-ai/chatgpt` in your configuration folder). An MCP server of your setup is a program of its own, and nothing here keeps it from a file you can read yourself.
   - In a folder that has a sign-in somewhere inside it, such as your home folder or your configuration folder, the tools work and the sign-in's folder is closed to them. With the sandbox on, a command also cannot create or list entries directly in the folders that lead down to the sign-in. Where the sandbox cannot keep a command out, every shell command is asked about: the header says "asks about every command", and the question has no "Always allow this tool". A line under the header says which of the two it is.
@@ -196,28 +245,72 @@ A few things to know:
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
 - The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
 
+### When you look away
+
+Start something long and go to another window. The app calls you back with a notification of your system when
+
+- a question has waited three seconds for your answer and you are not there, or
+- an answer, or a command you ran with `!`, took ten seconds or more and is over. One that you stopped is not told.
+
+You are told once for each, and not at all while the app's window is the one in use. A click on the notification brings the window forward. Some Linux desktops mark the window instead, and there the notification stays until the desktop or you take it away.
+
+The card of the open chat says how it stands: "Working", "Needs your answer", and "Finished" or "Failed" when work ended since you were last there. The window's title has a mark for each: `…`, `?`, `✓` and `✗`.
+
+A notification has a few fixed words and the name of the chat's folder, never what you, the model or a tool wrote, because it can show on a locked screen. A chat in your home folder is not named.
+
+`notify = false` under `[cli]` in the setup file turns the notifications off, as it does for the `acton-ai` command. A change to it counts from the next start of the app. The card and the title go on saying how the chat stands.
+
+### Checking an answer
+
+**Check this answer**, under the last question, opens a page with the answer and room for what a right one must have: words it contains or must not contain, an exact text, a pattern, JSON, and tools it must or must not have called. Each check says at once whether this answer passes it. **Earlier turn** goes to any other turn that has a record.
+
+- **Ask the model to propose checks** has the model of the turn think of some. That is a request of its own and costs what a short question costs. What it proposes is added to the page for you to change or remove. Nothing is kept by itself. `suggestions = false` under `[cli]` in your setup file takes the button away.
+- **Keep** adds the question with its checks to `cases.jsonl` in the chat's folder, or in the folder the app was started in when the chat has none. The page names the file. It is the file that `/case` of the `acton-ai` command writes to, and the page has the command that asks every question in it again: after a change to a prompt or a model it says which answers are still right.
+- When tools had worked in the chat before the question, the page lists their calls with how much each returned, and you choose whether the results go into the file. They can hold what was in your files, so read the file before you share it.
+- An answer that misses a check can be kept too, to see when a later one gets it right.
+- A turn in which you said something while the model worked cannot be kept, and the page says so. A chat without records, as with `record_chat = false`, has no such page.
+
 ### Saved chats
 
-Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn you stopped, or one that failed, is saved as your question with no answer. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.
+Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. While it runs, your question is saved, and each tool call as it begins and as it returns. If the app is killed or crashes then, the chat opens with the line "cut off when the app ended" under that turn. A call that had not returned says that it may have partly run, so look at what it was doing before you try again. The last words of the answer may be missing. A turn that you stopped, that failed, or that still ran when you left the chat keeps what had arrived of the answer, and says which of these it was. With your next message the model is told that its answer broke off and what it had written, and it goes on with that only when you ask. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.
 
 - The chats are in `acton-ai-desktop/chats.db` in your data folder (`~/.local/share` on Linux), a file only you can read. It is the engine's own session store, opened on a file of the app's: the `acton-ai` command's sessions are in another file and are never touched.
-- A token of your ChatGPT sign-in that turns up in a question or an answer is taken out before the turn is saved.
+- A key the app uses for a model or for web search, and a token of your ChatGPT sign-in, is taken out of a turn before it is saved: `[redacted]` stands in its place. It is also taken out of what the model reads about a command you ran, and of what you write with a no. Any other secret stays as it is, because the app does not know it.
+- Beside the chats, in the folder `turns`, is a record of each turn: what the model was sent, what its tools did and what came back, and how the turn ended. The keys and tokens named above are taken out, and everything else is there in full, so it can hold what was in your files. Only you can read it, and the model's file tools are kept out of it as they are kept out of the chats. The records of a chat go when the chat is deleted. **What the model was sent**, under the last question, reads them: it is there in a chat you open again, and **Earlier turn** goes back through the turns that have a record. The page also says where the record of its turn is, with buttons to copy the path and to show the file in its folder.
+  - `record_chat = false` under `[cli]` in your setup file keeps no records. `record_chat_max_mb` says how much room all of them may take, 1024 MB unless you change it, and 0 is no limit. The app reads both when it starts the engine, and the oldest records make room for new ones. The `acton-ai` command goes by the same two keys and keeps its own records apart.
+  - A line under the last turn says when older records had to go, or when one could not be kept. The turn itself is not affected.
+- Before a tool writes or edits a file, a copy of the file as it was goes into the folder `kept` beside the chats, so that it can be put back. A copy is the file as it is, with any key that was in it: a cleaned one could not be put back. Only you can read the copies, the model's tools are kept out of them, and those of a chat go when the chat is deleted. What a command changes is not copied, and neither is a file of more than 5 MB.
+  - `keep_changes = false` under `[cli]` in your setup file makes no copies. `keep_changes_max_mb` says how much room all of them may take, 200 MB unless you change it, and 0 is no limit. The oldest make room for new ones. The app reads both when it starts the engine, and the `acton-ai` command keeps its own copies apart by the same two keys.
+  - **Go back**, at the head of a turn, shows the files the model's tools changed from that message on, and what would become of each. Nothing changes until you press the button that says what goes back: the files, the chat, or both. A file you or another program changed after the model stays, unless you mark it to go back too. **Undo** brings the files back as they were before you did it. When only the files go back, the model reads with your next message which of them are different now.
+  - What commands and the tools of other programs changed is not undone. The card says how often the model used them, and names a turn whose changes nobody knows as such.
+  - A file that goes back is written anew: it keeps its permissions, and not its owner, its access lists or its extended attributes. Another hard link to it keeps the newer content. A folder the model made stays. A program that writes to a file in the instant it goes back loses that write. After a crash in the middle of it, a file named `.acton-ai-turn_…` can be left beside yours, and you can delete it.
+- What you type is kept with each saved chat as well, in the folder `typed` beside the chats, so that `Ctrl+R` can find it from another chat. It has each message as you sent it, `!` commands included, with the keys and tokens named above taken out. Only you can read it, the model's tools are kept out of it, and what you typed in a chat goes when the chat is deleted.
+- **Go back** can take the chat itself back to before a message as well. It goes on from there under its own name, and the message is in the message box to be changed and sent again. Nothing is deleted: the chat as it was is kept as an earlier version, which the sidebar has under the chat, and the note over the message box has a button that opens it. An earlier version you go on with is a chat like any other from then on.
+  - Undoing a going back brings files back, and not what was said. Where the chat had gone back too, the card says so and has a button that opens the earlier version.
+  - When the files stay as they are, the model reads with your next message which of them hold changes it does not see being made any more.
+  - Your permissions given with "Always", your settings and the messages the up arrow brings back stay. The records of the turns stay with the earlier version. What the turns cost still counts.
+  - The two versions share the messages before that point. When you delete one of them, the question says that the other one has some of the same messages and stays.
+  - When the file of the chats does not answer, the app cannot know whether the chat went back. It then says so and opens the chat again as it is saved. If that does not work either, the reason is over the message box, with **Open it again** beside it. A message you send meanwhile is given back to you.
+  - A chat that is not saved cannot go back. The files its tools changed cannot either.
 - A chat keeps the folder its tools worked in when it was started.
 - Closing the app right after an answer loses nothing: the app finishes saving before it quits, and gives up only after five seconds if something else keeps the file busy.
 - When a newer version of the app changes how the chats are kept, it first copies them to a file beside `chats.db`, such as `chats.before-upgrade-from-9.db`, and tells you where the copy is. If the copy cannot be made, the chats are left as they are and nothing is saved until that is fixed. An older version of the app does not open chats that a newer one wrote: it says so and changes nothing.
-- Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The folder `chat-locks` beside the file is how the windows know. It holds an empty file for each chat, and the app clears out the ones no chat needs when it starts.
-- A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`.
+- Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The engine's store keeps track of that. An older version of the app kept a folder `chat-locks` beside the file for it, which nothing uses any more.
+- A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`, their records in `turns-stand-in`, their copies of files in `kept-stand-in` and what was typed in them in `typed-stand-in`.
 - `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone. What such a run remembers about projects is kept there too.
 
 The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.
 
-- **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved. While an answer is arriving the button waits, so no answer is cut off.
+- **Find a saved chat** is the field over the list. `F3` goes there. Each word you type has to be in the chat's title, or in the start of its first or its last question, in any order. An earlier version of a chat is found by itself. When the title does not show why a chat was found, its row has the part of the question. The up and down arrows go through what was found, `Enter` opens it, and `Esc` clears the field and then goes back to the message box. What was said in between is not searched.
+- **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved.
 - **New chat** starts one with nothing in it. It is saved with its first turn.
+- **Leaving a chat in which something still runs asks first.** Open, New chat and Choose a folder show a card that names what leaving stops: the answer that is arriving, each tool that runs, your own `!` command, and questions nobody answered. "Stay here" changes nothing, and everything goes on while the card is there. What had arrived of the answer is saved. Messages that were waiting come along in the message box of the other chat.
 - **Rename** gives a chat a title. One that is longer than the store takes, 512 bytes, is refused and the sidebar says so. Saving an empty title takes the title away, and the chat is named by how it begins again.
-- **Delete** asks first, and a deleted chat cannot be brought back. A chat that is open in any window of the app is not deleted.
-- A chat that another window of the app has open is not opened in a second one: the sidebar says so and nothing changes.
+- **Delete** asks first, and a deleted chat cannot be brought back. A chat that is open in any window of the app is not deleted. Its records and copies of files go with it. When something of them cannot be removed, the sidebar names each path with the reason, until you say OK, and **Copy the list** takes them along.
+- A chat that another window of the app has open says so in its row: "open in another window". It is not opened in a second one: the sidebar says so and nothing changes. The list is read again when you come back to the window.
 - **A saved chat is not sent anywhere new without a question.** The model that answers gets the whole chat with your next message. With each turn the app saves where it was answered. When you open a saved chat and the model that answers is not on this machine, the app asks first, in the same words as the model list, unless the chat's latest question was answered from that same place. A chat with no record of that, such as one saved by an earlier version, is always asked about. "Leave it closed" changes nothing. With a model on this machine there is no question.
-- Opening a chat does not move the window to the chat's folder. The tools work in the folder the window shows, whichever chat is open. When the chat was started in another folder, its card says so: "Started in ledger. Tools work in acton-ai."
+- **A chat of another folder opens in its own folder.** The tools then work where the chat was started, with that folder's `AGENTS.md`, memory and questions, and a line above the message box says so: "This window now works in ledger, where this chat was started." The button beside it, "New chat in acton-ai", goes back to the folder the window came from. When the model had no tools before, the line also says that they are on now. What you had typed comes along. A picture you dropped is still that picture, and a line under the box says which folder the other names behind an `@` now mean. `--workspace` names the folder the window starts in, and opening a chat of another folder leaves it in the same way.
+- When the folder a chat was started in can't be used, the app asks first. It says what is the matter with it: it is gone, it can't be read, or the path now leads somewhere else, and where. "Open it in acton-ai" goes on with the chat in the folder the window shows, and the chat's card then says so: "Started in ledger. Tools work in acton-ai." "Leave it closed" changes nothing.
 - A saved chat comes back as the window showed it: each turn's tool calls with who allowed them and what they returned, how the turn ended, and its receipt. What a tool was given or returned is saved whole up to 16 KB. Past that its first 4 KB are saved, and the call says so when the chat is opened again. A chat saved by an earlier version comes back as its questions and answers. The model gets the earlier turns' tool calls and results back as well, so it can go on from what it read or ran.
 
 To try the screens without an account, run the engine's stand-in for OpenAI, which lives on your machine and approves every sign-in as an account it makes up:
@@ -254,14 +347,15 @@ Each call is one line in the answer: the tool, what it was given, and how it wen
 
 ![A turn in which the model listed a folder, read a file and now wants to edit it. The edit waits in a card that shows the file, the lines it adds, the folder it runs in, what the sandbox keeps in, and three buttons: Allow once, Always allow this tool, and Deny.](docs/screenshots/approval.png)
 
-Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny". Where every command is asked about, a command's question has only the first and the last.
+Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes), "Deny" or "Deny and say why". Where every command is asked about, a command's question has no "Always allow this tool".
 
 - A file edit is shown as the lines that go and the lines that come. A file write is shown as every line it writes, under a notice that it replaces the whole file.
 - A long command or change shows its start and its end and says how much is between them. "Show all" shows the rest. A call of more than 200,000 bytes cannot be shown in full, so it is refused without a question, and its line says so. The result of a call is shortened in the same way, with its own "Show all".
 - Characters that do not show, or that change the direction text reads in, are replaced by a visible mark.
-- Nothing you type in the message box answers the question, and `Enter` there never allows a call. The three buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
-- `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
-- A model that is told no often asks for the very same call again at once. You are not asked twice: until your next message the same call is refused for you, and its line says "declined by you". A different call is asked about as usual.
+- "Deny and say why" opens a field on the question itself for why not, or what to do instead: "use spaces, not tabs". `Enter` there or "Deny and send" says no and sends your words, which the model reads at once and goes on from. `Esc` or "Back" goes back to the buttons. The call's line then says "declined by you:" and your words, and opening it shows all of them. A chat you open again says the same.
+- Nothing you type in the message box answers the question, and `Enter` there never allows a call. The buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
+- Outside that field `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
+- A model that is told no often asks for the very same call again at once. After a plain "Deny" you are not asked twice: until your next message the same call is refused for you, and its line says "already declined by you". After a no with words the model may do as you said and ask again, so you are asked again. A different call is asked about as usual.
 
 Your setup can change this in two ways, and the header says so when it does:
 
@@ -301,18 +395,28 @@ The app starts the servers with each chat and stops them with it, as the `acton-
 - **The folder and the sandbox do not hold a server.** They hold the built-in tools. A server is a program with your own rights, or a machine somewhere else, so name only servers you trust. The question about a call to one says so, and names the server where the question about a built-in tool names the folder.
 - You are asked before a call to a server, whatever the tool says it does. "Always allow this tool" is for that one tool until the app closes. `approval = "deny"` refuses the calls, and an `allow` list decides about them by name, such as `mcp__notes__add_note`.
 - Where the model has no tools, no server is started.
-- A server that does not start keeps the model from starting, and the window says which one it was and why.
+- A server that does not start is left out. The chat goes on without its tools, a line under the header names it, and **Settings** says why. The app gives a server 30 seconds and tries again with the next chat.
 
 #### Skills
 
-A skill is a file of instructions for one kind of work, such as how you write release notes. The model sees the names and what each is for, and reads one when your request calls for it. A `[skills]` section says where yours are, as it does for the `acton-ai` command:
+A skill is a file of instructions for one kind of work, such as how you write release notes. The model sees the names and what each is for, and reads one when your request calls for it.
+
+You can start one yourself. Type `/` in the message box, pick the name from the list, and write behind it what it is about, as in `/release-notes 1.2`. The skill's text goes to the model with your message, and a line under the message names the skill. **Show** there has the text the model was given.
+
+The app looks for skills where the `acton-ai` command does:
+
+- `~/.agents/skills` has your own. They are there in every folder.
+- `.agents/skills` in a project has that project's. A cloned project can bring such files with it, so the model is given nothing of one before you say yes. You are shown the file and asked when you first start it by its name, or when you press **Look at it** in **Settings**. Your answer is kept, counts for the command too, and is asked for again when the file changes.
+- A `[skills]` section of the setup file names other places:
 
 ```toml
 [skills]
 paths = ["/home/you/skills", "docs/skills"]
 ```
 
-Each path is one file or a folder of them. A path with nothing in front, like the second, is looked for in the folder the tools work in, so a chat about another folder reads that folder's skills. Write `~` out in full. A skill is a file ending in `.md` that starts with a name and a description:
+Each path is one file or a folder of them. A path with nothing in front, like the second, is looked for in the folder the tools work in, so a chat about another folder reads that folder's skills. Write `~` out in full. `folders = false` in the same section turns the first two off.
+
+A skill is a file ending in `.md` that starts with a name and a description:
 
 ```markdown
 ---
@@ -323,14 +427,31 @@ description: Write the release notes for a version of a program.
 Start with what changed for the reader.
 ```
 
-A folder with a `SKILL.md` is one skill, and the other files in it are not read as skills.
+A folder with a `SKILL.md` is one skill, and the other files in it are not read as skills. `$ARGUMENTS` in the text becomes what you write behind the name, and `$0`, `$1` and so on its single words. Where the text has none of them, what you wrote stands at its end.
 
-- **Settings** lists the skills that were read, what each is for and its file. A skill added or changed is read by the next chat you open.
+- **Settings** lists the skills that were read, what each is for and its file. It looks again when you open it.
+- A skill you add, change or remove in one of the two `.agents/skills` folders while a chat is open counts from the next `/` you type. The model is told with your next message, and a line before its answer names the skills that came, changed or went. A project's skill is only named once you have said yes to it. An answer that is arriving keeps the skills it began with. The skills of `[skills] paths` are read when the chat is opened.
 - Reading a skill changes nothing, so it runs without a question. What the model then does is asked about like anything else.
+- The model's file tools read `~/.agents/skills` and write nothing there, since every later chat reads it. To work on one of your skills with a model, choose that skill's own folder. A shell command can change them when the tools work in a folder around them, such as your home folder.
 - The model follows what a skill says, so name only places whose files you trust.
+- Some other apps run a command written in a skill while they read it. Here the model reads it as text, and the question about a project's skill says that there is one.
+- A `/` with a name that is no skill's is an ordinary message.
 - Where a `[tool_policy]` lists the tools that may run, the list needs `list_skills` and `activate_skill` too.
 - Where the model has no tools, it is given no skills.
-- A path that is not there keeps the model from starting, and the window says which one. A file that is not a skill is passed over.
+- A path that is not there is left out, and **Settings** names it. It also names a `SKILL.md` that can't be used, and says why. Any other file that is not a skill is passed over.
+
+#### Files and pictures in a message
+
+Type `@` in the message box to name a file or a folder of the project. A list opens above the box and follows what you type. `Up` and `Down` go through it, `Enter` or `Tab` picks, a click does too, and `Esc` closes it. After a folder the list goes on with what is in it. A name with a space in it is written in quotes, as in `@"my plan.png"`.
+
+- A file is only named. The model reads it with its tools if it needs to.
+- A picture goes along with the message: a JPEG, PNG, GIF or WebP file of up to 20 MiB. A line under the question says how many are part of it, and which are not and why.
+- The picture is sent to whoever runs the model, like the text of your message, and it is kept with the saved chat.
+- The list holds what the model's file tools can reach, which is the folder the header names.
+- A picture from anywhere else goes along if you drop its file on the chat, or paste the file or its path into the message box. The path becomes a name behind an `@`, and a line under the box says that the picture goes along. `Ctrl+Z` puts the path back, which sends only the text. Any other file you drop stays a path in your message.
+- A picture you copied out of another app, such as a screenshot, is no file. Paste it into the message box: it stands above the box with a **Remove** button, and goes before the words of your next message. It needs no words, and one you paste twice stands there once. PNG, JPEG, GIF and WebP pictures go as they are, and BMP and TIFF ones are turned into PNG. The app writes no file for it.
+- In a command of your own, behind a `!`, a dropped file is its path, in quotes where the shell needs them.
+- Not every model takes pictures. One that takes none answers without them, and a line under the answer says which ones it was not shown. They stay part of the chat, so a model that takes pictures is shown them once you pick it.
 
 #### Your own commands
 
@@ -359,12 +480,12 @@ It takes the place of the app's few words about being a helpful assistant, as it
 
 A project can carry an `AGENTS.md` that tells a model how to work in it: which commands run the tests, how the code is written. The app looks for one in the project's root and in each folder from there down to the folder the tools work in. The model is given such a file only after you have read it and said yes.
 
-- When there is a file you have not answered about, a box above the message box shows where it is, where it leads if it is a link, and what it says. **Use in this folder** gives it to the model with every message from then on. **Leave out** keeps it from the model. Until you answer, it is left out and you can chat as usual.
-- Only the two buttons answer. `Enter` in the message box never does.
+- When there is a file you have not answered about, a box above the message box shows where it is, where it leads if it is a link, and what it says. **Use in this folder** gives it to the model with every message from then on. **Leave out** keeps it from the model. Until you answer, it is left out and you can chat as usual. **Not now** takes the box away and keeps the file out of this chat, until it changes or you ask for it in the settings. The next chat asks again.
+- Only the buttons answer. `Enter` in the message box never does.
 - Your answer holds for that file with that text. When the text changes, or a link leads somewhere else, the file is left out again and the box comes back, saying that it has changed. The app reads the files again before each message and when you come back to the window.
-- **Settings** lists the files and where each stands. **Leave out** there takes back a yes, and **Look at it again** brings the box back for a file you left out.
+- **Settings** lists the files and where each stands. **Leave out** there takes back a yes, and **Look at it again** brings the box back for a file you left out or put off.
 - Your own `AGENTS.md`, in `~/.agents`, is used in every folder without a question.
-- A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. The settings say which one and why.
+- A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. A line above the message box says which one and why until you have read it, and the settings go on saying it.
 - `agents_md = false` under `[cli]` in the setup file turns all of this off, as it does for the `acton-ai` command.
 - Your answers are in `acton-ai/agreed/files.jsonl` in your configuration folder, and the `acton-ai` command uses the same ones from version 0.44 on: answer in one, and the other does not ask. Earlier builds of the app kept them in a file of their own, so you are asked once more about files you answered about there. The model's file tools refuse that folder. A shell command can reach it when the tools work in a folder around it, such as your home folder, or when the sandbox is off.
 
@@ -394,13 +515,15 @@ Linux needs the usual GPUI build packages (Wayland, X11, xkbcommon, fontconfig, 
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the actor tree, follows one streamed turn from the key press to the receipt, and lists where each feature of acton-reactive is used.
 
-In short: one session actor owns each conversation, and what it decides is a pure state machine. The window draws what the session publishes and sends back what the person does. One bridge joins the two.
+In short: the engine's own session owns each conversation. One actor of the app stands between it and the window: it carries what the person does, in order, and publishes what the window draws. One bridge joins the two.
 
 ## Check it
 
 ```bash
 cargo nextest run
 ```
+
+The tests need [nextest](https://nexte.st), which gives them an empty home in the target folder. With `cargo test` they would use yours.
 
 ```bash
 cargo clippy --all-targets -- -D warnings

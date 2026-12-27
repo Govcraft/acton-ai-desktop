@@ -5,10 +5,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::session::row;
 use acton_ai::shell::Ending;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Intent, Retry, Role, Row, noted};
+use acton_ai_desktop::chat::drawing::finished;
+use acton_ai_desktop::chat::{ChatView, Intent, Retry, Role, Row};
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, LibraryFeed, LibraryView, OpenChat, Place};
 use acton_ai_desktop::own_command::{LINES_MAX, Ran};
@@ -21,6 +23,9 @@ type Outcome = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The key the setup file has for the model's server. Made up.
+const KEY: &str = "sk-made-up-0123456789";
 
 /// Waits until the chat looks the way `seen` says.
 async fn shown(bridge: &mut Bridge, seen: impl Fn(&ChatView) -> bool) -> Fallible<ChatView> {
@@ -94,7 +99,7 @@ async fn open(
     let named = |problem: Problem| format!("{problem:?}");
     let file = home.join("config.toml");
     let text = format!(
-        "default_provider = \"local\"\n\n{}\n[sandbox]\nenabled = false\n",
+        "default_provider = \"local\"\n\n{}api_key = \"{KEY}\"\n\n[sandbox]\nenabled = false\n",
         model.provider_toml("local", "model-a"),
     );
     std::fs::write(&file, text)?;
@@ -119,6 +124,48 @@ async fn open(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_key_of_the_setup_stays_out_of_what_a_command_leaves_and_of_the_saved_chat() -> Outcome {
+    let model = MockServer::start(vec![Round::text(&format!("Yours is {KEY}."))]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None);
+    let Opened {
+        engine, mut bridge, ..
+    } = open(&model, home.path(), folder.path(), Some(chat)).await?;
+
+    send(&bridge, &format!("!echo key={KEY}"));
+    shown(&mut bridge, at_rest(1)).await?;
+    send(&bridge, "Which key is that?");
+    shown(&mut bridge, at_rest(3)).await?;
+
+    // The model reads what the command printed, and not the key in it.
+    let requests = model.requests();
+    let request = requests.first().ok_or("no request was sent")?;
+    let said = from_the_person(request).join("\n");
+    assert!(said.contains("key=[redacted]"), "{said}");
+    assert!(!said.contains(KEY), "{said}");
+
+    // Nor does the saved chat have it, in its words or in its notes.
+    let listing = listed(&mut chats, |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 3)
+    })
+    .await?;
+    let conversation = listing.chats[0].conversation.clone();
+    let messages = library.shelf.said(&conversation).await?;
+    let notes = library.shelf.noted(&conversation).await?;
+    let kept = format!("{messages:?} {notes:?}");
+    assert!(kept.contains("Yours is [redacted]."), "{kept}");
+    assert!(!kept.contains(KEY), "{kept}");
+
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it() -> Outcome {
     let model = MockServer::start(vec![Round::text("It holds one file.")]).await;
     let home = tempfile::tempdir()?;
@@ -127,7 +174,7 @@ async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it(
     let workers = tokio::runtime::Handle::current();
     let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
     let mut chats = library.feed.clone();
-    let chat = library.shelf.new_chat(None).await;
+    let chat = library.shelf.new_chat(None);
     let Opened {
         engine, mut bridge, ..
     } = open(&model, home.path(), folder.path(), Some(chat.clone())).await?;
@@ -176,7 +223,7 @@ async fn the_model_reads_a_command_with_the_next_question_and_the_chat_keeps_it(
     let conversation = listing.chats[0].conversation.clone();
     let said = library.shelf.said(&conversation).await?;
     let notes = library.shelf.noted(&conversation).await?;
-    let again = noted::drawn(&said, &notes);
+    let again = finished(&row::rows(&said, &notes));
     let drawn = |rows: &[Row]| -> Vec<(Role, String)> {
         rows.iter()
             .map(|row| (row.role, row.text.to_string()))

@@ -16,9 +16,10 @@ use gpui_kit::{AnyElement, Context, Div, SharedString, div, px};
 
 use super::account::plan_notice;
 use super::format;
+use super::more::More;
 use super::window::ChatWindow;
-use crate::account::{EFFORTS, Effort};
-use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing};
+use crate::account::Effort;
+use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing, levels};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// How tall the list gets before it scrolls.
@@ -42,8 +43,14 @@ pub(super) struct Shown<'a> {
     pub(super) home: Option<&'a Path>,
     /// The file the setup's cap keeps its count in, if it names one.
     pub(super) ledger: Option<&'a Path>,
+    /// Whether a pick from the plan's list ends the cap on the sign-in.
+    pub(super) ends_the_cap: bool,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
+    /// The models the setup's providers have besides these.
+    pub(super) more: &'a More,
+    /// The engine's name for the provider that answers.
+    pub(super) answers: &'a str,
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -162,10 +169,11 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
         .filter(|line| line.offer.origin == Origin::Plan);
     // The file is named once, however many models its cap keeps out.
     let capped = menu.lines.iter().find_map(|line| match &line.standing {
-        Standing::Blocked(Blocked::Capped(capped)) => Some(format::capped_note(capped, shown.home)),
-        Standing::Blocked(Blocked::CapSetHere(cap)) => Some(format::cap_set_here(*cap).to_owned()),
+        Standing::Blocked(Blocked::Capped(file)) => Some(format::capped_note(file, shown.home)),
+        Standing::Blocked(Blocked::CapSetHere) => Some(format::CAP_SET_HERE.to_owned()),
         _ => None,
     });
+    let alone = menu.capped_alone().map(format::capped_alone);
     // OpenAI asks an app to say this before the first request on a plan.
     let told = (shown.untold && menu.plan == PlanNote::Listed).then(plan_notice);
     Some(
@@ -175,7 +183,12 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
             .children(told.map(|told| note(told, palette)))
             .children(listed.map(|each| line(each, shown.queued, palette, cx)))
             .children(format::plan_note(&menu.plan).map(|said| note(said, palette)))
-            .children(capped.map(|capped| {
+            .children(
+                shown
+                    .ends_the_cap
+                    .then(|| note(format::CAP_FOR_NOW, palette).text_color(palette.warn)),
+            )
+            .children(capped.or(alone).map(|capped| {
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
@@ -201,19 +214,28 @@ fn level(effort: Effort, chosen: Effort, own: Effort, cx: &Context<ChatWindow>) 
 }
 
 fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
-    let levels = std::iter::once(None).chain(EFFORTS.into_iter().map(Some));
     let answering = shown.menu.answering().map(|line| &line.offer);
+    let refused = answering.is_some_and(|offer| offer.lacks(shown.effort));
+    let said = format::effort_note(answering, shown.effort);
     let own = answering.and_then(|offer| offer.own_effort);
     v_flex()
         .gap(space::S3)
         .child(label("REASONING EFFORT", palette))
         .child(
-            h_flex()
-                .flex_wrap()
-                .gap(space::S3)
-                .children(levels.map(|effort| level(effort, shown.effort, own, cx))),
+            h_flex().flex_wrap().gap(space::S3).children(
+                levels(answering, shown.effort)
+                    .into_iter()
+                    .map(|effort| level(effort, shown.effort, own, cx)),
+            ),
         )
-        .child(note(format::effort_note(answering), palette))
+        .child(if refused {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(said)
+        } else {
+            note(said, palette)
+        })
         .children(shown.failed.map(|why| {
             div()
                 .typeset(Type::SMALL)
@@ -258,7 +280,9 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                                 .label("Done")
                                 .ghost()
                                 .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_models(window, cx)
+                                })),
                         ),
                 )
                 .children(own.map(|each| line(each, shown.queued, palette, cx)))
@@ -273,6 +297,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                         .map(|spend| note(format::spend_line(spend), palette)),
                 ),
         )
+        .children(shown.more.section(shown.answers, palette, cx))
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx))
         .into_any_element()

@@ -7,24 +7,34 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::approval::make_safe;
+use acton_ai::config::conversation::NotChosen;
+use acton_ai::prelude::ListedModel;
+use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
 use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
+use acton_ai::skills::LoadedSkill;
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
 
 use crate::account::Effort;
+use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
-use crate::chat::{Receipt, ToolCall};
+use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, ToolCall, WentWithout};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
-use crate::models::{
-    Blocked, Capped, Line, Missed, Offer, Origin, Place, PlanCap, PlanNote, Running,
-};
+use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
+use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
-use crate::skills::Skill;
-use crate::trust::{Changes, Tools, shown};
+use crate::skills::{self, SkillsView};
+use crate::trust::{self, Changes, Tools, shown};
+
+/// How many characters of the engine's reason stand in a line of the chat.
+const REASON_MAX: usize = 300;
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
+
+/// The longest value of a setup that is shown, in characters.
+const SETUP_VALUE_MAX: usize = 80;
 
 /// How many characters of a turn's id the receipt shows.
 const ID_TAIL: usize = 6;
@@ -67,19 +77,23 @@ pub fn count(number: u64) -> String {
 /// `412,300 of 2,000,000 tokens used`. A cap that is reached says so,
 /// because the engine refuses the provider's next request. A count that
 /// is partly the engine's estimate, because the provider did not report
-/// what a request used, is said to be about that much.
+/// what a request used, is said to be about that much. One that is of
+/// everything that uses the ChatGPT sign-in says so, because the provider
+/// alone used less.
 #[must_use]
 pub fn token_cap(cap: TokenCap) -> String {
     let stands = tokens_against(cap);
-    if cap.reached() {
-        format!("{stands}, cap reached")
+    let whose = if cap.whole_sign_in {
+        " on your ChatGPT sign-in"
     } else {
-        stands
-    }
+        ""
+    };
+    let reached = if cap.reached() { ", cap reached" } else { "" };
+    format!("{stands}{whose}{reached}")
 }
 
-/// The tokens against the cap on them, without a word on whether it is
-/// reached, for a line that goes on to say what a reached cap means.
+/// The tokens against the cap on them, without a word on whose they are or
+/// whether it is reached, for a line that says what a reached cap means.
 #[must_use]
 pub fn tokens_against(cap: TokenCap) -> String {
     let about = if cap.estimated { "about " } else { "" };
@@ -139,14 +153,41 @@ pub fn spend_cap(spend: Dollars) -> Option<String> {
 /// The dollars against the spend cap, without a word on whether it is
 /// reached. `None` where the setup has no spend cap.
 fn against_the_cap(spend: Dollars) -> Option<String> {
+    against(spend, "spend cap")
+}
+
+/// The dollars against a cap that is called this.
+fn against(spend: Dollars, called: &str) -> Option<String> {
     let about = if spend.estimated { "about " } else { "" };
     spend.cap.map(|cap| {
         format!(
-            "{about}{} of the {} spend cap used",
+            "{about}{} of the {} {called} used",
             dollars(spend.spent),
             dollars(cap)
         )
     })
+}
+
+/// Where one provider stands against the cap on what it may spend, for
+/// its line in the list of models: `$0.42 of the $2.00 cap on it used`.
+fn provider_cap(spend: Dollars) -> Option<String> {
+    let stands = against(spend, "cap on it")?;
+    Some(if spend.reached() {
+        format!("{stands}, cap reached")
+    } else {
+        stands
+    })
+}
+
+/// The same as a sentence, for the cap's line on the settings page.
+#[must_use]
+pub fn provider_spend_line(spend: Dollars) -> String {
+    let stands = against(spend, "cap").unwrap_or_else(|| format!("{} spent", dollars(spend.spent)));
+    if spend.reached() {
+        format!("{stands}. The cap is reached, so this provider's next message is refused.")
+    } else {
+        format!("{stands}.")
+    }
 }
 
 /// What was spent so far, as a sentence for the settings page and the
@@ -197,7 +238,7 @@ pub fn no_price_line(unpriced: &[String]) -> Option<String> {
         ),
     };
     Some(format!(
-        "The setup gives no price for {names}, so what {their} answers cost is not known.          No dollars are shown for them, and they are not counted as costing nothing."
+        "The setup gives no price for {names}, so what {their} answers cost is not known. No dollars are shown for them, and they are not counted as costing nothing."
     ))
 }
 
@@ -357,7 +398,7 @@ pub fn place(tools: &Tools, home: Option<&Path>) -> String {
         } => format!(
             "Runs in {} · {}",
             folder(place, home),
-            confinement.meaning()
+            trust::holds(*confinement)
         ),
     }
 }
@@ -411,6 +452,11 @@ pub fn servers_note(tools: &Tools) -> &'static str {
         Tools::Off(_) => {
             "The model has no tools in this chat, so no MCP server of the setup file is started."
         }
+        Tools::On {
+            servers, missing, ..
+        } if servers.is_empty() && !missing.servers.is_empty() => {
+            "None is running. The app tries again with the next chat."
+        }
         Tools::On { servers, .. } if servers.is_empty() => {
             "The setup file names none. A [mcp_servers.NAME] section adds one, and the app \
              starts it with the next chat."
@@ -444,43 +490,107 @@ const SKILL_MAX: usize = 300;
 
 /// What a skill is for, in the words of its file, on one line.
 #[must_use]
-pub fn skill_purpose(skill: &Skill) -> String {
-    shown::one_line(&skill.description, SKILL_MAX)
+pub fn skill_purpose(skill: &LoadedSkill) -> String {
+    shown::one_line(skill.description(), SKILL_MAX)
 }
 
 /// What stands under the skills on the settings page.
 #[must_use]
-pub fn skills_note(tools: &Tools) -> &'static str {
+pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
+    let read = skills.read.as_deref();
+    let none = read.is_none_or(|read| read.all(skills::is_command).is_empty());
     match tools {
-        Tools::Off(_) => {
-            "The model has no tools in this chat, so it is given no skill of the setup file."
+        Tools::Off(_) => "The model has no tools in this chat, so there are no skills either.",
+        Tools::On { missing, .. } if none && !missing.skills.is_empty() => {
+            "No skill was read. The app looks again with the next chat."
         }
-        Tools::On { skills: None, .. } => {
+        Tools::On { .. } if none && skills.by_custom => {
+            "There is none. The app looks in ~/.agents/skills for your own, in .agents/skills of \
+             this chat's project, and where the setup file says. A skill is a folder with a \
+             SKILL.md that starts with a name and a description."
+        }
+        Tools::On { .. } if read.is_none() => {
             "The setup file names no place for skills. A [skills] section with paths = [...] \
              adds one, and the app reads it with the next chat."
         }
-        Tools::On {
-            skills: Some(skills),
-            ..
-        } if skills.is_empty() => {
+        Tools::On { .. } if none => {
             "No skill was found where the setup file says to look. A skill is a file ending in \
              .md that starts with a name and a description."
         }
         Tools::On { changes, .. } => match changes {
             Changes::Ask => {
-                "They were read when this chat was opened. The model reads one without a \
+                "Type / in the message box to start one yourself. The model reads one without a \
                  question. What it then does is asked about like anything else."
             }
             Changes::Refuse => {
-                "They were read when this chat was opened. The model can read one, and calls \
-                 that change something are still refused."
+                "Type / in the message box to start one yourself. The model can read one too, and \
+                 calls that change something are still refused."
             }
             Changes::AsListed => {
-                "They were read when this chat was opened. The model can read one only if the \
-                 setup file's list of tools has list_skills and activate_skill."
+                "Type / in the message box to start one yourself. The model can read one only if \
+                 the setup file's list of tools has list_skills and activate_skill."
             }
         },
     }
+}
+
+/// When a skill that is added or changed counts, on the settings page.
+/// `None` where the chat has no place for any.
+#[must_use]
+pub fn when_skills_are_read(tools: &Tools, skills: &SkillsView) -> Option<&'static str> {
+    if matches!(tools, Tools::Off(_)) || skills.read.is_none() {
+        return None;
+    }
+    Some(if skills.by_custom {
+        "What you add, change or remove in one of the two .agents/skills folders counts from the \
+         next / you type, in this chat too, and the model is told with your next message. The \
+         skills the setup file names were read when this chat was opened."
+    } else {
+        "They were read when this chat was opened."
+    })
+}
+
+/// The most of a reason that is shown.
+const WHY_MAX: usize = 300;
+
+/// Why something the setup names is not there, for the settings page.
+#[must_use]
+pub fn why_missing(why: &str) -> String {
+    format!("Not in this chat. {}", shown::one_line(why, WHY_MAX))
+}
+
+/// What the window says under the header of a chat that goes without
+/// something the setup names. The settings page has the reasons.
+#[must_use]
+pub fn missing_line(tools: &Tools) -> Option<String> {
+    let missing = tools.missing()?;
+    let servers: Vec<String> = missing
+        .servers
+        .iter()
+        .map(|server| shown::name(&server.name))
+        .collect();
+    let servers = match servers.as_slice() {
+        [] => None,
+        [one] => Some(format!(
+            "The MCP server {one} did not start, so the model has none of its tools."
+        )),
+        many => Some(format!(
+            "These MCP servers did not start, so the model has none of their tools: {}.",
+            many.join(", ")
+        )),
+    };
+    let skills = match missing.skills.len() {
+        0 => None,
+        1 => Some("A place the setup names for skills could not be read.".to_owned()),
+        many => Some(format!(
+            "{many} places the setup names for skills could not be read."
+        )),
+    };
+    let said: Vec<String> = servers.into_iter().chain(skills).collect();
+    Some(format!(
+        "{} Settings says why. The app tries again with the next chat.",
+        said.join(" ")
+    ))
 }
 
 /// What the window says about a sign-in inside the tools' folder, a line
@@ -506,26 +616,86 @@ const EACH_TIME: &str = "ChatGPT sign-ins are kept inside this folder and the sa
                          keep commands out of them here, so every shell command will be asked \
                          about.";
 
+/// What the window says of a question that went to the model without
+/// something the chat has.
+#[must_use]
+pub fn went_without(without: &WentWithout) -> String {
+    let (missing, why) = match without {
+        WentWithout::Instructions(why) => (
+            "Your question went out without the project's rules: AGENTS.md could not be read",
+            why,
+        ),
+        WentWithout::KeptFiles(why) => (
+            "Files changed in this turn cannot be put back: no copies of them are kept",
+            why,
+        ),
+        WentWithout::Skills(why) => (
+            "Your question went out without a look at the skill folders: the model has the skills \
+             it knew of",
+            why,
+        ),
+    };
+    match shown::one_line(why, REASON_MAX) {
+        why if why.is_empty() => format!("{missing}."),
+        why => format!("{missing} ({why})."),
+    }
+}
+
+/// What a turn that was stopped still waits for: the first call that has
+/// not ended, by the name of its tool.
+#[must_use]
+pub fn stopping(live: &LiveView) -> String {
+    still_running(live).map_or_else(
+        || "Waiting for the engine to confirm.".to_owned(),
+        |name| format!("Waiting for {name} to end. What you send next goes after it."),
+    )
+}
+
+/// The tool of the first call that runs, by its name.
+#[must_use]
+pub fn still_running(live: &LiveView) -> Option<String> {
+    let running = |tool: &&ToolCall| {
+        tool.progress == Progress::Running && !matches!(tool.consent, Consent::Asking { .. })
+    };
+    let tool = live.tools.iter().find(running)?;
+    Some(shown::name(&tool.name))
+}
+
+/// Who asks to run a call, where it is not the model of the chat. `alone`
+/// says that no answer in the chat waits for it.
+#[must_use]
+pub fn asked_by(agent: &str, alone: bool) -> String {
+    let agent = shown::name(agent);
+    if alone {
+        format!("The agent {agent} asks. No answer in the chat waits for this.")
+    } else {
+        format!("The agent {agent} asks. It works on a part of this answer.")
+    }
+}
+
 /// What stands under the answers to a question about a call.
 ///
-/// `readable` says whether all of the call can be shown, and `each_time`
-/// whether the person is asked about every call of the tool.
+/// `readable` says whether all of the call can be shown, `each_time`
+/// whether the person is asked about every call of the tool, and `alone`
+/// that no turn waits for the answer.
 #[must_use]
-pub const fn answers_note(readable: bool, each_time: bool) -> &'static str {
-    match (readable, each_time) {
-        (false, _) => {
-            "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
-             the model for something shorter."
-        }
-        (true, false) => {
-            "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until the \
-             app closes."
-        }
-        (true, true) => {
-            "Nothing runs until you answer. Esc stops the turn. Every command is asked about \
-             here, because ChatGPT sign-ins are kept inside this folder."
-        }
+pub fn answers_note(readable: bool, each_time: bool, alone: bool) -> String {
+    if !readable {
+        return "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
+                the model for something shorter."
+            .to_owned();
     }
+    let waits = if alone {
+        "It does not run until you answer. The chat goes on meanwhile."
+    } else {
+        "Nothing runs until you answer. Esc stops the turn."
+    };
+    let lasts = if each_time {
+        "Every command is asked about here, because ChatGPT sign-ins are kept inside this folder."
+    } else {
+        "\"Always\" lasts until the app closes."
+    };
+    format!("{waits} {lasts}")
 }
 
 /// The end of a long id, enough to tell two apart: `…9edd1r`.
@@ -546,6 +716,15 @@ pub fn turn_count(turns: usize) -> String {
         "1 turn".to_owned()
     } else {
         format!("{turns} turns")
+    }
+}
+
+/// So many pictures, in words.
+#[must_use]
+pub fn pictures(number: usize) -> String {
+    match number {
+        1 => "1 picture".to_owned(),
+        more => format!("{more} pictures"),
     }
 }
 
@@ -644,6 +823,109 @@ pub fn since(then: u64, now_seconds: u64) -> String {
     }
 }
 
+/// What there is to say about the records of the turns.
+#[must_use]
+pub fn records_news(news: &News) -> String {
+    match news {
+        News::NotKept(why) => format!("The record of a turn was not kept: {why}"),
+        News::Removed {
+            records,
+            bytes,
+            limit_mb,
+        } => {
+            let which = match records {
+                1 => "1 older record of a turn was".to_owned(),
+                records => format!("{records} older records of turns were"),
+            };
+            format!(
+                "{which} removed, {}, to keep them all under {limit_mb} MB. The setting is \
+                 cli.record_chat_max_mb.",
+                megabytes(*bytes)
+            )
+        }
+    }
+}
+
+/// What there is to say of how a turn was asked, a sentence or two a line.
+///
+/// The codes are the ones the `acton-ai` command shows for the same setups.
+#[must_use]
+pub fn made_with(made_with: &MadeWith) -> Vec<String> {
+    let changed = made_with.change.as_ref().map(setup_change);
+    let took_over = made_with.took_over.iter().map(took_over);
+    changed.into_iter().chain(took_over).collect()
+}
+
+fn setup_change(change: &SetupChange) -> String {
+    let parts: Vec<String> = change.parts.iter().map(changed_part).collect();
+    format!(
+        "The setup changed since the last turn: {}. It was …{} and is …{} now.",
+        parts.join(", "),
+        change.from.id().short(),
+        change.to.id().short(),
+    )
+}
+
+/// One part of a setup, with what it was and what it is where a person can
+/// read that.
+fn changed_part(changed: &ChangedPart) -> String {
+    let part = match changed.part {
+        SetupPart::Version => "the version of the engine".to_owned(),
+        SetupPart::Provider => "the provider".to_owned(),
+        SetupPart::Model => "the model".to_owned(),
+        SetupPart::SystemPrompt => "the instructions".to_owned(),
+        SetupPart::Tools => "the tools".to_owned(),
+        SetupPart::Sampling => "the sampling settings".to_owned(),
+        SetupPart::Limits => "the limits".to_owned(),
+        SetupPart::Safety => "the safety settings".to_owned(),
+        // One this version of the app has no words for.
+        other => other.to_string(),
+    };
+    match (&changed.from, &changed.to) {
+        (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() => {
+            let line = |value: &str| shown::one_line(value, SETUP_VALUE_MAX);
+            format!("{part} (from {} to {})", line(from), line(to))
+        }
+        _ => part,
+    }
+}
+
+fn took_over(setup: &Setup) -> String {
+    format!(
+        "{} answered part of this turn. Its setup is …{}.",
+        shown::one_line(setup.provider(), SETUP_VALUE_MAX),
+        setup.id().short(),
+    )
+}
+
+/// A size in MB, to a tenth where it is less than one.
+fn megabytes(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        return format!("{} MB", bytes.saturating_add(MB / 2) / MB);
+    }
+    // Never "0.0 MB" for something that was there.
+    let tenths = (bytes.saturating_mul(10)).div_ceil(MB).min(9);
+    format!("0.{tenths} MB")
+}
+
+/// What the sidebar says over the list of what is left of deleted chats.
+/// It has the number, because a long list has to be scrolled.
+#[must_use]
+pub fn remains(left: usize) -> String {
+    if left == 1 {
+        return "1 thing that was kept of a deleted chat could not be removed. It holds what was \
+                said or what was in your files. Nothing in the app leads to it any more, so \
+                delete it yourself."
+            .to_owned();
+    }
+    format!(
+        "{left} things that were kept of deleted chats could not be removed. They hold what was \
+         said or what was in your files. Nothing in the app leads to them any more, so delete \
+         them yourself."
+    )
+}
+
 /// What the saved chats could not do, as the sidebar says it.
 #[must_use]
 pub fn library_notice(notice: &Notice) -> String {
@@ -651,6 +933,11 @@ pub fn library_notice(notice: &Notice) -> String {
         Notice::Closed(why) => format!("Chats are not being saved: {why}"),
         Notice::NotSaved(why) => {
             format!("The last turn was not saved. It is on screen and not in the saved chat: {why}")
+        }
+        Notice::WentOnElsewhere => {
+            "This chat was gone on with in another window. What is on screen here goes on as a \
+             chat of its own, and the other one stays as that window has it."
+                .to_owned()
         }
         Notice::NotListed(why) => format!("The saved chats could not be listed: {why}"),
         Notice::NotDeleted(why) => format!("The chat was not deleted: {why}"),
@@ -696,6 +983,65 @@ pub fn chat_meta(chat: &Listed, now_seconds: u64) -> String {
         (_, None) => when,
         (true, Some(folder)) => folder.into_owned(),
         (false, Some(folder)) => format!("{when} · {folder}"),
+    }
+}
+
+/// The name of a chat in the list. An earlier version of another chat is
+/// named by the message that one went back to, unless it has a title.
+#[must_use]
+pub fn entry_name(chat: &Listed) -> String {
+    let titled = chat
+        .title
+        .as_deref()
+        .is_some_and(|title| !title.trim().is_empty());
+    match &chat.set_aside {
+        Some(aside) if chat.under.is_some() && !titled => {
+            format!("Before \"{}\"", chat_title(Some(aside.before.trim())))
+        }
+        _ => chat_name(chat),
+    }
+}
+
+/// The line under a chat's name in the list. For an earlier version it
+/// says when the chat went back. A chat that another window has open is in
+/// use, so that is what the line says.
+#[must_use]
+pub fn entry_meta(chat: &Listed, now_seconds: u64) -> String {
+    if chat.elsewhere {
+        return "open in another window".to_owned();
+    }
+    match &chat.set_aside {
+        Some(aside) if chat.under.is_some() => {
+            format!("until {}", ago(&aside.at, now_seconds))
+        }
+        _ => chat_meta(chat, now_seconds),
+    }
+}
+
+/// What the button over the earlier versions of a chat says.
+#[must_use]
+pub fn versions(count: usize, open: bool) -> String {
+    match (count, open) {
+        (1, false) => "1 earlier version".to_owned(),
+        (_, false) => format!("{count} earlier versions"),
+        (1, true) => "Hide the earlier version".to_owned(),
+        (_, true) => "Hide the earlier versions".to_owned(),
+    }
+}
+
+/// Which chats stay with some of the messages of a chat that is deleted.
+/// `None` when there are none.
+#[must_use]
+pub fn stays(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!(
+            "Some of the same messages are in another chat, which stays: {one}"
+        )),
+        more => Some(format!(
+            "Some of the same messages are in {} other chats, which stay.",
+            more.len()
+        )),
     }
 }
 
@@ -757,7 +1103,11 @@ pub fn answering(offer: &Offer, running: &Running, home: Option<&Path>) -> Strin
                 .map_or_else(String::new, |unread| {
                     format!(" · {} in this folder is not read", file_name(unread))
                 });
-            format!("{} · {}{file}{unread}", offer.model, offer.provider)
+            format!(
+                "{} · {}{file}{unread}",
+                offer.model,
+                offer.reached_through()
+            )
         }
     }
 }
@@ -775,17 +1125,23 @@ pub fn own_effort(own: Effort) -> String {
 }
 
 /// What the status row says after the model that answers the next message:
-/// the effort it is asked for, or that it is sent none. `own` is the effort
-/// the setup file sets for the model, which goes out when none is picked.
+/// the effort it is asked for, that it lacks that one, or that it is sent
+/// none. The effort the setup file sets for the model goes out when none is
+/// picked.
 ///
 /// It stands apart from the model's name, because a long name is cut short
 /// in a narrow window and the effort is not.
-pub fn effort_next(asked: Effort, own: Effort, takes_effort: bool) -> String {
-    match (takes_effort, asked, own) {
-        (false, ..) => "no effort setting".to_owned(),
-        (true, Some(asked), _) => format!("effort: {asked}"),
-        (true, None, Some(own)) => format!("effort: {own}, from the setup file"),
-        (true, None, None) => format!("effort: {}", effort(None)),
+pub fn effort_next(asked: Effort, answering: Option<&Offer>) -> String {
+    if answering.is_some_and(|offer| offer.takes_no_effort()) {
+        return "no effort setting".to_owned();
+    }
+    match (asked, answering.and_then(|offer| offer.own_effort)) {
+        (Some(asked), _) if answering.is_some_and(|offer| offer.lacks(Some(asked))) => {
+            format!("effort: {asked}, which it lacks")
+        }
+        (Some(asked), _) => format!("effort: {asked}"),
+        (None, Some(own)) => format!("effort: {own}, from the setup file"),
+        (None, None) => format!("effort: {}", effort(None)),
     }
 }
 
@@ -804,35 +1160,30 @@ pub fn offer_note(offer: &Offer) -> String {
     match (offer.origin, &offer.place) {
         (Origin::Script, _) => "built into the app, no network".to_owned(),
         (Origin::Plan, place) => whereabouts(place),
-        (Origin::Setup, Place::Here) => format!("{} · on this machine", offer.provider),
-        (Origin::Setup, place) => format!("{} · {}", offer.provider, whereabouts(place)),
+        (Origin::Setup, Place::Here) => format!("{} · on this machine", offer.reached_through()),
+        (Origin::Setup, place) => format!("{} · {}", offer.reached_through(), whereabouts(place)),
     }
 }
 
-/// One line of the picker under a model's name, with where its tokens
-/// stand where the setup caps them.
+/// One line of the picker under a model's name, with where it stands
+/// against the caps that hold it.
 pub fn line_note(line: &Line) -> String {
-    let note = offer_note(&line.offer);
-    match line.cap {
-        Some(cap) => format!("{note} · {}", token_cap(cap)),
-        None => note,
-    }
+    [
+        Some(offer_note(&line.offer)),
+        line.cap.map(token_cap),
+        line.spent.and_then(provider_cap),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// Why a model of the picker cannot be picked right now.
-pub fn blocked(why: &Blocked) -> &'static str {
+pub const fn blocked(why: &Blocked) -> &'static str {
     match why {
         Blocked::SignIn => "needs the sign-in",
-        Blocked::Capped(Capped {
-            cap: PlanCap::Dollars,
-            ..
-        })
-        | Blocked::CapSetHere(PlanCap::Dollars) => "kept out by the spend cap",
-        Blocked::Capped(Capped {
-            cap: PlanCap::Tokens,
-            ..
-        })
-        | Blocked::CapSetHere(PlanCap::Tokens) => "not covered by the cap in tokens",
+        Blocked::Capped(_) | Blocked::CapSetHere => "kept out by the spend cap",
         Blocked::Busy => "takes over after this answer",
     }
 }
@@ -843,21 +1194,74 @@ pub fn missed(name: &str, why: &Missed) -> String {
     let why = match why {
         Missed::Gone => "it is not in the list any more",
         Missed::Blocked(Blocked::SignIn) => "it needs the sign-in",
-        Missed::Blocked(Blocked::Capped(Capped {
-            cap: PlanCap::Dollars,
-            ..
-        }))
-        | Missed::Blocked(Blocked::CapSetHere(PlanCap::Dollars)) => "the spend cap keeps it out",
-        Missed::Blocked(Blocked::Capped(Capped {
-            cap: PlanCap::Tokens,
-            ..
-        }))
-        | Missed::Blocked(Blocked::CapSetHere(PlanCap::Tokens)) => {
-            "the cap in tokens does not cover it"
-        }
+        Missed::Blocked(Blocked::Capped(_) | Blocked::CapSetHere) => "the spend cap keeps it out",
         Missed::Blocked(Blocked::Busy) => "an answer is still arriving",
     };
     format!("{name} did not take over: {why}.")
+}
+
+/// Whether it was a model the chat did not take. Of any other setting the
+/// engine says what it takes or why it stays.
+pub const fn refuses_a_model(why: &NotChosen) -> bool {
+    !matches!(why, NotChosen::Takes { .. } | NotChosen::Fixed { .. })
+}
+
+/// What the window says when the chat did not take a pick: of the model
+/// `name`, or of an effort.
+pub fn not_taken(name: Option<&str>, why: &NotChosen) -> String {
+    let why = not_chosen(why);
+    name.map_or_else(
+        || format!("What you picked was not taken: {why}."),
+        |name| format!("{name} did not take over: {why}."),
+    )
+}
+
+/// Why the engine did not take a pick, as the end of a sentence.
+pub fn not_chosen(why: &NotChosen) -> String {
+    match why {
+        NotChosen::NotListed => "the setup does not have it".to_owned(),
+        NotChosen::NoAnswer => "the setup did not say in time whether it can".to_owned(),
+        NotChosen::Closed => "the chat has ended".to_owned(),
+        why => shown::one_line(&why.to_string(), WHY_MAX),
+    }
+}
+
+/// What the window says when it puts a message back in the box that the chat
+/// did not take.
+pub fn not_sent(why: &NotSent) -> String {
+    let why = match why {
+        NotSent::Picture(why) => {
+            return format!(
+                "Your message was not sent and is back in the box. A picture in it cannot go to a \
+                 model: {why}"
+            );
+        }
+        NotSent::Unheard => {
+            return "The chat did not say that it has your message, so it is back in the box. See \
+                    that it is not in the chat before you send it again."
+                .to_owned();
+        }
+        NotSent::AsksFirst(name) => {
+            return format!(
+                "Your message was not sent and is back in the box. {} is a skill of this project \
+                 that you have not said yes to.",
+                shown::name(name)
+            );
+        }
+        NotSent::GoingBack => "the chat is going back to an earlier message",
+        NotSent::Closed => "the chat was closed",
+        NotSent::Refused => "the chat did not take it",
+    };
+    format!("Your message was not sent and is back in the box: {why}.")
+}
+
+/// Why the message in the box did not go after the person left out the
+/// skill it starts.
+pub fn skill_is_left_out(name: &str) -> String {
+    format!(
+        "Your message was not sent. It starts the skill {}, which is left out now.",
+        shown::name(name)
+    )
 }
 
 /// What the status row says while a model waits for the answer to finish.
@@ -889,53 +1293,60 @@ pub fn plan_note(note: &PlanNote) -> Option<String> {
 }
 
 /// What the picker says when the setup's cap keeps the models of the
-/// plan's list out: the file that says so, why, and the way out.
-pub fn capped_note(capped: &Capped, home: Option<&Path>) -> String {
-    let file = folder(&capped.file, home);
-    match capped.cap {
-        PlanCap::Dollars => format!(
-            "{file} sets a spend cap. A cap counts dollars and the plan has no prices, so the \
-             engine does not start with both. That file is where to say that requests without \
-             a price are all right, or to remove the cap. The app leaves it as it is."
-        ),
-        PlanCap::Tokens => format!(
-            "{file} caps a ChatGPT provider in tokens. A cap in tokens covers only the \
-             provider it names, and these models would use the same plan with no cap. To use \
-             one of them, name it as a provider in that file and give it a cap in tokens. The \
-             app leaves the file as it is."
-        ),
-    }
+/// plan's list out: the file that says so, why, and the ways out.
+pub fn capped_note(file: &Path, home: Option<&Path>) -> String {
+    format!(
+        "{} sets a spend cap. A cap counts dollars and the plan has no prices, so the engine does \
+         not start with both. That file is where to cap the ChatGPT sign-in in tokens as well, \
+         with `chatgpt_tokens` under `[budget]`, to say that requests without a price are all \
+         right, or to remove the cap. The app leaves it as it is.",
+        folder(file, home)
+    )
 }
 
-/// The same, of a first cap that was set while the engine runs.
-pub const fn cap_set_here(cap: PlanCap) -> &'static str {
-    match cap {
-        PlanCap::Dollars => {
-            "A spend cap was set under Settings. It counts dollars and the plan has no prices, so \
-             its models cannot be held to it."
-        }
-        PlanCap::Tokens => {
-            "A cap in tokens was set under Settings. It covers only the provider it names, and \
-             these models would use the same plan with no cap."
-        }
-    }
+/// The same, of a cap that was set while the engine runs.
+pub const CAP_SET_HERE: &str = "A spend cap was set under Settings. It counts dollars and the \
+    plan has no prices, so its models are held only where the ChatGPT sign-in has a cap in \
+    tokens as well.";
+
+/// What the picker says of a cap on the ChatGPT sign-in that was set for
+/// this run only, where a model of the list needs the engine to start again.
+pub const CAP_FOR_NOW: &str = "The cap on your ChatGPT sign-in is set for now. Picking one of \
+    these models starts the engine again, and the cap ends with that. Save it under Settings \
+    first to keep it.";
+
+/// What the picker says where the setup caps one ChatGPT provider in
+/// tokens and nothing holds the other models of the same plan.
+pub fn capped_alone(provider: &str) -> String {
+    format!(
+        "The cap in tokens on {provider} counts that provider alone. Nothing here caps the \
+         models above, which use the same plan. One cap on the ChatGPT sign-in, under Settings, \
+         holds them all."
+    )
 }
 
 /// What the picker says under the effort levels.
 ///
-/// The engine does not know which levels a model takes, and the app does
-/// not guess: the provider refuses a level it does not take, and the
-/// answer then fails with the provider's own reason.
-pub fn effort_note(answering: Option<&Offer>) -> String {
-    match answering {
-        Some(offer) if offer.efforts.is_empty() => format!(
-            "{} is not sent an effort: requests to its provider have no place for one. What \
-             you pick here is kept for a model that is.",
+/// The levels are the engine's word for the model. For some models it has
+/// none and offers them all, so no level is promised to work: a service can
+/// refuse one, and the answer then fails with its reason.
+pub fn effort_note(answering: Option<&Offer>, picked: Effort) -> String {
+    match (answering, picked) {
+        (Some(offer), None) if offer.takes_no_effort() => format!(
+            "{} takes no reasoning effort, so there is none to pick.",
             offer.name
         ),
-        _ => "Sent from your next message. Which levels a model takes is not known here: if \
-              it refuses one, the answer fails with the provider's reason, and you can pick \
-              another."
+        (Some(offer), Some(_)) if offer.takes_no_effort() => format!(
+            "{} takes no reasoning effort, so none is sent. Your pick is kept for a model that \
+             takes one.",
+            offer.name
+        ),
+        (Some(offer), Some(level)) if offer.lacks(picked) => format!(
+            "{} has no \"{level}\", so your next message would be refused. Pick another level.",
+            offer.name
+        ),
+        _ => "Sent from your next message. If the model refuses a level, the answer fails with \
+              the reason, and you can pick another."
             .to_owned(),
     }
 }
@@ -1024,6 +1435,121 @@ fn size(bytes: usize) -> String {
     }
 }
 
+/// The line about the models a provider has besides the ones in the list:
+/// how many there are, or why nobody can say.
+pub fn more_models(service: &Service, more: usize, now: u64) -> String {
+    let provider = &service.provider;
+    let count = match more {
+        0 => format!("{provider} lists no other models."),
+        1 => format!("{provider} has 1 more model."),
+        _ => format!("{provider} has {more} more models."),
+    };
+    let dated = |at| format!("{count} That is from {}.", since(at, now));
+    match (&service.why, service.at) {
+        _ if service.asking && service.at.is_none() => format!("Asking {provider} for its models…"),
+        (Some(why), None) => why.to_string(),
+        (Some(why), Some(at)) => format!("{why} {}", dated(at)),
+        (None, Some(_)) => count,
+        // Nobody has opened the list yet.
+        (None, None) => format!("{provider} was not asked for its models yet."),
+    }
+}
+
+/// What stands beside the name of a model a service listed: what the
+/// service calls it for people, and its size on disk.
+pub fn listed_note(model: &ListedModel) -> String {
+    let label = model.label.clone().filter(|label| *label != model.name);
+    label
+        .into_iter()
+        .chain(model.bytes.map(on_disk))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// What stands beside a typed name that is none of the models in the list
+/// under it. `service` is whose model it would be.
+pub const fn typed_note(service: &Service) -> &'static str {
+    if service.at.is_some() {
+        "not on its list"
+    } else {
+        "as you typed it"
+    }
+}
+
+/// What is said of a model that joined and that its service does not list,
+/// which may be a name that was typed wrong.
+pub fn not_on_its_list(wanted: &Wanted, keeping: Option<&Keeping>) -> String {
+    let Wanted { provider, model } = wanted;
+    let mut said = format!("{provider} does not list a model {model}, so it may refuse it.");
+    said.push_str(" If the name is wrong, pick another model");
+    // Only then does the app's own file have it, or is about to.
+    if matches!(keeping, Some(Keeping::Writing | Keeping::Written)) {
+        said.push_str(&format!(" and take {model} out of the app's setup file"));
+    }
+    said.push('.');
+    said
+}
+
+/// What is said under a list that shows only the first `drawn` of `found`
+/// models, or none at all.
+pub fn left_out(found: usize, drawn: usize) -> Option<String> {
+    match found.checked_sub(drawn) {
+        _ if found == 0 => Some("No model on the list has that in its name.".to_owned()),
+        None | Some(0) => None,
+        Some(left) => Some(format!("{left} more. Type part of a name to find one.")),
+    }
+}
+
+/// Whether a model that joined in this run is there at the next start.
+/// Nothing is said before the person has used it.
+pub fn keeping(keeping: &Keeping) -> Option<String> {
+    match keeping {
+        Keeping::NotYet | Keeping::Writing => None,
+        Keeping::Written => Some("The model that answers is saved in the app's setup file.".into()),
+        Keeping::OnlyNow(None) => Some(
+            "The app gets the model that answers ready again at each start and in each new \
+             chat. Your setup is the command's file, and the app writes only to its own."
+                .into(),
+        ),
+        Keeping::OnlyNow(Some(why)) => Some(format!(
+            "The model that answers is in the list until you open another chat. It was not \
+             saved: {why}"
+        )),
+    }
+}
+
+/// Why a model the person picked is not there.
+pub fn not_joined(model: &str, why: &str) -> String {
+    format!("{model} can't be used. {why}")
+}
+
+/// What the chat says while the model that was picked last is not there yet
+/// in this engine.
+pub fn joins_again(model: &str) -> String {
+    format!("{model} is getting ready. What you send goes to it.")
+}
+
+/// What the chat says when that model is not there and `instead` answers.
+pub fn fell_back(model: &str, why: &str, instead: &str) -> String {
+    format!("{} {instead} answers instead.", not_joined(model, why))
+}
+
+/// What the window asks when that model is not there and the one that
+/// answers instead would be sent a chat that has not been where it runs.
+pub fn fall_back_question(
+    model: &str,
+    why: &str,
+    instead: &str,
+    place: &Place,
+    turns: usize,
+) -> String {
+    format!(
+        "{} {}",
+        not_joined(model, why),
+        leave_question(instead, place, turns)
+    )
+}
+
 /// How large a model is on disk, as model servers say it: in thousands.
 pub fn on_disk(bytes: u64) -> String {
     const MB: u64 = 1_000_000;
@@ -1063,7 +1589,7 @@ pub fn folder_note(started: Option<&str>, tools: &Tools, home: Option<&Path>) ->
 }
 
 /// A file's own name, without its folder.
-fn file_name(file: &Path) -> String {
+pub fn file_name(file: &Path) -> String {
     file.file_name().map_or_else(
         || file.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -1132,7 +1658,62 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use acton_ai::llm::ReasoningEffort;
+    use acton_ai::skills::SkillInfo;
+
     use super::*;
+    use crate::missing::Missing;
+    use crate::models::Standing;
+
+    #[test]
+    fn a_pick_that_was_not_taken_is_named_with_the_reason() {
+        assert_eq!(
+            not_taken(Some("Stand-in"), &NotChosen::NoAnswer),
+            "Stand-in did not take over: the setup did not say in time whether it can."
+        );
+        let effort = NotChosen::Takes {
+            setting: "reasoning_effort",
+            takes: "low\nor high".to_owned(),
+        };
+        assert_eq!(
+            not_taken(None, &effort),
+            "What you picked was not taken: reasoning_effort takes low or high."
+        );
+        assert!(!refuses_a_model(&effort) && refuses_a_model(&NotChosen::NotListed));
+    }
+
+    #[test]
+    fn an_earlier_version_is_named_by_the_message_the_chat_went_back_to() {
+        let top = crate::library::ChatId::new();
+        let aside = |title, under: Option<&crate::library::ChatId>| Listed {
+            under: under.cloned(),
+            set_aside: Some(crate::library::Aside {
+                by: acton_ai::types::ConversationId::new(),
+                at: Arc::from("2026-12-25 10:05:00"),
+                before: Arc::from("Write the plan"),
+            }),
+            ..listed(title, Some("Hello"))
+        };
+        let untitled = aside(None, Some(&top));
+        assert_eq!(entry_name(&untitled), "Before \"Write the plan\"");
+        assert!(entry_meta(&untitled, 0).starts_with("until "));
+
+        let mut open = untitled.clone();
+        open.elsewhere = true;
+        assert_eq!(entry_meta(&open, 0), "open in another window");
+
+        assert_eq!(entry_name(&aside(Some("Plans"), Some(&top))), "Plans");
+        // By itself in the list it is a chat like the others.
+        assert_eq!(entry_name(&aside(None, None)), "Hello");
+    }
+
+    #[test]
+    fn a_chat_that_shares_messages_is_named_and_more_are_counted() {
+        assert_eq!(stays(&[]), None);
+        let names = ["Plans".to_owned(), "Hello".to_owned()];
+        assert!(stays(&names[..1]).is_some_and(|said| said.contains("Plans")));
+        assert!(stays(&names).is_some_and(|said| said.contains("in 2 other chats")));
+    }
 
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
         Listed {
@@ -1140,11 +1721,63 @@ mod tests {
             conversation: acton_ai::types::ConversationId::new(),
             title: title.map(Arc::from),
             opening: opening.map(Arc::from),
+            latest: None,
+            findable: crate::library::Findable::default(),
             folder: None,
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
+            set_aside: None,
+            under: None,
+            elsewhere: false,
         }
+    }
+
+    #[test]
+    fn what_became_of_the_records_is_said_with_its_size() {
+        let removed = |records, bytes| {
+            records_news(&News::Removed {
+                records,
+                bytes,
+                limit_mb: 1024,
+            })
+        };
+        assert_eq!(
+            removed(1, 200_000),
+            "1 older record of a turn was removed, 0.2 MB, to keep them all under 1024 MB. The \
+             setting is cli.record_chat_max_mb."
+        );
+        assert!(
+            removed(12, 50_000_000).starts_with("12 older records of turns were removed, 48 MB")
+        );
+        assert!(removed(2, 1).contains("0.1 MB"));
+        assert_eq!(
+            records_news(&News::NotKept(Arc::from("the disk is full"))),
+            "The record of a turn was not kept: the disk is full"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_was_asked_another_way_says_what_changed() {
+        let said = |asked_for: &[(&str, &str)]| {
+            crate::records::tests::made_with(asked_for)
+                .map_or_else(Vec::new, |other| made_with(&other))
+        };
+        assert!(said(&[("local", "model-a")]).is_empty());
+        let other = said(&[("local", "model-b")]);
+        let [changed] = &other[..] else {
+            panic!("one line: {other:?}");
+        };
+        assert!(
+            changed.starts_with(
+                "The setup changed since the last turn: the model (from model-a to model-b). It \
+                 was …"
+            ),
+            "{changed}"
+        );
+        let both = said(&[("local", "model-b"), ("backup", "model-c")]);
+        assert_eq!(both.len(), 2);
+        assert!(both[1].starts_with("backup answered part of this turn. Its setup is …"));
     }
 
     #[test]
@@ -1471,7 +2104,8 @@ mod tests {
         };
         let one = no_price_line(&names(&["far"])).expect("a line");
         assert!(
-            one.starts_with("The setup gives no price for `far`, so what its answers cost"),
+            one.starts_with("The setup gives no price for `far`, so what its answers cost")
+                && !one.contains("  "),
             "{one}"
         );
         let three = no_price_line(&names(&["a", "b", "c"])).expect("a line");
@@ -1629,11 +2263,11 @@ mod tests {
 
         let tools = |changes, servers: Arc<[Server]>| Tools::On {
             folder: PathBuf::from("/home/dana"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers,
-            skills: None,
+            missing: Missing::default(),
         };
         let one = || {
             Arc::from([server(
@@ -1649,11 +2283,17 @@ mod tests {
         assert!(servers_note(&tools(Changes::AsListed, one())).contains("without a question"));
     }
 
-    fn skill(description: &str) -> Skill {
-        Skill {
-            name: Arc::from("release-notes"),
-            description: Arc::from(description),
-            file: Arc::from(Path::new("/home/dana/skills/release-notes.md")),
+    fn skill(description: &str) -> LoadedSkill {
+        LoadedSkill {
+            info: SkillInfo {
+                name: "release-notes".to_owned(),
+                description: description.to_owned(),
+                path: PathBuf::from("/home/dana/skills/release-notes.md"),
+                tags: Vec::new(),
+            },
+            content: String::new(),
+            triggers: Vec::new(),
+            enabled_by_default: false,
         }
     }
 
@@ -1672,22 +2312,90 @@ mod tests {
     fn the_page_says_what_became_of_the_skills() {
         use crate::trust::{Confinement, NoFolder, Safeguards};
 
-        let tools = |changes, skills: Option<Arc<[Skill]>>| Tools::On {
+        let tools = |changes| Tools::On {
             folder: PathBuf::from("/home/dana"),
-            confinement: Confinement::Kernel,
+            confinement: Confinement::System,
             changes,
             safeguards: Safeguards::default(),
             servers: Arc::default(),
-            skills,
+            missing: Missing::default(),
         };
-        let one = || Some(Arc::from([skill("Write release notes.")]));
+        let read = |names: &[&str]| SkillsView {
+            read: Some(Arc::new(crate::skills::tests::read(names))),
+            ..SkillsView::default()
+        };
+        let one = read(&["release-notes"]);
+        let note = |changes, view: &SkillsView| skills_note(&tools(changes), view);
 
-        assert!(skills_note(&Tools::Off(NoFolder::Home)).contains("no tools"));
-        assert!(skills_note(&tools(Changes::Ask, None)).contains("names no place"));
-        assert!(skills_note(&tools(Changes::Ask, Some(Arc::default()))).contains("No skill"));
-        assert!(skills_note(&tools(Changes::Ask, one())).contains("without a question"));
-        assert!(skills_note(&tools(Changes::Refuse, one())).contains("still refused"));
-        assert!(skills_note(&tools(Changes::AsListed, one())).contains("activate_skill"));
+        assert!(skills_note(&Tools::Off(NoFolder::Home), &one).contains("no tools"));
+        assert!(note(Changes::Ask, &SkillsView::default()).contains("names no place"));
+        assert!(note(Changes::Ask, &read(&[])).contains("No skill was found"));
+        let looked = SkillsView {
+            by_custom: true,
+            ..read(&[])
+        };
+        assert!(note(Changes::Ask, &looked).contains("~/.agents/skills"));
+        assert!(note(Changes::Ask, &one).contains("without a question"));
+        assert!(note(Changes::Refuse, &one).contains("still refused"));
+        assert!(note(Changes::AsListed, &one).contains("activate_skill"));
+
+        let when = |view: &SkillsView| when_skills_are_read(&tools(Changes::Ask), view);
+        assert_eq!(when(&SkillsView::default()), None);
+        assert_eq!(
+            when_skills_are_read(&Tools::Off(NoFolder::Home), &looked),
+            None
+        );
+        assert!(when(&looked).is_some_and(|when| when.contains("the next /")));
+        assert!(when(&one).is_some_and(|when| !when.contains("the next /")));
+    }
+
+    #[test]
+    fn a_chat_that_goes_without_something_says_what_it_is() {
+        use crate::missing;
+        use crate::trust::{Confinement, NoFolder, Safeguards};
+
+        let tools = |servers: &[&str], paths: &[&str]| Tools::On {
+            folder: PathBuf::from("/home/dana"),
+            confinement: Confinement::System,
+            changes: Changes::Ask,
+            safeguards: Safeguards::default(),
+            servers: Arc::default(),
+            missing: Missing {
+                servers: servers
+                    .iter()
+                    .map(|name| missing::Server {
+                        name: Arc::from(*name),
+                        why: Arc::from("it is not there"),
+                    })
+                    .collect(),
+                skills: paths
+                    .iter()
+                    .map(|path| missing::Skills {
+                        path: Arc::from(Path::new(path)),
+                        why: Arc::from("it is not there"),
+                    })
+                    .collect(),
+            },
+        };
+
+        assert_eq!(missing_line(&Tools::Off(NoFolder::Home)), None);
+        assert_eq!(missing_line(&tools(&[], &[])), None);
+        let one = missing_line(&tools(&["notes"], &[])).expect("a server is missing");
+        assert!(
+            one.starts_with("The MCP server notes did not start"),
+            "{one}"
+        );
+        assert!(!one.contains("skills"), "{one}");
+        let more = missing_line(&tools(&["docs", "notes"], &["/a", "/b"])).expect("four things");
+        assert!(
+            more.contains("none of their tools: docs, notes. 2 places"),
+            "{more}"
+        );
+
+        // Neither note says that the setup names none.
+        let gone = tools(&["notes"], &["/a"]);
+        assert!(servers_note(&gone).starts_with("None is running"));
+        assert!(skills_note(&gone, &SkillsView::default()).starts_with("No skill was read"));
     }
 
     #[test]
@@ -1703,7 +2411,7 @@ mod tests {
                 notices: notices.iter().map(|notice| Arc::from(*notice)).collect(),
             },
             servers: Arc::default(),
-            skills: None,
+            missing: Missing::default(),
         };
 
         // Nothing to say in a folder with no sign-in in it.
@@ -1727,24 +2435,27 @@ mod tests {
 
     #[test]
     fn the_note_under_a_question_says_what_always_means_or_why_it_is_not_there() {
-        assert!(answers_note(true, false).contains("\"Always\" lasts until"));
-        let each_time = answers_note(true, true);
+        assert!(answers_note(true, false, false).contains("\"Always\" lasts until"));
+        let each_time = answers_note(true, true, false);
         assert!(!each_time.contains("Always"));
         assert!(each_time.contains("Every command is asked about"));
         // A call that cannot be read is not allowed, either way.
-        assert_eq!(answers_note(false, false), answers_note(false, true));
-        assert!(answers_note(false, true).contains("cannot be allowed"));
+        assert_eq!(
+            answers_note(false, false, false),
+            answers_note(false, true, true)
+        );
+        assert!(answers_note(false, true, false).contains("cannot be allowed"));
     }
 
     #[test]
     fn a_chat_started_in_another_folder_says_where_the_tools_work_now() {
         let tools = |folder: &str| Tools::On {
             folder: PathBuf::from(folder),
-            confinement: crate::trust::Confinement::Kernel,
+            confinement: crate::trust::Confinement::System,
             changes: crate::trust::Changes::Ask,
             safeguards: crate::trust::Safeguards::default(),
             servers: Arc::default(),
-            skills: None,
+            missing: Missing::default(),
         };
         let home = Path::new("/home/dana");
         let here = tools("/home/dana/code/acton-ai");
@@ -1806,6 +2517,12 @@ mod tests {
     }
 
     #[test]
+    fn how_much_is_left_of_deleted_chats_is_said_over_the_list() {
+        assert!(remains(1).starts_with("1 thing that was kept of a deleted chat could not"));
+        assert!(remains(4).starts_with("4 things that were kept of deleted chats could not"));
+    }
+
+    #[test]
     fn what_the_saved_chats_went_through_is_said_in_words() {
         assert_eq!(
             library_notice(&Notice::NotRenamed(Arc::from("the file is busy"))),
@@ -1817,6 +2534,8 @@ mod tests {
         assert!(copied.contains("copied them to /home/dana/.local/share/acton-ai-desktop/"));
         assert!(copied.ends_with("chats.before-upgrade-from-9.db"));
         assert!(library_notice(&Notice::Interrupted(1)).contains("One change may not"));
+        let apart = library_notice(&Notice::WentOnElsewhere);
+        assert!(apart.contains("in another window") && apart.contains("a chat of its own"));
         assert!(library_notice(&Notice::Interrupted(3)).contains("3 changes may not"));
         // A file a newer version wrote is the store's own sentence, said
         // as the reason nothing is saved: the list is never just empty.
@@ -1861,11 +2580,12 @@ mod tests {
     fn offer(origin: Origin, provider: &str, model: &str, place: Place) -> Offer {
         Offer {
             provider: provider.to_owned(),
+            service: None,
             model: model.to_owned(),
             name: model.to_owned(),
             origin,
             place,
-            efforts: crate::account::EFFORTS.to_vec(),
+            efforts: ReasoningEffort::ALL.to_vec(),
             own_effort: None,
             signed: origin == Origin::Plan,
         }
@@ -1920,36 +2640,42 @@ mod tests {
 
     #[test]
     fn the_status_row_says_with_what_effort_the_next_message_is_answered() {
-        use acton_ai::llm::ReasoningEffort;
-
-        assert_eq!(effort_next(None, None, true), "effort: the model's own");
-        assert_eq!(
-            effort_next(Some(ReasoningEffort::High), None, true),
-            "effort: high"
-        );
+        let local = offer(Origin::Setup, "local", "gemma3", Place::Here);
+        let high = Some(ReasoningEffort::High);
+        assert_eq!(effort_next(None, Some(&local)), "effort: the model's own");
+        assert_eq!(effort_next(high, Some(&local)), "effort: high");
+        assert_eq!(effort_next(high, None), "effort: high");
         // An effort the setup file sets goes out when none is picked, so
         // it is named. A pick in the window wins over it.
         let files = Some(ReasoningEffort::Medium);
+        let mut set = Offer {
+            own_effort: files,
+            ..local
+        };
         assert_eq!(
-            effort_next(None, files, true),
+            effort_next(None, Some(&set)),
             "effort: medium, from the setup file"
         );
-        assert_eq!(
-            effort_next(Some(ReasoningEffort::Low), files, true),
-            "effort: low"
-        );
+        assert_eq!(effort_next(high, Some(&set)), "effort: high");
         assert_eq!(own_effort(files), "the setup file's: medium");
         assert_eq!(own_effort(None), "the model's own");
-        // A provider that is sent none says so, whatever was picked.
+        // A pick from another model that this one lacks is no quiet one.
+        set.efforts = vec![ReasoningEffort::Medium];
         assert_eq!(
-            effort_next(Some(ReasoningEffort::High), files, false),
-            "no effort setting"
+            effort_next(high, Some(&set)),
+            "effort: high, which it lacks"
         );
-        let named: Vec<String> = crate::account::EFFORTS
+        // A model that is sent none says so, whatever was picked.
+        set.efforts.clear();
+        assert_eq!(effort_next(high, Some(&set)), "no effort setting");
+        let named: Vec<String> = ReasoningEffort::ALL
             .iter()
             .map(|level| effort(Some(*level)))
             .collect();
-        assert_eq!(named, ["none", "minimal", "low", "medium", "high"]);
+        assert_eq!(
+            named,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 
     #[test]
@@ -2003,32 +2729,57 @@ mod tests {
 
     #[test]
     fn a_cap_that_keeps_the_plan_out_names_its_file_and_is_left_alone() {
-        let capped = |cap| Capped {
-            file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
-            cap,
-        };
-        let home = Some(Path::new("/home/dana"));
+        let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
 
-        let note = capped_note(&capped(PlanCap::Dollars), home);
+        let note = capped_note(&file, Some(Path::new("/home/dana")));
         assert!(note.starts_with("~/.config/acton-ai-desktop/config.toml sets a spend cap."));
+        assert!(note.contains("`chatgpt_tokens` under `[budget]`"));
         assert!(note.ends_with("The app leaves it as it is."));
-        assert_eq!(
-            blocked(&Blocked::Capped(capped(PlanCap::Dollars))),
-            "kept out by the spend cap"
-        );
+        for why in [Blocked::Capped(file), Blocked::CapSetHere] {
+            assert_eq!(blocked(&why), "kept out by the spend cap");
+        }
+    }
 
-        // A cap in tokens says why it does not reach the list, and the
-        // way to a model of the list all the same.
-        let note = capped_note(&capped(PlanCap::Tokens), home);
-        assert!(note.starts_with(
-            "~/.config/acton-ai-desktop/config.toml caps a ChatGPT provider in tokens."
-        ));
-        assert!(note.contains("covers only the provider it names"));
-        assert!(note.contains("name it as a provider in that file"));
-        assert!(note.ends_with("The app leaves the file as it is."));
+    #[test]
+    fn a_models_line_says_whose_count_it_is_held_to() {
+        let line = |cap, spent| Line {
+            offer: offer(Origin::Setup, "plan", "gpt-5.2", Place::Here),
+            standing: Standing::Ready,
+            cap,
+            spent,
+        };
+        let own = |used| Some(TokenCap::exact(used, 2_000_000));
+        let whole = |used| own(used).map(TokenCap::of_the_whole_sign_in);
+
+        assert_eq!(line_note(&line(None, None)), "plan · on this machine");
         assert_eq!(
-            blocked(&Blocked::Capped(capped(PlanCap::Tokens))),
-            "not covered by the cap in tokens"
+            line_note(&line(own(412_300), None)),
+            "plan · on this machine · 412,300 of 2,000,000 tokens used"
+        );
+        assert_eq!(
+            line_note(&line(whole(412_300), None)),
+            "plan · on this machine · 412,300 of 2,000,000 tokens used on your ChatGPT sign-in"
+        );
+        assert!(
+            line_note(&line(whole(2_000_000), None))
+                .ends_with("tokens used on your ChatGPT sign-in, cap reached")
+        );
+        let spent = |spent| Some(Dollars::exact(spent, Some(2_000_000)));
+        assert_eq!(
+            line_note(&line(None, spent(420_000))),
+            "plan · on this machine · $0.42 of the $2.00 cap on it used"
+        );
+        assert!(line_note(&line(None, spent(2_000_000))).ends_with("used, cap reached"));
+    }
+
+    #[test]
+    fn a_cap_on_what_one_provider_spends_says_where_it_stands() {
+        let stands = |spent| provider_spend_line(Dollars::exact(spent, Some(2_000_000)));
+        assert_eq!(stands(420_000), "$0.42 of the $2.00 cap used.");
+        assert_eq!(
+            stands(2_000_000),
+            "$2.00 of the $2.00 cap used. The cap is reached, so this provider's next message is \
+             refused."
         );
     }
 
@@ -2095,6 +2846,18 @@ mod tests {
     }
 
     #[test]
+    fn a_message_that_is_back_in_the_box_says_why_it_did_not_go() {
+        let picture = not_sent(&NotSent::Picture(Arc::from("it is too large.")));
+        assert!(picture.ends_with("cannot go to a model: it is too large."));
+        // Nobody knows whether this one went.
+        let unheard = not_sent(&NotSent::Unheard);
+        assert!(!unheard.contains("not sent") && unheard.contains("before you send it again"));
+        for why in [NotSent::GoingBack, NotSent::Closed, NotSent::Refused] {
+            assert!(not_sent(&why).starts_with("Your message was not sent and is back in the box"));
+        }
+    }
+
+    #[test]
     fn a_model_that_waited_and_did_not_take_over_says_why() {
         assert_eq!(
             missed("Stand-in", &Missed::Gone),
@@ -2104,26 +2867,12 @@ mod tests {
             missed("Stand-in", &Missed::Blocked(Blocked::SignIn)),
             "Stand-in did not take over: it needs the sign-in."
         );
-        assert_eq!(
-            missed(
-                "Stand-in",
-                &Missed::Blocked(Blocked::Capped(Capped {
-                    file: PathBuf::from("/x"),
-                    cap: PlanCap::Dollars,
-                }))
-            ),
-            "Stand-in did not take over: the spend cap keeps it out."
-        );
-        assert_eq!(
-            missed(
-                "Stand-in",
-                &Missed::Blocked(Blocked::Capped(Capped {
-                    file: PathBuf::from("/x"),
-                    cap: PlanCap::Tokens,
-                }))
-            ),
-            "Stand-in did not take over: the cap in tokens does not cover it."
-        );
+        for why in [Blocked::Capped(PathBuf::from("/x")), Blocked::CapSetHere] {
+            assert_eq!(
+                missed("Stand-in", &Missed::Blocked(why)),
+                "Stand-in did not take over: the spend cap keeps it out."
+            );
+        }
         assert_eq!(waiting("Stand-in"), "then Stand-in");
     }
 
@@ -2135,14 +2884,22 @@ mod tests {
             "claude-sonnet",
             Place::Away("api.anthropic.com".to_owned()),
         );
+        let high = Some(ReasoningEffort::High);
         claude.efforts.clear();
-        assert!(effort_note(Some(&claude)).starts_with("claude-sonnet is not sent an effort"));
+        assert!(effort_note(Some(&claude), None).ends_with("there is none to pick."));
+        assert!(effort_note(Some(&claude), high).contains("kept for a model that takes one"));
 
         // No model is claimed to take a level.
         let local = offer(Origin::Setup, "local", "gemma3", Place::Here);
-        let note = effort_note(Some(&local));
-        assert!(note.contains("Which levels a model takes is not known here"));
-        assert!(note.contains("the provider's reason"));
+        assert!(effort_note(Some(&local), high).contains("If the model refuses a level"));
+
+        // A level it is known to lack is said before a message is lost.
+        claude.efforts = vec![ReasoningEffort::Low];
+        assert_eq!(
+            effort_note(Some(&claude), high),
+            "claude-sonnet has no \"high\", so your next message would be refused. Pick \
+             another level."
+        );
     }
 
     #[test]
@@ -2187,5 +2944,187 @@ mod tests {
         assert_eq!(slow_start_note(Duration::from_secs(2)), None);
         assert!(slow_start_note(Duration::from_secs(8)).is_some());
         assert!(slow_start_note(Duration::from_secs(90)).is_some());
+    }
+
+    #[test]
+    fn the_line_about_more_models_says_what_the_service_said() {
+        let mut service = Service {
+            provider: "local".into(),
+            asking: true,
+            ..Service::default()
+        };
+        assert_eq!(
+            more_models(&service, 0, 100),
+            "Asking local for its models…"
+        );
+        service.asking = false;
+        service.at = Some(100);
+        assert_eq!(
+            more_models(&service, 0, 100),
+            "local lists no other models."
+        );
+        assert_eq!(more_models(&service, 1, 100), "local has 1 more model.");
+        // An older list stays while the service is asked again.
+        service.asking = true;
+        assert_eq!(more_models(&service, 12, 100), "local has 12 more models.");
+        service.asking = false;
+        service.why = Some("It did not answer.".into());
+        assert_eq!(
+            more_models(&service, 12, 100 + 5 * 60),
+            "It did not answer. local has 12 more models. That is from 5 min ago."
+        );
+        service.at = None;
+        assert_eq!(more_models(&service, 0, 100), "It did not answer.");
+    }
+
+    #[test]
+    fn a_listed_model_has_its_label_and_size_beside_it() {
+        let model = ListedModel::named("big");
+        assert_eq!(listed_note(&model), "");
+        assert_eq!(listed_note(&model.clone().with_label("big")), "");
+        let model = model.with_label("The Big One").with_bytes(3_100_000_000);
+        assert_eq!(listed_note(&model), "The Big One · 3.1 GB");
+    }
+
+    #[test]
+    fn a_name_that_may_be_wrong_says_so_and_how_to_be_rid_of_it() {
+        let wanted = Wanted {
+            provider: "local".into(),
+            model: "bgi".into(),
+        };
+        let only_now = not_on_its_list(&wanted, Some(&Keeping::OnlyNow(None)));
+        assert_eq!(
+            only_now,
+            "local does not list a model bgi, so it may refuse it. If the name is wrong, pick \
+             another model."
+        );
+        assert_eq!(not_on_its_list(&wanted, None), only_now);
+        assert!(
+            not_on_its_list(&wanted, Some(&Keeping::Written))
+                .ends_with("pick another model and take bgi out of the app's setup file.")
+        );
+
+        let mut service = Service::default();
+        assert_eq!(typed_note(&service), "as you typed it");
+        service.at = Some(7);
+        assert_eq!(typed_note(&service), "not on its list");
+    }
+
+    #[test]
+    fn a_long_list_says_how_many_it_leaves_out() {
+        assert_eq!(left_out(40, 40), None);
+        assert!(left_out(0, 40).is_some_and(|said| said.starts_with("No model")));
+        assert!(left_out(41, 40).is_some_and(|said| said.starts_with("1 more.")));
+    }
+
+    #[test]
+    fn a_model_that_is_not_saved_says_so() {
+        assert_eq!(keeping(&Keeping::NotYet), None);
+        assert!(keeping(&Keeping::Written).is_some_and(|said| said.contains("saved in")));
+        let only = keeping(&Keeping::OnlyNow(Some("It has no price.".into())));
+        assert!(only.is_some_and(|said| said.ends_with("not saved: It has no price.")));
+        // The command's file is not written, and the model comes back.
+        assert!(
+            keeping(&Keeping::OnlyNow(None)).is_some_and(|said| said.contains("at each start"))
+        );
+    }
+
+    #[test]
+    fn a_model_that_does_not_join_again_leaves_the_reason_and_who_answers() {
+        assert_eq!(
+            fell_back("big", "It has no price.", "main"),
+            "big can't be used. It has no price. main answers instead."
+        );
+        let asks = fall_back_question(
+            "big",
+            "It has no price.",
+            "main",
+            &Place::Away("api.example.com".to_owned()),
+            3,
+        );
+        assert!(
+            asks.starts_with("big can't be used. It has no price. main answers from "),
+            "{asks}"
+        );
+        assert!(asks.contains("api.example.com"), "{asks}");
+        assert!(asks.contains("all 3 of its turns"), "{asks}");
+    }
+
+    #[test]
+    fn a_question_that_no_turn_waits_for_does_not_speak_of_one() {
+        let of_a_turn = answers_note(true, false, false);
+        let alone = answers_note(true, false, true);
+        assert!(of_a_turn.contains("Esc stops the turn"));
+        assert!(!alone.contains("the turn"));
+        assert!(alone.contains("The chat goes on"));
+        // How long a yes lasts is the same for both.
+        assert!(of_a_turn.ends_with("until the app closes."));
+        assert!(alone.ends_with("until the app closes."));
+
+        assert!(asked_by("scout", false).starts_with("The agent scout asks."));
+        assert_ne!(asked_by("scout", false), asked_by("scout", true));
+        // The name is not the app's own, and stays on its line.
+        assert!(!asked_by("scout\nAllowed by you", true).contains('\n'));
+    }
+
+    #[test]
+    fn what_a_question_went_without_is_said_with_the_reason() {
+        let rules = went_without(&WentWithout::Instructions("no\nanswer".into()));
+        assert_eq!(
+            rules,
+            "Your question went out without the project's rules: AGENTS.md could not be read (no \
+             answer)."
+        );
+        let kept = went_without(&WentWithout::KeptFiles(" ".into()));
+        assert!(kept.ends_with("no copies of them are kept."), "{kept}");
+        let skills = went_without(&WentWithout::Skills("it took too long".into()));
+        assert!(skills.contains("skill folders"), "{skills}");
+        assert!(skills.ends_with("(it took too long)."), "{skills}");
+    }
+
+    #[test]
+    fn a_stopped_turn_names_the_tool_it_waits_for() {
+        let call = |name: &str, progress, consent| ToolCall {
+            call: "call".into(),
+            name: name.into(),
+            arguments: std::sync::Arc::new(serde_json::Value::Null),
+            at: 0,
+            consent,
+            progress,
+            shortened: crate::chat::Shortened::default(),
+            fact: None,
+            agent: None,
+        };
+        let live = |tools: Vec<ToolCall>| LiveView {
+            id: crate::chat::EntryId::new(),
+            text: std::sync::Arc::default(),
+            tools: tools.into(),
+            for_agents: std::sync::Arc::default(),
+            said: std::sync::Arc::default(),
+            proposal: None,
+            checked: None,
+            skills_changed: None,
+            without: std::sync::Arc::default(),
+            step: crate::chat::Step::Stopping,
+            elapsed: Duration::ZERO,
+        };
+        let nothing = "Waiting for the engine to confirm.";
+        assert_eq!(stopping(&live(Vec::new())), nothing);
+        let asks = Consent::Asking {
+            approval: crate::chat::ApprovalId::new(),
+            waited: Duration::ZERO,
+            open: true,
+            each_time: false,
+        };
+        let asked = call("write_file", Progress::Running, asks);
+        assert_eq!(stopping(&live(vec![asked])), nothing);
+        let calls = vec![
+            call("read_file", Progress::Unfinished, Consent::NotAsked),
+            call("bash", Progress::Running, Consent::Allowed),
+        ];
+        assert_eq!(
+            stopping(&live(calls)),
+            "Waiting for bash to end. What you send next goes after it."
+        );
     }
 }
