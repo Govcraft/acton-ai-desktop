@@ -1037,7 +1037,7 @@ async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> O
     assert_eq!(notes[0].question, 0);
     assert_eq!(
         notes[0].note.ending,
-        note::Ending::Stopped,
+        note::Ending::Left,
         "{:?}",
         notes[0].note
     );
@@ -1045,10 +1045,63 @@ async fn a_turn_the_app_closes_on_is_saved_with_what_had_been_shown_of_it() -> O
         notes[0].note.answered_by.as_ref().map(models::went_to),
         Some(Sent::BuiltIn)
     );
-    // Opened again, it says that it was stopped, not that nothing is on
+    // Opened again, it says that the person left, not that nothing is on
     // record.
     let rows = finished(&row::rows(&said, &notes));
-    assert_eq!(rows[1].ending, Ending::Stopped);
+    assert_eq!(rows[1].ending, Ending::Left);
+    closing.close().await;
+    Ok(())
+}
+
+/// The model is told of an answer that broke off with the next question. The
+/// engine puts what it had written and the note about it before that
+/// question, and the window shows neither: the answer's row has the text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_was_left_while_it_was_answered_goes_on_with_what_was_written() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("chats.db");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let chat = library.shelf.new_chat(None);
+    let one_piece = Pace {
+        first: Duration::ZERO,
+        between: Duration::from_secs(600),
+    };
+    let (engine, mut bridge) = Engine::launch(saving(one_piece, &chat, None)).await?;
+    bridge.intents.send(ask("one"));
+    shown(&mut bridge.feed, "the first piece", |view| {
+        view.live.as_ref().is_some_and(|live| !live.text.is_empty())
+    })
+    .await?;
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+
+    let (library, closing) = library::begin(Place::File(file.clone()), &workers);
+    let reopened = the_only_chat(&library).await?;
+    let (engine, mut bridge) = Engine::launch(Launch {
+        carried: Some(Carried::from(reopened)),
+        ..Launch::from(Model::Scripted(Pace::INSTANT))
+    })
+    .await?;
+    let view = bridge.feed.latest();
+    let left = view.settled[1].clone();
+    assert_eq!(left.ending, Ending::Left);
+    let begins = left.text.trim_end();
+    assert!(!begins.is_empty() && scripted::reply_for(1).starts_with(begins));
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+
+    let drawn = answered(&mut bridge, "two", 2).await?;
+    assert_eq!(drawn, ["one", &*left.text, "two", scripted::reply_for(2)]);
+    engine.shutdown().await?;
+    closing.close().await;
+
+    // It reads back that way too, with the note in the messages.
+    let (library, closing) = library::begin(Place::File(file), &workers);
+    let reopened = the_only_chat(&library).await?;
+    let again = finished(&reopened.rows);
+    let again: Vec<&str> = again.iter().map(|row| &*row.text).collect();
+    assert_eq!(again, drawn);
     closing.close().await;
     Ok(())
 }

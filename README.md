@@ -16,7 +16,7 @@ cargo run
 
 Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
 
-Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
+Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed, or when you left the chat while it ran. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
 You can type the next message while the model works. `Enter` puts it in line above the message box. The model reads it at its next step: once the tools it called have returned, before it goes on. It then stands in the answer at the place where the model got it. If the model calls no more tools, the message goes when the answer has ended or you have stopped it. Several keep the order you wrote them in. A command with `!` can be one of them. It waits for the end of the answer, and so does what you send after it.
 
@@ -249,7 +249,7 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 
 ### Saved chats
 
-Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn you stopped, or one that failed, is saved as your question with no answer. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.
+Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn that you stopped, that failed, or that still ran when you left the chat keeps what had arrived of the answer, and says which of these it was. With your next message the model is told that its answer broke off and what it had written, and it goes on with that only when you ask. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.
 
 - The chats are in `acton-ai-desktop/chats.db` in your data folder (`~/.local/share` on Linux), a file only you can read. It is the engine's own session store, opened on a file of the app's: the `acton-ai` command's sessions are in another file and are never touched.
 - A key the app uses for a model or for web search, and a token of your ChatGPT sign-in, is taken out of a turn before it is saved: `[redacted]` stands in its place. It is also taken out of what the model reads about a command you ran, and of what you write with a no. Any other secret stays as it is, because the app does not know it.
@@ -406,6 +406,7 @@ A folder with a `SKILL.md` is one skill, and the other files in it are not read 
 
 - **Settings** lists the skills that were read, what each is for and its file. A skill added or changed is read by the next chat you open.
 - Reading a skill changes nothing, so it runs without a question. What the model then does is asked about like anything else.
+- The model's file tools read `~/.agents/skills` and write nothing there, since every later chat reads it. To work on one of your skills with a model, choose that skill's own folder. A shell command can change them when the tools work in a folder around them, such as your home folder.
 - The model follows what a skill says, so name only places whose files you trust.
 - Some other apps run a command written in a skill while they read it. Here the model reads it as text, and the question about a project's skill says that there is one.
 - A `/` with a name that is no skill's is an ordinary message.

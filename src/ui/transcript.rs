@@ -510,6 +510,7 @@ fn receipt_line(row: &Row) -> Option<String> {
         ),
         (Ending::Complete, None) => None,
         (Ending::Stopped, _) => Some("stopped by you · what had arrived is kept".to_owned()),
+        (Ending::Left, _) => Some("you left the chat · what had arrived is kept".to_owned()),
         (Ending::Failed(reason), _) => Some(format!("failed · {}", format::plain(reason))),
         (Ending::Unanswered, _) => Some("no answer on record for this turn".to_owned()),
     }
@@ -521,7 +522,9 @@ fn receipt(row: &Row, palette: Palette) -> Option<Div> {
     let line = receipt_line(row)?;
     let (mark, color) = match row.ending {
         Ending::Complete => (mark(palette.ok, true), palette.mute),
-        Ending::Stopped | Ending::Unanswered => (mark(palette.warn, false), palette.mute),
+        Ending::Stopped | Ending::Left | Ending::Unanswered => {
+            (mark(palette.warn, false), palette.mute)
+        }
         Ending::Failed(_) => (mark(palette.bad, false), palette.bad),
     };
     Some(
@@ -693,6 +696,12 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some("stopped by you · what had arrived is kept")
+        );
+        let line = receipt_line(&answer(Ending::Left, None));
+
+        assert_eq!(
+            line.as_deref(),
+            Some("you left the chat · what had arrived is kept")
         );
     }
 

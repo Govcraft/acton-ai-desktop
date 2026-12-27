@@ -805,6 +805,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         ending: match answer.ending {
             note::Ending::Complete => Ending::Complete,
             note::Ending::Stopped => Ending::Stopped,
+            note::Ending::Left => Ending::Left,
             note::Ending::Failed => Ending::Failed(answer.why.clone().unwrap_or_default()),
             // And whatever word a later engine has for it.
             _ => Ending::Unanswered,

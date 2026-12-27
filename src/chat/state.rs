@@ -104,6 +104,9 @@ pub enum Ending {
     Complete,
     /// The person stopped the turn. The text is what had arrived by then.
     Stopped,
+    /// The person left the chat while the turn ran, by closing it or the
+    /// app. The text is what had arrived by then.
+    Left,
     /// The turn failed, for the reason given.
     Failed(Arc<str>),
     /// The turn ended with no answer on record, and the reason is not known
@@ -527,6 +530,7 @@ mod tests {
         let ended = |ending| chat(&[asked.clone(), (Role::Assistant, ending)]).retry();
         assert_eq!(ended(Ending::Complete), Some(Retry::AskAgain));
         assert_eq!(ended(Ending::Stopped), Some(Retry::TryAgain));
+        assert_eq!(ended(Ending::Left), Some(Retry::TryAgain));
         assert_eq!(ended(Ending::Failed("why".into())), Some(Retry::TryAgain));
         assert_eq!(
             chat(std::slice::from_ref(&asked)).retry(),

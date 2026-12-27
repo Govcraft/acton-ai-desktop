@@ -95,7 +95,7 @@ pub fn how_it_ended(rows: &[Row], id: &EntryId) -> WorkEnd {
     }
     match row.ending {
         Ending::Complete => WorkEnd::Finished,
-        Ending::Stopped => WorkEnd::Stopped,
+        Ending::Stopped | Ending::Left => WorkEnd::Stopped,
         Ending::Failed(_) | Ending::Unanswered => WorkEnd::Failed,
     }
 }
@@ -561,6 +561,7 @@ mod tests {
         let ended = |ending, ran| how_it_ended(&[row(&id, ending, ran)], &id);
         assert_eq!(ended(Ending::Complete, None), WorkEnd::Finished);
         assert_eq!(ended(Ending::Stopped, None), WorkEnd::Stopped);
+        assert_eq!(ended(Ending::Left, None), WorkEnd::Stopped);
         assert_eq!(ended(Ending::Failed("no".into()), None), WorkEnd::Failed);
         assert_eq!(ended(Ending::Unanswered, None), WorkEnd::Failed);
 
