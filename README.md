@@ -478,6 +478,8 @@ In short: the engine's own session owns each conversation. One actor of the app 
 cargo nextest run
 ```
 
+The tests need [nextest](https://nexte.st), which gives them an empty home in the target folder. With `cargo test` they would use yours.
+
 ```bash
 cargo clippy --all-targets -- -D warnings
 ```
