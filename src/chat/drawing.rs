@@ -1,0 +1,1022 @@
+//! What the window draws, made from the engine's own view of an open chat.
+//!
+//! The engine's chat session ([`acton_ai::session`]) publishes a [`View`]:
+//! a whole snapshot, with no sentence for a screen in it. A [`ChatView`] is
+//! what this app's front ends draw. [`Drawing::draw`] makes the second out
+//! of the first and of what the app knows besides ([`Known`]).
+//!
+//! No actor and no clock is known here. The time comes in with the view, so
+//! a test can say what it is. A [`Drawing`] belongs to whoever publishes the
+//! chat to the window. It keeps three things between two views:
+//!
+//! - since when each question has been open, because an answer to one that
+//!   has only just appeared does not count;
+//! - what was seen of a turn while it ran and is gone from the view once it
+//!   is over, such as the fact a call was about;
+//! - what it made last, so that a piece of an answer that arrives does not
+//!   make every finished row anew.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::clock::EventTime;
+use acton_ai::config::tool::ProposeSetting;
+use acton_ai::prelude::Remedy;
+use acton_ai::record::ContextAt;
+use acton_ai::session::asked::AskedCall;
+use acton_ai::session::note::{self, Cost, Dollars, Tool};
+use acton_ai::session::row::{self, Added, Answer, Question, What};
+use acton_ai::session::view::{self, RunningCommand, RunningTurn, View, Without};
+use acton_ai::types::ProposalId;
+use serde_json::Value;
+
+use super::back::Back;
+use super::look::WasSent;
+use super::noted::{CUT_SHORT, receipt, restored_call, within};
+use super::proposal::Proposal;
+use super::state::{
+    Answers, ChatView, Ending, EntryId, LiveView, OPENS_AFTER, Role, Row, RunningView, Said, Step,
+};
+use super::tools::{ApprovalId, Consent, Progress, Shortened, ToolCall};
+use crate::caps::Caps;
+use crate::memory::{Beside, Checked, InQuestion, lifted_fact};
+use crate::mention::{Attached, Unseen};
+use crate::own_command::{Line, Output, Ran};
+use crate::records::{MadeWith, News};
+use crate::trust::Changes;
+
+/// What the app knows of an open chat that the engine's view of it does not
+/// say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Known {
+    /// What there is to say of single rows, by their names. Whoever changes
+    /// it makes a new one.
+    pub rows: Arc<HashMap<EntryId, OfRow>>,
+    /// What the command that runs has printed. The engine sends that only
+    /// to whoever started it.
+    pub printed: Option<Printed>,
+    /// The tools the person is asked about every time. "Always" is no
+    /// answer for one of them.
+    pub each_time: Arc<[Arc<str>]>,
+    /// What answers the next message.
+    pub answers: Answers,
+    /// See [`ChatView::caps`].
+    pub caps: Arc<Caps>,
+    /// See [`ChatView::spend`].
+    pub spend: Option<Dollars>,
+    /// See [`ChatView::unpriced`].
+    pub unpriced: Arc<[String]>,
+    /// See [`ChatView::changes`].
+    pub changes: Option<Changes>,
+    /// See [`ChatView::context`].
+    pub context: Option<Arc<ContextAt>>,
+    /// See [`ChatView::sent`].
+    pub sent: Option<WasSent>,
+    /// See [`ChatView::records`].
+    pub records: Option<News>,
+    /// See [`ChatView::goes_back`].
+    pub goes_back: bool,
+    /// See [`ChatView::saved`].
+    pub saved: bool,
+    /// See [`ChatView::back`].
+    pub back: Option<Back>,
+    /// See [`ChatView::always`].
+    pub always: Arc<BTreeSet<Arc<str>>>,
+}
+
+/// What there is to say of one row that the engine's row does not hold.
+/// None of it is saved with the chat.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OfRow {
+    /// Of a question: the pictures that went with it, and the ones that did
+    /// not. The engine's row has only the ones that went.
+    pub attached: Option<Attached>,
+    /// Of an answer: the pictures the model was not shown.
+    pub unseen: Option<Arc<Unseen>>,
+    /// Of an answer: whether it speaks of a change to the project's memory
+    /// that its turn did not make.
+    pub unchanged: bool,
+    /// Of an answer: how its turn was asked, where there is something to
+    /// say about it.
+    pub made_with: Option<Arc<MadeWith>>,
+    /// Of a command: what it printed, as it was shown. The engine's row has
+    /// what the model reads of it, which can be less and has no looks.
+    pub output: Option<Output>,
+}
+
+/// What a command that runs has printed so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Printed {
+    /// The row the command will be.
+    pub row: EntryId,
+    /// The lines it finished.
+    pub output: Output,
+    /// The line it is still writing, if there is anything on it.
+    pub partial: Option<Arc<Line>>,
+}
+
+/// A question about a call, for as long as it is open.
+#[derive(Clone, Debug)]
+struct Open {
+    ticket: u64,
+    /// The name it goes by in the window.
+    approval: ApprovalId,
+    /// Never later than the time it is drawn at: a clock that is set back
+    /// must not keep a question from being answered.
+    since: EventTime,
+    /// What the call will run with, without what the engine added.
+    arguments: Arc<Value>,
+    fact: Option<Arc<InQuestion>>,
+}
+
+/// What was seen of a turn while it ran, for the answer it leaves.
+#[derive(Clone, Debug, Default)]
+struct Noticed {
+    /// The facts its calls were about, by the call's place among them.
+    facts: BTreeMap<usize, Arc<InQuestion>>,
+    /// What was found of the project's memory before the question.
+    checked: Option<Checked>,
+}
+
+/// The finished rows, and what they were made from.
+#[derive(Clone, Debug)]
+struct Settled {
+    rows: Arc<[row::Row]>,
+    known: Arc<HashMap<EntryId, OfRow>>,
+    drawn: Arc<[Row]>,
+}
+
+/// Draws one open chat, view after view.
+#[derive(Clone, Debug, Default)]
+pub struct Drawing {
+    open: Vec<Open>,
+    /// The proposal that is up, and since when.
+    proposed: Option<(ProposalId, EventTime)>,
+    noticed: HashMap<EntryId, Noticed>,
+    /// The rows with news of the project's memory that were taken in.
+    heard: HashSet<EntryId>,
+    /// What the last question went without, as the engine listed it.
+    without: Arc<[Without]>,
+    /// Whether the chat was drawn before.
+    started: bool,
+    /// `None` when something was noticed that changes them.
+    settled: Option<Settled>,
+    /// The calls of the turn that runs, each with what it was made from.
+    calls: Vec<(Arc<Tool>, ToolCall)>,
+}
+
+impl Drawing {
+    /// The chat as the window should show it at `now`.
+    pub fn draw(&mut self, view: &View, known: &Known, now: EventTime) -> ChatView {
+        self.notice(view, now);
+        if view.turn.is_none() {
+            self.calls.clear();
+        }
+        ChatView {
+            settled: self.settled(&view.rows, &known.rows),
+            live: view
+                .turn
+                .as_ref()
+                .map(|turn| self.live(turn, view, known, now)),
+            running: view
+                .command
+                .as_ref()
+                .map(|command| running(command, known.printed.as_ref(), now)),
+            queue: view.queue.clone(),
+            answers: known.answers.clone(),
+            caps: Arc::clone(&known.caps),
+            spend: known.spend,
+            unpriced: Arc::clone(&known.unpriced),
+            remedies: remedies(view),
+            changes: known.changes,
+            context: known.context.clone(),
+            sent: known.sent.clone(),
+            records: known.records.clone(),
+            goes_back: known.goes_back,
+            saved: known.saved,
+            back: known.back.clone(),
+            told: was_told(&view.rows),
+            always: Arc::clone(&known.always),
+        }
+    }
+
+    /// The engine's name for the question `approval`, when an answer to it
+    /// counts at `now`. `None` for one that is not open any more, and for
+    /// one nobody has had the time to read.
+    #[must_use]
+    pub fn ticket(&self, approval: &ApprovalId, now: EventTime) -> Option<u64> {
+        self.open
+            .iter()
+            .find(|open| open.approval == *approval && has_been_read(open.since, now))
+            .map(|open| open.ticket)
+    }
+
+    /// Whether an answer to the proposal `id` counts at `now`.
+    #[must_use]
+    pub fn takes(&self, id: &ProposalId, now: EventTime) -> bool {
+        matches!(&self.proposed, Some((up, since)) if up == id && has_been_read(*since, now))
+    }
+
+    /// Takes in what a later view may not say any more.
+    fn notice(&mut self, view: &View, now: EventTime) {
+        self.open.retain(|open| {
+            view.asked_calls
+                .iter()
+                .any(|call| call.ticket == open.ticket)
+        });
+        for open in &mut self.open {
+            open.since = open.since.min(now);
+        }
+        for asked in &*view.asked_calls {
+            if self.open_as(asked.ticket).is_none() {
+                self.open.push(Open::new(asked, now));
+            }
+            // The question can come before its turn tells of the call.
+            if let Some(turn) = &view.turn {
+                self.notice_fact(asked, turn);
+            }
+        }
+
+        let up = proposal_of(&view.asked_settings);
+        self.put_up(up.map(|proposal| proposal.id), now);
+        self.notice_memory(view);
+        self.started = true;
+    }
+
+    /// Takes in which proposal is up at `now`.
+    fn put_up(&mut self, up: Option<ProposalId>, now: EventTime) {
+        let since = match &self.proposed {
+            Some((before, since)) if Some(before) == up.as_ref() => (*since).min(now),
+            _ => now,
+        };
+        self.proposed = up.map(|id| (id, since));
+    }
+
+    /// Takes in what was found of the project's memory before a question:
+    /// each piece of news once, for the answer that was given after it.
+    fn notice_memory(&mut self, view: &View) {
+        let turn = view.turn.as_ref().map(|turn| &turn.row);
+        for (at, row) in view.rows.iter().enumerate() {
+            let What::MemoryChanged(changes) = &row.what else {
+                continue;
+            };
+            if self.heard.contains(&row.id) {
+                continue;
+            }
+            // News that comes while the chat is open is for the turn that
+            // runs. It stands before the question, and so before the
+            // earlier tries at it.
+            let after = view.rows[at..].iter().find(|row| is_answer(row));
+            let after = after.map(|row| &row.id);
+            let answer = if self.started {
+                turn.or(after)
+            } else {
+                after.or(turn)
+            };
+            if let Some(answer) = answer {
+                self.heard.insert(row.id.clone());
+                let noticed = self.noticed.entry(answer.clone()).or_default();
+                noticed.checked = Some(Checked::Told(Arc::clone(changes)));
+                self.settled = None;
+            }
+        }
+
+        // The engine keeps the list until the next question has one of its
+        // own, so only a new list is about the turn at hand.
+        if Arc::ptr_eq(&self.without, &view.went_without) {
+            return;
+        }
+        self.without = Arc::clone(&view.went_without);
+        let why = self.without.iter().find_map(|without| match without {
+            Without::MemoryNews(why) => Some(Arc::clone(why)),
+            _ => None,
+        });
+        // The turn can be over before the first view of it is drawn.
+        let last = view.rows.iter().rfind(|row| is_answer(row));
+        if let (Some(why), Some(answer)) = (why, turn.or(last.map(|row| &row.id))) {
+            let noticed = self.noticed.entry(answer.clone()).or_default();
+            noticed.checked = Some(Checked::Failed(why));
+            self.settled = None;
+        }
+    }
+
+    /// Remembers the fact the call is about, for when nobody is asked about
+    /// it any more.
+    fn notice_fact(&mut self, asked: &AskedCall, turn: &RunningTurn) {
+        let fact = self
+            .open_as(asked.ticket)
+            .and_then(|open| open.fact.clone());
+        if let (Some(fact), Some(place)) = (fact, place_of(asked, turn)) {
+            let noticed = self.noticed.entry(turn.row.clone()).or_default();
+            noticed.facts.insert(place, fact);
+        }
+    }
+
+    /// The finished rows, as they were made last where nothing about them
+    /// changed.
+    fn settled(
+        &mut self,
+        rows: &Arc<[row::Row]>,
+        known: &Arc<HashMap<EntryId, OfRow>>,
+    ) -> Arc<[Row]> {
+        if let Some(last) = &self.settled
+            && Arc::ptr_eq(&last.rows, rows)
+            && Arc::ptr_eq(&last.known, known)
+        {
+            return Arc::clone(&last.drawn);
+        }
+        let drawn = settled(rows, known, &self.noticed);
+        self.settled = Some(Settled {
+            rows: Arc::clone(rows),
+            known: Arc::clone(known),
+            drawn: Arc::clone(&drawn),
+        });
+        drawn
+    }
+
+    /// The turn that runs.
+    fn live(&mut self, turn: &RunningTurn, view: &View, known: &Known, now: EventTime) -> LiveView {
+        let noticed = self.noticed.get(&turn.row);
+        self.calls = turn
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(place, tool)| {
+                let made = self.calls.get(place);
+                let made = made.filter(|(from, _)| Arc::ptr_eq(from, tool));
+                made.cloned().unwrap_or_else(|| {
+                    let mut call = restored_call(tool, &turn.text);
+                    if tool.result.is_none() {
+                        call.progress = Progress::Running;
+                    }
+                    call.fact = noticed.and_then(|noticed| noticed.facts.get(&place).cloned());
+                    (Arc::clone(tool), call)
+                })
+            })
+            .collect();
+        let mut tools: Vec<ToolCall> = self.calls.iter().map(|(_, call)| call.clone()).collect();
+        for (asked, open) in view
+            .asked_calls
+            .iter()
+            .filter_map(|asked| Some((asked, self.open_as(asked.ticket)?)))
+        {
+            let question = in_question(asked, open, &known.each_time, now);
+            match place_of(asked, turn).and_then(|place| tools.get_mut(place)) {
+                Some(call) => {
+                    let at = call.at;
+                    *call = ToolCall { at, ..question };
+                }
+                // An agent's, which is no call of this turn's own. It stands
+                // where the answer has come to.
+                None => tools.push(ToolCall {
+                    at: turn.text.len(),
+                    ..question
+                }),
+            }
+        }
+        let proposal = proposal_of(&view.asked_settings).map(|proposal| Proposal {
+            open: self.takes(&proposal.id, now),
+            ..proposal
+        });
+        let asks = proposal.is_some() || tools.iter().any(ToolCall::is_asking);
+        LiveView {
+            id: turn.row.clone(),
+            text: Arc::clone(&turn.text),
+            said: added(&turn.added, &turn.text, &tools),
+            tools: tools.into(),
+            proposal,
+            checked: noticed.and_then(|noticed| noticed.checked.clone()),
+            step: step(turn.step, asks),
+            elapsed: elapsed(turn.since, now),
+        }
+    }
+
+    fn open_as(&self, ticket: u64) -> Option<&Open> {
+        self.open.iter().find(|open| open.ticket == ticket)
+    }
+}
+
+impl Open {
+    /// The question the engine asks, first seen at `now`.
+    fn new(asked: &AskedCall, now: EventTime) -> Self {
+        let (arguments, fact) = lifted_fact(&asked.tool, (*asked.arguments).clone());
+        Self {
+            ticket: asked.ticket,
+            approval: ApprovalId::new(),
+            since: now,
+            arguments: Arc::new(arguments),
+            fact: fact.map(Arc::new),
+        }
+    }
+}
+
+/// How long it is from `since` to `now`. A clock that was set back counts
+/// as no time at all.
+fn elapsed(since: EventTime, now: EventTime) -> Duration {
+    (now.as_utc() - since.as_utc()).to_std().unwrap_or_default()
+}
+
+/// Whether a question has been up for long enough that an answer to it is
+/// one.
+fn has_been_read(since: EventTime, now: EventTime) -> bool {
+    elapsed(since, now) >= OPENS_AFTER
+}
+
+/// The first proposal this app can carry out. There is never more than one
+/// up in the window.
+fn proposal_of(asked: &[ProposeSetting]) -> Option<Proposal> {
+    asked.iter().find_map(Proposal::of)
+}
+
+/// The place, among the calls of `turn`, of the one the question is about.
+/// `None` for a call of an agent's, and for one the turn has not told of
+/// yet.
+fn place_of(asked: &AskedCall, turn: &RunningTurn) -> Option<usize> {
+    if asked.turn != turn.turn {
+        return None;
+    }
+    // A model server may use a name again in a later round, so the newest
+    // counts.
+    turn.tools
+        .iter()
+        .rposition(|tool| tool.call == asked.call && tool.result.is_none())
+}
+
+/// The call a question is about, as the question shows it: what will run,
+/// name and arguments both.
+fn in_question(asked: &AskedCall, open: &Open, each_time: &[Arc<str>], now: EventTime) -> ToolCall {
+    ToolCall {
+        call: Arc::from(asked.call.as_str()),
+        name: Arc::from(asked.tool.as_str()),
+        arguments: Arc::clone(&open.arguments),
+        at: 0,
+        consent: Consent::Asking {
+            approval: open.approval.clone(),
+            waited: elapsed(open.since, now),
+            open: has_been_read(open.since, now),
+            each_time: each_time.iter().any(|tool| **tool == *asked.tool),
+        },
+        progress: Progress::Running,
+        shortened: Shortened::default(),
+        fact: open.fact.clone(),
+    }
+}
+
+/// What the turn is doing, as the window names it. A question that is open
+/// comes first: nothing else moves until it is answered.
+const fn step(step: view::Step, asks: bool) -> Step {
+    match step {
+        view::Step::Stopping => Step::Stopping,
+        _ if asks => Step::Asking,
+        view::Step::Sending => Step::Sending,
+        view::Step::Answering => Step::Answering,
+        view::Step::Working => Step::Working,
+        // And whatever else a later engine tells apart.
+        _ => Step::Thinking,
+    }
+}
+
+/// What the person said while an answer was on its way.
+///
+/// The engine says how much of the text stands before each. Of two calls
+/// with no text between them it does not say which came first, so a message
+/// that went in between them stands behind both.
+fn added(added: &[Added], text: &str, tools: &[ToolCall]) -> Arc<[Said]> {
+    added
+        .iter()
+        .map(|added| {
+            let at = within(text, added.at);
+            Said {
+                text: Arc::clone(&added.said.text),
+                at,
+                after: tools.iter().filter(|tool| tool.at <= at).count(),
+                attached: pictures_of(&added.said),
+            }
+        })
+        .collect()
+}
+
+fn pictures_of(said: &Question) -> Attached {
+    Attached {
+        pictures: said.images.len(),
+        ..Attached::default()
+    }
+}
+
+/// The command that runs.
+fn running(command: &RunningCommand, printed: Option<&Printed>, now: EventTime) -> RunningView {
+    let printed = printed.filter(|printed| printed.row == command.row);
+    RunningView {
+        id: command.row.clone(),
+        command: Arc::clone(&command.command),
+        output: printed.map_or_else(Output::default, |printed| printed.output.clone()),
+        partial: printed.and_then(|printed| printed.partial.clone()),
+        elapsed: elapsed(command.since, now),
+        stopping: command.stopping,
+    }
+}
+
+/// What the person can do about the last turn, where it failed. Nothing
+/// once something else was started.
+fn remedies(view: &View) -> Arc<[Remedy]> {
+    let busy = view.turn.is_some() || view.command.is_some();
+    let ended = view.last_turn.as_deref().filter(|ended| {
+        let last = view.rows.last();
+        !busy && last.is_some_and(|last| last.id == ended.row)
+    });
+    match ended.map(|ended| &ended.result) {
+        Some(Err(why)) => why.remedies().into(),
+        _ => Arc::default(),
+    }
+}
+
+/// Whether the last thing in the chat is something the model was told that
+/// the person did not say.
+fn was_told(rows: &[row::Row]) -> bool {
+    matches!(
+        rows.last().map(|row| &row.what),
+        Some(What::Noted(_) | What::MemoryChanged(_))
+    )
+}
+
+fn is_answer(row: &row::Row) -> bool {
+    matches!(row.what, What::Answer(_))
+}
+
+/// The finished rows.
+///
+/// What the engine told the model gets no row. What changed in the
+/// project's memory stands with the answer that comes after it, and any
+/// other note is not drawn.
+fn settled(
+    rows: &[row::Row],
+    known: &HashMap<EntryId, OfRow>,
+    noticed: &HashMap<EntryId, Noticed>,
+) -> Arc<[Row]> {
+    let nothing = OfRow::default();
+    // That the setup has no price for the service that answers is said once
+    // in a chat, on the first answer it holds for.
+    let mut priceless = false;
+    rows.iter()
+        .filter_map(|row| {
+            let of = known.get(&row.id).unwrap_or(&nothing);
+            match &row.what {
+                What::Question(said) => Some(Row {
+                    id: row.id.clone(),
+                    attached: of.attached.clone().unwrap_or_else(|| pictures_of(said)),
+                    ..Row::complete(Role::User, &said.text)
+                }),
+                What::Answer(answer) => {
+                    let noticed = noticed.get(&row.id);
+                    let mut drawn = answered(&row.id, answer, of, noticed);
+                    if let Some(receipt) = &mut drawn.receipt
+                        && receipt.bill.cost == Cost::NoPrice
+                        && std::mem::replace(&mut priceless, true)
+                    {
+                        receipt.bill.cost = Cost::NotShown;
+                    }
+                    Some(drawn)
+                }
+                What::Command(command) => {
+                    let ran = Ran {
+                        output: of.output.clone().unwrap_or_else(|| printed(command)),
+                        ending: command.ending.clone(),
+                        left_out: command.left_out,
+                        took: command.took,
+                    };
+                    Some(Row::command(row.id.clone(), &command.command, ran))
+                }
+                // And whatever else a later engine keeps in a chat.
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// What a command printed, as the engine's row has it.
+fn printed(command: &row::Command) -> Output {
+    Output {
+        lines: command
+            .printed
+            .lines
+            .iter()
+            .map(|line| Arc::new(Line::from(&**line)))
+            .collect(),
+        dropped: command.printed.dropped,
+    }
+}
+
+/// The row of an answer.
+fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>) -> Row {
+    let mut tools: Vec<ToolCall> = answer
+        .tools
+        .iter()
+        .map(|tool| restored_call(tool, &answer.text))
+        .collect();
+    for (place, fact) in noticed.iter().flat_map(|noticed| &noticed.facts) {
+        if let Some(call) = tools.get_mut(*place) {
+            call.fact = Some(Arc::clone(fact));
+        }
+    }
+    let text = match answer.clipped {
+        Some(_) => Arc::from(format!("{}{CUT_SHORT}", answer.text)),
+        None => Arc::clone(&answer.text),
+    };
+    let model = answer.answered_by.as_ref().map_or("", |by| &*by.model);
+    Row {
+        id: id.clone(),
+        role: Role::Assistant,
+        text,
+        said: added(&answer.added, &answer.text, &tools),
+        tools: tools.into(),
+        sources: Arc::clone(&answer.sources),
+        ending: match answer.ending {
+            note::Ending::Complete => Ending::Complete,
+            note::Ending::Stopped => Ending::Stopped,
+            note::Ending::Failed => Ending::Failed(answer.why.clone().unwrap_or_default()),
+            // And whatever word a later engine has for it.
+            _ => Ending::Unanswered,
+        },
+        receipt: answer
+            .receipt
+            .map(|took| receipt(took, answer.turn.as_ref(), model)),
+        ran: None,
+        memory: Beside {
+            checked: noticed.and_then(|noticed| noticed.checked.clone()),
+            unchanged: of.unchanged,
+        },
+        attached: Attached::default(),
+        unseen: of.unseen.clone(),
+        made_with: of.made_with.clone(),
+        turn: answer.turn.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_ai::input::Goes;
+    use acton_ai::session::note::{AnsweredBy, Receipt, Returned, Sent};
+    use acton_ai::session::rules::{Effect, Event, Outcome, Rules};
+    use acton_ai::shell;
+    use acton_ai::types::TurnId;
+    use serde_json::json;
+
+    use super::*;
+
+    /// `millis` after the chat was opened.
+    fn at(millis: u64) -> EventTime {
+        let opened = EventTime::parse_rfc3339("2026-01-01T10:00:00Z").expect("a time");
+        let since = Duration::from_millis(millis);
+        EventTime::from_utc(opened.as_utc() + since)
+    }
+
+    /// Sends `text`, and gives the turn it began, if it did.
+    fn send(rules: &mut Rules, text: &str, millis: u64) -> Option<TurnId> {
+        let effects = rules.apply(Event::Submitted {
+            row: EntryId::new(),
+            said: Question::new(text),
+            goes: Goes::AfterTheTurn,
+            at: at(millis),
+        });
+        turn_of(&effects)
+    }
+
+    fn turn_of(effects: &[Effect]) -> Option<TurnId> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Ask { turn, .. } => Some(turn.clone()),
+            _ => None,
+        })
+    }
+
+    fn chat() -> Rules {
+        Rules::new(Arc::default()).unstored()
+    }
+
+    fn wrote(rules: &mut Rules, turn: &TurnId, text: &str) {
+        rules.apply(Event::Wrote {
+            turn: turn.clone(),
+            text: text.to_owned(),
+        });
+    }
+
+    fn calls(rules: &mut Rules, turn: &TurnId, call: &str) {
+        rules.apply(Event::ToolStarted {
+            turn: turn.clone(),
+            call: call.to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({ "path": "notes.txt" }),
+        });
+    }
+
+    fn returned(rules: &mut Rules, turn: &TurnId, call: &str) {
+        rules.apply(Event::ToolEnded {
+            turn: turn.clone(),
+            call: call.to_owned(),
+            returned: Returned::new(true, "3 lines"),
+            refused: None,
+        });
+    }
+
+    fn ends(rules: &mut Rules, turn: &TurnId, outcome: Outcome, millis: u64) {
+        rules.apply(Event::TurnEnded {
+            turn: turn.clone(),
+            outcome,
+            at: at(millis),
+        });
+        rules.apply(Event::TurnSettled { turn: turn.clone() });
+    }
+
+    fn prepared(rules: &mut Rules, turn: &TurnId, news: Option<&str>, without: Vec<Without>) {
+        rules.apply(Event::Prepared {
+            turn: turn.clone(),
+            memory: news.map(Arc::from),
+            without,
+        });
+    }
+
+    fn draw(drawing: &mut Drawing, rules: &Rules, millis: u64) -> ChatView {
+        drawing.draw(&rules.view(), &Known::default(), at(millis))
+    }
+
+    fn live(view: &ChatView) -> &LiveView {
+        view.live.as_ref().expect("a turn runs")
+    }
+
+    /// An answer with the receipt of a service that has no price.
+    fn unpriced(text: &str) -> Outcome {
+        let mut receipt = Receipt::default();
+        receipt.elapsed_ms = 1500;
+        receipt.input_tokens = 20;
+        receipt.output_tokens = 7;
+        receipt.bill.cost = Cost::NoPrice;
+        let mut outcome = Outcome::answered(text);
+        outcome.receipt = Some(receipt);
+        outcome.answered_by = Some(Arc::new(AnsweredBy::new("local", "model-a", Sent::Here)));
+        outcome
+    }
+
+    #[test]
+    fn a_chat_nobody_wrote_in_is_drawn_as_nothing() {
+        let view = draw(&mut Drawing::default(), &chat(), 0);
+        assert_eq!(view, ChatView::default());
+    }
+
+    #[test]
+    fn a_running_answer_is_drawn_with_its_calls_and_its_time() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "read it", 0).expect("it goes");
+        let view = draw(&mut drawing, &rules, 40);
+        assert_eq!(live(&view).step, Step::Sending);
+        assert_eq!(&*view.settled[0].text, "read it");
+
+        wrote(&mut rules, &turn, "Let me look.");
+        calls(&mut rules, &turn, "call_1");
+        let view = draw(&mut drawing, &rules, 1500);
+        let shown = live(&view);
+        assert_eq!(&*shown.text, "Let me look.");
+        assert_eq!(shown.step, Step::Working);
+        assert_eq!(shown.elapsed, Duration::from_millis(1500));
+        assert_eq!(shown.tools.len(), 1);
+        assert_eq!(shown.tools[0].at, "Let me look.".len());
+        assert_eq!(shown.tools[0].progress, Progress::Running);
+        let id = shown.id.clone();
+
+        returned(&mut rules, &turn, "call_1");
+        let view = draw(&mut drawing, &rules, 1600);
+        let progress = &live(&view).tools[0].progress;
+        assert!(matches!(progress, Progress::Finished { success: true, .. }));
+
+        ends(&mut rules, &turn, Outcome::answered("Let me look."), 2000);
+        let view = draw(&mut drawing, &rules, 2000);
+        assert_eq!(view.live, None);
+        // The answer keeps the name it had while it ran.
+        assert_eq!(view.settled[1].id, id);
+        assert_eq!(view.settled[1].ending, Ending::Complete);
+        assert_eq!(view.settled[1].turn, Some(turn));
+    }
+
+    #[test]
+    fn a_turn_that_is_stopped_or_fails_is_drawn_as_that() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        let row = rules.view().turn.expect("it runs").row;
+        rules.apply(Event::StopRequested { row });
+        assert_eq!(live(&draw(&mut drawing, &rules, 10)).step, Step::Stopping);
+        ends(&mut rules, &turn, Outcome::stopped(), 20);
+        let turn = send(&mut rules, "two", 30).expect("it goes");
+        ends(&mut rules, &turn, Outcome::failed("no route"), 40);
+        let view = draw(&mut drawing, &rules, 50);
+        assert_eq!(view.settled[1].ending, Ending::Stopped);
+        assert_eq!(view.settled[3].ending, Ending::Failed("no route".into()));
+    }
+
+    #[test]
+    fn finished_rows_are_made_once_for_all_the_pieces_of_an_answer() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "read it", 0).expect("it goes");
+        calls(&mut rules, &turn, "call_1");
+        returned(&mut rules, &turn, "call_1");
+        let known = Known::default();
+        let before = drawing.draw(&rules.view(), &known, at(10));
+        wrote(&mut rules, &turn, "Three lines.");
+        let after = drawing.draw(&rules.view(), &known, at(50));
+        assert!(Arc::ptr_eq(&before.settled, &after.settled));
+        assert!(Arc::ptr_eq(
+            &live(&before).tools[0].arguments,
+            &live(&after).tools[0].arguments
+        ));
+
+        // What the app learns of a row changes it all the same.
+        let pictures = Attached {
+            pictures: 2,
+            ..Attached::default()
+        };
+        let of = OfRow {
+            attached: Some(pictures.clone()),
+            ..OfRow::default()
+        };
+        let known = Known {
+            rows: Arc::new(HashMap::from([(after.settled[0].id.clone(), of)])),
+            ..Known::default()
+        };
+        let view = drawing.draw(&rules.view(), &known, at(60));
+        assert_eq!(view.settled[0].attached, pictures);
+    }
+
+    #[test]
+    fn that_there_is_no_price_is_said_on_the_first_answer_alone() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        for text in ["one", "two"] {
+            let turn = send(&mut rules, text, 0).expect("it goes");
+            ends(&mut rules, &turn, unpriced("Yes."), 1500);
+        }
+        let view = draw(&mut drawing, &rules, 2000);
+        let receipt = |row: usize| view.settled[row].receipt.clone().expect("a receipt");
+        assert_eq!(receipt(1).bill.cost, Cost::NoPrice);
+        assert_eq!(receipt(3).bill.cost, Cost::NotShown);
+        assert_eq!(&*receipt(1).model, "model-a");
+        assert_eq!(receipt(1).elapsed, Duration::from_millis(1500));
+        let turn = view.settled[1].turn.as_ref().expect("a turn");
+        assert_eq!(*receipt(1).turn, *turn.to_string());
+    }
+
+    #[test]
+    fn news_of_the_projects_memory_stands_with_the_answer_it_was_for() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let told = |news: &str| Some(Checked::Told(Arc::from(news)));
+        draw(&mut drawing, &rules, 0);
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        prepared(&mut rules, &turn, Some("- new: a"), Vec::new());
+        assert_eq!(
+            live(&draw(&mut drawing, &rules, 5)).checked,
+            told("- new: a")
+        );
+        ends(&mut rules, &turn, Outcome::failed("no route"), 10);
+
+        // Another try has news of its own, which the engine puts before the
+        // question and so before the first try.
+        let again = rules.apply(Event::Retried {
+            row: EntryId::new(),
+            at: at(20),
+        });
+        let turn = turn_of(&again).expect("it goes");
+        assert_eq!(live(&draw(&mut drawing, &rules, 21)).checked, None);
+        prepared(&mut rules, &turn, Some("- new: b"), Vec::new());
+        assert_eq!(
+            live(&draw(&mut drawing, &rules, 25)).checked,
+            told("- new: b")
+        );
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 30);
+
+        let view = draw(&mut drawing, &rules, 40);
+        let checked: Vec<_> = view
+            .settled
+            .iter()
+            .map(|row| row.memory.checked.clone())
+            .collect();
+        assert_eq!(checked, [None, told("- new: a"), told("- new: b")]);
+        assert!(!view.told);
+    }
+
+    #[test]
+    fn a_look_at_memory_that_failed_is_said_for_its_own_turn_alone() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let failed = Some(Checked::Failed(Arc::from("it is busy")));
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        let without = vec![Without::MemoryNews(Arc::from("it is busy"))];
+        prepared(&mut rules, &turn, None, without);
+        // The turn is over before it is drawn.
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 10);
+        let view = draw(&mut drawing, &rules, 20);
+        assert_eq!(view.settled[1].memory.checked, failed);
+
+        // The engine still lists it when the next turn begins.
+        let turn = send(&mut rules, "two", 30).expect("it goes");
+        assert_eq!(live(&draw(&mut drawing, &rules, 31)).checked, None);
+        prepared(&mut rules, &turn, None, Vec::new());
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 40);
+        let view = draw(&mut drawing, &rules, 50);
+        assert_eq!(view.settled[1].memory.checked, failed);
+        assert_eq!(view.settled[3].memory.checked, None);
+    }
+
+    #[test]
+    fn a_command_is_drawn_with_what_the_app_heard_of_it() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        send(&mut rules, "!make", 0);
+        let row = rules.view().command.expect("it runs").row;
+        let printed = Printed {
+            row: row.clone(),
+            output: Output::plain(["one", "two"]),
+            partial: None,
+        };
+        let known = Known {
+            printed: Some(printed.clone()),
+            ..Known::default()
+        };
+        let view = drawing.draw(&rules.view(), &known, at(700));
+        let running = view.running.expect("it is drawn");
+        assert_eq!((&running.id, &*running.command), (&row, "make"));
+        assert_eq!(running.output, printed.output);
+        assert_eq!(running.elapsed, Duration::from_millis(700));
+
+        // What another command printed is not this one's.
+        let known = Known {
+            printed: Some(Printed {
+                row: EntryId::new(),
+                ..printed.clone()
+            }),
+            ..Known::default()
+        };
+        let view = drawing.draw(&rules.view(), &known, at(800));
+        assert_eq!(view.running.expect("it is drawn").output, Output::default());
+
+        let ran = row::Command::new(
+            "make",
+            row::Printed::default(),
+            shell::Ending::Exited(Some(0)),
+        );
+        rules.apply(Event::CommandEnded {
+            row: row.clone(),
+            ran,
+            at: at(900),
+        });
+        let known = Known {
+            rows: Arc::new(HashMap::from([(
+                row,
+                OfRow {
+                    output: Some(printed.output.clone()),
+                    ..OfRow::default()
+                },
+            )])),
+            ..Known::default()
+        };
+        let view = drawing.draw(&rules.view(), &known, at(1000));
+        assert_eq!(view.settled[0].role, Role::Command);
+        let ran = view.settled[0].ran.clone().expect("it ran");
+        assert_eq!(ran.output, printed.output);
+    }
+
+    #[test]
+    fn a_proposal_takes_an_answer_once_it_can_have_been_read() {
+        let mut drawing = Drawing::default();
+        let (first, second) = (ProposalId::new(), ProposalId::new());
+        drawing.put_up(Some(first.clone()), at(1000));
+        assert!(!drawing.takes(&first, at(1499)));
+        // It is still the same one, up since the same time.
+        drawing.put_up(Some(first.clone()), at(1400));
+        assert!(drawing.takes(&first, at(1500)));
+        assert!(!drawing.takes(&second, at(1500)));
+
+        drawing.put_up(Some(second.clone()), at(1600));
+        assert!(!drawing.takes(&first, at(5000)));
+        assert!(!drawing.takes(&second, at(1700)));
+        // The clock was set back, and the question can still be answered.
+        drawing.put_up(Some(second.clone()), at(200));
+        assert!(drawing.takes(&second, at(700)));
+
+        drawing.put_up(None, at(1800));
+        assert!(!drawing.takes(&second, at(5000)));
+    }
+
+    #[test]
+    fn what_was_said_meanwhile_is_drawn_behind_what_stood_there() {
+        let text = "Lé fin.";
+        let tool = |at: usize| ToolCall {
+            at,
+            ..restored_call(
+                &Tool::new("call", "read_file", json!({}), note::Consent::NotAsked),
+                text,
+            )
+        };
+        // The second stands inside a character.
+        let said = [
+            Added::new(Question::new("one"), 0),
+            Added::new(Question::new("two"), 2),
+        ];
+        let drawn = added(&said, text, &[tool(0), tool(1), tool(4)]);
+        assert_eq!((drawn[0].at, drawn[0].after), (0, 1));
+        assert_eq!((drawn[1].at, drawn[1].after), (1, 2));
+    }
+}

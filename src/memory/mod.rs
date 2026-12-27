@@ -164,6 +164,9 @@ pub enum Checked {
         /// How many are gone.
         forgotten: usize,
     },
+    /// The model was told that something changed, in these words of the
+    /// engine's, which are for the model. How much changed is not known.
+    Told(Arc<str>),
     /// It could not be found out, for the reason given. The question went
     /// out all the same.
     Failed(Arc<str>),

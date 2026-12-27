@@ -2,6 +2,7 @@
 
 mod back;
 pub(crate) mod command;
+pub mod drawing;
 mod keys;
 mod look;
 pub mod noted;

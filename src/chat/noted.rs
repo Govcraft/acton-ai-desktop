@@ -17,6 +17,7 @@ use acton_ai::memory::{self, note::Noted};
 use acton_ai::messages::{Message, MessageRole};
 use acton_ai::policy::Refused;
 use acton_ai::session::note::{self, AnsweredBy, Kept, Note};
+use acton_ai::types::TurnId;
 use serde_json::Value;
 
 use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row, Said};
@@ -26,7 +27,7 @@ use crate::mention::Attached;
 
 /// What stands under the start of an answer when the rest of it was not
 /// kept and no message holds it.
-const CUT_SHORT: &str = "\n\n[The rest of this answer was not saved with the chat.]";
+pub(super) const CUT_SHORT: &str = "\n\n[The rest of this answer was not saved with the chat.]";
 
 /// The rows a message of a chat shows as. Most show as one, or not at all.
 ///
@@ -213,7 +214,7 @@ fn kept_receipt(receipt: &Receipt) -> note::Receipt {
 
 /// A place in `text` that is no further than `at` and lies between two
 /// characters.
-fn within(text: &str, at: usize) -> usize {
+pub(super) fn within(text: &str, at: usize) -> usize {
     let mut at = at.min(text.len());
     while !text.is_char_boundary(at) {
         at -= 1;
@@ -238,7 +239,7 @@ fn restored_consent(tool: &note::Tool) -> Consent {
     }
 }
 
-fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
+pub(super) fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
     let (arguments, given) = match &tool.arguments_clipped {
         Some(cut) => (Value::String(cut.head.clone()), Some(cut.bytes)),
         None => (tool.arguments.clone(), None),
@@ -270,6 +271,20 @@ fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
             output: returned,
         },
         fact: None,
+    }
+}
+
+/// What a turn took, as the window shows it. `model` answered it.
+pub(super) fn receipt(took: note::Receipt, turn: Option<&TurnId>, model: &str) -> Receipt {
+    Receipt {
+        elapsed: Duration::from_millis(took.elapsed_ms),
+        input_tokens: took.input_tokens,
+        cached_tokens: took.cached_tokens,
+        output_tokens: took.output_tokens,
+        turn: Arc::from(turn.map(ToString::to_string).unwrap_or_default()),
+        model: Arc::from(model),
+        cap: took.cap,
+        bill: took.bill,
     }
 }
 
@@ -305,16 +320,10 @@ fn noted(mut row: Row, kept: &Kept) -> Row {
         // there ran to its end, and one that is not was never on record.
         _ => row.ending,
     };
-    row.receipt = note.receipt.map(|receipt| Receipt {
-        elapsed: Duration::from_millis(receipt.elapsed_ms),
-        input_tokens: receipt.input_tokens,
-        cached_tokens: receipt.cached_tokens,
-        output_tokens: receipt.output_tokens,
-        turn: Arc::from(kept.turn_id.to_string()),
-        model: Arc::from(note.answered_by.as_ref().map_or("", |by| by.model.as_str())),
-        cap: receipt.cap,
-        bill: receipt.bill,
-    });
+    let model = note.answered_by.as_ref().map_or("", |by| &by.model);
+    row.receipt = note
+        .receipt
+        .map(|took| receipt(took, Some(&kept.turn_id), model));
     row.turn = Some(kept.turn_id.clone());
     row
 }
@@ -498,13 +507,50 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::clock::EventTime;
     use acton_ai::memory::{COMPACTION_NOTICE, summary_message};
     use acton_ai::session::note::{Bill, Cost, Dollars, Sent, TokenCap, TurnSources, VALUE_MAX};
+    use acton_ai::session::row::{self, What};
+    use acton_ai::session::view::View;
     use acton_ai::shell::NOTE_OPENING;
     use acton_ai::types::TurnId;
     use serde_json::json;
 
+    use super::super::drawing::{Drawing, Known};
     use super::*;
+
+    /// The rows of a saved chat, which are the same when they are made from
+    /// the rows the engine's own chat session opens it with.
+    ///
+    /// What the model was told of the project's memory is left out: only
+    /// the engine's rows have it.
+    fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
+        let rows = super::drawn(said, notes);
+        let mut view = View::default();
+        view.rows = row::rows(said, notes);
+        let known = Known::default();
+        let now = EventTime::parse_rfc3339("2026-01-01T10:00:00Z").expect("a time");
+        let session = Drawing::default().draw(&view, &known, now);
+        let session: Vec<Row> = session
+            .settled
+            .iter()
+            .zip(&*rows)
+            .map(|(row, own)| Row {
+                id: own.id.clone(),
+                memory: own.memory.clone(),
+                ..row.clone()
+            })
+            .collect();
+        assert_eq!(session, *rows);
+        assert_eq!(
+            row::rows(said, notes)
+                .iter()
+                .filter(|row| { !matches!(row.what, What::Noted(_) | What::MemoryChanged(_)) })
+                .count(),
+            rows.len()
+        );
+        rows
+    }
 
     const ENGINE_TURN: &str = "turn_01h455vb4pex5vsknk084sn02q";
 
@@ -737,7 +783,9 @@ mod tests {
         // The messages give the text back, so it is not kept twice.
         assert_eq!(note.shown, None);
 
-        let rows = drawn(&said, &[kept(0, &note)]);
+        // The engine's rows do not say which call came first, so this is
+        // not what the chat session's view gives.
+        let rows = super::drawn(&said, &[kept(0, &note)]);
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[1].said[0].at, rows[1].said[0].after), (0, 1));
     }

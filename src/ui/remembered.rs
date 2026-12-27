@@ -56,6 +56,9 @@ pub fn before(checked: &Checked) -> String {
                 parts.join(", ")
             )
         }
+        Checked::Told(_) => {
+            "Project memory changed outside this chat. The model was told.".to_owned()
+        }
         Checked::Failed(why) => format!(
             "Your question went out without a look at what changed in project memory: {}",
             shown::one_line(why, REASON_MAX)
@@ -71,7 +74,7 @@ pub const UNCHANGED: &str =
 pub(super) fn line_before(beside: Option<&Checked>, palette: Palette) -> Option<Div> {
     let checked = beside?;
     let color = match checked {
-        Checked::News { .. } => palette.mute,
+        Checked::News { .. } | Checked::Told(_) => palette.mute,
         Checked::Failed(_) => palette.warn,
     };
     Some(line(before(checked), color))
@@ -265,6 +268,11 @@ mod tests {
              model was told."
         );
         assert!(news(0, 1, 0).contains(": 1 fact corrected."));
+        // The engine's words for the model are not for the person.
+        assert_eq!(
+            before(&Checked::Told(Arc::from("- new: [mem_1] It is grey."))),
+            "Project memory changed outside this chat. The model was told."
+        );
     }
 
     #[test]
