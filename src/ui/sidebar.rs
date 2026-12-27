@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use acton_ai::attention::Standing;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{ClipboardItem, Context, Div, Entity, SharedString, Stateful, div};
 
-use super::window::ChatWindow;
+use super::found::{self, Finding, Found};
+use super::window::{ChatWindow, Way};
 use super::{calling, format};
 use crate::library::{ChatId, LibraryView, Listed};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -49,6 +50,13 @@ pub(super) struct Shown<'a> {
     pub(super) note: Option<&'a SharedString>,
     /// The chats whose earlier versions are shown.
     pub(super) unfolded: &'a HashSet<ChatId>,
+    /// Whether there are chats to find.
+    pub(super) can_find: bool,
+    /// The field that finds a chat.
+    pub(super) finding: &'a Finding,
+    /// What is typed there, and what it finds. `None` when nothing is
+    /// typed.
+    pub(super) found: Option<(SharedString, Found<'a>)>,
     /// The time now, in seconds since 1970, for saying how long ago.
     pub(super) now: u64,
 }
@@ -215,10 +223,19 @@ fn confirm(
         )
 }
 
+/// What a chat that was found shows beside what every row does.
+struct Hit {
+    /// Whether the keys are at it.
+    marked: bool,
+    /// Why it was found, where its name does not say it.
+    why: Vec<String>,
+}
+
 /// One saved chat. The whole row opens it for a pointer, and the buttons
 /// do the same for the keyboard and for a screen reader.
 fn row(
     chat: &Listed,
+    hit: Option<&Hit>,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -229,13 +246,24 @@ fn row(
         .px(space::S4)
         .py(space::S3)
         .gap(space::S1)
-        .rounded(size::RADIUS);
+        .rounded(size::RADIUS)
+        .when(hit.is_some_and(|hit| hit.marked), |row| {
+            row.bg(palette.wash(palette.ink))
+        });
     if let Some(input) = renaming(shown, &chat.id) {
         return row
             .bg(palette.surf)
             .child(title_field(&chat.id, input, &name, cx));
     }
-    let row = row.child(name_line(&name, Type::UI));
+    let row = match hit {
+        // What was found may be at the end of the name.
+        Some(_) => row.child(
+            div()
+                .typeset(Type::UI)
+                .child(SharedString::from(name.clone())),
+        ),
+        None => row.child(name_line(&name, Type::UI)),
+    };
     if shown.confirming == Some(&chat.id) {
         return row.bg(palette.wash(palette.warn)).child(confirm(
             chat,
@@ -257,7 +285,14 @@ fn row(
     } else {
         "Goes on with this chat. The one that is open stays saved."
     };
+    let why = hit.map(|hit| hit.why.as_slice()).unwrap_or_default();
     let row = row
+        .children(why.iter().map(|why| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.text)
+                .child(SharedString::from(why.clone()))
+        }))
         .child(
             div()
                 .truncate()
@@ -373,7 +408,7 @@ fn versions(
                 earlier
                     .into_iter()
                     .filter(|_| open)
-                    .map(|chat| row(chat, shown, palette, cx)),
+                    .map(|chat| row(chat, None, shown, palette, cx)),
             ),
     )
 }
@@ -465,22 +500,88 @@ fn remains(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opt
     )
 }
 
+/// The field that finds a saved chat, with what there is to say of what it
+/// found. The keys go through the list while the person types.
+fn finder(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let says = shown.found.as_ref().map(|(_, found)| found.says());
+    v_flex()
+        .px(space::S3)
+        .gap(space::S2)
+        .child(
+            div()
+                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    this.step_found(Way::Up, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    this.step_found(Way::Down, cx);
+                }))
+                .child(
+                    Input::new(&shown.finding.input)
+                        .xsmall()
+                        .aria_label(found::FIND),
+                ),
+        )
+        .children(says.map(|says| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(says)
+        }))
+}
+
+/// The chats that were found, each by itself, with the one the keys are at.
+fn hits(
+    words: &str,
+    found: &Found<'_>,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Vec<Stateful<Div>> {
+    let at = found.place(shown.finding.marked.as_ref());
+    let chats = found.chats.iter().enumerate();
+    chats
+        .map(|(place, chat)| {
+            let hit = Hit {
+                marked: place == at,
+                why: found::why(chat, &format::entry_name(chat), words),
+            };
+            row(chat, Some(&hit), shown, palette, cx)
+        })
+        .collect()
+}
+
+/// The saved chats, the one used last first, each with its earlier
+/// versions. The one that is open has its card.
+fn all(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Vec<Div> {
+    let chats = shown.saved.chats.iter();
+    chats
+        .filter(|chat| chat.under.is_none())
+        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id))
+        .map(|chat| {
+            v_flex()
+                .child(row(chat, None, shown, palette, cx))
+                .children(versions(&chat.id, shown, palette, cx))
+        })
+        .collect()
+}
+
 /// The chats, as they stand in the sidebar between the folder and the
 /// sign-in: a way to a new chat, the chat that is open, and the saved
 /// ones, the one used last first.
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A chat in which nothing was said is a new chat already.
     let fresh = shown.turns == 0;
-    let chats = shown.saved.chats.iter();
-    let rows: Vec<Div> = chats
-        .filter(|chat| chat.under.is_none())
-        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id))
-        .map(|chat| {
-            v_flex()
-                .child(row(chat, shown, palette, cx))
-                .children(versions(&chat.id, shown, palette, cx))
-        })
-        .collect();
+    let list = v_flex()
+        .id("saved-chats")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&shown.finding.scrolled)
+        .gap(space::S1);
+    let list = match &shown.found {
+        Some((words, found)) => list.children(hits(words, found, shown, palette, cx)),
+        None => list.children(all(shown, palette, cx)),
+    };
     let of_the_open = shown
         .open
         .and_then(|open| versions(&open.id, shown, palette, cx));
@@ -519,19 +620,15 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         }))
         .children(notice(shown, palette, cx))
         .children(remains(shown, palette, cx))
-        .children((!rows.is_empty()).then(|| {
-            div()
-                .px(space::S3)
-                .pt(space::S3)
-                .child(label("SAVED CHATS", palette))
-        }))
-        .child(
-            v_flex()
-                .id("saved-chats")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .gap(space::S1)
-                .children(rows),
-        )
+        .when(shown.can_find, |panel| {
+            panel
+                .child(
+                    div()
+                        .px(space::S3)
+                        .pt(space::S3)
+                        .child(label("SAVED CHATS", palette)),
+                )
+                .child(finder(shown, palette, cx))
+        })
+        .child(list)
 }

@@ -58,7 +58,7 @@ pub use actor::LibraryIntent;
 pub use id::ChatId;
 pub use more::holds_more;
 pub use place::{CopiesPlace, Place, Unsaved};
-pub use state::{Aside, Keeps, LibraryView, Listed, Notice, Shared};
+pub use state::{Aside, Findable, Keeps, LibraryView, Listed, Notice, Shared};
 
 use actor::{Left, Library, Parts};
 use store::Opening;

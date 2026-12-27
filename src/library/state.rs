@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use acton_ai::memory::{FindByName, ListedChat};
 use acton_ai::types::ConversationId;
 
 use super::id::ChatId;
@@ -33,6 +34,10 @@ pub struct Listed {
     /// How its first question begins. `None` for a chat nobody has
     /// written in.
     pub opening: Option<Arc<str>>,
+    /// How its last question begins.
+    pub latest: Option<Arc<str>>,
+    /// What it can be found by. See [`Self::is_found`].
+    pub findable: Findable,
     /// The folder its tools worked in when it was started, if it had one.
     pub folder: Option<Arc<str>>,
     /// When it was started, as the store wrote it.
@@ -52,6 +57,32 @@ pub struct Listed {
     /// read. It may have been closed or opened there since, so this is for
     /// showing. Who may write to the chat is settled by who claims it.
     pub elsewhere: bool,
+}
+
+impl Listed {
+    /// Whether a person who types `words` to find a chat means this one. The
+    /// engine decides that, by the title and by the start of the first and
+    /// of the last question, so the same words find the same chats in every
+    /// front end. No words find every chat.
+    #[must_use]
+    pub fn is_found(&self, words: &str) -> bool {
+        // The name of a chat's session is an ID that nobody sees.
+        match &self.findable.0 {
+            Some(chat) => chat.is_found(words, FindByName::No),
+            None => words.trim().is_empty(),
+        }
+    }
+}
+
+/// A chat as the engine lists it, for asking which words find it. By
+/// default there is none, and no word finds the chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Findable(Option<Arc<ListedChat>>);
+
+impl From<ListedChat> for Findable {
+    fn from(chat: ListedChat) -> Self {
+        Self(Some(Arc::new(chat)))
+    }
 }
 
 /// What says that a chat was set aside: the person went back to an earlier
@@ -380,6 +411,8 @@ mod tests {
             conversation: ConversationId::new(),
             title: None,
             opening: None,
+            latest: None,
+            findable: Findable::default(),
             folder: None,
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),

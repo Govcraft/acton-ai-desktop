@@ -9,7 +9,7 @@
 //! What is said in a chat is not here: the engine's session of the chat
 //! saves it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use acton_reactive::prelude::*;
 
 use super::id::ChatId;
 use super::place::Place;
-use super::state::{Aside, Listed, Shared};
+use super::state::{Aside, Findable, Listed, Shared};
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -121,7 +121,16 @@ pub(super) const fn says_nothing(session: &SessionInfo) -> bool {
 /// make is not among them, so it can never be deleted here, and neither is
 /// a chat with nothing in it.
 pub(super) fn listed(chats: Vec<ListedChat>) -> Vec<Listed> {
-    entries(chats.into_iter().map(|chat| (chat.session, chat.open)))
+    let shown = chats.iter().map(|chat| (chat.session.clone(), chat.open));
+    let mut listed = entries(shown);
+    let mut found_by: HashMap<ChatId, Findable> = chats
+        .into_iter()
+        .filter_map(|chat| Some((ChatId::of_session(&chat.session.name)?, chat.into())))
+        .collect();
+    for chat in &mut listed {
+        chat.findable = found_by.remove(&chat.id).unwrap_or_default();
+    }
+    listed
 }
 
 /// The same of each session and who had it open when the store looked.
@@ -161,6 +170,8 @@ fn chat_of(session: &SessionSummary) -> Option<Listed> {
         conversation: session.conversation_id.clone(),
         title: session.title.as_ref().map(text),
         opening: session.opening.as_ref().map(text),
+        latest: session.latest.as_ref().map(text),
+        findable: Findable::default(),
         folder: session.project.as_ref().map(text),
         created: text(&session.created_at),
         last_active: text(&session.last_active),
@@ -279,6 +290,7 @@ mod tests {
             "last_active": "2026-12-25 10:05:00",
             "message_count": 4,
             "opening": "How do I get to Lisbon",
+            "latest": "And back?",
             "title": "Trip to Lisbon",
         }))
         .expect("a session summary as the engine writes it")
@@ -303,6 +315,7 @@ mod tests {
             listed_chat.opening.as_deref(),
             Some("How do I get to Lisbon")
         );
+        assert_eq!(listed_chat.latest.as_deref(), Some("And back?"));
         assert_eq!(listed_chat.folder.as_deref(), Some("/home/dana/project"));
         assert_eq!(listed_chat.under, None);
     }

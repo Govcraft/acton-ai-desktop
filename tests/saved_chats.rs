@@ -1193,6 +1193,56 @@ async fn a_saved_chat_is_opened_again_and_goes_on_as_the_chat_it_is() -> Outcome
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_found_by_its_title_and_by_its_first_and_last_question() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let file = folder.path().join("chats.db");
+    let (library, closing) = library::begin(Place::File(file), &workers);
+    let mut feed = library.feed.clone();
+
+    let trip = library.shelf.new_chat(None);
+    turn(&trip, "How do I get to Lisbon?", Some("By train.")).await?;
+    turn(&trip, "What does that cost?", Some("A hundred.")).await?;
+    turn(&trip, "And back from Porto?", Some("The same way.")).await?;
+    let other = library.shelf.new_chat(None);
+    turn(&other, "Explain this error", None).await?;
+    library.intents.send(LibraryIntent::Rename {
+        chat: trip.id().clone(),
+        title: Some("Summer".into()),
+    });
+    let view = listed(&mut feed, "both chats and the title", |view| {
+        view.chats.len() == 2 && view.chats.iter().any(|chat| chat.title.is_some())
+    })
+    .await?;
+
+    let found = |words: &str| -> Vec<_> {
+        let chats = view.chats.iter().filter(|chat| chat.is_found(words));
+        chats.map(|chat| chat.id.clone()).collect()
+    };
+    for words in ["SUMMER", "lisbon", "porto", " porto  summer lisbon "] {
+        assert_eq!(found(words), [trip.id().clone()], "{words}");
+    }
+    assert_eq!(found("error"), [other.id().clone()]);
+    // A question in between, an answer, words of two chats, and the ID
+    // that nobody sees.
+    let id = trip.id().to_string();
+    for words in ["cost", "hundred", "lisbon error", id.as_str()] {
+        assert_eq!(found(words), [], "{words}");
+    }
+    assert_eq!(found("").len(), 2);
+
+    // The question it was found by is there to be shown.
+    let trip_listed = view.chats.iter().find(|chat| &chat.id == trip.id());
+    let latest = trip_listed.and_then(|chat| chat.latest.as_deref());
+    assert_eq!(latest, Some("And back from Porto?"));
+
+    trip.leave().await;
+    other.leave().await;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chat_is_open_in_one_window_at_a_time() -> Outcome {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("chats.db");

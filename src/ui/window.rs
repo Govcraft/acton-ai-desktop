@@ -25,8 +25,8 @@ use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable as _, KeyBinding, PathPromptOptions, Pixels, PlatformInput, SharedString,
-    StyleRefinement, Subscription, Task, Window, actions, div, px,
+    Focusable as _, KeyBinding, PathPromptOptions, Pixels, PlatformInput, ScrollHandle,
+    SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -35,6 +35,7 @@ use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
+use super::found::{self, Finding, Found};
 use super::leaving::{Going, Stakes};
 use super::more::More;
 use super::named::{self, Taken};
@@ -89,7 +90,9 @@ actions!(
         /// Stop the turn in flight.
         StopTurn,
         /// Open the page that says what a person can do, or close it.
-        ToggleHelp
+        ToggleHelp,
+        /// Go to the field that finds a saved chat.
+        FindChat
     ]
 );
 
@@ -111,6 +114,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT)),
         KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),
+        KeyBinding::new("f3", FindChat, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -421,6 +425,9 @@ pub struct ChatWindow {
     typed: (Vec<Arc<str>>, usize),
     /// The chats whose earlier versions the person wants to see.
     unfolded: HashSet<ChatId>,
+    /// The field that finds a saved chat, and where the person is in what
+    /// it finds.
+    finding: Finding,
     /// Why a model that waited did not take over, until the person has
     /// read it or does something else about the model.
     missed: Option<String>,
@@ -839,6 +846,7 @@ impl ChatWindow {
             not_sent: None,
             given_back: 0,
             unfolded: HashSet::new(),
+            finding: Self::finding(window, cx),
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
@@ -2260,6 +2268,106 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// The field that finds a saved chat, with nothing typed in it.
+    fn finding(window: &mut Window, cx: &mut Context<Self>) -> Finding {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(found::FIND));
+        let events =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.finding.rewind();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.open_found(window, cx),
+                    _ => {}
+                },
+            );
+        Finding {
+            input,
+            marked: None,
+            scrolled: ScrollHandle::new(),
+            _events: events,
+        }
+    }
+
+    /// What is typed to find a chat, and the chats it finds. `None` when
+    /// nothing is typed.
+    fn found(&self, cx: &App) -> Option<(SharedString, Found<'_>)> {
+        let words = self.finding.words(cx)?;
+        let found = Found::among(&self.saved.chats, self.open_chat.as_ref(), |chat| {
+            chat.is_found(&words)
+        });
+        Some((words, found))
+    }
+
+    /// Whether the field that finds a chat is there: it is when there is a
+    /// chat beside the open one, and as long as something is typed.
+    fn can_find(&self, cx: &App) -> bool {
+        let open = self.open_chat.as_ref();
+        self.saved.chats.iter().any(|chat| open != Some(&chat.id))
+            || self.finding.words(cx).is_some()
+    }
+
+    /// Goes to the field that finds a saved chat. What was typed there is
+    /// selected, so typing takes its place.
+    fn find_chat(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_find(cx) {
+            self.finding.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+    }
+
+    /// Clears the field that finds a chat, or goes back to the message box
+    /// when nothing is typed in it.
+    fn leave_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.finding.input.read(cx).value().is_empty() {
+            self.finding
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.finding.rewind();
+            cx.notify();
+        } else if self.front == Front::Chat {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        } else {
+            self.back_to_the_chat(window, cx);
+        }
+    }
+
+    /// Goes to the next chat of those that were found.
+    pub(super) fn step_found(&mut self, way: Way, cx: &mut Context<Self>) {
+        let Some((_, found)) = self.found(cx) else {
+            return;
+        };
+        let place = found.step(self.finding.marked.as_ref(), way);
+        let marked = found.chats.get(place).map(|chat| chat.id.clone());
+        self.finding.marked = marked;
+        self.finding.scrolled.scroll_to_item(place);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Opens the chat the keys are at. The field keeps the keyboard, so
+    /// pressing the key once more sends no message that is still written.
+    fn open_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let marked = self.found(cx).and_then(|(_, found)| {
+            let place = found.place(self.finding.marked.as_ref());
+            found.chats.get(place).map(|chat| (*chat).clone())
+        });
+        let Some(chat) = marked else {
+            return;
+        };
+        self.back_to_the_chat(window, cx);
+        self.finding
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.open_saved(&chat, cx);
+    }
+
     /// The person picked how much the model reasons.
     pub(super) fn reason(&mut self, effort: Effort, cx: &mut Context<Self>) {
         self.intents.send(Intent::Reason { effort });
@@ -3272,7 +3380,9 @@ impl ChatWindow {
     /// Escape was pressed. It leaves what is in front first, then a field
     /// that is being written in, and only then stops the answer.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.front != Front::Chat {
+        if self.finding.is_focused(window, cx) {
+            self.leave_finding(window, cx);
+        } else if self.front != Front::Chat {
             self.back_to_the_chat(window, cx);
         } else if let Some(approval) = self.writing_no(window, cx) {
             self.leave_no(&approval, window, cx);
@@ -3346,6 +3456,9 @@ impl ChatWindow {
                 .map(|renaming| (&renaming.chat, &renaming.input)),
             note: self.chat_note.as_ref(),
             unfolded: &self.unfolded,
+            can_find: self.can_find(cx),
+            finding: &self.finding,
+            found: self.found(cx),
             now: format::now(),
         };
         v_flex()
@@ -3974,6 +4087,7 @@ impl Render for ChatWindow {
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleHelp, window, cx| this.toggle_help(window, cx)))
+            .on_action(cx.listener(|this, _: &FindChat, window, cx| this.find_chat(window, cx)))
             .bg(palette.bg)
             .text_color(palette.text)
             .typeset(Type::UI)

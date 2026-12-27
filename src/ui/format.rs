@@ -1675,6 +1675,8 @@ mod tests {
             conversation: acton_ai::types::ConversationId::new(),
             title: title.map(Arc::from),
             opening: opening.map(Arc::from),
+            latest: None,
+            findable: crate::library::Findable::default(),
             folder: None,
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),

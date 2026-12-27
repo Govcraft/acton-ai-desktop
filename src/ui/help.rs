@@ -89,6 +89,11 @@ pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<
                     "What the setup decides: when you are asked, the servers, the skills, the \
                      instructions and what is remembered.",
                 ),
+                entry(
+                    "F3",
+                    "Goes to the field over the saved chats, which finds one by its title or by \
+                     its first or last question.",
+                ),
                 entry("F1", "Opens this page, and closes it."),
             ],
         }),

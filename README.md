@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: open one to go on with it, start a new one, give one a title, delete one. Test cases come next.
+**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: find one by typing, open one to go on with it, start a new one, give one a title, delete one. Test cases come next.
 
 The aim is that what works in `acton-ai chat` works here too. [The command and the app, feature by feature](docs/cli-and-desktop.md) says how far that is, and how to try each feature in both.
 
@@ -276,6 +276,7 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 
 The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.
 
+- **Find a saved chat** is the field over the list. `F3` goes there. Each word you type has to be in the chat's title, or in the start of its first or its last question, in any order. An earlier version of a chat is found by itself. When the title does not show why a chat was found, its row has the part of the question. The up and down arrows go through what was found, `Enter` opens it, and `Esc` clears the field and then goes back to the message box. What was said in between is not searched.
 - **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved.
 - **New chat** starts one with nothing in it. It is saved with its first turn.
 - **Leaving a chat in which something still runs asks first.** Open, New chat and Choose a folder show a card that names what leaving stops: the answer that is arriving, each tool that runs, your own `!` command, and questions nobody answered. "Stay here" changes nothing, and everything goes on while the card is there. What had arrived of the answer is saved. Messages that were waiting come along in the message box of the other chat.
