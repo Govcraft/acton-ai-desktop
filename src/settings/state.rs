@@ -255,8 +255,9 @@ impl std::fmt::Display for Price {
 pub struct Asked {
     /// The setting it is about.
     pub key: Arc<str>,
-    /// How long it was to be kept.
-    pub keep: Keep,
+    /// How long it was to be kept. `None` for going back from a change that
+    /// was made for now.
+    pub keep: Option<Keep>,
     /// What became of it.
     pub standing: Standing,
 }
@@ -712,8 +713,8 @@ pub enum Effect {
 
 /// What the person wants done about a setting.
 enum Wish {
-    /// It is to have this value.
-    Have(Value),
+    /// It is to have this value, for this long.
+    Have(Value, Keep),
     /// What was changed about it for this run is to end.
     End,
 }
@@ -854,8 +855,8 @@ impl SettingsState {
     /// judge.
     fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
         let judged = self.judge(&key, written, keep);
-        let judged = judged.map(|(path, value)| (path, Wish::Have(value)));
-        self.ask(key, keep, judged)
+        let judged = judged.map(|(path, value)| (path, Wish::Have(value, keep)));
+        self.ask(key, Some(keep), judged)
     }
 
     /// The person asked for `key` to go back.
@@ -863,8 +864,8 @@ impl SettingsState {
         let found = self.entries.iter().find(|entry| entry.key == key);
         let way = found.and_then(|entry| {
             let (wish, keep) = match entry.back()? {
-                Back::ToWhatItWas => (Wish::End, Keep::ThisRun),
-                Back::ToTheDefault => (Wish::Have(Value::Unset), Keep::Saved),
+                Back::ToWhatItWas => (Wish::End, None),
+                Back::ToTheDefault => (Wish::Have(Value::Unset, Keep::Saved), Some(Keep::Saved)),
             };
             Some((Arc::clone(&entry.path), wish, keep))
         });
@@ -880,7 +881,7 @@ impl SettingsState {
     fn ask(
         &mut self,
         key: Arc<str>,
-        keep: Keep,
+        keep: Option<Keep>,
         judged: Result<(Arc<[String]>, Wish), String>,
     ) -> Vec<Effect> {
         // One at a time, so the line under the setting is about one
@@ -899,7 +900,7 @@ impl SettingsState {
             Ok((path, wish)) => {
                 let ask = self.next_ask(false);
                 effects.push(match wish {
-                    Wish::Have(value) => Effect::Change {
+                    Wish::Have(value, keep) => Effect::Change {
                         ask,
                         path,
                         value,
