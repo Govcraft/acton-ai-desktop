@@ -235,7 +235,7 @@ fn outcome_of(
         Err(error) => (
             Outcome::Failed {
                 reason: error.to_string(),
-                reached: error.cap_setting().map(|key| Arc::from(key.join("."))),
+                remedies: error.remedies().into(),
             },
             Vec::new(),
         ),
@@ -921,7 +921,8 @@ mod tests {
         assert!(
             matches!(
                 &outcome,
-                Outcome::Failed { reason, reached: None } if reason.contains("no route")
+                Outcome::Failed { reason, remedies }
+                    if reason.contains("no route") && remedies.is_empty()
             ),
             "{outcome:?}"
         );
@@ -929,16 +930,17 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_ran_into_a_cap_names_the_setting_that_holds_it() {
+    fn a_turn_that_failed_names_the_steps_that_may_put_it_right() {
         use acton_ai::error::ActonAIError;
-        use acton_ai::prelude::BudgetScope;
+        use acton_ai::prelude::{BudgetScope, Remedy};
 
         let error = ActonAIError::budget_exceeded(BudgetScope::Total, 5_000_000, 5_200_000);
         let (outcome, _) = outcome_of(Err(error), false, |_: &Usage| Cost::NotShown);
         assert!(
             matches!(
                 &outcome,
-                Outcome::Failed { reached: Some(key), .. } if &**key == "budget.total_usd"
+                Outcome::Failed { remedies, .. }
+                    if matches!(&remedies[..], [Remedy::RaiseCap { setting }] if setting.join(".") == "budget.total_usd")
             ),
             "{outcome:?}"
         );

@@ -37,6 +37,7 @@ use super::back::Returns;
 use super::came::{self, Seen};
 use super::format;
 use super::reason::{self, Reasons};
+use super::remedy::Fix;
 use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
@@ -82,9 +83,8 @@ pub struct Tooling {
     pub sent: bool,
     /// What there is to say about the records of the turns.
     pub records: Option<SharedString>,
-    /// Whether the last turn was refused for a cap that the settings page
-    /// can change.
-    pub cap: bool,
+    /// What the window can do about the last turn, where it failed.
+    pub fixes: Rc<[Fix]>,
     /// What going back shows. `None` in a chat whose files have no copies.
     pub returns: Option<Returns>,
     /// The window.

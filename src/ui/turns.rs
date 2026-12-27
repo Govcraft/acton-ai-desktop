@@ -397,7 +397,7 @@ mod tests {
             caps: Arc::default(),
             spend: None,
             unpriced: Arc::default(),
-            reached: None,
+            remedies: Arc::default(),
             changes: None,
             context: None,
             sent: None,

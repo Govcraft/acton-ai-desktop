@@ -168,6 +168,7 @@ A cap can be set and changed here too, in dollars for everything or for one prov
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
 - When a cap refuses a message, **Change the cap** under it opens the settings at that cap, whichever of them it was.
+- A message that failed for another reason has a button for what may put it right, where the window can do that: **Sign in with ChatGPT**, **Pick another model**, or **Start a new chat** once the chat no longer fits the model. None of them sends the message again. **Try again** does.
 - What the engine asks you to type is shown on the page and nowhere else. It is not in the chat, in a saved chat or in a log, so a model cannot read it.
 
 A **price** is two amounts, in dollars for a million tokens: one for input and one for output. Where a provider has none yet, the button says **Set a price**. Zero is a price, and the amounts are written like a cap in dollars.

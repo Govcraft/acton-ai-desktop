@@ -1176,7 +1176,7 @@ impl Engine {
             caps,
             spend,
             unpriced,
-            reached: None,
+            remedies: Arc::default(),
             changes: start.changes,
             sent: context.clone().map(WasSent::last),
             context,

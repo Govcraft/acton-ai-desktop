@@ -16,6 +16,7 @@ use acton_ai::config::{
     SettingsOutcome, WithdrawChange,
 };
 use acton_ai::llm::ReasoningEffort;
+use acton_ai::prelude::Remedy;
 use acton_ai::session::note::{Cost, Dollars, TokenCap};
 use acton_ai::types::SettingsTicket;
 use acton_ai_desktop::account::Remembered;
@@ -931,7 +932,7 @@ async fn a_cap_in_dollars_on_one_provider_holds_that_provider() -> Outcome {
     })
     .await?;
     assert_eq!(rig.local.requests().len(), 1);
-    assert_eq!(view.reached.as_deref(), Some(ONE_SPENDS));
+    assert_eq!(view.remedies[..], [raise(ONE_SPENDS)]);
 
     // The other provider goes on.
     page.chat.send(ChatIntent::AnswerWith {
@@ -1102,7 +1103,7 @@ async fn a_spend_cap_that_is_lowered_counts_at_once_and_needs_no_word() -> Outco
     .await?;
     assert_eq!(rig.local.requests().len(), 1);
     // The chat names the setting that refused it, for the window to offer.
-    assert_eq!(page.said.latest().reached.as_deref(), Some(SPEND));
+    assert_eq!(page.said.latest().remedies[..], [raise(SPEND)]);
 
     page.engine.shutdown().await?;
     Ok(())
@@ -1489,4 +1490,11 @@ async fn a_change_the_keeper_holds_after_its_time_was_up_is_given_back() -> Outc
     app.shutdown_all().await?;
     page.engine.shutdown().await?;
     Ok(())
+}
+
+/// The step for a message that the cap under `key` refused.
+fn raise(key: &str) -> Remedy {
+    Remedy::RaiseCap {
+        setting: key.split('.').map(str::to_owned).collect(),
+    }
 }

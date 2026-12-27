@@ -19,6 +19,7 @@ use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::{Goes, Waiting};
 use acton_ai::kept_files::TurnChanges;
 use acton_ai::policy::Refused;
+use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
@@ -416,9 +417,9 @@ pub struct ChatView {
     /// The providers whose answers cost money and that have no price, by
     /// name, as the engine has its prices now.
     pub unpriced: Arc<[String]>,
-    /// The setting that holds the cap the last turn was refused for, by
-    /// its key. `None` once something else was started.
-    pub reached: Option<Arc<str>>,
+    /// What the person can do about the last turn, where it failed and the
+    /// engine can say. Empty once something else was started.
+    pub remedies: Arc<[Remedy]>,
     /// What happens now to a call that can change something. `None`
     /// where the engine asks the window about no call, and before a
     /// session has said.
@@ -513,9 +514,8 @@ pub enum Outcome {
     Failed {
         /// Why, in the engine's words.
         reason: String,
-        /// The setting that holds the cap the engine refused a request
-        /// for, by its key, where that is why.
-        reached: Option<Arc<str>>,
+        /// What the person can do about it, where the engine can say.
+        remedies: Arc<[Remedy]>,
     },
 }
 
@@ -1234,7 +1234,10 @@ impl Arrived {
                 said,
                 turn: named,
             },
-            Outcome::Failed { reason, reached: _ } => Row {
+            Outcome::Failed {
+                reason,
+                remedies: _,
+            } => Row {
                 id: answer,
                 role: Role::Assistant,
                 text: Arc::from(streamed),
@@ -1338,8 +1341,8 @@ pub struct ChatState {
     spend: Option<Dollars>,
     /// The providers whose answers cost money and that have no price.
     unpriced: Arc<[String]>,
-    /// The setting that holds the cap the last turn was refused for.
-    reached: Option<Arc<str>>,
+    /// What the person can do about the last turn, where it failed.
+    remedies: Arc<[Remedy]>,
     /// What happens to a call that can change something, where the
     /// engine asks the window about one. The engine's approval setting
     /// can change it while the engine runs.
@@ -1478,11 +1481,11 @@ impl ChatState {
         self
     }
 
-    /// The same conversation, whose last turn was refused for the cap this
-    /// setting holds.
+    /// The same conversation, whose last turn failed in a way these steps
+    /// may put right.
     #[must_use]
-    pub fn refused_for(mut self, reached: Option<Arc<str>>) -> Self {
-        self.reached = reached;
+    pub fn put_right_by(mut self, remedies: Arc<[Remedy]>) -> Self {
+        self.remedies = remedies;
         self
     }
 
@@ -1814,7 +1817,7 @@ impl ChatState {
             caps: Arc::clone(&self.caps),
             spend: self.spend,
             unpriced: Arc::clone(&self.unpriced),
-            reached: self.reached.clone(),
+            remedies: Arc::clone(&self.remedies),
             changes: self.changes,
             context: self.look.last().cloned(),
             sent: self.look.shown(),
@@ -1902,7 +1905,7 @@ impl ChatState {
     /// Runs the person's own command.
     fn run(&mut self, id: EntryId, command: &str, at: Instant) -> Vec<Effect> {
         let command: Arc<str> = Arc::from(command);
-        self.reached = None;
+        self.remedies = Arc::default();
         self.returning.started();
         self.running = Some(Running {
             id: id.clone(),
@@ -2019,7 +2022,7 @@ impl ChatState {
 
     /// Starts the turn that fills `answer`.
     fn begin(&mut self, answer: EntryId, text: String, again: bool, at: Instant) -> Vec<Effect> {
-        self.reached = None;
+        self.remedies = Arc::default();
         self.records = None;
         self.returning.started();
         self.live = Some(Live {
@@ -2400,9 +2403,9 @@ impl ChatState {
         };
         let elapsed = at.saturating_duration_since(live.started);
         let failed = matches!(outcome, Outcome::Failed { .. });
-        self.reached = match &outcome {
-            Outcome::Failed { reached, .. } => reached.clone(),
-            Outcome::Answered { .. } | Outcome::Stopped => None,
+        self.remedies = match &outcome {
+            Outcome::Failed { remedies, .. } => Arc::clone(remedies),
+            Outcome::Answered { .. } | Outcome::Stopped => Arc::default(),
         };
         let outcome = self.once(outcome);
         // Whatever still waits for an answer will never get one.
@@ -2466,7 +2469,7 @@ impl ChatState {
             caps: Arc::clone(&self.caps),
             spend: self.spend,
             unpriced: Arc::clone(&self.unpriced),
-            reached: None,
+            remedies: Arc::default(),
             changes: self.changes,
             look: Look::default(),
             records: None,
@@ -2878,7 +2881,7 @@ mod tests {
     fn failed() -> Outcome {
         Outcome::Failed {
             reason: "refused".to_owned(),
-            reached: None,
+            remedies: Arc::default(),
         }
     }
 
@@ -3084,7 +3087,7 @@ mod tests {
             (
                 Outcome::Failed {
                     reason: "no route".to_owned(),
-                    reached: None,
+                    remedies: Arc::default(),
                 },
                 Ending::Failed(Arc::from("no route")),
             ),
@@ -3387,21 +3390,21 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_a_cap_refused_names_the_cap_until_something_else_starts() {
+    fn a_failed_turn_names_the_steps_until_something_else_starts() {
         let start = Instant::now();
-        let cap: Arc<str> = Arc::from("budget.total_usd");
+        let steps: Arc<[Remedy]> = Arc::from([Remedy::Shorten]);
         let refused = || {
             let mut state = ChatState::new();
             let (answer, _) = submit(&mut state, "hi", start);
             state.apply(Event::Finished {
                 answer,
                 outcome: Outcome::Failed {
-                    reason: "the cap is reached".to_owned(),
-                    reached: Some(Arc::clone(&cap)),
+                    reason: "it no longer fits".to_owned(),
+                    remedies: Arc::clone(&steps),
                 },
                 at: start,
             });
-            assert_eq!(state.view().reached.as_ref(), Some(&cap));
+            assert_eq!(state.view().remedies, steps);
             state
         };
 
@@ -3413,16 +3416,16 @@ mod tests {
             at: start,
         });
         assert!(state.view().live.is_some());
-        assert_eq!(state.view().reached, None);
+        assert!(state.view().remedies.is_empty());
 
         let mut state = refused();
         submit(&mut state, "!ls", start);
         assert!(state.view().running.is_some());
-        assert_eq!(state.view().reached, None);
+        assert!(state.view().remedies.is_empty());
 
         // A session that is started again still knows.
-        let again = ChatState::new().refused_for(Some(Arc::clone(&cap)));
-        assert_eq!(again.view().reached, Some(cap));
+        let again = ChatState::new().put_right_by(Arc::clone(&steps));
+        assert_eq!(again.view().remedies, steps);
     }
 
     #[test]
@@ -3439,7 +3442,7 @@ mod tests {
             answer,
             outcome: Outcome::Failed {
                 reason: "the model went away".to_owned(),
-                reached: None,
+                remedies: Arc::default(),
             },
             at: start,
         });
@@ -3779,7 +3782,7 @@ mod tests {
             (
                 Outcome::Failed {
                     reason: "no".to_owned(),
-                    reached: None,
+                    remedies: Arc::default(),
                 },
                 false,
             ),
@@ -4801,7 +4804,7 @@ mod tests {
             answer: turn,
             outcome: Outcome::Failed {
                 reason: "the model went away".to_owned(),
-                reached: None,
+                remedies: Arc::default(),
             },
             at: start + LATER,
         });
@@ -5060,7 +5063,7 @@ mod tests {
             Outcome::Stopped,
             Outcome::Failed {
                 reason: "the model refused".to_owned(),
-                reached: None,
+                remedies: Arc::default(),
             },
         ] {
             let mut state = ChatState::new();

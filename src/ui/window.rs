@@ -10,6 +10,7 @@ use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put};
+use acton_ai::prelude::Remedy;
 use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::{ProposalId, TurnId};
@@ -33,6 +34,7 @@ use super::facts::FactsPanel;
 use super::picker::{self, Shown};
 use super::queued::{self, WaitsFor};
 use super::reason::{self, Reason, Written};
+use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
@@ -306,8 +308,8 @@ pub struct ChatWindow {
     /// The providers whose answers cost money and that have no price, as
     /// the session last published it.
     unpriced: Arc<[String]>,
-    /// The setting that holds the cap the last turn was refused for.
-    reached: Option<Arc<str>>,
+    /// What may put the last turn right, where it failed.
+    remedies: Arc<[Remedy]>,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
@@ -722,7 +724,7 @@ impl ChatWindow {
             caps: view.caps,
             spend: view.spend,
             unpriced: view.unpriced,
-            reached: view.reached,
+            remedies: view.remedies,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
@@ -1198,26 +1200,43 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The setting that holds the cap the last turn was refused for,
-    /// where the settings page can change it.
-    fn cap_to_change(&self) -> Option<Arc<str>> {
-        let key = self.reached.as_ref()?;
-        let entry = self
-            .settings
-            .entries
-            .iter()
-            .find(|entry| entry.key == *key)?;
-        (offer(entry, &self.answers, &self.tools) == SettingOffer::Change).then(|| Arc::clone(key))
+    /// What the window can do now about the last turn, where it failed.
+    fn fixes(&self) -> Vec<Fix> {
+        let signs_in = self.account_intents.is_some()
+            && self
+                .signed
+                .as_ref()
+                .is_some_and(|signed| signed.phase.takes_a_sign_in());
+        remedy::fixes(&self.remedies, signs_in, |key| {
+            let entry = self
+                .settings
+                .entries
+                .iter()
+                .find(|entry| *entry.key == *key);
+            entry.is_some_and(|entry| {
+                offer(entry, &self.answers, &self.tools) == SettingOffer::Change
+            })
+        })
     }
 
-    /// Opens the settings at the cap the last turn was refused for, with
-    /// its field open. The person decides what it becomes.
-    pub(super) fn show_the_cap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.cap_to_change() else {
-            return;
-        };
-        self.turn_to(Front::Settings, window, cx);
-        self.edit_setting(&key, window, cx);
+    /// Takes a step the person pressed the button of. None of them sends
+    /// the message again: that is the person's to do.
+    pub(super) fn take(&mut self, fix: &Fix, window: &mut Window, cx: &mut Context<Self>) {
+        match fix {
+            // The settings open at the cap with its field open, and the
+            // person decides what it becomes.
+            Fix::ChangeTheCap(key) => {
+                self.turn_to(Front::Settings, window, cx);
+                self.edit_setting(key, window, cx);
+            }
+            Fix::SignIn => {
+                if let Some(account) = &self.account_intents {
+                    account.send(AccountIntent::SignIn { another: false });
+                }
+            }
+            Fix::PickModel => self.show_the_pick(window, cx),
+            Fix::NewChat => self.new_chat(cx),
+        }
     }
 
     /// Opens a field for a new value of the setting under `key`, holding
@@ -1803,7 +1822,7 @@ impl ChatWindow {
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
         self.unpriced = Arc::clone(&view.unpriced);
-        self.reached.clone_from(&view.reached);
+        self.remedies = Arc::clone(&view.remedies);
         self.sent.clone_from(&view.sent);
         self.records.clone_from(&view.records);
         let card = self.follow_back(view);
@@ -2788,7 +2807,7 @@ impl ChatWindow {
                 .records
                 .as_ref()
                 .map(|news| format::records_news(news).into()),
-            cap: self.cap_to_change().is_some(),
+            fixes: self.fixes().into(),
             returns: self.goes_back.any().then(|| Returns {
                 chat: self.goes_back.chat,
                 open: self.back.clone(),

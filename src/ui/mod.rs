@@ -22,6 +22,7 @@ mod picker;
 mod proposal;
 mod queued;
 mod reason;
+mod remedy;
 mod remembered;
 mod reveal;
 mod sent;

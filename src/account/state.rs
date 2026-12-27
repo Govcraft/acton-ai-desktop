@@ -168,6 +168,20 @@ pub struct AccountView {
     pub notice: Option<Notice>,
 }
 
+impl Phase {
+    /// Whether a sign-in can start: nobody is signed in and nothing is
+    /// under way, or somebody is without the plan. Signing in again is how
+    /// they allow it.
+    #[must_use]
+    pub const fn takes_a_sign_in(&self) -> bool {
+        match self {
+            Self::SignedOut { .. } => true,
+            Self::SignedIn { who, .. } => !who.plan,
+            _ => false,
+        }
+    }
+}
+
 impl Default for AccountView {
     fn default() -> Self {
         Self {
@@ -602,13 +616,8 @@ impl AccountState {
     }
 
     fn sign_in(&mut self, attempt: AttemptId, another: bool) -> Vec<Effect> {
-        let may = match &self.phase {
-            Phase::SignedOut { .. } => true,
-            // Signed in without the plan: signing in again is how the
-            // person allows it.
-            Phase::SignedIn { who, .. } => !who.plan || another,
-            _ => false,
-        };
+        let may =
+            self.phase.takes_a_sign_in() || another && matches!(self.phase, Phase::SignedIn { .. });
         if !may {
             return Vec::new();
         }

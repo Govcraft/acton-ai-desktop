@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use acton_ai::prelude::Remedy;
 use acton_ai::session::note::TokenCap;
 use acton_ai_desktop::account::choice::{self, Choice};
 use acton_ai_desktop::account::{
@@ -1180,7 +1181,7 @@ async fn one_cap_on_the_sign_in_holds_every_model_of_the_plan() -> Outcome {
         "{:?}",
         view.settled[5].ending
     );
-    assert_eq!(view.reached.as_deref(), Some("budget.chatgpt_tokens"));
+    assert_eq!(view.remedies[..], [raise("budget.chatgpt_tokens")]);
     assert_eq!(stand_in.with(|service| service.bearers.len()), sent);
 
     opened.engine.shutdown().await?;
@@ -1306,4 +1307,11 @@ async fn a_token_of_the_sign_in_never_reaches_a_saved_chat() -> Outcome {
     chats_closing.close().await;
     rig.closing.close().await;
     Ok(())
+}
+
+/// The step for a message that the cap under `key` refused.
+fn raise(key: &str) -> Remedy {
+    Remedy::RaiseCap {
+        setting: key.split('.').map(str::to_owned).collect(),
+    }
 }

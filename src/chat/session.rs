@@ -572,7 +572,7 @@ pub fn configure(
     };
     // What the last turn sent is known to nobody else.
     let context = feed.borrow().context.clone();
-    let reached = feed.borrow().reached.clone();
+    let remedies = Arc::clone(&feed.borrow().remedies);
     // Nor is what the person allowed for good. A rule that changed since
     // took it out of what was published.
     let always = Arc::clone(&feed.borrow().always);
@@ -590,7 +590,7 @@ pub fn configure(
         .counting(caps)
         .spending(spend)
         .missing_prices(unpriced.unwrap_or_default())
-        .refused_for(reached)
+        .put_right_by(remedies)
         .ruled(changes)
         .listing(start.changes == Some(Changes::AsListed))
         .keeping_files(start.copies.is_some(), ends_in_a_note(&history))
