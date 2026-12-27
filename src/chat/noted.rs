@@ -69,7 +69,7 @@ fn kept_consent(consent: &Consent) -> note::Consent {
         Consent::NotAsked => note::Consent::NotAsked,
         Consent::Allowed => note::Consent::Allowed,
         Consent::AlwaysAllowed => note::Consent::AlwaysAllowed,
-        Consent::Declined => note::Consent::Declined,
+        Consent::Declined { .. } | Consent::DeclinedAlready => note::Consent::Declined,
         // A question that is still up when its turn is saved was never
         // answered.
         Consent::Asking { .. } | Consent::Unanswered => note::Consent::Unanswered,
@@ -182,7 +182,7 @@ fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
             note::Consent::NotAsked => Consent::NotAsked,
             note::Consent::Allowed => Consent::Allowed,
             note::Consent::AlwaysAllowed => Consent::AlwaysAllowed,
-            note::Consent::Declined => Consent::Declined,
+            note::Consent::Declined => Consent::Declined { words: None },
             // And whatever word a later version has for it.
             _ => Consent::Unanswered,
         },
@@ -544,7 +544,12 @@ mod tests {
                     Consent::NotAsked,
                     returned(json!({ "text": "fourteen lines" })),
                 ),
-                call("write_file", 12, Consent::Declined, Progress::Unfinished),
+                call(
+                    "write_file",
+                    12,
+                    Consent::Declined { words: None },
+                    Progress::Unfinished,
+                ),
                 call(
                     "bash",
                     12,

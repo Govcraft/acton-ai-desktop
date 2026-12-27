@@ -18,6 +18,7 @@ mod own_command;
 mod picker;
 mod proposal;
 mod queued;
+mod reason;
 mod remembered;
 mod reveal;
 mod sent;

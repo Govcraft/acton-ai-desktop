@@ -2,10 +2,11 @@
 //! through the real engine and the real actors, with no window.
 //!
 //! A model that is told no often sends the very same call again at once.
-//! The engine's turn remembers a call that was refused in the words it
-//! knows as a person's no, and refuses the same call again without
-//! calling the hook. The window's gate is that hook, so the person is
-//! asked once.
+//! The engine's turn remembers a call the person said a plain no to, and
+//! refuses the same call again without calling the hook. The window's gate
+//! is that hook, so the person is asked once. A no with words is another
+//! matter: the model reads them and may do as they say, so the same call
+//! can come up again and is asked about.
 //!
 //! The model is a server of the test's own on this machine. In one turn it
 //! asks to write `note.txt`, asks for the very same call again, asks to
@@ -217,9 +218,72 @@ async fn a_declined_call_sent_again_is_refused_and_the_person_is_asked_once() ->
     assert_eq!(
         calls,
         [
-            ("note.txt", &Consent::Declined, false),
-            ("note.txt", &Consent::Declined, false),
+            ("note.txt", &Consent::Declined { words: None }, false),
+            ("note.txt", &Consent::DeclinedAlready, false),
             ("other.txt", &Consent::Allowed, true),
+        ]
+    );
+
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn words_with_a_no_reach_the_model_and_the_same_call_may_come_up_again() -> Outcome {
+    const WORDS: &str = "keep a copy of the old note first";
+    let model = MockServer::start_looping(vec![
+        write("call_1", "note.txt"),
+        // The very same call, once the person's words were seen to.
+        write("call_2", "note.txt"),
+        Round::text("Done."),
+    ])
+    .await;
+    let folder = tempfile::tempdir()?;
+    let (engine, mut bridge) = open(&model, folder.path()).await?;
+
+    bridge.intents.send(Intent::Submit {
+        text: "Write the note.".to_owned(),
+    });
+    let view = said(&mut bridge.feed, "the first question", |view| {
+        !questions(view).is_empty()
+    })
+    .await?;
+    let (_, first) = questions(&view).remove(0);
+    bridge.intents.send(Intent::Answer {
+        approval: first.clone(),
+        answer: Answer::no_saying(WORDS),
+    });
+
+    let view = said(&mut bridge.feed, "the same question again", |view| {
+        questions(view)
+            .iter()
+            .any(|(_, approval)| *approval != first)
+    })
+    .await?;
+    assert!(!folder.path().join("note.txt").exists());
+    let (path, second) = questions(&view).remove(0);
+    assert_eq!(path, "note.txt");
+    bridge.intents.send(Intent::Answer {
+        approval: second,
+        answer: Answer::Yes,
+    });
+    let view = said(&mut bridge.feed, "the answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+
+    assert!(folder.path().join("note.txt").exists());
+    let told = told(&model);
+    assert!(told.iter().any(|result| result.contains(WORDS)), "{told:?}");
+    let answer = view.settled.last().ok_or("no answer was settled")?;
+    let consents: Vec<&Consent> = answer.tools.iter().map(|tool| &tool.consent).collect();
+    assert_eq!(
+        consents,
+        [
+            &Consent::Declined {
+                words: Some(WORDS.into())
+            },
+            &Consent::Allowed
         ]
     );
 

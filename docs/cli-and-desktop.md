@@ -34,6 +34,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Run a command of your own | `!git status`. The model reads it with your next message. Esc stops it | The same. The send button reads **Run**, and **Show all** has the output that does not fit |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
+| Say why with a no, or what to do instead | Ask it to write `notes.txt`, press Tab on the question, type `call it todo.txt` and press Enter | The same request, then **Deny and say why**, type the same and press Enter |
 | Be asked, or refuse every change | `/settings approval deny --session` | **Settings**, **approval**, **Change**. `auto` is not offered: the window always asks |
 | Use the tools of an MCP server | A `[mcp_servers.NAME]` section, then ask for something the server does, and answer the question | The same section and the same request. **Settings** lists the servers and their tools |
 | Search the web, and see which pages an answer drew on | Ask about something recent. A `[web_search]` section names the service | The same request and the same section. **Sources** is under the answer |
@@ -70,7 +71,6 @@ The engine's library has what this needs.
 
 | What | How to see it in the command | What the app lacks |
 | --- | --- | --- |
-| Say why with a no, or what to do instead | Tab on the question about a call, then type and press Enter | **Deny** takes no words |
 | Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | The settings page has no place for two amounts |
 | A picture with a message | `acton-ai chat -m "What is this?" --image FILE` | No way to add one |
 

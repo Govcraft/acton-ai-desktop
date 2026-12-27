@@ -79,26 +79,7 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
         }),
         Some(Section {
             name: "IN THE CHAT",
-            entries: vec![
-                entry(
-                    "A line that names a tool",
-                    "Click it to see what the model asked for and what came back.",
-                ),
-                entry(
-                    "Try again, Ask again",
-                    "Under the last question: goes on after a stop or a failure, or asks once \
-                     more. You can pick another model first.",
-                ),
-                entry(
-                    "What the model was sent",
-                    "Under the last question: what the request carried, and what of the chat the \
-                     model no longer had.",
-                ),
-                entry(
-                    "Sources",
-                    "Under an answer that searched the web: the pages it drew on.",
-                ),
-            ],
+            entries: in_the_chat(tools),
         }),
         Some(Section {
             name: "AROUND THE CHAT",
@@ -119,6 +100,45 @@ pub fn sections(tools: &Tools, memory: &MemoryView) -> Vec<Section> {
                 entry("F1", "Opens this page, and closes it."),
             ],
         }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What the lines and the buttons of a chat with these tools do.
+fn in_the_chat(tools: &Tools) -> Vec<Entry> {
+    let asks = matches!(
+        tools,
+        Tools::On {
+            changes: Changes::Ask,
+            ..
+        }
+    );
+    [
+        Some(entry(
+            "A line that names a tool",
+            "Click it to see what the model asked for and what came back.",
+        )),
+        asks.then_some(entry(
+            "Deny and say why",
+            "Under a call that waits for your answer: says no, and tells the model why or \
+             what to do instead.",
+        )),
+        Some(entry(
+            "Try again, Ask again",
+            "Under the last question: goes on after a stop or a failure, or asks once \
+             more. You can pick another model first.",
+        )),
+        Some(entry(
+            "What the model was sent",
+            "Under the last question: what the request carried, and what of the chat the \
+             model no longer had.",
+        )),
+        Some(entry(
+            "Sources",
+            "Under an answer that searched the web: the pages it drew on.",
+        )),
     ]
     .into_iter()
     .flatten()
@@ -285,6 +305,20 @@ mod tests {
             sections(&Tools::Off(NoFolder::Home), &remembering()).len(),
             sections(&on(Changes::Ask), &remembering()).len() - 1
         );
+    }
+
+    #[test]
+    fn a_no_with_words_is_named_only_where_the_person_is_asked() {
+        let named = |changes| {
+            sections(&on(changes), &remembering())
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| entry.with == "Deny and say why")
+        };
+
+        assert!(named(Changes::Ask));
+        assert!(!named(Changes::Refuse));
+        assert!(!named(Changes::AsListed));
     }
 
     #[test]

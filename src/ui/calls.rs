@@ -6,8 +6,8 @@
 //! returned, and clicking again closes it.
 //!
 //! A call that waits for a yes is open and stays open. It shows what will
-//! run, where, and what the sandbox really keeps in, above the three answers
-//! the `acton-ai` command also offers. A long command or change shows its
+//! run, where, and what the sandbox really keeps in, above the answers the
+//! `acton-ai` command also offers. A long command or change shows its
 //! start and its end with a count of what is between, and all of it on a
 //! click. A call too long to show in full cannot be allowed from here.
 //!
@@ -22,7 +22,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use acton_ai::approval::{Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, outcome};
+use acton_ai::approval::{
+    Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, make_safe, outcome,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
@@ -33,6 +35,7 @@ use serde_json::Value;
 
 use super::came::{self, Seen};
 use super::format;
+use super::reason::{self, Reasons};
 use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
@@ -72,6 +75,8 @@ pub struct Tooling {
     /// The MCP servers whose tools the model has. Neither the folder nor
     /// the sandbox holds a call to one of those.
     pub servers: Arc<[Server]>,
+    /// What the person is writing to go with a no.
+    pub reasons: Rc<Reasons>,
     /// Whether there is anything to show of what the last turn sent.
     pub sent: bool,
     /// The window.
@@ -99,7 +104,9 @@ pub enum Standing {
 #[must_use]
 pub const fn standing(tool: &ToolCall) -> Standing {
     match (&tool.consent, &tool.progress) {
-        (Consent::Declined | Consent::Unanswered, _) => Standing::DidNotRun,
+        (Consent::Declined { .. } | Consent::DeclinedAlready | Consent::Unanswered, _) => {
+            Standing::DidNotRun
+        }
         (Consent::Asking { .. }, Progress::Running) => Standing::Asking,
         (_, Progress::Running) => Standing::Running,
         (_, Progress::Finished { success: true, .. }) => Standing::Succeeded,
@@ -134,9 +141,13 @@ const SUMMARY_MAX: usize = 72;
 /// went.
 #[must_use]
 pub fn note(tool: &ToolCall) -> String {
-    let allowed = match tool.consent {
+    let allowed = match &tool.consent {
         Consent::Asking { .. } => return "needs your OK".to_owned(),
-        Consent::Declined => return "declined by you · did not run".to_owned(),
+        Consent::Declined { words: Some(words) } => {
+            return format!("declined by you: {}", shown::one_line(words, SUMMARY_MAX));
+        }
+        Consent::Declined { words: None } => return "declined by you · did not run".to_owned(),
+        Consent::DeclinedAlready => return "already declined by you · did not run".to_owned(),
         Consent::Unanswered => return "not answered · did not run".to_owned(),
         Consent::NotAsked => None,
         Consent::Allowed => Some("allowed by you"),
@@ -461,10 +472,20 @@ fn details(
         }
     };
     let (given, seen) = given(key, tool, extent(key), palette);
+    // What came back of a no with words is those words once more.
+    let said = match &tool.consent {
+        Consent::Declined { words: Some(words) } => Some(
+            v_flex()
+                .gap(space::S1)
+                .child(label("YOU SAID", palette))
+                .child(block(format!("{key}-said"), &make_safe(words))),
+        ),
+        _ => None,
+    };
     let returned = match &tool.progress {
         Progress::Finished {
             summary, output, ..
-        } => {
+        } if said.is_none() => {
             let key = result_key(key);
             let (text, seen) = came::result(output.as_deref(), summary, extent(&key));
             Some(
@@ -477,7 +498,7 @@ fn details(
                     )),
             )
         }
-        Progress::Running | Progress::Unfinished => None,
+        Progress::Finished { .. } | Progress::Running | Progress::Unfinished => None,
     };
     // A call of a chat that was opened again, of which the chat kept
     // only the start: nobody should take that start for all of it.
@@ -499,6 +520,7 @@ fn details(
         .children(extent_note(
             key, &tool.name, "call", turn, seen, tooling, palette,
         ))
+        .children(said)
         .children(returned)
         .children(saved);
     (details, seen)
@@ -519,10 +541,14 @@ struct Question<'a> {
 /// person is asked about every time has no "always".
 ///
 /// `readable` says whether all of the call can be shown. One that cannot be
-/// read in full cannot be allowed: only "Deny" answers it.
+/// read in full cannot be allowed: only a no answers it.
+///
+/// While the person writes what goes with a no, the field stands in place
+/// of the buttons.
 fn answers(
     question: Question<'_>,
     tool: &ToolCall,
+    turn: usize,
     readable: bool,
     tooling: &Tooling,
     palette: Palette,
@@ -549,11 +575,11 @@ fn answers(
             .disabled(!open || (allows && !readable))
             .on_click(move |_, view, cx| {
                 let _ = window.update(cx, |this, cx| {
-                    this.answer(approval.clone(), answer, view, cx);
+                    this.answer(approval.clone(), answer.clone(), view, cx);
                 });
             })
     };
-    v_flex()
+    let card = v_flex()
         .gap(space::S3)
         .child(
             div()
@@ -573,27 +599,51 @@ fn answers(
                         .child(name.clone()),
                 )
                 .child("to run this?"),
-        )
-        .child(
-            h_flex()
-                .gap(space::S3)
-                .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
-                .children((!each_time).then(|| {
-                    button(
-                        "always",
-                        "Always allow this tool".to_owned(),
-                        Answer::Always,
-                    )
-                    .outline()
-                }))
-                .child(button("no", "Deny".to_owned(), Answer::No).ghost()),
-        )
-        .child(
-            div()
-                .typeset(Type::SMALL)
-                .text_color(palette.mute)
-                .child(format::answers_note(readable, each_time)),
-        )
+        );
+    if let Some(written) = tooling.reasons.get(approval) {
+        return card.child(reason::field(
+            approval,
+            &name,
+            written,
+            &tooling.window,
+            palette,
+        ));
+    }
+    let say = (tooling.window.clone(), approval.clone());
+    card.child(
+        h_flex()
+            .flex_wrap()
+            .gap(space::S3)
+            .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
+            .children((!each_time).then(|| {
+                button(
+                    "always",
+                    "Always allow this tool".to_owned(),
+                    Answer::Always,
+                )
+                .outline()
+            }))
+            .child(button("no", "Deny".to_owned(), Answer::No).ghost())
+            .child(
+                Button::new(SharedString::from(format!("{approval}-why")))
+                    .label("Deny and say why")
+                    .ghost()
+                    .small()
+                    .disabled(!open)
+                    .on_click(move |_, view, cx| {
+                        let (window, approval) = &say;
+                        let _ = window.update(cx, |this, cx| {
+                            this.write_no(approval.clone(), turn, view, cx);
+                        });
+                    }),
+            ),
+    )
+    .child(
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(format::answers_note(readable, each_time)),
+    )
 }
 
 /// One call of an answer.
@@ -699,26 +749,27 @@ pub fn call(
             })
     };
 
-    let body = opened.then(|| {
-        let border = if asking.is_some() {
-            palette.warn
-        } else {
-            palette.line
-        };
-        let (details, seen) = details(&key, tool, turn, tooling, palette);
-        v_flex()
-            .ml(size::INDENT)
-            .mt(space::S3)
-            .p(space::S4)
-            .gap(space::S4)
-            .rounded(size::RADIUS)
-            .border_1()
-            .border_color(border)
-            .child(details)
-            .children(
-                asking.map(|question| answers(question, tool, seen.readable(), tooling, palette)),
-            )
-    });
+    let body =
+        opened.then(|| {
+            let border = if asking.is_some() {
+                palette.warn
+            } else {
+                palette.line
+            };
+            let (details, seen) = details(&key, tool, turn, tooling, palette);
+            v_flex()
+                .ml(size::INDENT)
+                .mt(space::S3)
+                .p(space::S4)
+                .gap(space::S4)
+                .rounded(size::RADIUS)
+                .border_1()
+                .border_color(border)
+                .child(details)
+                .children(asking.map(|question| {
+                    answers(question, tool, turn, seen.readable(), tooling, palette)
+                }))
+        });
 
     // Said without opening the call: the search did not happen, and only
     // the person can change that.
@@ -889,8 +940,24 @@ mod tests {
         );
         assert_eq!(line(asking(), Progress::Running), "needs your OK");
         assert_eq!(
-            line(Consent::Declined, finished(false, "refused")),
+            line(
+                Consent::Declined { words: None },
+                finished(false, "refused")
+            ),
             "declined by you · did not run"
+        );
+        assert_eq!(
+            line(
+                Consent::Declined {
+                    words: Some(Arc::from("use spaces,\nnot tabs")),
+                },
+                finished(false, "refused")
+            ),
+            "declined by you: use spaces, not tabs"
+        );
+        assert_eq!(
+            line(Consent::DeclinedAlready, finished(false, "refused")),
+            "already declined by you · did not run"
         );
         assert_eq!(
             line(Consent::Unanswered, Progress::Unfinished),
@@ -932,7 +999,11 @@ mod tests {
         assert_eq!(marked(&ended(1)), Standing::Failed);
         assert_eq!(note(&ended(1)), "exit 1");
         // What the person refused stays that, whatever came back.
-        let refused = tool(0, Consent::Declined, finished(false, "refused"));
+        let refused = tool(
+            0,
+            Consent::Declined { words: None },
+            finished(false, "refused"),
+        );
         assert_eq!(marked(&refused), Standing::DidNotRun);
     }
 
@@ -954,7 +1025,7 @@ mod tests {
             Standing::Failed
         );
         assert_eq!(
-            stands(Consent::Declined, finished(false, "")),
+            stands(Consent::Declined { words: None }, finished(false, "")),
             Standing::DidNotRun
         );
         assert_eq!(

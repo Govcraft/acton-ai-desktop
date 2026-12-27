@@ -240,7 +240,10 @@ async fn a_no_never_reaches_the_server() -> Outcome {
     ask(&opened.bridge);
     let view = answer(&mut opened.bridge, Answer::No).await?;
 
-    assert_eq!(view.settled[1].tools[0].consent, Consent::Declined);
+    assert_eq!(
+        view.settled[1].tools[0].consent,
+        Consent::Declined { words: None }
+    );
     assert_eq!(rig.log(), ["started"]);
     opened.engine.shutdown().await?;
     Ok(())

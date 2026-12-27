@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::Waiting;
+use acton_ai::policy::Refused;
 use acton_ai::record::ContextFigures;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
@@ -570,6 +571,8 @@ pub enum Event {
         summary: Arc<str>,
         /// Everything the tool returned, when the engine kept it.
         output: Option<Arc<Value>>,
+        /// Why it did not run, when it was refused.
+        refused: Option<Refused>,
     },
     /// The project's memory was looked at before the question went out.
     Remembered {
@@ -742,13 +745,15 @@ pub enum Effect {
 }
 
 /// Whether a call may run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ruling {
     /// It may.
     Approve,
     /// It may, because the setup lists the tool. Nobody was asked.
     AsListed,
-    /// It may not, and why.
+    /// It may not: the person said no, with these words or none.
+    Decline(Option<Arc<str>>),
+    /// It may not though nobody said no, and why.
     Refuse(Refusal),
 }
 
@@ -810,25 +815,6 @@ impl Live {
             .iter_mut()
             .rev()
             .find(|tool| tool.call.call.as_ref() == call && tool.call.is_running())
-    }
-
-    /// Whether the running call `call` was never put to the person and
-    /// is, tool and arguments, a call they declined earlier in this turn.
-    fn declined_before(&self, call: &str) -> bool {
-        let Some(this) = self
-            .tools
-            .iter()
-            .rev()
-            .find(|tool| tool.call.call.as_ref() == call && tool.call.is_running())
-        else {
-            return false;
-        };
-        this.call.consent == Consent::NotAsked
-            && self.tools.iter().any(|other| {
-                other.call.consent == Consent::Declined
-                    && other.call.name == this.call.name
-                    && other.call.arguments == this.call.arguments
-            })
     }
 
     /// The call a question is about.
@@ -1315,7 +1301,8 @@ impl ChatState {
                 success,
                 summary,
                 output,
-            } => self.tool_finished(&turn, &call, success, summary, output),
+                refused,
+            } => self.tool_finished(&turn, &call, success, summary, output, refused),
             Event::Remembered { answer, checked } => {
                 if let Some(live) = self.live.as_mut().filter(|live| live.answer == answer) {
                     live.checked = Some(checked);
@@ -1662,6 +1649,7 @@ impl ChatState {
         success: bool,
         summary: Arc<str>,
         output: Option<Arc<Value>>,
+        refused: Option<Refused>,
     ) -> Vec<Effect> {
         let Some(live) = self.live.as_mut() else {
             return Vec::new();
@@ -1669,10 +1657,6 @@ impl ChatState {
         if live.engine.as_ref() != Some(turn) {
             return Vec::new();
         }
-        // The engine does not ask twice in one turn about a call the
-        // person declined: it refuses the same call itself. Their no is
-        // what refused it, and the call says so.
-        let declined = !success && live.declined_before(call);
         let Some(tool) = live.running(call) else {
             return Vec::new();
         };
@@ -1681,12 +1665,19 @@ impl ChatState {
             summary,
             output,
         };
-        if declined {
-            tool.call.consent = Consent::Declined;
-        }
         // A call that ended while its question was still up was settled
         // without the person. The question comes down.
         let Consent::Asking { approval, .. } = &tool.call.consent else {
+            // A no of theirs is what refused it, also where the engine
+            // did not ask twice about the same call.
+            match refused {
+                Some(Refused::Declined { words }) => {
+                    let words = words.map(Arc::from);
+                    tool.call.consent = Consent::Declined { words };
+                }
+                Some(Refused::DeclinedAlready) => tool.call.consent = Consent::DeclinedAlready,
+                _ => {}
+            }
             return Vec::new();
         };
         let effect = Effect::Decide {
@@ -1799,10 +1790,16 @@ impl ChatState {
             ) => Answer::Yes,
             (answer, _) => answer,
         };
-        let (consent, ruling) = match answer {
+        let (consent, ruling) = match &answer {
             Answer::Yes => (Consent::Allowed, Ruling::Approve),
             Answer::Always => (Consent::AlwaysAllowed, Ruling::Approve),
-            Answer::No => (Consent::Declined, Ruling::Refuse(Refusal::Declined)),
+            Answer::No => (Consent::Declined { words: None }, Ruling::Decline(None)),
+            Answer::NoSaying(words) => (
+                Consent::Declined {
+                    words: Some(Arc::clone(words)),
+                },
+                Ruling::Decline(Some(Arc::clone(words))),
+            ),
         };
         tool.call.consent = consent;
         tool.asked = None;
@@ -2836,12 +2833,27 @@ mod tests {
     }
 
     fn ended(state: &mut ChatState, call: &str, success: bool) -> Vec<Effect> {
+        came_back(state, call, success, None)
+    }
+
+    /// The engine refused a call, and says why.
+    fn refused(state: &mut ChatState, call: &str, why: Refused) -> Vec<Effect> {
+        came_back(state, call, false, Some(why))
+    }
+
+    fn came_back(
+        state: &mut ChatState,
+        call: &str,
+        success: bool,
+        refused: Option<Refused>,
+    ) -> Vec<Effect> {
         state.apply(Event::ToolFinished {
             turn: Arc::from(TURN),
             call: Arc::from(call),
             success,
             summary: Arc::from("done"),
             output: Some(Arc::new(serde_json::json!({ "ok": success }))),
+            refused,
         })
     }
 
@@ -3235,15 +3247,12 @@ mod tests {
 
         let effects = answer(&mut state, &approval, Answer::No, start + LATER);
 
-        assert_eq!(
-            effects,
-            [decide(&approval, "bash", Ruling::Refuse(Refusal::Declined))]
-        );
-        assert_eq!(tools(&state)[0].consent, Consent::Declined);
+        assert_eq!(effects, [decide(&approval, "bash", Ruling::Decline(None))]);
+        assert_eq!(tools(&state)[0].consent, Consent::Declined { words: None });
     }
 
     #[test]
-    fn a_declined_call_sent_again_and_refused_unasked_is_declined_too() {
+    fn a_call_says_whether_a_no_of_the_persons_refused_it() {
         let mut state = ChatState::new();
         let start = Instant::now();
         running(&mut state, start);
@@ -3251,23 +3260,17 @@ mod tests {
         started(&mut state, "call_1", "write_file", note());
         let (approval, _) = ask(&mut state, "call_1", "write_file", note(), start);
         answer(&mut state, &approval, Answer::No, start + LATER);
-        ended(&mut state, "call_1", false);
+        refused(&mut state, "call_1", Refused::Declined { words: None });
 
         // The very same call again: the engine refuses it and asks nobody.
         started(&mut state, "call_2", "write_file", note());
-        ended(&mut state, "call_2", false);
-        // The same tool with other arguments fails for a reason of its own.
-        started(
-            &mut state,
-            "call_3",
-            "write_file",
-            serde_json::json!({ "path": "other.txt" }),
-        );
-        ended(&mut state, "call_3", false);
-        // Another tool with the same arguments does too.
-        started(&mut state, "call_4", "edit_file", note());
+        refused(&mut state, "call_2", Refused::DeclinedAlready);
+        // One that a rule refused, one that failed and one that ran: no
+        // person said no to any of them.
+        started(&mut state, "call_3", "write_file", note());
+        refused(&mut state, "call_3", Refused::Other);
+        started(&mut state, "call_4", "write_file", note());
         ended(&mut state, "call_4", false);
-        // And the same call, had it run, was not declined.
         started(&mut state, "call_5", "write_file", note());
         ended(&mut state, "call_5", true);
 
@@ -3278,13 +3281,51 @@ mod tests {
         assert_eq!(
             consents,
             [
-                Consent::Declined,
-                Consent::Declined,
+                Consent::Declined { words: None },
+                Consent::DeclinedAlready,
                 Consent::NotAsked,
                 Consent::NotAsked,
                 Consent::NotAsked,
             ]
         );
+    }
+
+    #[test]
+    fn a_no_takes_the_persons_words_along() {
+        let mut state = ChatState::new();
+        let start = Instant::now();
+        running(&mut state, start);
+        let (approval, _) = ask(&mut state, "call_1", "bash", Value::Null, start);
+
+        let effects = answer(
+            &mut state,
+            &approval,
+            Answer::no_saying("  use spaces, not tabs\n"),
+            start + LATER,
+        );
+
+        let words: Option<Arc<str>> = Some(Arc::from("use spaces, not tabs"));
+        assert_eq!(
+            effects,
+            [decide(&approval, "bash", Ruling::Decline(words.clone()))]
+        );
+        assert_eq!(tools(&state)[0].consent, Consent::Declined { words });
+        // The same call may come up again, and is a question like any other.
+        refused(
+            &mut state,
+            "call_1",
+            Refused::Declined {
+                words: Some("use spaces, not tabs".to_owned()),
+            },
+        );
+        ask(&mut state, "call_2", "bash", Value::Null, start + LATER);
+        assert!(tools(&state)[1].is_asking());
+    }
+
+    #[test]
+    fn a_no_with_nothing_written_is_a_plain_no() {
+        assert_eq!(Answer::no_saying(" \n "), Answer::No);
+        assert_eq!(Answer::no_saying(""), Answer::No);
     }
 
     #[test]
@@ -3334,11 +3375,7 @@ mod tests {
         let effects = answer(&mut state, &first, Answer::No, start + LATER);
         assert_eq!(
             effects,
-            [decide(
-                &first,
-                "write_file",
-                Ruling::Refuse(Refusal::Declined)
-            )]
+            [decide(&first, "write_file", Ruling::Decline(None))]
         );
     }
 
@@ -3420,7 +3457,7 @@ mod tests {
         );
         assert_eq!(
             answer(&mut state, &second, Answer::No, start + LATER),
-            [decide(&second, "bash", Ruling::Refuse(Refusal::Declined))]
+            [decide(&second, "bash", Ruling::Decline(None))]
         );
     }
 

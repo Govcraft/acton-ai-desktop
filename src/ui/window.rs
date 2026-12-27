@@ -1,6 +1,6 @@
 //! The chat window.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,8 +20,8 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, EventEmitter, FocusHandle, KeyBinding, PathPromptOptions,
-    SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
+    App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
+    PathPromptOptions, SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -29,6 +29,7 @@ use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
 use super::picker::{self, Shown};
 use super::queued::{self, WaitsFor};
+use super::reason::{self, Reason, Written};
 use super::remembered;
 use super::reveal::Reveal;
 use super::turns::{self, Turn};
@@ -249,6 +250,9 @@ pub struct ChatWindow {
     /// The file the window asks about, and since when. A question that has
     /// only just appeared takes no answer yet.
     file_asked: Option<(FileShown, Instant)>,
+    /// What the person is writing to go with a no, by the question it
+    /// answers.
+    reasons: HashMap<ApprovalId, Reason>,
     /// The setting the person is changing, with what they have typed.
     editing: Option<Editing>,
     /// The setting whose choices are open, by its key, where a setting
@@ -571,6 +575,7 @@ impl ChatWindow {
             facts,
             own_instructions,
             file_asked: None,
+            reasons: HashMap::new(),
             editing: None,
             choosing: None,
             wording: None,
@@ -1466,6 +1471,7 @@ impl ChatWindow {
         }
         self.queue = view.queue.clone();
         self.receive(window, cx);
+        self.drop_reasons(window, cx);
         if self.is_working() != was_working {
             let says = if was_working { ASK } else { ASK_NEXT };
             self.composer.update(cx, |composer, cx| {
@@ -1717,6 +1723,122 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    /// Opens the field for what goes with a no, on the card of the
+    /// question it answers.
+    pub(super) fn write_no(
+        &mut self,
+        approval: ApprovalId,
+        turn: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder(reason::PLACEHOLDER)
+                .submit_on_enter(true)
+        });
+        let answers = approval.clone();
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send_no(&answers, window, cx),
+                // The field grows with what is typed.
+                InputEvent::Change => this.resized(turn, cx),
+                _ => {}
+            },
+        );
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let reason = Reason {
+            turn,
+            input,
+            _events: events,
+        };
+        self.reasons.insert(approval, reason);
+        self.resized(turn, cx);
+    }
+
+    /// Answers no with what was written. Nothing written is a plain no.
+    pub(super) fn send_no(
+        &mut self,
+        approval: &ApprovalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reason) = self.reasons.get(approval) else {
+            return;
+        };
+        let words = reason.input.read(cx).value();
+        if !reason::fits(&words) {
+            return;
+        }
+        let turn = reason.turn;
+        self.reasons.remove(approval);
+        self.answer(approval.clone(), Answer::no_saying(&words), window, cx);
+        self.resized(turn, cx);
+    }
+
+    /// Goes back to the answers. What was written is dropped, and the
+    /// question stays.
+    pub(super) fn leave_no(
+        &mut self,
+        approval: &ApprovalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.reasons.remove(approval) {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+            self.resized(reason.turn, cx);
+        }
+    }
+
+    /// The question whose field has the keyboard.
+    fn writing_no(&self, window: &Window, cx: &App) -> Option<ApprovalId> {
+        self.reasons
+            .iter()
+            .find(|(_, reason)| reason.input.focus_handle(cx).is_focused(window))
+            .map(|(approval, _)| approval.clone())
+    }
+
+    /// Puts away the fields of questions that are no longer up. Words
+    /// nobody waits for go to the message box, if nothing is in it.
+    fn drop_reasons(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let turns = Rc::clone(&self.turns);
+        let up = |approval: &ApprovalId| turns.last().is_some_and(|turn| turn.puts(approval));
+        let gone: Vec<Reason> = self
+            .reasons
+            .extract_if(|approval, _| !up(approval))
+            .map(|(_, reason)| reason)
+            .collect();
+        for reason in gone {
+            let had_keyboard = reason.input.focus_handle(cx).is_focused(window);
+            let words = reason.input.read(cx).value();
+            if let Some(words) = reason::kept(&words, &self.draft(cx)) {
+                self.write(words, window, cx);
+            }
+            if had_keyboard {
+                self.composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
+            }
+        }
+    }
+
+    /// The open fields for what goes with a no, as the cards draw them.
+    fn written(&self, cx: &App) -> reason::Reasons {
+        self.reasons
+            .iter()
+            .map(|(approval, reason)| {
+                let written = Written {
+                    input: reason.input.clone(),
+                    too_many: Answer::too_many(&reason.input.read(cx).value()),
+                };
+                (approval.clone(), written)
+            })
+            .collect()
+    }
+
     /// Sends the person's answer to the change of a setting the model
     /// proposed. Like [`Self::answer`], only the card's own buttons get
     /// here.
@@ -1737,12 +1859,20 @@ impl ChatWindow {
         self.answers.effort
     }
 
-    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Escape leaves what is in front first.
+    /// The Stop button was pressed.
+    fn stop_answer(&self) {
+        self.intents.send(Intent::Stop);
+    }
+
+    /// Escape was pressed. It leaves what is in front first, then a field
+    /// that is being written in, and only then stops the answer.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.front != Front::Chat {
             self.back_to_the_chat(window, cx);
+        } else if let Some(approval) = self.writing_no(window, cx) {
+            self.leave_no(&approval, window, cx);
         } else if self.is_working() {
-            self.intents.send(Intent::Stop);
+            self.stop_answer();
         } else {
             cx.propagate();
         }
@@ -2083,6 +2213,7 @@ impl ChatWindow {
             whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
             servers: self.tools.servers().into(),
+            reasons: Rc::new(self.written(cx)),
             sent: self.context.is_some(),
             window: cx.weak_entity(),
         };
@@ -2136,7 +2267,7 @@ impl ChatWindow {
                 .label("Stop")
                 .outline()
                 .small()
-                .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
+                .on_click(cx.listener(|this, _, _, _| this.stop_answer()))
         });
         // While something runs there is one more button only when there is
         // something to queue.
@@ -2288,7 +2419,7 @@ impl Render for ChatWindow {
         v_flex()
             .size_full()
             .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.stop(window, cx)))
+            .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleHelp, window, cx| this.toggle_help(window, cx)))
             .bg(palette.bg)
             .text_color(palette.text)

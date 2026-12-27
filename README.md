@@ -254,14 +254,15 @@ Each call is one line in the answer: the tool, what it was given, and how it wen
 
 ![A turn in which the model listed a folder, read a file and now wants to edit it. The edit waits in a card that shows the file, the lines it adds, the folder it runs in, what the sandbox keeps in, and three buttons: Allow once, Always allow this tool, and Deny.](docs/screenshots/approval.png)
 
-Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes) or "Deny". Where every command is asked about, a command's question has only the first and the last.
+Before a tool writes a file, edits one or runs a command, the window shows what will run, where, and what the sandbox keeps in, and waits for you: "Allow once", "Always allow this tool" (until the app closes), "Deny" or "Deny and say why". Where every command is asked about, a command's question has no "Always allow this tool".
 
 - A file edit is shown as the lines that go and the lines that come. A file write is shown as every line it writes, under a notice that it replaces the whole file.
 - A long command or change shows its start and its end and says how much is between them. "Show all" shows the rest. A call of more than 200,000 bytes cannot be shown in full, so it is refused without a question, and its line says so. The result of a call is shortened in the same way, with its own "Show all".
 - Characters that do not show, or that change the direction text reads in, are replaced by a visible mark.
-- Nothing you type in the message box answers the question, and `Enter` there never allows a call. The three buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
-- `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
-- A model that is told no often asks for the very same call again at once. You are not asked twice: until your next message the same call is refused for you, and its line says "declined by you". A different call is asked about as usual.
+- "Deny and say why" opens a field on the question itself for why not, or what to do instead: "use spaces, not tabs". `Enter` there or "Deny and send" says no and sends your words, which the model reads at once and goes on from. `Esc` or "Back" goes back to the buttons. The call's line then says "declined by you:" and your words, and opening it shows all of them. A chat you open again has them in the call's result.
+- Nothing you type in the message box answers the question, and `Enter` there never allows a call. The buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
+- Outside that field `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
+- A model that is told no often asks for the very same call again at once. After a plain "Deny" you are not asked twice: until your next message the same call is refused for you, and its line says "already declined by you". After a no with words the model may do as you said and ask again, so you are asked again. A different call is asked about as usual.
 
 Your setup can change this in two ways, and the header says so when it does:
 

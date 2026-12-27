@@ -870,7 +870,7 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
     assert!(before.settled[3].receipt.is_some());
     assert_eq!(
         before.settled[5].tools.first().map(|tool| &tool.consent),
-        Some(&Consent::Declined)
+        Some(&Consent::Declined { words: None })
     );
     let listed_chat = listed(&mut chats, "all three turns", |view| {
         view.chats.first().is_some_and(|chat| chat.messages >= 6)

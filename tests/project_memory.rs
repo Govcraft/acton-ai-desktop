@@ -153,9 +153,10 @@ impl Chat {
                         questions.push(call.clone());
                     }
                     if let Consent::Asking { approval, .. } = call.consent {
-                        self.bridge
-                            .intents
-                            .send(Intent::Answer { approval, answer });
+                        self.bridge.intents.send(Intent::Answer {
+                            approval,
+                            answer: answer.clone(),
+                        });
                     }
                 }
                 if !self.bridge.feed.changed().await {
@@ -266,7 +267,10 @@ async fn a_no_leaves_nothing_behind() -> Outcome {
 
     chat.ask(Answer::No).await?;
 
-    assert_eq!(chat.last()?.tools[0].consent, Consent::Declined);
+    assert_eq!(
+        chat.last()?.tools[0].consent,
+        Consent::Declined { words: None }
+    );
     chat.close().await?;
     let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
     let next = rig.open(&model).await?;

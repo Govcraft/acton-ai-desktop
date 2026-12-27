@@ -521,7 +521,7 @@ mod tests {
             tools: [
                 call(Consent::NotAsked),
                 call(Consent::Allowed),
-                call(Consent::Declined),
+                call(Consent::Declined { words: None }),
             ]
             .into(),
             ..answer(

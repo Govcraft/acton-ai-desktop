@@ -9,7 +9,9 @@ use std::sync::Arc;
 use acton_ai::shell::MARK;
 use acton_ai::types::ProposalId;
 
-use crate::chat::{ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall};
+use crate::chat::{
+    ApprovalId, ChatView, Consent, Ending, LiveView, Retry, Role, Row, RunningView, Step, ToolCall,
+};
 use crate::memory::Checked;
 
 /// The answer half of a turn.
@@ -117,6 +119,16 @@ impl Turn {
     #[must_use]
     pub fn asks(&self) -> bool {
         matches!(&self.answer, Answer::Live(live) if live.step == Step::Asking)
+    }
+
+    /// Whether the question `approval` is up in this turn.
+    pub fn puts(&self, approval: &ApprovalId) -> bool {
+        let Answer::Live(live) = &self.answer else {
+            return false;
+        };
+        live.tools.iter().any(|tool| {
+            matches!(&tool.consent, Consent::Asking { approval: asked, .. } if asked == approval)
+        })
     }
 
     /// What this turn is doing and for how long, while its answer is

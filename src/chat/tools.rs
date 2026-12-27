@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::approval::desk::WORDS_MAX_CHARS;
 use acton_ai::session::note::TurnSources;
 use acton_ai::stream::ExecutedToolCall;
 use acton_ai::tools::builtins::{SetupHint, WEB_SEARCH_TOOL, setup_hint};
@@ -50,7 +51,7 @@ impl fmt::Display for ApprovalId {
 
 /// What the person answered. The choices and their meaning are the
 /// `acton-ai` command's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// Run this call.
     Yes,
@@ -60,6 +61,33 @@ pub enum Answer {
     Always,
     /// Do not run this call.
     No,
+    /// Do not run this call, and tell the model this: why not, or what to
+    /// do instead. It reads the words at once and goes on from them, and
+    /// may then ask about the same call again.
+    NoSaying(Arc<str>),
+}
+
+impl Answer {
+    /// The most characters that go with a no, by the engine's rule.
+    pub const WORDS_MAX: usize = WORDS_MAX_CHARS;
+
+    /// A no with what the person wrote to go with it. Nothing written is a
+    /// no and no more.
+    #[must_use]
+    pub fn no_saying(words: &str) -> Self {
+        let words = words.trim();
+        if words.is_empty() {
+            Self::No
+        } else {
+            Self::NoSaying(Arc::from(words))
+        }
+    }
+
+    /// How many characters of `words` are too many to go with a no.
+    #[must_use]
+    pub fn too_many(words: &str) -> usize {
+        words.trim().chars().count().saturating_sub(Self::WORDS_MAX)
+    }
 }
 
 /// Who let a call run, or did not.
@@ -86,7 +114,14 @@ pub enum Consent {
     /// The person said "always" for this tool, now or earlier.
     AlwaysAllowed,
     /// The person said no.
-    Declined,
+    Declined {
+        /// What they said with it. A saved chat keeps it only in what the
+        /// model was told, so it is absent once a chat was opened again.
+        words: Option<Arc<str>>,
+    },
+    /// The person had said no to this very call earlier in the turn, so
+    /// the engine refused it without asking them again.
+    DeclinedAlready,
     /// The turn ended before the person answered.
     Unanswered,
 }

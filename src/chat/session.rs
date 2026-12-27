@@ -531,7 +531,7 @@ pub fn configure(
                 Intent::Stop => Event::StopRequested,
                 Intent::Answer { approval, answer } => Event::Answered {
                     approval: approval.clone(),
-                    answer: *answer,
+                    answer: answer.clone(),
                     at,
                 },
                 Intent::Judge { proposal, verdict } => Event::Judged {
@@ -640,6 +640,7 @@ pub fn configure(
                     success: result.success,
                     summary: Arc::from(result.summary),
                     output: result.output.map(Arc::new),
+                    refused: result.refused,
                 },
             )))
         })
@@ -976,6 +977,9 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
             let decision = match ruling {
                 Ruling::Approve => ApprovalDecision::Approve,
                 Ruling::AsListed => ApprovalDecision::AsListed,
+                Ruling::Decline(words) => ApprovalDecision::Declined {
+                    words: words.map(|words| words.to_string()),
+                },
                 Ruling::Refuse(why) => trust::refuse(&tool, why),
             };
             return Some(Handed::Decision((reply, decision)));

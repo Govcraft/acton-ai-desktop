@@ -336,7 +336,7 @@ async fn a_no_keeps_the_call_from_running_and_the_turn_goes_on() -> anyhow::Resu
     // The model was told, and answered.
     assert_eq!(answer.ending, Ending::Complete);
     assert!(answer.text.ends_with(scripted::AFTER_TOOLS));
-    assert_eq!(answer.tools[0].consent, Consent::Declined);
+    assert_eq!(answer.tools[0].consent, Consent::Declined { words: None });
     assert!(
         refused(&answer.tools[0]),
         "got {:?}",
@@ -364,7 +364,10 @@ async fn a_yes_meant_for_another_question_approves_nothing() -> anyhow::Result<(
     .await;
 
     assert!(!file.exists());
-    assert_eq!(view.settled[1].tools[0].consent, Consent::Declined);
+    assert_eq!(
+        view.settled[1].tools[0].consent,
+        Consent::Declined { words: None }
+    );
     engine.shutdown().await
 }
 
@@ -405,7 +408,10 @@ async fn each_call_of_a_round_gets_its_own_question_and_its_own_answer() -> anyh
             .find(|tool| path_of(tool) == file)
             .map(|tool| tool.consent.clone())
     };
-    assert_eq!(consent("first.txt"), Some(Consent::Declined));
+    assert_eq!(
+        consent("first.txt"),
+        Some(Consent::Declined { words: None })
+    );
     assert_eq!(consent("second.txt"), Some(Consent::Allowed));
     engine.shutdown().await
 }
@@ -703,7 +709,7 @@ async fn asked_at_the_gate(
 }
 
 fn declined() -> ApprovalDecision {
-    trust::refuse("write_file", Refusal::Declined)
+    ApprovalDecision::Declined { words: None }
 }
 
 fn no_answer() -> ApprovalDecision {
