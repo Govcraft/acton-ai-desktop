@@ -314,6 +314,57 @@ async fn the_instructions_in_the_setup_stand_before_a_projects_file() -> Outcome
     chat.close().await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_put_off_is_left_out_and_not_asked_about_until_it_changes() -> Outcome {
+    let rig = Rig::start().await?;
+    rig.write("Always answer in French.")?;
+    let mut chat = rig.open().await?;
+    let file = chat.asked().await?;
+    let intents = chat.engine.instruction_intents();
+
+    intents.send(instructions::Intent::Later {
+        shown: file.shown.clone(),
+    });
+    let files = chat.until(|view| view.next().is_none()).await?;
+    assert!(files[0].put_off);
+    chat.ask().await?;
+    assert!(!rig.told()?.contains("French"));
+    assert!(chat.feed.latest().next().is_none());
+
+    // The person can come back to it, and a change brings it back too.
+    intents.send(instructions::Intent::AskAgain {
+        shown: file.shown.clone(),
+    });
+    assert_eq!(chat.asked().await?.shown, file.shown);
+    intents.send(instructions::Intent::Later { shown: file.shown });
+    chat.until(|view| view.next().is_none()).await?;
+    rig.write("Use tabs.")?;
+    intents.send(instructions::Intent::Look);
+    assert_eq!(&*chat.asked().await?.text, "Use tabs.");
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_used_is_news_until_the_person_has_read_it() -> Outcome {
+    let rig = Rig::start().await?;
+    std::fs::write(rig.project.path().join("AGENTS.md"), [0xff, 0xfe, 0x00])?;
+    let mut chat = rig.open().await?;
+
+    chat.until(|view| !view.news.is_empty()).await?;
+    let news = chat.feed.latest().news;
+    assert_eq!(news.files.len(), 1);
+    let intents = chat.engine.instruction_intents();
+    intents.send(instructions::Intent::Told { news });
+    chat.until(|view| view.news.is_empty()).await?;
+
+    // It is still said to be left out, and it is no news again.
+    chat.ask().await?;
+    let view = chat.feed.latest();
+    assert!(view.news.is_empty());
+    assert_eq!(view.left_out.len(), 1);
+    chat.close().await
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_is_shown_with_where_it_leads_and_not_followed_outside() -> Outcome {

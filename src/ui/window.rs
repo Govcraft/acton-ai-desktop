@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
-use acton_ai::instructions::InstructionsView;
+use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put};
 use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
@@ -744,6 +744,18 @@ impl ChatWindow {
     ) {
         self.file_answers.send(FilesIntent::AskAgain { shown });
         self.back_to_the_chat(window, cx);
+    }
+
+    /// The person decides about a project's `AGENTS.md` later.
+    pub(super) fn put_off(&mut self, shown: FileShown, cx: &mut Context<Self>) {
+        self.file_answers.send(FilesIntent::Later { shown });
+        cx.notify();
+    }
+
+    /// The person has read which `AGENTS.md` files cannot be used.
+    pub(super) fn has_read_about_files(&mut self, news: LeftOutNews, cx: &mut Context<Self>) {
+        self.file_answers.send(FilesIntent::Told { news });
+        cx.notify();
     }
 
     /// The question about a project's `AGENTS.md`, while one waits for an
@@ -2737,6 +2749,12 @@ impl Render for ChatWindow {
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
                             .children(self.file_question(palette, cx))
+                            .children(guidance::news(
+                                &self.files,
+                                chrome::home().as_deref(),
+                                palette,
+                                cx,
+                            ))
                             .children(self.leave_question(palette, cx))
                             .children(self.missed_note(palette, cx))
                             .child(self.composer(palette, cx)),

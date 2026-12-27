@@ -416,12 +416,12 @@ It takes the place of the app's few words about being a helpful assistant, as it
 
 A project can carry an `AGENTS.md` that tells a model how to work in it: which commands run the tests, how the code is written. The app looks for one in the project's root and in each folder from there down to the folder the tools work in. The model is given such a file only after you have read it and said yes.
 
-- When there is a file you have not answered about, a box above the message box shows where it is, where it leads if it is a link, and what it says. **Use in this folder** gives it to the model with every message from then on. **Leave out** keeps it from the model. Until you answer, it is left out and you can chat as usual.
-- Only the two buttons answer. `Enter` in the message box never does.
+- When there is a file you have not answered about, a box above the message box shows where it is, where it leads if it is a link, and what it says. **Use in this folder** gives it to the model with every message from then on. **Leave out** keeps it from the model. Until you answer, it is left out and you can chat as usual. **Not now** takes the box away and keeps the file out of this chat, until it changes or you ask for it in the settings. The next chat asks again.
+- Only the buttons answer. `Enter` in the message box never does.
 - Your answer holds for that file with that text. When the text changes, or a link leads somewhere else, the file is left out again and the box comes back, saying that it has changed. The app reads the files again before each message and when you come back to the window.
-- **Settings** lists the files and where each stands. **Leave out** there takes back a yes, and **Look at it again** brings the box back for a file you left out.
+- **Settings** lists the files and where each stands. **Leave out** there takes back a yes, and **Look at it again** brings the box back for a file you left out or put off.
 - Your own `AGENTS.md`, in `~/.agents`, is used in every folder without a question.
-- A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. The settings say which one and why.
+- A file is not used at all when it is a link that leads out of the project, is larger than 64 KB, or is not text. A line above the message box says which one and why until you have read it, and the settings go on saying it.
 - `agents_md = false` under `[cli]` in the setup file turns all of this off, as it does for the `acton-ai` command.
 - Your answers are in `acton-ai/agreed/files.jsonl` in your configuration folder, and the `acton-ai` command uses the same ones from version 0.44 on: answer in one, and the other does not ask. Earlier builds of the app kept them in a file of their own, so you are asked once more about files you answered about there. The model's file tools refuse that folder. A shell command can reach it when the tools work in a folder around it, such as your home folder, or when the sandbox is off.
 

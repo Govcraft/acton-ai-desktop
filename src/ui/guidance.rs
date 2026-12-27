@@ -12,8 +12,10 @@ use std::path::Path;
 
 use acton_ai::agreements::{Answer, FileShown};
 use acton_ai::approval::make_safe;
-use acton_ai::instructions::{InstructionsView, LeftOutInstructions, LeftOutReason, Standing};
-use gpui_kit::component::button::Button;
+use acton_ai::instructions::{
+    InstructionsView, LeftOutInstructions, LeftOutNews, LeftOutReason, Standing,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
@@ -29,7 +31,7 @@ use crate::trust::shown;
 /// answer holds.
 const CONSEQUENCE: &str = "If you use it, the model is given this text with every message in this \
     folder and may act on it. Until then it is not. Your answer is kept, and you are asked again \
-    when the file changes.";
+    when the file changes. Not now leaves the file out of this chat, and the next one asks.";
 
 /// How many lines of a file, and how many characters, fit in its box on a
 /// narrow window. What is longer is said to be, so that nobody says yes to
@@ -99,10 +101,14 @@ pub fn more(asking: usize) -> Option<String> {
     }
 }
 
-/// Where `file` stands, on the settings page.
+/// Where a file stands, on the settings page. `put_off` says whether the
+/// person wants to decide about it later.
 #[must_use]
-pub const fn standing(standing: Standing) -> &'static str {
+pub const fn standing(standing: Standing, put_off: bool) -> &'static str {
     match standing {
+        asks if put_off && asks.asks() => {
+            "Not in use. You put it off, so this chat does not ask about it."
+        }
         Standing::Own => "Your own file. It is used in every folder.",
         Standing::Answered(Answer::Use) => "In use. You said yes to it as it is.",
         Standing::Answered(Answer::LeaveOut) => "Left out, as you said.",
@@ -135,6 +141,73 @@ pub fn left_out(file: &LeftOutInstructions, home: Option<&Path>) -> String {
         }
         _ => "Not used, for a reason this version does not know.".to_owned(),
     }
+}
+
+/// What the person is told of files that are there and cannot be used,
+/// where they have not read it yet: a line for each.
+#[must_use]
+pub fn unused(news: &LeftOutNews, home: Option<&Path>) -> Vec<String> {
+    let trouble = news.trouble.as_ref().map(|why| {
+        format!(
+            "The AGENTS.md files could not be looked at, so none is used: {}",
+            shown::one_line(why, 300)
+        )
+    });
+    trouble
+        .into_iter()
+        .chain(
+            news.files
+                .iter()
+                .map(|file| format!("{}. {}", path(&file.path, home), left_out(file, home))),
+        )
+        .collect()
+}
+
+/// The box that says which files cannot be used, until the person has read
+/// it. A question about a file comes first.
+pub(super) fn news(
+    view: &InstructionsView,
+    home: Option<&Path>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Option<Div> {
+    if view.news.is_empty() || view.next().is_some() {
+        return None;
+    }
+    let told = view.news.clone();
+    Some(
+        h_flex()
+            .flex_none()
+            .items_start()
+            .justify_between()
+            .mx(space::S7)
+            .mb(space::S3)
+            .p(space::S4)
+            .gap(space::S4)
+            .rounded(size::RADIUS)
+            .bg(palette.surf)
+            .border_1()
+            .border_color(palette.line)
+            .child(
+                v_flex().min_w_0().gap(space::S2).children(
+                    unused(&view.news, home)
+                        .into_iter()
+                        .map(|line| div().typeset(Type::SMALL).child(line)),
+                ),
+            )
+            .child(
+                div().flex_none().child(
+                    Button::new("agents-read")
+                        .label("Got it")
+                        .accessibility_label("Got it: an AGENTS.md is not used")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.has_read_about_files(told.clone(), cx);
+                        })),
+                ),
+            ),
+    )
 }
 
 /// What stands under the files on the settings page. `off` is why the chat
@@ -188,6 +261,7 @@ pub(super) fn card(
         ("agents-use", "Use in this folder", Answer::Use),
         ("agents-leave", "Leave out", Answer::LeaveOut),
     ];
+    let later = file.shown.clone();
     let buttons = answers.map(|(id, text, answer)| {
         let shown = file.shown.clone();
         Button::new(id)
@@ -242,7 +316,17 @@ pub(super) fn card(
                     .flex_none()
                     .flex_wrap()
                     .gap(space::S3)
-                    .children(buttons),
+                    .children(buttons)
+                    .child(
+                        Button::new("agents-later")
+                            .label("Not now")
+                            .ghost()
+                            .small()
+                            .disabled(!ready)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.put_off(later.clone(), cx);
+                            })),
+                    ),
             )
             .children(view.trouble.as_ref().map(|trouble| {
                 div()
@@ -321,7 +405,7 @@ pub(super) fn list(
                         this.answer_about(shown.clone(), Answer::LeaveOut, cx);
                     })),
             ),
-            Standing::Answered(Answer::LeaveOut) => Some(
+            standing if file.put_off || standing == Standing::Answered(Answer::LeaveOut) => Some(
                 Button::new(("agents-again", row))
                     .label("Look at it again")
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -342,7 +426,7 @@ pub(super) fn list(
                             .typeset(Type::META)
                             .child(SharedString::from(place(&file.shown, home))),
                     )
-                    .child(small(standing(file.standing).to_owned())),
+                    .child(small(standing(file.standing, file.put_off).to_owned())),
             )
             .children(button.map(|button| {
                 div()
@@ -381,6 +465,10 @@ mod tests {
     use acton_ai::agreements::FileShown;
 
     use super::*;
+
+    const fn used() -> Standing {
+        Standing::Answered(Answer::Use)
+    }
 
     fn file() -> FileShown {
         FileShown::new("/home/dana/work/AGENTS.md", "Use tabs.")
@@ -423,7 +511,7 @@ mod tests {
     #[test]
     fn only_a_file_in_force_is_said_to_be_in_use() {
         let said = |files: &[Standing]| in_use(files.iter().copied());
-        let used = Standing::Answered(Answer::Use);
+        let used = used();
         assert_eq!(said(&[Standing::New]), None);
         assert_eq!(said(&[Standing::Answered(Answer::LeaveOut)]), None);
         assert_eq!(said(&[used]).as_deref(), Some("AGENTS.md in use"));
@@ -437,7 +525,15 @@ mod tests {
             Standing::Unread,
             Standing::Again,
         ] {
-            assert!(standing(each).starts_with("Not in use"), "{each:?}");
+            assert!(standing(each, false).starts_with("Not in use"), "{each:?}");
+            assert!(standing(each, true).contains("You put it off"), "{each:?}");
+        }
+    }
+
+    #[test]
+    fn putting_a_file_off_says_nothing_about_an_answer_that_stands() {
+        for each in [used(), Standing::Answered(Answer::LeaveOut), Standing::Own] {
+            assert_eq!(standing(each, true), standing(each, false), "{each:?}");
         }
     }
 
