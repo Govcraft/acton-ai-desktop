@@ -45,6 +45,7 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         "defaults.date_in_prompt" => (*entry.shown != *"on").then(|| TELLS_THE_DATE.to_owned()),
         "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
         "cli.notify" => Some(OF_THE_CALLS.to_owned()),
+        "cli.record_chat_max_mb" => Some(OF_THE_RECORDS.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
         _ => {
             let effort = answers.effort?;
@@ -218,6 +219,11 @@ const OF_THE_FILES: &str = "In this window you are asked before a project's file
 /// chat stands is shown either way: that calls nobody.
 const OF_THE_CALLS: &str = "This window sends notifications by it. The mark beside the chat and in \
     the window's title is there either way.";
+
+/// The engine is told what the file says, and the app goes by it, in a
+/// folder of its own.
+const OF_THE_RECORDS: &str = "This window keeps the records of its own chats by it, in a folder \
+    beside them. The command's records are counted apart.";
 
 const OF_THE_COMMAND: &str = "A setting of the acton-ai command. This window does not use it.";
 
@@ -696,6 +702,12 @@ mod tests {
         // One of them the app goes by, in its own way.
         let calls = here(&entry("cli.notify", "on"), &answers, &no_tools());
         assert_eq!(calls.as_deref(), Some(OF_THE_CALLS));
+        let records = here(
+            &entry("cli.record_chat_max_mb", "1024"),
+            &answers,
+            &no_tools(),
+        );
+        assert_eq!(records.as_deref(), Some(OF_THE_RECORDS));
 
         let files = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
         assert!(files.is_some_and(|said| said.contains("you are asked")));

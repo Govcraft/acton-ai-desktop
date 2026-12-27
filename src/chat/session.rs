@@ -34,19 +34,21 @@ use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
 use super::command::{self, Over};
-use super::context::Recording;
 pub use super::keys::Keys;
 use super::noted::restored_rows;
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, take_out};
 use super::tools::{Answer, ApprovalId};
-use super::turn::{self, Asked, Ended, Ends, LookedAt, TookIn, TurnFinished, TurnToken, WentAlong};
+use super::turn::{
+    self, Asked, Ended, Ends, LookedAt, OfTheRecords, TookIn, TurnFinished, TurnToken, WentAlong,
+};
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted, Prices};
 use crate::memory::{InQuestion, Remembering};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
+use crate::records::Recording;
 use crate::trust::{self, Changes};
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -747,6 +749,10 @@ pub fn configure(
                     at,
                 },
             )))
+        })
+        .mutate_on::<OfTheRecords>(|actor, ctx| {
+            let OfTheRecords(news) = ctx.message().clone();
+            Reply::pending(deliver(advance(actor, Event::OfTheRecords(news))))
         })
         // What the turn in flight leaves on screen, ending now, for the
         // task that saves it. Everything that arrived before the question

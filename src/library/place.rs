@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use acton_ai::agreements::shared_file;
+use acton_ai::record::RecordsConfig;
 
 use super::owner;
 use crate::setup::APP;
@@ -28,6 +29,13 @@ const STAND_IN_ANSWERS: &str = "agreed-files-stand-in.jsonl";
 /// The file a trial keeps the facts about its projects in, beside its
 /// chats.
 const FACTS: &str = "project-memory.db";
+
+/// The folder the records of the chats' turns are kept in, beside the
+/// chats.
+const TURNS: &str = "turns";
+
+/// The same, of a run against a stand-in for OpenAI.
+const STAND_IN_TURNS: &str = "turns-stand-in";
 
 /// The variable that names a folder to keep the chats in instead.
 pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
@@ -52,6 +60,24 @@ pub enum Place {
     File(PathBuf),
     /// Nowhere: they are gone when the app closes.
     Memory(Unsaved),
+}
+
+impl Place {
+    /// Where the records of the chats' turns are kept, with no limit yet:
+    /// beside the file the chats are in. `None` where the chats are kept
+    /// nowhere, because a record holds what was said.
+    #[must_use]
+    pub fn records(&self) -> Option<RecordsConfig> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        let turns = if file.file_name().is_some_and(|name| name == STAND_IN_FILE) {
+            STAND_IN_TURNS
+        } else {
+            TURNS
+        };
+        Some(RecordsConfig::new(file.with_file_name(turns)))
+    }
 }
 
 /// What kind of run this is.
@@ -450,6 +476,32 @@ mod tests {
                 "/home/dana/.local/share/acton-ai-desktop/chats-stand-in.db"
             ))
         );
+    }
+
+    #[test]
+    fn the_records_of_the_turns_are_beside_the_chats_they_are_of() {
+        let turns = |named, run| {
+            place(Some(Path::new(DATA)), named, run)
+                .records()
+                .map(|records| records.folder)
+        };
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+        let app = Path::new(DATA).join(APP);
+
+        assert_eq!(turns(None, own()), Some(app.join("turns")));
+        assert_eq!(turns(None, stand_in), Some(app.join("turns-stand-in")));
+        assert_eq!(
+            turns(Some(Path::new("/tmp/trial")), own()),
+            Some(PathBuf::from("/tmp/trial/turns"))
+        );
+        // The tools are kept out of the folder they are in.
+        let closed = folders(Some(Path::new(DATA)), None, None, None);
+        assert!(closed.contains(&app));
+        // Chats that are kept nowhere leave no record behind either.
+        assert_eq!(Place::Memory(Unsaved::Driven).records(), None);
     }
 
     #[test]

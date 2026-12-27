@@ -91,6 +91,9 @@ pub struct TurnRecord {
 pub struct Turn {
     /// The chat it belongs to.
     pub chat: ChatId,
+    /// The conversation the chat is saved as, for a chat the store does not
+    /// know yet. The records of its turns go by the same name.
+    pub conversation: ConversationId,
     /// The instructions the chat runs under, for a chat the store does
     /// not know yet.
     pub prompt: Arc<str>,
@@ -156,6 +159,9 @@ pub enum Notice {
     /// The library failed and was started again while this many changes
     /// were on their way to the store. Some of them may not be saved.
     Interrupted(usize),
+    /// A chat was deleted, and some of the records of its turns are still
+    /// there, and why.
+    RecordsLeft(Arc<str>),
 }
 
 /// Whether what the person says here outlives the window.
@@ -213,6 +219,9 @@ pub enum Event {
     /// The store answered the turn, the deletion or the title that was
     /// out.
     Done(Result<(), Arc<str>>),
+    /// The records of a deleted chat's turns could not all be removed, and
+    /// why.
+    RecordsLeft(Arc<str>),
 }
 
 /// Something the actor has to ask the store for.
@@ -224,6 +233,8 @@ pub enum Effect {
     Create {
         /// The chat, which is the session's name.
         chat: ChatId,
+        /// The conversation it is saved as.
+        conversation: ConversationId,
         /// The instructions it runs under.
         prompt: Arc<str>,
         /// The folder its tools work in.
@@ -397,6 +408,10 @@ impl LibraryState {
             Event::Created(result) => self.created(result),
             Event::Counted(result) => self.counted(result),
             Event::Done(result) => self.done(result),
+            Event::RecordsLeft(why) => {
+                self.notice = Some(Notice::RecordsLeft(why));
+                Vec::new()
+            }
         }
     }
 
@@ -416,6 +431,7 @@ impl LibraryState {
                 None => {
                     let effect = Effect::Create {
                         chat: turn.chat.clone(),
+                        conversation: turn.conversation.clone(),
                         prompt: Arc::clone(&turn.prompt),
                         folder: turn.folder.clone(),
                     };
@@ -568,9 +584,17 @@ mod tests {
     const PROMPT: &str = "Be brief.";
     const FOLDER: &str = "/home/dana/project";
 
+    /// The conversation a chat of these tests is saved as: the same one
+    /// each time it is asked for.
+    fn conversation_of(chat: &ChatId) -> ConversationId {
+        let name = chat.to_string().replacen(ChatId::PREFIX, "conv", 1);
+        ConversationId::parse(&name).expect("the name of a conversation")
+    }
+
     fn turn(chat: &ChatId, asked: &str, answered: Option<&str>) -> Turn {
         Turn {
             chat: chat.clone(),
+            conversation: conversation_of(chat),
             prompt: Arc::from(PROMPT),
             folder: Some(Arc::from(FOLDER)),
             record: TurnRecord {
@@ -633,9 +657,18 @@ mod tests {
     fn create(chat: &ChatId) -> Effect {
         Effect::Create {
             chat: chat.clone(),
+            conversation: conversation_of(chat),
             prompt: Arc::from(PROMPT),
             folder: Some(Arc::from(FOLDER)),
         }
+    }
+
+    #[test]
+    fn records_that_are_left_of_a_deleted_chat_are_said() {
+        let mut state = started();
+        let why: Arc<str> = Arc::from("the folder is read-only");
+        assert_eq!(state.apply(Event::RecordsLeft(Arc::clone(&why))), vec![]);
+        assert_eq!(state.view().notice, Some(Notice::RecordsLeft(why)));
     }
 
     #[test]

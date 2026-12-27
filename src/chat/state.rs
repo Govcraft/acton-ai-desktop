@@ -32,6 +32,7 @@ use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion};
 use crate::mention::{Attached, Unseen};
 use crate::own_command::{Line, Output, Ran};
+use crate::records::News;
 use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -409,6 +410,9 @@ pub struct ChatView {
     /// no longer had by then. `None` before the first turn of this run of
     /// the app, and after one that asked no model.
     pub context: Option<Arc<ContextFigures>>,
+    /// What the person should know about the records of the turns. `None`
+    /// once another turn was started.
+    pub records: Option<News>,
 }
 
 impl ChatView {
@@ -758,6 +762,9 @@ pub enum Event {
         /// The figures of its last request, if it made one.
         context: Option<Arc<ContextFigures>>,
     },
+    /// A turn's record was written, or was not, and there is something to
+    /// say about it.
+    OfTheRecords(News),
     /// The person picked what answers from the next message on. Only a
     /// provider the engine has gets here.
     Picked {
@@ -1198,6 +1205,7 @@ pub struct ChatState {
     changes: Option<Changes>,
     /// What the last request of the last turn carried.
     context: Option<Arc<ContextFigures>>,
+    records: Option<News>,
     /// Whether the setup's list of tools stands in for the question, so
     /// that a rule that stops refusing goes back to the list.
     by_list: bool,
@@ -1536,6 +1544,10 @@ impl ChatState {
                 self.context = context;
                 Vec::new()
             }
+            Event::OfTheRecords(news) => {
+                self.records = Some(news);
+                Vec::new()
+            }
             Event::Picked { provider, model } => {
                 if self.answers.provider == provider {
                     return Vec::new();
@@ -1584,6 +1596,7 @@ impl ChatState {
             reached: self.reached.clone(),
             changes: self.changes,
             context: self.context.clone(),
+            records: self.records.clone(),
         }
     }
 
@@ -1767,6 +1780,7 @@ impl ChatState {
     /// Starts the turn that fills `answer`.
     fn begin(&mut self, answer: EntryId, text: String, again: bool, at: Instant) -> Vec<Effect> {
         self.reached = None;
+        self.records = None;
         self.live = Some(Live {
             answer: answer.clone(),
             text: String::new(),
@@ -2211,6 +2225,7 @@ impl ChatState {
             reached: None,
             changes: self.changes,
             context: None,
+            records: None,
             by_list: self.by_list,
         };
         // What the end would ask of the session is not carried out. The
@@ -4770,9 +4785,15 @@ mod tests {
         state.apply(Event::Sent {
             context: context.clone(),
         });
+        // What there is to say about the records stands until the next turn.
+        let news = News::NotKept(Arc::from("the disk is full"));
+        state.apply(Event::OfTheRecords(news.clone()));
+        assert_eq!(state.view().records, Some(news));
+
         // The next question does not take it away.
         submit(&mut state, "two", Instant::now());
         assert_eq!(state.view().context, context);
+        assert_eq!(state.view().records, None);
 
         // A turn that asked no model has none, and the older one is not
         // shown as if it were its own.

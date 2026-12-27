@@ -82,10 +82,23 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
+                .children(of_the_records(turn, tooling, palette))
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
         .into_any_element()
+}
+
+/// What there is to say about the records of the turns, under the last one
+/// once it is over.
+fn of_the_records(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
+    turn.retry.and(tooling.records.clone()).map(|said| {
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(said)
+    })
 }
 
 /// `TURN 14`, then a hairline to the edge of the column. A command says

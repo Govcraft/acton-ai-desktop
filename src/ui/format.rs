@@ -17,6 +17,7 @@ use crate::chat::{Receipt, ToolCall};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
+use crate::records::News;
 use crate::servers::{Server, Whereabouts};
 use crate::skills::Skill;
 use crate::trust::{Changes, Tools, shown};
@@ -724,6 +725,40 @@ pub fn since(then: u64, now_seconds: u64) -> String {
     }
 }
 
+/// What there is to say about the records of the turns.
+#[must_use]
+pub fn records_news(news: &News) -> String {
+    match news {
+        News::NotKept(why) => format!("The record of a turn was not kept: {why}"),
+        News::Removed {
+            records,
+            bytes,
+            limit_mb,
+        } => {
+            let which = match records {
+                1 => "1 older record of a turn was".to_owned(),
+                records => format!("{records} older records of turns were"),
+            };
+            format!(
+                "{which} removed, {}, to keep them all under {limit_mb} MB. The setting is \
+                 cli.record_chat_max_mb.",
+                megabytes(*bytes)
+            )
+        }
+    }
+}
+
+/// A size in MB, to a tenth where it is less than one.
+fn megabytes(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        return format!("{} MB", bytes.saturating_add(MB / 2) / MB);
+    }
+    // Never "0.0 MB" for something that was there.
+    let tenths = (bytes.saturating_mul(10)).div_ceil(MB).min(9);
+    format!("0.{tenths} MB")
+}
+
 /// What the saved chats could not do, as the sidebar says it.
 #[must_use]
 pub fn library_notice(notice: &Notice) -> String {
@@ -741,6 +776,10 @@ pub fn library_notice(notice: &Notice) -> String {
         Notice::CopiedFirst(copy) => format!(
             "An older version of the app wrote your chats. Before this version changed how \
              they are kept, it copied them to {copy}"
+        ),
+        Notice::RecordsLeft(why) => format!(
+            "The chat is deleted, but some of the records of its turns are left: {why}. They \
+             hold what was said and what was in your files, so delete that folder yourself."
         ),
         Notice::Interrupted(1) => {
             "The saved chats had to be started again. One change may not have been saved."
@@ -1241,6 +1280,30 @@ mod tests {
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
         }
+    }
+
+    #[test]
+    fn what_became_of_the_records_is_said_with_its_size() {
+        let removed = |records, bytes| {
+            records_news(&News::Removed {
+                records,
+                bytes,
+                limit_mb: 1024,
+            })
+        };
+        assert_eq!(
+            removed(1, 200_000),
+            "1 older record of a turn was removed, 0.2 MB, to keep them all under 1024 MB. The \
+             setting is cli.record_chat_max_mb."
+        );
+        assert!(
+            removed(12, 50_000_000).starts_with("12 older records of turns were removed, 48 MB")
+        );
+        assert!(removed(2, 1).contains("0.1 MB"));
+        assert_eq!(
+            records_news(&News::NotKept(Arc::from("the disk is full"))),
+            "The record of a turn was not kept: the disk is full"
+        );
     }
 
     #[test]
@@ -1967,6 +2030,8 @@ mod tests {
         )));
         assert!(copied.contains("copied them to /home/dana/.local/share/acton-ai-desktop/"));
         assert!(copied.ends_with("chats.before-upgrade-from-9.db"));
+        let left = library_notice(&Notice::RecordsLeft(Arc::from("'x' is read-only")));
+        assert!(left.contains("'x' is read-only. They hold what was said"));
         assert!(library_notice(&Notice::Interrupted(1)).contains("One change may not"));
         assert!(library_notice(&Notice::Interrupted(3)).contains("3 changes may not"));
         // A file a newer version wrote is the store's own sentence, said

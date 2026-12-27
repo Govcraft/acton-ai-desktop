@@ -57,6 +57,7 @@ use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Running, Standing};
+use crate::records::News;
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
     Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
@@ -295,6 +296,8 @@ pub struct ChatWindow {
     sent_focus: FocusHandle,
     /// What the last turn sent the model.
     context: Option<Arc<ContextFigures>>,
+    /// What there is to say about the records of the turns.
+    records: Option<News>,
     /// What has the keyboard while the settings are open, so that the
     /// window's shortcuts go on working with the message box away.
     settings_focus: FocusHandle,
@@ -658,6 +661,7 @@ impl ChatWindow {
             help_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
             context: view.context,
+            records: view.records,
             settings_focus,
             queued: None,
             pausing: false,
@@ -1613,6 +1617,7 @@ impl ChatWindow {
         self.unpriced = Arc::clone(&view.unpriced);
         self.reached.clone_from(&view.reached);
         self.context.clone_from(&view.context);
+        self.records.clone_from(&view.records);
         // The rule about changes is the session's: the settings page can
         // change it while the engine runs.
         if let Some(changes) = view.changes {
@@ -2452,6 +2457,10 @@ impl ChatWindow {
             servers: self.tools.servers().into(),
             reasons: Rc::new(self.written(cx)),
             sent: self.context.is_some(),
+            records: self
+                .records
+                .as_ref()
+                .map(|news| format::records_news(news).into()),
             cap: self.cap_to_change().is_some(),
             window: cx.weak_entity(),
         };

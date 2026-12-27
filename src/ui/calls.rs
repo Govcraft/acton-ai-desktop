@@ -79,6 +79,8 @@ pub struct Tooling {
     pub reasons: Rc<Reasons>,
     /// Whether there is anything to show of what the last turn sent.
     pub sent: bool,
+    /// What there is to say about the records of the turns.
+    pub records: Option<SharedString>,
     /// Whether the last turn was refused for a cap that the settings page
     /// can change.
     pub cap: bool,

@@ -22,7 +22,7 @@ use acton_ai::memory::{FactStoreConfig, MemoryTools};
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
-use acton_ai::record::ContextFigures;
+use acton_ai::record::{ContextFigures, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::shell::{Shell, ShellOptions};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
@@ -32,7 +32,6 @@ use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::calling::{self, Caller};
 use crate::caps::{Books, Counted, Prices};
-use crate::chat::context::Recording;
 use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
@@ -45,6 +44,7 @@ use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
+use crate::records::{self, Recording};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
@@ -287,6 +287,9 @@ pub struct Engine {
     conversation: Conversation,
     /// Where the session publishes the chat as the window draws it.
     published: watch::Sender<ChatView>,
+    /// What keeps the records of the turns, which has the last one written
+    /// before the engine stops.
+    recording: Recording,
     /// Where the settings actor publishes what the engine holds.
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
@@ -817,6 +820,13 @@ impl Engine {
             Model::Configured(config) => setup::calls_back(config),
             Model::Signed(signed) => setup::calls_back(&signed.config),
         };
+        // How much room the records of the turns may take, where the setup
+        // wants them kept.
+        let records_limit = match &model {
+            Model::Scripted(_) => Some(DEFAULT_RECORDS_LIMIT_MB),
+            Model::Configured(config) => setup::records_limit(config),
+            Model::Signed(signed) => setup::records_limit(&signed.config),
+        };
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -1023,6 +1033,16 @@ impl Engine {
             ),
         );
         let unpriced = prices.missing();
+        // Keeps a record of each turn of a saved chat, beside the chats.
+        let about = records::About {
+            workspace: folder
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default(),
+            memory: remembering.map(|memory| MemoryUse::of(memory.told())),
+            keeps_tool_work: conversation.keeps_tool_rounds(),
+        };
+        let recording = Recording::kept(&ai, saved.as_ref(), records_limit, about).await;
         let start = session::Start {
             answers: Answers {
                 provider: Arc::from(answering),
@@ -1039,7 +1059,7 @@ impl Engine {
                 Arc::default()
             },
             books,
-            recording: Some(Recording::of(&ai)),
+            recording: Some(recording.clone()),
             keys: Some(session::Keys::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
@@ -1072,6 +1092,7 @@ impl Engine {
             reached: None,
             changes: start.changes,
             context,
+            records: None,
         });
 
         let config = ActorConfig::for_supervised_child(
@@ -1171,6 +1192,7 @@ impl Engine {
                 ai,
                 conversation,
                 published,
+                recording,
                 settings,
                 changes_asked,
                 files: steering.files,
@@ -1405,6 +1427,9 @@ impl Engine {
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
         }
+        // The last turn is over, so its record can be finished. The chat is
+        // let go of here: from now on it can be deleted, records and all.
+        self.recording.let_go().await;
         if let Some(tool) = &self.settings_tool {
             tool.stop().await;
         }

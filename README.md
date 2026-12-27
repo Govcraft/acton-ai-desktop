@@ -2,7 +2,7 @@
 
 A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
 
-**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: open one to go on with it, start a new one, give one a title, delete one. Recorded runs and test cases come next.
+**Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: open one to go on with it, start a new one, give one a title, delete one. Test cases come next.
 
 The aim is that what works in `acton-ai chat` works here too. [The command and the app, feature by feature](docs/cli-and-desktop.md) says how far that is, and how to try each feature in both.
 
@@ -232,11 +232,14 @@ Each turn of a chat is saved when it ends: your question and the answer, as the 
 
 - The chats are in `acton-ai-desktop/chats.db` in your data folder (`~/.local/share` on Linux), a file only you can read. It is the engine's own session store, opened on a file of the app's: the `acton-ai` command's sessions are in another file and are never touched.
 - A key the app uses for a model or for web search, and a token of your ChatGPT sign-in, is taken out of a turn before it is saved: `[redacted]` stands in its place. It is also taken out of what the model reads about a command you ran, and of what you write with a no. Any other secret stays as it is, because the app does not know it.
+- Beside the chats, in the folder `turns`, is a record of each turn: what the model was sent, what its tools did and what came back, and how the turn ended. The keys and tokens named above are taken out, and everything else is there in full, so it can hold what was in your files. Only you can read it, and the model's file tools are kept out of it as they are kept out of the chats. The records of a chat go when the chat is deleted.
+  - `record_chat = false` under `[cli]` in your setup file keeps no records. `record_chat_max_mb` says how much room all of them may take, 1024 MB unless you change it, and 0 is no limit. The app reads both when it starts the engine, and the oldest records make room for new ones. The `acton-ai` command goes by the same two keys and keeps its own records apart.
+  - A line under the last turn says when older records had to go, or when one could not be kept. The turn itself is not affected.
 - A chat keeps the folder its tools worked in when it was started.
 - Closing the app right after an answer loses nothing: the app finishes saving before it quits, and gives up only after five seconds if something else keeps the file busy.
 - When a newer version of the app changes how the chats are kept, it first copies them to a file beside `chats.db`, such as `chats.before-upgrade-from-9.db`, and tells you where the copy is. If the copy cannot be made, the chats are left as they are and nothing is saved until that is fixed. An older version of the app does not open chats that a newer one wrote: it says so and changes nothing.
 - Two windows of the app can run at once on the same chats. A chat is written from one window at a time, and a chat that is open in any window is not deleted. The folder `chat-locks` beside the file is how the windows know. It holds an empty file for each chat, and the app clears out the ones no chat needs when it starts.
-- A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db`.
+- A run on the scripted model, and a build with the `driver` feature, keep their chats only while they run and never open your file. A run against the stand-in for OpenAI keeps its chats in `chats-stand-in.db` and their records in `turns-stand-in`.
 - `ACTON_AI_DESKTOP_CHATS=/some/folder` keeps a run's chats in that folder instead, for a trial that should leave your own chats alone. What such a run remembers about projects is kept there too.
 
 The sidebar lists the saved chats, the one used last first. Each is named by its title, or by how it begins until you give it one, and says when it was last used and the name of the folder its tools worked in.

@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use acton_ai::config::{ActonAIConfig, ActonAIDefaults, CliFileConfig};
 use acton_ai::prelude::ProviderConfig;
+use acton_ai::record::DEFAULT_RECORDS_LIMIT_MB;
 
 use crate::account::Choice;
 use crate::models::plan_provider;
@@ -154,9 +155,10 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// set one expects it to count. The rest of `[defaults]` is left out: the
 /// window always tells the model the date and always counts what is used.
 ///
-/// Of the `acton-ai` command's own settings, `[cli]`, whether the person is
-/// called back to a chat is kept: they said that about chats, and a window
-/// calls them back too.
+/// Of the `acton-ai` command's own settings, `[cli]`, what the person said
+/// about chats of any kind is kept: whether they are called back to one,
+/// and whether a record of each turn is kept and how much room the records
+/// may take.
 ///
 /// Everything else is left out on purpose. The rest of `[cli]` is the
 /// command's. Four of those settings are read on their own: what the
@@ -179,15 +181,40 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         web_search: config.web_search,
         skills: config.skills,
         defaults: config.defaults.and_then(|defaults| turn_limits(&defaults)),
-        cli: config
-            .cli
-            .and_then(|cli| cli.notify)
-            .map(|notify| CliFileConfig {
-                notify: Some(notify),
-                ..CliFileConfig::default()
-            }),
+        cli: config.cli.and_then(|cli| of_chats(&cli)),
         ..ActonAIConfig::default()
     }
+}
+
+/// What `[cli]` says about chats of any kind, and nothing else of it.
+/// `None` when it says nothing about them.
+fn of_chats(cli: &CliFileConfig) -> Option<CliFileConfig> {
+    let &CliFileConfig {
+        notify,
+        record_chat,
+        record_chat_max_mb,
+        ..
+    } = cli;
+    let any = notify.is_some() || record_chat.is_some() || record_chat_max_mb.is_some();
+    any.then(|| CliFileConfig {
+        notify,
+        record_chat,
+        record_chat_max_mb,
+        ..CliFileConfig::default()
+    })
+}
+
+/// The most the records of the chats' turns may take together, in MB, as
+/// the `acton-ai` command reads it: 0 for no limit. `None` under a setup
+/// that wants no record of a chat.
+#[must_use]
+pub fn records_limit(config: &ActonAIConfig) -> Option<u64> {
+    let cli = config.cli.as_ref();
+    let wanted = cli.and_then(|cli| cli.record_chat).unwrap_or(true);
+    wanted.then(|| {
+        cli.and_then(|cli| cli.record_chat_max_mb)
+            .unwrap_or(DEFAULT_RECORDS_LIMIT_MB)
+    })
 }
 
 /// Whether a setup lets a chat call the person back when they have looked
@@ -319,8 +346,9 @@ const KEPT_DEFAULTS: [&str; 3] = [
     "tool_timeout_secs",
 ];
 
-/// The one key of `[cli]` that [`chat_only`] keeps.
-const KEPT_OF_THE_COMMAND: &str = "notify";
+/// The keys of `[cli]` that [`chat_only`] keeps: what is said about chats
+/// of any kind.
+const KEPT_OF_THE_COMMAND: [&str; 3] = ["notify", "record_chat", "record_chat_max_mb"];
 
 /// Whether the engine is given what a setup file says for `key`, the key
 /// in parts as the engine names its settings.
@@ -335,7 +363,7 @@ pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
         [table, ..] if KEPT_WHOLE.contains(&table.as_ref()) => true,
         [table, name] => match table.as_ref() {
             "defaults" => KEPT_DEFAULTS.contains(&name.as_ref()),
-            "cli" => name.as_ref() == KEPT_OF_THE_COMMAND,
+            "cli" => KEPT_OF_THE_COMMAND.contains(&name.as_ref()),
             _ => false,
         },
         _ => false,
@@ -783,6 +811,27 @@ approval = "auto"
     }
 
     #[test]
+    fn a_setup_keeps_records_up_to_its_limit_unless_it_wants_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limit = |text: &str| {
+            acton_ai::config::from_str(text).map(|whole| records_limit(&chat_only(whole)))
+        };
+        assert_eq!(limit("")?, Some(DEFAULT_RECORDS_LIMIT_MB));
+        assert_eq!(limit("[cli]\nrecord_chat_max_mb = 50\n")?, Some(50));
+        // No limit is a limit of nothing, as the command has it.
+        assert_eq!(limit("[cli]\nrecord_chat_max_mb = 0\n")?, Some(0));
+        assert_eq!(
+            limit("[cli]\nrecord_chat = true\n")?,
+            Some(DEFAULT_RECORDS_LIMIT_MB)
+        );
+        assert_eq!(
+            limit("[cli]\nrecord_chat = false\nrecord_chat_max_mb = 50\n")?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn instructions_of_only_blanks_are_none() -> Result<(), Box<dyn std::error::Error>> {
         let said = |line: &str| {
             acton_ai::config::from_str(&format!("[cli]\n{line}\n"))
@@ -902,7 +951,9 @@ paths = ["skills"]
         assert!(!handed_on(&["defaults", "date_in_prompt"]));
         assert!(!handed_on(&["defaults"]));
         assert!(!handed_on(&["cli", "approval"]));
-        assert!(handed_on(&["cli", "notify"]));
+        for key in KEPT_OF_THE_COMMAND {
+            assert!(handed_on(&["cli", key]), "{key}");
+        }
         // What the app reads by itself counts too. The rest of the
         // command's own settings do not.
         assert!(counts_here(&["cli", "approval"]));

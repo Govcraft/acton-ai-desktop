@@ -12,6 +12,7 @@ use std::sync::Arc;
 use acton_ai::memory::{
     ConversationLoaded, OperationCompleted, SessionCreated, SessionSummaryList, SessionTurnSaved,
 };
+use acton_ai::record::RecordsRemoved;
 use acton_reactive::prelude::runtime::sync::watch;
 use acton_reactive::prelude::*;
 
@@ -224,15 +225,28 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
                 .clone()
                 .map_err(|error| store::why(&error));
             Reply::pending(deliver(advance(actor, Event::Done(done))))
+        })
+        // Told to everyone once a chat is deleted: what became of the
+        // records of its turns. Only what is left is worth a word.
+        .mutate_on::<RecordsRemoved>(|actor, ctx| match &ctx.message().result {
+            Ok(_) => Reply::ready(),
+            Err(error) => {
+                let why = Arc::from(error.to_string());
+                Reply::pending(deliver(advance(actor, Event::RecordsLeft(why))))
+            }
         });
 
     // The window may already be open, so say at once what is known, and
-    // then read the list.
+    // then read the list. No chat is deleted before that, so nothing that
+    // is told about one is missed.
     library.after_start(|actor| {
         actor.model.feed.send_replace(actor.model.state.view());
         tell_left(actor);
         let handle = actor.handle().clone();
-        Reply::pending(async move { handle.send(Up).await })
+        Reply::pending(async move {
+            handle.subscribe::<RecordsRemoved>().await;
+            handle.send(Up).await;
+        })
     });
 }
 
@@ -311,11 +325,17 @@ async fn deliver(asked: Vec<Asked>) {
             Effect::List => envelope.send(store::list()).await,
             Effect::Create {
                 chat,
+                conversation,
                 prompt,
                 folder,
             } => {
                 envelope
-                    .send(store::create(&chat, &prompt, folder.as_deref()))
+                    .send(store::create(
+                        &chat,
+                        conversation,
+                        &prompt,
+                        folder.as_deref(),
+                    ))
                     .await;
             }
             Effect::Title { chat, title } => {

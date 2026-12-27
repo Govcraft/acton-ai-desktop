@@ -1,0 +1,361 @@
+//! The records of a saved chat's turns, through the real engine, the real
+//! library and the real files, with no window.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use acton_ai_desktop::bridge::Bridge;
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
+use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
+use acton_ai_desktop::library::{
+    self, LibraryFeed, LibraryIntent, LibraryView, Notice, OpenChat, Place,
+};
+use acton_ai_desktop::records::News;
+use acton_ai_desktop::scripted::Pace;
+use acton_ai_desktop::setup;
+use acton_ai_testkit::{MockServer, Round};
+use serde_json::Value;
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+type Outcome = Fallible<()>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// An engine on the scripted model whose chat is `chat`.
+fn saving(pace: Pace, chat: &OpenChat, carried: Option<Carried>) -> Launch {
+    of(Model::Scripted(pace), chat, carried)
+}
+
+fn of(model: Model, chat: &OpenChat, carried: Option<Carried>) -> Launch {
+    Launch {
+        carried: Some(Carried {
+            saved: Some(chat.clone()),
+            ..carried.unwrap_or_default()
+        }),
+        ..Launch::from(model)
+    }
+}
+
+/// A model of a setup that says this about the command's chats.
+fn set_up(model: &MockServer, about_chats: &str) -> Fallible<Model> {
+    let text = format!(
+        "default_provider = \"local\"\n\n{}\n[cli]\n{about_chats}\n",
+        model.provider_toml("local", "model-a"),
+    );
+    let config = acton_ai::config::from_str(&text)?;
+    Ok(Model::Configured(Box::new(setup::chat_only(config))))
+}
+
+async fn until(bridge: &mut Bridge, wanted: impl Fn(&ChatView) -> bool) -> Fallible<ChatView> {
+    let waiting = async {
+        loop {
+            let view = bridge.feed.latest();
+            if wanted(&view) {
+                return Ok(view);
+            }
+            if !bridge.feed.changed().await {
+                return Err("the chat stopped before that".into());
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?
+}
+
+async fn listed(
+    feed: &mut LibraryFeed,
+    wanted: impl Fn(&LibraryView) -> bool,
+) -> Fallible<LibraryView> {
+    let waiting = async {
+        loop {
+            let view = feed.latest();
+            if wanted(&view) {
+                return Ok(view);
+            }
+            if !feed.changed().await {
+                return Err("the library stopped before that".into());
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?
+}
+
+fn submit(bridge: &Bridge, text: &str) {
+    bridge.intents.send(Intent::Submit {
+        text: text.to_owned(),
+    });
+}
+
+/// Asks, and waits until `turns` turns have ended.
+async fn ask(bridge: &mut Bridge, text: &str, turns: usize) -> Fallible<ChatView> {
+    submit(bridge, text);
+    until(bridge, |view| {
+        view.live.is_none() && view.settled.len() == turns * 2
+    })
+    .await
+}
+
+/// The records in the folder of one conversation, in the order the turns
+/// began: a turn's name is sortable by time.
+fn records_in(folder: &Path) -> Fallible<Vec<(PathBuf, Value)>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|file| file.extension().is_some_and(|end| end == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|file| {
+            let record = serde_json::from_slice(&std::fs::read(&file)?)?;
+            Ok((file, record))
+        })
+        .collect()
+}
+
+/// Everything a folder holds, by name. Nothing for a folder that is not
+/// there.
+fn names_in(folder: &Path) -> Vec<String> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let turns = data.path().join("turns");
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+    let own = turns.join(chat.conversation().to_string());
+
+    // One turn that is answered.
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    let view = ask(&mut bridge, "the first question", 1).await?;
+    assert!(view.context.is_some());
+    let carried = engine.carried();
+    engine.shutdown().await?;
+
+    // And one behind another engine, which is stopped.
+    let slow = Pace {
+        first: Duration::from_secs(600),
+        between: Duration::ZERO,
+    };
+    let (engine, mut bridge) = Engine::launch(saving(slow, &chat, Some(carried))).await?;
+    submit(&bridge, "the second question");
+    until(&mut bridge, |view| {
+        view.live
+            .as_ref()
+            .is_some_and(|live| live.step == Step::Thinking)
+    })
+    .await?;
+    bridge.intents.send(Intent::Stop);
+    let view = until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    assert_eq!(view.settled[3].ending, Ending::Stopped);
+    engine.shutdown().await?;
+
+    // The chat is saved as the conversation its records are under.
+    let view = listed(&mut chats, |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 3)
+    })
+    .await?;
+    assert_eq!(&view.chats[0].conversation, chat.conversation());
+    let records = records_in(&own)?;
+    let said = |at: usize, pointer: &str| records.get(at).and_then(|(_, it)| it.pointer(pointer));
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        said(0, "/meta/input/stdin"),
+        Some(&Value::from("the first question"))
+    );
+    assert_eq!(
+        said(1, "/meta/input/stdin"),
+        Some(&Value::from("the second question"))
+    );
+    // No record is left as one of a turn that still runs, and the two did
+    // not end alike.
+    let status = |at| said(at, "/meta/status").cloned();
+    assert_ne!(status(0), None);
+    assert_ne!(status(0), status(1));
+    assert_ne!(status(1), Some(Value::from("running")));
+    for (file, _) in &records {
+        assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o077, 0);
+    }
+
+    // Another chat has records of its own.
+    let other = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &other, None)).await?;
+    ask(&mut bridge, "elsewhere", 1).await?;
+    engine.shutdown().await?;
+    let elsewhere = turns.join(other.conversation().to_string());
+    assert_eq!(records_in(&elsewhere)?.len(), 1);
+
+    // A chat that is deleted takes its records with it, and only those.
+    let id = chat.id().clone();
+    drop(chat);
+    listed(&mut chats, |view| view.chats.len() == 2).await?;
+    library.intents.send(LibraryIntent::Delete(id));
+    let view = listed(&mut chats, |view| view.chats.len() == 1).await?;
+    assert_eq!(view.notice, None);
+    closing.close().await;
+    assert!(!own.exists());
+    assert_eq!(records_in(&elsewhere)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_in_which_nothing_was_said_leaves_no_folder() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let chat = library.shelf.new_chat(None).await;
+
+    let (engine, _bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    engine.shutdown().await?;
+
+    assert!(names_in(&data.path().join("turns")).is_empty());
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_can_do_without_the_records() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let chat = library.shelf.new_chat(None).await;
+    let server = MockServer::start(vec![Round::text("Yes.")]).await;
+
+    let model = set_up(&server, "record_chat = false")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+    let view = ask(&mut bridge, "one", 1).await?;
+    engine.shutdown().await?;
+
+    // What the model was sent is known all the same.
+    assert!(view.context.is_some());
+    assert_eq!(view.records, None);
+    assert!(!data.path().join("turns").exists());
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_oldest_records_make_room_and_the_person_is_told() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let server = MockServer::start(vec![Round::text("Yes."), Round::text("Yes.")]).await;
+
+    // A chat with a record of more than the 1 MB all may take.
+    let earlier = library.shelf.new_chat(None).await;
+    let model = set_up(&server, "record_chat_max_mb = 1")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &earlier, None)).await?;
+    ask(&mut bridge, &"long ".repeat(300_000), 1).await?;
+    engine.shutdown().await?;
+    let of_the_earlier = data
+        .path()
+        .join("turns")
+        .join(earlier.conversation().to_string());
+    // A chat that is open keeps its own.
+    assert_eq!(records_in(&of_the_earlier)?.len(), 1);
+
+    let chat = library.shelf.new_chat(None).await;
+    let model = set_up(&server, "record_chat_max_mb = 1")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+    ask(&mut bridge, "short", 1).await?;
+    let view = until(&mut bridge, |view| view.records.is_some()).await?;
+    let Some(News::Removed {
+        records, limit_mb, ..
+    }) = view.records
+    else {
+        return Err(format!("{:?}", view.records).into());
+    };
+    assert_eq!((records, limit_mb), (1, 1));
+    assert!(
+        names_in(&of_the_earlier)
+            .iter()
+            .all(|name| !name.ends_with(".json"))
+    );
+    engine.shutdown().await?;
+    drop((earlier, chat));
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_cannot_be_kept_is_said_and_the_turn_goes_on() -> Outcome {
+    let data = tempfile::tempdir()?;
+    // Where the folder of the records should be, there is a file.
+    std::fs::write(data.path().join("turns"), "in the way")?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let chat = library.shelf.new_chat(None).await;
+
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    let view = ask(&mut bridge, "one", 1).await?;
+    assert_eq!(view.settled[1].ending, Ending::Complete);
+    assert!(view.context.is_some());
+    let view = until(&mut bridge, |view| view.records.is_some()).await?;
+    assert!(
+        matches!(view.records, Some(News::NotKept(_))),
+        "{:?}",
+        view.records
+    );
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn records_that_cannot_be_removed_are_said_to_be_left() -> Outcome {
+    let data = tempfile::tempdir()?;
+    let workers = tokio::runtime::Handle::current();
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, None)).await?;
+    ask(&mut bridge, "one", 1).await?;
+    engine.shutdown().await?;
+    let own = data
+        .path()
+        .join("turns")
+        .join(chat.conversation().to_string());
+    listed(&mut chats, |view| view.chats.len() == 1).await?;
+
+    // Nothing can be taken out of a folder that cannot be written.
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o500))?;
+    let id = chat.id().clone();
+    drop(chat);
+    library.intents.send(LibraryIntent::Delete(id));
+    // The two are said by different actors, in no order.
+    let view = listed(&mut chats, |view| {
+        view.notice.is_some() && view.chats.is_empty()
+    })
+    .await?;
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700))?;
+
+    let Some(Notice::RecordsLeft(why)) = view.notice else {
+        return Err(format!("{:?}", view.notice).into());
+    };
+    assert!(why.contains(&*own.to_string_lossy()), "{why}");
+    closing.close().await;
+    Ok(())
+}

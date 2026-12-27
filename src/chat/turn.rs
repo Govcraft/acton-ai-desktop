@@ -24,7 +24,7 @@ use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::instructions::{InForce, InForceNow, LookNow};
 use acton_ai::memory::{CompactionRecord, MemoryNews, claims_a_change_it_did_not_make};
 use acton_ai::messages::{Content, Message, MessageRole, Usage};
-use acton_ai::record::ContextFigures;
+use acton_ai::record::{ContextFigures, TurnEnding};
 use acton_ai::secrets::Secrets;
 use acton_ai::session::note::{AnsweredBy, Bill, Cost};
 use acton_ai::session::turn::{Added, Attempt, Saved};
@@ -35,7 +35,6 @@ use futures::future::{self, Either};
 use runtime::sync::{oneshot, watch};
 
 use super::command;
-use super::context::Recording;
 use super::keys::Keys;
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
@@ -43,6 +42,7 @@ use crate::caps::{Books, Counted};
 use crate::library::{Noted, OpenChat, TurnRecord};
 use crate::memory::{Checked, Remembering};
 use crate::mention::{Attached, Files, Unseen};
+use crate::records::{News, Recording};
 
 /// How long the session and the broker each get to answer the task that
 /// saves a turn. Neither waits for anything, so this is only ever used up
@@ -133,6 +133,11 @@ pub struct TurnFinished {
     pub context: Option<Arc<ContextFigures>>,
 }
 
+/// Something about the records of the chat's turns that the person should
+/// know. Said after the turn ended: nobody waits for a record to be written.
+#[acton_message]
+pub struct OfTheRecords(pub News);
+
 /// Receives the engine's tokens for one turn and passes them on, marked with
 /// the turn they belong to.
 ///
@@ -178,6 +183,23 @@ const fn sent(usage: &Usage) -> u64 {
         .saturating_add(usage.cache_creation_tokens)
 }
 
+/// Whether the engine let go of a turn because it was cancelled, or because
+/// the app is closing. By the engine's own account nothing went wrong.
+fn was_let_go(error: &acton_ai::error::ActonAIError) -> bool {
+    error.is_runtime_shutdown() || error.is_turn_cancelled()
+}
+
+/// How a turn ended, as its record says it.
+fn ending_of(result: &Result<CollectedResponse, acton_ai::error::ActonAIError>) -> TurnEnding {
+    match result {
+        Ok(response) => TurnEnding::answered(response),
+        Err(error) if was_let_go(error) => TurnEnding::Stopped,
+        Err(error) => TurnEnding::Failed {
+            why: error.to_string(),
+        },
+    }
+}
+
 /// How a turn ended, and the summaries the engine made of older messages
 /// during it. Only a turn that answered keeps its summaries.
 ///
@@ -207,9 +229,7 @@ fn outcome_of(
             },
             response.compactions,
         ),
-        Err(error) if error.is_runtime_shutdown() || error.is_turn_cancelled() => {
-            (Outcome::Stopped, Vec::new())
-        }
+        Err(error) if was_let_go(&error) => (Outcome::Stopped, Vec::new()),
         Err(error) => (
             Outcome::Failed {
                 reason: error.to_string(),
@@ -587,6 +607,7 @@ pub async fn run(
     let question = prepared(&asked, &conversation, &session).await;
     let Asked {
         answer,
+        question: words,
         again,
         stop,
         by,
@@ -642,25 +663,29 @@ pub async fn run(
         // The picture a model refuses would be refused with every later
         // message too, so the answer is asked for without it.
         .leave_out_refused_images()
-        .context_sources(sources);
+        .context_sources(sources.clone());
     let options = if again { options.again() } else { options };
     let recorded = match &recording {
-        Some(recording) => Some(recording.begin().await),
+        Some(recording) => Some(recording.begin(&words, &by.provider, sources).await),
         None => None,
     };
     let options = match &recorded {
         Some(recorded) => recorded.on(options),
         None => options,
     };
-    let (outcome, compactions) = {
+    let (ending, (outcome, compactions)) = {
         let turn = std::pin::pin!(conversation.send_with(question, options));
         match future::select(turn, hung_up).await {
-            Either::Left((result, _)) => outcome_of(result, memory.is_some(), |usage| {
-                books.as_ref().map_or(Cost::NotShown, |books| {
-                    books.cost(&by.provider, usage, &by.place)
-                })
-            }),
-            Either::Right(_) => (Outcome::Stopped, Vec::new()),
+            Either::Left((result, _)) => {
+                let ending = ending_of(&result);
+                let outcome = outcome_of(result, memory.is_some(), |usage| {
+                    books.as_ref().map_or(Cost::NotShown, |books| {
+                        books.cost(&by.provider, usage, &by.place)
+                    })
+                });
+                (ending, outcome)
+            }
+            Either::Right(_) => (TurnEnding::Stopped, (Outcome::Stopped, Vec::new())),
         }
     };
     // Stopping the relay drains it, so every piece it accepted has reached
@@ -678,9 +703,13 @@ pub async fn run(
     if !messages.is_empty() {
         session.send(TookIn { messages }).await;
     }
-    let context = match recorded {
-        Some(recorded) => recorded.figures(conversation.keeps_tool_rounds()).await,
-        None => None,
+    let (context, written) = match recorded {
+        Some(recorded) => {
+            let keeps_tool_work = conversation.keeps_tool_rounds();
+            let (context, written) = recorded.over(ending, keeps_tool_work).await;
+            (context, Some(written))
+        }
+        None => (None, None),
     };
     let counted = match &books {
         Some(books) => books.count().await,
@@ -720,6 +749,12 @@ pub async fn run(
         .await;
     if let Some(guided) = &guided {
         guided.look_again().await;
+    }
+    // Last, because the disk may take its time.
+    if let Some(written) = written
+        && let Some(news) = written.news().await
+    {
+        session.send(OfTheRecords(news)).await;
     }
 }
 

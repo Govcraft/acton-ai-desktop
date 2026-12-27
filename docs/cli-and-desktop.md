@@ -55,6 +55,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
 | See what an answer took | `/receipt` | The line under each answer |
 | See what the model was sent, and what it no longer had | `/context`, and `/context summary` for the summary it read | **What the model was sent** under the last question. The page has the summary too, when there is one. For a chat you go on with, the command reads the last turn from its record, and the app has the page again after your next question |
+| Have a record of each turn: what the model was sent, what its tools did and how it ended | On by default. `/receipt` says where the last one is. The records go with `acton-ai session delete`. `record_chat = false` under `[cli]` keeps none, and `record_chat_max_mb` says how much room they may take | The same, under the same two keys. They are in `turns` beside the app's chats, and go when the chat is deleted. When older ones had to make room, or one could not be kept, a line under the last turn says so |
 | Set what a provider's tokens cost | `/settings price 3/15`, in dollars for a million tokens, input and output | **Settings**, **price** under **Model**, with a field for each of the two amounts |
 | Keep to a spend cap | `[budget]` in the setup file, or `/settings spend cap 5 --session` in a running chat | The same section, or **Settings**, **Set a cap**: on everything, on one provider, or on the ChatGPT sign-in. The count is in the list of models, on the page, and on each receipt. A message the cap refuses has **Change the cap** under it |
 | Use a ChatGPT plan | `/login` and `/logout` | **Sign in with ChatGPT** and **Sign out** in the sidebar. The two sign in separately |
@@ -67,19 +68,18 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt` and `notify` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds` and `tool_timeout_secs` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat` and `record_chat_max_mb` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 The app follows edits to its own setup file while it runs, and **Settings** says what counts at once, what waits and what was not taken. It does not follow the command's file.
 
 ## Waiting for the library
 
-The library keeps the records of turns, and the app still needs one thing of it: to keep a chat's records under the name the app gave it. Running a turn again and keeping it as a test case need its record. The library does both once there is one.
+Both of these work from the record of a turn, which the app now keeps. The parts of the library that carry them out are being made.
 
 | What | How to see it in the command |
 | --- | --- |
 | Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
-| A record of each turn | On by default. `/receipt` says where the last one is |
 
 ## Different on purpose
 

@@ -45,6 +45,7 @@ pub mod models;
 pub mod number;
 pub mod options;
 pub mod own_command;
+pub mod records;
 pub mod scripted;
 pub mod servers;
 pub mod settings;

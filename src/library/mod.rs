@@ -18,7 +18,12 @@
 //! standing            supervisor, restarts the library one for one
 //! ├── library         owns the list; the only one that asks for changes
 //! memory_store        the engine's store actor, on the app's own file
+//! records remover     the engine's own: a deleted chat takes the records of
+//!                     its turns with it
 //! ```
+//!
+//! The records themselves are written by the engine that answers
+//! ([`crate::records`]), in a folder beside the chats.
 
 mod actor;
 pub mod hold;
@@ -34,6 +39,7 @@ use std::time::Duration;
 use acton_ai::memory::{InitMemoryStore, LoadConversation, LoadConversationHistory, MemoryStore};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
+use acton_ai::record::{RecordsConfig, RecordsRemover};
 use acton_ai::types::ConversationId;
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{oneshot, watch};
@@ -131,6 +137,8 @@ enum Whereabouts {
 #[derive(Clone, Debug)]
 pub struct OpenChat {
     id: ChatId,
+    /// What the store knows it as, from its first turn on.
+    conversation: ConversationId,
     /// The folder the chat's tools work in, as its session carries it.
     folder: Option<Arc<str>>,
     shelf: Shelf,
@@ -144,6 +152,20 @@ impl OpenChat {
     #[must_use]
     pub const fn id(&self) -> &ChatId {
         &self.id
+    }
+
+    /// The conversation it is saved as. The records of its turns are kept
+    /// under the same name.
+    #[must_use]
+    pub const fn conversation(&self) -> &ConversationId {
+        &self.conversation
+    }
+
+    /// Where the records of the chats' turns go, with no limit yet. `None`
+    /// where the chats are kept nowhere.
+    #[must_use]
+    pub const fn records(&self) -> Option<&RecordsConfig> {
+        self.shelf.records.as_ref()
     }
 
     /// The folder its tools worked in when it was started, if it had one.
@@ -181,6 +203,7 @@ impl OpenChat {
     pub async fn turn_ended(&self, prompt: Arc<str>, record: TurnRecord) {
         let turn = Turn {
             chat: self.id.clone(),
+            conversation: self.conversation.clone(),
             prompt,
             folder: self.folder.clone(),
             record,
@@ -229,6 +252,8 @@ pub enum NotOpened {
 pub struct Shelf {
     whereabouts: watch::Receiver<Whereabouts>,
     locks: Locks,
+    /// Where the records of the chats' turns go.
+    records: Option<RecordsConfig>,
 }
 
 impl Shelf {
@@ -264,6 +289,7 @@ impl Shelf {
         };
         OpenChat {
             id,
+            conversation: ConversationId::new(),
             folder,
             shelf: self.clone(),
             _hold: hold,
@@ -324,6 +350,7 @@ impl Shelf {
         Ok(Reopened {
             chat: OpenChat {
                 id: listed.id.clone(),
+                conversation: listed.conversation.clone(),
                 folder: listed.folder.clone(),
                 shelf: self.clone(),
                 _hold: hold,
@@ -448,12 +475,17 @@ pub fn begin(place: Place, workers: &tokio::runtime::Handle) -> (LibraryBridge, 
     let (found, whereabouts) = watch::channel(Whereabouts::Starting);
     let intents = LibraryIntents(intents);
     let locks = Locks::of(&place);
+    let records = place.records();
     let closed = workers.spawn(run(place, keeps, publish, found, (inlet, locks.clone())));
     (
         LibraryBridge {
             intents: intents.clone(),
             feed: LibraryFeed(feed),
-            shelf: Shelf { whereabouts, locks },
+            shelf: Shelf {
+                whereabouts,
+                locks,
+                records,
+            },
         },
         Closing { intents, closed },
     )
@@ -483,6 +515,9 @@ async fn run(
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
         Ok((store, told)) => {
+            if let Some(records) = place.records() {
+                RecordsRemover::start(&runtime, records).await;
+            }
             let parts = Parts {
                 store,
                 keeps,

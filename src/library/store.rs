@@ -115,9 +115,17 @@ pub(super) fn listed(session: SessionSummary) -> Option<Listed> {
 }
 
 /// The request for a chat's session. The session is named after the chat,
-/// and its folder is stored as it is given.
-pub(super) fn create(chat: &ChatId, prompt: &str, folder: Option<&str>) -> CreateSession {
-    let session = CreateSession::named(chat.to_string(), AgentId::new()).with_system_prompt(prompt);
+/// its messages are saved as `conversation`, and its folder is stored as it
+/// is given.
+pub(super) fn create(
+    chat: &ChatId,
+    conversation: ConversationId,
+    prompt: &str,
+    folder: Option<&str>,
+) -> CreateSession {
+    let session = CreateSession::named(chat.to_string(), AgentId::new())
+        .for_conversation(conversation)
+        .with_system_prompt(prompt);
     match folder {
         Some(folder) => session.in_project(folder),
         None => session,
@@ -186,6 +194,8 @@ pub(super) fn save(
 ) -> SaveSessionTurn {
     let Turn {
         chat,
+        // Which conversation it goes into is the store's own word.
+        conversation: _,
         prompt: _,
         folder: _,
         record:
@@ -289,6 +299,7 @@ mod tests {
         let conversation = ConversationId::new();
         let turn = Turn {
             chat: chat.clone(),
+            conversation: conversation.clone(),
             prompt: Arc::from("Be brief."),
             folder: None,
             record: TurnRecord {
@@ -309,6 +320,7 @@ mod tests {
     fn noted_turn(engine_turn: Option<&str>, note: note::Note) -> Turn {
         Turn {
             chat: ChatId::new(),
+            conversation: ConversationId::new(),
             prompt: Arc::from("Be brief."),
             folder: None,
             record: TurnRecord {
@@ -416,12 +428,16 @@ mod tests {
     #[test]
     fn a_chats_session_carries_its_folder_as_it_is_given() {
         let chat = ChatId::new();
-        let made = create(&chat, "Be brief.", Some("/home/dana/project"));
+        let conversation = ConversationId::new();
+        let folder = Some("/home/dana/project");
+        let made = create(&chat, conversation.clone(), "Be brief.", folder);
         assert_eq!(made.name, chat.to_string());
+        // The records of its turns are kept under the same name.
+        assert_eq!(made.conversation, Some(conversation.clone()));
         assert_eq!(made.project.as_deref(), Some("/home/dana/project"));
         assert_eq!(made.system_prompt.as_deref(), Some("Be brief."));
         // A chat whose model has no tools has no folder.
-        assert_eq!(create(&chat, "Be brief.", None).project, None);
+        assert_eq!(create(&chat, conversation, "Be brief.", None).project, None);
     }
 
     #[test]

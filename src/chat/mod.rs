@@ -1,7 +1,6 @@
 //! One conversation: its state machine and the actors that run it.
 
 mod command;
-pub mod context;
 pub mod gate;
 mod keys;
 pub mod noted;

@@ -383,6 +383,7 @@ mod tests {
             reached: None,
             changes: None,
             context: None,
+            records: None,
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))
