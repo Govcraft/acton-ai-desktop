@@ -9,7 +9,7 @@ use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::input::{Recall, sent_list};
 use acton_ai::instructions::InstructionsView;
 use acton_ai::mention::{FilesFound, Pick, Put};
-use acton_ai::session::note::{Dollars, Sent};
+use acton_ai::session::note::{self, Dollars, Sent};
 use acton_ai::shell;
 use acton_ai::types::{ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -42,7 +42,6 @@ use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, 
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
-use crate::chat::noted::latest;
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{Answer, ApprovalId, ChatView, EntryId, Intent, Queue, Verdict, WasSent};
 use crate::engine::Shutdown;
@@ -800,7 +799,7 @@ impl ChatWindow {
     ) -> Option<Reopened> {
         self.fetching = false;
         cx.notify();
-        let last = latest(&reopened.said, &reopened.notes);
+        let last = note::latest(&reopened.said, &reopened.notes);
         let Some(leaves) = self.opens_away(last.as_ref()) else {
             return Some(reopened);
         };

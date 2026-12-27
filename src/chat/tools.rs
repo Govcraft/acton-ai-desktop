@@ -115,8 +115,8 @@ pub enum Consent {
     AlwaysAllowed,
     /// The person said no.
     Declined {
-        /// What they said with it. A saved chat keeps it only in what the
-        /// model was told, so it is absent once a chat was opened again.
+        /// What they said with it. A turn that was saved before a chat
+        /// kept them has them only in what the model was told.
         words: Option<Arc<str>>,
     },
     /// The person had said no to this very call earlier in the turn, so

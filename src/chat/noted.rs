@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use acton_ai::memory::{self, note::Noted};
 use acton_ai::messages::{Message, MessageRole};
-use acton_ai::session::note::{self, AnsweredBy, Kept, Note, Sent};
+use acton_ai::policy::Refused;
+use acton_ai::session::note::{self, AnsweredBy, Kept, Note};
 use serde_json::Value;
 
 use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row, Said};
@@ -57,9 +58,13 @@ pub(super) fn restored_rows(message: &Message) -> Vec<Row> {
 }
 
 /// The answer the messages of one turn give when they are drawn again:
-/// every piece the model wrote, a blank line between two.
+/// every piece the model wrote, a blank line between two. What the person
+/// said between them is no part of it.
 fn answer_text(answered: &[Message]) -> String {
-    ChatState::restored(answered.iter().flat_map(restored_rows))
+    let written = answered
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant);
+    ChatState::restored(written.flat_map(restored_rows))
         .rows()
         .iter()
         .filter(|row| row.role == Role::Assistant)
@@ -80,6 +85,17 @@ fn kept_consent(consent: &Consent) -> note::Consent {
     }
 }
 
+/// Why a call did not run, where a no of the person's is the reason.
+fn kept_no(consent: &Consent) -> Option<Refused> {
+    match consent {
+        Consent::Declined { words } => Some(Refused::Declined {
+            words: words.as_deref().map(str::to_owned),
+        }),
+        Consent::DeclinedAlready => Some(Refused::DeclinedAlready),
+        _ => None,
+    }
+}
+
 fn kept_call(tool: &ToolCall) -> note::Tool {
     let mut kept = note::Tool::new(
         &*tool.call,
@@ -87,6 +103,9 @@ fn kept_call(tool: &ToolCall) -> note::Tool {
         (*tool.arguments).clone(),
         kept_consent(&tool.consent),
     );
+    if let Some(why) = kept_no(&tool.consent) {
+        kept = kept.refused(why);
+    }
     kept.at = tool.at;
     kept.result = match &tool.progress {
         Progress::Finished {
@@ -112,9 +131,10 @@ fn kept_call(tool: &ToolCall) -> note::Tool {
 /// answer that called tools is there in pieces, while each call says
 /// where in the text as it arrived it was made. A turn that did not run to
 /// its end keeps it either way: the question can be tried again, and the
-/// messages of both tries then read back as one answer. So does one that
-/// took in what the person said meanwhile, which stands at its place in the
-/// text.
+/// messages of both tries then read back as one answer.
+///
+/// What the person said meanwhile is among the messages. The note says
+/// where in the text each of them went in.
 ///
 /// Nothing is cleaned or cut here. Whoever saves the note does both, in
 /// that order.
@@ -126,9 +146,7 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
         Ending::Failed(why) => (note::Ending::Failed, Some(why.to_string())),
         Ending::Unanswered => (note::Ending::Unanswered, None),
     };
-    let reads_back = row.ending == Ending::Complete
-        && row.said.is_empty()
-        && *row.text == *answer_text(answered);
+    let reads_back = row.ending == Ending::Complete && *row.text == *answer_text(answered);
     let shown = (!row.text.is_empty() && !reads_back).then(|| row.text.to_string());
     let mut kept = Note::ended(ending);
     kept.why = why;
@@ -136,6 +154,7 @@ pub fn of(row: &Row, by: Option<AnsweredBy>, answered: &[Message]) -> Note {
     kept.answered_by = by;
     kept.receipt = row.receipt.as_ref().map(kept_receipt);
     kept.tools = row.tools.iter().map(kept_call).collect();
+    kept.added_at = row.said.iter().map(|said| said.at).collect();
     kept.sources = (*row.sources).clone();
     kept
 }
@@ -159,6 +178,23 @@ fn within(text: &str, at: usize) -> usize {
         at -= 1;
     }
     at
+}
+
+/// Who let a call run, or did not. A chat from before the words of a no
+/// were kept has only that there was one.
+fn restored_consent(tool: &note::Tool) -> Consent {
+    match (&tool.consent, &tool.refused) {
+        (note::Consent::NotAsked, _) => Consent::NotAsked,
+        (note::Consent::Allowed, _) => Consent::Allowed,
+        (note::Consent::AlwaysAllowed, _) => Consent::AlwaysAllowed,
+        (note::Consent::Declined, Some(Refused::DeclinedAlready)) => Consent::DeclinedAlready,
+        (note::Consent::Declined, Some(Refused::Declined { words })) => Consent::Declined {
+            words: words.as_deref().map(Arc::from),
+        },
+        (note::Consent::Declined, _) => Consent::Declined { words: None },
+        // And whatever word a later version has for it.
+        _ => Consent::Unanswered,
+    }
 }
 
 fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
@@ -186,14 +222,7 @@ fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
         name: Arc::from(tool.name.as_str()),
         arguments: Arc::new(arguments),
         at: within(text, tool.at),
-        consent: match tool.consent {
-            note::Consent::NotAsked => Consent::NotAsked,
-            note::Consent::Allowed => Consent::Allowed,
-            note::Consent::AlwaysAllowed => Consent::AlwaysAllowed,
-            note::Consent::Declined => Consent::Declined { words: None },
-            // And whatever word a later version has for it.
-            _ => Consent::Unanswered,
-        },
+        consent: restored_consent(tool),
         progress,
         shortened: Shortened {
             arguments: given,
@@ -261,53 +290,37 @@ struct Meanwhile {
     attached: Attached,
 }
 
-/// Which messages of a chat are what the person said while the model
-/// worked, by their place in `said`. `placed` are the notes of the chat by
-/// their question.
+/// The messages of a chat that hold what the person said while the model
+/// worked, in order.
 ///
-/// Such a message reads like a question, and the engine counts it as one.
-/// It has no note of its own, for it was part of the turn before it: the
-/// question that turn answered has one. And it stands where no question
-/// that is asked by itself does after a turn that ran to its end, which
-/// is behind what a tool returned, or behind another such message.
-fn meanwhile(said: &[Message], placed: &[Vec<Kept>]) -> Vec<(usize, Meanwhile)> {
+/// `began` says of each question whether it began a turn, as
+/// [`note::began_a_turn`] tells it.
+fn meanwhile(said: &[Message], began: &[bool]) -> Vec<Meanwhile> {
     let mut found = Vec::new();
-    // The latest question with a note, and the calls the model made since.
-    let mut asked: Option<usize> = None;
+    let mut began = began.iter().enumerate();
+    // The latest question that began a turn, and the calls made since.
+    let mut asked = 0;
     let mut calls: Vec<&str> = Vec::new();
-    let mut inside = false;
-    let mut number = 0;
-    for (place, message) in said.iter().enumerate() {
+    for message in said {
         if message.role == MessageRole::Assistant {
             calls.extend(message.tool_calls.iter().flatten().map(|call| &*call.id));
-            inside = false;
-        } else if message.role == MessageRole::Tool {
-            inside = true;
         } else if note::is_question(message) {
-            let noted = placed.get(number).is_some_and(|notes| !notes.is_empty());
-            match asked {
-                Some(question) if inside && !noted => {
-                    let after = calls.last().map(|last| {
+            match began.next() {
+                Some((_, false)) => found.push(Meanwhile {
+                    question: asked,
+                    after: calls.last().map(|last| {
                         let same = calls.iter().filter(|call| *call == last).count();
                         ((*last).to_owned(), same)
-                    });
-                    found.push((
-                        place,
-                        Meanwhile {
-                            question,
-                            after,
-                            text: said_in(message),
-                            attached: Attached::with(&message.content),
-                        },
-                    ));
-                }
-                _ => {
-                    asked = noted.then_some(number);
+                    }),
+                    text: said_in(message),
+                    attached: Attached::with(&message.content),
+                }),
+                Some((number, true)) => {
+                    asked = number;
                     calls.clear();
-                    inside = false;
                 }
+                None => {}
             }
-            number += 1;
         }
     }
     found
@@ -319,12 +332,22 @@ fn said_in(message: &Message) -> Arc<str> {
 }
 
 /// Puts what the person said while the model worked at its place in the
-/// tries at their question. It stands behind the call whose result it came
-/// after. Where no try is known to have made that call, it stands at the
-/// end of the last one.
-fn put_in<'a>(tries: &mut [Row], said: impl Iterator<Item = &'a Meanwhile>) {
+/// tries at their question.
+///
+/// `notes` are the tries' notes, which say where in the text each of these
+/// messages went in. In a note from before that was kept, one stands behind
+/// the call whose result it came after, and where no try is known to have
+/// made that call, at the end of the last one.
+fn put_in<'a>(tries: &mut [Row], notes: &[Kept], said: impl Iterator<Item = &'a Meanwhile>) {
+    let Some(last) = tries.len().checked_sub(1) else {
+        return;
+    };
+    let mut told = notes
+        .iter()
+        .enumerate()
+        .flat_map(|(row, kept)| kept.note.added_at.iter().map(move |at| (row, *at)));
     for message in said {
-        let place = message.after.as_ref().and_then(|(call, nth)| {
+        let called = message.after.as_ref().and_then(|(call, nth)| {
             tries
                 .iter()
                 .enumerate()
@@ -332,12 +355,20 @@ fn put_in<'a>(tries: &mut [Row], said: impl Iterator<Item = &'a Meanwhile>) {
                 .filter(|(row, tool)| *tries[*row].tools[*tool].call == **call)
                 .nth(nth.saturating_sub(1))
         });
-        let Some(last) = tries.len().checked_sub(1) else {
-            return;
-        };
-        let (row, at, after) = match place {
-            Some((row, tool)) => (row, tries[row].tools[tool].at, tool + 1),
-            None => (last, tries[last].text.len(), tries[last].tools.len()),
+        let (row, at, after) = match (told.next(), called) {
+            (Some((row, at)), called) => {
+                let answer = &tries[row];
+                let at = within(&answer.text, at);
+                // Calls can follow each other with no text between, so the
+                // place in the text alone does not say which came first.
+                let after = called.filter(|(made_in, _)| *made_in == row).map_or_else(
+                    || answer.tools.iter().filter(|tool| tool.at <= at).count(),
+                    |(_, tool)| tool + 1,
+                );
+                (row, at, after)
+            }
+            (None, Some((row, tool))) => (row, tries[row].tools[tool].at, tool + 1),
+            (None, None) => (last, tries[last].text.len(), tries[last].tools.len()),
         };
         let put = Said {
             id: EntryId::new(),
@@ -350,30 +381,20 @@ fn put_in<'a>(tries: &mut [Row], said: impl Iterator<Item = &'a Meanwhile>) {
     }
 }
 
-/// Where a saved chat's latest question was sent, from everything the
-/// store holds of the chat and the notes it holds.
-///
-/// This is the engine's [`note::latest`] for the latest question that was
-/// asked by itself. What the person said while the model worked on it was
-/// sent to the same place, and has no note to say so.
+/// What the person added to the last question of a saved chat while the
+/// model worked on it, as `history` holds it, which is what the engine goes
+/// on from.
 #[must_use]
-pub fn latest(said: &[Message], notes: &[Kept]) -> Option<Sent> {
-    let mut placed = note::by_question(notes.iter().cloned(), note::questions(said));
-    let own = placed.len().checked_sub(
-        meanwhile(said, &placed)
-            .iter()
-            .rev()
-            .zip(
-                said.iter()
-                    .enumerate()
-                    .rev()
-                    .filter(|(_, message)| note::is_question(message)),
-            )
-            .take_while(|((place, _), (question, _))| place == question)
-            .count(),
-    )?;
-    placed.truncate(own);
-    note::last_sent(&placed).cloned()
+pub fn added_last(said: &[Message], notes: &[Kept], history: &[Message]) -> Vec<Message> {
+    let began = note::began_a_turn(said, notes);
+    let added = began.iter().rev().take_while(|began| !**began).count();
+    let questions = note::questions(history);
+    history
+        .iter()
+        .filter(|message| note::is_question(message))
+        .skip(questions.saturating_sub(added))
+        .cloned()
+        .collect()
 }
 
 /// The rows a saved chat is drawn as when it is opened again.
@@ -396,13 +417,14 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
     // Which question each question row is. A note names its question by
     // that number, counted over all of them, shown or not.
     let placed = note::by_question(notes.iter().cloned(), note::questions(said));
-    let meanwhile = meanwhile(said, &placed);
+    let began = note::began_a_turn(said, notes);
+    let meanwhile = meanwhile(said, &began);
     let mut numbers = Vec::new();
     let mut rows = Vec::new();
     let mut questions = 0;
-    for (place, message) in said.iter().enumerate() {
+    for message in said {
         let asked = note::is_question(message);
-        if meanwhile.iter().any(|(there, _)| *there == place) {
+        if asked && began.get(questions) == Some(&false) {
             questions += 1;
             continue;
         }
@@ -429,8 +451,8 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
                 let question = due.take();
                 let notes = question
                     .and_then(|number| placed.get(number))
-                    .and_then(|notes| notes.split_last());
-                let Some((last, earlier)) = notes else {
+                    .map_or(&[][..], Vec::as_slice);
+                let Some((last, earlier)) = notes.split_last() else {
                     return vec![row.clone()];
                 };
                 let mut tries: Vec<Row> = earlier
@@ -440,9 +462,8 @@ pub fn drawn(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
                     .collect();
                 let said = meanwhile
                     .iter()
-                    .map(|(_, message)| message)
                     .filter(|message| Some(message.question) == question);
-                put_in(&mut tries, said);
+                put_in(&mut tries, notes, said);
                 tries
             }
             Role::Command => vec![row.clone()],
@@ -630,13 +651,130 @@ mod tests {
             .collect();
         assert_eq!(places, [("all of it", 12, 1)]);
         // The latest question is the one that was asked by itself.
-        assert_eq!(latest(&said, &notes), Some(sent));
+        assert_eq!(note::latest(&said, &notes), Some(sent));
+        assert_eq!(added_last(&said, &notes, &said), said[3..4]);
 
         // A question after it that has no note was sent who knows where.
         let mut more = said.to_vec();
         more.extend([Message::user("thanks"), Message::assistant("Sure.")]);
-        assert_eq!(latest(&more, &notes), None);
+        assert_eq!(note::latest(&more, &notes), None);
+        assert_eq!(added_last(&more, &notes, &more), []);
         assert_eq!(drawn(&more, &notes).len(), 4);
+    }
+
+    #[test]
+    fn a_note_says_where_a_message_went_in_and_an_older_one_leaves_it_to_the_call() {
+        let (said, mut row) = took_in();
+        // Behind the first word that came after the call.
+        row.said = [Said {
+            at: 14,
+            ..row.said[0].clone()
+        }]
+        .into();
+        let mut note = of(&row, by("model-a", Sent::Here), &said[1..]);
+        assert_eq!(note.added_at, [14]);
+        let at = |note: &Note| {
+            let rows = drawn(&said, &[kept(0, note)]);
+            (rows[1].said[0].at, rows[1].said[0].after)
+        };
+        assert_eq!(at(&note), (14, 1));
+
+        note.added_at.clear();
+        assert_eq!(at(&note), (12, 1));
+    }
+
+    #[test]
+    fn a_message_between_two_calls_with_no_text_between_them_stays_between_them() {
+        let asked = |id: &str| acton_ai::messages::ToolCall {
+            id: format!("call_{id}"),
+            name: id.to_owned(),
+            arguments: json!({ "path": "notes.txt" }),
+        };
+        let said = [
+            Message::user("read both"),
+            Message::assistant_with_tools("", vec![asked("one")]),
+            Message::tool("call_one", "1"),
+            Message::user("shortly"),
+            Message::assistant_with_tools("", vec![asked("two")]),
+            Message::tool("call_two", "2"),
+            Message::assistant("Done."),
+        ];
+        let one = |id| call(id, 0, Consent::NotAsked, returned(json!(id)));
+        let row = Row {
+            tools: [one("one"), one("two")].into(),
+            said: [Said {
+                id: EntryId::new(),
+                text: Arc::from("shortly"),
+                at: 0,
+                after: 1,
+                attached: Attached::default(),
+            }]
+            .into(),
+            ..Row::complete(Role::Assistant, "Done.")
+        };
+        let note = of(&row, by("model-a", Sent::Here), &said[1..]);
+        // The messages give the text back, so it is not kept twice.
+        assert_eq!(note.shown, None);
+
+        let rows = drawn(&said, &[kept(0, &note)]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1].said[0].at, rows[1].said[0].after), (0, 1));
+    }
+
+    #[test]
+    fn what_was_said_during_the_first_try_stays_there_when_there_is_another() {
+        let (said, row) = took_in();
+        let first = Row {
+            text: Arc::from("I will look."),
+            ending: Ending::Stopped,
+            ..row
+        };
+        let second = Row::complete(Role::Assistant, "It says hello.");
+        let notes = [
+            kept(0, &of(&first, by("model-a", Sent::Here), &said[1..4])),
+            kept(0, &of(&second, by("model-a", Sent::Here), &[])),
+        ];
+
+        let rows = drawn(&said, &notes);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[1].said.len(), rows[2].said.len()), (1, 0));
+    }
+
+    #[test]
+    fn the_words_of_a_no_come_back_with_the_chat() {
+        let refused = |id, consent| call(id, 0, consent, Progress::Unfinished);
+        let no = |words: Option<&str>| Consent::Declined {
+            words: words.map(Arc::from),
+        };
+        let said_no = [
+            no(Some("use spaces, not tabs")),
+            no(None),
+            Consent::DeclinedAlready,
+        ];
+        let row = Row {
+            tools: ["one", "two", "three"]
+                .into_iter()
+                .zip(said_no.clone())
+                .map(|(id, consent)| refused(id, consent))
+                .collect(),
+            ..Row::complete(Role::Assistant, "I did not.")
+        };
+        let mut note = of(&row, by("model-a", Sent::Here), &[]);
+        let again = |note: &Note| -> Vec<Consent> {
+            let rows = drawn(&[Message::user("write it")], &[kept(0, note)]);
+            rows[1]
+                .tools
+                .iter()
+                .map(|tool| tool.consent.clone())
+                .collect()
+        };
+        assert_eq!(again(&note), said_no);
+
+        // A chat from before they were kept has only that there was a no.
+        for tool in &mut note.tools {
+            tool.refused = None;
+        }
+        assert_eq!(again(&note), [no(None), no(None), no(None)]);
     }
 
     #[test]
@@ -646,7 +784,7 @@ mod tests {
         let questions = rows.iter().filter(|row| row.role == Role::User);
         let texts: Vec<_> = questions.map(|row| &*row.text).collect();
         assert_eq!(texts, ["read it", "all of it"]);
-        assert_eq!(latest(&said, &[]), None);
+        assert_eq!(note::latest(&said, &[]), None);
     }
 
     #[test]

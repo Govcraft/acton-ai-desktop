@@ -36,9 +36,9 @@ use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
-use crate::chat::{ChatView, Queue, Row, WasSent};
+use crate::chat::{ChatView, Queue, Row, WasSent, noted};
 use crate::instructions::{self, Wanted};
-use crate::library::{ChatId, OpenChat, Shelf};
+use crate::library::{ChatId, OpenChat, Reopened, Shelf};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
@@ -466,6 +466,10 @@ impl ToolSetup {
 pub struct Carried {
     /// The engine's history of the chat.
     pub messages: Vec<Message>,
+    /// Those of the messages that the person added to the chat's last
+    /// question while the model worked on it. The engine has to know them
+    /// to find the question when it is tried again.
+    pub added: Vec<Message>,
     /// The finished rows, as the window drew them.
     pub rows: Arc<[Row]>,
     /// What the person sent that waits for its turn. It goes on waiting
@@ -483,6 +487,27 @@ impl Carried {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.queue.is_empty()
+    }
+}
+
+/// A saved chat the person opened: its rows are drawn anew, and nothing
+/// waits in it.
+impl From<Reopened> for Carried {
+    fn from(reopened: Reopened) -> Self {
+        let Reopened {
+            chat,
+            said,
+            history,
+            notes,
+        } = reopened;
+        Self {
+            added: noted::added_last(&said, &notes, &history),
+            messages: history,
+            rows: noted::drawn(&said, &notes),
+            queue: Queue::default(),
+            context: None,
+            saved: Some(chat),
+        }
     }
 }
 
@@ -889,6 +914,7 @@ impl Engine {
 
         let Carried {
             messages,
+            added,
             rows,
             queue,
             context,
@@ -982,7 +1008,8 @@ impl Engine {
             // Only a picked effort. The temperature is the provider's own,
             // from the start and after every change.
             .sampling(session::sampling(effort))
-            .restore(messages);
+            .restore(messages)
+            .restore_added(added);
         // A setup that lists the tools that may run is left as it is: the
         // engine does not offer this one to the model unless it is listed.
         let conversation = match &settings_tool {
@@ -1362,6 +1389,7 @@ impl Engine {
         };
         Carried {
             messages: self.conversation.history(),
+            added: self.conversation.added_while_it_worked(),
             rows,
             queue,
             context,

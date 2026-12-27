@@ -19,12 +19,12 @@ use acton_ai::session::note::{self, Sent};
 use acton_ai::types::AgentId;
 use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{
-    ChatView, Consent, Ending, Intent, Progress, Queue, Retry, Role, Row, Step, noted,
+    ChatView, Consent, Ending, Intent, Progress, Retry, Role, Row, Step, noted,
 };
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{
     self, Keeps, LibraryFeed, LibraryIntent, LibraryView, NotOpened, Notice, OpenChat, Place,
-    Reopened, TurnRecord, Unsaved,
+    TurnRecord, Unsaved,
 };
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::trust::{Changes, Sandbox};
@@ -922,7 +922,7 @@ async fn a_chat_that_is_opened_again_shows_its_turns_as_the_window_showed_them()
     let stored = reopened.said.len();
     let chats_file = library.feed.clone();
     let (engine, mut bridge) = Engine::launch(Launch {
-        carried: Some(carried(reopened)),
+        carried: Some(Carried::from(reopened)),
         ..Launch::new(
             Model::Scripted(Pace::INSTANT),
             ToolSetup::In {
@@ -1080,24 +1080,6 @@ async fn a_chat_in_which_nothing_was_said_leaves_no_lock_file_behind() -> Outcom
     Ok(())
 }
 
-/// What the window does with a saved chat the person picked: the rows it
-/// draws, the history the engine goes on from, and the chat to write to.
-fn carried(reopened: Reopened) -> Carried {
-    let Reopened {
-        chat,
-        said,
-        history,
-        notes,
-    } = reopened;
-    Carried {
-        messages: history,
-        rows: noted::drawn(&said, &notes),
-        queue: Queue::default(),
-        context: None,
-        saved: Some(chat),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_chat_is_opened_again_and_goes_on_as_the_chat_it_is() -> Outcome {
     let folder = tempfile::tempdir()?;
@@ -1141,7 +1123,7 @@ async fn a_saved_chat_is_opened_again_and_goes_on_as_the_chat_it_is() -> Outcome
 
     // It is drawn as it was said, before anything is asked.
     let (engine, mut bridge) = Engine::launch(Launch {
-        carried: Some(carried(reopened)),
+        carried: Some(Carried::from(reopened)),
         ..Launch::from(Model::Scripted(Pace::INSTANT))
     })
     .await?;

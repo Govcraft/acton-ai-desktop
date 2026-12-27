@@ -20,7 +20,6 @@ use super::window::{
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
-use crate::chat::{Queue, noted};
 use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
@@ -282,19 +281,7 @@ impl Shell {
             return;
         };
         self.unsent = chat.read(cx).unsent(cx);
-        let Reopened {
-            chat,
-            said,
-            history,
-            notes,
-        } = reopened;
-        let carried = Carried {
-            messages: history,
-            rows: noted::drawn(&said, &notes),
-            queue: Queue::default(),
-            context: None,
-            saved: Some(chat),
-        };
+        let carried = Carried::from(reopened);
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         let opening = engine::reopen_carrying(
             shutdown,
