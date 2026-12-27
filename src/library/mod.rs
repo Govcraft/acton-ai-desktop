@@ -51,10 +51,11 @@ pub use actor::LibraryIntent;
 pub use hold::Hold;
 pub use id::ChatId;
 pub use place::{CopiesPlace, Place, Unsaved};
-pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
+pub use state::{Aside, Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
 
-use actor::{Left, Library, Parts, TurnEnded};
+use actor::{CatchUp, GoBack, Left, Library, Parts, TurnEnded};
 use hold::{Claim, Locks};
+use state::Branch;
 use store::Opening;
 
 /// The root the library runs under. It holds no state: it exists so that
@@ -224,6 +225,95 @@ impl OpenChat {
             Err(why) => tracing::warn!(%why, chat = %turn.chat, "a turn was not saved"),
         }
     }
+
+    /// Has the chat go on from before an earlier message, and gives it back
+    /// as it is then. It stays the chat it was, with its name and its
+    /// title. What it held is kept as a chat of its own, so nothing is
+    /// lost.
+    ///
+    /// `place` finds the message among everything that is saved of the chat
+    /// and the notes of its turns. It is asked only once all turns of the
+    /// chat are saved. `before` is what the message says, for naming the
+    /// chat that is kept.
+    ///
+    /// Only for a chat whose engine has stopped: a turn that ended after
+    /// this would be saved in the shorter chat.
+    ///
+    /// # Errors
+    ///
+    /// Says why when the chat is as it was: there is no store, not all of
+    /// the chat is in it, or it refused. Where the store did not say what
+    /// it did and does not answer after that either, the error says that.
+    pub async fn go_back(
+        &self,
+        before: Arc<str>,
+        place: impl FnOnce(&[Message], &[Kept]) -> Option<Point> + Send,
+    ) -> Result<Reopened, String> {
+        let (library, store) = self.shelf.found().await?;
+        let library = library
+            .current()
+            .ok_or_else(|| "the saved chats are not there".to_owned())?;
+        library
+            .ask_with_timeout(CatchUp, STORE_WAIT)
+            .await
+            .map_err(|error| format!("the saved chats did not answer: {error}"))?;
+        let said = self.shelf.said(&self.conversation).await?;
+        let notes = self.shelf.noted(&self.conversation).await?;
+        let Point { keep, questions } =
+            place(&said, &notes).ok_or_else(|| "not all of this chat is saved".to_owned())?;
+        let branch = Branch {
+            chat: self.id.clone(),
+            from: self.conversation.clone(),
+            conversation: ConversationId::new(),
+            keep,
+            holding: said.len(),
+            questions,
+            notes: notes
+                .into_iter()
+                .filter(|kept| kept.question < questions)
+                .map(|kept| kept.turn_id)
+                .collect(),
+            aside: ChatId::new(),
+            before,
+        };
+        let shorter = branch.conversation.clone();
+        match library.ask_with_timeout(GoBack(branch), STORE_WAIT).await {
+            Ok(answer) => answer.result.map_err(|why| why.to_string())?,
+            Err(error @ (AskError::Undeliverable | AskError::Cancelled)) => {
+                return Err(format!("the saved chats did not answer: {error}"));
+            }
+            // It may have been done all the same, and then what is said
+            // from here on belongs to the shorter chat.
+            Err(error) => {
+                tracing::warn!(%error, chat = %self.id, "the saved chats did not say whether a chat went back");
+                let now = store
+                    .ask_with_timeout(store::named(&self.id), STORE_WAIT)
+                    .await
+                    .map_err(|_| "it is not known whether the chat went back".to_owned())?
+                    .result
+                    .map_err(|error| error.to_string())?;
+                if now.is_none_or(|now| now.conversation_id != shorter) {
+                    return Err(format!("the saved chats did not answer: {error}"));
+                }
+            }
+        }
+        let shortened = Self {
+            conversation: shorter,
+            ..self.clone()
+        };
+        let said = self.shelf.said(&shortened.conversation).await?;
+        self.shelf.read(shortened, said).await
+    }
+}
+
+/// A place in a saved chat that it can go back to: before a message that
+/// the person sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    /// How many messages of the chat come before it.
+    pub keep: usize,
+    /// How many of those read like a question.
+    pub questions: usize,
 }
 
 /// A saved chat, taken to go on with.
@@ -342,27 +432,27 @@ impl Shelf {
             // in it is one that was deleted after this window listed it.
             return Err(NotOpened::Gone);
         }
-        let history = self
-            .saved(&listed.conversation)
-            .await
-            .map_err(NotOpened::Unread)?;
+        let chat = OpenChat {
+            id: listed.id.clone(),
+            conversation: listed.conversation.clone(),
+            folder: listed.folder.clone(),
+            shelf: self.clone(),
+            _hold: hold,
+        };
+        self.read(chat, said).await.map_err(NotOpened::Unread)
+    }
+
+    /// The rest of a chat whose messages were read already.
+    async fn read(&self, chat: OpenChat, said: Vec<Message>) -> Result<Reopened, String> {
+        let history = self.saved(&chat.conversation).await?;
         // The chat is opened without its notes sooner than not at all:
         // what was said is all there, and where it went is then asked.
-        let notes = self
-            .noted(&listed.conversation)
-            .await
-            .unwrap_or_else(|why| {
-                tracing::warn!(%why, chat = %listed.id, "a chat's notes could not be read");
-                Vec::new()
-            });
+        let notes = self.noted(&chat.conversation).await.unwrap_or_else(|why| {
+            tracing::warn!(%why, chat = %chat.id, "a chat's notes could not be read");
+            Vec::new()
+        });
         Ok(Reopened {
-            chat: OpenChat {
-                id: listed.id.clone(),
-                conversation: listed.conversation.clone(),
-                folder: listed.folder.clone(),
-                shelf: self.clone(),
-                _hold: hold,
-            },
+            chat,
             said,
             history,
             notes,

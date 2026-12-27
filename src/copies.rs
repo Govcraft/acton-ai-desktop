@@ -18,11 +18,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::kept_files::{
-    KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, LetGoOfFiles, ListChanges, PutBack,
-    Restored, TurnChanges, TurnFiles,
+    CopyKept, KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, LetGoOfFiles, ListChanges,
+    PutBack, Restored, TurnChanges, TurnFiles,
 };
 use acton_ai::prelude::ActonAI;
-use acton_ai::types::TurnId;
+use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 
 use crate::chat::{Going, NotDone};
@@ -137,6 +137,23 @@ impl Copies {
             .map_err(|error| unheard(&error))?
             .result
             .map_err(|error| NotDone::NotTried(Arc::from(error.to_string())))
+    }
+
+    /// Takes over the copies of `turns` from the conversation the chat was
+    /// saved as before it went back to an earlier message.
+    ///
+    /// The chat goes on without them if that fails: it can still go back,
+    /// and what those turns changed is then not known.
+    pub async fn carry_over(&self, from: &ConversationId, turns: Vec<TurnId>) {
+        let copy = CopyKept::new(from.clone(), self.chat.conversation().clone(), turns);
+        let why = match self.kept.ask_with_timeout(copy, WAIT_FOR_FILES).await {
+            Ok(copied) => match copied.result {
+                Ok(_) => return,
+                Err(error) => error.to_string(),
+            },
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(%why, "the copies of a chat's earlier turns were not taken over");
     }
 
     /// Lets go of the chat, for the engine that is about to stop. No turn of

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use acton_ai::memory::CompactionRecord;
 use acton_ai::messages::Message;
 use acton_ai::session::note::{self, Note};
-use acton_ai::types::ConversationId;
+use acton_ai::types::{ConversationId, TurnId};
 
 use super::id::ChatId;
 use super::place::Unsaved;
@@ -49,6 +49,48 @@ pub struct Listed {
     pub last_active: Arc<str>,
     /// How many messages it holds.
     pub messages: usize,
+    /// Which chat goes on from an earlier message of this one, if one does.
+    pub set_aside: Option<Aside>,
+}
+
+/// What says that a chat was set aside: the person went back to an earlier
+/// message of it, and another conversation goes on from there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aside {
+    /// The conversation that goes on.
+    pub by: ConversationId,
+    /// When, as the store wrote it.
+    pub at: Arc<str>,
+    /// How the message begins that was gone back to.
+    pub before: Arc<str>,
+    /// Whether it may be shown under the chat that goes on. Not once it
+    /// was used again, and not when that chat is gone.
+    pub folded: bool,
+}
+
+/// A chat that goes on from an earlier message of its own. What it held is
+/// kept as a chat of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    /// The chat. It keeps its name and its title.
+    pub chat: ChatId,
+    /// The conversation it is saved as until now.
+    pub from: ConversationId,
+    /// The one it goes on as.
+    pub conversation: ConversationId,
+    /// How many of its messages it keeps. The one after them is the
+    /// message gone back to.
+    pub keep: usize,
+    /// How many messages it holds until now.
+    pub holding: usize,
+    /// How many of the messages it keeps read like a question.
+    pub questions: usize,
+    /// The turns it keeps, for their notes.
+    pub notes: Vec<TurnId>,
+    /// The chat that what it held is kept as.
+    pub aside: ChatId,
+    /// The message gone back to.
+    pub before: Arc<str>,
 }
 
 /// What the window showed of a turn besides what was said, to keep with
@@ -204,6 +246,11 @@ pub enum Event {
         /// The title. `None` takes it away.
         title: Option<Arc<str>>,
     },
+    /// Somebody wants to know when everything asked for until now is done.
+    CatchUpAsked,
+    /// The person went back to an earlier message of a chat this app has
+    /// open.
+    BranchAsked(Branch),
     /// The window wants the list read again.
     Refresh,
     /// The person has read the notice.
@@ -216,8 +263,8 @@ pub enum Event {
     /// The store answered how many questions a chat holds, or why it
     /// could not say.
     Counted(Result<usize, Arc<str>>),
-    /// The store answered the turn, the deletion or the title that was
-    /// out.
+    /// The store answered the turn, the deletion, the title or the going
+    /// back that was out.
     Done(Result<(), Arc<str>>),
     /// The records of a deleted chat's turns could not all be removed, and
     /// why.
@@ -260,6 +307,14 @@ pub enum Effect {
         /// note. `None` saves the turn without one.
         question: Option<usize>,
     },
+    /// A chat that goes on from an earlier message.
+    Branch(Branch),
+    /// The store may let go of this chat, which it set aside.
+    Release(ChatId),
+    /// Whoever asked first for word that everything is done gets it.
+    CaughtUp,
+    /// Whoever asked for the going back is told what became of it.
+    Branched(Result<(), Arc<str>>),
     /// A chat gone, with everything in it.
     Delete(ChatId),
     /// The deletion of this chat was answered, so windows may have the
@@ -286,6 +341,8 @@ enum Out {
     Deleting(ChatId),
     /// A chat is being given a title.
     Titling,
+    /// A chat is being made to go on from an earlier message.
+    Branching(Branch),
 }
 
 /// A change that waits for the one that is out.
@@ -294,6 +351,9 @@ enum Wanted {
     Save(Turn),
     Delete(ChatId),
     Title(ChatId, Option<Arc<str>>),
+    Branch(Branch),
+    /// Word that everything ahead of it is done.
+    Word,
 }
 
 /// The library's whole state.
@@ -312,6 +372,9 @@ pub struct LibraryState {
     /// The chats whose latest question could not be saved, so the store
     /// does not have it.
     lost: HashSet<ChatId>,
+    /// The conversations that chats went on from. A list the store made
+    /// before that still names them.
+    left: HashSet<(ChatId, ConversationId)>,
     out: Option<Out>,
     wanted: VecDeque<Wanted>,
     notice: Option<Notice>,
@@ -369,8 +432,15 @@ impl LibraryState {
     /// Takes one event and says what has to happen because of it.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         if self.is_closed() {
-            // Nothing can be asked of a store that is not there.
-            return Vec::new();
+            // Nothing can be asked of a store that is not there. Who waits
+            // for an answer still gets one.
+            return match event {
+                Event::CatchUpAsked => vec![Effect::CaughtUp],
+                Event::BranchAsked(_) => {
+                    vec![Effect::Branched(Err(Arc::from("no chat is saved here")))]
+                }
+                _ => Vec::new(),
+            };
         }
         match event {
             Event::Started => {
@@ -386,6 +456,8 @@ impl LibraryState {
                 Vec::new()
             }
             Event::RenameAsked { chat, title } => self.want(Wanted::Title(chat, title)),
+            Event::CatchUpAsked => self.want(Wanted::Word),
+            Event::BranchAsked(branch) => self.want(Wanted::Branch(branch)),
             Event::Refresh if self.started => vec![Effect::List],
             Event::Refresh => Vec::new(),
             Event::NoticeRead => {
@@ -393,11 +465,9 @@ impl LibraryState {
                 Vec::new()
             }
             Event::Listed(Ok(chats)) => {
-                self.held.extend(
-                    chats
-                        .iter()
-                        .map(|chat| (chat.id.clone(), chat.conversation.clone())),
-                );
+                for chat in &chats {
+                    self.hold(chat);
+                }
                 self.chats = chats.into();
                 Vec::new()
             }
@@ -417,15 +487,41 @@ impl LibraryState {
 
     fn want(&mut self, wanted: Wanted) -> Vec<Effect> {
         self.wanted.push_back(wanted);
-        self.next().into_iter().collect()
+        self.next()
     }
 
-    /// Sends the next change that waits, if none is out.
-    fn next(&mut self) -> Option<Effect> {
-        if !self.started || self.out.is_some() {
-            return None;
+    /// Takes over which conversation a listed chat is saved as.
+    fn hold(&mut self, chat: &Listed) {
+        let named = (chat.id.clone(), chat.conversation.clone());
+        if self.left.contains(&named) {
+            return;
         }
-        let (out, effect) = match self.wanted.pop_front()? {
+        let (id, conversation) = named;
+        let before = self.held.insert(id, conversation);
+        // Another window went back in it, so it holds other questions now.
+        if before.is_some_and(|before| before != chat.conversation) {
+            self.questions.remove(&chat.id);
+        }
+    }
+
+    /// Sends the next change that waits, if none is out, and gives word to
+    /// those who wait only for what was ahead of it.
+    fn next(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while self.started && self.out.is_none() {
+            let Some(wanted) = self.wanted.pop_front() else {
+                break;
+            };
+            effects.push(self.send(wanted));
+        }
+        effects
+    }
+
+    /// The request for a change. It is out from here on.
+    fn send(&mut self, wanted: Wanted) -> Effect {
+        let (out, effect) = match wanted {
+            Wanted::Word => return Effect::CaughtUp,
+            Wanted::Branch(branch) => (Out::Branching(branch.clone()), Effect::Branch(branch)),
             Wanted::Save(turn) => match self.held.get(&turn.chat).cloned() {
                 Some(conversation) => self.saving(conversation, turn),
                 None => {
@@ -442,7 +538,7 @@ impl LibraryState {
             Wanted::Title(chat, title) => (Out::Titling, Effect::Title { chat, title }),
         };
         self.out = Some(out);
-        Some(effect)
+        effect
     }
 
     /// The request that saves `turn`, or the one that has to come first.
@@ -525,7 +621,7 @@ impl LibraryState {
             Err(why) => {
                 self.lost.insert(turn.chat);
                 self.notice = Some(Notice::NotSaved(why));
-                self.next().into_iter().collect()
+                self.next()
             }
         }
     }
@@ -566,7 +662,19 @@ impl LibraryState {
             }
             (Some(Out::Titling), Ok(())) => effects.push(Effect::List),
             (Some(Out::Titling), Err(why)) => self.notice = Some(Notice::NotRenamed(why)),
-            // No turn, deletion or title is out, so this answers nothing.
+            // What the store set aside is a chat like any other, which it
+            // has claimed until it is told to let go.
+            (Some(Out::Branching(branch)), Ok(())) => {
+                self.lost.remove(&branch.chat);
+                self.questions.insert(branch.chat.clone(), branch.questions);
+                self.held.insert(branch.chat.clone(), branch.conversation);
+                self.left.insert((branch.chat, branch.from));
+                effects.push(Effect::Release(branch.aside));
+                effects.push(Effect::Branched(Ok(())));
+                effects.push(Effect::List);
+            }
+            (Some(Out::Branching(_)), Err(why)) => effects.push(Effect::Branched(Err(why))),
+            // No such change is out, so this answers nothing.
             (other, _) => {
                 self.out = other;
                 return Vec::new();
@@ -632,6 +740,7 @@ mod tests {
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
+            set_aside: None,
         }
     }
 
@@ -995,6 +1104,121 @@ mod tests {
         assert_eq!(
             state.apply(Event::Counted(Ok(3))),
             [numbered(&conversation, tried, Some(2))]
+        );
+    }
+
+    /// Going back in `chat`, which is saved as `from`, to before its
+    /// second question.
+    fn branch(chat: &ChatId, from: &ConversationId) -> Branch {
+        Branch {
+            chat: chat.clone(),
+            from: from.clone(),
+            conversation: ConversationId::new(),
+            keep: 2,
+            holding: 4,
+            questions: 1,
+            notes: Vec::new(),
+            aside: ChatId::new(),
+            before: Arc::from("and?"),
+        }
+    }
+
+    #[test]
+    fn a_chat_that_went_back_is_saved_where_it_goes_on() {
+        let chat = ChatId::new();
+        let (mut state, from) = listing(&chat);
+        state.questions.insert(chat.clone(), 2);
+        let back = branch(&chat, &from);
+
+        assert_eq!(
+            state.apply(Event::BranchAsked(back.clone())),
+            [Effect::Branch(back.clone())]
+        );
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            [
+                Effect::Release(back.aside.clone()),
+                Effect::Branched(Ok(())),
+                Effect::List
+            ]
+        );
+        // A list that was on its way still names the chat's old place.
+        let mut late = listed(&chat);
+        late.conversation = from;
+        state.apply(Event::Listed(Ok(vec![late])));
+
+        // Its next question is its second again, and goes to the new place.
+        let next = noted(&chat, "what else?", Some("This."));
+        assert_eq!(
+            state.apply(Event::TurnEnded(next.clone())),
+            [numbered(&back.conversation, next, Some(1))]
+        );
+    }
+
+    #[test]
+    fn a_chat_goes_back_only_after_what_was_said_before_is_saved() {
+        let chat = ChatId::new();
+        let (mut state, from) = listing(&chat);
+        let last = turn(&chat, "and?", Some("That is all."));
+        let back = branch(&chat, &from);
+
+        state.apply(Event::TurnEnded(last));
+        assert_eq!(state.apply(Event::CatchUpAsked), []);
+        assert_eq!(state.apply(Event::BranchAsked(back.clone())), []);
+        assert_eq!(
+            state.apply(Event::Done(Ok(()))),
+            [Effect::List, Effect::CaughtUp, Effect::Branch(back)]
+        );
+        // With nothing ahead of it the word comes at once.
+        state.apply(Event::Done(Ok(())));
+        assert_eq!(state.apply(Event::CatchUpAsked), [Effect::CaughtUp]);
+    }
+
+    #[test]
+    fn a_chat_that_could_not_go_back_is_saved_where_it_was() {
+        let chat = ChatId::new();
+        let (mut state, from) = listing(&chat);
+        state.questions.insert(chat.clone(), 2);
+        let why: Arc<str> = Arc::from("the disk is full");
+
+        state.apply(Event::BranchAsked(branch(&chat, &from)));
+        assert_eq!(
+            state.apply(Event::Done(Err(Arc::clone(&why)))),
+            [Effect::Branched(Err(why))]
+        );
+        // Whoever asked says so. It is no notice besides.
+        assert_eq!(state.view().notice, None);
+        let next = noted(&chat, "three", Some("3"));
+        assert_eq!(
+            state.apply(Event::TurnEnded(next.clone())),
+            [numbered(&from, next, Some(2))]
+        );
+    }
+
+    #[test]
+    fn who_waits_for_a_library_that_has_no_store_is_answered() {
+        let mut state = LibraryState::closed(Arc::from("no room"));
+        let chat = ChatId::new();
+        let back = branch(&chat, &conversation_of(&chat));
+        assert_eq!(state.apply(Event::CatchUpAsked), [Effect::CaughtUp]);
+        assert!(matches!(
+            state.apply(Event::BranchAsked(back)).as_slice(),
+            [Effect::Branched(Err(_))]
+        ));
+    }
+
+    #[test]
+    fn a_chat_another_window_went_back_in_is_counted_again() {
+        let chat = ChatId::new();
+        let (mut state, _) = listing(&chat);
+        state.questions.insert(chat.clone(), 5);
+        let moved = listed(&chat);
+        let conversation = moved.conversation.clone();
+
+        state.apply(Event::Listed(Ok(vec![moved])));
+        assert_eq!(
+            state.apply(Event::TurnEnded(noted(&chat, "next", None))),
+            [Effect::Count(conversation)]
         );
     }
 

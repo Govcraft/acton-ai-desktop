@@ -1272,6 +1272,7 @@ mod tests {
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),
             messages: 2,
+            set_aside: None,
         }
     }
 

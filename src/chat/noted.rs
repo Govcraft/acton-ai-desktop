@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use super::state::{ChatState, Ending, EntryId, Receipt, Role, Row, Said};
 use super::tools::{Consent, Progress, Shortened, ToolCall, sources};
+use crate::library::Point;
 use crate::mention::Attached;
 
 /// What stands under the start of an answer when the rest of it was not
@@ -55,6 +56,35 @@ pub(super) fn restored_rows(message: &Message) -> Vec<Row> {
         })
         .chain(question)
         .collect()
+}
+
+/// The places a saved chat can go back to, one before each message that is
+/// drawn as the person's, in the order they were sent.
+///
+/// `said` is everything the store holds of the chat and `notes` are the
+/// notes of its turns. A message that was added while the model worked is
+/// no place of its own: it stands in the middle of a turn, and is drawn in
+/// the answer. Nor is a command of the person's, which goes with what
+/// comes after it.
+#[must_use]
+pub fn places(said: &[Message], notes: &[Kept]) -> Vec<Point> {
+    let began = note::began_a_turn(said, notes);
+    let mut places = Vec::new();
+    let mut questions = 0;
+    for (keep, message) in said.iter().enumerate() {
+        if !note::is_question(message) {
+            continue;
+        }
+        let opens = began.get(questions).copied().unwrap_or(true);
+        let drawn = restored_rows(message)
+            .iter()
+            .any(|row| row.role == Role::User);
+        if opens && drawn {
+            places.push(Point { keep, questions });
+        }
+        questions += 1;
+    }
+    places
 }
 
 /// Whether the last thing the model was given is a note that is not drawn:
@@ -731,6 +761,56 @@ mod tests {
         let rows = drawn(&said, &[kept(0, &note)]);
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[1].said[0].at, rows[1].said[0].after), (0, 1));
+    }
+
+    #[test]
+    fn a_chat_goes_back_to_before_a_message_that_began_a_turn() {
+        // The second question was added while the model worked.
+        let (said, row) = took_in();
+        let note = of(&row, None, &said[1..]);
+        let more = [
+            said.as_slice(),
+            &[
+                Message::system("The engine's own business."),
+                Message::user("And now?"),
+                Message::assistant("Done."),
+            ],
+        ]
+        .concat();
+
+        let places = places(&more, &[kept(0, &note)]);
+        assert_eq!(
+            places,
+            [
+                Point {
+                    keep: 0,
+                    questions: 0
+                },
+                Point {
+                    keep: said.len() + 1,
+                    questions: 2
+                }
+            ]
+        );
+        // There is one for each message of the person's that has a row.
+        let rows = drawn(&more, &[kept(0, &note)]);
+        let own = rows.iter().filter(|row| row.role == Role::User);
+        assert_eq!(own.count(), places.len());
+    }
+
+    #[test]
+    fn a_summary_or_a_command_is_no_place_to_go_back_to() {
+        let said = [
+            Message::user("one"),
+            Message::assistant("1"),
+            summary_message("They counted."),
+            Message::user("two"),
+        ];
+        let places = places(&said, &[]);
+        assert_eq!(
+            places.iter().map(|place| place.keep).collect::<Vec<_>>(),
+            [0, 3]
+        );
     }
 
     #[test]

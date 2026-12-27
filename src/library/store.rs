@@ -17,16 +17,17 @@ use std::sync::Arc;
 
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
-    ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries, LoadConversation,
-    LoadTurnNotes, PersistenceConfig, PersistenceError, SaveSessionTurn, SchemaState,
-    SessionSummary, SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote, schema_state,
+    BranchSession, ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries,
+    LoadConversation, LoadTurnNotes, PersistenceConfig, PersistenceError, ReleaseSession,
+    ResolveSession, SaveSessionTurn, SchemaState, SessionBranch, SessionSummary,
+    SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote, schema_state,
 };
 use acton_ai::session::note::{self, Kept};
 use acton_ai::types::{AgentId, ConversationId, TurnId};
 
 use super::id::ChatId;
 use super::place::Place;
-use super::state::{Listed, Noted, Turn, TurnRecord};
+use super::state::{Aside, Branch, Listed, Noted, Turn, TurnRecord};
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -111,6 +112,12 @@ pub(super) fn listed(session: SessionSummary) -> Option<Listed> {
         created: Arc::from(session.created_at),
         last_active: Arc::from(session.last_active),
         messages: session.message_count,
+        set_aside: session.set_aside.map(|mark| Aside {
+            by: mark.by,
+            at: Arc::from(mark.at),
+            before: Arc::from(mark.before),
+            folded: mark.folded,
+        }),
     })
 }
 
@@ -239,6 +246,44 @@ pub(super) fn title(chat: &ChatId, title: Option<&str>) -> SetSessionTitle {
     SetSessionTitle {
         name: chat.to_string(),
         title: title.map(str::to_owned),
+    }
+}
+
+/// The request that has a chat go on from an earlier message.
+///
+/// The chat that is set aside gets no title: the person's own stays with
+/// the chat that goes on, and the mark says what the other one is.
+pub(super) fn branch(branch: Branch) -> BranchSession {
+    let Branch {
+        chat,
+        from: _,
+        conversation,
+        keep,
+        holding,
+        questions: _,
+        notes,
+        aside,
+        before,
+    } = branch;
+    let (chat, aside) = (chat.to_string(), aside.to_string());
+    BranchSession {
+        branch: SessionBranch::new(chat, conversation, keep, holding, aside)
+            .with_notes(notes)
+            .before_message(&*before),
+    }
+}
+
+/// The request for a chat's session, by its name.
+pub(super) fn named(chat: &ChatId) -> ResolveSession {
+    ResolveSession {
+        name: chat.to_string(),
+    }
+}
+
+/// The request to let go of a chat the store claimed.
+pub(super) fn release(chat: &ChatId) -> ReleaseSession {
+    ReleaseSession {
+        name: chat.to_string(),
     }
 }
 

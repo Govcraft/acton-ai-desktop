@@ -6,11 +6,12 @@
 //! each is decided in [`super::state`]; this file carries the decisions
 //! out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use acton_ai::memory::{
-    ConversationLoaded, OperationCompleted, SessionCreated, SessionSummaryList, SessionTurnSaved,
+    ConversationLoaded, OperationCompleted, SessionBranched, SessionCreated, SessionSummaryList,
+    SessionTurnSaved,
 };
 use acton_ai::record::RecordsRemoved;
 use acton_reactive::prelude::runtime::sync::watch;
@@ -18,7 +19,7 @@ use acton_reactive::prelude::*;
 
 use super::hold::Hold;
 use super::id::ChatId;
-use super::state::{Effect, Event, Keeps, LibraryState, LibraryView, Notice, Turn};
+use super::state::{Branch, Effect, Event, Keeps, LibraryState, LibraryView, Notice, Turn};
 use super::store;
 
 /// What the person does about the saved chats.
@@ -70,6 +71,33 @@ pub(super) struct NoticeRead;
 #[acton_message]
 pub struct TurnEnded(pub Turn);
 
+/// Asks for word once everything that was sent before this is saved.
+#[acton_message]
+pub(super) struct CatchUp;
+
+/// Everything that was sent before the question is saved, or was refused.
+#[acton_message]
+pub(super) struct CaughtUp;
+
+impl Request for CatchUp {
+    type Response = CaughtUp;
+}
+
+/// Has a chat go on from an earlier message. Sent by whoever has the chat
+/// open, once nothing writes to it any more.
+#[acton_message]
+pub(super) struct GoBack(pub(super) Branch);
+
+/// What became of a [`GoBack`].
+#[acton_message]
+pub(super) struct WentBack {
+    pub(super) result: Result<(), Arc<str>>,
+}
+
+impl Request for GoBack {
+    type Response = WentBack;
+}
+
 /// The app is closing. Everything the window and the sessions sent is
 /// ahead of this in the mailbox.
 #[acton_message]
@@ -117,6 +145,11 @@ pub(super) struct Library {
     /// The chats being deleted, each held so that no window opens one
     /// before the store has answered.
     deleting: HashMap<ChatId, Arc<Hold>>,
+    /// Who waits for word that everything is saved, in the order they
+    /// asked, which is the order they are answered in.
+    catching_up: VecDeque<OutboundEnvelope>,
+    /// The same for who asked for a going back.
+    going_back: VecDeque<OutboundEnvelope>,
 }
 
 impl Default for Library {
@@ -128,12 +161,14 @@ impl Default for Library {
             closing: false,
             store: None,
             deleting: HashMap::new(),
+            catching_up: VecDeque::new(),
+            going_back: VecDeque::new(),
         }
     }
 }
 
 /// A request on its way to the store, with this actor as the place its
-/// answer comes back to.
+/// answer comes back to, or an answer on its way to who asked.
 type Asked = (OutboundEnvelope, Effect);
 
 /// Sets up a library: its state, its handlers and its hooks.
@@ -176,6 +211,22 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
             Reply::pending(deliver(advance(actor, Event::RenameAsked { chat, title })))
         })
         .mutate_on::<Refresh>(|actor, _| Reply::pending(deliver(advance(actor, Event::Refresh))))
+        .mutate_on::<CatchUp>(|actor, ctx| {
+            actor.model.catching_up.push_back(ctx.reply_envelope());
+            Reply::pending(deliver(advance(actor, Event::CatchUpAsked)))
+        })
+        .mutate_on::<GoBack>(|actor, ctx| {
+            let GoBack(branch) = ctx.message().clone();
+            actor.model.going_back.push_back(ctx.reply_envelope());
+            Reply::pending(deliver(advance(actor, Event::BranchAsked(branch))))
+        })
+        .mutate_on::<SessionBranched>(|actor, ctx| {
+            let branched = match &ctx.message().result {
+                Ok(_) => Ok(()),
+                Err(error) => Err(store::why(error)),
+            };
+            Reply::pending(deliver(advance(actor, Event::Done(branched))))
+        })
         .mutate_on::<Closing>(|actor, _| {
             actor.model.closing = true;
             tell_left(actor);
@@ -285,6 +336,15 @@ fn advance(actor: &mut ManagedActor<Started, Library>, event: Event) -> Vec<Aske
                 let_go(actor, &chat, gone);
                 None
             }
+            // An answer goes to whoever asked first.
+            effect @ Effect::CaughtUp => {
+                let asked = actor.model.catching_up.pop_front()?;
+                Some((asked, effect))
+            }
+            effect @ Effect::Branched(_) => {
+                let asked = actor.model.going_back.pop_front()?;
+                Some((asked, effect))
+            }
             effect => {
                 // The answer comes back to this actor's own mailbox.
                 let envelope = actor.handle().create_envelope(Some(store.reply_address()));
@@ -351,6 +411,10 @@ async fn deliver(asked: Vec<Asked>) {
                     .send(store::save(conversation, turn, question))
                     .await;
             }
+            Effect::Branch(branch) => envelope.send(store::branch(branch)).await,
+            Effect::Release(chat) => envelope.send(store::release(&chat)).await,
+            Effect::CaughtUp => envelope.send(CaughtUp).await,
+            Effect::Branched(result) => envelope.send(WentBack { result }).await,
             Effect::Delete(chat) => envelope.send(store::delete(&chat)).await,
             // Carried out before anything was handed over.
             Effect::LetGo { .. } => {}

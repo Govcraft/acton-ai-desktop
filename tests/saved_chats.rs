@@ -1263,3 +1263,98 @@ async fn a_chat_that_was_deleted_since_it_was_listed_is_said_to_be_gone() -> Out
     there_closing.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let place = Place::File(folder.path().join("chats.db"));
+    let (bridge, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let mut feed = bridge.feed.clone();
+    let chat = bridge.shelf.new_chat(None).await;
+    for (asked, answered) in [("one", "1"), ("two", "2"), ("three", "3")] {
+        turn(&chat, asked, Some(answered)).await;
+    }
+    bridge.intents.send(LibraryIntent::Rename {
+        chat: chat.id().clone(),
+        title: Some("Counting".into()),
+    });
+
+    // Asked right after the turns: it waits until they are saved.
+    let back = chat
+        .go_back("two".into(), |said, notes| {
+            assert_eq!(texts(said), ["one", "1", "two", "2", "three", "3"]);
+            noted::places(said, notes).get(1).copied()
+        })
+        .await?;
+    assert_eq!(back.chat.id(), chat.id());
+    assert_ne!(back.chat.conversation(), chat.conversation());
+    assert_eq!(texts(&back.said), ["one", "1"]);
+    assert_eq!(texts(&back.history), ["one", "1"]);
+
+    // It goes on as the shorter one, under its own name.
+    turn(&back.chat, "zwei", Some("2")).await;
+    let view = listed(&mut feed, "both chats", |view| {
+        view.chats.len() == 2 && view.chats.iter().any(|chat| chat.messages == 4)
+    })
+    .await?;
+    let (own, aside): (Vec<_>, Vec<_>) = view
+        .chats
+        .iter()
+        .partition(|listed| listed.id == *chat.id());
+    assert_eq!(own[0].title.as_deref(), Some("Counting"));
+    assert_eq!(own[0].set_aside, None);
+    assert_eq!(aside[0].messages, 6);
+    let mark = aside[0].set_aside.as_ref().ok_or("it is not marked")?;
+    assert_eq!(mark.by, *back.chat.conversation());
+    assert_eq!(&*mark.before, "two");
+    assert!(mark.folded);
+
+    // Nobody has the other one open, so it can be opened.
+    let earlier = bridge
+        .shelf
+        .open(aside[0])
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    assert_eq!(texts(&earlier.said), ["one", "1", "two", "2", "three", "3"]);
+
+    // Back to the very start leaves a chat with nothing in it.
+    let empty = back
+        .chat
+        .go_back("one".into(), |said, notes| {
+            noted::places(said, notes).first().copied()
+        })
+        .await?;
+    assert_eq!(empty.said, []);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_cannot_go_back_says_why_and_stays_as_it_is() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let place = Place::File(folder.path().join("chats.db"));
+    let (bridge, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let mut feed = bridge.feed.clone();
+    let chat = bridge.shelf.new_chat(None).await;
+    turn(&chat, "one", Some("1")).await;
+
+    // The message is not among those that are saved.
+    let why = chat.go_back("two".into(), |_, _| None).await;
+    assert_eq!(why.err().as_deref(), Some("not all of this chat is saved"));
+    // The store looks at the place too, and changes nothing for a wrong one.
+    let wrong = library::Point {
+        keep: 1,
+        questions: 1,
+    };
+    assert!(chat.go_back("1".into(), |_, _| Some(wrong)).await.is_err());
+
+    turn(&chat, "two", Some("2")).await;
+    let view = listed(&mut feed, "both turns", |view| {
+        view.chats.first().is_some_and(|chat| chat.messages == 4)
+    })
+    .await?;
+    assert_eq!(view.chats.len(), 1);
+    assert_eq!(view.chats[0].conversation, *chat.conversation());
+    closing.close().await;
+    Ok(())
+}
