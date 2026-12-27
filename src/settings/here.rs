@@ -45,6 +45,7 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
         "cli.notify" => Some(OF_THE_CALLS.to_owned()),
         "cli.record_chat_max_mb" => Some(OF_THE_RECORDS.to_owned()),
+        "cli.keep_changes" | "cli.keep_changes_max_mb" => Some(OF_THE_COPIES.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
         _ => {
             let effort = answers.effort?;
@@ -230,6 +231,10 @@ const OF_THE_CALLS: &str = "This window sends notifications by it. The mark besi
 /// folder of its own.
 const OF_THE_RECORDS: &str = "This window keeps the records of its own chats by it, in a folder \
     beside them. The command's records are counted apart.";
+
+/// The same, for the copies of the files a chat changes.
+const OF_THE_COPIES: &str = "This window keeps copies for its own chats by it, in a folder beside \
+    them. The command's copies are counted apart.";
 
 const OF_THE_COMMAND: &str = "A setting of the acton-ai command. This window does not use it.";
 
@@ -718,6 +723,10 @@ mod tests {
             &no_tools(),
         );
         assert_eq!(records.as_deref(), Some(OF_THE_RECORDS));
+        for key in ["cli.keep_changes", "cli.keep_changes_max_mb"] {
+            let copies = here(&entry(key, "200"), &answers, &no_tools());
+            assert_eq!(copies.as_deref(), Some(OF_THE_COPIES));
+        }
 
         let files = here(&entry("cli.agents_md", "read"), &answers, &no_tools());
         assert!(files.is_some_and(|said| said.contains("you are asked")));

@@ -16,6 +16,7 @@ use acton_ai::config::tool::{Proposable, SettingsTool, StartedSettingsTool, Unas
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
 use acton_ai::conversation::Conversation;
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
+use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::launch::LaunchEvent;
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::memory::{FactStoreConfig, MemoryTools};
@@ -38,6 +39,7 @@ use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row, WasSent, noted};
+use crate::copies::Copies;
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf};
 use crate::memory::desk::{self, FactsBridge};
@@ -291,6 +293,8 @@ pub struct Engine {
     /// What keeps the records of the turns, which has the last one written
     /// before the engine stops.
     recording: Recording,
+    /// What has a copy made of each file a turn changes.
+    copies: Option<Copies>,
     /// Where the settings actor publishes what the engine holds.
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
@@ -881,6 +885,13 @@ impl Engine {
             Model::Configured(config) => setup::records_limit(config),
             Model::Signed(signed) => setup::records_limit(&signed.config),
         };
+        // How much room the copies of changed files may take, where the
+        // setup wants them made.
+        let copies_limit = match &model {
+            Model::Scripted(_) => Some(DEFAULT_KEPT_LIMIT_MB),
+            Model::Configured(config) => setup::copies_limit(config),
+            Model::Signed(signed) => setup::copies_limit(&signed.config),
+        };
         // The caps go on from where the engines before this one left
         // them. The engine prices what it is given at its own rates.
         let before = starts_with(spent.as_ref(), &model).await;
@@ -1074,6 +1085,12 @@ impl Engine {
             keeps_tool_work: conversation.keeps_tool_rounds(),
         };
         let recording = Recording::kept(&ai, saved.as_ref(), records_limit, about).await;
+        // Only the tools change files, so a chat without them has no use
+        // for copies.
+        let copies = match &tools {
+            ToolSetup::In { .. } => Copies::kept(&ai, saved.as_ref(), copies_limit).await,
+            ToolSetup::Off(_) => None,
+        };
         let start = session::Start {
             answers: Answers {
                 provider: Arc::from(answering),
@@ -1091,6 +1108,7 @@ impl Engine {
             },
             books,
             recording: Some(recording.clone()),
+            copies: copies.clone(),
             keys: Some(session::Keys::of(&ai)),
             caps: Arc::clone(&caps),
             spend,
@@ -1225,6 +1243,7 @@ impl Engine {
                 conversation,
                 published,
                 recording,
+                copies,
                 settings,
                 changes_asked,
                 files: steering.files,
@@ -1460,6 +1479,9 @@ impl Engine {
         // The last turn is over, so its record can be finished. The chat is
         // let go of here: from now on it can be deleted, records and all.
         self.recording.let_go().await;
+        if let Some(copies) = self.copies {
+            copies.let_go().await;
+        }
         if let Some(tool) = &self.settings_tool {
             tool.stop().await;
         }

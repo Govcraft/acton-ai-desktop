@@ -37,6 +37,13 @@ const TURNS: &str = "turns";
 /// The same, of a run against a stand-in for OpenAI.
 const STAND_IN_TURNS: &str = "turns-stand-in";
 
+/// The folder the copies of the files that chats change are kept in, beside
+/// the chats.
+const COPIES: &str = "kept";
+
+/// The same, of a run against a stand-in for OpenAI.
+const STAND_IN_COPIES: &str = "kept-stand-in";
+
 /// The variable that names a folder to keep the chats in instead.
 pub const FOLDER_VARIABLE: &str = "ACTON_AI_DESKTOP_CHATS";
 
@@ -62,7 +69,37 @@ pub enum Place {
     Memory(Unsaved),
 }
 
+/// Where the copies of the files that chats change are kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopiesPlace {
+    /// The folder, which has one for each conversation.
+    pub folder: PathBuf,
+    /// The file of the chats they belong to.
+    pub chats: PathBuf,
+}
+
 impl Place {
+    /// What the folder of this name is called beside these chats: a run
+    /// against a stand-in has its own.
+    fn beside(file: &Path, own: &str, stand_in: &str) -> PathBuf {
+        let of_a_stand_in = file.file_name().is_some_and(|name| name == STAND_IN_FILE);
+        file.with_file_name(if of_a_stand_in { stand_in } else { own })
+    }
+
+    /// Where the copies of the files that the chats' tools change are kept:
+    /// beside the file the chats are in. `None` where the chats are kept
+    /// nowhere, because a copy holds what was in a file.
+    #[must_use]
+    pub fn copies(&self) -> Option<CopiesPlace> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        Some(CopiesPlace {
+            folder: Self::beside(file, COPIES, STAND_IN_COPIES),
+            chats: file.clone(),
+        })
+    }
+
     /// Where the records of the chats' turns are kept, with no limit yet:
     /// beside the file the chats are in. `None` where the chats are kept
     /// nowhere, because a record holds what was said.
@@ -71,12 +108,11 @@ impl Place {
         let Self::File(file) = self else {
             return None;
         };
-        let turns = if file.file_name().is_some_and(|name| name == STAND_IN_FILE) {
-            STAND_IN_TURNS
-        } else {
-            TURNS
-        };
-        Some(RecordsConfig::new(file.with_file_name(turns)))
+        Some(RecordsConfig::new(Self::beside(
+            file,
+            TURNS,
+            STAND_IN_TURNS,
+        )))
     }
 }
 
@@ -502,6 +538,32 @@ mod tests {
         assert!(closed.contains(&app));
         // Chats that are kept nowhere leave no record behind either.
         assert_eq!(Place::Memory(Unsaved::Driven).records(), None);
+    }
+
+    #[test]
+    fn the_copies_of_changed_files_are_beside_the_chats_they_are_of() {
+        let copies = |run| place(Some(Path::new(DATA)), None, run).copies();
+        let app = Path::new(DATA).join(APP);
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+
+        assert_eq!(
+            copies(own()),
+            Some(CopiesPlace {
+                folder: app.join("kept"),
+                chats: app.join("chats.db"),
+            })
+        );
+        assert_eq!(
+            copies(stand_in),
+            Some(CopiesPlace {
+                folder: app.join("kept-stand-in"),
+                chats: app.join("chats-stand-in.db"),
+            })
+        );
+        assert_eq!(Place::Memory(Unsaved::Driven).copies(), None);
     }
 
     #[test]

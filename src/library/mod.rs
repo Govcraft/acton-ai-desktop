@@ -19,11 +19,12 @@
 //! ├── library         owns the list; the only one that asks for changes
 //! memory_store        the engine's store actor, on the app's own file
 //! records remover     the engine's own: a deleted chat takes the records of
-//!                     its turns with it
+//!                     its turns with it, and the copies of changed files
 //! ```
 //!
 //! The records themselves are written by the engine that answers
-//! ([`crate::records`]), in a folder beside the chats.
+//! ([`crate::records`]), in a folder beside the chats, and so are the copies
+//! of the files its tools change ([`crate::copies`]).
 
 mod actor;
 pub mod hold;
@@ -49,7 +50,7 @@ pub use acton_ai::session::note::Kept;
 pub use actor::LibraryIntent;
 pub use hold::Hold;
 pub use id::ChatId;
-pub use place::{Place, Unsaved};
+pub use place::{CopiesPlace, Place, Unsaved};
 pub use state::{Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
 
 use actor::{Left, Library, Parts, TurnEnded};
@@ -164,8 +165,15 @@ impl OpenChat {
     /// Where the records of the chats' turns go, with no limit yet. `None`
     /// where the chats are kept nowhere.
     #[must_use]
-    pub const fn records(&self) -> Option<&RecordsConfig> {
-        self.shelf.records.as_ref()
+    pub fn records(&self) -> Option<RecordsConfig> {
+        self.shelf.place.records()
+    }
+
+    /// Where the copies of the files the chats change go. `None` where the
+    /// chats are kept nowhere.
+    #[must_use]
+    pub fn copies(&self) -> Option<CopiesPlace> {
+        self.shelf.place.copies()
     }
 
     /// The folder its tools worked in when it was started, if it had one.
@@ -252,8 +260,8 @@ pub enum NotOpened {
 pub struct Shelf {
     whereabouts: watch::Receiver<Whereabouts>,
     locks: Locks,
-    /// Where the records of the chats' turns go.
-    records: Option<RecordsConfig>,
+    /// Where the chats are kept, and what belongs to them beside them.
+    place: Place,
 }
 
 impl Shelf {
@@ -475,8 +483,13 @@ pub fn begin(place: Place, workers: &tokio::runtime::Handle) -> (LibraryBridge, 
     let (found, whereabouts) = watch::channel(Whereabouts::Starting);
     let intents = LibraryIntents(intents);
     let locks = Locks::of(&place);
-    let records = place.records();
-    let closed = workers.spawn(run(place, keeps, publish, found, (inlet, locks.clone())));
+    let closed = workers.spawn(run(
+        place.clone(),
+        keeps,
+        publish,
+        found,
+        (inlet, locks.clone()),
+    ));
     (
         LibraryBridge {
             intents: intents.clone(),
@@ -484,7 +497,7 @@ pub fn begin(place: Place, workers: &tokio::runtime::Handle) -> (LibraryBridge, 
             shelf: Shelf {
                 whereabouts,
                 locks,
-                records,
+                place,
             },
         },
         Closing { intents, closed },
@@ -515,8 +528,11 @@ async fn run(
     // to show, and it stays on the feed.
     let started = match open(&place, &mut runtime).await {
         Ok((store, told)) => {
-            if let Some(records) = place.records() {
-                RecordsRemover::start(&runtime, records).await;
+            if let (Some(records), Some(copies)) = (place.records(), place.copies()) {
+                // The copies of changed files are made in the runtime of
+                // the engine that answers, which hears of no deletion.
+                let both = records.with_kept_files(copies.folder);
+                RecordsRemover::start(&runtime, both).await;
             }
             let parts = Parts {
                 store,

@@ -45,6 +45,7 @@ use super::turn::{
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted, Prices};
+use crate::copies::Copies;
 use crate::memory::{InQuestion, Remembering};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
@@ -227,6 +228,9 @@ pub struct Start {
     /// What writes down the requests of each turn. `None` for a session
     /// that says nothing of what the model was sent.
     pub recording: Option<Recording>,
+    /// What has a copy made of each file a turn changes. `None` where no
+    /// copies are made.
+    pub copies: Option<Copies>,
     /// The engine's keys and tokens, which are kept out of what is saved
     /// and of what the person tells the model with a no.
     pub keys: Option<Keys>,
@@ -417,6 +421,8 @@ pub struct Session {
     prices: Option<Prices>,
     /// What writes down the requests of each turn.
     recording: Option<Recording>,
+    /// What has a copy made of each file a turn changes.
+    copies: Option<Copies>,
     /// The engine's keys and tokens, for the tasks that save or tell.
     keys: Option<Keys>,
     /// The engine's configuration keeper, asked what it holds when the
@@ -462,6 +468,7 @@ impl Default for Session {
             books: None,
             prices: None,
             recording: None,
+            copies: None,
             keys: None,
             keeper: None,
             proposals: None,
@@ -552,6 +559,7 @@ pub fn configure(
     session.model.books.clone_from(&start.books);
     session.model.prices.clone_from(&start.prices);
     session.model.recording.clone_from(&start.recording);
+    session.model.copies.clone_from(&start.copies);
     session.model.keys.clone_from(&start.keys);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
@@ -1217,6 +1225,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 memory: actor.model.memory.clone(),
                 pictures: actor.model.pictures.clone(),
                 recording: actor.model.recording.clone(),
+                copies: actor.model.copies.clone(),
                 keys: actor.model.keys.clone(),
             };
             // Tracked, so stopping the session waits for the turn to let

@@ -34,6 +34,7 @@ pub mod bridge;
 pub mod calling;
 pub mod caps;
 pub mod chat;
+pub mod copies;
 pub mod engine;
 pub mod first_model;
 pub mod instructions;

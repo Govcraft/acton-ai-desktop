@@ -23,6 +23,7 @@ use std::sync::Arc;
 use acton_ai::config::{
     ActonAIConfig, ActonAIDefaults, CliFileConfig, NamedProviderConfig, model_name,
 };
+use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::record::DEFAULT_RECORDS_LIMIT_MB;
 
 use crate::account::Choice;
@@ -195,13 +196,22 @@ fn of_chats(cli: &CliFileConfig) -> Option<CliFileConfig> {
         notify,
         record_chat,
         record_chat_max_mb,
+        keep_changes,
+        keep_changes_max_mb,
         ..
     } = cli;
-    let any = notify.is_some() || record_chat.is_some() || record_chat_max_mb.is_some();
+    let any = [notify, record_chat, keep_changes]
+        .iter()
+        .any(Option::is_some)
+        || [record_chat_max_mb, keep_changes_max_mb]
+            .iter()
+            .any(Option::is_some);
     any.then(|| CliFileConfig {
         notify,
         record_chat,
         record_chat_max_mb,
+        keep_changes,
+        keep_changes_max_mb,
         ..CliFileConfig::default()
     })
 }
@@ -216,6 +226,19 @@ pub fn records_limit(config: &ActonAIConfig) -> Option<u64> {
     wanted.then(|| {
         cli.and_then(|cli| cli.record_chat_max_mb)
             .unwrap_or(DEFAULT_RECORDS_LIMIT_MB)
+    })
+}
+
+/// The most the copies of the files that chats change may take together, in
+/// MB, as the `acton-ai` command reads it: 0 for no limit. `None` under a
+/// setup that wants no copies.
+#[must_use]
+pub fn copies_limit(config: &ActonAIConfig) -> Option<u64> {
+    let cli = config.cli.as_ref();
+    let wanted = cli.and_then(|cli| cli.keep_changes).unwrap_or(true);
+    wanted.then(|| {
+        cli.and_then(|cli| cli.keep_changes_max_mb)
+            .unwrap_or(DEFAULT_KEPT_LIMIT_MB)
     })
 }
 
@@ -356,7 +379,13 @@ const KEPT_DEFAULTS: [&str; 4] = [
 
 /// The keys of `[cli]` that [`chat_only`] keeps: what is said about chats
 /// of any kind.
-const KEPT_OF_THE_COMMAND: [&str; 3] = ["notify", "record_chat", "record_chat_max_mb"];
+const KEPT_OF_THE_COMMAND: [&str; 5] = [
+    "notify",
+    "record_chat",
+    "record_chat_max_mb",
+    "keep_changes",
+    "keep_changes_max_mb",
+];
 
 /// Whether the engine is given what a setup file says for `key`, the key
 /// in parts as the engine names its settings.
@@ -847,6 +876,24 @@ approval = "auto"
         assert_eq!(
             limit("[cli]\nrecord_chat = false\nrecord_chat_max_mb = 50\n")?,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_keeps_copies_up_to_its_limit_unless_it_wants_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limit = |text: &str| {
+            acton_ai::config::from_str(text).map(|whole| copies_limit(&chat_only(whole)))
+        };
+        assert_eq!(limit("")?, Some(DEFAULT_KEPT_LIMIT_MB));
+        assert_eq!(limit("[cli]\nkeep_changes_max_mb = 50\n")?, Some(50));
+        assert_eq!(limit("[cli]\nkeep_changes_max_mb = 0\n")?, Some(0));
+        assert_eq!(limit("[cli]\nkeep_changes = false\n")?, None);
+        // Neither has a say in the records.
+        assert_eq!(
+            limit("[cli]\nrecord_chat = false\n")?,
+            Some(DEFAULT_KEPT_LIMIT_MB)
         );
         Ok(())
     }

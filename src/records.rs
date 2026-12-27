@@ -152,7 +152,7 @@ impl Recording {
         limit_mb: Option<u64>,
         about: About,
     ) -> Self {
-        let place = chat.and_then(|chat| Some((chat, chat.records()?.clone())));
+        let place = chat.and_then(|chat| Some((chat, chat.records()?)));
         let (Some((chat, place)), Some(limit_mb)) = (place, limit_mb) else {
             return Self::in_memory(ai);
         };
@@ -295,6 +295,12 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// The engine's name for the turn.
+    #[must_use]
+    pub const fn turn(&self) -> &TurnId {
+        &self.turn
+    }
+
     /// The options of the turn it is the record of.
     #[must_use]
     pub fn on(&self, options: TurnOptions) -> TurnOptions {

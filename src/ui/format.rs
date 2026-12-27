@@ -782,8 +782,8 @@ pub fn library_notice(notice: &Notice) -> String {
              they are kept, it copied them to {copy}"
         ),
         Notice::RecordsLeft(why) => format!(
-            "The chat is deleted, but some of the records of its turns are left: {why}. They \
-             hold what was said and what was in your files, so delete that folder yourself."
+            "The chat is deleted, but something that was kept beside it is left: {why}. It \
+             holds what was said or what was in your files, so delete that folder yourself."
         ),
         Notice::Interrupted(1) => {
             "The saved chats had to be started again. One change may not have been saved."
@@ -2024,7 +2024,7 @@ mod tests {
         assert!(copied.contains("copied them to /home/dana/.local/share/acton-ai-desktop/"));
         assert!(copied.ends_with("chats.before-upgrade-from-9.db"));
         let left = library_notice(&Notice::RecordsLeft(Arc::from("'x' is read-only")));
-        assert!(left.contains("'x' is read-only. They hold what was said"));
+        assert!(left.contains("'x' is read-only. It holds what was said"));
         assert!(library_notice(&Notice::Interrupted(1)).contains("One change may not"));
         assert!(library_notice(&Notice::Interrupted(3)).contains("3 changes may not"));
         // A file a newer version wrote is the store's own sentence, said

@@ -29,7 +29,7 @@ use acton_ai::secrets::Secrets;
 use acton_ai::session::note::{AnsweredBy, Bill, Cost};
 use acton_ai::session::turn::{Added, Attempt, Saved};
 use acton_ai::stream::CollectedResponse;
-use acton_ai::types::MessageId;
+use acton_ai::types::{MessageId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::{self, Either};
 use runtime::sync::{oneshot, watch};
@@ -39,6 +39,7 @@ use super::keys::Keys;
 use super::noted;
 use super::state::{ChatView, EntryId, Finishing, Outcome, cut_off};
 use crate::caps::{Books, Counted};
+use crate::copies::Copies;
 use crate::library::{Noted, OpenChat, TurnRecord};
 use crate::memory::{Checked, Remembering};
 use crate::mention::{Attached, Files, Unseen};
@@ -452,6 +453,8 @@ pub struct Asked {
     pub pictures: Option<Files>,
     /// What writes down the requests the turn makes.
     pub recording: Option<Recording>,
+    /// What has a copy made of each file the turn changes.
+    pub copies: Option<Copies>,
     /// The keys and tokens to keep out of what is told and saved.
     pub keys: Option<Keys>,
 }
@@ -579,6 +582,24 @@ async fn prepared(asked: &Asked, conversation: &Conversation, session: &ActorHan
     content
 }
 
+/// Has the turn that `options` are for keep a copy of each file it changes.
+///
+/// A turn goes on without. What it changed is then not known, and going back
+/// says so.
+async fn with_copies(options: TurnOptions, copies: Option<&Copies>, turn: &TurnId) -> TurnOptions {
+    let Some(copies) = copies else {
+        return options;
+    };
+    match copies.of_turn(turn).await {
+        // The options have a copy of this for as long as the turn runs.
+        Ok(files) => options.keep_files(&files),
+        Err(why) => {
+            tracing::warn!(%why, "no copies are made of the files this turn changes");
+            options
+        }
+    }
+}
+
 /// Runs one turn, hands what it left to the saved chats if the session is
 /// saved, and reports its outcome to the session.
 ///
@@ -614,6 +635,7 @@ pub async fn run(
         shown,
         memory,
         recording,
+        copies,
         keys,
         ..
     } = asked;
@@ -670,7 +692,7 @@ pub async fn run(
         None => None,
     };
     let options = match &recorded {
-        Some(recorded) => recorded.on(options),
+        Some(recorded) => with_copies(recorded.on(options), copies.as_ref(), recorded.turn()).await,
         None => options,
     };
     let (ending, (outcome, compactions)) = {
@@ -760,8 +782,6 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::types::TurnId;
-
     use super::*;
 
     fn texts(messages: &[Message]) -> Vec<String> {
