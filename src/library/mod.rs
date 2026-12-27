@@ -51,7 +51,9 @@ pub use actor::LibraryIntent;
 pub use hold::Hold;
 pub use id::ChatId;
 pub use place::{CopiesPlace, Place, Unsaved};
-pub use state::{Aside, Keeps, LibraryView, Listed, Noted, Notice, Turn, TurnRecord};
+pub use state::{
+    Aside, Entry, Keeps, LibraryView, Listed, Noted, Notice, Shared, Turn, TurnRecord, entries,
+};
 
 use actor::{CatchUp, GoBack, Left, Library, Parts, TurnEnded};
 use hold::{Claim, Locks};
@@ -864,6 +866,7 @@ async fn carry(
             LibraryIntent::Rename { chat, title } => {
                 library.send(actor::Rename { chat, title }).await;
             }
+            LibraryIntent::ThinkOfDeleting(chat) => library.send(actor::Shares(chat)).await,
             LibraryIntent::Delete(chat) => match locks.claim(&chat).await {
                 Claim::Held(hold) => {
                     let hold = Some(Arc::new(hold));

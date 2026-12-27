@@ -7,20 +7,21 @@
 use std::time::{Duration, Instant};
 
 use acton_ai::attention::Standing;
+use acton_reactive::prelude::runtime::sync::oneshot;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Task, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window, div, px};
 
 use super::account::Picked;
 use super::window::{
-    Answering, Behind, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen, NewChat,
-    Reasoning,
+    Answering, Behind, Brought, Came, ChatAllowed, ChatPicked, Chats, EarlierNeeded, EngineNeeded,
+    FolderChosen, NewChat, Reasoning,
 };
 use super::wordmark::wordmark;
-use super::{ChatWindow, SetupNeeded, calling, chrome, format};
+use super::{ChatWindow, SetupNeeded, calling, chrome, format, queued};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
-use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
+use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting, WentBack};
 use crate::library::{LibraryBridge, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
 use crate::spent::Keeper;
@@ -65,6 +66,12 @@ pub struct Start {
     pub spent: Keeper,
 }
 
+/// A chat on its way back to an earlier message.
+struct Returning {
+    needed: EarlierNeeded,
+    said: oneshot::Receiver<WentBack>,
+}
+
 /// The root view of the app's window.
 pub struct Shell {
     folder: SharedString,
@@ -75,9 +82,12 @@ pub struct Shell {
     /// It is kept until an engine has started, so a start that fails does
     /// not end the chat.
     carried: Option<Carried>,
-    /// What the person had written and not sent when the last chat window
-    /// was replaced. The next one has it in its message box.
-    unsent: String,
+    /// What the next chat window has from the last one: above all what the
+    /// person had written and not sent when that was replaced.
+    brought: Brought,
+    /// The chat is on its way back to an earlier message, and the engine
+    /// on its way says when it is there.
+    returning: Option<Returning>,
     /// Whether a saved chat the person picked is being taken and read.
     /// Another pick waits for that one.
     picking: bool,
@@ -99,7 +109,8 @@ impl Shell {
             folder: chrome::folder_named(start.folder.as_deref().ok()),
             start,
             carried: None,
-            unsent: String::new(),
+            brought: Brought::default(),
+            returning: None,
             picking: false,
             screen,
         }
@@ -158,7 +169,7 @@ impl Shell {
         };
         self.remember(choice);
         // The messages that wait go with the chat.
-        self.unsent = chat.read(cx).draft(cx);
+        self.brought = Self::the_same_chat(chat.read(cx), cx);
         let carried = shutdown.carried();
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         // The chat goes on with the effort it has. That is not always the
@@ -174,6 +185,66 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
+    /// What a window brings along for another chat than the one it has.
+    fn another_chat(chat: &ChatWindow, cx: &App) -> Brought {
+        Brought {
+            draft: chat.unsent(cx),
+            ..Brought::default()
+        }
+    }
+
+    /// What a window brings along for the chat it has.
+    fn the_same_chat(chat: &ChatWindow, cx: &App) -> Brought {
+        Brought {
+            draft: chat.draft(cx),
+            typed: chat.sent_here(),
+            came: None,
+        }
+    }
+
+    /// Has the chat go on from an earlier message: the engine that runs is
+    /// stopped, the saved chat gets shorter, and another engine is started
+    /// on it. The window says it is loading in between.
+    fn go_back(
+        &mut self,
+        chat: &Entity<ChatWindow>,
+        needed: EarlierNeeded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+            return;
+        };
+        self.brought = Self::the_same_chat(chat.read(cx), cx);
+        // The chat to go on with, until the engine says which it is.
+        self.carried = Some(shutdown.carried());
+        let effort = chat.read(cx).effort();
+        let (opening, said) = engine::reopen_earlier(
+            shutdown,
+            self.start.source.clone().reasoning(effort),
+            self.start.folder.clone(),
+            needed.leaving.clone(),
+        );
+        self.returning = Some(Returning { needed, said });
+        self.show(opening, window, cx);
+    }
+
+    /// The saved chat went back to an earlier message, or did not. What the
+    /// message said is there to be changed and sent again.
+    fn went_back(&mut self, needed: EarlierNeeded, went: WentBack) {
+        let WentBack { chat, why_not } = went;
+        let EarlierNeeded { leaving, missed } = needed;
+        self.carried = (!chat.is_empty()).then_some(chat);
+        if why_not.is_none() {
+            self.brought.draft = queued::joined(&leaving.message, &self.brought.draft);
+        }
+        self.brought.came = Some(Came {
+            leaving,
+            why_not,
+            missed,
+        });
+    }
+
     /// Starts over in the folder the person picked: the engine that runs is
     /// stopped and another is started with its tools in that folder. The
     /// window says it is loading in between, as it did the first time.
@@ -187,7 +258,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.unsent = chat.read(cx).unsent(cx);
+        self.brought = Self::another_chat(chat.read(cx), cx);
         self.start.folder = engine::folder_here(Some(folder));
         let opening = engine::reopen(
             shutdown,
@@ -206,7 +277,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.unsent = chat.read(cx).unsent(cx);
+        self.brought = Self::another_chat(chat.read(cx), cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
@@ -280,7 +351,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.unsent = chat.read(cx).unsent(cx);
+        self.brought = Self::another_chat(chat.read(cx), cx);
         let carried = Carried::from(reopened);
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         let opening = engine::reopen_carrying(
@@ -352,6 +423,14 @@ impl Shell {
         });
 
         let engine = cx.spawn_in(window, async move |this, cx| {
+            // A chat that goes back is there before the engine is, and it
+            // is the one to go on with also when the engine fails.
+            let returning = this.update(cx, |this, _| this.returning.take());
+            if let Ok(Some(Returning { needed, said })) = returning
+                && let Some(went) = said.await
+            {
+                let _ = this.update(cx, |this, _| this.went_back(needed, went));
+            }
             let opened = engine.opened().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.screen = match opened {
@@ -385,9 +464,9 @@ impl Shell {
                             tools,
                         };
                         let account = this.start.account.clone();
-                        let unsent = std::mem::take(&mut this.unsent);
+                        let brought = std::mem::take(&mut this.brought);
                         let chat = cx.new(|cx| {
-                            ChatWindow::new(behind, account.as_ref(), chats, unsent, window, cx)
+                            ChatWindow::new(behind, account.as_ref(), chats, brought, window, cx)
                         });
                         cx.subscribe_in(
                             &chat,
@@ -430,6 +509,14 @@ impl Shell {
                             window,
                             |this, chat, FolderChosen(folder), window, cx| {
                                 this.start_in(chat, folder, window, cx);
+                            },
+                        )
+                        .detach();
+                        cx.subscribe_in(
+                            &chat,
+                            window,
+                            |this, chat, needed: &EarlierNeeded, window, cx| {
+                                this.go_back(chat, needed.clone(), window, cx);
                             },
                         )
                         .detach();

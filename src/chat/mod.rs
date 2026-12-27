@@ -1,7 +1,7 @@
 //! One conversation: its state machine and the actors that run it.
 
 mod back;
-mod command;
+pub(crate) mod command;
 pub mod gate;
 mod keys;
 mod look;
@@ -12,7 +12,9 @@ pub mod state;
 pub mod tools;
 mod turn;
 
-pub use back::{Back, Did, Done, Going, NotDone, Offer, PutFile, Stands, offer};
+pub use back::{
+    Back, Did, Done, Going, Leaving, NotDone, Offer, PutFile, Stands, left_unseen, offer,
+};
 pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
 pub use session::Intent;

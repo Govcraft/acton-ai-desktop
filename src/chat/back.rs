@@ -7,8 +7,14 @@
 //! the part between the two: what the person was shown, what they picked,
 //! and what came of it. It says so as data, and the words are the window's.
 //!
-//! Nothing goes back until the person picks it. What cannot be known is
-//! said to be unknown: a turn without copies may have changed files.
+//! Nothing goes back until the person picks it: the files, the chat, or
+//! both. What cannot be known is said to be unknown: a turn without copies
+//! may have changed files.
+//!
+//! The files go back here, in the chat as it is. The chat goes back in the
+//! store of the saved chats, which whoever runs the engine has to ask for,
+//! because the engine's history gets shorter with it. [`Leaving`] is what
+//! they need for that.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +29,7 @@ use serde_json::Value;
 
 use super::state::{EntryId, Role, Row};
 use super::tools::{Progress, ToolCall};
+use crate::library::Point;
 
 /// How much of a message the note to the model repeats, in characters.
 const EXCERPT: usize = 80;
@@ -52,6 +59,37 @@ pub enum Stands {
     /// Nobody said in time which files went back. Some may have, and some
     /// may be on their way.
     Unknown,
+    /// The chat goes on from before the message. Whoever runs the engine
+    /// has to do that. Nothing is sent in this chat any more.
+    Leaving(Leaving),
+}
+
+/// A chat that goes on from before one of its messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leaving {
+    /// How many messages the person sent before it.
+    pub before: usize,
+    /// How many they sent in all.
+    pub of: usize,
+    /// The message, for the person to change and send again.
+    pub message: Arc<str>,
+    /// What came of the files, which went back first. `None` when the
+    /// person let them be.
+    pub files: Option<Done>,
+    /// What the model has to know of what it does not see any more.
+    pub note: Option<String>,
+}
+
+impl Leaving {
+    /// The message's place in the saved chat, among all the `places` that
+    /// one can go back to. `None` when the saved chat does not hold the
+    /// messages the person sees, so that none of them can be told from it.
+    #[must_use]
+    pub fn place(&self, places: &[Point]) -> Option<Point> {
+        (places.len() == self.of)
+            .then(|| places.get(self.before).copied())
+            .flatten()
+    }
 }
 
 /// Why there is no [`Done`] to show for a going back.
@@ -231,6 +269,39 @@ pub struct Going {
     pub message: Arc<str>,
 }
 
+/// What the model is told in a chat that goes on from an earlier message,
+/// when files hold changes that were made after it. `files` is what came
+/// of the files that went back. `None` when every file is as the model
+/// last saw it, as far as anybody knows.
+#[must_use]
+pub fn left_unseen(work: &Work, files: Option<&Done>) -> Option<String> {
+    let went_back =
+        |path: &Path| files.is_some_and(|done| done.files.iter().any(|file| file.path == path));
+    let names: Vec<String> = work
+        .files
+        .iter()
+        .filter(|file| !went_back(&file.path))
+        .map(|file| make_safe(&file.path.to_string_lossy()))
+        .collect();
+    let named = (!names.is_empty()).then(|| {
+        format!(
+            "These files were changed, and you no longer see how: {}. Read them again before you \
+             change them.",
+            names.join(", ")
+        )
+    });
+    let others = (work.others > 0 || work.unknown > 0).then(|| {
+        "Other files may have changed too, by commands or in turns you no longer see.".to_owned()
+    });
+    let told: Vec<String> = [named, others].into_iter().flatten().collect();
+    (!told.is_empty()).then(|| {
+        format!(
+            "The person took this chat back to an earlier message. {}",
+            told.join(" ")
+        )
+    })
+}
+
 /// The beginning of a message, on one line.
 fn excerpt(message: &str) -> String {
     let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -249,6 +320,9 @@ pub(super) struct Returning {
     open: Option<Back>,
     /// Whether the model was told something after the last question.
     told: bool,
+    /// What the model did from the message on, where the chat goes back to
+    /// it once the files have.
+    then: Option<Work>,
 }
 
 impl Returning {
@@ -259,6 +333,7 @@ impl Returning {
             kept,
             open: None,
             told,
+            then: None,
         }
     }
 
@@ -269,6 +344,7 @@ impl Returning {
             kept: true,
             open: Some(Back { at, stands }),
             told: false,
+            then: None,
         }
     }
 
@@ -284,12 +360,12 @@ impl Returning {
         self.told
     }
 
-    /// Whether files are being put back right now.
+    /// Whether the files or the chat are on their way back right now.
     pub(super) const fn is_going(&self) -> bool {
         matches!(
             &self.open,
             Some(Back {
-                stands: Stands::Going,
+                stands: Stands::Going | Stands::Leaving(_),
                 ..
             })
         )
@@ -301,7 +377,7 @@ impl Returning {
         let asked = settled
             .iter()
             .any(|row| row.id == at && row.role == Role::User);
-        if !self.kept || !asked || self.is_going() {
+        if !asked || self.is_going() {
             return false;
         }
         self.open = Some(Back {
@@ -312,12 +388,14 @@ impl Returning {
     }
 
     /// The engine said what the turns changed. An answer about a message
-    /// the person has left meanwhile changes nothing.
+    /// the person has left meanwhile changes nothing. `reaches` is whether
+    /// the model has tools: without any, it changed nothing.
     pub(super) fn listed(
         &mut self,
         at: &EntryId,
         changes: Result<Vec<TurnChanges>, Arc<str>>,
         settled: &[Row],
+        reaches: bool,
     ) {
         let Some(open) = self
             .open
@@ -328,7 +406,12 @@ impl Returning {
         };
         let offered = changes.map(|changes| offer(settled, &changes, at));
         open.stands = match offered {
-            Ok(Some(offer)) => Stands::Offered(offer),
+            Ok(Some(mut offer)) => {
+                if !reaches {
+                    offer.work.unknown = 0;
+                }
+                Stands::Offered(offer)
+            }
             // The message is not in the chat any more.
             Ok(None) => {
                 self.open = None;
@@ -340,8 +423,13 @@ impl Returning {
 
     /// The person picked: the files go back, those in `also` too, although
     /// somebody else changed them. Only a file that was shown to them as
-    /// one they can name counts.
-    pub(super) fn pick(&mut self, also: &[PathBuf], settled: &[Row]) -> Option<Going> {
+    /// one they can name counts. With `and_the_chat` the chat follows them.
+    pub(super) fn pick(
+        &mut self,
+        also: &[PathBuf],
+        and_the_chat: bool,
+        settled: &[Row],
+    ) -> Option<Going> {
         let open = self.open.as_mut()?;
         let Stands::Offered(offer) = &open.stands else {
             return None;
@@ -360,8 +448,22 @@ impl Returning {
             did: Did::PutBack,
             message: said_at(settled, &open.at),
         };
+        self.then = and_the_chat.then(|| offer.work.clone());
         open.stands = Stands::Going;
         Some(going)
+    }
+
+    /// The person picked: the chat goes back, and the files stay as they
+    /// are.
+    pub(super) fn leave(&mut self, settled: &[Row]) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if let Stands::Offered(offer) = &open.stands
+            && let Some(leaving) = leaving(settled, &open.at, &offer.work, None)
+        {
+            open.stands = Stands::Leaving(leaving);
+        }
     }
 
     /// The person wants the last going back undone.
@@ -370,7 +472,11 @@ impl Returning {
         let before = match &open.stands {
             Stands::Offered(offer) => offer.undo.clone(),
             Stands::Done(done) => done.undo.clone(),
-            Stands::Looking | Stands::Going | Stands::Failed(_) | Stands::Unknown => None,
+            Stands::Looking
+            | Stands::Going
+            | Stands::Failed(_)
+            | Stands::Unknown
+            | Stands::Leaving(_) => None,
         }?;
         open.stands = Stands::Going;
         Some(Going {
@@ -382,23 +488,32 @@ impl Returning {
     }
 
     /// The files are back, or are not. Says whether this was waited for.
-    pub(super) fn came(&mut self, result: Result<Done, NotDone>) -> bool {
-        if !self.is_going() {
-            return false;
-        }
-        if let Some(open) = self.open.as_mut() {
+    ///
+    /// The chat follows only files that went back: where none did, or
+    /// nobody knows, the person sees that first.
+    pub(super) fn came(&mut self, result: Result<Done, NotDone>, settled: &[Row]) -> bool {
+        let then = self.then.take();
+        if let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.stands == Stands::Going)
+        {
             self.told |= match &result {
                 Ok(done) => !done.files.is_empty(),
                 Err(NotDone::NotTried(_)) => false,
                 Err(NotDone::Unknown) => true,
             };
             open.stands = match result {
-                Ok(done) => Stands::Done(done),
+                Ok(done) => then
+                    .filter(|_| !done.files.is_empty())
+                    .and_then(|work| leaving(settled, &open.at, &work, Some(&done)))
+                    .map_or_else(|| Stands::Done(done), Stands::Leaving),
                 Err(NotDone::NotTried(why)) => Stands::Failed(why),
                 Err(NotDone::Unknown) => Stands::Unknown,
             };
+            return true;
         }
-        true
+        false
     }
 
     /// The person is done with it.
@@ -421,6 +536,20 @@ fn said_at(settled: &[Row], at: &EntryId) -> Arc<str> {
         .find(|row| row.id == *at)
         .map(|row| Arc::clone(&row.text))
         .unwrap_or_default()
+}
+
+/// What has to be known to go on from before the message `at`. `files` is
+/// what came of the files, where they went back. `None` when there is no
+/// such message.
+fn leaving(settled: &[Row], at: &EntryId, work: &Work, files: Option<&Done>) -> Option<Leaving> {
+    let asked = || settled.iter().filter(|row| row.role == Role::User);
+    Some(Leaving {
+        before: asked().position(|row| row.id == *at)?,
+        of: asked().count(),
+        message: said_at(settled, at),
+        files: files.cloned(),
+        note: left_unseen(work, files),
+    })
 }
 
 /// What going back to before the message `at` would undo, and the going
@@ -524,8 +653,8 @@ mod tests {
         let mut returning = Returning::of(true, false);
         assert!(!returning.look_at(rows[1].id.clone(), &rows));
         assert!(returning.look_at(rows[0].id.clone(), &rows));
-        // Without copies there is nothing to look at.
-        assert!(!Returning::of(false, false).look_at(rows[0].id.clone(), &rows));
+        // Without copies of the files the chat can go back all the same.
+        assert!(Returning::of(false, false).look_at(rows[0].id.clone(), &rows));
     }
 
     #[test]
@@ -551,15 +680,82 @@ mod tests {
         let mut returning = Returning::of(true, false);
         assert!(returning.look_at(rows[0].id.clone(), &rows));
         assert!(returning.look_at(rows[2].id.clone(), &rows));
-        returning.listed(&rows[0].id, Err(Arc::from("late")), &rows);
+        returning.listed(&rows[0].id, Err(Arc::from("late")), &rows, true);
         assert_eq!(
             returning.open().map(|open| &open.stands),
             Some(&Stands::Looking)
         );
         // One that comes after it was closed opens nothing.
         returning.close();
-        returning.listed(&rows[2].id, Ok(Vec::new()), &rows);
+        returning.listed(&rows[2].id, Ok(Vec::new()), &rows, true);
         assert_eq!(returning.open(), None);
+    }
+
+    #[test]
+    fn a_message_is_found_in_the_saved_chat_only_where_both_hold_the_same() {
+        let leaving = Leaving {
+            before: 1,
+            of: 2,
+            message: Arc::from("two"),
+            files: None,
+            note: None,
+        };
+        let places = [0, 2].map(|keep| Point { keep, questions: 0 });
+        assert_eq!(leaving.place(&places), Some(places[1]));
+        assert_eq!(leaving.place(&places[..1]), None);
+        assert_eq!(leaving.place(&[places, places].concat()), None);
+    }
+
+    #[test]
+    fn a_chat_that_goes_back_alone_says_what_the_model_no_longer_sees() {
+        let rows = [
+            Row::complete(Role::User, "one"),
+            Row::complete(Role::Assistant, "first"),
+            Row::complete(Role::User, "two"),
+            Row::complete(Role::Assistant, "second"),
+        ];
+        let went = |reaches| {
+            let mut returning = Returning::of(false, false);
+            assert!(returning.look_at(rows[2].id.clone(), &rows));
+            returning.listed(&rows[2].id, Ok(Vec::new()), &rows, reaches);
+            returning.leave(&rows);
+            assert!(returning.is_going());
+            match returning.open().map(|open| open.stands.clone()) {
+                Some(Stands::Leaving(leaving)) => leaving,
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let leaving = went(true);
+        assert_eq!(
+            (leaving.before, leaving.of, &*leaving.message),
+            (1, 2, "two")
+        );
+        let note = leaving.note.expect("nobody knows what the turn changed");
+        assert!(note.contains("Other files may have changed"), "{note}");
+        // A model without tools changed nothing.
+        assert_eq!(went(false).note, None);
+    }
+
+    #[test]
+    fn the_chat_follows_only_files_that_went_back() {
+        let rows = [Row::complete(Role::User, "one")];
+        let came = |then: bool, result| {
+            let mut returning = Returning::standing(rows[0].id.clone(), Stands::Going);
+            returning.then = then.then(Work::default);
+            assert!(returning.came(result, &rows));
+            returning.open().map(|open| open.stands.clone())
+        };
+        let files = done(Did::PutBack, &[("/work/a.txt", true)]);
+
+        assert!(matches!(
+            came(true, Ok(files.clone())),
+            Some(Stands::Leaving(Leaving { files: Some(done), note: None, .. })) if done == files
+        ));
+        assert_eq!(came(false, Ok(files.clone())), Some(Stands::Done(files)));
+        let none = done(Did::PutBack, &[]);
+        assert_eq!(came(true, Ok(none.clone())), Some(Stands::Done(none)));
+        assert_eq!(came(true, Err(NotDone::Unknown)), Some(Stands::Unknown));
     }
 
     #[test]
@@ -567,8 +763,10 @@ mod tests {
         let rows = [Row::complete(Role::User, "one")];
         let mut returning = Returning::of(true, false);
         assert!(returning.look_at(rows[0].id.clone(), &rows));
-        returning.listed(&rows[0].id, Ok(Vec::new()), &rows);
-        assert_eq!(returning.pick(&[PathBuf::from("/etc/hosts")], &rows), None);
+        returning.listed(&rows[0].id, Ok(Vec::new()), &rows, true);
+        let named = [PathBuf::from("/etc/hosts")];
+        assert_eq!(returning.pick(&named, false, &rows), None);
+        assert_eq!(returning.pick(&named, true, &rows), None);
         assert_eq!(returning.undo(&rows), None);
         assert!(!returning.is_going());
     }

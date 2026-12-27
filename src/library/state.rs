@@ -225,6 +225,61 @@ pub struct LibraryView {
     pub keeps: Keeps,
     /// What went wrong last, until the person has read it.
     pub notice: Option<Notice>,
+    /// Which chats hold some of the same messages as the one the person
+    /// thinks of deleting, once the store has said so.
+    pub shared: Option<Shared>,
+}
+
+/// The chats that hold some of the same messages as another one. They stay
+/// when that one is deleted, and the messages with them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared {
+    /// The chat the person thinks of deleting.
+    pub chat: ChatId,
+    /// The others, the one used last first.
+    pub also_in: Vec<ChatId>,
+}
+
+/// A chat in the list, with the chats it goes on from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry<'a> {
+    /// The chat.
+    pub chat: &'a Listed,
+    /// Under which chat it can be shown: the one that goes on from an
+    /// earlier message of it, however many times the person went back
+    /// since. `None` for a chat that stands by itself.
+    pub under: Option<&'a ChatId>,
+}
+
+/// The saved chats, and for each that was set aside the chat it can be
+/// shown under. A chat is under another only while that one is in the list
+/// and nobody has used the earlier one since.
+#[must_use]
+pub fn entries(chats: &[Listed]) -> Vec<Entry<'_>> {
+    let goes_on: HashMap<&ConversationId, &Listed> = chats
+        .iter()
+        .map(|chat| (&chat.conversation, chat))
+        .collect();
+    let next = |chat: &Listed| {
+        chat.set_aside
+            .as_ref()
+            .filter(|aside| aside.folded)
+            .and_then(|aside| goes_on.get(&aside.by).copied())
+    };
+    chats
+        .iter()
+        .map(|chat| {
+            // As many steps as there are chats, so that a list that goes
+            // in a circle ends too.
+            let last = std::iter::successors(next(chat), |later| next(later))
+                .take(chats.len())
+                .last();
+            Entry {
+                chat,
+                under: last.map(|last| &last.id).filter(|id| **id != chat.id),
+            }
+        })
+        .collect()
 }
 
 /// Something that happened.
@@ -239,6 +294,9 @@ pub enum Event {
     DeleteAsked(ChatId),
     /// The person wants a chat deleted that a window has open.
     DeleteRefused,
+    /// The store said which chats hold some of the same messages as the
+    /// one the person thinks of deleting.
+    SharedFound(Shared),
     /// The person gave a chat a title, or took its title away.
     RenameAsked {
         /// The chat.
@@ -378,6 +436,7 @@ pub struct LibraryState {
     out: Option<Out>,
     wanted: VecDeque<Wanted>,
     notice: Option<Notice>,
+    shared: Option<Shared>,
 }
 
 impl LibraryState {
@@ -426,6 +485,7 @@ impl LibraryState {
             chats: Arc::clone(&self.chats),
             keeps: self.keeps,
             notice: self.notice.clone(),
+            shared: self.shared.clone(),
         }
     }
 
@@ -453,6 +513,10 @@ impl LibraryState {
             Event::DeleteAsked(chat) => self.want(Wanted::Delete(chat)),
             Event::DeleteRefused => {
                 self.notice = Some(Notice::StillOpen);
+                Vec::new()
+            }
+            Event::SharedFound(shared) => {
+                self.shared = Some(shared);
                 Vec::new()
             }
             Event::RenameAsked { chat, title } => self.want(Wanted::Title(chat, title)),

@@ -33,6 +33,11 @@ const UNKNOWN: &str = "It is not known which files went back: there was no answe
                        may still be on their way. The model is told to read files again before it \
                        changes them. Looking again shows how they are now.";
 
+/// What the card says about a chat that goes back.
+const KEPT: &str = "If the chat goes back, it goes on from before this message, which comes back to \
+                    the message box. What the chat holds from here on is kept as an earlier \
+                    version.";
+
 /// What the transcript needs to draw going back in a chat that has it.
 #[derive(Clone)]
 pub struct Returns {
@@ -44,6 +49,8 @@ pub struct Returns {
     pub folder: Option<Arc<Path>>,
     /// The person's home folder.
     pub home: Option<Arc<Path>>,
+    /// Whether the chat itself can go back, which takes a saved one.
+    pub chat: bool,
     /// Whether something runs, so that nothing can go back.
     pub busy: bool,
 }
@@ -141,13 +148,48 @@ pub fn limits(work: &Work) -> Vec<String> {
     [others, unknown, facts].into_iter().flatten().collect()
 }
 
-/// What the button that does it says.
+/// What can go back to an earlier message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GoesBack {
+    /// The chat, which takes a saved one.
+    pub chat: bool,
+    /// The files, which takes copies of them.
+    pub files: bool,
+}
+
+impl GoesBack {
+    /// Whether anything can.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.chat || self.files
+    }
+}
+
+/// What the person can have go back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// The chat, with the files as they are now.
+    Chat,
+    /// The files, with the chat as it is now.
+    Files,
+    /// Both.
+    Both,
+}
+
+/// What there is to pick from, and what the button for each says: `files`
+/// files can go back, and the chat can where `chat` says so.
 #[must_use]
-pub fn action(files: usize) -> String {
-    if files == 0 {
-        "No file to put back".to_owned()
-    } else {
-        format!("Put {} back", many(files, "file", "files"))
+pub fn choices(files: usize, chat: bool) -> Vec<(Choice, String)> {
+    let named = many(files, "file", "files");
+    match (files, chat) {
+        (0, false) => Vec::new(),
+        (0, true) => vec![(Choice::Chat, "Take the chat back".to_owned())],
+        (_, false) => vec![(Choice::Files, format!("Put {named} back"))],
+        (_, true) => vec![
+            (Choice::Both, format!("The chat and {named}")),
+            (Choice::Chat, "Only the chat".to_owned()),
+            (Choice::Files, format!("Only {named}")),
+        ],
     }
 }
 
@@ -236,6 +278,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
     let body = match &open.stands {
         Stands::Looking => vec![note("Looking at what was changed…", palette)],
         Stands::Going => vec![note("Putting files back…", palette)],
+        Stands::Leaving(_) => vec![note("Taking the chat back…", palette)],
         Stands::Failed(why) => vec![
             note(format!("Not done: {}", make_safe(why)), palette),
             row([close("Close")]),
@@ -283,25 +326,34 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
                 .filter(|file| returns.marked.contains(&file.path))
                 .count();
             let files = offer.goes_back().count() + marked;
-            let go = press(
-                format!("back-go-{turn}"),
-                action(files),
-                tooling,
-                ChatWindow::put_back,
-            )
-            .outline()
-            .small()
-            .disabled(files == 0 || returns.busy);
+            let picks = choices(files, returns.chat);
+            let nothing = picks
+                .is_empty()
+                .then(|| note("There is no file to put back.", palette));
+            let picks = picks.into_iter().map(|(choice, says)| {
+                press(
+                    format!("back-go-{turn}-{choice:?}"),
+                    says,
+                    tooling,
+                    move |this, app, cx| match choice {
+                        Choice::Chat => this.take_the_chat_back(app, cx),
+                        Choice::Files => this.put_back(false, app, cx),
+                        Choice::Both => this.put_back(true, app, cx),
+                    },
+                )
+                .outline()
+                .small()
+                .disabled(returns.busy)
+            });
             let undo = offer
                 .undo
                 .as_ref()
                 .map(|_| undo("Undo the last going back").disabled(returns.busy));
             offered(offer, turn, returns, tooling, palette)
                 .into_iter()
-                .chain([row([go]
-                    .into_iter()
-                    .chain(undo)
-                    .chain([close("Leave the files")]))])
+                .chain(returns.chat.then(|| note(KEPT, palette)))
+                .chain(nothing)
+                .chain([row(picks.chain(undo).chain([close("Stay here")]))])
                 .collect()
         }
     };
@@ -316,7 +368,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
             .child(
                 div()
                     .typeset(Type::UI_STRONG)
-                    .child("Files as they were before this message"),
+                    .child("Go back to before this message"),
             )
             .children(body),
     )
@@ -458,10 +510,25 @@ mod tests {
     }
 
     #[test]
-    fn the_button_says_how_many_files_go_back() {
-        assert_eq!(action(0), "No file to put back");
-        assert_eq!(action(1), "Put 1 file back");
-        assert_eq!(action(3), "Put 3 files back");
+    fn only_what_can_go_back_is_there_to_pick() {
+        let picks = |files, chat| -> Vec<Choice> {
+            choices(files, chat)
+                .into_iter()
+                .map(|(choice, _)| choice)
+                .collect()
+        };
+        assert_eq!(picks(0, false), []);
+        assert_eq!(picks(0, true), [Choice::Chat]);
+        assert_eq!(picks(2, false), [Choice::Files]);
+        assert_eq!(picks(2, true), [Choice::Both, Choice::Chat, Choice::Files]);
+    }
+
+    #[test]
+    fn the_buttons_say_how_many_files_go_back() {
+        assert_eq!(choices(1, false)[0].1, "Put 1 file back");
+        assert_eq!(choices(3, false)[0].1, "Put 3 files back");
+        assert_eq!(choices(1, true)[0].1, "The chat and 1 file");
+        assert_eq!(choices(3, true)[2].1, "Only 3 files");
     }
 
     #[test]

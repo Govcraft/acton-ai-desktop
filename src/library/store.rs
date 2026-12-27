@@ -17,17 +17,18 @@ use std::sync::Arc;
 
 use acton_ai::memory::persistence::open_database;
 use acton_ai::memory::{
-    BranchSession, ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries,
+    AlsoIn, BranchSession, ConversationLoaded, CreateSession, DeleteSession, ListSessionSummaries,
     LoadConversation, LoadTurnNotes, PersistenceConfig, PersistenceError, ReleaseSession,
     ResolveSession, SaveSessionTurn, SchemaState, SessionBranch, SessionSummary,
     SessionSummaryList, SessionTurn, SetSessionTitle, TurnNote, schema_state,
 };
 use acton_ai::session::note::{self, Kept};
 use acton_ai::types::{AgentId, ConversationId, TurnId};
+use acton_reactive::prelude::*;
 
 use super::id::ChatId;
 use super::place::Place;
-use super::state::{Aside, Branch, Listed, Noted, Turn, TurnRecord};
+use super::state::{Aside, Branch, Listed, Noted, Shared, Turn, TurnRecord};
 
 /// Where the store opens its database.
 pub(super) fn config(place: &Place) -> PersistenceConfig {
@@ -285,6 +286,26 @@ pub(super) fn release(chat: &ChatId) -> ReleaseSession {
     ReleaseSession {
         name: chat.to_string(),
     }
+}
+
+/// Asks the store which chats hold some of the same messages as `chat`. A
+/// session that is no chat of this app is left out.
+pub(super) async fn shared(store: &ActorHandle, chat: ChatId) -> Result<Shared, Arc<str>> {
+    let asked = AlsoIn {
+        session: chat.to_string(),
+    };
+    let found = store
+        .ask(asked)
+        .await
+        .map_err(|error| Arc::from(error.to_string()))?;
+    let names = found.result.map_err(|error| why(&error))?;
+    Ok(Shared {
+        also_in: names
+            .iter()
+            .filter_map(|name| ChatId::of_session(name))
+            .collect(),
+        chat,
+    })
 }
 
 /// The request that deletes a chat and everything in it.

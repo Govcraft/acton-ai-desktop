@@ -18,7 +18,7 @@ use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 
 use super::account::{AccountPanel, Lists};
-use super::back::Returns;
+use super::back::{GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
@@ -46,7 +46,7 @@ use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, ChatView, EntryId, Intent, Queue, Stands, Verdict, WasSent,
+    Answer, ApprovalId, Back, ChatView, EntryId, Intent, Leaving, Queue, Stands, Verdict, WasSent,
 };
 use crate::engine::Shutdown;
 use crate::instructions::{
@@ -140,6 +140,18 @@ pub struct EngineNeeded(pub Choice);
 
 impl EventEmitter<EngineNeeded> for ChatWindow {}
 
+/// The chat goes on from an earlier message of its own. That takes another
+/// engine, with the shorter chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlierNeeded {
+    /// Which message, and what is known of what came after it.
+    pub leaving: Leaving,
+    /// What there is to say of a model that was to take over meanwhile.
+    pub missed: Option<String>,
+}
+
+impl EventEmitter<EarlierNeeded> for ChatWindow {}
+
 /// The person picked how much the model reasons. The chat's session was
 /// told, and this is for whoever remembers the pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +177,14 @@ impl EventEmitter<ChatAllowed> for ChatWindow {}
 pub struct NewChat;
 
 impl EventEmitter<NewChat> for ChatWindow {}
+
+/// What can go back to an earlier message in the chat a view is of.
+const fn goes_back(view: &ChatView) -> GoesBack {
+    GoesBack {
+        chat: view.saved,
+        files: view.goes_back,
+    }
+}
 
 /// The running engine a chat window is built on.
 #[derive(Debug)]
@@ -205,6 +225,38 @@ pub struct Chats {
     pub library: LibraryBridge,
     /// The saved chat the window's engine writes to, if its chat is one.
     pub open: Option<ChatId>,
+}
+
+/// What a chat window brings along from the one before it.
+#[derive(Clone, Debug, Default)]
+pub struct Brought {
+    /// What was typed and not sent.
+    pub draft: String,
+    /// What the person sent in this chat until then, the oldest first, also
+    /// what is not part of the chat any more. Empty for another chat.
+    pub typed: Vec<Arc<str>>,
+    /// What came of taking the chat back to an earlier message.
+    pub came: Option<Came>,
+}
+
+/// What came of taking a chat back to an earlier message.
+#[derive(Clone, Debug)]
+pub struct Came {
+    /// The message, and what came of the files.
+    pub leaving: Leaving,
+    /// Why the chat did not go back. `None` when it did.
+    pub why_not: Option<Arc<str>>,
+    /// What there is to say of a model that was to take over meanwhile.
+    pub missed: Option<String>,
+}
+
+/// What a chat goes on with behind another engine.
+#[derive(Clone, Debug)]
+enum Onward {
+    /// Another model.
+    Model(Choice),
+    /// An earlier message of its own.
+    Earlier(EarlierNeeded),
 }
 
 /// A model that takes over when the answer that is arriving has finished.
@@ -311,8 +363,8 @@ pub struct ChatWindow {
     sent: Option<WasSent>,
     /// What there is to say about the records of the turns.
     records: Option<News>,
-    /// Whether files can go back in this chat.
-    goes_back: bool,
+    /// What can go back to an earlier message in this chat.
+    goes_back: GoesBack,
     /// The message the person thinks of going back to.
     back: Option<Rc<Back>>,
     /// The files the person marked to go back although somebody else
@@ -327,10 +379,10 @@ pub struct ChatWindow {
     queued: Option<Waiting>,
     /// Whether the session was told to keep what waits for that model.
     pausing: bool,
-    /// The model the chat is moving to, from the moment the session is
-    /// told to get ready until it is. Nothing is sent in between: what is
-    /// typed stays in the box and goes along.
-    leaving: Option<Choice>,
+    /// What the chat is moving to, from the moment the session is told to
+    /// get ready until it is. Nothing is sent in between: what is typed
+    /// stays in the box and goes along.
+    leaving: Option<Onward>,
     /// The messages that wait for their turn, as the session last
     /// published them.
     queue: Queue,
@@ -339,6 +391,14 @@ pub struct ChatWindow {
     awaited: Option<EntryId>,
     /// Where the person is among the messages they sent earlier.
     recall: Recall,
+    /// What the person sent in this chat before this window had it, and
+    /// how many of its turns are among that.
+    typed: (Vec<Arc<str>>, usize),
+    /// What came of taking the chat back to an earlier message, until the
+    /// person has read it.
+    came: Option<Came>,
+    /// The chats whose earlier versions the person wants to see.
+    unfolded: HashSet<ChatId>,
     /// Why a model that waited did not take over, until the person has
     /// read it or does something else about the model.
     missed: Option<String>,
@@ -433,7 +493,7 @@ impl ChatWindow {
         behind: Behind,
         account: Option<&AccountBridge>,
         chats: Chats,
-        unsent: String,
+        brought: Brought,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -570,6 +630,10 @@ impl ChatWindow {
         });
         let view = feed.latest();
         let first: Rc<[Turn]> = turns::turns(&view).into();
+        let goes_back = goes_back(&view);
+        let Brought { draft, typed, came } = brought;
+        // Without a list from before, the turns say all there is.
+        let before = if typed.is_empty() { 0 } else { first.len() };
 
         let scroller = cx.new(|cx| MessageScrollerState::new(first.len(), cx));
         cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
@@ -682,7 +746,7 @@ impl ChatWindow {
             sent_focus: cx.focus_handle(),
             sent: view.sent,
             records: view.records,
-            goes_back: view.goes_back,
+            goes_back,
             back: view.back.map(Rc::new),
             marked: Vec::new(),
             settings_focus,
@@ -692,7 +756,10 @@ impl ChatWindow {
             queue: view.queue,
             awaited: None,
             recall: Recall::default(),
-            missed: None,
+            typed: (typed, before),
+            missed: came.as_ref().and_then(|came| came.missed.clone()),
+            came,
+            unfolded: HashSet::new(),
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
@@ -723,7 +790,7 @@ impl ChatWindow {
             _activation: activation,
         };
         this.ask_about_the_next_file(cx);
-        this.write(&unsent, window, cx);
+        this.write(&draft, window, cx);
         this
     }
 
@@ -904,6 +971,8 @@ impl ChatWindow {
             self.opening = None;
         }
         self.renaming = None;
+        self.library
+            .send(LibraryIntent::ThinkOfDeleting(chat.clone()));
         self.confirming = Some(chat.clone());
         cx.notify();
     }
@@ -1448,7 +1517,7 @@ impl ChatWindow {
             // way to it. Then the chat can move.
             Standing::Restart => {
                 told();
-                self.leaving = Some(line.offer.choice());
+                self.leaving = Some(Onward::Model(line.offer.choice()));
                 self.intents.send(Intent::HandOver);
             }
         }
@@ -1516,6 +1585,74 @@ impl ChatWindow {
                     ),
                 ),
         )
+    }
+
+    /// What came of taking the chat back to an earlier message, with the
+    /// way to what the chat held until then.
+    fn came_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let came = self.came.as_ref()?;
+        let went = came.why_not.is_none();
+        let earlier = went.then(|| self.earlier_version()).flatten().cloned();
+        let open = earlier.map(|earlier| {
+            Button::new("came-open")
+                .label("Open the earlier version")
+                .outline()
+                .xsmall()
+                .disabled(self.is_working() || self.fetching)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_saved(&earlier, cx)))
+        });
+        let read = Button::new("came-ok")
+            .label("OK")
+            .accessibility_label("Put the note about going back away")
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.came = None;
+                cx.notify();
+            }));
+        Some(
+            h_flex()
+                .flex_none()
+                .mx(space::S7)
+                .mb(space::S3)
+                .gap(space::S4)
+                .justify_between()
+                .typeset(Type::SMALL)
+                .text_color(if went { palette.mute } else { palette.warn })
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(format::came_back(&came.leaving, came.why_not.as_deref())),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(space::S3)
+                        .children(open)
+                        .child(read),
+                ),
+        )
+    }
+
+    /// What this chat held before it last went back to an earlier message.
+    fn earlier_version(&self) -> Option<&Listed> {
+        let chats = &self.saved.chats;
+        let open = self.open_chat.as_ref()?;
+        let goes_on = &chats.iter().find(|chat| chat.id == *open)?.conversation;
+        chats
+            .iter()
+            .filter_map(|chat| Some((chat.set_aside.as_ref()?, chat)))
+            .filter(|(aside, _)| aside.by == *goes_on)
+            .max_by(|(one, _), (other, _)| one.at.cmp(&other.at))
+            .map(|(_, chat)| chat)
+    }
+
+    /// Shows the earlier versions of a chat in the list, or puts them away.
+    pub(super) fn unfold_versions(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(chat) {
+            self.unfolded.insert(chat.clone());
+        }
+        cx.notify();
     }
 
     /// The person picked how much the model reasons.
@@ -1636,7 +1773,7 @@ impl ChatWindow {
     fn is_putting_back(&self) -> bool {
         self.back
             .as_ref()
-            .is_some_and(|back| back.stands == Stands::Going)
+            .is_some_and(|back| matches!(back.stands, Stands::Going | Stands::Leaving(_)))
     }
 
     /// Marks how the chat stands, and tells the person what there is to
@@ -1691,6 +1828,9 @@ impl ChatWindow {
                 composer.set_placeholder(says, window, cx);
             });
         }
+        if let Some(leaving) = view.leaving() {
+            self.go_on_from(leaving, cx);
+        }
         // The answer has finished: the model picked meanwhile takes over.
         if !self.is_working() {
             self.take_over(cx);
@@ -1715,8 +1855,22 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Moves the chat to the engine of the model the person picked, once
-    /// the session is ready for it.
+    /// The chat goes on from before one of its messages, behind another
+    /// engine. A model that waited does not go with it: it was picked for
+    /// the chat as it was, and the person hears that it did not take over.
+    fn go_on_from(&mut self, leaving: &Leaving, cx: &mut Context<Self>) {
+        if self.leaving.is_none() {
+            let missed = self.queued.take();
+            self.leaving = Some(Onward::Earlier(EarlierNeeded {
+                leaving: leaving.clone(),
+                missed: missed.map(|model| format::missed_going_back(&model.name)),
+            }));
+        }
+        self.move_on(cx);
+    }
+
+    /// Moves the chat to the engine it goes on behind, once the session is
+    /// ready for that.
     fn move_on(&mut self, cx: &mut Context<Self>) {
         if self.leaving.is_none() {
             return;
@@ -1725,8 +1879,12 @@ impl ChatWindow {
             // Asked again, in case a session that was started again since
             // never heard it. Asking twice does nothing more.
             self.intents.send(Intent::HandOver);
-        } else if let Some(choice) = self.leaving.take() {
-            cx.emit(EngineNeeded(choice));
+        } else {
+            match self.leaving.take() {
+                Some(Onward::Model(choice)) => cx.emit(EngineNeeded(choice)),
+                Some(Onward::Earlier(needed)) => cx.emit(needed),
+                None => {}
+            }
         }
     }
 
@@ -1943,10 +2101,18 @@ impl ChatWindow {
         });
     }
 
+    /// What the person sent in this chat, the oldest first, also what came
+    /// after a message the chat went back to.
+    pub(super) fn sent_here(&self) -> Vec<Arc<str>> {
+        let (typed, known) = &self.typed;
+        let since = self.turns.get(*known..).unwrap_or_default();
+        sent_list(typed.iter().cloned().chain(turns::sent(since)))
+    }
+
     /// Puts an earlier message in the box, or what was being written
     /// before the first of them.
     fn bring_back(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
-        let sent = sent_list(turns::sent(&self.turns));
+        let sent = self.sent_here();
         let text = match way {
             Way::Up => self
                 .recall
@@ -1974,7 +2140,7 @@ impl ChatWindow {
 
     /// Takes over what the session says of going back.
     fn follow_back(&mut self, view: &ChatView) -> CardMoved {
-        self.goes_back = view.goes_back;
+        self.goes_back = goes_back(view);
         if self.back.as_deref() == view.back.as_ref() {
             return CardMoved::default();
         }
@@ -1993,7 +2159,12 @@ impl ChatWindow {
             shown: self
                 .back
                 .as_ref()
-                .filter(|back| !matches!(back.stands, Stands::Looking | Stands::Going))
+                .filter(|back| {
+                    !matches!(
+                        back.stands,
+                        Stands::Looking | Stands::Going | Stands::Leaving(_)
+                    )
+                })
                 .and_then(turn),
         }
     }
@@ -2016,14 +2187,29 @@ impl ChatWindow {
         self.resized(turn, cx);
     }
 
-    /// Puts the files back, as the card says. Only its own button gets
-    /// here.
-    pub(super) fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has the chat go on from before the message, and leaves the files.
+    /// Only the card's own button gets here.
+    pub(super) fn take_the_chat_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() || self.leaving.is_some() {
+            return;
+        }
+        self.intents.send(Intent::TakeTheChatBack);
+        self.focus_the_box(window, cx);
+    }
+
+    /// Puts the files back, as the card says, and has the chat follow them
+    /// if the person picked that. Only the card's own buttons get here.
+    pub(super) fn put_back(
+        &mut self,
+        and_the_chat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_working() || self.leaving.is_some() {
             return;
         }
         let also = self.marked.clone();
-        self.intents.send(Intent::PutBack { also });
+        self.intents.send(Intent::PutBack { also, and_the_chat });
         self.focus_the_box(window, cx);
     }
 
@@ -2307,6 +2493,7 @@ impl ChatWindow {
                 .as_ref()
                 .map(|renaming| (&renaming.chat, &renaming.input)),
             note: self.chat_note.as_ref(),
+            unfolded: &self.unfolded,
             now: format::now(),
         };
         v_flex()
@@ -2601,7 +2788,8 @@ impl ChatWindow {
                 .as_ref()
                 .map(|news| format::records_news(news).into()),
             cap: self.cap_to_change().is_some(),
-            returns: self.goes_back.then(|| Returns {
+            returns: self.goes_back.any().then(|| Returns {
+                chat: self.goes_back.chat,
                 open: self.back.clone(),
                 marked: self.marked.as_slice().into(),
                 folder: match &self.tools {
@@ -2880,6 +3068,7 @@ impl Render for ChatWindow {
                                 cx,
                             ))
                             .children(self.leave_question(palette, cx))
+                            .children(self.came_note(palette, cx))
                             .children(self.missed_note(palette, cx))
                             .child(self.composer(palette, cx)),
                     }),

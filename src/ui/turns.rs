@@ -405,6 +405,8 @@ mod tests {
             goes_back: false,
             back: None,
             told: false,
+            saved: false,
+            always: Arc::default(),
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))

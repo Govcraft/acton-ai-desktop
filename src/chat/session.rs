@@ -128,8 +128,7 @@ pub enum Intent {
         turn: Option<TurnId>,
     },
     /// Look at what going back to before a message would do to the files.
-    /// Nothing goes back yet. Does nothing while something runs, and in a
-    /// chat without copies of its files.
+    /// Nothing goes back yet. Does nothing while something runs.
     GoBack {
         /// The message.
         at: EntryId,
@@ -140,7 +139,14 @@ pub enum Intent {
         /// The files that go back although somebody else changed or
         /// removed them. Any other stays as it is then.
         also: Vec<PathBuf>,
+        /// Whether the chat goes back with them, as with
+        /// [`Self::TakeTheChatBack`].
+        and_the_chat: bool,
     },
+    /// Have the chat go on from before the message, and leave the files.
+    /// The view says when it is time ([`ChatView::leaving`]): whoever runs
+    /// the engine then starts another on the shorter chat.
+    TakeTheChatBack,
     /// Undo the last going back.
     Undo,
     /// Leave the files as they are, or put away what came of a going back.
@@ -566,6 +572,9 @@ pub fn configure(
     // What the last turn sent is known to nobody else.
     let context = feed.borrow().context.clone();
     let reached = feed.borrow().reached.clone();
+    // Nor is what the person allowed for good. A rule that changed since
+    // took it out of what was published.
+    let always = Arc::clone(&feed.borrow().always);
     // The engine has its prices at hand, so they are asked for here and not
     // carried over.
     let unpriced = start.prices.as_ref().map(Prices::missing);
@@ -583,7 +592,9 @@ pub fn configure(
         .refused_for(reached)
         .ruled(changes)
         .listing(start.changes == Some(Changes::AsListed))
-        .keeping_files(start.copies.is_some(), ends_in_a_note(&history));
+        .keeping_files(start.copies.is_some(), ends_in_a_note(&history))
+        .being_saved(start.saving.is_some())
+        .allowing(always);
     session.model.books.clone_from(&start.books);
     session.model.prices.clone_from(&start.prices);
     session.model.recording.clone_from(&start.recording);
@@ -652,7 +663,11 @@ pub fn configure(
                 },
                 Intent::Look { turn } => Event::Look { turn: turn.clone() },
                 Intent::GoBack { at } => Event::GoingBack { at: at.clone() },
-                Intent::PutBack { also } => Event::PutBack { also: also.clone() },
+                Intent::PutBack { also, and_the_chat } => Event::PutBack {
+                    also: also.clone(),
+                    and_the_chat: *and_the_chat,
+                },
+                Intent::TakeTheChatBack => Event::ChatTakenBack,
                 Intent::Undo => Event::UndoRequested,
                 Intent::Stay => Event::BackClosed,
             };
@@ -1289,10 +1304,13 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
         Effect::PersonSpoke => {}
         Effect::ReadRecord { turn } => read_the_records(actor, Some(turn)),
         Effect::ListChanges { at } => {
-            let copies = actor.model.copies.clone()?;
+            let copies = actor.model.copies.clone();
             let session = actor.handle().clone();
             drop(actor.handle().tracker().spawn(async move {
-                let changes = copies.changes().await;
+                let changes = match copies {
+                    Some(copies) => copies.changes().await,
+                    None => Ok(Vec::new()),
+                };
                 session.send(Changed { at, changes }).await;
             }));
         }

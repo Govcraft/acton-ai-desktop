@@ -19,12 +19,15 @@ use acton_reactive::prelude::*;
 
 use super::hold::Hold;
 use super::id::ChatId;
-use super::state::{Branch, Effect, Event, Keeps, LibraryState, LibraryView, Notice, Turn};
+use super::state::{Branch, Effect, Event, Keeps, LibraryState, LibraryView, Notice, Shared, Turn};
 use super::store;
 
 /// What the person does about the saved chats.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryIntent {
+    /// Say which chats hold some of the same messages as this one, which
+    /// the person thinks of deleting.
+    ThinkOfDeleting(ChatId),
     /// Delete this chat. The window has asked whether they are sure.
     Delete(ChatId),
     /// Give this chat a title, or take its title away with `None`.
@@ -51,6 +54,14 @@ pub(super) struct Delete {
 /// A chat the person wants deleted is open in a window, so it stays.
 #[acton_message]
 pub(super) struct DeleteRefused;
+
+/// Which chats hold some of the same messages as this one?
+#[acton_message]
+pub(super) struct Shares(pub(super) ChatId);
+
+/// The store's answer to [`Shares`].
+#[acton_message]
+struct Found(Shared);
 
 /// Give this chat a title, or take its title away.
 #[acton_message]
@@ -205,6 +216,26 @@ pub(super) fn configure(library: &mut ManagedActor<Idle, Library>, parts: &Parts
         })
         .mutate_on::<DeleteRefused>(|actor, _| {
             Reply::pending(deliver(advance(actor, Event::DeleteRefused)))
+        })
+        // The answer does not say which chat it is about, so a tracked task
+        // of its own waits for it.
+        .act_on::<Shares>(|actor, ctx| {
+            let Some(store) = actor.model.store.clone() else {
+                return Reply::ready();
+            };
+            let Shares(chat) = ctx.message().clone();
+            let library = actor.handle().clone();
+            drop(actor.handle().tracker().spawn(async move {
+                match store::shared(&store, chat).await {
+                    Ok(shared) => library.send(Found(shared)).await,
+                    Err(why) => tracing::warn!(%why, "it is not known which chats share messages"),
+                }
+            }));
+            Reply::ready()
+        })
+        .mutate_on::<Found>(|actor, ctx| {
+            let Found(shared) = ctx.message().clone();
+            Reply::pending(deliver(advance(actor, Event::SharedFound(shared))))
         })
         .mutate_on::<Rename>(|actor, ctx| {
             let Rename { chat, title } = ctx.message().clone();

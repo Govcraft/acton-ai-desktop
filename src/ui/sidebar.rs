@@ -4,6 +4,8 @@
 //! back to the window as a call, and from there to the library as an
 //! intent or to the shell as an event: the sidebar changes nothing itself.
 
+use std::collections::HashSet;
+
 use acton_ai::attention::Standing;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -13,7 +15,7 @@ use gpui_kit::{Context, Div, Entity, SharedString, Stateful, div};
 
 use super::window::ChatWindow;
 use super::{calling, format};
-use crate::library::{ChatId, LibraryView, Listed};
+use crate::library::{ChatId, Entry, LibraryView, Listed, entries};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Everything the list shows.
@@ -40,6 +42,8 @@ pub(super) struct Shown<'a> {
     pub(super) renaming: Option<(&'a ChatId, &'a Entity<InputState>)>,
     /// Why a chat was not opened, until the person has read it.
     pub(super) note: Option<&'a SharedString>,
+    /// The chats whose earlier versions are shown.
+    pub(super) unfolded: &'a HashSet<ChatId>,
     /// The time now, in seconds since 1970, for saying how long ago.
     pub(super) now: u64,
 }
@@ -162,7 +166,13 @@ fn name_line(name: &str, face: Type) -> Div {
 }
 
 /// The question a deletion asks before anything is gone.
-fn confirm(chat: &Listed, name: &str, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+fn confirm(
+    chat: &Listed,
+    name: &str,
+    stays: Option<String>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
     let gone = chat.id.clone();
     v_flex()
         .gap(space::S2)
@@ -172,6 +182,12 @@ fn confirm(chat: &Listed, name: &str, palette: Palette, cx: &Context<ChatWindow>
                 .text_color(palette.warn)
                 .child("Delete this chat? It cannot be brought back."),
         )
+        .children(stays.map(|stays| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(stays)
+        }))
         .child(
             h_flex()
                 .gap(space::S3)
@@ -197,12 +213,13 @@ fn confirm(chat: &Listed, name: &str, palette: Palette, cx: &Context<ChatWindow>
 /// One saved chat. The whole row opens it for a pointer, and the buttons
 /// do the same for the keyboard and for a screen reader.
 fn row(
-    chat: &Listed,
+    entry: Entry<'_>,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> Stateful<Div> {
-    let name = format::chat_name(chat);
+    let chat = entry.chat;
+    let name = format::entry_name(entry);
     let row = v_flex()
         .id(SharedString::from(format!("chat-{}", chat.id)))
         .px(space::S4)
@@ -216,9 +233,13 @@ fn row(
     }
     let row = row.child(name_line(&name, Type::UI));
     if shown.confirming == Some(&chat.id) {
-        return row
-            .bg(palette.wash(palette.warn))
-            .child(confirm(chat, &name, palette, cx));
+        return row.bg(palette.wash(palette.warn)).child(confirm(
+            chat,
+            &name,
+            stays(shown, chat),
+            palette,
+            cx,
+        ));
     }
     let (picked, by_button, asked) = (chat.clone(), chat.clone(), chat.id.clone());
     let renamed = chat.clone();
@@ -233,7 +254,7 @@ fn row(
                 .truncate()
                 .typeset(Type::META)
                 .text_color(palette.mute)
-                .child(format::chat_meta(chat, shown.now)),
+                .child(format::entry_meta(entry, shown.now)),
         )
         .child(
             h_flex()
@@ -289,6 +310,67 @@ fn row(
         }))
 }
 
+/// Which chats stay with some of the messages of one that is deleted.
+fn stays(shown: &Shown<'_>, chat: &Listed) -> Option<String> {
+    let shared = shown
+        .saved
+        .shared
+        .as_ref()
+        .filter(|shared| shared.chat == chat.id)?;
+    let names: Vec<String> = entries(&shown.saved.chats)
+        .into_iter()
+        .filter(|entry| shared.also_in.contains(&entry.chat.id))
+        .map(format::entry_name)
+        .collect();
+    format::stays(&names)
+}
+
+/// The earlier versions of a chat, behind a button that says how many
+/// there are. `None` for a chat without any.
+fn versions(
+    of: &ChatId,
+    all: &[Entry<'_>],
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Option<Div> {
+    let earlier: Vec<Entry<'_>> = all
+        .iter()
+        .filter(|entry| entry.under == Some(of))
+        // The one that is open has its card.
+        .filter(|entry| shown.open.map(|open| &open.id) != Some(&entry.chat.id))
+        .copied()
+        .collect();
+    if earlier.is_empty() {
+        return None;
+    }
+    let open = shown.unfolded.contains(of);
+    let chat = of.clone();
+    Some(
+        v_flex()
+            .pl(space::S4)
+            .gap(space::S1)
+            .child(
+                h_flex().child(
+                    Button::new(SharedString::from(format!("versions-{of}")))
+                        .label(format::versions(earlier.len(), open))
+                        .tooltip("What the chat held before you went back to an earlier message.")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.unfold_versions(&chat, cx);
+                        })),
+                ),
+            )
+            .children(
+                earlier
+                    .into_iter()
+                    .filter(|_| open)
+                    .map(|entry| row(entry, shown, palette, cx)),
+            ),
+    )
+}
+
 /// What went wrong last, with a way to put it away.
 fn notice(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option<Div> {
     let said = shown.note.cloned().or_else(|| {
@@ -327,12 +409,20 @@ fn notice(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opti
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A chat in which nothing was said is a new chat already.
     let fresh = shown.turns == 0;
-    let others = shown
-        .saved
-        .chats
+    let all = entries(&shown.saved.chats);
+    let rows: Vec<Div> = all
         .iter()
-        .filter(|chat| shown.open.map(|open| &open.id) != Some(&chat.id));
-    let rows: Vec<Stateful<Div>> = others.map(|chat| row(chat, shown, palette, cx)).collect();
+        .filter(|entry| entry.under.is_none())
+        .filter(|entry| shown.open.map(|open| &open.id) != Some(&entry.chat.id))
+        .map(|entry| {
+            v_flex()
+                .child(row(*entry, shown, palette, cx))
+                .children(versions(&entry.chat.id, &all, shown, palette, cx))
+        })
+        .collect();
+    let of_the_open = shown
+        .open
+        .and_then(|open| versions(&open.id, &all, shown, palette, cx));
     v_flex()
         .flex_1()
         .min_h_0()
@@ -356,6 +446,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 })),
         )
         .child(open_card(shown, palette, cx))
+        .children(of_the_open)
         .children(format::keeps_note(shown.saved.keeps).map(|note| {
             div()
                 .px(space::S3)

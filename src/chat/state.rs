@@ -27,7 +27,7 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::Queue;
-use super::back::{Back, Done, Going, NotDone, Returning, Stands};
+use super::back::{Back, Done, Going, Leaving, NotDone, Returning, Stands};
 use super::look::{Look, WasSent};
 use super::proposal::{About, Proposal, Verdict};
 use super::tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall, sources};
@@ -431,11 +431,15 @@ pub struct ChatView {
     /// Whether files can go back in this chat: copies are made of those
     /// its turns change.
     pub goes_back: bool,
+    /// Whether the chat is saved. Only then can the chat itself go back.
+    pub saved: bool,
     /// The message the person thinks of going back to.
     pub back: Option<Back>,
     /// Whether the model was told after the last question that files were
     /// put back.
     pub told: bool,
+    /// The tools the person answered "always" for.
+    pub always: Arc<BTreeSet<Arc<str>>>,
 }
 
 impl ChatView {
@@ -449,12 +453,23 @@ impl ChatView {
         retry_of(&self.settled, self.told).map(|(retry, _)| retry)
     }
 
-    /// Whether files are being put back. Nothing else runs meanwhile.
+    /// Whether files or the chat are on their way back. Nothing else runs
+    /// meanwhile.
     #[must_use]
     pub fn is_putting_back(&self) -> bool {
         self.back
             .as_ref()
-            .is_some_and(|back| back.stands == Stands::Going)
+            .is_some_and(|back| matches!(back.stands, Stands::Going | Stands::Leaving(_)))
+    }
+
+    /// What the chat goes on from, once the person had it go back. Whoever
+    /// runs the engine does that, and nothing is sent here any more.
+    #[must_use]
+    pub fn leaving(&self) -> Option<&Leaving> {
+        match &self.back.as_ref()?.stands {
+            Stands::Leaving(leaving) => Some(leaving),
+            _ => None,
+        }
     }
 }
 
@@ -825,7 +840,11 @@ pub enum Event {
     PutBack {
         /// The files that go back although somebody else changed them.
         also: Vec<PathBuf>,
+        /// Whether the chat goes back with them.
+        and_the_chat: bool,
     },
+    /// The person picked: the chat goes back, and the files stay.
+    ChatTakenBack,
     /// The person wants the last going back undone.
     UndoRequested,
     /// The files are back, or why they are not. The engine's history has
@@ -1283,7 +1302,7 @@ pub struct ChatState {
     queue: Queue,
     /// The tools the person answered "always" for. It lasts as long as this
     /// state does: until the app closes, or its session is started again.
-    always: BTreeSet<Arc<str>>,
+    always: Arc<BTreeSet<Arc<str>>>,
     /// The tools the person is asked about every time. "Always" is no
     /// answer for one of them.
     each_time: Arc<[Arc<str>]>,
@@ -1306,6 +1325,8 @@ pub struct ChatState {
     records: Option<News>,
     /// Going back to before a message.
     returning: Returning,
+    /// Whether the chat is saved.
+    saved: bool,
     /// Whether the setup's list of tools stands in for the question, so
     /// that a rule that stops refusing goes back to the list.
     by_list: bool,
@@ -1463,6 +1484,22 @@ impl ChatState {
     #[must_use]
     pub fn keeping_files(mut self, kept: bool, told: bool) -> Self {
         self.returning = Returning::of(kept, told);
+        self
+    }
+
+    /// The same conversation, which is saved where `saved` says so. Only
+    /// then can it go back to an earlier message.
+    #[must_use]
+    pub const fn being_saved(mut self, saved: bool) -> Self {
+        self.saved = saved;
+        self
+    }
+
+    /// The same conversation, in which the person answered "always" for
+    /// these tools before.
+    #[must_use]
+    pub fn allowing(mut self, always: Arc<BTreeSet<Arc<str>>>) -> Self {
+        self.always = always;
         self
     }
 
@@ -1677,13 +1714,23 @@ impl ChatState {
                     .collect()
             }
             Event::ChangesListed { at, changes } => {
-                self.returning.listed(&at, changes, &self.settled);
+                let reaches = self.changes.is_some();
+                self.returning.listed(&at, changes, &self.settled, reaches);
                 Vec::new()
             }
-            Event::PutBack { also } => self.goes(|returning, rows| returning.pick(&also, rows)),
+            Event::PutBack { also, and_the_chat } => {
+                let and_the_chat = and_the_chat && self.saved;
+                self.goes(|returning, rows| returning.pick(&also, and_the_chat, rows))
+            }
+            Event::ChatTakenBack => {
+                if self.saved && !self.is_busy() {
+                    self.returning.leave(&self.settled);
+                }
+                Vec::new()
+            }
             Event::UndoRequested => self.goes(Returning::undo),
             Event::FilesPutBack { result, at } => {
-                if self.returning.came(result) {
+                if self.returning.came(result, &self.settled) {
                     self.go_on(at)
                 } else {
                     Vec::new()
@@ -1710,7 +1757,7 @@ impl ChatState {
                 // stays for the person: they can see it, and it was asked
                 // while the window still asked.
                 if self.changes != before {
-                    self.always.clear();
+                    self.always = Arc::default();
                 }
                 Vec::new()
             }
@@ -1746,8 +1793,10 @@ impl ChatState {
                 .shown(self.live.as_ref().and_then(|live| live.engine.as_deref())),
             records: self.records.clone(),
             goes_back: self.returning.is_kept(),
+            saved: self.saved,
             back: self.returning.open().cloned(),
             told: self.returning.has_told(),
+            always: Arc::clone(&self.always),
         }
     }
 
@@ -2233,7 +2282,7 @@ impl ChatState {
                 other.call.consent = Consent::AlwaysAllowed;
                 other.asked = None;
             }
-            self.always.insert(name);
+            Arc::make_mut(&mut self.always).insert(name);
         }
         effects
     }
@@ -2382,7 +2431,7 @@ impl ChatState {
             live: Some(live.clone()),
             running: None,
             queue: Queue::default(),
-            always: BTreeSet::new(),
+            always: Arc::default(),
             each_time: Arc::clone(&self.each_time),
             answers: self.answers.clone(),
             caps: Arc::clone(&self.caps),
@@ -2393,6 +2442,7 @@ impl ChatState {
             look: Look::default(),
             records: None,
             returning: Returning::default(),
+            saved: self.saved,
             by_list: self.by_list,
         };
         // What the end would ask of the session is not carried out. The
@@ -2628,7 +2678,14 @@ mod tests {
         let looks = state.apply(Event::GoingBack { at: at.clone() });
         assert_eq!(looks, [Effect::ListChanges { at }]);
         // Before the list is there, there is nothing to pick from.
-        assert_eq!(state.apply(Event::PutBack { also: Vec::new() }), []);
+        assert_eq!(
+            state.apply(Event::PutBack {
+                also: Vec::new(),
+                and_the_chat: true,
+            }),
+            []
+        );
+        assert_eq!(state.apply(Event::ChatTakenBack), []);
         assert_eq!(state.apply(Event::UndoRequested), []);
         assert!(!state.view().is_putting_back());
         state.apply(Event::BackClosed);
@@ -2708,6 +2765,37 @@ mod tests {
         // One that put nothing back leaves nothing to undo.
         let mut state = returning(Stands::Done(put_back(Vec::new())));
         assert_eq!(state.apply(Event::UndoRequested), []);
+    }
+
+    #[test]
+    fn a_chat_that_goes_back_sends_nothing_any_more() {
+        let at = Instant::now();
+        let mut state = ChatState::new();
+        let (answer, _) = submit(&mut state, "one", at);
+        finish(&mut state, &answer, answered("first"));
+        let row = state.rows()[0].id.clone();
+        state.apply(Event::GoingBack { at: row.clone() });
+        state.apply(Event::ChangesListed {
+            at: row,
+            changes: Ok(Vec::new()),
+        });
+        // A chat that is not saved has nowhere to go back to.
+        assert_eq!(state.apply(Event::ChatTakenBack), []);
+        assert_eq!(state.view().leaving(), None);
+
+        state = state.being_saved(true);
+        assert_eq!(state.apply(Event::ChatTakenBack), []);
+
+        let view = state.view();
+        let leaving = view.leaving().expect("it goes back");
+        assert_eq!((leaving.before, leaving.of), (0, 1));
+        assert!(view.is_putting_back());
+        // What is sent now belongs to the chat as it will be.
+        assert_eq!(submit(&mut state, "two", at).1, []);
+        assert_eq!(state.apply(Event::Resumed { at }), []);
+        assert_eq!(waiting(&state), ["two"]);
+        state.apply(Event::BackClosed);
+        assert!(state.view().leaving().is_some());
     }
 
     #[test]

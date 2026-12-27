@@ -111,7 +111,7 @@ pub(super) async fn put_back(
 ///
 /// A command can print anything, a key the engine uses among it. The model
 /// is not given one, and a saved chat does not keep one.
-pub(super) async fn noted(
+pub(crate) async fn noted(
     conversation: &Conversation,
     saving: Option<&Saving>,
     keys: Option<&Keys>,

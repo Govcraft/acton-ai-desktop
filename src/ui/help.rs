@@ -10,6 +10,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
 
+use super::back::GoesBack;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
 use crate::memory::MemoryView;
@@ -38,10 +39,10 @@ const fn entry(with: &'static str, does: &'static str) -> Entry {
     Entry { with, does }
 }
 
-/// The page for a chat with these tools and this memory. `goes_back` says
-/// whether there are copies of the files its turns change.
+/// The page for a chat with these tools and this memory, in which this can
+/// go back to an earlier message.
 #[must_use]
-pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: bool) -> Vec<Section> {
+pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<Section> {
     let asking = asking(tools, memory);
     [
         Some(Section {
@@ -80,7 +81,8 @@ pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: bool) -> Vec<Sect
                 ),
                 entry(
                     "The side column",
-                    "Starts a new chat and opens, renames or deletes an earlier one.",
+                    "Starts a new chat and opens, renames or deletes an earlier one. The earlier \
+                     versions of a chat are under it.",
                 ),
                 entry(
                     "Settings",
@@ -124,7 +126,7 @@ fn in_the_box(tools: &Tools) -> Vec<Entry> {
 }
 
 /// What the lines and the buttons of a chat with these tools do.
-fn in_the_chat(tools: &Tools, goes_back: bool) -> Vec<Entry> {
+fn in_the_chat(tools: &Tools, goes_back: GoesBack) -> Vec<Entry> {
     let asks = matches!(
         tools,
         Tools::On {
@@ -152,11 +154,7 @@ fn in_the_chat(tools: &Tools, goes_back: bool) -> Vec<Entry> {
             "Under the last question: what the request carried, and what of the chat the \
              model no longer had. Earlier turns are there too when they are on record.",
         )),
-        goes_back.then_some(entry(
-            "Go back",
-            "At a message: shows the files the model changed from there on, and puts them back \
-             when you say so. That can be undone. What a command changed is not put back.",
-        )),
+        going_back(goes_back).map(|does| entry("Go back", does)),
         Some(entry(
             "Sources",
             "Under an answer that searched the web: the pages it drew on.",
@@ -165,6 +163,26 @@ fn in_the_chat(tools: &Tools, goes_back: bool) -> Vec<Entry> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// What going back to an earlier message does. `None` where nothing can.
+const fn going_back(goes_back: GoesBack) -> Option<&'static str> {
+    match (goes_back.chat, goes_back.files) {
+        (false, false) => None,
+        (true, true) => Some(
+            "At a message: takes the chat back to before it, puts back the files the model \
+             changed from there on, or both, as you pick. What the chat held is kept as an \
+             earlier version. What a command changed is not put back.",
+        ),
+        (true, false) => Some(
+            "At a message: takes the chat back to before it. What the chat held is kept as an \
+             earlier version. Files stay as they are.",
+        ),
+        (false, true) => Some(
+            "At a message: shows the files the model changed from there on, and puts them back \
+             when you say so. That can be undone. What a command changed is not put back.",
+        ),
+    }
 }
 
 /// What to ask the model for in a chat with these tools and this memory.
@@ -292,6 +310,11 @@ mod tests {
     use crate::missing::Missing;
     use crate::trust::{Confinement, NoFolder, Safeguards};
 
+    const ALL: GoesBack = GoesBack {
+        chat: true,
+        files: true,
+    };
+
     fn on(changes: Changes) -> Tools {
         Tools::On {
             folder: PathBuf::from("/home/dana/work"),
@@ -314,7 +337,7 @@ mod tests {
 
     /// What the page suggests to ask for.
     fn suggested(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
-        sections(tools, memory, true)
+        sections(tools, memory, ALL)
             .into_iter()
             .find(|section| section.name == "THINGS TO ASK FOR")
             .map(|section| section.entries)
@@ -326,15 +349,15 @@ mod tests {
         assert!(suggested(&Tools::Off(NoFolder::Home), &remembering()).is_empty());
         // The keys and the buttons are there all the same.
         assert_eq!(
-            sections(&Tools::Off(NoFolder::Home), &remembering(), false).len(),
-            sections(&on(Changes::Ask), &remembering(), false).len() - 1
+            sections(&Tools::Off(NoFolder::Home), &remembering(), ALL).len(),
+            sections(&on(Changes::Ask), &remembering(), ALL).len() - 1
         );
     }
 
     #[test]
     fn naming_a_file_is_offered_only_where_there_are_files() {
         let named = |tools| {
-            sections(&tools, &remembering(), true)
+            sections(&tools, &remembering(), ALL)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "@")
@@ -347,7 +370,7 @@ mod tests {
     #[test]
     fn a_no_with_words_is_named_only_where_the_person_is_asked() {
         let named = |changes| {
-            sections(&on(changes), &remembering(), true)
+            sections(&on(changes), &remembering(), ALL)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "Deny and say why")
@@ -359,16 +382,21 @@ mod tests {
     }
 
     #[test]
-    fn going_back_is_named_only_where_there_are_copies() {
-        let named = |goes_back| {
-            sections(&on(Changes::Ask), &remembering(), goes_back)
-                .iter()
-                .flat_map(|section| &section.entries)
-                .any(|entry| entry.with == "Go back")
+    fn going_back_is_said_to_reach_only_what_it_does() {
+        let says = |chat, files| {
+            sections(&on(Changes::Ask), &remembering(), GoesBack { chat, files })
+                .into_iter()
+                .flat_map(|section| section.entries)
+                .find(|entry| entry.with == "Go back")
+                .map(|entry| entry.does)
         };
 
-        assert!(named(true));
-        assert!(!named(false));
+        assert_eq!(says(false, false), None);
+        let chat_alone = says(true, false).expect("the chat can");
+        assert!(chat_alone.contains("Files stay as they are"));
+        let files_alone = says(false, true).expect("the files can");
+        assert!(!files_alone.contains("earlier version"));
+        assert!(says(true, true).is_some_and(|does| does.contains("or both")));
     }
 
     #[test]

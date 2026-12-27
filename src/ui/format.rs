@@ -13,9 +13,9 @@ use acton_ai::tools::{HowRead, Source};
 
 use crate::account::Effort;
 use crate::chat::tools::approved_by_person;
-use crate::chat::{Receipt, ToolCall};
+use crate::chat::{Leaving, Receipt, ToolCall};
 use crate::engine::StartsFrom;
-use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
+use crate::library::{Entry, Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
 use crate::records::News;
 use crate::servers::{Server, Whereabouts};
@@ -820,6 +820,101 @@ pub fn chat_meta(chat: &Listed, now_seconds: u64) -> String {
         (true, Some(folder)) => folder.into_owned(),
         (false, Some(folder)) => format!("{when} · {folder}"),
     }
+}
+
+/// The name of a chat in the list. An earlier version of another chat is
+/// named by the message that one went back to, unless it has a title.
+#[must_use]
+pub fn entry_name(entry: Entry<'_>) -> String {
+    let titled = entry
+        .chat
+        .title
+        .as_deref()
+        .is_some_and(|title| !title.trim().is_empty());
+    match &entry.chat.set_aside {
+        Some(aside) if entry.under.is_some() && !titled => {
+            format!("Before \"{}\"", chat_title(Some(aside.before.trim())))
+        }
+        _ => chat_name(entry.chat),
+    }
+}
+
+/// The line under a chat's name in the list. For an earlier version it
+/// says when the chat went back.
+#[must_use]
+pub fn entry_meta(entry: Entry<'_>, now_seconds: u64) -> String {
+    match &entry.chat.set_aside {
+        Some(aside) if entry.under.is_some() => {
+            format!("until {}", ago(&aside.at, now_seconds))
+        }
+        _ => chat_meta(entry.chat, now_seconds),
+    }
+}
+
+/// What the button over the earlier versions of a chat says.
+#[must_use]
+pub fn versions(count: usize, open: bool) -> String {
+    match (count, open) {
+        (1, false) => "1 earlier version".to_owned(),
+        (_, false) => format!("{count} earlier versions"),
+        (1, true) => "Hide the earlier version".to_owned(),
+        (_, true) => "Hide the earlier versions".to_owned(),
+    }
+}
+
+/// Which chats stay with some of the messages of a chat that is deleted.
+/// `None` when there are none.
+#[must_use]
+pub fn stays(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!(
+            "The chat {one} holds some of the same messages and stays."
+        )),
+        more => Some(format!(
+            "{} other chats hold some of the same messages and stay.",
+            more.len()
+        )),
+    }
+}
+
+/// What the window says of a model that was to take over while the chat
+/// went back to an earlier message.
+#[must_use]
+pub fn missed_going_back(name: &str) -> String {
+    format!("{name} did not take over: the chat went back. Pick it again if you want it.")
+}
+
+/// What came of taking a chat back to an earlier message, and of the files
+/// if they went first.
+#[must_use]
+pub fn came_back(leaving: &Leaving, why_not: Option<&str>) -> String {
+    let chat = why_not.map_or_else(
+        || {
+            format!(
+                "The chat goes on from before \"{}\". What came from there on is kept as an \
+                 earlier version.",
+                chat_title(Some(leaving.message.trim()))
+            )
+        },
+        |why| {
+            format!(
+                "The chat did not go back: {}. It goes on as it was.",
+                make_safe(why).replace('\n', " ").trim_end_matches('.')
+            )
+        },
+    );
+    let files = |count: usize, one: &str, more: &str| match count {
+        0 => None,
+        1 => Some(format!("1 file {one}")),
+        _ => Some(format!("{count} files {more}")),
+    };
+    let done = leaving.files.as_ref();
+    let back = done.and_then(|done| files(done.files.len(), "went back.", "went back."));
+    let left =
+        done.and_then(|done| files(done.left.len(), "stayed as it is.", "stayed as they are."));
+    let said: Vec<String> = [Some(chat), back, left].into_iter().flatten().collect();
+    said.join(" ")
 }
 
 /// Why a saved chat was not opened, as the sidebar says it.

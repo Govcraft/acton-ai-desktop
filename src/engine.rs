@@ -26,9 +26,10 @@ use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextFigures, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::shell::{Shell, ShellOptions};
+use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
-use runtime::sync::watch;
+use runtime::sync::{oneshot, watch};
 
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
@@ -38,7 +39,7 @@ use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
 use crate::chat::state::Answers;
-use crate::chat::{ChatView, Queue, Row, WasSent, noted};
+use crate::chat::{ChatView, Leaving, Queue, Row, WasSent, command, noted};
 use crate::copies::Copies;
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf};
@@ -504,13 +505,31 @@ pub struct Carried {
     /// The saved chat it is, held open for writing. `None` for a chat
     /// that is not saved.
     pub saved: Option<OpenChat>,
+    /// What is left to do for a chat that went back to an earlier message
+    /// just now.
+    pub earlier: Option<Earlier>,
+}
+
+/// What an engine does for a chat that goes on from an earlier message,
+/// before its first turn.
+#[derive(Clone, Debug)]
+pub struct Earlier {
+    /// The conversation the chat was until then. Its copies of files are
+    /// taken over.
+    pub from: ConversationId,
+    /// The turns that are still part of the chat.
+    pub turns: Vec<TurnId>,
+    /// What the model is told of what it does not see any more.
+    pub note: Option<String>,
+    /// The tools the person answered "always" for.
+    pub always: Arc<BTreeSet<Arc<str>>>,
 }
 
 impl Carried {
     /// Whether there is anything to carry.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.messages.is_empty() && self.queue.is_empty()
+        self.messages.is_empty() && self.queue.is_empty() && self.earlier.is_none()
     }
 }
 
@@ -531,6 +550,7 @@ impl From<Reopened> for Carried {
             queue: Queue::default(),
             context: None,
             saved: Some(chat),
+            earlier: None,
         }
     }
 }
@@ -934,8 +954,8 @@ impl Engine {
             queue,
             context,
             saved,
+            earlier,
         } = carried.unwrap_or_default();
-        let carried = (!messages.is_empty()).then_some((rows, messages.len()));
         let prompt = system_prompt(
             own_instructions.as_deref(),
             &tools,
@@ -1040,6 +1060,15 @@ impl Engine {
             None => conversation,
         };
         let conversation = conversation.build().await;
+        let keys = session::Keys::of(&ai);
+        let told = earlier.as_ref().and_then(|earlier| earlier.note.as_deref());
+        if let Some(note) = told {
+            command::noted(&conversation, saving.as_ref(), Some(&keys), note).await;
+        }
+        let told = told.is_some();
+        // The rows stand for all of the history the session finds.
+        let held = conversation.history().len();
+        let carried = (held > 0).then_some((rows, held));
         let (bridge, inlet, publish) = bridge::open();
         let published = publish.clone();
 
@@ -1091,6 +1120,15 @@ impl Engine {
             ToolSetup::In { .. } => Copies::kept(&ai, saved.as_ref(), copies_limit).await,
             ToolSetup::Off(_) => None,
         };
+        let always = match earlier {
+            Some(earlier) => {
+                if let Some(copies) = &copies {
+                    copies.carry_over(&earlier.from, earlier.turns).await;
+                }
+                earlier.always
+            }
+            None => Arc::default(),
+        };
         let start = session::Start {
             answers: Answers {
                 provider: Arc::from(answering),
@@ -1109,7 +1147,7 @@ impl Engine {
             books,
             recording: Some(recording.clone()),
             copies: copies.clone(),
-            keys: Some(session::Keys::of(&ai)),
+            keys: Some(keys),
             caps: Arc::clone(&caps),
             spend,
             prices: Some(prices),
@@ -1144,8 +1182,10 @@ impl Engine {
             context,
             records: None,
             goes_back: start.copies.is_some(),
+            saved: start.saving.is_some(),
             back: None,
-            told: false,
+            told,
+            always,
         });
 
         let config = ActorConfig::for_supervised_child(
@@ -1417,6 +1457,7 @@ impl Engine {
             queue,
             context,
             saved: self.saved.clone(),
+            earlier: None,
         }
     }
 
@@ -2084,6 +2125,97 @@ pub fn reopen_carrying(
         Some(carried)
     };
     start(source, folder, &workers, first, spent)
+}
+
+/// What came of taking a chat back to an earlier message, once the engine
+/// it had has stopped.
+#[derive(Clone, Debug)]
+pub struct WentBack {
+    /// The chat the next engine goes on with. The one it was, where it did
+    /// not go back.
+    pub chat: Carried,
+    /// Why the chat did not go back. `None` when it did.
+    pub why_not: Option<Arc<str>>,
+}
+
+/// Stops an engine, takes its chat back to before the message `leaving`
+/// names, and starts another engine that goes on from there.
+///
+/// The engine is stopped first, so that all of the chat is saved and
+/// nothing is added to it meanwhile. The other half of what is returned
+/// says what the new engine goes on with, before that one starts: a front
+/// end needs it when the engine does not start, for the chat it had is not
+/// the one to go on with any more.
+#[must_use]
+pub fn reopen_earlier(
+    previous: Shutdown,
+    source: Source,
+    folder: Folder,
+    leaving: Leaving,
+) -> (Opening, oneshot::Receiver<WentBack>) {
+    let workers = previous.workers.clone();
+    let spent = previous.engine.spent.clone();
+    let carried = previous.carried();
+    let always = Arc::clone(&previous.engine.published.borrow().always);
+    let stopped = previous.begin();
+    let (says, said) = oneshot::channel();
+    let first = async move {
+        stopped.await;
+        let went = match taken_back(&carried, leaving, always).await {
+            Ok(chat) => WentBack {
+                chat,
+                why_not: None,
+            },
+            Err(why) => {
+                tracing::warn!(%why, "a chat did not go back");
+                WentBack {
+                    chat: carried,
+                    why_not: Some(Arc::from(why)),
+                }
+            }
+        };
+        let chat = went.chat.clone();
+        // A front end that is gone has no use for it.
+        drop(says.send(went));
+        Some(chat)
+    };
+    (start(source, folder, &workers, first, spent), said)
+}
+
+/// The chat as it goes on from before a message. What the person sent that
+/// still waits goes along, and goes when they say so: it was written for
+/// the chat as it was.
+async fn taken_back(
+    chat: &Carried,
+    leaving: Leaving,
+    always: Arc<BTreeSet<Arc<str>>>,
+) -> Result<Carried, String> {
+    let saved = chat
+        .saved
+        .as_ref()
+        .ok_or_else(|| "this chat is not saved".to_owned())?;
+    let from = saved.conversation().clone();
+    let message = Arc::clone(&leaving.message);
+    let shorter = saved
+        .go_back(message, |said, notes| {
+            leaving.place(&noted::places(said, notes))
+        })
+        .await?;
+    let earlier = Earlier {
+        from,
+        turns: shorter
+            .notes
+            .iter()
+            .map(|kept| kept.turn_id.clone())
+            .collect(),
+        note: leaving.note.clone(),
+        always,
+    };
+    Ok(Carried {
+        queue: chat.queue.clone().held(),
+        earlier: Some(earlier),
+        ..Carried::from(shorter)
+    })
 }
 
 /// Starts the engine on the workers once `first` has ended, with the chat

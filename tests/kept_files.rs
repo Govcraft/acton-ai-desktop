@@ -414,7 +414,10 @@ async fn files_go_back_and_forth_and_the_model_is_told() -> Outcome {
     assert_eq!(std::fs::read_to_string(&notes)?, AFTER);
     assert!(new.exists());
 
-    let back = Intent::PutBack { also: Vec::new() };
+    let back = Intent::PutBack {
+        also: Vec::new(),
+        and_the_chat: false,
+    };
     let mut gone = put(&went(&mut bridge, back, Did::PutBack).await?);
     gone.sort();
     assert_eq!(
@@ -501,7 +504,10 @@ async fn a_file_somebody_else_changed_stays_unless_it_is_named() -> Outcome {
     assert_eq!(named.len(), 1);
 
     // Without its name nothing happens, and the card still asks.
-    bridge.intents.send(Intent::PutBack { also: Vec::new() });
+    bridge.intents.send(Intent::PutBack {
+        also: Vec::new(),
+        and_the_chat: false,
+    });
     offered(&mut bridge, 0).await?;
     assert_eq!(std::fs::read_to_string(&notes)?, OWN);
 
@@ -509,6 +515,7 @@ async fn a_file_somebody_else_changed_stays_unless_it_is_named() -> Outcome {
     std::fs::write(&notes, "and once more\n")?;
     let back = Intent::PutBack {
         also: named.clone(),
+        and_the_chat: false,
     };
     let done = went(&mut bridge, back, Did::PutBack).await?;
     assert!(done.files.is_empty());
@@ -519,7 +526,15 @@ async fn a_file_somebody_else_changed_stays_unless_it_is_named() -> Outcome {
     // Named as it is, it goes back, and what the person wrote can be had
     // again.
     offered(&mut bridge, 0).await?;
-    went(&mut bridge, Intent::PutBack { also: named }, Did::PutBack).await?;
+    went(
+        &mut bridge,
+        Intent::PutBack {
+            also: named,
+            and_the_chat: false,
+        },
+        Did::PutBack,
+    )
+    .await?;
     assert_eq!(std::fs::read_to_string(&notes)?, BEFORE);
     went(&mut bridge, Intent::Undo, Did::Undid).await?;
     assert_eq!(std::fs::read_to_string(&notes)?, "and once more\n");
@@ -550,10 +565,10 @@ async fn a_reopened_chat_goes_back_too_and_says_what_it_does_not_know() -> Outco
         started(&model, home.path(), folder.path(), Some(&chat), about).await?;
     let view = changed(&mut bridge).await?;
     assert!(!view.goes_back);
-    let at = view.settled[0].id.clone();
-    bridge.intents.send(Intent::GoBack { at });
+    // The chat can go back without them. What it did to files is not known.
+    let offer = offered(&mut bridge, 0).await?;
+    assert_eq!((offer.goes_back().count(), offer.work.unknown), (0, 1));
     engine.shutdown().await?;
-    assert_eq!(bridge.feed.latest().back, None);
     drop(chat);
 
     // The next one with them, in the chat as it was saved.
@@ -588,7 +603,10 @@ async fn a_reopened_chat_goes_back_too_and_says_what_it_does_not_know() -> Outco
         }
         went(
             &mut bridge,
-            Intent::PutBack { also: Vec::new() },
+            Intent::PutBack {
+                also: Vec::new(),
+                and_the_chat: false,
+            },
             Did::PutBack,
         )
         .await?;
