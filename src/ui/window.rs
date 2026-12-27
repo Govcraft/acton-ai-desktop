@@ -24,7 +24,8 @@ use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
-    PathPromptOptions, SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
+    PathPromptOptions, Pixels, SharedString, StyleRefinement, Subscription, Task, Window, actions,
+    div, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -42,7 +43,8 @@ use super::reveal::Reveal;
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{
-    chrome, format, guidance, help, mentions, own_command, sent, settings, sidebar, transcript,
+    alone, chrome, format, guidance, help, mentions, own_command, sent, settings, sidebar,
+    transcript,
 };
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::bridge::{Bridge, Intents};
@@ -52,7 +54,7 @@ use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
     Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, NotTaken, Queue, Returned, Stands,
-    Verdict, WasSent, Went,
+    Step, ToolCall, Verdict, WasSent, Went,
 };
 use crate::engine::Shutdown;
 use crate::instructions::{
@@ -444,6 +446,8 @@ pub struct ChatWindow {
     /// that it answers. Either may get the next message until then.
     handed: Option<Offer>,
     turns: Rc<[Turn]>,
+    /// The questions that belong to none of them.
+    alone: Arc<[ToolCall]>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     _feed: Task<()>,
@@ -803,6 +807,7 @@ impl ChatWindow {
             fetching: false,
             handed: None,
             turns: first,
+            alone: Arc::clone(&view.alone),
             scroller,
             composer,
             _feed: feed,
@@ -2228,6 +2233,7 @@ impl ChatWindow {
             turns::Change::Replaced { count: turns.len() }
         };
         self.turns = turns;
+        self.alone = Arc::clone(&view.alone);
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
@@ -2630,7 +2636,7 @@ impl ChatWindow {
         if self.marked.len() == before {
             self.marked.push(path.to_owned());
         }
-        self.resized(turn, cx);
+        self.resized(Some(turn), cx);
     }
 
     /// Has the chat go on from before the message, and leaves the files.
@@ -2681,7 +2687,7 @@ impl ChatWindow {
     }
 
     /// Opens a tool call, or closes it again.
-    pub(super) fn toggle(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle(&mut self, call: CallKey, turn: Option<usize>, cx: &mut Context<Self>) {
         if !self.opened.remove(&call) {
             self.opened.insert(call);
         }
@@ -2689,19 +2695,21 @@ impl ChatWindow {
     }
 
     /// Shows all of a tool call's long parts, or shortens them again.
-    pub(super) fn unfold(&mut self, call: CallKey, turn: usize, cx: &mut Context<Self>) {
+    pub(super) fn unfold(&mut self, call: CallKey, turn: Option<usize>, cx: &mut Context<Self>) {
         if !self.whole.remove(&call) {
             self.whole.insert(call);
         }
         self.resized(turn, cx);
     }
 
-    /// A turn is drawn taller or shorter than it was.
-    fn resized(&mut self, turn: usize, cx: &mut Context<Self>) {
-        let index = turn.saturating_sub(1);
-        self.scroller.update(cx, |scroller, cx| {
-            let _ = scroller.remeasure_items(index..index + 1, cx);
-        });
+    /// A turn is drawn taller or shorter than it was. `None` is for what
+    /// stands outside the transcript, which nobody has to measure.
+    fn resized(&mut self, turn: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(index) = turn.and_then(|turn| turn.checked_sub(1)) {
+            self.scroller.update(cx, |scroller, cx| {
+                let _ = scroller.remeasure_items(index..index + 1, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -2728,7 +2736,7 @@ impl ChatWindow {
     pub(super) fn write_no(
         &mut self,
         approval: ApprovalId,
-        turn: usize,
+        turn: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2806,7 +2814,11 @@ impl ChatWindow {
     /// nobody waits for go to the message box, if nothing is in it.
     fn drop_reasons(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let turns = Rc::clone(&self.turns);
-        let up = |approval: &ApprovalId| turns.last().is_some_and(|turn| turn.puts(approval));
+        let alone = Arc::clone(&self.alone);
+        let up = |approval: &ApprovalId| {
+            turns.last().is_some_and(|turn| turn.puts(approval))
+                || alone.iter().any(|call| call.asking() == Some(approval))
+        };
         let gone: Vec<Reason> = self
             .reasons
             .extract_if(|approval, _| !up(approval))
@@ -3022,13 +3034,16 @@ impl ChatWindow {
             )
     }
 
-    /// The chat behind a page, while a turn is in flight.
+    /// The chat behind a page, while a turn is in flight or a question
+    /// waits that belongs to none.
     fn behind(&self) -> Option<settings::Behind> {
-        self.turns.last().and_then(|turn| {
-            Some(settings::Behind {
-                doing: turn.progress()?,
-                asks: turn.asks(),
-            })
+        let last = self.turns.last();
+        let doing = last.and_then(Turn::progress);
+        let asks = !self.alone.is_empty();
+        let doing = doing.or_else(|| asks.then(|| Step::Asking.label().to_owned()))?;
+        Some(settings::Behind {
+            doing,
+            asks: asks || last.is_some_and(Turn::asks),
         })
     }
 
@@ -3216,13 +3231,9 @@ impl ChatWindow {
             )
     }
 
-    fn transcript(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        let body = div().flex_1().min_h_0();
-        if self.turns.is_empty() {
-            return body.child(self.start(palette));
-        }
-        let turns = Rc::clone(&self.turns);
-        let tooling = Tooling {
+    /// What the calls in the chat need from the window to be drawn.
+    fn tooling(&self, cx: &Context<Self>) -> Tooling {
+        Tooling {
             opened: Rc::new(self.opened.clone()),
             whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
@@ -3246,7 +3257,23 @@ impl ChatWindow {
                 busy: self.is_working() || self.leaving.is_some(),
             }),
             window: cx.weak_entity(),
-        };
+        }
+    }
+
+    /// The questions that belong to no turn, while there are any.
+    fn questions_alone(&self, window: Pixels, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        (!self.alone.is_empty())
+            .then(|| alone::card(&self.alone, window, &self.tooling(cx), palette))
+            .flatten()
+    }
+
+    fn transcript(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let body = div().flex_1().min_h_0();
+        if self.turns.is_empty() {
+            return body.child(self.start(palette));
+        }
+        let turns = Rc::clone(&self.turns);
+        let tooling = self.tooling(cx);
         body.child(
             MessageScroller::new(
                 "transcript",
@@ -3528,8 +3555,9 @@ fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item 
 }
 
 impl Render for ChatWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
+        let height = window.viewport_size().height;
         v_flex()
             .size_full()
             .key_context(KEY_CONTEXT)
@@ -3569,6 +3597,7 @@ impl Render for ChatWindow {
                             .children(self.chat_notes(palette))
                             .child(self.transcript(palette, cx))
                             .children(self.models(palette, cx))
+                            .children(self.questions_alone(height, palette, cx))
                             .children(self.file_question(palette, cx))
                             .children(guidance::news(
                                 &self.files,

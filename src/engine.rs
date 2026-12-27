@@ -1134,6 +1134,7 @@ impl Engine {
             settled: rows,
             live: None,
             running: None,
+            alone: Arc::default(),
             queue,
             choosing: false,
             not_made: None,
@@ -1442,6 +1443,9 @@ impl Engine {
     ///
     /// Taken between turns. A turn in flight would be cut off by the stop
     /// that follows, and what it had written so far is not in the history.
+    /// Never while the chat goes back to an earlier message either: these
+    /// would be its rows from before. The front hands the chat over only once
+    /// it is open again, and the window asks for another engine only then.
     #[must_use]
     pub fn carried(&self) -> Carried {
         let (rows, queue, context) = {

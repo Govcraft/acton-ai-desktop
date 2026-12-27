@@ -276,6 +276,13 @@ The desk is the engine's actor, and the engine's session stands at it for the ch
 
 The desk also announces how it settled each call, as `CallAnswered` on the broker. The front reads from it which tools the person said "always" to.
 
+**A question of an agent's.** A model can hand work to an agent, and the agent's own calls are asked about too. The session says for each which turn began the work (`AskedCall::begun_by`), and `Drawing` gives it one of two places:
+
+- *In the answer it works for*, while that answer is on its way (`LiveView::for_agents`). It comes after what stood there when it was asked, and carries the agent's name on its line and in the question. The engine notes only what the person answered, not how the call went, so the line claims no more than that. The note is kept with the answer.
+- *On its own* (`ChatView::alone`), when the turn that began it is over or nobody knows it. No answer waits for such a question, so `ui::alone` shows it between the transcript and the message box, wherever the transcript is scrolled to. It is announced like any other, and Settings and the other pages say that the chat waits.
+
+Every open question of the session has one of these places, so none can wait unseen. `tests/drawn_from_session.rs` has a real agent ask through a real session. The app itself starts no agents yet, so neither shows until it does.
+
 **No answer means no.** Each of these refuses the call, and `tests/tool_approval.rs` checks them against the real engine:
 
 - `Esc` or Stop while a question waits. The engine gives the call up with its turn, and the window shows it as not answered. Nothing is said to the desk in the person's name.
@@ -291,6 +298,10 @@ A front that is started again changes none of this. The question stays with the 
 **A person's no** is a decision of its own, `ApprovalDecision::Declined`, with their words or without. The engine words what the model reads (`acton_ai::approval::refusal`) and keeps the memory of it. After a plain no its turn refuses the very same call again without the hook being called, so the person is not asked twice. After a no with words the same call may come up again, because the model may have done as it was told. The memory ends with the person's next message. A finished call says why it was refused as data (`acton_ai::policy::Refused`), and what is drawn goes by that: `Consent::Declined` with the words, or `Consent::DeclinedAlready` for a call the engine refused unasked. It infers nothing from the text the model was given. The note keeps the reason with the call, so a chat that is opened again says it in the same words. `tests/declined_again.rs` checks both through the real engine.
 
 The words are typed in a field on the question's own card (`ui::reason`), one field per approval id, which the window owns. A field whose question goes away is put away with it, and its words go to the message box if that is empty. The window never shortens the words: over the engine's limit the button is off and the card says by how much.
+
+**What a question went without.** The session says when a message reached the model without something it should have had (`View::went_without`). The turn says it, over its calls: that the project's rules could not be read, or that no copies are kept of the files it changes. A record that was not kept and news of the memory have lines of their own. This is about the running app, so a reopened chat does not say it again.
+
+**What a stopped turn waits for.** After a stop the engine gives a tool some seconds to end, and the next message waits for it. The turn then names the tool.
 
 **The refusals nobody gave** are worded by the engine (`acton_ai::approval::refusal`): the tool did not run, and why. They never claim the person said something they did not.
 
@@ -729,7 +740,9 @@ The scripted model (`--scripted`) goes through the same engine with a provider c
 ## What this slice leaves out
 
 - The app's own files are the ChatGPT sign-in, which the engine writes, the choice of model, and the chats with their records and kept files. The model's tools write only what the person allowed, in the folder shown.
-- The built-in tools, those of MCP servers and the two for skills only. Sub-agents are not offered to the model yet. A server's prompts, resources and events have no place in the window.
+- The built-in tools, those of MCP servers and the two for skills only. Sub-agents are not offered to the model yet, though the window can show what one asks.
+- A stop clears every question that is open, also one of an agent whose turn was over before.
+- A server's prompts, resources and events have no place in the window.
 - A session that is started again after a failure shows its text but not its tool calls or receipts: it rebuilds from the engine's history and draws only what was said. A saved chat that is opened again shows them, from its notes.
 - A reopened chat is asked about by where its latest question was answered. There is no list yet of every place a chat has been sent.
 - When a turn that was stopped or failed had taken in messages and its chat is then opened again, **Try again** asks the question as a new one: the engine's history does not say which messages went into the turn.

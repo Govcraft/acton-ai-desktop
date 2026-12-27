@@ -185,6 +185,10 @@ pub struct ToolCall {
     /// The remembered fact it corrects or forgets, for a call the person
     /// was asked about while the chat was open.
     pub fact: Option<Arc<InQuestion>>,
+    /// The agent that made it, for a call that is not the chat's own
+    /// model's. What it returned went to the agent, so nothing here says
+    /// what came of it.
+    pub agent: Option<Arc<str>>,
 }
 
 impl ToolCall {

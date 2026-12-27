@@ -10,8 +10,8 @@ use acton_ai::shell::MARK;
 use acton_ai::types::ProposalId;
 
 use crate::chat::{
-    ApprovalId, ChatView, Consent, Ending, LiveView, Retry, Role, Row, RunningView, Said, Step,
-    ToolCall,
+    ApprovalId, ChatView, Ending, LiveView, Retry, Role, Row, RunningView, Said, Step, ToolCall,
+    WentWithout,
 };
 use crate::memory::Checked;
 
@@ -95,6 +95,16 @@ impl Turn {
         }
     }
 
+    /// What else this turn's question went to the model without.
+    #[must_use]
+    pub fn without(&self) -> &[WentWithout] {
+        match &self.answer {
+            Answer::Live(live) => &live.without,
+            Answer::Settled(row) => &row.without,
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => &[],
+        }
+    }
+
     /// What the person said while the model worked on the question, over
     /// all the tries at it, in the order it went in.
     pub fn meanwhile(&self) -> impl Iterator<Item = &Said> {
@@ -139,8 +149,17 @@ impl Turn {
     /// that is over.
     #[must_use]
     pub fn status(&self) -> Option<String> {
-        self.progress()
-            .map(|progress| format!("{progress} · Esc stops"))
+        let progress = self.progress()?;
+        Some(match &self.answer {
+            // A narrow window has no margin that says what it waits for.
+            Answer::Live(live) if live.step == Step::Stopping => {
+                match super::format::still_running(live) {
+                    Some(tool) => format!("{progress} · waiting for {tool}"),
+                    None => progress,
+                }
+            }
+            _ => format!("{progress} · Esc stops"),
+        })
     }
 
     /// Whether this turn waits for the person's yes or no, to a call or to
@@ -156,9 +175,8 @@ impl Turn {
         let Answer::Live(live) = &self.answer else {
             return false;
         };
-        live.tools.iter().any(|tool| {
-            matches!(&tool.consent, Consent::Asking { approval: asked, .. } if asked == approval)
-        })
+        let mut calls = live.tools.iter().chain(&*live.for_agents);
+        calls.any(|tool| tool.asking() == Some(approval))
     }
 
     /// What this turn is doing and for how long, while its answer is
@@ -183,19 +201,26 @@ impl Turn {
     /// What decides how tall the turn is drawn: how its answer stands, how
     /// much text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
-    /// it offers another or speaks of the project's memory or of pictures.
+    /// it offers another or speaks of the project's memory, of pictures or
+    /// of what the question went without.
     /// Of a command, how much it printed.
     fn shape(&self) -> Shape<'_> {
-        let calls = |tools: &[ToolCall]| tools.iter().map(super::calls::shape).collect();
+        let calls = |tools: &[ToolCall], agents: &[ToolCall]| {
+            let calls = tools.iter().chain(agents);
+            calls.map(super::calls::shape).collect()
+        };
         let (stands, text, calls, proposal) = match &self.answer {
             Answer::Missing => (0, 0, Vec::new(), None),
             Answer::Live(live) => (
                 1,
                 live.text.len(),
-                calls(&live.tools),
+                calls(&live.tools, &live.for_agents),
                 live.proposal.as_ref().map(|proposal| &proposal.id),
             ),
-            Answer::Settled(row) => (2, row.text.len(), calls(&row.tools), None),
+            Answer::Settled(row) => {
+                let calls = calls(&row.tools, &row.for_agents);
+                (2, row.text.len(), calls, None)
+            }
             Answer::Running(running) => {
                 let printed = running.output.dropped + running.output.lines.len();
                 (3, printed, Vec::new(), None)
@@ -215,6 +240,7 @@ impl Turn {
             earlier: self.earlier.len(),
             offers: self.retry.is_some(),
             checked: self.checked().is_some(),
+            without: self.without().len(),
             attached: self
                 .question
                 .as_ref()
@@ -238,6 +264,7 @@ struct Shape<'a> {
     earlier: usize,
     offers: bool,
     checked: bool,
+    without: usize,
     attached: usize,
     meanwhile: Vec<(usize, usize)>,
 }
@@ -421,13 +448,16 @@ mod tests {
                 id: EntryId::new(),
                 text: Arc::from(text),
                 tools: Arc::default(),
+                for_agents: Arc::default(),
                 said: Arc::default(),
                 checked: None,
+                without: Arc::default(),
                 proposal: None,
                 step: Step::Answering,
                 elapsed: Duration::from_secs(1),
             }),
             running: None,
+            alone: Arc::default(),
             queue: crate::chat::Queue::default(),
             returned: Arc::default(),
             answers: crate::chat::state::Answers::default(),
@@ -730,6 +760,18 @@ mod tests {
         assert_eq!(
             turns[0].status().as_deref(),
             Some("Writing the answer · 0:01 · Esc stops")
+        );
+    }
+
+    #[test]
+    fn the_status_row_of_a_stopped_turn_offers_no_second_stop() {
+        let mut stopping = view(&[(Role::User, "one")], Some(""));
+        if let Some(live) = stopping.live.as_mut() {
+            live.step = Step::Stopping;
+        }
+        assert_eq!(
+            turns(&stopping)[0].status().as_deref(),
+            Some("Stopping · 0:01")
         );
     }
 

@@ -1394,18 +1394,14 @@ fn publish(actor: &mut Running) {
             partial: printing.partial.clone(),
         })
     });
-    let mut drawn = if model.settled.is_empty() {
-        model
-            .drawing
-            .draw(&model.view, &model.known, start.ai.now())
-    } else {
-        // Nobody is asked what they have answered already.
-        let mut view = model.view.clone();
-        let open = view.asked_calls.iter();
-        let open = open.filter(|asked| !model.settled.contains(&asked.ticket));
-        view.asked_calls = open.cloned().collect();
-        model.drawing.draw(&view, &model.known, start.ai.now())
-    };
+    // Nobody is asked what they have answered already.
+    let asked = model.view.asked_calls.iter().cloned();
+    let (answered, open): (Vec<_>, Vec<_>) =
+        asked.partition(|asked| model.settled.contains(&asked.ticket));
+    let mut view = model.view.clone();
+    view.asked_calls = open.into();
+    model.known.answered = answered.into();
+    let mut drawn = model.drawing.draw(&view, &model.known, start.ai.now());
     // Everything the person sent before they left is in the queue now.
     let all_there = model.outbox.is_empty() && model.unanswered.is_empty();
     if model.leaving && all_there && (drawn.queue.is_paused() || model.closed) {

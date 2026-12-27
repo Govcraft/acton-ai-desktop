@@ -25,7 +25,7 @@ use acton_ai::config::tool::ProposeSetting;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::AskedCall;
-use acton_ai::session::note::{self, Cost, Dollars, Tool};
+use acton_ai::session::note::{self, AgentCall, Cost, Dollars, Tool};
 use acton_ai::session::row::{self, Added, Answer, Question, What};
 use acton_ai::session::view::{self, RunningCommand, RunningTurn, View, Without};
 use acton_ai::types::ProposalId;
@@ -33,11 +33,11 @@ use serde_json::Value;
 
 use super::back::{Back, Came};
 use super::look::WasSent;
-use super::noted::{CUT_SHORT, receipt, restored_call, within};
+use super::noted::{CUT_SHORT, agents_call, receipt, restored_call, within};
 use super::proposal::Proposal;
 use super::state::{
     Answers, ChatView, Ending, EntryId, LiveView, NotTaken, OPENS_AFTER, Returned, Role, Row,
-    RunningView, Said, Step,
+    RunningView, Said, Step, WentWithout,
 };
 use super::tools::{ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::caps::Caps;
@@ -95,6 +95,9 @@ pub struct Known {
     pub again: Again,
     /// See [`ChatView::always`].
     pub always: Arc<BTreeSet<Arc<str>>>,
+    /// The questions that were answered for the person, by an "always" they
+    /// gave before, and that the engine still has as open.
+    pub answered: Arc<[AskedCall]>,
 }
 
 /// What there is to say of one row that the engine's row does not hold.
@@ -160,12 +163,14 @@ struct Open {
 }
 
 /// What was seen of a turn while it ran, for the answer it leaves.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Noticed {
     /// The facts its calls were about, by the call's place among them.
     facts: BTreeMap<usize, Arc<InQuestion>>,
     /// What was found of the project's memory before the question.
     checked: Option<Checked>,
+    /// What else the question went without.
+    without: Arc<[WentWithout]>,
 }
 
 /// The finished rows, and what they were made from.
@@ -218,9 +223,12 @@ impl Drawing {
                 let facts: BTreeMap<_, _> = calls
                     .filter_map(|(place, call)| Some((place, call.fact.clone()?)))
                     .collect();
-                let checked = row.memory.checked.clone();
-                (checked.is_some() || !facts.is_empty())
-                    .then(|| (row.id.clone(), Noticed { facts, checked }))
+                let noticed = Noticed {
+                    facts,
+                    checked: row.memory.checked.clone(),
+                    without: Arc::clone(&row.without),
+                };
+                (noticed != Noticed::default()).then(|| (row.id.clone(), noticed))
             })
             .collect();
         Self {
@@ -245,6 +253,7 @@ impl Drawing {
                 .command
                 .as_ref()
                 .map(|command| running(command, known.printed.as_ref(), now)),
+            alone: self.alone(view, &known.each_time, now),
             queue: view.queue.clone(),
             choosing: view.settings.choosing,
             not_made: view.settings.not_made.clone(),
@@ -322,8 +331,9 @@ impl Drawing {
         self.proposed = up.map(|id| (id, since));
     }
 
-    /// Takes in what was found of the project's memory before a question:
-    /// each piece of news once, for the answer that was given after it.
+    /// Takes in what was found of the project's memory before a question,
+    /// each piece of news once, for the answer that was given after it, and
+    /// what the question went without.
     fn notice_memory(&mut self, view: &View) {
         let turn = view.turn.as_ref().map(|turn| &turn.row);
         for (at, row) in view.rows.iter().enumerate() {
@@ -357,17 +367,22 @@ impl Drawing {
             return;
         }
         self.without = Arc::clone(&view.went_without);
-        let why = self.without.iter().find_map(|without| match without {
-            Without::MemoryNews(why) => Some(Arc::clone(why)),
-            _ => None,
-        });
+        if self.without.is_empty() {
+            return;
+        }
         // The turn can be over before the first view of it is drawn.
         let last = view.rows.iter().rfind(|row| is_answer(row));
-        if let (Some(why), Some(answer)) = (why, turn.or(last.map(|row| &row.id))) {
-            let noticed = self.noticed.entry(answer.clone()).or_default();
-            noticed.checked = Some(Checked::Failed(why));
-            self.settled = None;
+        let Some(answer) = turn.or(last.map(|row| &row.id)) else {
+            return;
+        };
+        let noticed = self.noticed.entry(answer.clone()).or_default();
+        noticed.without = self.without.iter().filter_map(WentWithout::of).collect();
+        for without in &*self.without {
+            if let Without::MemoryNews(why) = without {
+                noticed.checked = Some(Checked::Failed(Arc::clone(why)));
+            }
         }
+        self.settled = None;
     }
 
     /// Remembers the fact the call is about, for when nobody is asked about
@@ -425,20 +440,35 @@ impl Drawing {
             })
             .collect();
         let mut tools: Vec<ToolCall> = self.calls.iter().map(|(_, call)| call.clone()).collect();
-        for (asked, open) in view
-            .asked_calls
-            .iter()
-            .filter_map(|asked| Some((asked, self.open_as(asked.ticket)?)))
-        {
-            let question = in_question(asked, open, &known.each_time, now);
-            match place_of(asked, turn).and_then(|place| tools.get_mut(place)) {
+        let mut for_agents = of_agents(&turn.for_agents, &turn.text);
+        for asked in &*known.answered {
+            let call = match belongs(asked, Some(turn)) {
+                Belongs::ToTheTurn => place_of(asked, turn).and_then(|at| tools.get_mut(at)),
+                Belongs::ToItsAgent => {
+                    place_at_agents(asked, turn).and_then(|at| for_agents.get_mut(at))
+                }
+                Belongs::Nowhere => None,
+            };
+            // Until the engine has the answer, it says that nobody gave one.
+            if let Some(call) = call {
+                call.consent = Consent::NotAsked;
+                call.progress = Progress::Running;
+            }
+        }
+        for (asked, question) in self.questions(view, &known.each_time, now) {
+            let (calls, place) = match belongs(asked, Some(turn)) {
+                Belongs::ToTheTurn => (&mut tools, place_of(asked, turn)),
+                Belongs::ToItsAgent => (&mut for_agents, place_at_agents(asked, turn)),
+                Belongs::Nowhere => continue,
+            };
+            match place.and_then(|place| calls.get_mut(place)) {
                 Some(call) => {
                     let at = call.at;
                     *call = ToolCall { at, ..question };
                 }
-                // An agent's, which is no call of this turn's own. It stands
-                // where the answer has come to.
-                None => tools.push(ToolCall {
+                // The turn has not told of it yet. It stands where the
+                // answer has come to.
+                None => calls.push(ToolCall {
                     at: turn.text.len(),
                     ..question
                 }),
@@ -448,17 +478,47 @@ impl Drawing {
             open: self.takes(&proposal.id, now),
             ..proposal
         });
-        let asks = proposal.is_some() || tools.iter().any(ToolCall::is_asking);
+        let asks = proposal.is_some()
+            || !view.asked_files.is_empty()
+            || tools.iter().any(ToolCall::is_asking)
+            || for_agents.iter().any(ToolCall::is_asking);
         LiveView {
             id: turn.row.clone(),
             text: Arc::clone(&turn.text),
             said: added(&turn.added, &turn.text),
             tools: tools.into(),
+            for_agents: for_agents.into(),
             proposal,
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
+            without: noticed
+                .map(|noticed| Arc::clone(&noticed.without))
+                .unwrap_or_default(),
             step: step(turn.step, asks),
             elapsed: elapsed(turn.since, now),
         }
+    }
+
+    /// The questions about calls that are open, each as it is drawn at
+    /// `now`.
+    fn questions<'a>(
+        &'a self,
+        view: &'a View,
+        each_time: &'a [Arc<str>],
+        now: EventTime,
+    ) -> impl Iterator<Item = (&'a AskedCall, ToolCall)> {
+        view.asked_calls.iter().filter_map(move |asked| {
+            let open = self.open_as(asked.ticket)?;
+            Some((asked, in_question(asked, open, each_time, now)))
+        })
+    }
+
+    /// The questions that fit nothing the chat shows.
+    fn alone(&self, view: &View, each_time: &[Arc<str>], now: EventTime) -> Arc<[ToolCall]> {
+        let turn = view.turn.as_ref();
+        self.questions(view, each_time, now)
+            .filter(|(asked, _)| belongs(asked, turn) == Belongs::Nowhere)
+            .map(|(_, question)| question)
+            .collect()
     }
 
     fn open_as(&self, ticket: u64) -> Option<&Open> {
@@ -498,6 +558,41 @@ fn proposal_of(asked: &[ProposeSetting]) -> Option<Proposal> {
     asked.iter().find_map(Proposal::of)
 }
 
+/// Where a question about a call is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Belongs {
+    /// Among the calls of the turn that runs, which made it.
+    ToTheTurn,
+    /// Among the calls of the agents that work for the turn that runs.
+    ToItsAgent,
+    /// In a place of its own. The turn it was begun for is over, or is none
+    /// of this chat's.
+    Nowhere,
+}
+
+/// Where the question `asked` belongs while `turn` runs, or nothing does.
+fn belongs(asked: &AskedCall, turn: Option<&RunningTurn>) -> Belongs {
+    match turn {
+        Some(turn) if asked.turn == turn.turn => Belongs::ToTheTurn,
+        Some(turn) if asked.begun_by.as_ref() == Some(&turn.turn) => Belongs::ToItsAgent,
+        _ => Belongs::Nowhere,
+    }
+}
+
+/// The place, among the calls the agents of `turn` made, of the one the
+/// question is about. `None` for one the turn has not told of yet.
+fn place_at_agents(asked: &AskedCall, turn: &RunningTurn) -> Option<usize> {
+    let unanswered = |call: &AgentCall| call.tool.consent == note::Consent::Unanswered;
+    turn.for_agents.iter().rposition(|call| {
+        call.turn == asked.turn && call.tool.call == asked.call && unanswered(call)
+    })
+}
+
+/// The calls agents made for a turn that has written `text`.
+fn of_agents(calls: &[AgentCall], text: &str) -> Vec<ToolCall> {
+    calls.iter().map(|call| agents_call(call, text)).collect()
+}
+
 /// The place, among the calls of `turn`, of the one the question is about.
 /// `None` for a call of an agent's, and for one the turn has not told of
 /// yet.
@@ -529,6 +624,7 @@ fn in_question(asked: &AskedCall, open: &Open, each_time: &[Arc<str>], now: Even
         progress: Progress::Running,
         shortened: Shortened::default(),
         fact: open.fact.clone(),
+        agent: asked.agent.as_deref().map(Arc::from),
     }
 }
 
@@ -701,6 +797,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         text,
         said: added(&answer.added, &answer.text),
         tools: tools.into(),
+        for_agents: of_agents(&answer.for_agents, &answer.text).into(),
         sources: Arc::clone(&answer.sources),
         ending: match answer.ending {
             note::Ending::Complete => Ending::Complete,
@@ -717,6 +814,9 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
             unchanged: of.unchanged,
         },
+        without: noticed
+            .map(|noticed| Arc::clone(&noticed.without))
+            .unwrap_or_default(),
         attached: Attached::default(),
         unseen: of.unseen.clone(),
         made_with: of.made_with.clone(),
@@ -726,12 +826,14 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::approval::desk;
     use acton_ai::input::Goes;
     use acton_ai::memory::MemoryChanges;
+    use acton_ai::policy::ToolInvocation;
     use acton_ai::session::note::{AnsweredBy, Receipt, Returned, Sent};
     use acton_ai::session::rules::{Effect, Event, Outcome, Rules};
     use acton_ai::shell;
-    use acton_ai::types::TurnId;
+    use acton_ai::types::{CorrelationId, TurnId};
     use serde_json::json;
 
     use super::*;
@@ -1111,5 +1213,143 @@ mod tests {
         let drawn = added(&said, text);
         assert_eq!((drawn[0].at, drawn[0].after), (0, 1));
         assert_eq!((drawn[1].at, drawn[1].after), (1, 2));
+    }
+
+    /// A call the agent named scout wants to make, for the turn `begun_by`.
+    fn an_agent_asks(rules: &mut Rules, ticket: u64, begun_by: Option<&TurnId>) -> AskedCall {
+        let its_own = TurnId::new();
+        let arguments = json!({ "command": "ls" });
+        let call = format!("agents_call_{ticket}");
+        let call = ToolInvocation::new("bash", arguments, call, CorrelationId::new(), its_own);
+        let mut asked = AskedCall::new(ticket, call);
+        asked.agent = Some("scout".into());
+        asked.begun_by = begun_by.cloned();
+        rules.apply(Event::CallAsked(asked.clone()));
+        asked
+    }
+
+    fn answers(rules: &mut Rules, ticket: u64, answer: desk::Answer) {
+        rules.apply(Event::CallAnswered {
+            ticket,
+            answer,
+            words: None,
+        });
+    }
+
+    #[test]
+    fn an_agents_question_stands_in_the_answer_it_works_for() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "look around", 0).expect("it goes");
+        wrote(&mut rules, &turn, "I sent a scout.");
+        an_agent_asks(&mut rules, 7, Some(&turn));
+
+        let view = draw(&mut drawing, &rules, 10);
+        let shown = live(&view);
+        assert!(shown.tools.is_empty() && view.alone.is_empty());
+        assert_eq!(shown.for_agents.len(), 1);
+        let call = &shown.for_agents[0];
+        assert_eq!(call.agent.as_deref(), Some("scout"));
+        assert_eq!(call.at, "I sent a scout.".len());
+        assert_eq!(shown.step, Step::Asking);
+        // It takes an answer like any other question.
+        let approval = call.asking().expect("it asks").clone();
+        assert_eq!(drawing.ticket(&approval, at(20)), None);
+        draw(&mut drawing, &rules, 600);
+        assert_eq!(drawing.ticket(&approval, at(600)), Some(7));
+
+        answers(&mut rules, 7, desk::Answer::Yes);
+        wrote(&mut rules, &turn, " It is back.");
+        let view = draw(&mut drawing, &rules, 700);
+        assert_eq!(live(&view).for_agents[0].consent, Consent::Allowed);
+        assert_ne!(live(&view).step, Step::Asking);
+
+        // The finished answer keeps it, at its place.
+        ends(
+            &mut rules,
+            &turn,
+            Outcome::answered("I sent a scout. It is back."),
+            800,
+        );
+        let view = draw(&mut drawing, &rules, 900);
+        let kept = &view.settled[1].for_agents[0];
+        assert_eq!(kept.agent.as_deref(), Some("scout"));
+        assert_eq!((kept.at, &kept.consent), (15, &Consent::Allowed));
+        assert_eq!(kept.progress, Progress::Unfinished);
+    }
+
+    #[test]
+    fn a_question_that_fits_no_answer_stands_alone() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let over = send(&mut rules, "one", 0).expect("it goes");
+        ends(&mut rules, &over, Outcome::answered("Yes."), 10);
+        an_agent_asks(&mut rules, 1, Some(&over));
+        an_agent_asks(&mut rules, 2, None);
+
+        // Nothing runs, and both can be answered.
+        let view = draw(&mut drawing, &rules, 20);
+        assert_eq!((view.live.as_ref(), view.alone.len()), (None, 2));
+        assert!(view.settled[1].for_agents.is_empty());
+        let view = draw(&mut drawing, &rules, 600);
+        let approval = view.alone[0].asking().expect("it asks").clone();
+        assert_eq!(drawing.ticket(&approval, at(600)), Some(1));
+
+        // The next answer does not wait for them, and has none of them.
+        send(&mut rules, "two", 610).expect("it goes");
+        let view = draw(&mut drawing, &rules, 620);
+        assert_eq!(view.alone.len(), 2);
+        assert!(live(&view).for_agents.is_empty());
+        assert_ne!(live(&view).step, Step::Asking);
+
+        answers(&mut rules, 1, desk::Answer::No);
+        assert_eq!(draw(&mut drawing, &rules, 630).alone.len(), 1);
+    }
+
+    #[test]
+    fn a_question_answered_for_the_person_is_drawn_as_a_call_that_runs() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "look around", 0).expect("it goes");
+        let asked = an_agent_asks(&mut rules, 7, Some(&turn));
+        // The answer is on its way to the engine, which still asks.
+        let mut view = rules.view();
+        view.asked_calls = Arc::default();
+        let known = Known {
+            answered: Arc::from([asked]),
+            ..Known::default()
+        };
+        let drawn = drawing.draw(&view, &known, at(10));
+        let call = &live(&drawn).for_agents[0];
+        assert_eq!(call.consent, Consent::NotAsked);
+        assert_eq!(call.progress, Progress::Running);
+        assert_ne!(live(&drawn).step, Step::Asking);
+    }
+
+    #[test]
+    fn what_a_question_went_without_is_said_for_its_own_answer_alone() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        let missing = vec![
+            Without::Instructions("it is busy".into()),
+            Without::Record("said elsewhere".into()),
+            Without::KeptFiles("the disk is full".into()),
+        ];
+        prepared(&mut rules, &turn, None, missing);
+        let expected = [
+            WentWithout::Instructions("it is busy".into()),
+            WentWithout::KeptFiles("the disk is full".into()),
+        ];
+        assert_eq!(*live(&draw(&mut drawing, &rules, 5)).without, expected);
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 10);
+        let view = draw(&mut drawing, &rules, 20);
+        assert_eq!(*view.settled[1].without, expected);
+        // Whoever draws the chat next has it from the row.
+        let again = Drawing::after(&view.settled).draw(&rules.view(), &Known::default(), at(20));
+        assert_eq!(*again.settled[1].without, expected);
+
+        let turn = send(&mut rules, "two", 30).expect("it goes");
+        prepared(&mut rules, &turn, None, Vec::new());
+        ends(&mut rules, &turn, Outcome::answered("Yes."), 40);
+        let view = draw(&mut drawing, &rules, 50);
+        assert_eq!(*view.settled[1].without, expected);
+        assert!(view.settled[3].without.is_empty());
     }
 }

@@ -17,7 +17,7 @@ pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
 pub use state::{
     ChatView, Ending, EntryId, LiveView, NotSent, NotTaken, Receipt, Retry, Returned, Role, Row,
-    RunningView, Said, Step,
+    RunningView, Said, Step, WentWithout,
 };
 pub use tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 

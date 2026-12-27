@@ -92,6 +92,9 @@ fn summary(view: &ChatView) -> String {
             tools(&live.tools)
         ));
     }
+    if !view.alone.is_empty() {
+        lines.push(format!("alone [{}]", tools(&view.alone)));
+    }
     lines.join("\n")
 }
 
@@ -125,11 +128,14 @@ fn reply(bridge: &Bridge, approval: &ApprovalId, answer: Answer) {
     });
 }
 
-/// The questions that are up and take an answer, in the order asked.
+/// The questions that are up and take an answer: those of the answer that
+/// runs, of its agents, and of nothing the chat shows, each in the order
+/// asked.
 fn open_questions(view: &ChatView) -> Vec<(String, ApprovalId)> {
     view.live
         .iter()
-        .flat_map(|live| live.tools.iter())
+        .flat_map(|live| live.tools.iter().chain(&*live.for_agents))
+        .chain(&*view.alone)
         .filter_map(|tool| match &tool.consent {
             Consent::Asking {
                 approval,

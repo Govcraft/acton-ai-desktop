@@ -604,9 +604,10 @@ pub fn value_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
     }
 }
 
-/// What the pane says while the model waits for the person's yes or no.
+/// What the pane says while something in the chat waits for the person's
+/// yes or no.
 pub const WAITS: &str =
-    "The model asks you something in the chat. Nothing goes on until you answer.";
+    "There is a question for you in the chat. What it is about waits until you answer.";
 
 /// The chat's question, above the pane wherever the pane is scrolled to.
 /// All of it leads back to the chat, where the question is answered.

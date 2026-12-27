@@ -59,7 +59,8 @@ impl Scene {
         let live = chat.live.as_ref();
         let calls = live
             .into_iter()
-            .flat_map(|live| live.tools.iter())
+            .flat_map(|live| live.tools.iter().chain(&*live.for_agents))
+            .chain(&*chat.alone)
             .filter_map(|tool| tool.asking().cloned())
             .map(Question::Call);
         let proposal = live
@@ -470,6 +471,7 @@ mod tests {
             id: EntryId::new(),
             text: Arc::default(),
             tools: Arc::default(),
+            for_agents: Arc::default(),
             said: Arc::default(),
             proposal: Some(Proposal {
                 id: ProposalId::new(),
@@ -482,6 +484,7 @@ mod tests {
                 open: true,
             }),
             checked: None,
+            without: Arc::default(),
             step: Step::Asking,
             elapsed: Duration::ZERO,
         }
@@ -570,6 +573,42 @@ mod tests {
 
         // A row that is gone is one nobody can say more about.
         assert_eq!(how_it_ended(&[], &id), WorkEnd::Failed);
+    }
+
+    #[test]
+    fn whoever_asks_the_person_is_called_for() {
+        let call = |agent: Option<&str>| crate::chat::ToolCall {
+            call: "call".into(),
+            name: "bash".into(),
+            arguments: Arc::default(),
+            at: 0,
+            consent: crate::chat::Consent::Asking {
+                approval: crate::chat::ApprovalId::new(),
+                waited: Duration::ZERO,
+                open: true,
+                each_time: false,
+            },
+            progress: crate::chat::Progress::Running,
+            shortened: crate::chat::Shortened::default(),
+            fact: None,
+            agent: agent.map(Arc::from),
+        };
+        let mut live = asking();
+        live.proposal = None;
+        live.tools = Arc::from([call(None)]);
+        live.for_agents = Arc::from([call(Some("scout"))]);
+        let chat = ChatView {
+            live: Some(live),
+            alone: Arc::from([call(Some("late"))]),
+            ..ChatView::default()
+        };
+        let scene = Scene::of(Presence::Away, &chat, &InstructionsView::default());
+        assert_eq!(scene.open.len(), 3);
+
+        // With no answer on its way, the question still calls.
+        let chat = ChatView { live: None, ..chat };
+        let scene = Scene::of(Presence::Away, &chat, &InstructionsView::default());
+        assert_eq!((scene.work, scene.open.len()), (None, 1));
     }
 
     #[test]

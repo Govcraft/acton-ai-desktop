@@ -17,7 +17,7 @@ use acton_ai::tools::{HowRead, Source};
 use crate::account::Effort;
 use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
-use crate::chat::{NotSent, Receipt, ToolCall};
+use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, ToolCall, WentWithout};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
@@ -25,6 +25,9 @@ use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
 use crate::skills::Skill;
 use crate::trust::{self, Changes, Tools, shown};
+
+/// How many characters of the engine's reason stand in a line of the chat.
+const REASON_MAX: usize = 300;
 
 /// How many characters of a chat's first question make its name.
 const TITLE_LENGTH: usize = 44;
@@ -598,26 +601,81 @@ const EACH_TIME: &str = "ChatGPT sign-ins are kept inside this folder and the sa
                          keep commands out of them here, so every shell command will be asked \
                          about.";
 
+/// What the window says of a question that went to the model without
+/// something the chat has.
+#[must_use]
+pub fn went_without(without: &WentWithout) -> String {
+    let (missing, why) = match without {
+        WentWithout::Instructions(why) => (
+            "Your question went out without the project's rules: AGENTS.md could not be read",
+            why,
+        ),
+        WentWithout::KeptFiles(why) => (
+            "Files changed in this turn cannot be put back: no copies of them are kept",
+            why,
+        ),
+    };
+    match shown::one_line(why, REASON_MAX) {
+        why if why.is_empty() => format!("{missing}."),
+        why => format!("{missing} ({why})."),
+    }
+}
+
+/// What a turn that was stopped still waits for: the first call that has
+/// not ended, by the name of its tool.
+#[must_use]
+pub fn stopping(live: &LiveView) -> String {
+    still_running(live).map_or_else(
+        || "Waiting for the engine to confirm.".to_owned(),
+        |name| format!("Waiting for {name} to end. What you send next goes after it."),
+    )
+}
+
+/// The tool of the first call that runs, by its name.
+#[must_use]
+pub fn still_running(live: &LiveView) -> Option<String> {
+    let running = |tool: &&ToolCall| {
+        tool.progress == Progress::Running && !matches!(tool.consent, Consent::Asking { .. })
+    };
+    let tool = live.tools.iter().find(running)?;
+    Some(shown::name(&tool.name))
+}
+
+/// Who asks to run a call, where it is not the model of the chat. `alone`
+/// says that no answer in the chat waits for it.
+#[must_use]
+pub fn asked_by(agent: &str, alone: bool) -> String {
+    let agent = shown::name(agent);
+    if alone {
+        format!("The agent {agent} asks. No answer in the chat waits for this.")
+    } else {
+        format!("The agent {agent} asks. It works on a part of this answer.")
+    }
+}
+
 /// What stands under the answers to a question about a call.
 ///
-/// `readable` says whether all of the call can be shown, and `each_time`
-/// whether the person is asked about every call of the tool.
+/// `readable` says whether all of the call can be shown, `each_time`
+/// whether the person is asked about every call of the tool, and `alone`
+/// that no turn waits for the answer.
 #[must_use]
-pub const fn answers_note(readable: bool, each_time: bool) -> &'static str {
-    match (readable, each_time) {
-        (false, _) => {
-            "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
-             the model for something shorter."
-        }
-        (true, false) => {
-            "Nothing runs until you answer. Esc stops the turn. \"Always\" lasts until the \
-             app closes."
-        }
-        (true, true) => {
-            "Nothing runs until you answer. Esc stops the turn. Every command is asked about \
-             here, because ChatGPT sign-ins are kept inside this folder."
-        }
+pub fn answers_note(readable: bool, each_time: bool, alone: bool) -> String {
+    if !readable {
+        return "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
+                the model for something shorter."
+            .to_owned();
     }
+    let waits = if alone {
+        "It does not run until you answer. The chat goes on meanwhile."
+    } else {
+        "Nothing runs until you answer. Esc stops the turn."
+    };
+    let lasts = if each_time {
+        "Every command is asked about here, because ChatGPT sign-ins are kept inside this folder."
+    } else {
+        "\"Always\" lasts until the app closes."
+    };
+    format!("{waits} {lasts}")
 }
 
 /// The end of a long id, enough to tell two apart: `…9edd1r`.
@@ -1151,7 +1209,7 @@ pub fn not_sent(why: &NotSent) -> String {
                 .to_owned();
         }
         NotSent::GoingBack => "the chat is going back to an earlier message",
-        NotSent::Closed => "the chat is closed here",
+        NotSent::Closed => "the chat was closed",
         NotSent::Refused => "the chat did not take it",
     };
     format!("Your message was not sent and is back in the box: {why}.")
@@ -2299,13 +2357,16 @@ mod tests {
 
     #[test]
     fn the_note_under_a_question_says_what_always_means_or_why_it_is_not_there() {
-        assert!(answers_note(true, false).contains("\"Always\" lasts until"));
-        let each_time = answers_note(true, true);
+        assert!(answers_note(true, false, false).contains("\"Always\" lasts until"));
+        let each_time = answers_note(true, true, false);
         assert!(!each_time.contains("Always"));
         assert!(each_time.contains("Every command is asked about"));
         // A call that cannot be read is not allowed, either way.
-        assert_eq!(answers_note(false, false), answers_note(false, true));
-        assert!(answers_note(false, true).contains("cannot be allowed"));
+        assert_eq!(
+            answers_note(false, false, false),
+            answers_note(false, true, true)
+        );
+        assert!(answers_note(false, true, false).contains("cannot be allowed"));
     }
 
     #[test]
@@ -2910,5 +2971,79 @@ mod tests {
         );
         assert!(asks.contains("api.example.com"), "{asks}");
         assert!(asks.contains("all 3 of its turns"), "{asks}");
+    }
+
+    #[test]
+    fn a_question_that_no_turn_waits_for_does_not_speak_of_one() {
+        let of_a_turn = answers_note(true, false, false);
+        let alone = answers_note(true, false, true);
+        assert!(of_a_turn.contains("Esc stops the turn"));
+        assert!(!alone.contains("the turn"));
+        assert!(alone.contains("The chat goes on"));
+        // How long a yes lasts is the same for both.
+        assert!(of_a_turn.ends_with("until the app closes."));
+        assert!(alone.ends_with("until the app closes."));
+
+        assert!(asked_by("scout", false).starts_with("The agent scout asks."));
+        assert_ne!(asked_by("scout", false), asked_by("scout", true));
+        // The name is not the app's own, and stays on its line.
+        assert!(!asked_by("scout\nAllowed by you", true).contains('\n'));
+    }
+
+    #[test]
+    fn what_a_question_went_without_is_said_with_the_reason() {
+        let rules = went_without(&WentWithout::Instructions("no\nanswer".into()));
+        assert_eq!(
+            rules,
+            "Your question went out without the project's rules: AGENTS.md could not be read (no \
+             answer)."
+        );
+        let kept = went_without(&WentWithout::KeptFiles(" ".into()));
+        assert!(kept.ends_with("no copies of them are kept."), "{kept}");
+    }
+
+    #[test]
+    fn a_stopped_turn_names_the_tool_it_waits_for() {
+        let call = |name: &str, progress, consent| ToolCall {
+            call: "call".into(),
+            name: name.into(),
+            arguments: std::sync::Arc::new(serde_json::Value::Null),
+            at: 0,
+            consent,
+            progress,
+            shortened: crate::chat::Shortened::default(),
+            fact: None,
+            agent: None,
+        };
+        let live = |tools: Vec<ToolCall>| LiveView {
+            id: crate::chat::EntryId::new(),
+            text: std::sync::Arc::default(),
+            tools: tools.into(),
+            for_agents: std::sync::Arc::default(),
+            said: std::sync::Arc::default(),
+            proposal: None,
+            checked: None,
+            without: std::sync::Arc::default(),
+            step: crate::chat::Step::Stopping,
+            elapsed: Duration::ZERO,
+        };
+        let nothing = "Waiting for the engine to confirm.";
+        assert_eq!(stopping(&live(Vec::new())), nothing);
+        let asks = Consent::Asking {
+            approval: crate::chat::ApprovalId::new(),
+            waited: Duration::ZERO,
+            open: true,
+            each_time: false,
+        };
+        let asked = call("write_file", Progress::Running, asks);
+        assert_eq!(stopping(&live(vec![asked])), nothing);
+        let calls = vec![
+            call("read_file", Progress::Unfinished, Consent::NotAsked),
+            call("bash", Progress::Running, Consent::Allowed),
+        ];
+        assert_eq!(
+            stopping(&live(calls)),
+            "Waiting for bash to end. What you send next goes after it."
+        );
     }
 }

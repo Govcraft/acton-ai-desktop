@@ -49,6 +49,15 @@ impl Rig {
     /// An open chat whose model does what `script` says. It has a tool
     /// named `change` and the one that proposes settings.
     async fn start(script: Vec<Round>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with(script, false).await
+    }
+
+    /// The same. With a `scout` the model can also hand work to an agent of
+    /// that name, whose one tool is `edit`.
+    async fn start_with(
+        script: Vec<Round>,
+        scout: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let model = MockServer::start(script).await;
         let config: ActonAIConfig = toml_of(&model)?;
         let folder = tempfile::tempdir()?;
@@ -57,6 +66,7 @@ impl Rig {
             .app_name("drawn-from-session")
             .config_records_in(folder.path().join("records"))
             .with_safe_defaults(config, defaults)?
+            .with_tool(for_this_test("edit"), |_| async { Ok(json!("edited")) })
             .launch()
             .await?;
         let settings = SettingsTool::for_runtime(&ai)
@@ -64,18 +74,17 @@ impl Rig {
             .may_propose([Proposable::Effort, Proposable::Temperature])
             .start()
             .await;
-        let change = ToolDefinition {
-            name: "change".to_owned(),
-            description: "For this test".to_owned(),
-            input_schema: json!({ "type": "object" }),
-            idempotent: false,
-            parallel: false,
-        };
-        let conversation = settings
+        let mut conversation = settings
             .install(ai.conversation())?
-            .with_tool(change, |_| async { Ok(json!("changed")) })?
-            .build()
-            .await;
+            .with_tool(for_this_test("change"), |_| async { Ok(json!("changed")) })?;
+        if scout {
+            let config = AgentConfig::new("You are the scout.").with_name("scout");
+            let agent = Agent::create(&ai, config.with_tools(&["edit"]))?;
+            let agent = agent.start().await;
+            let to_scout = Delegate::new("ask_scout", "Ask the scout.", &agent);
+            conversation = conversation.with_delegate(to_scout)?;
+        }
+        let conversation = conversation.build().await;
         let sessions = Sessions::start(&ai).await;
         let session = OpenSession::new(&ai, &conversation)
             .with_settings_tool(&settings)
@@ -112,6 +121,16 @@ impl Rig {
         self.session.close(CLOSE_LIMIT).await;
         self.ai.shutdown().await?;
         Ok(())
+    }
+}
+
+fn for_this_test(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_owned(),
+        description: "For this test".to_owned(),
+        input_schema: json!({ "type": "object" }),
+        idempotent: false,
+        parallel: false,
     }
 }
 
@@ -179,6 +198,52 @@ async fn a_call_that_waits_for_a_yes_is_drawn_as_a_question() -> Outcome {
     assert_eq!(answer.ending, Ending::Complete);
     assert_eq!(&*answer.text, "It is blue.");
     assert_eq!(answer.tools[0].consent, Consent::Allowed);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn what_an_agent_asks_is_drawn_in_the_answer_it_works_for() -> Outcome {
+    let script = vec![
+        Round::tool_call("call_1", "ask_scout", json!({ "task": "Make it blue." })),
+        Round::tool_call("call_2", "edit", json!({ "to": "blue" })),
+        Round::text("I changed it."),
+        Round::text("The scout is done."),
+    ];
+    let rig = Rig::start_with(script, true).await?;
+    let _window = rig.session.attend().await;
+    rig.say("send the scout").await?;
+    // The chat's own model asks first, to hand the work on.
+    let view = rig.until(|view| !view.asked_calls.is_empty()).await?;
+    let chat = rig.session.running().await.ok_or("it runs no more")?;
+    let handed_on = AnswerCall::new(view.asked_calls[0].ticket, desk::Answer::Yes);
+    assert!(chat.ask(handed_on).await?.taken);
+    let scouts = |view: &View| view.asked_calls.iter().any(|asked| asked.agent.is_some());
+    let view = rig.until(scouts).await?;
+
+    let (mut drawing, known) = (Drawing::default(), Known::default());
+    drawing.draw(&view, &known, at(0));
+    let drawn = drawing.draw(&view, &known, at(500));
+    assert_eq!((live(&drawn).step, drawn.alone.len()), (Step::Asking, 0));
+    assert_eq!(live(&drawn).for_agents.len(), 1);
+    let call = &live(&drawn).for_agents[0];
+    assert_eq!(
+        (&*call.name, call.agent.as_deref()),
+        ("edit", Some("scout"))
+    );
+    assert_eq!(*call.arguments, json!({ "to": "blue" }));
+    let approval = call.asking().ok_or("nobody is asked")?;
+    let ticket = drawing.ticket(approval, at(500)).ok_or("it is open")?;
+
+    let taken = chat.ask(AnswerCall::new(ticket, desk::Answer::Yes)).await?;
+    assert!(taken.taken);
+    let view = rig.until(|view| view.rows.len() == 2).await?;
+    let drawn = drawing.draw(&view, &known, at(900));
+    let answer = &drawn.settled[1];
+    assert_eq!(&*answer.text, "The scout is done.");
+    assert_eq!(answer.for_agents.len(), 1);
+    assert_eq!(answer.for_agents[0].consent, Consent::Allowed);
+    // Its own call is the one that sent the agent.
+    assert_eq!(&*answer.tools[0].name, "ask_scout");
     rig.stop().await
 }
 

@@ -79,6 +79,16 @@ pub(super) fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
             output: returned,
         },
         fact: None,
+        agent: None,
+    }
+}
+
+/// A call an agent made while it worked for a turn, which the person was
+/// asked about. `text` is what that turn has written.
+pub(super) fn agents_call(call: &note::AgentCall, text: &str) -> ToolCall {
+    ToolCall {
+        agent: Some(Arc::from(call.agent.as_str())),
+        ..restored_call(&call.tool, text)
     }
 }
 

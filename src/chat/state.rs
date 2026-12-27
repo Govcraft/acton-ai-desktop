@@ -13,6 +13,7 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Dollars, TokenCap, TurnSources};
+use acton_ai::session::view::Without;
 use acton_ai::types::TurnId;
 
 use super::Queue;
@@ -54,11 +55,13 @@ impl Row {
             role,
             text: Arc::from(text),
             tools: Arc::default(),
+            for_agents: Arc::default(),
             sources: Arc::default(),
             ending: Ending::Complete,
             receipt: None,
             ran: None,
             memory: Beside::default(),
+            without: Arc::default(),
             attached: Attached::default(),
             unseen: None,
             made_with: None,
@@ -157,6 +160,9 @@ pub struct Row {
     /// The tools an answer called, in the order it called them. Each one
     /// says where in the text it was called.
     pub tools: Arc<[ToolCall]>,
+    /// The calls the person was asked about for agents that worked for the
+    /// answer, in order. Each says how much of the text stood there by then.
+    pub for_agents: Arc<[ToolCall]>,
     /// The web pages those calls drew on.
     pub sources: Arc<TurnSources>,
     /// How it ended.
@@ -167,6 +173,9 @@ pub struct Row {
     pub ran: Option<Arc<Ran>>,
     /// What there is to say about the project's memory, for an answer.
     pub memory: Beside,
+    /// What else the question went to the model without, for an answer. It
+    /// is not saved with the chat.
+    pub without: Arc<[WentWithout]>,
     /// The pictures that went with a question, and the ones that did not.
     pub attached: Attached,
     /// The pictures an answer was given without. It is not saved with the
@@ -218,6 +227,28 @@ impl Step {
     }
 }
 
+/// Something a question went to the model without, although the chat has
+/// it, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WentWithout {
+    /// The project's instruction files. The model was given none of them.
+    Instructions(Arc<str>),
+    /// Copies of the files the turn changes, so nobody can put those back.
+    KeptFiles(Arc<str>),
+}
+
+impl WentWithout {
+    /// The same, as the engine says it. `None` for what is said elsewhere:
+    /// the records have their own line, and so has the project's memory.
+    pub(super) fn of(without: &Without) -> Option<Self> {
+        match without {
+            Without::Instructions(why) => Some(Self::Instructions(Arc::clone(why))),
+            Without::KeptFiles(why) => Some(Self::KeptFiles(Arc::clone(why))),
+            _ => None,
+        }
+    }
+}
+
 /// The turn in flight, as the window shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveView {
@@ -227,6 +258,9 @@ pub struct LiveView {
     pub text: Arc<str>,
     /// The tools called so far, in order.
     pub tools: Arc<[ToolCall]>,
+    /// The calls the person was asked about for agents that work for the
+    /// answer, in order, with those that still wait for a yes.
+    pub for_agents: Arc<[ToolCall]>,
     /// What the person said meanwhile that has gone in, in order.
     pub said: Arc<[Said]>,
     /// The change to one of its settings the model proposed, while it
@@ -235,6 +269,8 @@ pub struct LiveView {
     /// The look at the project's memory before the question went out,
     /// where there is something to say about it.
     pub checked: Option<Checked>,
+    /// What else the question went to the model without.
+    pub without: Arc<[WentWithout]>,
     /// What the turn is doing.
     pub step: Step,
     /// Since the question was sent.
@@ -358,6 +394,10 @@ pub struct ChatView {
     /// The person's own command that runs now, if there is one. Never at
     /// the same time as a turn.
     pub running: Option<RunningView>,
+    /// The calls that wait for the person's yes and belong to no answer
+    /// here: an agent asks that goes on working once the turn it was
+    /// started in is over. Nothing in the chat waits for them.
+    pub alone: Arc<[ToolCall]>,
     /// What the person sent meanwhile, which waits for its turn.
     pub queue: Queue,
     /// Whether the engine still looks up if a model or an effort the person

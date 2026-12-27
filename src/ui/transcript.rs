@@ -27,7 +27,9 @@ use super::proposal;
 use super::remembered;
 use super::sent;
 use super::turns::{self, Answer, Turn};
-use crate::chat::{Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall};
+use crate::chat::{
+    Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
+};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Whether a window this wide has room for the margin column. In a narrow
@@ -43,6 +45,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
     let earlier = turn.earlier.iter().flat_map(|row| {
         [
             remembered::line_before(row.memory.checked.as_ref(), palette),
+            without(&row.without, palette),
             drawn(row, turn.number, tooling, palette),
             sources(row, palette),
             remembered::line_after(&row.memory, palette),
@@ -83,6 +86,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 )
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
+                .children(without(turn.without(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
                 .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
@@ -94,6 +98,19 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
         .into_any_element()
+}
+
+/// What the question went to the model without, before the answer.
+fn without(without: &[WentWithout], palette: Palette) -> Option<Div> {
+    let lines = without.iter().map(format::went_without);
+    (!without.is_empty()).then(|| {
+        v_flex()
+            .pl(size::INDENT)
+            .gap(space::S2)
+            .typeset(Type::SMALL)
+            .text_color(palette.warn)
+            .children(lines.map(|line| div().child(line)))
+    })
 }
 
 /// What there is to say about the records of the turns, under the last one
@@ -250,6 +267,7 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         turn: turn.number,
         text: &live.text,
         tools: &live.tools,
+        for_agents: &live.for_agents,
         said: &live.said,
         streaming: true,
     }
@@ -278,6 +296,7 @@ fn drawn(row: &Row, turn: usize, tooling: &Tooling, palette: Palette) -> Option<
         turn,
         text: &row.text,
         tools: &row.tools,
+        for_agents: &row.for_agents,
         said: &row.said,
         streaming: false,
     }
@@ -363,6 +382,7 @@ struct Pieces<'a> {
     turn: usize,
     text: &'a str,
     tools: &'a [ToolCall],
+    for_agents: &'a [ToolCall],
     said: &'a [Said],
     /// Whether it is still arriving.
     streaming: bool,
@@ -377,7 +397,7 @@ struct Pieces<'a> {
 impl Pieces<'_> {
     fn drawn(&self, tooling: &Tooling, palette: Palette) -> Vec<AnyElement> {
         let id = self.id;
-        let parts = calls::parts(self.text, self.tools, self.said);
+        let parts = calls::parts(self.text, self.tools, self.for_agents, self.said);
         let last = parts.len().saturating_sub(1);
         let mut pieces = 0_usize;
         parts
@@ -404,10 +424,14 @@ impl Pieces<'_> {
                             .into_any_element(),
                     )
                 }
-                Part::Call(index) => self
-                    .tools
-                    .get(index)
-                    .map(|tool| calls::call(id, index, self.turn, tool, tooling, palette)),
+                Part::Call(index) => self.tools.get(index).map(|tool| {
+                    let key = calls::key(id, index);
+                    calls::call(key, Some(self.turn), tool, tooling, palette)
+                }),
+                Part::ForAgent(index) => self.for_agents.get(index).map(|tool| {
+                    let key = calls::agents_key(id, index);
+                    calls::call(key, Some(self.turn), tool, tooling, palette)
+                }),
                 Part::Said(index) => self
                     .said
                     .get(index)
@@ -544,10 +568,10 @@ fn running_note(running: &RunningView, palette: Palette) -> [Div; 2] {
 
 fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
     let (color, advice) = match live.step {
-        Step::Stopping => (palette.warn, "Waiting for the engine to confirm."),
-        Step::Asking => (palette.warn, "Nothing goes on until you answer."),
+        Step::Stopping => (palette.warn, format::stopping(live)),
+        Step::Asking => (palette.warn, "Nothing goes on until you answer.".to_owned()),
         Step::Sending | Step::Thinking | Step::Answering | Step::Working => {
-            (palette.ink, "Esc stops the turn.")
+            (palette.ink, "Esc stops the turn.".to_owned())
         }
     };
     [
@@ -611,6 +635,7 @@ mod tests {
             progress: Progress::Unfinished,
             shortened: crate::chat::Shortened::default(),
             fact: None,
+            agent: None,
         };
         let row = Row {
             tools: [

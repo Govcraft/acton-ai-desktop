@@ -22,8 +22,9 @@ use crate::theme::{Palette, Type, Typeset as _, space};
 
 /// The words the person is writing to go with a no.
 pub(super) struct Reason {
-    /// The turn the question belongs to, as the transcript counts them.
-    pub(super) turn: usize,
+    /// The turn the question stands in, as the transcript counts them.
+    /// `None` for one that belongs to no turn.
+    pub(super) turn: Option<usize>,
     pub(super) input: Entity<TextareaState>,
     pub(super) _events: Subscription,
 }

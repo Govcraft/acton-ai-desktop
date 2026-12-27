@@ -6,6 +6,7 @@
 //! nothing about it.
 
 mod account;
+mod alone;
 mod back;
 mod calling;
 mod calls;

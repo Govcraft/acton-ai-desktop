@@ -344,6 +344,9 @@ pub mod size {
     /// The most height a text gets that is read before a question about it
     /// is answered. A longer one scrolls.
     pub const READING: Pixels = px(200.0);
+    /// The most of the window's height the questions that belong to no answer
+    /// take together. More of them scroll.
+    pub const QUESTIONS_SHARE: f32 = 0.55;
     /// The most height the list of what is left of deleted chats takes from
     /// the saved ones. A longer one scrolls.
     pub const REMAINS: Pixels = px(160.0);
