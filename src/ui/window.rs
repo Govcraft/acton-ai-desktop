@@ -1035,7 +1035,7 @@ impl ChatWindow {
         }
         // What answers may have changed while the question stood. A yes
         // counts for the place that was named and for no other.
-        match models::asks_again(&asked.leaves.place, self.opens_away(asked.last.as_ref())) {
+        match models::asks_again(&asked.leaves, self.opens_away(asked.last.as_ref())) {
             Some(leaves) => self.opening = Some(Opening { leaves, ..asked }),
             None => {
                 self.opens_at = Some(asked.leaves.place);

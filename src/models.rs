@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
 use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
-use acton_ai::session::note::{AnsweredBy, Dollars, Sent, TokenCap};
+use acton_ai::session::note::{AnsweredBy, Dollars, NewPlace, Sent, TokenCap, new_place};
 
 use crate::account::{AccountView, Choice, Effort, Further, Models, Phase, PlanModel};
 use crate::caps::Caps;
@@ -800,8 +800,10 @@ pub struct Leaves {
     /// under. `None` for a model the app cannot find among the listed
     /// ones.
     pub model: Option<String>,
-    /// Where its requests go.
+    /// Where its requests go, as the window names it.
     pub place: Place,
+    /// The same as the engine tells places apart.
+    new: NewPlace,
 }
 
 /// The place a saved chat would be sent to with the next message, if the
@@ -809,26 +811,23 @@ pub struct Leaves {
 /// nobody new.
 ///
 /// `last` is where the chat's latest question was sent, as the chat's
-/// own record says, and `None` when it does not say. With a model on
-/// this machine nothing leaves. With any other the whole chat goes to
-/// that model's place, and that is new unless the latest question went
-/// to the same place. An earlier question's place does not count: what
-/// was said after it may never have been there. A model that is not
-/// among the listed ones is not known to be here.
+/// own record says, and `None` when it does not say. What is new is the
+/// engine's to say ([`new_place`]), as for the `acton-ai` command. A model
+/// that is not among the listed ones is not known to be here.
 #[must_use]
 pub fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Leaves> {
-    match answering {
-        None => Some(Leaves {
-            model: None,
-            place: Place::Away(UNLISTED.to_owned()),
-        }),
-        Some(offer) if offer.place.is_here() => None,
-        Some(offer) if last.is_some_and(|last| last.is(&sent(offer))) => None,
-        Some(offer) => Some(Leaves {
-            model: Some(offer.name.clone()),
-            place: offer.place.clone(),
-        }),
-    }
+    let by = answering.map_or_else(
+        || AnsweredBy::new("", "", Sent::Unknown),
+        |offer| AnsweredBy::new(&offer.provider, &offer.name, sent(offer)),
+    );
+    Some(Leaves {
+        new: new_place(&by, last)?,
+        model: answering.map(|offer| offer.name.clone()),
+        place: answering.map_or_else(
+            || Place::Away(UNLISTED.to_owned()),
+            |offer| offer.place.clone(),
+        ),
+    })
 }
 
 /// The place a saved chat would be sent to, when a model was picked a
@@ -852,10 +851,11 @@ pub fn opens_away_between(
 /// when the chat may be opened, or what to ask about instead.
 ///
 /// The question named a place. If what answers has changed since and the
-/// chat would go somewhere else, the yes was not for that place.
+/// chat would go somewhere else, the yes was not for that place. Two places
+/// that nobody can name are one only when the same provider is there.
 #[must_use]
-pub fn asks_again(asked: &Place, now: Option<Leaves>) -> Option<Leaves> {
-    now.filter(|leaves| leaves.place != *asked)
+pub fn asks_again(asked: &Leaves, now: Option<Leaves>) -> Option<Leaves> {
+    now.filter(|leaves| !leaves.new.is_settled_by(&asked.new))
 }
 
 #[cfg(test)]
@@ -907,11 +907,27 @@ mod tests {
         assert_eq!(paid(&offers, &has), ["alpha", "zeta"]);
     }
 
-    fn leaves(model: &str, place: &Place) -> Option<Leaves> {
-        Some(Leaves {
-            model: Some(model.to_owned()),
-            place: place.clone(),
-        })
+    /// What the question names: the model and the place.
+    type Named = (Option<String>, Place);
+
+    fn leaves(model: &str, place: &Place) -> Option<Named> {
+        Some((Some(model.to_owned()), place.clone()))
+    }
+
+    fn named(leaves: Option<Leaves>) -> Option<Named> {
+        leaves.map(|leaves| (leaves.model, leaves.place))
+    }
+
+    fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Named> {
+        named(super::opens_away(answering, last))
+    }
+
+    fn opens_away_between(
+        answering: Option<&Offer>,
+        picked: Option<&Offer>,
+        last: Option<&Sent>,
+    ) -> Option<Named> {
+        named(super::opens_away_between(answering, picked, last))
     }
 
     #[test]
@@ -933,10 +949,7 @@ mod tests {
             leaves("llama", &network)
         );
         // A model the app cannot find is not known to be here.
-        let unlisted = Some(Leaves {
-            model: None,
-            place: Place::Away(UNLISTED.to_owned()),
-        });
+        let unlisted = Some((None, Place::Away(UNLISTED.to_owned())));
         assert_eq!(opens_away(None, None), unlisted);
         // Wherever the chat says it was.
         assert_eq!(opens_away(None, Some(&Sent::Here)), unlisted);
@@ -1178,17 +1191,33 @@ mod tests {
 
     #[test]
     fn a_yes_counts_only_for_the_place_that_was_asked_about() {
-        let asked = Place::Away("api.example.com".to_owned());
-        // Still the same place: the chat may go.
-        assert_eq!(asks_again(&asked, leaves("far", &asked)), None);
+        let at = |provider: &str, place: &str| {
+            let offer = Offer {
+                provider: provider.to_owned(),
+                ..offered(provider, Place::Away(place.to_owned()))
+            };
+            super::opens_away(Some(&offer), None).expect("it is somewhere else")
+        };
+        let asked = at("far", "api.example.com");
+        // Still the same place, whichever model is there: the chat may go.
+        assert_eq!(asks_again(&asked, Some(asked.clone())), None);
+        assert_eq!(
+            asks_again(&asked, Some(at("another", "api.example.com"))),
+            None
+        );
         // What answers is on this machine by now: nothing leaves.
         assert_eq!(asks_again(&asked, None), None);
         // What answers changed to another place: that one is asked about.
-        let other = Place::Away(PLAN_PLACE.to_owned());
-        assert_eq!(
-            asks_again(&asked, leaves("gpt", &other)),
-            leaves("gpt", &other)
-        );
+        let other = at("gpt", PLAN_PLACE);
+        assert_eq!(asks_again(&asked, Some(other.clone())), Some(other));
+
+        // Two places nobody can name look the same and may not be.
+        let odd = at("odd", UNKNOWN);
+        assert_eq!(asks_again(&odd, Some(odd.clone())), None);
+        let another = at("another", UNKNOWN);
+        assert_eq!(asks_again(&odd, Some(another.clone())), Some(another));
+        let unlisted = super::opens_away(None, None).expect("it may be anywhere");
+        assert_eq!(asks_again(&unlisted, Some(unlisted.clone())), None);
     }
 
     fn setup(toml: &str) -> ActonAIConfig {
