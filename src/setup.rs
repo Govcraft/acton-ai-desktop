@@ -17,7 +17,6 @@
 //! The app only reads these files. It takes the providers, the spend cap, the
 //! rules for the tools and the MCP servers from them and leaves the rest.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -420,39 +419,6 @@ pub fn handed_on<Part: AsRef<str>>(key: &[Part]) -> bool {
             _ => false,
         },
         _ => false,
-    }
-}
-
-/// The keys `config` gives a value, each as the engine names its settings,
-/// such as `providers.local.model`. Only the names: a value can be a key or
-/// a token.
-#[must_use]
-pub fn keys_of(config: &ActonAIConfig) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
-    // A configuration is read from text, so it can be written again.
-    if let Ok(whole) = serde_json::to_value(config) {
-        keys_in(&whole, "", &mut keys);
-    }
-    keys
-}
-
-/// The key of everything in `value` that is something, and `at` for `value`
-/// itself. The engine lists a price as one setting, so the tables are named
-/// too.
-fn keys_in(value: &serde_json::Value, at: &str, keys: &mut BTreeSet<String>) {
-    if value.is_null() {
-        return;
-    }
-    if !at.is_empty() {
-        keys.insert(at.to_owned());
-    }
-    for (name, value) in value.as_object().into_iter().flatten() {
-        let key = if at.is_empty() {
-            name.clone()
-        } else {
-            format!("{at}.{name}")
-        };
-        keys_in(value, &key, keys);
     }
 }
 
@@ -1143,9 +1109,6 @@ usage_tracking = false
         )?;
 
         let chat = chat_only(full);
-        let keys = keys_of(&chat);
-        assert!(keys.contains("defaults.max_tool_rounds"));
-        assert!(!keys.contains("defaults.usage_tracking"));
         let kept = chat.defaults.ok_or("the limits were dropped")?;
 
         assert_eq!(kept.max_tool_rounds, Some(3));

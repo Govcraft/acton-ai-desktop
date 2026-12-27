@@ -288,7 +288,7 @@ async fn a_saved_change_is_written_to_the_apps_own_file() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_engine_is_never_told_of_the_commands_file_so_it_cannot_write_it() -> Outcome {
+async fn the_engine_only_reads_the_commands_file_so_nothing_writes_it() -> Outcome {
     let rig = Rig::start().await?;
     let opened = rig.open(Origin::Shared).await?;
     let mut feed = opened.engine.settings();
@@ -297,7 +297,7 @@ async fn the_engine_is_never_told_of_the_commands_file_so_it_cannot_write_it() -
         view.listing == Listing::Listed
     })
     .await?;
-    // The window says whose file it is. The keeper has no file at all.
+    // The window says whose file it is. The keeper has none to save to.
     assert_eq!(
         view.source,
         Some(Candidate {

@@ -245,7 +245,7 @@ pub fn back(entry: &Entry) -> Option<Back> {
     let holds_spending = matches!(entry.takes, Takes::Tokens | Takes::Dollars | Takes::Price);
     entry
         .back()
-        .filter(|back| *back == Back::ToTheFile || !holds_spending)
+        .filter(|back| *back == Back::ToWhatItWas || !holds_spending)
 }
 
 /// Which field of a provider this key under `[providers]` is: the
@@ -796,7 +796,6 @@ mod tests {
                 shown: Arc::default(),
                 source: Arc::default(),
                 came: Came::File,
-                value: Some(Value::Whole(5)),
             }),
             ..entry
         };
@@ -808,8 +807,8 @@ mod tests {
         };
         let rounds = || plain(&["defaults", "max_tool_rounds"], whole());
         let tokens = || plain(&["budget", "chatgpt_tokens"], Takes::Tokens);
-        assert_eq!(back(&for_now(rounds())), Some(Back::ToTheFile));
-        assert_eq!(back(&for_now(tokens())), Some(Back::ToTheFile));
+        assert_eq!(back(&for_now(rounds())), Some(Back::ToWhatItWas));
+        assert_eq!(back(&for_now(tokens())), Some(Back::ToWhatItWas));
         assert_eq!(back(&of_the_file(rounds())), Some(Back::ToTheDefault));
         assert_eq!(back(&of_the_file(tokens())), None);
         // A default has nothing to go back to.

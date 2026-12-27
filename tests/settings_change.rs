@@ -547,37 +547,40 @@ async fn waits(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_edit_to_the_apps_own_file_counts_from_the_next_message() -> Outcome {
-    let rig = Rig::start().await?;
-    let mut page = rig.open(Origin::Own).await?;
+async fn an_edit_to_the_setup_file_counts_from_the_next_message() -> Outcome {
+    // The `acton-ai` command's file is followed as the app's own is.
+    for origin in [Origin::Own, Origin::Shared] {
+        let rig = Rig::start().await?;
+        let mut page = rig.open(origin).await?;
 
-    std::fs::write(
-        rig.file(),
-        rig.text().replace(
-            "temperature = 0.7",
-            "temperature = 1.5\nreasoning_effort = \"high\"",
-        ),
-    )?;
-    let view = page.holds(TEMPERATURE, "1.5").await?;
-    let change = view
-        .record
-        .iter()
-        .find(|change| &*change.key == TEMPERATURE)
-        .ok_or("the change is on record")?;
-    assert_eq!(change.by, By::File);
-    let view = page
-        .holds("providers.local.reasoning_effort", "\"high\"")
-        .await?;
-    assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::High)));
-    assert_eq!(view.file_news, None, "all of the edit counts");
-    page.ask("first").await?;
+        std::fs::write(
+            rig.file(),
+            rig.text().replace(
+                "temperature = 0.7",
+                "temperature = 1.5\nreasoning_effort = \"high\"",
+            ),
+        )?;
+        let view = page.holds(TEMPERATURE, "1.5").await?;
+        let change = view
+            .record
+            .iter()
+            .find(|change| &*change.key == TEMPERATURE)
+            .ok_or("the change is on record")?;
+        assert_eq!(change.by, By::File);
+        let view = page
+            .holds("providers.local.reasoning_effort", "\"high\"")
+            .await?;
+        assert_eq!(view.effort_of("local"), Some(Some(ReasoningEffort::High)));
+        assert_eq!(view.file_news, None, "all of the edit counts");
+        page.ask("first").await?;
 
-    assert!(
-        asked_for(&rig.local.requests()[0], 1.5),
-        "{:?}",
-        rig.local.requests()[0]
-    );
-    page.engine.shutdown().await?;
+        assert!(
+            asked_for(&rig.local.requests()[0], 1.5),
+            "{:?}",
+            rig.local.requests()[0]
+        );
+        page.engine.shutdown().await?;
+    }
     Ok(())
 }
 
@@ -1452,7 +1455,6 @@ async fn a_change_the_keeper_holds_after_its_time_was_up_is_given_back() -> Outc
             answer_within: WAITED,
             source: None,
             lists_tools: false,
-            from_the_file: Arc::default(),
             feed: publish.clone(),
         },
     );
@@ -1517,8 +1519,6 @@ fn offered(page: &mut Page, key: &str) -> Result<Offer, Box<dyn std::error::Erro
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_setup_file_says_is_listed_as_from_it_whosever_it_is() -> Outcome {
-    // The keeper is not told of the command's file, and says of what it has
-    // that the program set it.
     for origin in [Origin::Own, Origin::Shared] {
         let rig = Rig::start().await?;
         let mut page = rig.open(origin).await?;
@@ -1539,7 +1539,6 @@ async fn what_a_setup_file_says_is_listed_as_from_it_whosever_it_is() -> Outcome
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_for_now_goes_back_to_what_the_setup_file_has() -> Outcome {
-    // The keeper is told of the app's own file, and not of the command's.
     for origin in [Origin::Own, Origin::Shared] {
         let rig = Rig::start().await?;
         let mut page = rig.open(origin).await?;
@@ -1561,7 +1560,7 @@ async fn a_change_for_now_goes_back_to_what_the_setup_file_has() -> Outcome {
             .await?;
             let changed = setting(&view, key).ok_or("not listed")?;
             assert_ne!(changed.shown, before.shown, "{origin:?} {key}");
-            assert_eq!(back(changed), Some(Back::ToTheFile), "{origin:?} {key}");
+            assert_eq!(back(changed), Some(Back::ToWhatItWas), "{origin:?} {key}");
             let next = changed.next.as_ref().ok_or("nothing on the next start")?;
             assert_eq!(next.shown, before.shown, "{origin:?} {key}");
             page.answered().await?;
@@ -1574,7 +1573,8 @@ async fn a_change_for_now_goes_back_to_what_the_setup_file_has() -> Outcome {
             })
             .await?;
             let there = setting(&view, key).ok_or("not listed")?;
-            assert_eq!(back(there), None, "{origin:?} {key}: {there:?}");
+            // The change ended, and with it all there was to say about it.
+            assert_eq!(there, &before, "{origin:?} {key}");
             page.answered().await?;
         }
         // None of it is in the file.

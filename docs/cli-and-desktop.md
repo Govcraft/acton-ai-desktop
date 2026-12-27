@@ -65,7 +65,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget**. Tags are shown and can't be set there |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. That covers temperature, price, window, summaries, tool rounds, the caps and approval, for now or saved, and the answer limit, today's date, turn records, file copies, notifications and latest releases, which are saved and count in the next chat you open. The sandbox, unpriced providers and what the app reads by itself are changed in the file |
-| Take a changed setting back | `/settings temperature default` | **Settings**, **Back to what the file has** for a change used for now, or **Back to the default** for one in the app's own file |
+| Take a changed setting back | `/settings temperature default` | **Settings**, **Back to what it was** for a change used for now, or **Back to the default** for one in the app's own file |
 | Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
 | See what an answer took | `/receipt` | The line under each answer. Where another provider took over (`failover`), both price each request at the rates of the one that took it, from the turn's record. `/receipt` counts what agents used for the turn in its tokens and its cost, and the line in the app does not, so the two can differ in a turn with agents |
 | See that the setup changed since the last turn | A line under the answer, with the parts that changed and the short codes of both setups | The same line, with the old and the new model, provider or version where that is what changed. Both need the chat's records. The line is not saved with the chat |
@@ -94,7 +94,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 
 These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds`, `tool_timeout_secs` and `date_in_prompt` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat`, `record_chat_max_mb`, `keep_changes`, `keep_changes_max_mb` and `suggestions` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
-The app follows edits to its own setup file while it runs, and **Settings** says what counts at once, what waits and what was not taken. It does not follow the command's file.
+The app follows edits to the setup file it was started from while it runs, its own or the command's, and **Settings** says what counts at once, what waits and what was not taken.
 
 ## Waiting for the library
 

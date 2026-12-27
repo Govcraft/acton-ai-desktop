@@ -21,14 +21,13 @@
 //! it: the person left it, the page closed, the answer came after its
 //! time, or the actor was started again.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::config::{
     Caller, ChangeSettings, ConfigChanged, ConfigFileInvalid, ConfigReloaded, ConfirmChange,
-    KeepSetting, ListSettings, SettingChange, SettingEntry, SettingKind, SettingSource,
-    SettingWhen, SettingsList as Listed, SettingsOutcome, WithdrawChange,
+    EndForThisRun, KeepSetting, ListSettings, SettingChange, SettingEntry, SettingKind,
+    SettingSource, SettingWhen, SettingsList as Listed, SettingsOutcome, WithdrawChange,
 };
 use acton_ai::types::SettingsTicket;
 use acton_reactive::prelude::runtime::mpsc;
@@ -56,8 +55,8 @@ pub enum Intent {
         /// How long to keep it.
         keep: Keep,
     },
-    /// Go back from a setting's value to what the file has, or to the
-    /// engine's default ([`Entry::back`]).
+    /// Go back from a setting's value to what it was before it was changed
+    /// for this run, or to the engine's default ([`Entry::back`]).
     Back {
         /// The setting, by the key the page shows it under.
         key: Arc<str>,
@@ -183,10 +182,6 @@ pub struct Start {
     pub source: Option<Candidate>,
     /// Whether that file lists the tools that may run.
     pub lists_tools: bool,
-    /// The keys whose values the app read from a file the keeper is not told
-    /// of, the `acton-ai` command's. The keeper can only say of those that
-    /// the program set them.
-    pub from_the_file: Arc<BTreeSet<String>>,
     /// Where the window reads the settings from.
     pub feed: watch::Sender<SettingsView>,
 }
@@ -225,7 +220,6 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
     settings.model.keeper = Some(start.keeper.clone());
     settings.model.answer_within = start.answer_within;
     let lists_tools = start.lists_tools;
-    let from_the_file = Arc::clone(&start.from_the_file);
 
     settings
         .mutate_on::<Listed>(move |actor, ctx| {
@@ -233,7 +227,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             let event = Event::Listed {
                 revision: listed.revision,
                 file: listed.file.clone(),
-                entries: entries(listed, lists_tools, &from_the_file),
+                entries: entries(listed, lists_tools),
             };
             Reply::pending(deliver(advance(actor, event)))
         })
@@ -267,7 +261,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             };
             Reply::pending(deliver(advance(actor, event)))
         })
-        // The app's own file was edited while the engine ran. What counts
+        // The setup file was edited while the engine ran. What counts
         // of it at once came as a change before this.
         .mutate_on::<ConfigReloaded>(move |actor, ctx| {
             let rule = actor.model.state.value(here::APPROVAL);
@@ -348,6 +342,13 @@ pub fn change(path: &[String], value: Value, keep: Keep) -> ChangeSettings {
     }
 }
 
+/// What the keeper is asked for the end of what was changed for this run, in
+/// the person's name.
+#[must_use]
+pub fn end(path: &[String]) -> EndForThisRun {
+    EndForThisRun::new(path.iter().cloned(), Caller::Person)
+}
+
 /// What the keeper is handed for the word of a change it holds: what the
 /// person typed, with nothing done to it. The keeper is the one who
 /// decides what counts as the word.
@@ -382,6 +383,10 @@ fn carry_out(actor: &ManagedActor<Started, Settings>, effects: Vec<Effect>) -> V
                 ask_for(actor, ask, Question::Change(change(&path, value, keep)));
                 None
             }
+            Effect::End { ask, path } => {
+                ask_for(actor, ask, Question::End(end(&path)));
+                None
+            }
             Effect::Confirm { ask, ticket, typed } => {
                 ask_for(actor, ask, Question::Word(confirm(ticket, &typed)));
                 None
@@ -398,6 +403,8 @@ fn carry_out(actor: &ManagedActor<Started, Settings>, effects: Vec<Effect>) -> V
 enum Question {
     /// For a change.
     Change(ChangeSettings),
+    /// For the end of what was changed for this run.
+    End(EndForThisRun),
     /// To go ahead with a change it holds, with the person's word.
     Word(ConfirmChange),
 }
@@ -423,6 +430,7 @@ fn ask_for(actor: &ManagedActor<Started, Settings>, ask: u64, question: Question
         let answer = async move {
             let answer = match question {
                 Question::Change(change) => asked.ask_with_timeout(change, GIVE_BACK_WITHIN).await,
+                Question::End(end) => asked.ask_with_timeout(end, GIVE_BACK_WITHIN).await,
                 Question::Word(word) => asked.ask_with_timeout(word, GIVE_BACK_WITHIN).await,
             };
             answer
@@ -532,12 +540,6 @@ fn entry(setting: &SettingEntry) -> Entry {
         shown: Arc::from(setting.shown.as_str()),
         source: Arc::from(setting.source.shown()),
         came: came(&setting.source),
-        stands: would_give(
-            &setting.kind,
-            &setting.source,
-            setting.value.as_ref().map(ToString::to_string).as_deref(),
-            |name| Some(setting.value.as_ref()?.get(name)?.to_string()),
-        ),
         next: setting
             .next
             .as_ref()
@@ -546,15 +548,10 @@ fn entry(setting: &SettingEntry) -> Entry {
                 shown: Arc::from(next.shown.as_str()),
                 source: Arc::from(next.source.shown()),
                 came: came(&next.source),
-                value: would_give(
-                    &setting.kind,
-                    &next.source,
-                    next.value.as_ref().map(ToString::to_string).as_deref(),
-                    |name| Some(next.value.as_ref()?.get(name)?.to_string()),
-                ),
             }),
         resets: setting.resets,
-        // Whether there is a file to write to is said beside the list.
+        // Which file the engine reads and which it writes to is said beside
+        // the list.
         like_the_file: false,
         saves: false,
         provider: setting
@@ -570,44 +567,39 @@ fn entry(setting: &SettingEntry) -> Entry {
 
 /// The keeper's list as the page's entries.
 ///
-/// What the next start has for the rule about changes is the window's
-/// own reading of the file, and it is said only where the keeper has the
-/// file the app starts from: the app's own. Of any other file the keeper
-/// knows nothing, so what it concludes about a next start would not be
-/// true here. `lists_tools` says whether the setup lists the tools that
-/// may run, which the next start goes by where it does not refuse.
-/// `from_the_file` has the keys of [`Start::from_the_file`].
-fn entries(listed: &Listed, lists_tools: bool, from_the_file: &BTreeSet<String>) -> Vec<Entry> {
+/// What the next start has for the rule about changes is the window's own
+/// reading of the file. `lists_tools` says whether the setup lists the tools
+/// that may run, which the next start goes by where it does not refuse.
+fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
+    // The app's own file, or the `acton-ai` command's, which is only read.
+    let reads_a_file = listed.file.is_some() || listed.only_read.is_some();
     listed
         .entries
         .iter()
         .map(|setting| {
-            let mut listed_as = entry(setting);
-            if setting.source == SettingSource::Host && from_the_file.contains(&*listed_as.key) {
-                listed_as.came = Came::File;
-            }
+            let listed_as = entry(setting);
             if &*listed_as.key != here::APPROVAL {
-                return listed_as;
+                let like_the_file = reads_a_file
+                    && listed_as.came == Came::ThisRun
+                    && listed_as.next.is_none()
+                    && setup::handed_on(&setting.key);
+                return Entry {
+                    like_the_file,
+                    ..listed_as
+                };
             }
-            let next = setting
-                .next
-                .as_ref()
-                .filter(|_| listed.file.is_some())
-                .and_then(|next| {
-                    let rule = here::next_rule(
-                        setting.value.as_ref().map(ToString::to_string).as_deref(),
-                        next.value.as_ref().map(ToString::to_string).as_deref(),
-                        lists_tools,
-                    )?;
-                    Some(Next {
-                        shown: Arc::from(rule.label()),
-                        source: Arc::from(next.source.shown()),
-                        came: came(&next.source),
-                        // One of the two rules is picked for this one, and
-                        // it goes back no other way.
-                        value: None,
-                    })
-                });
+            let next = setting.next.as_ref().and_then(|next| {
+                let rule = here::next_rule(
+                    setting.value.as_ref().map(ToString::to_string).as_deref(),
+                    next.value.as_ref().map(ToString::to_string).as_deref(),
+                    lists_tools,
+                )?;
+                Some(Next {
+                    shown: Arc::from(rule.label()),
+                    source: Arc::from(next.source.shown()),
+                    came: came(&next.source),
+                })
+            });
             Entry { next, ..listed_as }
         })
         .collect()
@@ -640,23 +632,6 @@ fn came(source: &SettingSource) -> Came {
         SettingSource::ThisRun => Came::ThisRun,
         SettingSource::Default | SettingSource::Because(_) => Came::Default,
         _ => Came::Elsewhere,
-    }
-}
-
-/// What a change would have to give a setting of this `kind` for it to have
-/// the value that came from `source`, which a setup file writes as `text`,
-/// or in a table with a `field` for each amount of a price. `None` where the
-/// page has no such change.
-fn would_give(
-    kind: &SettingKind,
-    source: &SettingSource,
-    text: Option<&str>,
-    field: impl Fn(&str) -> Option<String>,
-) -> Option<Value> {
-    match (came(source), kind) {
-        (Came::Default, _) => Some(Value::Unset),
-        (_, SettingKind::Price) => price_of(field).map(Value::Price),
-        _ => Value::in_a_file(text?),
     }
 }
 

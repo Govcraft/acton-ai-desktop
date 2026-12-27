@@ -664,28 +664,31 @@ async fn starts_with(spent: Option<&Keeper>, model: &Model) -> Spent {
     }
 }
 
-/// The keys the engine was given a value for by the setup file `config` was
-/// read from. The provider that answers is one of them only where the file
-/// names the same one: another was picked in the window.
-fn told_by_the_file(config: &ActonAIConfig, answer_with: Option<&str>) -> BTreeSet<String> {
-    let mut keys = setup::keys_of(config);
-    if answer_with.is_some_and(|name| config.default_provider.as_deref() != Some(name)) {
-        keys.remove("default_provider");
-    }
-    keys
-}
-
 /// The file the engine may write a saved setting to: the setup file, when
 /// it is the app's own.
 ///
-/// The engine's configuration keeper writes to the file it is told the
-/// configuration came from. The app only reads the `acton-ai` command's
-/// file, so the keeper is never told of that one, and an engine started
-/// from it can change a setting for its own run and no further.
+/// The app only reads the `acton-ai` command's file, so an engine started
+/// from that one can change a setting for its own run and no further.
 fn written_by_the_keeper(source: Option<&Candidate>) -> Option<&Path> {
     source
         .filter(|source| source.origin == Origin::Own)
         .map(|source| source.file.as_path())
+}
+
+/// Names the setup file to the engine, whose configuration keeper then says
+/// which values are the file's and follows its edits. It writes a saved
+/// setting to the app's own file only: any other is given to it as somebody
+/// else's, which it reads and never writes.
+fn started_from(builder: ActonAIBuilder, source: Option<&Candidate>) -> ActonAIBuilder {
+    let Some(source) = source else {
+        return builder;
+    };
+    let builder = builder.config_file(&source.file);
+    if written_by_the_keeper(Some(source)).is_some() {
+        builder
+    } else {
+        builder.config_file_is_only_read()
+    }
 }
 
 /// Takes what the engine says while it starts.
@@ -883,15 +886,6 @@ impl Engine {
             Model::Configured(config) => trust::lists_tools(config),
             Model::Signed(signed) => trust::lists_tools(&signed.config),
         };
-        // What the keeper cannot know came from the setup file, because it
-        // is not told of the `acton-ai` command's.
-        let from_the_file = match (&model, written_by_the_keeper(source.as_ref())) {
-            (Model::Scripted(_), _) | (_, Some(_)) => BTreeSet::new(),
-            (Model::Configured(config), None) => told_by_the_file(config, answer_with.as_deref()),
-            (Model::Signed(signed), None) => {
-                told_by_the_file(&signed.config, answer_with.as_deref())
-            }
-        };
         // No engine's tools read a saved ChatGPT sign-in, whatever model
         // answers: its tokens are files. The engine's safe start keeps every
         // tool out of the folders those are in, and the tools are taken away
@@ -990,10 +984,7 @@ impl Engine {
             builder.spend_carried(before)
         };
         let builder = with_model(builder, model, &tools, start, answer_with.as_deref())?;
-        let builder = match written_by_the_keeper(source.as_ref()) {
-            Some(file) => builder.config_file(file),
-            None => builder,
-        };
+        let builder = started_from(builder, source.as_ref());
         let builder = match found_in {
             Some(folders) => builder.skill_folders(folders),
             None => builder,
@@ -1237,7 +1228,6 @@ impl Engine {
             answer_within: settings::ANSWER_DEADLINE,
             source,
             lists_tools,
-            from_the_file: Arc::new(from_the_file),
             feed: settings.clone(),
         };
         let config = ActorConfig::for_supervised_child(
@@ -2380,22 +2370,6 @@ async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_file_named_the_provider_that_answers_unless_another_was_picked()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let config = acton_ai::config::from_str(
-            "default_provider = \"local\"\n[providers.local]\ntype = \"ollama\"\n\
-             model = \"model-a\"\n[providers.local.pricing]\n\
-             input_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
-        )?;
-        let named = told_by_the_file(&config, Some("local"));
-        assert!(named.contains("default_provider"));
-        assert!(named.contains("providers.local.model"));
-        assert!(named.contains("providers.local.pricing"));
-        assert!(!named.contains("providers.local.temperature"));
-        assert!(!told_by_the_file(&config, Some("other")).contains("default_provider"));
-        Ok(())
-    }
     use crate::library::{self, Place, Unsaved};
 
     #[test]

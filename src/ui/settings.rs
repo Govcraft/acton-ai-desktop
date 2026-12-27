@@ -221,7 +221,7 @@ pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
 #[must_use]
 pub const fn back_label(back: Back) -> &'static str {
     match back {
-        Back::ToTheFile => "Back to what the file has",
+        Back::ToWhatItWas => "Back to what it was",
         Back::ToTheDefault => "Back to the default",
     }
 }
@@ -1525,7 +1525,6 @@ mod tests {
             shown: Arc::from("0.7"),
             source: Arc::from("config file"),
             came: Came::File,
-            value: None,
         });
         assert_eq!(
             came_from(&entry, None),

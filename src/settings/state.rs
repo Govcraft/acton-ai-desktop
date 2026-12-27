@@ -14,7 +14,7 @@
 //! The actor feeds all of it in as [`Event`]s and carries out each
 //! [`Effect`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ use acton_ai::types::SettingsTicket;
 use super::held::{ForEyes, Held};
 use crate::account::Effort;
 use crate::number::Finite;
-use crate::setup::{self, Candidate};
+use crate::setup::Candidate;
 
 /// How many changes the record keeps. An engine that runs for days does
 /// not fill memory with them, and the window shows the newest.
@@ -53,9 +53,6 @@ pub struct Entry {
     pub source: Arc<str>,
     /// The same, as far as the page goes by it.
     pub came: Came,
-    /// The value in force, as a change would give it. `None` where the page
-    /// has no such change.
-    pub stands: Option<Value>,
     /// What the next start will have, when that is not what is in force.
     pub next: Option<Next>,
     /// Whether it was changed for this run to what the file has anyway.
@@ -98,8 +95,9 @@ pub enum Came {
 /// change made here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Back {
-    /// To what the setup file has, after a change for this run.
-    ToTheFile,
+    /// To what it was before it was changed for this run. The engine ends
+    /// the change.
+    ToWhatItWas,
     /// To the engine's default: the key is taken out of the app's own file.
     ToTheDefault,
 }
@@ -183,26 +181,6 @@ pub enum Value {
     Price(Price),
     /// None: the key is taken out, and the default applies.
     Unset,
-}
-
-impl Value {
-    /// The value a setup file writes as `text`: a word in quotes, a switch
-    /// or a number. `None` for anything else.
-    #[must_use]
-    pub fn in_a_file(text: &str) -> Option<Self> {
-        let word = text
-            .strip_prefix('"')
-            .and_then(|text| text.strip_suffix('"'))
-            .filter(|word| !word.contains(['"', '\\']));
-        match (word, text) {
-            (Some(word), _) => Some(Self::Word(Arc::from(word))),
-            (None, "true") => Some(Self::Switch(true)),
-            (None, "false") => Some(Self::Switch(false)),
-            (None, text) => whole_number(text)
-                .map(Self::Whole)
-                .or_else(|| Finite::written(text).map(Self::Number)),
-        }
-    }
 }
 
 /// What a provider's tokens cost, in dollars for a million of them.
@@ -421,22 +399,6 @@ pub struct Next {
     pub source: Arc<str>,
     /// The same, as far as the page goes by it.
     pub came: Came,
-    /// The value, as a change would give it. `None` where the page has no
-    /// such change.
-    pub value: Option<Value>,
-}
-
-impl Next {
-    /// What the next start has for a setting nobody changed for this run:
-    /// what is in force.
-    fn as_it_stands(entry: &Entry) -> Self {
-        Self {
-            shown: Arc::clone(&entry.shown),
-            source: Arc::clone(&entry.source),
-            came: entry.came,
-            value: entry.stands.clone(),
-        }
-    }
 }
 
 impl Entry {
@@ -447,11 +409,7 @@ impl Entry {
     #[must_use]
     pub fn back(&self) -> Option<Back> {
         match self.came {
-            Came::ThisRun => self
-                .next
-                .as_ref()
-                .is_some_and(|next| next.value.is_some())
-                .then_some(Back::ToTheFile),
+            Came::ThisRun => Some(Back::ToWhatItWas),
             Came::File => (self.resets && self.saves).then_some(Back::ToTheDefault),
             Came::Default | Came::Elsewhere => None,
         }
@@ -730,6 +688,14 @@ pub enum Effect {
         /// How long to keep it.
         keep: Keep,
     },
+    /// Ask the keeper to end what was changed about a setting for this run,
+    /// as the person.
+    End {
+        /// The number the answer comes back under.
+        ask: u64,
+        /// The setting's key in parts.
+        path: Arc<[String]>,
+    },
     /// Hand the keeper what the person typed for the word of a held
     /// change. The keeper compares it. The app does not.
     Confirm {
@@ -744,6 +710,14 @@ pub enum Effect {
     Withdraw(SettingsTicket),
 }
 
+/// What the person wants done about a setting.
+enum Wish {
+    /// It is to have this value.
+    Have(Value),
+    /// What was changed about it for this run is to end.
+    End,
+}
+
 /// What the engine holds, as far as the keeper has said.
 #[derive(Clone, Debug, Default)]
 pub struct SettingsState {
@@ -753,9 +727,6 @@ pub struct SettingsState {
     saves_to: Option<PathBuf>,
     /// In the keeper's order.
     entries: Vec<Entry>,
-    /// What each setting had before it was changed for this run, by its
-    /// key, which is what the next start has.
-    before: BTreeMap<Arc<str>, Next>,
     record: VecDeque<Change>,
     file_news: Option<FileNews>,
     asked: Option<Asked>,
@@ -790,7 +761,6 @@ impl SettingsState {
     pub fn after(mut self, published: &SettingsView) -> Self {
         self.record = published.record.iter().cloned().collect();
         self.file_news.clone_from(&published.file_news);
-        self.before = before(&published.entries).collect();
         // The answer to a change that was waiting went to the incarnation
         // that asked, which is gone.
         //
@@ -839,8 +809,14 @@ impl SettingsState {
                 }
                 self.listing = Listing::Listed;
                 self.revision = revision;
+                // The keeper says which file a change is saved to beside
+                // the list, and the page asks it of each setting.
+                let saves = file.is_some();
                 self.saves_to = file;
-                self.list(entries);
+                self.entries = entries
+                    .into_iter()
+                    .map(|entry| Entry { saves, ..entry })
+                    .collect();
                 Vec::new()
             }
             Event::Changed {
@@ -857,35 +833,6 @@ impl SettingsState {
                 vec![Effect::Read]
             }
         }
-    }
-
-    /// Takes in the keeper's list, and says of each setting what the keeper
-    /// does not: whether a change can be saved, and what the file has for one
-    /// that was changed for this run.
-    ///
-    /// The keeper says what the file has where it was told of the file. The
-    /// `acton-ai` command's it is not told of, and there it is what the
-    /// setting had before the change.
-    fn list(&mut self, entries: Vec<Entry>) {
-        let saves = self.saves_to.is_some();
-        self.before.extend(before(&entries));
-        self.entries = entries
-            .into_iter()
-            .map(|entry| {
-                let changed = entry.came == Came::ThisRun && setup::handed_on(&entry.path);
-                let had = self.before.get(&entry.key).filter(|_| changed && !saves);
-                let next = had
-                    .filter(|had| had.shown != entry.shown)
-                    .cloned()
-                    .or_else(|| entry.next.clone());
-                Entry {
-                    like_the_file: changed && next.is_none() && (saves || had.is_some()),
-                    saves,
-                    next,
-                    ..entry
-                }
-            })
-            .collect();
     }
 
     /// What the setting under `key` holds, as a setup file writes it.
@@ -907,6 +854,7 @@ impl SettingsState {
     /// judge.
     fn wanted(&mut self, key: Arc<str>, written: &str, keep: Keep) -> Vec<Effect> {
         let judged = self.judge(&key, written, keep);
+        let judged = judged.map(|(path, value)| (path, Wish::Have(value)));
         self.ask(key, keep, judged)
     }
 
@@ -914,26 +862,26 @@ impl SettingsState {
     fn goes_back(&mut self, key: Arc<str>) -> Vec<Effect> {
         let found = self.entries.iter().find(|entry| entry.key == key);
         let way = found.and_then(|entry| {
-            let (value, keep) = match entry.back()? {
-                Back::ToTheFile => (entry.next.as_ref()?.value.clone()?, Keep::ThisRun),
-                Back::ToTheDefault => (Value::Unset, Keep::Saved),
+            let (wish, keep) = match entry.back()? {
+                Back::ToWhatItWas => (Wish::End, Keep::ThisRun),
+                Back::ToTheDefault => (Wish::Have(Value::Unset), Keep::Saved),
             };
-            Some((Arc::clone(&entry.path), value, keep))
+            Some((Arc::clone(&entry.path), wish, keep))
         });
         // The page offers the way back only where there is one. It may be
         // gone by the time the person's click is here.
-        let Some((path, value, keep)) = way else {
+        let Some((path, wish, keep)) = way else {
             return Vec::new();
         };
-        self.ask(key, keep, Ok((path, value)))
+        self.ask(key, keep, Ok((path, wish)))
     }
 
-    /// Asks the keeper for the change that was `judged`, or says why not.
+    /// Asks the keeper for what was `judged`, or says why not.
     fn ask(
         &mut self,
         key: Arc<str>,
         keep: Keep,
-        judged: Result<(Arc<[String]>, Value), String>,
+        judged: Result<(Arc<[String]>, Wish), String>,
     ) -> Vec<Effect> {
         // One at a time, so the line under the setting is about one
         // change.
@@ -948,12 +896,16 @@ impl SettingsState {
             .into_iter()
             .collect::<Vec<_>>();
         let standing = match judged {
-            Ok((path, value)) => {
-                effects.push(Effect::Change {
-                    ask: self.next_ask(false),
-                    path,
-                    value,
-                    keep,
+            Ok((path, wish)) => {
+                let ask = self.next_ask(false);
+                effects.push(match wish {
+                    Wish::Have(value) => Effect::Change {
+                        ask,
+                        path,
+                        value,
+                        keep,
+                    },
+                    Wish::End => Effect::End { ask, path },
                 });
                 Standing::Asking
             }
@@ -1214,19 +1166,6 @@ impl SettingsState {
             asked: self.asked.clone(),
         }
     }
-}
-
-/// What the next start has for each of `entries`, as far as they say it: what
-/// is in force, where nobody changed it for this run.
-fn before(entries: &[Entry]) -> impl Iterator<Item = (Arc<str>, Next)> + '_ {
-    entries.iter().filter_map(|entry| {
-        let had = match (&entry.next, entry.came) {
-            (_, Came::ThisRun) if entry.like_the_file => Next::as_it_stands(entry),
-            (next, Came::ThisRun) => next.clone()?,
-            _ => Next::as_it_stands(entry),
-        };
-        Some((Arc::clone(&entry.key), had))
-    })
 }
 
 #[cfg(test)]
@@ -2034,10 +1973,6 @@ mod tests {
                 .collect(),
             shown: Arc::from(format!("{value} a turn")),
             came,
-            stands: Some(match came {
-                Came::Default => Value::Unset,
-                _ => Value::Whole(value),
-            }),
             resets: true,
             takes: Takes::Whole {
                 least: 1,
@@ -2141,68 +2076,33 @@ mod tests {
     }
 
     #[test]
-    fn a_change_for_now_goes_back_to_what_the_file_has() {
-        // The keeper knows the app's own file, and says what it has.
-        let next = Next {
-            shown: Arc::from("20 a turn"),
-            source: Arc::from("config file"),
-            came: Came::File,
-            value: Some(Value::Whole(20)),
-        };
-        let mut state = SettingsState::default();
-        state.apply(one(
-            0,
-            Some("/home/dana/own.toml"),
-            Entry {
-                next: Some(next),
-                ..rounds(40, Came::ThisRun)
-            },
-        ));
-        assert_eq!(state.view().entries[0].back(), Some(Back::ToTheFile));
-        assert_eq!(
-            asks_for(&state.apply(back(ROUNDS))),
-            Some((Value::Whole(20), Keep::ThisRun))
-        );
-
-        // It has the same now, and there is nothing left to go back to.
-        state.apply(one(
-            1,
-            Some("/home/dana/own.toml"),
-            rounds(20, Came::ThisRun),
-        ));
-        let entry = &state.view().entries[0];
-        assert!(entry.like_the_file);
-        assert_eq!(entry.back(), None);
-    }
-
-    #[test]
-    fn a_change_for_now_goes_back_where_the_keeper_was_told_of_no_file() {
-        for (came, wanted) in [
-            (Came::File, Value::Whole(20)),
-            (Came::Default, Value::Unset),
-        ] {
+    fn a_change_for_now_ends_whichever_file_the_engine_was_started_from() {
+        for file in [Some("/home/dana/own.toml"), None] {
             let mut state = SettingsState::default();
-            state.apply(one(0, None, rounds(20, came)));
-            state.apply(one(1, None, rounds(40, Came::ThisRun)));
-            state.apply(one(2, None, rounds(60, Came::ThisRun)));
+            state.apply(one(0, file, rounds(40, Came::ThisRun)));
+            assert_eq!(state.view().entries[0].back(), Some(Back::ToWhatItWas));
 
-            // Two changes on, it is still what the file has.
-            let entry = &state.view().entries[0];
+            // What it goes back to is the keeper's to know.
+            let effects = state.apply(back(ROUNDS));
+            let path = ["defaults", "max_tool_rounds"].map(str::to_owned);
             assert_eq!(
-                entry.next.as_ref().map(|next| &*next.shown),
-                Some("20 a turn")
+                effects,
+                [Effect::End {
+                    ask: 1,
+                    path: path.into_iter().collect()
+                }]
             );
-            assert_eq!(entry.back(), Some(Back::ToTheFile));
+            assert_eq!(standing(&state), Some(Standing::Asking));
 
-            // An actor that is started again knows it from what was shown.
-            let mut again = SettingsState::default().after(&state.view());
-            again.apply(one(3, None, rounds(60, Came::ThisRun)));
-            for state in [&mut state, &mut again] {
-                assert_eq!(
-                    asks_for(&state.apply(back(ROUNDS))),
-                    Some((wanted.clone(), Keep::ThisRun))
-                );
-            }
+            // Ended, it is as the keeper lists it again.
+            let answered = Outcome::Changed { note: None };
+            state.apply(Event::Answered {
+                ask: 1,
+                outcome: answered,
+            });
+            state.apply(one(1, file, rounds(20, Came::Default)));
+            assert_eq!(state.view().entries[0].back(), None);
+            assert!(state.apply(back(ROUNDS)).is_empty());
         }
     }
 
@@ -2222,22 +2122,6 @@ mod tests {
         assert_eq!(state.view().entries[0].back(), None);
         assert!(state.apply(back(ROUNDS)).is_empty());
         assert_eq!(standing(&state), None);
-    }
-
-    #[test]
-    fn a_value_is_read_the_way_a_setup_file_writes_it() {
-        for (text, wanted) in [
-            ("true", Some(Value::Switch(true))),
-            ("false", Some(Value::Switch(false))),
-            ("0", Some(Value::Whole(0))),
-            ("40", Some(Value::Whole(40))),
-            ("0.5", Finite::written("0.5").map(Value::Number)),
-            ("\"ask\"", Some(Value::Word(Arc::from("ask")))),
-            ("{ a = 1 }", None),
-            ("\"a\\\"b\"", None),
-        ] {
-            assert_eq!(Value::in_a_file(text), wanted, "{text}");
-        }
     }
 
     const APPROVAL: &str = "cli.approval";
