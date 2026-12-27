@@ -51,6 +51,7 @@ pub mod number;
 pub mod opening;
 pub mod options;
 pub mod own_command;
+pub mod plain_math;
 pub mod records;
 pub mod roster;
 pub mod scripted;
