@@ -82,7 +82,7 @@ impl MadeWith {
     /// Of a turn made with `setups`, the provider it asked first and then
     /// any that took over. `earlier` is the setup of the turn before, where
     /// one is known. `None` when there is nothing to say.
-    fn of(earlier: Option<&Setup>, setups: &[Setup]) -> Option<Self> {
+    pub(crate) fn of(earlier: Option<&Setup>, setups: &[Setup]) -> Option<Self> {
         let (first, others) = setups.split_first()?;
         let change = earlier.and_then(|earlier| first.change_from(earlier));
         (change.is_some() || !others.is_empty()).then(|| Self {
@@ -249,6 +249,12 @@ impl Recording {
             })
     }
 
+    /// Waits until the record of `turn`, the last one, is on the disk, and
+    /// says what the person should know about it.
+    pub async fn news_of(&self, turn: TurnId) -> Option<News> {
+        self.keeping.as_ref()?.news_of(turn).await
+    }
+
     /// Lets go of the chat once the last of its records is written, for the
     /// engine that is about to stop. No turn of it runs any more.
     pub async fn let_go(self) {
@@ -271,6 +277,19 @@ impl Keeping {
             .map_err(|error| Arc::from(error.to_string()))?
             .recorder
             .map_err(|error| Arc::from(error.to_string()))
+    }
+
+    /// Waits until the record of `turn` is on the disk, and says what the
+    /// person should know about it.
+    async fn news_of(&self, turn: TurnId) -> Option<News> {
+        let when = WhenKept::new(self.chat.conversation().clone(), turn);
+        match self.records.ask_with_timeout(when, WAIT).await {
+            Ok(kept) => News::of(&kept, self.limit_mb),
+            Err(error) => {
+                tracing::warn!(%error, "it is not known whether a turn's record was kept");
+                None
+            }
+        }
     }
 
     /// What the record of a turn holds, which is known before it is
@@ -370,16 +389,9 @@ impl Written {
     /// Waits until the record is on the disk, and says what the person
     /// should know about it.
     pub async fn news(self) -> Option<News> {
-        let Some(keeping) = self.keeping else {
-            return self.news;
-        };
-        let when = WhenKept::new(keeping.chat.conversation().clone(), self.turn);
-        match keeping.records.ask_with_timeout(when, WAIT).await {
-            Ok(kept) => News::of(&kept, keeping.limit_mb),
-            Err(error) => {
-                tracing::warn!(%error, "it is not known whether a turn's record was kept");
-                None
-            }
+        match self.keeping {
+            Some(keeping) => keeping.news_of(self.turn).await,
+            None => self.news,
         }
     }
 }

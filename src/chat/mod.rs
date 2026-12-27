@@ -3,9 +3,11 @@
 mod back;
 pub(crate) mod command;
 pub mod drawing;
+pub mod front;
 mod keys;
 mod look;
 pub mod noted;
+mod outbox;
 pub mod proposal;
 mod questions;
 pub mod session;

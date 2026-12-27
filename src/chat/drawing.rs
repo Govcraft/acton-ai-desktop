@@ -105,6 +105,23 @@ pub struct OfRow {
     pub output: Option<Output>,
 }
 
+impl OfRow {
+    /// The same, read back from the row it was drawn on. `None` for a row
+    /// that shows nothing the engine's row does not hold, as far as that can
+    /// be told.
+    #[must_use]
+    pub fn of(row: &Row) -> Option<Self> {
+        let found = Self {
+            attached: (row.attached != Attached::default()).then(|| row.attached.clone()),
+            unseen: row.unseen.clone(),
+            unchanged: row.memory.unchanged,
+            made_with: row.made_with.clone(),
+            output: row.ran.as_ref().map(|ran| ran.output.clone()),
+        };
+        (found != Self::default()).then_some(found)
+    }
+}
+
 /// What a command that runs has printed so far.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Printed {
@@ -167,6 +184,28 @@ pub struct Drawing {
 }
 
 impl Drawing {
+    /// One that goes on from rows another drew, with what that one noticed
+    /// of them while their turns ran.
+    #[must_use]
+    pub fn after(rows: &[Row]) -> Self {
+        let noticed = rows
+            .iter()
+            .filter_map(|row| {
+                let calls = row.tools.iter().enumerate();
+                let facts: BTreeMap<_, _> = calls
+                    .filter_map(|(place, call)| Some((place, call.fact.clone()?)))
+                    .collect();
+                let checked = row.memory.checked.clone();
+                (checked.is_some() || !facts.is_empty())
+                    .then(|| (row.id.clone(), Noticed { facts, checked }))
+            })
+            .collect();
+        Self {
+            noticed,
+            ..Self::default()
+        }
+    }
+
     /// The chat as the window should show it at `now`.
     pub fn draw(&mut self, view: &View, known: &Known, now: EventTime) -> ChatView {
         self.notice(view, now);
@@ -544,6 +583,15 @@ fn is_answer(row: &row::Row) -> bool {
     matches!(row.what, What::Answer(_))
 }
 
+/// What there is to say of rows that were drawn before, for a drawing that
+/// goes on from them.
+#[must_use]
+pub fn known_of(rows: &[Row]) -> HashMap<EntryId, OfRow> {
+    rows.iter()
+        .filter_map(|row| Some((row.id.clone(), OfRow::of(row)?)))
+        .collect()
+}
+
 /// The finished rows.
 ///
 /// What the engine told the model gets no row. What changed in the
@@ -842,6 +890,33 @@ mod tests {
         };
         let view = drawing.draw(&rules.view(), &known, at(60));
         assert_eq!(view.settled[0].attached, pictures);
+
+        // Another drawing makes the same rows once it has read them back.
+        let known = Known {
+            rows: Arc::new(known_of(&view.settled)),
+            ..Known::default()
+        };
+        let again = Drawing::after(&view.settled).draw(&rules.view(), &known, at(70));
+        assert_eq!(again.settled, view.settled);
+    }
+
+    #[test]
+    fn what_was_noticed_of_an_answer_is_read_back_from_its_row() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        ends(&mut rules, &turn, unpriced("Yes."), 1500);
+        let mut rows = draw(&mut drawing, &rules, 2000).settled.to_vec();
+        rows[1].memory = Beside {
+            checked: Some(Checked::Failed(Arc::from("it is closed"))),
+            unchanged: true,
+        };
+
+        let known = Known {
+            rows: Arc::new(known_of(&rows)),
+            ..Known::default()
+        };
+        let again = Drawing::after(&rows).draw(&rules.view(), &known, at(2000));
+        assert_eq!(*again.settled, *rows);
     }
 
     #[test]

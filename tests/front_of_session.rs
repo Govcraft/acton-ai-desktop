@@ -1,0 +1,383 @@
+//! The actor between the window and the engine's own session of a chat.
+//!
+//! The test stands where the window stands: it sends the front what a
+//! person does and reads what the front publishes. The session, its
+//! approval desk and the shell are the engine's, and the model is a server
+//! of the test's own on this machine.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::approval::desk::Approvals;
+use acton_ai::config::ActonAIConfig;
+use acton_ai::prelude::*;
+use acton_ai::safe_defaults::SafeDefaults;
+use acton_ai::session::chat::CLOSE_LIMIT;
+use acton_ai::session::sessions::{OpenSession, Session, Sessions};
+use acton_ai::shell::ShellOptions;
+use acton_ai_desktop::chat::front::{self, Front, Start};
+use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Ending, Intent, Role};
+use acton_ai_desktop::roster::Roster;
+use acton_ai_testkit::{MockServer, Round};
+use runtime::sync::watch;
+use serde_json::json;
+
+type Outcome = Result<(), Box<dyn std::error::Error>>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[acton_actor]
+struct Above;
+
+/// What the front is started with, beside the engine and the session.
+#[derive(Default)]
+struct Asked {
+    /// The tools that are asked about every time.
+    each_time: Vec<&'static str>,
+    /// What was shown of the chat before.
+    before: ChatView,
+}
+
+struct Rig {
+    ai: ActonAI,
+    session: Session,
+    above: SupervisorHandle,
+    front: SupervisedChild,
+    shown: watch::Receiver<ChatView>,
+    /// It answers for as long as it is held.
+    model: MockServer,
+    _folder: tempfile::TempDir,
+}
+
+impl Rig {
+    /// An open chat whose model does what `script` says. It has a tool
+    /// named `change`, and a second provider named `other`.
+    async fn start(script: Vec<Round>, asked: Asked) -> Result<Self, Box<dyn std::error::Error>> {
+        let model = MockServer::start(script).await;
+        let folder = tempfile::tempdir()?;
+        let defaults = SafeDefaults::new(folder.path()).ask_through(&Approvals::as_configured());
+        let ai = ActonAI::builder()
+            .app_name("front-of-session")
+            .with_safe_defaults(toml_of(&model)?, defaults)?
+            .launch()
+            .await?;
+        let change = ToolDefinition {
+            name: "change".to_owned(),
+            description: "For this test".to_owned(),
+            input_schema: json!({ "type": "object" }),
+            idempotent: false,
+            parallel: false,
+        };
+        let conversation = ai
+            .conversation()
+            .with_tool(change, |_| async { Ok(json!("changed")) })?
+            .build()
+            .await;
+        let sessions = Sessions::start(&ai).await;
+        let session = OpenSession::new(&ai, &conversation)
+            .with_commands(ShellOptions::new().dir(folder.path()))
+            .ask(&sessions)
+            .await?;
+
+        let start = Start {
+            ai: ai.clone(),
+            session: session.clone(),
+            roster: Roster::of(&ai, Vec::new()),
+            each_time: asked.each_time.into_iter().map(Arc::from).collect(),
+            books: None,
+            recording: None,
+            keys: None,
+            caps: Arc::default(),
+            spend: None,
+            keeper: None,
+            changes: None,
+            by_list: false,
+            pictures: None,
+            remembers: false,
+        };
+        let feed = watch::Sender::new(asked.before);
+        let shown = feed.subscribe();
+        let mut runtime = ai.runtime().clone();
+        let above = runtime
+            .new_supervisor::<Above>(SupervisionStrategy::OneForOne)
+            .start()
+            .await;
+        let named =
+            ActorConfig::for_supervised_child("front", (*above).clone(), Some(runtime.broker()))?;
+        let front = above
+            .supervise_with::<Front, _>(&runtime, named, move |actor| {
+                front::configure(actor, &feed, &start);
+            })
+            .await?;
+        Ok(Self {
+            ai,
+            session,
+            above,
+            front,
+            shown,
+            model,
+            _folder: folder,
+        })
+    }
+
+    async fn does(&self, intent: Intent) -> Outcome {
+        let front = self.front.current().ok_or("the front ended")?;
+        front.send(intent).await;
+        Ok(())
+    }
+
+    async fn says(&self, text: &str) -> Outcome {
+        let text = text.to_owned();
+        self.does(Intent::Submit { text }).await
+    }
+
+    async fn until(&self, wanted: impl Fn(&ChatView) -> bool + Sync) -> Result<ChatView, String> {
+        let mut shown = self.shown.clone();
+        let seen = tokio::time::timeout(PATIENCE, shown.wait_for(|view| wanted(view))).await;
+        match seen {
+            Ok(Ok(view)) => Ok(view.clone()),
+            _ => Err(format!(
+                "it did not come to that: {:#?}",
+                self.shown.borrow()
+            )),
+        }
+    }
+
+    /// Ends this front, and waits until the next one runs.
+    async fn restart(&mut self) -> Outcome {
+        let previous = self.front.wait_running().await?;
+        let next = self.front.status().generation().next();
+        previous.stop().await?;
+        tokio::time::timeout(PATIENCE, self.front.wait_generation(next)).await??;
+        Ok(())
+    }
+
+    async fn stop(self) -> Outcome {
+        self.above.stop().await?;
+        self.session.close(CLOSE_LIMIT).await;
+        self.ai.shutdown().await?;
+        Ok(())
+    }
+}
+
+/// The setup file for a chat with `model`, which also answers as `other`.
+fn toml_of(model: &MockServer) -> Result<ActonAIConfig, Box<dyn std::error::Error>> {
+    let text = format!(
+        "default_provider = \"local\"\n\n{}\n{}\n[sandbox]\nenabled = false\n",
+        model.provider_toml("local", "small"),
+        model.provider_toml("other", "large"),
+    );
+    Ok(acton_ai::config::from_str(&text)?)
+}
+
+/// The question about a call that is open, once it takes an answer.
+fn question(view: &ChatView) -> Option<ApprovalId> {
+    let calls = view.live.as_ref()?.tools.iter();
+    calls
+        .filter_map(|call| match &call.consent {
+            Consent::Asking {
+                approval,
+                open: true,
+                ..
+            } => Some(approval.clone()),
+            _ => None,
+        })
+        .next()
+}
+
+/// Whether nothing runs and there are this many rows.
+fn rests_with(rows: usize) -> impl Fn(&ChatView) -> bool {
+    move |view| view.live.is_none() && view.running.is_none() && view.settled.len() == rows
+}
+
+fn change(id: &str) -> Round {
+    Round::tool_call(id, "change", json!({ "to": "blue" }))
+}
+
+/// What happened to the calls of a row.
+fn consents(view: &ChatView, row: usize) -> Vec<Consent> {
+    let calls = view.settled[row].tools.iter();
+    calls.map(|call| call.consent.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_message_goes_to_the_chat_and_its_answer_is_shown() -> Outcome {
+    let rig = Rig::start(vec![Round::text("Hello there.")], Asked::default()).await?;
+    let view = rig.until(|view| !view.answers.provider.is_empty()).await?;
+    assert_eq!(
+        (&*view.answers.provider, &*view.answers.model),
+        ("local", "small")
+    );
+
+    rig.says("hello").await?;
+    let view = rig.until(rests_with(2)).await?;
+    assert_eq!(view.settled[0].role, Role::User);
+    assert_eq!(&*view.settled[0].text, "hello");
+    assert_eq!(&*view.settled[1].text, "Hello there.");
+    assert_eq!(view.settled[1].ending, Ending::Complete);
+    assert!(view.settled[1].receipt.is_some());
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn what_the_person_picks_answers_the_next_message() -> Outcome {
+    let rig = Rig::start(vec![Round::text("Yes.")], Asked::default()).await?;
+    let provider = "other".to_owned();
+    rig.does(Intent::AnswerWith { provider }).await?;
+    let effort = Some(ReasoningEffort::High);
+    rig.does(Intent::Reason { effort }).await?;
+    // The message is sent right behind the picks, and still follows them.
+    rig.says("hello").await?;
+    let view = rig.until(rests_with(2)).await?;
+    assert_eq!(
+        (&*view.answers.provider, &*view.answers.model),
+        ("other", "large")
+    );
+    assert_eq!(view.answers.effort, effort);
+    assert_eq!(rig.model.models_requested(), ["large"]);
+    let receipt = view.settled[1].receipt.as_ref().ok_or("no receipt")?;
+    assert_eq!(&*receipt.model, "large");
+
+    // One the engine does not have is not shown as answering.
+    let provider = "nobody".to_owned();
+    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::Reason { effort: None }).await?;
+    let view = rig.until(|view| view.answers.effort.is_none()).await?;
+    assert_eq!(&*view.answers.provider, "other");
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn an_always_lets_the_next_call_of_the_tool_run_unasked() -> Outcome {
+    let script = vec![change("call_1"), change("call_2"), Round::text("Done.")];
+    let rig = Rig::start(script, Asked::default()).await?;
+    rig.says("make it blue").await?;
+    let view = rig.until(|view| question(view).is_some()).await?;
+    let approval = question(&view).ok_or("nobody is asked")?;
+    let answer = Answer::Always;
+    rig.does(Intent::Answer { approval, answer }).await?;
+    let view = rig.until(rests_with(2)).await?;
+    assert_eq!(
+        consents(&view, 1),
+        [Consent::AlwaysAllowed, Consent::AlwaysAllowed]
+    );
+    assert!(view.always.contains("change"));
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn an_always_from_another_engine_answers_without_a_question() -> Outcome {
+    let before = ChatView {
+        always: Arc::new([Arc::from("change")].into()),
+        ..ChatView::default()
+    };
+    let asked = Asked {
+        before,
+        ..Asked::default()
+    };
+    let rig = Rig::start(vec![change("call_1"), Round::text("Done.")], asked).await?;
+    let mut shown = rig.shown.clone();
+    rig.says("make it blue").await?;
+    let over = rests_with(2);
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            shown.changed().await.expect("the front publishes");
+            let view = shown.borrow_and_update();
+            let calls = view.live.iter().flat_map(|live| live.tools.iter());
+            let asks = |consent: &Consent| matches!(consent, Consent::Asking { .. });
+            assert!(!calls.map(|call| &call.consent).any(asks));
+            if over(&view) {
+                return;
+            }
+        }
+    })
+    .await?;
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn an_always_for_a_tool_that_is_asked_about_each_time_is_one_yes() -> Outcome {
+    let script = vec![change("call_1"), change("call_2"), Round::text("Done.")];
+    let asked = Asked {
+        each_time: vec!["change"],
+        ..Asked::default()
+    };
+    let rig = Rig::start(script, asked).await?;
+    rig.says("make it blue").await?;
+    let view = rig.until(|view| question(view).is_some()).await?;
+    let first = question(&view).ok_or("nobody is asked")?;
+    let approval = first.clone();
+    let answer = Answer::Always;
+    rig.does(Intent::Answer { approval, answer }).await?;
+
+    let another = |view: &ChatView| question(view).is_some_and(|it| it != first);
+    let view = rig.until(another).await?;
+    assert!(view.always.is_empty());
+    let approval = question(&view).ok_or("nobody is asked")?;
+    let answer = Answer::NoSaying(Arc::from("Blue is enough."));
+    rig.does(Intent::Answer { approval, answer }).await?;
+    let view = rig.until(rests_with(2)).await?;
+    let [first, second] = &consents(&view, 1)[..] else {
+        return Err("there were two calls".into());
+    };
+    assert_eq!(*first, Consent::Allowed);
+    assert_ne!(*second, Consent::Allowed);
+    rig.stop().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_shows_what_it_prints_and_keeps_it() -> Outcome {
+    let mut rig = Rig::start(Vec::new(), Asked::default()).await?;
+    rig.says("!echo one; echo two").await?;
+    let view = rig.until(rests_with(1)).await?;
+    assert_eq!(view.settled[0].role, Role::Command);
+    let printed = |view: &ChatView| -> Vec<String> {
+        let ran = view.settled[0].ran.iter();
+        let lines = ran.flat_map(|ran| ran.output.lines.iter().map(|line| line.text.clone()));
+        lines.collect()
+    };
+    assert_eq!(printed(&view), ["one", "two"]);
+
+    // A front that is started again shows the same row.
+    rig.restart().await?;
+    rig.says("!echo three").await?;
+    let after = rig.until(rests_with(2)).await?;
+    assert_eq!(after.settled[0], view.settled[0]);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn a_front_that_is_started_again_goes_on_with_the_turn() -> Outcome {
+    let script = vec![change("call_1"), Round::text("Done.")];
+    let mut rig = Rig::start(script, Asked::default()).await?;
+    rig.says("make it blue").await?;
+    rig.until(|view| question(view).is_some()).await?;
+    rig.restart().await?;
+
+    // Nobody was there to be asked for a moment. The turn says so and goes
+    // on, and the new front is there for what comes after.
+    let view = rig.until(rests_with(2)).await?;
+    assert_eq!(&*view.settled[0].text, "make it blue");
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn what_waits_is_handed_over_once_the_chat_has_all_of_it() -> Outcome {
+    let slowly =
+        Round::text_by_word("One moment, I am still busy.").paced(Duration::from_millis(80));
+    let rig = Rig::start(vec![slowly], Asked::default()).await?;
+    rig.says("hello").await?;
+    rig.until(|view| view.live.is_some()).await?;
+    rig.says("!true").await?;
+    rig.does(Intent::HandOver).await?;
+    let view = rig.until(|view| view.queue.is_handed_over()).await?;
+    assert_eq!(view.queue.waiting().len(), 1);
+
+    // The other engine never came, so the chat goes on here.
+    rig.does(Intent::GoOn).await?;
+    let view = rig.until(rests_with(3)).await?;
+    assert!(!view.queue.is_handed_over());
+    rig.stop().await
+}
