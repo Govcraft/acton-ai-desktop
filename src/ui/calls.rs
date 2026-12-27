@@ -99,6 +99,8 @@ pub struct Tooling {
     pub reasons: Rc<Reasons>,
     /// Whether there is anything to show of what the last turn sent.
     pub sent: bool,
+    /// Whether the answers in this chat can be checked.
+    pub checks: bool,
     /// What there is to say about the records of the turns.
     pub records: Option<SharedString>,
     /// What the window can do about the last turn, where it failed.

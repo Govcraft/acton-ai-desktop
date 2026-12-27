@@ -26,6 +26,7 @@ use acton_ai::record::{
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 
+use crate::checks::{Checker, Desk};
 use crate::library::OpenChat;
 
 /// How long the engine gets to say what a record holds and that one is
@@ -122,26 +123,32 @@ pub struct Keeper {
     /// The most all records may take, in MB. 0 for no limit.
     limit_mb: u64,
     about: About,
+    /// Who keeps a turn as a case, out of its record.
+    cases: Desk,
 }
 
 impl Keeper {
     /// Starts it for the turns of this engine.
     ///
     /// `limit_mb` is the most all records may take, 0 for no limit. `None`
-    /// keeps none, and neither does a chat that is saved nowhere.
+    /// keeps none, and neither does a chat that is saved nowhere. A model
+    /// proposes checks for a turn only where `suggests` says so.
     pub async fn start(
         ai: &ActonAI,
         chat: Option<&OpenChat>,
         limit_mb: Option<u64>,
         about: About,
+        suggests: bool,
     ) -> Option<Self> {
         let place = chat.and_then(OpenChat::records)?;
         let limit_mb = limit_mb?;
         let records = TurnRecords::start(ai, place.with_limit_mb(limit_mb)).await;
+        let cases = Desk::start(ai, &records, &about.workspace, suggests).await;
         Some(Self {
             records,
             limit_mb,
             about,
+            cases,
         })
     }
 
@@ -169,6 +176,7 @@ impl Keeper {
                 records: self.records.clone(),
                 conversation: conversation.clone(),
                 limit_mb: self.limit_mb,
+                checker: self.cases.of(conversation),
             }),
         }
     }
@@ -188,9 +196,17 @@ struct Keeping {
     conversation: ConversationId,
     /// The most all records may take, in MB. 0 for no limit.
     limit_mb: u64,
+    checker: Checker,
 }
 
 impl Recording {
+    /// Who holds the chat's turns to checks. `None` where no records are
+    /// kept: a turn is checked by its record.
+    #[must_use]
+    pub fn checker(&self) -> Option<&Checker> {
+        self.keeping.as_ref().map(|keeping| &keeping.checker)
+    }
+
     /// The engine's actor that writes them, for the session of the chat.
     /// `None` where none are kept.
     #[must_use]
@@ -294,7 +310,7 @@ pub(crate) mod tests {
     }
 
     /// The record of a turn that asked these providers for these models.
-    fn asked(asked_for: &[(&str, &str)]) -> RunRecord {
+    pub(crate) fn asked(asked_for: &[(&str, &str)]) -> RunRecord {
         let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
         let rounds: Vec<serde_json::Value> = asked_for
             .iter()

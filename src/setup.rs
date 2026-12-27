@@ -161,8 +161,9 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 ///
 /// Of the `acton-ai` command's own settings, `[cli]`, what the person said
 /// about chats of any kind is kept: whether they are called back to one,
-/// and whether a record of each turn is kept and how much room the records
-/// may take.
+/// whether a record of each turn is kept and how much room the records may
+/// take, the same for the copies of changed files, and whether a model is
+/// asked for suggestions.
 ///
 /// Everything else is left out on purpose. The rest of `[cli]` is the
 /// command's. Four of those settings are read on their own: what the
@@ -199,9 +200,10 @@ fn of_chats(cli: &CliFileConfig) -> Option<CliFileConfig> {
         record_chat_max_mb,
         keep_changes,
         keep_changes_max_mb,
+        suggestions,
         ..
     } = cli;
-    let any = [notify, record_chat, keep_changes]
+    let any = [notify, record_chat, keep_changes, suggestions]
         .iter()
         .any(Option::is_some)
         || [record_chat_max_mb, keep_changes_max_mb]
@@ -213,6 +215,7 @@ fn of_chats(cli: &CliFileConfig) -> Option<CliFileConfig> {
         record_chat_max_mb,
         keep_changes,
         keep_changes_max_mb,
+        suggestions,
         ..CliFileConfig::default()
     })
 }
@@ -251,6 +254,18 @@ pub fn calls_back(config: &ActonAIConfig) -> bool {
         .cli
         .as_ref()
         .and_then(|cli| cli.notify)
+        .unwrap_or(true)
+}
+
+/// Whether a setup lets a chat ask the model for suggestions, such as what
+/// a right answer must have, as the `acton-ai` command reads it. Each is a
+/// request of its own.
+#[must_use]
+pub fn suggests(config: &ActonAIConfig) -> bool {
+    config
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.suggestions)
         .unwrap_or(true)
 }
 
@@ -917,6 +932,18 @@ approval = "auto"
         assert!(calls("[cli]\napproval = \"ask\"\n")?);
         assert!(calls("[cli]\nnotify = true\n")?);
         assert!(!calls("[cli]\nnotify = false\n")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_has_the_model_suggest_checks_unless_it_says_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let suggests =
+            |text: &str| acton_ai::config::from_str(text).map(|whole| suggests(&chat_only(whole)));
+        assert!(suggests("")?);
+        assert!(suggests("[cli]\nnotify = false\n")?);
+        assert!(suggests("[cli]\nsuggestions = true\n")?);
+        assert!(!suggests("[cli]\nsuggestions = false\n")?);
         Ok(())
     }
 

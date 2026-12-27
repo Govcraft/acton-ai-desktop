@@ -82,6 +82,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Leave a chat in which something still runs | `/sessions` and `/new` ask first, and name what stops | **Open**, **New chat** and **Choose a folder** ask first, in a card above the message box that names what stops. Messages that wait come along in the message box |
 | Be asked before an earlier chat goes to a provider that has not had it | `/sessions` asks | **Open** asks, by the same rule |
 | Go on with a chat of another folder | `/sessions NAME` does not go to one: start `acton-ai chat` there | **Open** goes on with it in its own folder, and a line in the chat says so, with a way back. When that folder can't be used, the app asks whether to open the chat in the folder the window shows |
+| Keep a question as a test case, with what a right answer must have | `/case` proposes checks, and `/case keep` adds the question to `cases.jsonl` in the project. `acton-ai eval chat --dataset cases.jsonl` asks it again | **Check this answer** under the last question. You write the checks there or have the model propose some, see at once which ones the answer passes, and keep them in the same file. `suggestions = false` under `[cli]` has no model asked, in both |
 | Delete an earlier chat | `acton-ai session delete NAME`, which names everything of it that could not be removed | **Delete** on the chat's card. The sidebar names everything of it that could not be removed |
 | Read back what was said | `/history` | Scroll up |
 | Work in another folder | `--workspace DIR` | `--workspace DIR`, or **Choose a folder** |
@@ -89,17 +90,16 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the options, or the version | `acton-ai chat --help`, `acton-ai --version` | `acton-ai-desktop --help`, `acton-ai-desktop --version` |
 | Leave | `/exit` or Ctrl+D | Close the window |
 
-These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds`, `tool_timeout_secs` and `date_in_prompt` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat`, `record_chat_max_mb`, `keep_changes` and `keep_changes_max_mb` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
+These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds`, `tool_timeout_secs` and `date_in_prompt` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat`, `record_chat_max_mb`, `keep_changes`, `keep_changes_max_mb` and `suggestions` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 The app follows edits to its own setup file while it runs, and **Settings** says what counts at once, what waits and what was not taken. It does not follow the command's file.
 
 ## Waiting for the library
 
-Both of these work from the record of a turn, which the app now keeps. The parts of the library that carry them out are being made.
+This works from the record of a turn, which the app keeps. The library has the parts that carry it out, and the window's side is being made.
 
 | What | How to see it in the command |
 | --- | --- |
-| Keep a turn as a test case | `/case`, then `/case keep` |
 | Run a turn several more times | `/again 3` |
 
 ## Different on purpose

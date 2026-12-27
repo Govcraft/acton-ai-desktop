@@ -50,6 +50,7 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         }),
         "cli.agents_md" => Some(OF_THE_FILES.to_owned()),
         "cli.notify" => Some(OF_THE_CALLS.to_owned()),
+        "cli.suggestions" => Some(OF_THE_CHECKS.to_owned()),
         "cli.record_chat_max_mb" => Some(OF_THE_RECORDS.to_owned()),
         "cli.keep_changes" | "cli.keep_changes_max_mb" => Some(OF_THE_COPIES.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
@@ -225,7 +226,7 @@ fn is_a_switch(table: &str, name: &str) -> bool {
         (table, name),
         ("context", "auto_compact")
             | ("defaults", "date_in_prompt")
-            | ("cli", "keep_changes" | "notify")
+            | ("cli", "keep_changes" | "notify" | "suggestions")
             | ("web_search", "latest_release")
     )
 }
@@ -306,6 +307,10 @@ const OF_THE_FILES: &str = "In this window you are asked before a project's file
 /// chat stands is shown either way: that calls nobody.
 const OF_THE_CALLS: &str = "This window sends notifications by it. The mark beside the chat and in \
     the window's title is there either way.";
+
+/// The same, for what a model is asked beside the chat.
+const OF_THE_CHECKS: &str = "This window goes by it: off, the page that checks an answer does not \
+    offer to ask the model what a right one must have. It never asks without a press.";
 
 /// The engine is told what the file says, and the app goes by it, in a
 /// folder of its own.
@@ -741,6 +746,7 @@ mod tests {
             &["defaults", "date_in_prompt"],
             &["cli", "keep_changes"],
             &["cli", "notify"],
+            &["cli", "suggestions"],
             &["web_search", "latest_release"],
         ];
         let numbers = numbers.map(|path| (plain(path, whole()), Offer::Change));
@@ -767,7 +773,7 @@ mod tests {
         for path in [
             &["sandbox", "enabled"][..],
             &["cli", "agents_md"],
-            &["cli", "suggestions"],
+            &["cli", "record"],
             &["budget", "allow_unpriced"],
         ] {
             let entry = Entry {
@@ -915,6 +921,8 @@ mod tests {
         // One of them the app goes by, in its own way.
         let calls = here(&entry("cli.notify", "on"), &answers, &no_tools());
         assert_eq!(calls.as_deref(), Some(OF_THE_CALLS));
+        let checks = here(&entry("cli.suggestions", "on"), &answers, &no_tools());
+        assert_eq!(checks.as_deref(), Some(OF_THE_CHECKS));
         let records = here(
             &entry("cli.record_chat_max_mb", "1024"),
             &answers,

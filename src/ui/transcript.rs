@@ -20,6 +20,7 @@ use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div,
 
 use super::back;
 use super::calls::{self, Part, Tooling};
+use super::check;
 use super::format;
 use super::mentions;
 use super::own_command;
@@ -208,10 +209,11 @@ const fn retry_label(retry: Retry, after_command: bool) -> &'static str {
 }
 
 /// The buttons under the last turn: one puts its question to the model
-/// again, one opens what the model was sent for it, and between them are
-/// the steps that may put a failure right.
+/// again, one opens what the model was sent for it and one checks its
+/// answer. After the first are the steps that may put a failure right.
 fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
-    let label = retry_label(retry, turn.command().is_some());
+    let command = turn.command().is_some();
+    let label = retry_label(retry, command);
     let turn = turn.number;
     let window = tooling.window.clone();
     let fixes = tooling.fixes.iter().enumerate().map(|(index, fix)| {
@@ -237,6 +239,17 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
                 let _ = window.update(cx, |window, cx| window.toggle_sent(app, cx));
             })
     });
+    let checks = (tooling.checks && !command).then(|| {
+        let window = tooling.window.clone();
+        Button::new(SharedString::from(format!("check-{turn}")))
+            .label(check::NAME)
+            .ghost()
+            .xsmall()
+            .on_click(move |_, app, cx| {
+                // Fails only when the window has closed.
+                let _ = window.update(cx, |window, cx| window.toggle_check(app, cx));
+            })
+    });
     h_flex()
         .flex_wrap()
         .pl(size::INDENT)
@@ -254,6 +267,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
         )
         .children(fixes)
         .children(sent)
+        .children(checks)
 }
 
 /// The answer: what the model wrote as formatted text, with each tool call

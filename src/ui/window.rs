@@ -35,6 +35,7 @@ use super::account::{AccountPanel, Lists};
 use super::back::{self, GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
+use super::check::{self, CheckPage};
 use super::copied::{self, Beside, Looked, Unsent};
 use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
@@ -64,7 +65,7 @@ use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
     Answer, ApprovalId, Back, Came, ChatView, EntryId, Intent, NotTaken, Queue, Returned, Stands,
-    Step, ToolCall, Verdict, WasSent, Went,
+    Step, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Shutdown};
 use crate::instructions::{
@@ -139,6 +140,8 @@ enum Front {
     Help,
     /// What the model was sent.
     Sent,
+    /// An answer, and what a right one must have.
+    Check,
 }
 
 impl Front {
@@ -405,6 +408,13 @@ pub struct ChatWindow {
     /// What a turn sent the model: the last one, or the one the person
     /// looks at.
     sent: Option<WasSent>,
+    /// The page that checks an answer.
+    check: Entity<CheckPage>,
+    /// What has the keyboard while that page is open and nothing is written
+    /// on it.
+    check_focus: FocusHandle,
+    /// Whether an answer in this chat can be checked.
+    checks: bool,
     /// What there is to say about the records of the turns.
     records: Option<News>,
     /// What can go back to an earlier message in this chat.
@@ -826,6 +836,7 @@ impl ChatWindow {
             intents.send(Intent::GoOn);
         }
 
+        let check = cx.new(|_| CheckPage::new(intents.clone()));
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
         // last one.
@@ -884,6 +895,9 @@ impl ChatWindow {
             front: Front::Chat,
             help_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
+            check,
+            check_focus: cx.focus_handle(),
+            checks: view.check.is_some(),
             sent: view.sent,
             records: view.records,
             goes_back,
@@ -958,6 +972,15 @@ impl ChatWindow {
         this.put_pictures(pictures, false, window, cx);
         cx.on_release(|this, cx| {
             this.take_pictures(cx);
+        })
+        .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            // A button or a field on a page went away as it was used, and
+            // the keyboard with it. The page has it back, so that Escape
+            // still leaves it.
+            if this.front != Front::Chat {
+                this.focus_front(window, cx);
+            }
         })
         .detach();
         this
@@ -1747,6 +1770,12 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Sent), window, cx);
     }
 
+    /// Opens the page that checks an answer, with that of the last turn, or
+    /// goes back to the chat.
+    pub(super) fn toggle_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Check), window, cx);
+    }
+
     /// Has the page show what another turn sent, or the last one.
     pub(super) fn look_at(&self, turn: Option<TurnId>) {
         self.intents.send(Intent::Look { turn });
@@ -1768,9 +1797,7 @@ impl ChatWindow {
         self.front = front;
         self.leave_the_search(cx);
         match front {
-            Front::Chat => self
-                .composer
-                .update(cx, |composer, cx| composer.focus(window, cx)),
+            Front::Chat | Front::Help | Front::Sent => {}
             Front::Settings => {
                 self.reveal.rewind();
                 // A change that waits for a word is what the page is open
@@ -1783,12 +1810,24 @@ impl ChatWindow {
                 {
                     self.reveal.show(&asked.key);
                 }
-                window.focus(&self.settings_focus, cx);
             }
+            Front::Check => self.intents.send(Intent::Check { which: Which::Last }),
+        }
+        self.focus_front(window, cx);
+        cx.notify();
+    }
+
+    /// Gives the keyboard to what is in front.
+    fn focus_front(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.front {
+            Front::Chat => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+            Front::Settings => window.focus(&self.settings_focus, cx),
             Front::Help => window.focus(&self.help_focus, cx),
             Front::Sent => window.focus(&self.sent_focus, cx),
+            Front::Check => window.focus(&self.check_focus, cx),
         }
-        cx.notify();
     }
 
     /// Lets go of what was begun on the settings page. A value that was
@@ -2768,6 +2807,12 @@ impl ChatWindow {
         self.unpriced = Arc::clone(&view.unpriced);
         self.remedies = Arc::clone(&view.remedies);
         self.sent.clone_from(&view.sent);
+        self.checks = view.check.is_some();
+        let turns = Rc::clone(&self.turns);
+        self.check.update(cx, |page, cx| {
+            let number = |turn: &TurnId| turns::number_of(&turns, &turn.to_string());
+            page.take(view.check.as_ref(), number, window, cx);
+        });
         self.records.clone_from(&view.records);
         if let (Some(searching), Some(typed)) = (&mut self.searching, &view.typed_elsewhere) {
             searching.hears(typed);
@@ -4049,6 +4094,17 @@ impl ChatWindow {
         )
     }
 
+    /// The answer that is checked, in the place of the chat.
+    fn check_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        check::pane(
+            &self.check,
+            self.behind().as_ref(),
+            &self.check_focus,
+            palette,
+            cx,
+        )
+    }
+
     /// The settings, in the place of the chat.
     fn settings_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         let home = chrome::home();
@@ -4221,6 +4277,7 @@ impl ChatWindow {
             servers: self.tools.servers().into(),
             reasons: Rc::new(self.written(cx)),
             sent: self.sent.is_some(),
+            checks: self.checks,
             records: self
                 .records
                 .as_ref()
@@ -4604,6 +4661,11 @@ impl Render for ChatWindow {
                             .min_w_0()
                             .h_full()
                             .child(self.sent_pane(palette, cx)),
+                        Front::Check => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.check_pane(palette, cx)),
                         Front::Chat => v_flex()
                             .flex_1()
                             .min_w_0()

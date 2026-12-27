@@ -248,6 +248,9 @@ impl LLMClient for ScriptedModel {
         } else {
             StopReason::ToolUse
         };
+        if !self.pace.first.is_zero() {
+            tokio::time::sleep(self.pace.first).await;
+        }
         Ok(LLMClientResponse::new(reply.to_owned(), stop)
             .with_tool_calls(calls)
             .with_usage(usage))

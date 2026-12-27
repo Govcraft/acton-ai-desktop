@@ -1,6 +1,7 @@
 //! One conversation: its state machine and the actors that run it.
 
 mod back;
+mod checking;
 pub mod drawing;
 pub mod front;
 mod intent;
@@ -12,6 +13,7 @@ pub mod state;
 pub mod tools;
 
 pub use back::{Back, Came, Offer, Stands, Went};
+pub use checking::{Checking, Keeping, Proposing, Which};
 pub use intent::Intent;
 pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};

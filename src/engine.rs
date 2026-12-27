@@ -949,6 +949,12 @@ impl Engine {
             Model::Configured(config) => setup::calls_back(config),
             Model::Signed(signed) => setup::calls_back(&signed.config),
         };
+        // Whether it lets the model be asked what a right answer must have.
+        let suggests = match &model {
+            Model::Scripted(_) => true,
+            Model::Configured(config) => setup::suggests(config),
+            Model::Signed(signed) => setup::suggests(&signed.config),
+        };
         // How much room the records of the turns may take, where the setup
         // wants them kept.
         let records_limit = match &model {
@@ -1094,7 +1100,7 @@ impl Engine {
             memory: remembering.map(|memory| MemoryUse::of(memory.told())),
         };
         let kept = saved.as_ref().filter(|_| taken.is_some());
-        let records = records::Keeper::start(&ai, kept, records_limit, about).await;
+        let records = records::Keeper::start(&ai, kept, records_limit, about, suggests).await;
         let typed = typed::start(&ai, kept).await;
         // Only the tools change files, so a chat without them has no use
         // for copies.
@@ -1205,6 +1211,7 @@ impl Engine {
             leaving: None,
             always: Arc::default(),
             typed_elsewhere: None,
+            check: None,
         });
 
         let config = ActorConfig::for_supervised_child(

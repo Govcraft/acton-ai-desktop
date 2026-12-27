@@ -359,6 +359,8 @@ pub mod size {
     /// The most width a page of figures takes, so that a figure stays near
     /// what it is the figure of.
     pub const FIGURES: Pixels = px(640.0);
+    /// The most of an answer that is shown at once where it is checked.
+    pub const ANSWER: Pixels = px(260.0);
     /// The least of it that a low window leaves.
     pub const READING_LEAST: Pixels = px(72.0);
 }

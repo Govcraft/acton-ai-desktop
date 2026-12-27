@@ -32,6 +32,7 @@ use acton_ai::types::ProposalId;
 use serde_json::Value;
 
 use super::back::{Back, Came};
+use super::checking::Checking;
 use super::look::WasSent;
 use super::noted::{CUT_SHORT, agents_call, receipt, restored_call, within};
 use super::proposal::Proposal;
@@ -101,6 +102,8 @@ pub struct Known {
     pub answered: Arc<[AskedCall]>,
     /// See [`ChatView::typed_elsewhere`].
     pub typed_elsewhere: Option<Elsewhere>,
+    /// See [`ChatView::check`].
+    pub check: Option<Checking>,
 }
 
 /// What there is to say of one row that the engine's row does not hold.
@@ -290,6 +293,7 @@ impl Drawing {
             leaving: view.leaving(),
             always: Arc::clone(&known.always),
             typed_elsewhere: known.typed_elsewhere.clone(),
+            check: known.check.clone(),
         }
     }
 

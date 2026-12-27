@@ -262,6 +262,16 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 
 `notify = false` under `[cli]` in the setup file turns the notifications off, as it does for the `acton-ai` command. A change to it counts from the next start of the app. The card and the title go on saying how the chat stands.
 
+### Checking an answer
+
+**Check this answer**, under the last question, opens a page with the answer and room for what a right one must have: words it contains or must not contain, an exact text, a pattern, JSON, and tools it must or must not have called. Each check says at once whether this answer passes it. **Earlier turn** goes to any other turn that has a record.
+
+- **Ask the model to propose checks** has the model of the turn think of some. That is a request of its own and costs what a short question costs. What it proposes is added to the page for you to change or remove. Nothing is kept by itself. `suggestions = false` under `[cli]` in your setup file takes the button away.
+- **Keep** adds the question with its checks to `cases.jsonl` in the chat's folder, or in the folder the app was started in when the chat has none. The page names the file. It is the file that `/case` of the `acton-ai` command writes to, and the page has the command that asks every question in it again: after a change to a prompt or a model it says which answers are still right.
+- When tools had worked in the chat before the question, the page lists their calls with how much each returned, and you choose whether the results go into the file. They can hold what was in your files, so read the file before you share it.
+- An answer that misses a check can be kept too, to see when a later one gets it right.
+- A turn in which you said something while the model worked cannot be kept, and the page says so. A chat without records, as with `record_chat = false`, has no such page.
+
 ### Saved chats
 
 Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. A turn that you stopped, that failed, or that still ran when you left the chat keeps what had arrived of the answer, and says which of these it was. With your next message the model is told that its answer broke off and what it had written, and it goes on with that only when you ask. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.

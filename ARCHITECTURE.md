@@ -583,7 +583,7 @@ flowchart TD
     subgraph engine["Workers: an engine's runtime, one at a time"]
         F["front"]
         S["the engine's session"]
-        TR["turn records, kept files,<br/>typed messages<br/>acton-ai's actors"]
+        TR["turn records, kept files,<br/>typed messages, cases<br/>acton-ai's actors"]
     end
     SH -- "LibraryIntent (queue)" --> L
     L -- "LibraryView (latest value)" --> SH
@@ -638,6 +638,18 @@ The parts, all in `library`:
 - *Deleting is the library's runtime's*, as with the records.
 
 `tests/typed_messages.rs` checks these on real files.
+
+**Checking an answer is the engine's work on those records.** `acton_ai::case::Cases`, an actor in the runtime of the engine that answers, makes a case of a turn: its question, what went before it and what a right answer must have. It adds the case to a file in the project and asks a model for checks. `checks` is the app's side of it and draws nothing.
+
+- *The checks as a person writes them are lines.* `checks::draft` holds a kind and a text for each, puts them to the answer the way the engine will (`judge`) and turns them into the engine's `Expect` and back. These are pure functions, so another front end can judge as somebody types without asking an actor. The window keeps what is being written, for each turn it was written for.
+- *What is known of the turn on the page is the front's.* `chat::checking::Checking` holds which turn is shown, what was proposed and whether the case was kept, and the view carries it. `Intent::Check` names a turn or the last one, and `ProposeCheck`, `SkipCheck` and `KeepCheck` are about the turn that is shown.
+- *No handler waits.* Each of these starts a tracked task that asks the engine and sends the answer back as a message with the turn it is about (`ToCheck`, `CheckCame`, `CheckKept`). An answer about a turn the person has left is not shown as another's, and one that comes after **Skip** is dropped, also when the model is being asked about the same turn again.
+- *One asking at a time, and one task for each.* The engine skips whatever is asked for a conversation, so a skip that came too late would stop the next question. The task that asks is therefore the one that skips (`checks::Asking`), and the next one begins when it is over. Closing the engine skips what is still asked, so nobody waits for a slow model to leave.
+- *A model is asked only when the person presses the button*, and never where the setup says `suggestions = false`: then the engine's actor is started without them.
+- *What earlier tools returned goes into the file only by the person's choice.* The page lists the calls with their sizes, and `KeepCheck` carries the answer (`EarlierCalls`). Without one the engine keeps nothing.
+- *Whether the case was added can be unknown.* The engine gets thirty seconds, and what takes longer goes on. The page then says that it is not known, and does not call it failed.
+
+`tests/checked_answers.rs` checks these on real files.
 
 **The copies of changed files are the engine's too.** `acton_ai::kept_files::KeptFiles`, an actor in the runtime of the engine that answers, copies a file before `write_file` or `edit_file` changes it, to `kept/<conversation>/` beside the chats. It counts the commands that ran, because nobody knows what those change. `copies` is the app's side of it and draws nothing.
 

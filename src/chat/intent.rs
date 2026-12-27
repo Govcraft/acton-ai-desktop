@@ -2,10 +2,12 @@
 
 use std::path::PathBuf;
 
+use acton_ai::case::{EarlierCalls, Expect};
 use acton_ai::messages::Image;
 use acton_ai::types::{ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 
+use super::checking::Which;
 use super::proposal::Verdict;
 #[cfg(doc)]
 use super::state::ChatView;
@@ -91,6 +93,27 @@ pub enum Intent {
     Look {
         /// The turn, or `None` for the last one.
         turn: Option<TurnId>,
+    },
+    /// Have the answer of a turn at hand, to hold it to checks. The view has
+    /// it once the turn's record is read.
+    Check {
+        /// The turn.
+        which: Which,
+    },
+    /// Ask a model what a right answer to that turn's question must have.
+    /// It is a request of its own.
+    ProposeCheck,
+    /// Do not wait for that any longer.
+    SkipCheck,
+    /// Keep the turn as a case with these checks.
+    KeepCheck {
+        /// The turn. Nothing is kept when another one is at hand by now.
+        turn: TurnId,
+        /// What a right answer must have.
+        expect: Box<Expect>,
+        /// What becomes of the tool work before the turn. `None` where
+        /// there was none.
+        earlier: Option<EarlierCalls>,
     },
     /// Look at what going back to before a message would do. Nothing goes
     /// back yet. Does nothing while something runs.

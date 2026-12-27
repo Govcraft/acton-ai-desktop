@@ -11,6 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
 
 use super::back::GoesBack;
+use super::check;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
 use crate::memory::MemoryView;
@@ -173,6 +174,12 @@ fn in_the_chat(tools: &Tools, goes_back: GoesBack) -> Vec<Entry> {
             "Under the last question: what the request carried, and what of the chat the \
              model no longer had. It says where the turn's record is. Earlier turns are \
              there too when they are on record.",
+        )),
+        Some(entry(
+            check::NAME,
+            "Under the last question, when it is on record: write down what a right answer must \
+             have and see whether this one has it. You can keep that with the question in \
+             cases.jsonl, for acton-ai eval to ask again. Earlier turns are there too.",
         )),
         going_back(goes_back).map(|does| entry("Go back", does)),
         Some(entry(

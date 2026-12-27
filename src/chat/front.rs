@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
+use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::input::{KeepTyped, ReadTyped, TypedRead};
@@ -49,6 +50,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
 use super::back::{Back, Offer, Outcome, Stands};
+use super::checking::{Ask, Checking, Which};
 use super::drawing::{self, Drawing, OfRow, Printed};
 use super::intent::Intent;
 use super::look::Look;
@@ -58,6 +60,7 @@ use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
+use crate::checks::{self, Asking, Checker};
 use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
 use crate::opening::{Again, Open, OpenAgain, Standing};
@@ -199,6 +202,27 @@ struct IsWritten {
     written: Written,
 }
 
+/// What the records say of a turn that is to be checked.
+#[acton_message]
+struct ToCheck {
+    asked: Which,
+    answer: Result<Option<checks::Turn>, Arc<str>>,
+}
+
+/// What a model says a right answer to a turn's question must have.
+#[acton_message]
+struct CheckCame {
+    ask: Ask,
+    answer: Result<CheckProposal, checks::Not>,
+}
+
+/// What became of keeping a turn as a case.
+#[acton_message]
+struct CheckKept {
+    turn: TurnId,
+    answer: Result<Kept, checks::Not>,
+}
+
 /// What was changed since the message the person thinks of going back to.
 #[acton_message]
 struct Found {
@@ -275,6 +299,8 @@ pub struct Front {
     /// The questions that were answered with the "always" from another
     /// engine, by the session's names for them.
     settled: BTreeSet<u64>,
+    /// The last time a model was asked for a check.
+    asking: Option<Asking>,
     /// Says to this incarnation's tasks that it is stopping.
     stopping: CancellationToken,
 }
@@ -301,6 +327,7 @@ pub fn configure(
         before.context = None;
         before.records = None;
         before.back = None;
+        before.check = None;
     }
     let models = start.roster.known();
     let model = &mut front.model;
@@ -327,6 +354,10 @@ pub fn configure(
         returned: before.returned,
         not_taken: before.not_taken,
         rows: Arc::new(drawing::known_of(&before.settled)),
+        check: match before.check {
+            Some(check) => Some(check.without_answers()),
+            None => open.recording.checker().map(Checking::with),
+        },
         ..drawing::Known::default()
     };
     model.models = models;
@@ -339,6 +370,7 @@ pub fn configure(
     of_the_engine(front);
     of_the_records(front);
     of_going_back(front);
+    of_the_checks(front);
 
     // The window may already be open, so show the chat as it is. The
     // changes are subscribed to before the keeper is asked what it holds,
@@ -628,6 +660,97 @@ fn of_going_back(front: &mut ManagedActor<Idle, Front>) {
         });
 }
 
+/// What comes back about the turn the person checks.
+fn of_the_checks(front: &mut ManagedActor<Idle, Front>) {
+    front
+        .mutate_on_sync::<ToCheck>(|actor, ctx| {
+            let ToCheck { asked, answer } = ctx.message().clone();
+            let check = actor.model.known.check.as_mut();
+            if check.is_some_and(|check| check.read(&asked, answer)) {
+                ask_no_model(&actor.model);
+            }
+            publish(actor);
+        })
+        .mutate_on_sync::<CheckCame>(|actor, ctx| {
+            let CheckCame { ask, answer } = ctx.message().clone();
+            if let Some(check) = &mut actor.model.known.check {
+                check.proposed(&ask, answer);
+            }
+            publish(actor);
+        })
+        .mutate_on_sync::<CheckKept>(|actor, ctx| {
+            let CheckKept { turn, answer } = ctx.message().clone();
+            if let Some(check) = &mut actor.model.known.check {
+                check.kept(&turn, answer);
+            }
+            publish(actor);
+        });
+}
+
+fn checker(actor: &Running) -> Option<Checker> {
+    actor.model.open.as_ref()?.recording.checker().cloned()
+}
+
+/// Has the record of a turn read, to check its answer.
+fn to_check(actor: &mut Running, which: &Which) {
+    let checker = checker(actor);
+    let check = actor.model.known.check.as_mut();
+    if let Some(checker) = checker
+        && check.is_some_and(|check| check.go_to(which))
+    {
+        let asked = which.clone();
+        tell_the_front(actor, async move {
+            let answer = checker.turn(asked.clone().id()).await;
+            ToCheck { asked, answer }
+        });
+    }
+}
+
+/// Asks a model for a check of the turn at hand.
+fn propose_a_check(actor: &mut Running) {
+    let checker = checker(actor);
+    let check = actor.model.known.check.as_mut();
+    if let Some(checker) = checker
+        && let Some(ask) = check.and_then(Checking::propose)
+    {
+        let asking = Asking::default();
+        let before = actor.model.asking.replace(asking.clone());
+        tell_the_front(actor, async move {
+            let answer = checker.propose(ask.turn.clone(), asking, before).await;
+            CheckCame { ask, answer }
+        });
+    }
+}
+
+/// Has the engine stop asking a model for a check. The task that asked
+/// hears of that, and the chat has gone on by then.
+fn ask_no_model(model: &Front) {
+    if let Some(asking) = &model.asking {
+        asking.give_up();
+    }
+}
+
+/// Keeps the turn at hand as a case. That goes on when the front stops: the
+/// person asked for it.
+fn keep_as_a_case(
+    actor: &mut Running,
+    turn: TurnId,
+    expect: Expect,
+    earlier: Option<EarlierCalls>,
+) {
+    let checker = checker(actor);
+    let check = actor.model.known.check.as_mut();
+    if let Some(checker) = checker
+        && check.is_some_and(|check| check.keep(&turn, &expect))
+    {
+        let front = actor.handle().clone();
+        drop(actor.handle().tracker().spawn(async move {
+            let answer = checker.keep(turn.clone(), &expect, earlier).await;
+            front.send(CheckKept { turn, answer }).await;
+        }));
+    }
+}
+
 /// Has the chat opened again, where the engine has not said so itself: it
 /// does not when it is not known whether the chat went back. Asking twice
 /// does nothing more. The front is told how that goes, so this only says
@@ -754,6 +877,9 @@ fn turn_over(actor: &mut Running) {
         model.known.back = None;
     }
     if open.nth != model.known.opening {
+        // Nobody would see what a model says about a turn of the last one.
+        ask_no_model(model);
+        model.known.check = open.recording.checker().map(Checking::with);
         model.view = open.session.view();
         model.look = Look::of(None, open.recording.is_kept());
         model.drawing = Drawing::default();
@@ -951,6 +1077,29 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             if let Some(turn) = actor.model.look.go_to(turn.clone()) {
                 read_the_records(actor, Some(turn));
             }
+            None
+        }
+        Intent::Check { which } => {
+            to_check(actor, which);
+            None
+        }
+        Intent::ProposeCheck => {
+            propose_a_check(actor);
+            None
+        }
+        Intent::SkipCheck => {
+            let check = actor.model.known.check.as_mut();
+            if check.is_some_and(Checking::skip) {
+                ask_no_model(&actor.model);
+            }
+            None
+        }
+        Intent::KeepCheck {
+            turn,
+            expect,
+            earlier,
+        } => {
+            keep_as_a_case(actor, turn.clone(), Expect::clone(expect), *earlier);
             None
         }
         Intent::ReadTyped { of } => {

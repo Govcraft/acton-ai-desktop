@@ -64,7 +64,7 @@ pub(super) fn written(files: &[PathBuf], before: &str, in_command: bool) -> Stri
 
 /// `name` as one word of a command. A file's name is anybody's to choose, so
 /// nothing in it may be read as more than a name.
-fn quoted(name: &str) -> String {
+pub(super) fn quoted(name: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c);
     if name.chars().all(plain) {
         name.to_owned()

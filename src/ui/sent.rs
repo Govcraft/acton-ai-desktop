@@ -335,7 +335,7 @@ pub(super) fn pane(
                     v_flex()
                         .max_w(size::FIGURES)
                         .gap(space::S6)
-                        .child(head(cx))
+                        .child(head(NAME, cx))
                         .map(|page| match sent {
                             Some(sent) => page
                                 .child(place(&sent.at, number, cx))
@@ -363,12 +363,12 @@ pub(super) fn pane(
 }
 
 /// The page's name and the way back.
-fn head(cx: &Context<ChatWindow>) -> Div {
+pub(super) fn head(name: &'static str, cx: &Context<ChatWindow>) -> Div {
     h_flex()
         .justify_between()
-        .child(div().typeset(Type::HEADING).child(NAME))
+        .child(div().typeset(Type::HEADING).child(name))
         .child(
-            Button::new("sent-done")
+            Button::new("page-done")
                 .label("Done")
                 .accessibility_label("Back to the chat")
                 .ghost()
@@ -540,7 +540,7 @@ fn record(file: &Arc<Path>, home: Option<&Path>, palette: Palette) -> Div {
     )
 }
 
-fn section(name: &'static str, body: Div, palette: Palette) -> Div {
+pub(super) fn section(name: &'static str, body: Div, palette: Palette) -> Div {
     v_flex()
         .gap(space::S4)
         .child(
@@ -552,8 +552,9 @@ fn section(name: &'static str, body: Div, palette: Palette) -> Div {
         .child(body)
 }
 
-fn quiet(said: impl Into<SharedString>, palette: Palette) -> Div {
+pub(super) fn quiet(said: impl Into<SharedString>, palette: Palette) -> Div {
     div()
+        .max_w_full()
         .typeset(Type::SMALL)
         .text_color(palette.mute)
         .child(said.into())

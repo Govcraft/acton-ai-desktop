@@ -20,6 +20,7 @@ use acton_ai::types::TurnId;
 
 use super::Queue;
 use super::back::{Back, Came, Stands};
+use super::checking::Checking;
 use super::look::WasSent;
 use super::proposal::Proposal;
 use super::tools::ToolCall;
@@ -483,6 +484,9 @@ pub struct ChatView {
     /// What the person typed in the other chats they look for a message in.
     /// `None` until that is read, and while they look for none.
     pub typed_elsewhere: Option<Elsewhere>,
+    /// The turn the person holds to checks, and what came of that. `None`
+    /// where no turn can be: its record is needed for it.
+    pub check: Option<Checking>,
 }
 
 impl ChatView {
