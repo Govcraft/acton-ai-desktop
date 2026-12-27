@@ -1100,6 +1100,10 @@ fn servers(tools: &Tools, palette: Palette) -> Div {
                         .map(|said| note(said.to_string(), palette)),
                 )
         }))
+        .children(tools.missing().into_iter().flat_map(|missing| {
+            let gone = missing.servers.iter();
+            gone.map(|server| not_there(shown::name(&server.name), &server.why, palette))
+        }))
         .child(note(format::servers_note(tools), palette))
 }
 
@@ -1119,7 +1123,24 @@ fn skills(tools: &Tools, home: Option<&Path>, palette: Palette) -> Div {
                 .child(note(format::skill_purpose(skill), palette))
                 .child(note(format::folder(&skill.file, home), palette))
         }))
+        .children(tools.missing().into_iter().flat_map(|missing| {
+            let gone = missing.skills.iter();
+            gone.map(|skills| not_there(format::folder(&skills.path, home), &skills.why, palette))
+        }))
         .child(note(format::skills_note(tools), palette))
+}
+
+/// Something the setup names that this chat goes without, and why.
+fn not_there(name: String, why: &str, palette: Palette) -> Div {
+    v_flex()
+        .min_w_0()
+        .child(div().typeset(Type::META).child(SharedString::from(name)))
+        .child(
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(format::why_missing(why)),
+        )
 }
 
 /// The changes made since the engine started, the newest first.

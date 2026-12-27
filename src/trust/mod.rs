@@ -33,6 +33,7 @@ use acton_ai::prelude::ActonAIBuilder;
 use acton_ai::safe_defaults::SafeDefaults;
 use acton_ai::tools::sandbox::HardeningMode;
 
+use crate::missing::Missing;
 use crate::servers::Server;
 use crate::skills::Skill;
 
@@ -532,6 +533,8 @@ pub enum Tools {
         /// The skills the model can read. `None` when the setup names no
         /// place to look for any.
         skills: Option<Arc<[Skill]>>,
+        /// The servers and the skills the setup names that did not work.
+        missing: Missing,
     },
 }
 
@@ -592,6 +595,16 @@ impl Tools {
                 ..
             } => skills,
             Self::On { .. } | Self::Off(_) => &[],
+        }
+    }
+
+    /// What the setup names and this chat goes without. `None` when
+    /// nothing is missing.
+    #[must_use]
+    pub fn missing(&self) -> Option<&Missing> {
+        match self {
+            Self::On { missing, .. } => Some(missing).filter(|it| **it != Missing::default()),
+            Self::Off(_) => None,
         }
     }
 
@@ -674,6 +687,7 @@ mod tests {
             safeguards: Safeguards::default(),
             servers: Arc::default(),
             skills: None,
+            missing: Missing::default(),
         };
         tools.rule(Changes::Refuse);
         assert!(
@@ -978,6 +992,7 @@ mod tests {
             },
             servers: Arc::default(),
             skills: None,
+            missing: Missing::default(),
         };
 
         assert_eq!(

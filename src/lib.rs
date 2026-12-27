@@ -40,6 +40,7 @@ pub mod instructions;
 pub mod library;
 pub mod memory;
 pub mod mention;
+pub mod missing;
 pub mod models;
 pub mod number;
 pub mod options;

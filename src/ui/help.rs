@@ -283,6 +283,7 @@ mod tests {
 
     use super::*;
     use crate::memory::{Given, Off};
+    use crate::missing::Missing;
     use crate::trust::{Confinement, NoFolder, Safeguards};
 
     fn on(changes: Changes) -> Tools {
@@ -293,6 +294,7 @@ mod tests {
             safeguards: Safeguards::default(),
             servers: [].into(),
             skills: None,
+            missing: Missing::default(),
         }
     }
 

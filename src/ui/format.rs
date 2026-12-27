@@ -436,6 +436,11 @@ pub fn servers_note(tools: &Tools) -> &'static str {
         Tools::Off(_) => {
             "The model has no tools in this chat, so no MCP server of the setup file is started."
         }
+        Tools::On {
+            servers, missing, ..
+        } if servers.is_empty() && !missing.servers.is_empty() => {
+            "None is running. The app tries again with the next chat."
+        }
         Tools::On { servers, .. } if servers.is_empty() => {
             "The setup file names none. A [mcp_servers.NAME] section adds one, and the app \
              starts it with the next chat."
@@ -486,6 +491,13 @@ pub fn skills_note(tools: &Tools) -> &'static str {
         }
         Tools::On {
             skills: Some(skills),
+            missing,
+            ..
+        } if skills.is_empty() && !missing.skills.is_empty() => {
+            "No skill was read. The app looks again with the next chat."
+        }
+        Tools::On {
+            skills: Some(skills),
             ..
         } if skills.is_empty() => {
             "No skill was found where the setup file says to look. A skill is a file ending in \
@@ -506,6 +518,49 @@ pub fn skills_note(tools: &Tools) -> &'static str {
             }
         },
     }
+}
+
+/// The most of a reason that is shown.
+const WHY_MAX: usize = 300;
+
+/// Why something the setup names is not there, for the settings page.
+#[must_use]
+pub fn why_missing(why: &str) -> String {
+    format!("Not in this chat. {}", shown::one_line(why, WHY_MAX))
+}
+
+/// What the window says under the header of a chat that goes without
+/// something the setup names. The settings page has the reasons.
+#[must_use]
+pub fn missing_line(tools: &Tools) -> Option<String> {
+    let missing = tools.missing()?;
+    let servers: Vec<String> = missing
+        .servers
+        .iter()
+        .map(|server| shown::name(&server.name))
+        .collect();
+    let servers = match servers.as_slice() {
+        [] => None,
+        [one] => Some(format!(
+            "The MCP server {one} did not start, so the model has none of its tools."
+        )),
+        many => Some(format!(
+            "These MCP servers did not start, so the model has none of their tools: {}.",
+            many.join(", ")
+        )),
+    };
+    let skills = match missing.skills.len() {
+        0 => None,
+        1 => Some("A place the setup names for skills could not be read.".to_owned()),
+        many => Some(format!(
+            "{many} places the setup names for skills could not be read."
+        )),
+    };
+    let said: Vec<String> = servers.into_iter().chain(skills).collect();
+    Some(format!(
+        "{} Settings says why. The app tries again with the next chat.",
+        said.join(" ")
+    ))
 }
 
 /// What the window says about a sign-in inside the tools' folder, a line
@@ -1166,6 +1221,7 @@ mod tests {
 
     use super::*;
     use crate::caps::Against;
+    use crate::missing::Missing;
     use crate::models::Standing;
 
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
@@ -1669,6 +1725,7 @@ mod tests {
             safeguards: Safeguards::default(),
             servers,
             skills: None,
+            missing: Missing::default(),
         };
         let one = || {
             Arc::from([server(
@@ -1714,6 +1771,7 @@ mod tests {
             safeguards: Safeguards::default(),
             servers: Arc::default(),
             skills,
+            missing: Missing::default(),
         };
         let one = || Some(Arc::from([skill("Write release notes.")]));
 
@@ -1723,6 +1781,56 @@ mod tests {
         assert!(skills_note(&tools(Changes::Ask, one())).contains("without a question"));
         assert!(skills_note(&tools(Changes::Refuse, one())).contains("still refused"));
         assert!(skills_note(&tools(Changes::AsListed, one())).contains("activate_skill"));
+    }
+
+    #[test]
+    fn a_chat_that_goes_without_something_says_what_it_is() {
+        use crate::missing;
+        use crate::trust::{Confinement, NoFolder, Safeguards};
+
+        let tools = |servers: &[&str], paths: &[&str]| Tools::On {
+            folder: PathBuf::from("/home/dana"),
+            confinement: Confinement::Kernel,
+            changes: Changes::Ask,
+            safeguards: Safeguards::default(),
+            servers: Arc::default(),
+            skills: Some(Arc::default()),
+            missing: Missing {
+                servers: servers
+                    .iter()
+                    .map(|name| missing::Server {
+                        name: Arc::from(*name),
+                        why: Arc::from("it is not there"),
+                    })
+                    .collect(),
+                skills: paths
+                    .iter()
+                    .map(|path| missing::Skills {
+                        path: Arc::from(Path::new(path)),
+                        why: Arc::from("it is not there"),
+                    })
+                    .collect(),
+            },
+        };
+
+        assert_eq!(missing_line(&Tools::Off(NoFolder::Home)), None);
+        assert_eq!(missing_line(&tools(&[], &[])), None);
+        let one = missing_line(&tools(&["notes"], &[])).expect("a server is missing");
+        assert!(
+            one.starts_with("The MCP server notes did not start"),
+            "{one}"
+        );
+        assert!(!one.contains("skills"), "{one}");
+        let more = missing_line(&tools(&["docs", "notes"], &["/a", "/b"])).expect("four things");
+        assert!(
+            more.contains("none of their tools: docs, notes. 2 places"),
+            "{more}"
+        );
+
+        // Neither note says that the setup names none.
+        let gone = tools(&["notes"], &["/a"]);
+        assert!(servers_note(&gone).starts_with("None is running"));
+        assert!(skills_note(&gone).starts_with("No skill was read"));
     }
 
     #[test]
@@ -1739,6 +1847,7 @@ mod tests {
             },
             servers: Arc::default(),
             skills: None,
+            missing: Missing::default(),
         };
 
         // Nothing to say in a folder with no sign-in in it.
@@ -1780,6 +1889,7 @@ mod tests {
             safeguards: crate::trust::Safeguards::default(),
             servers: Arc::default(),
             skills: None,
+            missing: Missing::default(),
         };
         let home = Path::new("/home/dana");
         let here = tools("/home/dana/code/acton-ai");

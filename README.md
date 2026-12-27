@@ -332,7 +332,7 @@ The app starts the servers with each chat and stops them with it, as the `acton-
 - **The folder and the sandbox do not hold a server.** They hold the built-in tools. A server is a program with your own rights, or a machine somewhere else, so name only servers you trust. The question about a call to one says so, and names the server where the question about a built-in tool names the folder.
 - You are asked before a call to a server, whatever the tool says it does. "Always allow this tool" is for that one tool until the app closes. `approval = "deny"` refuses the calls, and an `allow` list decides about them by name, such as `mcp__notes__add_note`.
 - Where the model has no tools, no server is started.
-- A server that does not start keeps the model from starting, and the window says which one it was and why.
+- A server that does not start is left out. The chat goes on without its tools, a line under the header names it, and **Settings** says why. The app gives a server 30 seconds and tries again with the next chat.
 
 #### Skills
 
@@ -361,7 +361,7 @@ A folder with a `SKILL.md` is one skill, and the other files in it are not read 
 - The model follows what a skill says, so name only places whose files you trust.
 - Where a `[tool_policy]` lists the tools that may run, the list needs `list_skills` and `activate_skill` too.
 - Where the model has no tools, it is given no skills.
-- A path that is not there keeps the model from starting, and the window says which one. A file that is not a skill is passed over.
+- A path that is not there is left out, and **Settings** names it. A file that is not a skill is passed over.
 
 #### Files and pictures in a message
 

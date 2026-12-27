@@ -43,6 +43,7 @@ use crate::library::{ChatId, OpenChat, Shelf};
 use crate::memory::desk::{self, FactsBridge};
 use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
+use crate::missing::Missing;
 use crate::models::{self, Running};
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
@@ -320,6 +321,8 @@ pub struct Engine {
     servers: Arc<[Server]>,
     /// The skills this engine has read, where the setup says to look.
     skills: Option<Arc<[Skill]>>,
+    /// What the setup names and this engine started without.
+    missing: Missing,
     /// What is remembered about the project, or why this chat has none.
     memory: Result<Remembering, memory::Off>,
     /// The way to the project's facts, for the person to go through.
@@ -574,19 +577,29 @@ fn written_by_the_keeper(source: Option<&Candidate>) -> Option<&Path> {
 
 /// Takes what the engine says while it starts.
 ///
-/// What it says about a sign-in inside the tools' folder goes to the
-/// window, through `said`. The rest is written to the log, as the engine
-/// writes it when nobody listens.
+/// What it says about a sign-in inside the tools' folder, and about a
+/// server or skills it starts without, goes to the window through `said`.
+/// The rest is written to the log, as the engine writes it when nobody
+/// listens.
 fn hearing(
     builder: ActonAIBuilder,
-    said: runtime::mpsc::UnboundedSender<Arc<str>>,
+    said: runtime::mpsc::UnboundedSender<LaunchEvent>,
 ) -> ActonAIBuilder {
     builder.launch_reporter(move |event| match event {
-        LaunchEvent::Safeguard { text } => {
+        // The engine that started is the only one that reads these. One
+        // that did not start has nobody to tell.
+        LaunchEvent::Safeguard { ref text } => {
             tracing::warn!("{text}");
-            // The engine that started is the only one that reads these.
-            // One that did not start has nobody to tell.
-            let _ = said.send(Arc::from(text));
+            let _ = said.send(event);
+        }
+        // Why it failed may name a key, so it is not logged from here.
+        LaunchEvent::McpServerFailed { ref server, .. } => {
+            tracing::warn!(server, "an MCP server did not start");
+            let _ = said.send(event);
+        }
+        LaunchEvent::SkillPathFailed { ref path, .. } => {
+            tracing::warn!(path = %path.display(), "a path for skills could not be read");
+            let _ = said.send(event);
         }
         LaunchEvent::Waiting {
             provider,
@@ -829,9 +842,12 @@ impl Engine {
             .fold(builder, |builder, folder| builder.shield_from_tools(folder));
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
         let ai = hearing(builder, said)
+            .start_without_what_failed()
             .launch()
             .await
             .context("the engine did not start")?;
+        // The engine has started, so it has said all it will.
+        let heard: Vec<LaunchEvent> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
         let safeguards = Safeguards {
             shell_each_time: trust::shell_each_time(
                 ai.shell_needs_asking(),
@@ -841,9 +857,16 @@ impl Engine {
                     trust::system_confines(),
                 ),
             ),
-            // The engine has started, so it has said all it will.
-            notices: std::iter::from_fn(|| heard.try_recv().ok()).collect(),
+            notices: heard
+                .iter()
+                .filter_map(|event| match event {
+                    LaunchEvent::Safeguard { text } => Some(Arc::from(text.as_str())),
+                    _ => None,
+                })
+                .collect(),
         };
+        let secrets = ai.secrets().await;
+        let missing = Missing::told_by(&heard, |text| secrets.taken_out_of(text));
 
         let servers = servers::connected(&ai, &named);
         let skills = skills::read(&ai);
@@ -1164,6 +1187,7 @@ impl Engine {
                 safeguards,
                 servers,
                 skills,
+                missing,
                 memory,
                 facts,
                 mentions,
@@ -1197,6 +1221,7 @@ impl Engine {
                 safeguards: self.safeguards.clone(),
                 servers: Arc::clone(&self.servers),
                 skills: self.skills.clone(),
+                missing: self.missing.clone(),
             },
             (_, _, Some(why)) => Tools::Off(why.clone()),
             _ => Tools::Off(NoFolder::Unusable(

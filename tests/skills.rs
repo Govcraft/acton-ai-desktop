@@ -193,17 +193,25 @@ async fn a_model_without_tools_is_given_no_skills() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_place_that_is_not_there_is_named() -> Outcome {
+async fn a_chat_goes_on_without_a_place_that_is_not_there_and_names_it() -> Outcome {
     let rig = Rig::start(vec![Round::text("Done.")]).await?;
 
-    let Err(problem) = rig.open("[skills]\npaths = [\"gone\"]\n").await else {
-        return Err("the engine started without the skills the setup names".into());
-    };
+    let Opened {
+        engine,
+        tools,
+        mut bridge,
+        ..
+    } = rig
+        .open("[skills]\npaths = [\"gone\"]\n")
+        .await
+        .map_err(named)?;
 
-    let Problem::Unusable { reason, .. } = problem else {
-        return Err(named(problem).into());
-    };
-    let place = rig.folder.path().join("gone");
-    assert!(reason.contains(&place.display().to_string()), "{reason}");
+    let missing = tools.missing().ok_or("a place is missing")?;
+    assert_eq!(missing.skills.len(), 1);
+    assert_eq!(*missing.skills[0].path, *rig.folder.path().join("gone"));
+    assert!(tools.skills().is_empty());
+
+    ask(&mut bridge).await?;
+    engine.shutdown().await?;
     Ok(())
 }

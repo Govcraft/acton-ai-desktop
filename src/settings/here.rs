@@ -230,6 +230,7 @@ mod tests {
 
     use super::*;
     use crate::account::Effort;
+    use crate::missing::Missing;
     use crate::number::Finite;
     use crate::settings::state::Choice;
     use crate::trust::{Confinement, NoFolder, Safeguards};
@@ -265,6 +266,7 @@ mod tests {
             safeguards: Safeguards::default(),
             servers: Arc::default(),
             skills: None,
+            missing: Missing::default(),
         }
     }
 

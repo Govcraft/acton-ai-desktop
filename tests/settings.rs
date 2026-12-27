@@ -13,6 +13,7 @@ use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::chat::state::Answers;
 use acton_ai_desktop::engine::{self, Opened};
+use acton_ai_desktop::missing::Missing;
 use acton_ai_desktop::settings::{
     By, Entry, Feed, Kept, Listing, SettingsView, TELLS_THE_DATE, Was, grouped, here,
 };
@@ -395,6 +396,7 @@ async fn what_the_app_keeps_from_the_engine_reads_as_the_engines_default() -> Ou
         safeguards: Safeguards::default(),
         servers: Arc::default(),
         skills: None,
+        missing: Missing::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
     assert!(said.contains("every change is refused"), "{said}");
@@ -438,6 +440,7 @@ async fn a_file_that_says_auto_is_not_said_to_count_at_the_next_start() -> Outco
         safeguards: Safeguards::default(),
         servers: Arc::default(),
         skills: None,
+        missing: Missing::default(),
     };
     let said = here(approval, &Answers::default(), &tools).ok_or("nothing said")?;
     assert!(said.contains("auto is not followed here"), "{said}");
