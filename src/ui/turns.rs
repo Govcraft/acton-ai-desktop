@@ -213,6 +213,15 @@ impl Turn {
         calls.any(|tool| tool.asking() == Some(approval))
     }
 
+    /// Whether the model's proposal `proposal` is up in this turn.
+    pub fn proposes(&self, proposal: &ProposalId) -> bool {
+        let Answer::Live(live) = &self.answer else {
+            return false;
+        };
+        let up = live.proposal.as_ref();
+        up.is_some_and(|up| up.id == *proposal)
+    }
+
     /// What this turn is doing and for how long, while its answer is
     /// arriving. `None` for a turn that has ended.
     #[must_use]
@@ -782,6 +791,11 @@ mod tests {
             });
         }
         let asked = turns(&asking);
+        let up = asking.live.as_ref().and_then(|live| live.proposal.as_ref());
+        let up = up.map(|proposal| &proposal.id);
+        assert!(up.is_some_and(|id| asked[0].proposes(id)));
+        assert!(!asked[0].proposes(&ProposalId::new()));
+        assert!(up.is_some_and(|id| !shown[0].proposes(id)));
         let resized = Change::Grew {
             added: 0,
             resized: Some(0),

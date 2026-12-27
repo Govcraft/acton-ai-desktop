@@ -150,8 +150,9 @@ A model that has tools can look up its settings, which changes nothing and asks 
 - **Use for now** makes the change from your next message on. An effort holds for as long as this chat is open. New chats, and this one when you open it again, have the effort you picked under the message box. A temperature lasts until you open another chat or close the app. A model the engine was not started with needs another start of the engine, which ends it too.
 - **Save to the app's file** is there for a temperature, when the engine was started from the app's own file. An effort is never saved from here.
 - **Leave it as it is** changes nothing. The same value is not proposed again until you have sent another message.
+- **Leave it and say why** opens a field on the box for why not, or what to do instead. Nothing changes, and what you write goes to the model as your next message, in the same turn. `Enter` there sends it and `Esc` goes back to the buttons.
 
-Only a click answers. `Enter` in the message box never does, and the buttons take no click in the first moment, so that a box that appears under your pointer is not answered by accident. `Esc` or **Stop** takes the proposal away with the turn, and nothing is changed.
+Only the box's own buttons and that field answer. `Enter` in the message box never does, and the buttons take no click in the first moment, so that a box that appears under your pointer is not answered by accident. `Esc` or **Stop** takes the proposal away with the turn, and nothing is changed.
 
 The model can propose nothing else. For any other setting it is told where in the window you change it yourself. If your setup file lists the tools that may run (`[tool_policy] allow`), that list decides: the model has this tool only if the list names `acton_settings`.
 

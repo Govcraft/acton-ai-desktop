@@ -77,13 +77,30 @@ impl Proposal {
 }
 
 /// What the person says to a proposal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Leave the setting as it is.
     No,
+    /// Leave it, with what the person wrote to go with that. The model gets
+    /// it as their next message, in the turn that asked.
+    NoSaying(Arc<str>),
     /// Change it, and write nothing to a file.
     ForNow,
     /// Change it and write it to the app's own file. For a proposal that
     /// cannot be saved this is a yes for now.
     Save,
+}
+
+impl Verdict {
+    /// A no with what the person wrote to go with it. Nothing written is a
+    /// no and no more. It takes as many words as a no to a call does.
+    #[must_use]
+    pub fn no_saying(words: &str) -> Self {
+        let words = words.trim();
+        if words.is_empty() {
+            Self::No
+        } else {
+            Self::NoSaying(Arc::from(words))
+        }
+    }
 }

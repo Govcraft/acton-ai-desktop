@@ -1207,7 +1207,7 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
         }
         Intent::Stop => what_runs(&actor.model.view).map(Parcel::Stop),
         Intent::Answer { approval, answer } => answered(actor, approval, answer),
-        Intent::Judge { proposal, verdict } => judged(actor, proposal, *verdict),
+        Intent::Judge { proposal, verdict } => judged(actor, proposal, verdict),
         Intent::Look { turn } => {
             if let Some(turn) = actor.model.look.go_to(turn.clone()) {
                 read_the_records(actor, Some(turn));
@@ -1627,7 +1627,7 @@ fn answered(actor: &mut Running, approval: &ApprovalId, answer: &Answer) -> Opti
 }
 
 /// The person answered a proposal to change a setting.
-fn judged(actor: &Running, id: &ProposalId, verdict: Verdict) -> Option<Parcel> {
+fn judged(actor: &Running, id: &ProposalId, verdict: &Verdict) -> Option<Parcel> {
     let now = start_of(actor)?.ai.now();
     if !actor.model.drawing.takes(id, now) {
         return None;
@@ -1635,14 +1635,17 @@ fn judged(actor: &Running, id: &ProposalId, verdict: Verdict) -> Option<Parcel> 
     let mut asked = actor.model.view.asked_settings.iter();
     let proposal = Proposal::of(asked.find(|asked| asked.id == *id)?)?;
     let answer = AnswerSetting::new(id.clone(), told(&proposal, verdict));
-    Some(Parcel::Judge(answer))
+    Some(Parcel::Judge(match verdict {
+        Verdict::NoSaying(words) => answer.saying(&**words),
+        _ => answer,
+    }))
 }
 
 /// What the engine is told when the person says `verdict`. An effort is
 /// picked for a chat, and never saved from one.
-const fn told(proposal: &Proposal, verdict: Verdict) -> SettingAnswer {
+const fn told(proposal: &Proposal, verdict: &Verdict) -> SettingAnswer {
     match (verdict, proposal.about) {
-        (Verdict::No, _) => SettingAnswer::No,
+        (Verdict::No | Verdict::NoSaying(_), _) => SettingAnswer::No,
         (Verdict::Save, About::Temperature) if proposal.can_save => SettingAnswer::AsDefault,
         (Verdict::ForNow | Verdict::Save, _) => SettingAnswer::ForChat,
     }

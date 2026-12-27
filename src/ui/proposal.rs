@@ -5,8 +5,8 @@
 //! the model gave as its reason is set apart in a box of its own, under a
 //! line that says whose words they are.
 //!
-//! Only the card's own buttons answer it. Enter in the message box never
-//! does.
+//! Only the card's own buttons answer it, and the field one of them opens
+//! for what goes with a no. Enter in the message box never does.
 
 use acton_ai::approval::{Extent, Limits};
 use acton_ai::config::tool::{ProposalPart, ProposalParts, proposal_parts};
@@ -17,6 +17,7 @@ use gpui_kit::{Div, SharedString, div};
 
 use super::calls::{CallKey, Tooling, block, extent_note, label};
 use super::came::Seen;
+use super::reason::{self, About as NoTo, Asked};
 use super::settings::FOR_NOW;
 use crate::chat::{About, Proposal, Verdict};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -120,11 +121,15 @@ fn value(name: &'static str, value: String, palette: Palette) -> Div {
         .child(div().typeset(Type::META).child(SharedString::from(value)))
 }
 
-/// The card.
-pub fn card(proposal: &Proposal, turn: usize, tooling: &Tooling, palette: Palette) -> Div {
-    let key: CallKey = proposal.id.to_string().into();
-    let (parts, seen) = parts(proposal, tooling.whole.contains(&key));
-    let reason = text(&parts.reason);
+/// The buttons that answer, with what a yes does under them. The last one
+/// opens the field for what goes with a no.
+fn buttons(
+    proposal: &Proposal,
+    asked: &Asked,
+    turn: usize,
+    tooling: &Tooling,
+    palette: Palette,
+) -> Div {
     let buttons = choices(proposal).into_iter().map(|(verdict, text)| {
         let window = tooling.window.clone();
         let id = proposal.id.clone();
@@ -132,15 +137,54 @@ pub fn card(proposal: &Proposal, turn: usize, tooling: &Tooling, palette: Palett
             .label(text)
             .small()
             // A question that has only just appeared takes no answer yet.
-            .disabled(!proposal.open)
-            .on_click(move |_, view, cx| {
-                let _ = window.update(cx, |this, cx| this.judge(id.clone(), verdict, view, cx));
-            });
-        match verdict {
-            Verdict::No => button.ghost(),
+            .disabled(!proposal.open);
+        let button = match verdict {
+            Verdict::No | Verdict::NoSaying(_) => button.ghost(),
             Verdict::ForNow | Verdict::Save => button.outline(),
-        }
+        };
+        button.on_click(move |_, view, cx| {
+            let _ = window.update(cx, |this, cx| {
+                this.judge(id.clone(), verdict.clone(), view, cx);
+            });
+        })
     });
+    let say = (tooling.window.clone(), asked.clone());
+    v_flex()
+        .gap(space::S4)
+        .child(
+            h_flex().flex_wrap().gap(space::S3).children(buttons).child(
+                Button::new(SharedString::from(format!("{asked}-why")))
+                    .label("Leave it and say why")
+                    .ghost()
+                    .small()
+                    .disabled(!proposal.open)
+                    .on_click(move |_, view, cx| {
+                        let (window, asked) = &say;
+                        // Fails only when the window has closed.
+                        let _ = window.update(cx, |this, cx| {
+                            this.write_no(asked.clone(), &NoTo::Setting, Some(turn), view, cx);
+                        });
+                    }),
+            ),
+        )
+        .child(
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.mute)
+                .child(consequence(proposal)),
+        )
+}
+
+/// The card.
+pub fn card(proposal: &Proposal, turn: usize, tooling: &Tooling, palette: Palette) -> Div {
+    let key: CallKey = proposal.id.to_string().into();
+    let (parts, seen) = parts(proposal, tooling.whole.contains(&key));
+    let reason = text(&parts.reason);
+    let asked = Asked::Setting(proposal.id.clone());
+    let answers = tooling.reasons.get(&asked).map_or_else(
+        || buttons(proposal, &asked, turn, tooling, palette),
+        |written| reason::field(&asked, &NoTo::Setting, written, &tooling.window, palette),
+    );
     v_flex()
         .ml(size::INDENT)
         .p(space::S4)
@@ -178,13 +222,7 @@ pub fn card(proposal: &Proposal, turn: usize, tooling: &Tooling, palette: Palett
             tooling,
             palette,
         ))
-        .child(h_flex().flex_wrap().gap(space::S3).children(buttons))
-        .child(
-            div()
-                .typeset(Type::SMALL)
-                .text_color(palette.mute)
-                .child(consequence(proposal)),
-        )
+        .child(answers)
 }
 
 #[cfg(test)]

@@ -48,7 +48,7 @@ use super::picker::{self, Shown};
 use super::pictures::Hanging;
 use super::plan;
 use super::queued::{self, Waits, WaitsFor};
-use super::reason::{self, About, Reason, Written};
+use super::reason::{self, About, Asked, Reason, Written};
 use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
@@ -395,7 +395,7 @@ pub struct ChatWindow {
     file_asked: Option<(FileShown, Instant)>,
     /// What the person is writing to go with a no, by the question it
     /// answers.
-    reasons: HashMap<ApprovalId, Reason>,
+    reasons: HashMap<Asked, Reason>,
     /// The setting the person is changing, with what they have typed.
     editing: Option<Editing>,
     /// The setting whose choices are open, by its key, where a setting
@@ -3970,7 +3970,7 @@ impl ChatWindow {
     /// question it answers.
     pub(super) fn write_no(
         &mut self,
-        approval: ApprovalId,
+        asked: Asked,
         about: &About,
         turn: Option<usize>,
         window: &mut Window,
@@ -3982,7 +3982,7 @@ impl ChatWindow {
                 .placeholder(about.placeholder())
                 .submit_on_enter(true)
         });
-        let answers = approval.clone();
+        let answers = asked.clone();
         let events = cx.subscribe_in(
             &input,
             window,
@@ -3999,18 +3999,13 @@ impl ChatWindow {
             input,
             _events: events,
         };
-        self.reasons.insert(approval, reason);
+        self.reasons.insert(asked, reason);
         self.resized(turn, cx);
     }
 
     /// Answers no with what was written. Nothing written is a plain no.
-    pub(super) fn send_no(
-        &mut self,
-        approval: &ApprovalId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(reason) = self.reasons.get(approval) else {
+    pub(super) fn send_no(&mut self, asked: &Asked, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reason) = self.reasons.get(asked) else {
             return;
         };
         let words = reason.input.read(cx).value();
@@ -4018,20 +4013,22 @@ impl ChatWindow {
             return;
         }
         let turn = reason.turn;
-        self.reasons.remove(approval);
-        self.answer(approval.clone(), Answer::no_saying(&words), window, cx);
+        self.reasons.remove(asked);
+        match asked.clone() {
+            Asked::Call(approval) => {
+                self.answer(approval, Answer::no_saying(&words), window, cx);
+            }
+            Asked::Setting(proposal) => {
+                self.judge(proposal, Verdict::no_saying(&words), window, cx);
+            }
+        }
         self.resized(turn, cx);
     }
 
     /// Goes back to the answers. What was written is dropped, and the
     /// question stays.
-    pub(super) fn leave_no(
-        &mut self,
-        approval: &ApprovalId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(reason) = self.reasons.remove(approval) {
+    pub(super) fn leave_no(&mut self, asked: &Asked, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.reasons.remove(asked) {
             self.composer
                 .update(cx, |composer, cx| composer.focus(window, cx));
             self.resized(reason.turn, cx);
@@ -4039,11 +4036,11 @@ impl ChatWindow {
     }
 
     /// The question whose field has the keyboard.
-    fn writing_no(&self, window: &Window, cx: &App) -> Option<ApprovalId> {
+    fn writing_no(&self, window: &Window, cx: &App) -> Option<Asked> {
         self.reasons
             .iter()
             .find(|(_, reason)| reason.input.focus_handle(cx).is_focused(window))
-            .map(|(approval, _)| approval.clone())
+            .map(|(asked, _)| asked.clone())
     }
 
     /// Puts away the fields of questions that are no longer up. Words
@@ -4051,13 +4048,17 @@ impl ChatWindow {
     fn drop_reasons(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let turns = Rc::clone(&self.turns);
         let alone = Arc::clone(&self.alone);
-        let up = |approval: &ApprovalId| {
-            turns.last().is_some_and(|turn| turn.puts(approval))
-                || alone.iter().any(|call| call.asking() == Some(approval))
+        let last = turns.last();
+        let up = |asked: &Asked| match asked {
+            Asked::Call(approval) => {
+                last.is_some_and(|turn| turn.puts(approval))
+                    || alone.iter().any(|call| call.asking() == Some(approval))
+            }
+            Asked::Setting(proposal) => last.is_some_and(|turn| turn.proposes(proposal)),
         };
         let gone: Vec<Reason> = self
             .reasons
-            .extract_if(|approval, _| !up(approval))
+            .extract_if(|asked, _| !up(asked))
             .map(|(_, reason)| reason)
             .collect();
         for reason in gone {
@@ -4077,12 +4078,12 @@ impl ChatWindow {
     fn written(&self, cx: &App) -> reason::Reasons {
         self.reasons
             .iter()
-            .map(|(approval, reason)| {
+            .map(|(asked, reason)| {
                 let written = Written {
                     input: reason.input.clone(),
                     too_many: Answer::too_many(&reason.input.read(cx).value()),
                 };
-                (approval.clone(), written)
+                (asked.clone(), written)
             })
             .collect()
     }
@@ -4123,8 +4124,8 @@ impl ChatWindow {
                 .update(cx, |composer, cx| composer.focus(window, cx));
         } else if self.front != Front::Chat {
             self.back_to_the_chat(window, cx);
-        } else if let Some(approval) = self.writing_no(window, cx) {
-            self.leave_no(&approval, window, cx);
+        } else if let Some(asked) = self.writing_no(window, cx) {
+            self.leave_no(&asked, window, cx);
         } else if self.skills.close() || self.picks.as_mut().is_some_and(mentions::Files::close) {
             cx.notify();
         } else if self.skills.asks() {
