@@ -155,6 +155,21 @@ pub struct Printed {
     pub partial: Option<Arc<Line>>,
 }
 
+/// The row of `command`, which the person just started: the one that runs, or
+/// else the last one that is over and that nobody noted any output of.
+#[must_use]
+pub fn row_of(view: &View, command: &str, rows: &HashMap<EntryId, OfRow>) -> Option<EntryId> {
+    let runs = view.command.as_ref();
+    if let Some(runs) = runs.filter(|runs| &*runs.command == command) {
+        return Some(runs.row.clone());
+    }
+    let noted = |row: &EntryId| rows.get(row).is_some_and(|of| of.output.is_some());
+    let over = view.rows.iter().rev().find(|row| {
+        matches!(&row.what, What::Command(over) if &*over.command == command) && !noted(&row.id)
+    });
+    over.map(|row| row.id.clone())
+}
+
 /// A question about a call, for as long as it is open.
 #[derive(Clone, Debug)]
 struct Open {
@@ -1225,6 +1240,9 @@ mod tests {
         let view = drawing.draw(&rules.view(), &known, at(700));
         let running = view.running.expect("it is drawn");
         assert_eq!((&running.id, &*running.command), (&row, "make"));
+        let none = HashMap::new();
+        assert_eq!(row_of(&rules.view(), "make", &none), Some(row.clone()));
+        assert_eq!(row_of(&rules.view(), "ls", &none), None);
         assert_eq!(running.output, printed.output);
         assert_eq!(running.elapsed, Duration::from_millis(700));
 
@@ -1249,6 +1267,9 @@ mod tests {
             ran,
             at: at(900),
         });
+        // It can still be found, unless its output is known.
+        assert_eq!(row_of(&rules.view(), "make", &none), Some(row.clone()));
+        assert_eq!(row_of(&rules.view(), "ls", &none), None);
         let known = Known {
             rows: Arc::new(HashMap::from([(
                 row,
@@ -1261,6 +1282,7 @@ mod tests {
         };
         let view = drawing.draw(&rules.view(), &known, at(1000));
         assert_eq!(view.settled[0].role, Role::Command);
+        assert_eq!(row_of(&rules.view(), "make", &known.rows), None);
         let ran = view.settled[0].ran.clone().expect("it ran");
         assert_eq!(ran.output, printed.output);
     }

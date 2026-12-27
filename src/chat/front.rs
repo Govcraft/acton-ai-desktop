@@ -53,7 +53,7 @@ use runtime::sync::{CancellationToken, watch};
 
 use super::back::{Back, Offer, Outcome, Stands};
 use super::checking::{Ask, Checking, Which};
-use super::drawing::{self, Drawing, OfRow, Printed};
+use super::drawing::{self, Drawing, Known, OfRow, Printed};
 use super::intent::Intent;
 use super::look::Look;
 use super::outbox::{Errand, Item, Outbox, Parcel};
@@ -262,6 +262,8 @@ struct CameBack {
 #[derive(Clone, Debug)]
 struct Printing {
     id: CommandId,
+    /// The command, as the session has it.
+    command: String,
     /// The row it will be, as soon as the session has said so.
     row: Option<EntryId>,
     output: Output,
@@ -518,6 +520,7 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
         .mutate_on_sync::<CommandStarted>(|actor, ctx| {
             actor.model.printing = Some(Printing {
                 id: ctx.message().id.clone(),
+                command: ctx.message().command.clone(),
                 row: None,
                 output: Output::default(),
                 partial: None,
@@ -547,15 +550,7 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             find_the_row(actor);
             let ended = &ctx.message().id;
             let over = actor.model.printing.take_if(|it| it.id == *ended);
-            if let Some(Printing {
-                row: Some(row),
-                output,
-                ..
-            }) = over
-            {
-                let rows = Arc::make_mut(&mut actor.model.known.rows);
-                rows.entry(row).or_default().output = Some(output);
-            }
+            keep_output(&mut actor.model.known, over);
             publish(actor);
         })
         .mutate_on_sync::<CallAnswered>(|actor, ctx| {
@@ -1633,6 +1628,7 @@ fn take_in(actor: &mut Running) -> Bundle {
         tell_the_library(actor, |chat| async move { chat.was_saved().await });
     }
     find_the_row(actor);
+    hand_over_output(&mut actor.model);
     keep_time(actor);
     let known = &actor.model.known;
     let told = told_before(
@@ -1737,16 +1733,41 @@ fn not_kept(without: &[Without]) -> Option<News> {
 }
 
 /// Notes which row the command that prints will be. The session has said so
-/// by the time it runs.
+/// by the time it runs. A quick command can be over by the time this front
+/// hears of it, and is a row already.
 fn find_the_row(actor: &mut Running) {
     let missing = |printing: &&mut Printing| printing.row.is_none();
     let Some(printing) = actor.model.printing.as_mut().filter(missing) else {
         return;
     };
     let view = actor.model.open.as_ref().map(|open| open.session.view());
-    printing.row = view
-        .and_then(|view| view.command)
-        .map(|command| command.row);
+    printing.row =
+        view.and_then(|view| drawing::row_of(&view, &printing.command, &actor.model.known.rows));
+}
+
+/// Gives the row of a command that is over what it printed.
+///
+/// The session hears of the end before this front does, so its row can come
+/// first. Everything the command printed is here by then.
+fn hand_over_output(model: &mut Front) {
+    let rows = &model.view.rows;
+    let is_there = |it: &mut Printing| rows.iter().any(|row| Some(&row.id) == it.row.as_ref());
+    let over = model.printing.take_if(is_there);
+    keep_output(&mut model.known, over);
+}
+
+/// Keeps what a command printed with its row.
+fn keep_output(known: &mut Known, over: Option<Printing>) {
+    let Some(Printing {
+        row: Some(row),
+        output,
+        ..
+    }) = over
+    else {
+        return;
+    };
+    let rows = Arc::make_mut(&mut known.rows);
+    rows.entry(row).or_default().output = Some(output);
 }
 
 /// Has the clock run while there is something to time.
