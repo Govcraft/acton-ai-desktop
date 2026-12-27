@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use acton_ai::memory::{FindByName, ListedChat};
+use acton_ai::memory::{FindByName, SessionSummary};
 use acton_ai::types::ConversationId;
 
 use super::id::ChatId;
@@ -74,13 +74,13 @@ impl Listed {
     }
 }
 
-/// A chat as the engine lists it, for asking which words find it. By
-/// default there is none, and no word finds the chat.
+/// What the engine's list holds of a chat, for asking which words find it.
+/// By default there is nothing, and no word finds the chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Findable(Option<Arc<ListedChat>>);
+pub struct Findable(Option<Arc<SessionSummary>>);
 
-impl From<ListedChat> for Findable {
-    fn from(chat: ListedChat) -> Self {
+impl From<SessionSummary> for Findable {
+    fn from(chat: SessionSummary) -> Self {
         Self(Some(Arc::new(chat)))
     }
 }

@@ -2416,9 +2416,7 @@ impl ChatWindow {
     /// nothing is typed.
     fn found(&self, cx: &App) -> Option<(SharedString, Found<'_>)> {
         let words = self.finding.words(cx)?;
-        let found = Found::among(&self.saved.chats, self.open_chat.as_ref(), |chat| {
-            chat.is_found(&words)
-        });
+        let found = Found::among(&self.saved.chats, self.open_chat.as_ref(), &words);
         Some((words, found))
     }
 

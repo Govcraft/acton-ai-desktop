@@ -125,7 +125,7 @@ pub(super) fn listed(chats: Vec<ListedChat>) -> Vec<Listed> {
     let mut listed = entries(shown);
     let mut found_by: HashMap<ChatId, Findable> = chats
         .into_iter()
-        .filter_map(|chat| Some((ChatId::of_session(&chat.session.name)?, chat.into())))
+        .filter_map(|chat| Some((ChatId::of_session(&chat.session.name)?, chat.session.into())))
         .collect();
     for chat in &mut listed {
         chat.findable = found_by.remove(&chat.id).unwrap_or_default();

@@ -9,11 +9,8 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use acton_ai::mention::{ReadPaste, mention_at};
+use acton_ai::mention::{Mention, ReadPaste, mentions_in};
 use acton_ai::shell::command_in;
-
-/// What can stand right behind a name and belong to the sentence.
-const ENDS: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'];
 
 /// A text on its way to another folder.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,19 +33,19 @@ pub(super) fn taken(text: &str, pictures: &[String], folder: Option<&Path>) -> T
     // A command names its files in the shell's way.
     let folder = folder.filter(|_| command_in(text.trim()).is_none());
     let mut copied = 0;
-    for word in folder.map(|_| words(text)).unwrap_or_default() {
-        let Some((name, file)) = folder.and_then(|folder| file_in(folder, &text[word.clone()]))
-        else {
+    for readings in folder.map(|_| mentions_in(text)).unwrap_or_default() {
+        let Some((stands, file)) = folder.and_then(|folder| file_in(folder, readings)) else {
             continue;
         };
+        let name = &text[stands.clone()];
         let picture = pictures
             .iter()
             .any(|picture| picture == name)
             .then(|| file.to_str().and_then(ReadPaste::new))
             .flatten();
         if let Some(paste) = picture {
-            taken.text.push_str(&text[copied..word.start]);
-            copied = word.start + name.len();
+            taken.text.push_str(&text[copied..stands.start]);
+            copied = stands.end;
             let at = taken.text.len();
             taken.text.push_str(&paste.text);
             taken.dropped.push((Some(at), paste));
@@ -60,52 +57,22 @@ pub(super) fn taken(text: &str, pictures: &[String], folder: Option<&Path>) -> T
     taken
 }
 
+/// Where a name stands and the file of `folder` it means, by the first way
+/// to read it that is there.
+fn file_in(folder: &Path, readings: Vec<Mention>) -> Option<(Range<usize>, PathBuf)> {
+    readings.into_iter().find_map(|read| {
+        let file = folder.join(&read.typed);
+        file.exists().then_some((read.range, file))
+    })
+}
+
 /// Whether `text` still names one of `names`.
 pub(super) fn names_any(text: &str, names: &[String]) -> bool {
     !names.is_empty()
-        && words(text).into_iter().any(|word| {
-            let word = &text[word];
-            names
-                .iter()
-                .any(|name| readings(word).any(|reading| reading == name))
-        })
-}
-
-/// The words of `text` that begin with an `@` and name something.
-fn words(text: &str) -> Vec<Range<usize>> {
-    let mut words: Vec<Range<usize>> = Vec::new();
-    for (at, _) in text.match_indices('@') {
-        if words.last().is_some_and(|last| at < last.end) {
-            continue;
-        }
-        // Behind the `@` alone, so a quote that is still open is no name.
-        let word = mention_at(text, at + 1).map(|mention| mention.range);
-        words.extend(word.filter(|word| word.start == at && word.len() > 1));
-    }
-    words
-}
-
-/// The ways to read a word, with less and less of what ends a sentence.
-fn readings(word: &str) -> impl Iterator<Item = &str> {
-    // The quote at the end of a name in quotes is the name's own.
-    let shortest = if word.starts_with("@\"") {
-        word.len()
-    } else {
-        word.trim_end_matches(ENDS).len()
-    };
-    (shortest.max(2)..=word.len())
-        .rev()
-        .filter_map(|end| word.get(..end))
-}
-
-/// What `word` names in `folder`, as it is written and where that is.
-fn file_in<'a>(folder: &Path, word: &'a str) -> Option<(&'a str, PathBuf)> {
-    readings(word).find_map(|name| {
-        let quoted = name.starts_with("@\"");
-        let typed = mention_at(name, name.len() - usize::from(quoted))?.typed;
-        let file = folder.join(typed);
-        file.exists().then_some((name, file))
-    })
+        && mentions_in(text)
+            .iter()
+            .flatten()
+            .any(|read| names.iter().any(|name| *name == text[read.range.clone()]))
 }
 
 #[cfg(test)]

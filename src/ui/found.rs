@@ -71,16 +71,12 @@ pub(super) struct Found<'a> {
 }
 
 impl<'a> Found<'a> {
-    /// The chats among `chats` that `is_found`, where `open` is the one this
-    /// window has.
-    pub(super) fn among(
-        chats: &'a [Listed],
-        open: Option<&ChatId>,
-        is_found: impl Fn(&Listed) -> bool,
-    ) -> Self {
+    /// The chats among `chats` that a person who types `words` means, where
+    /// `open` is the one this window has.
+    pub(super) fn among(chats: &'a [Listed], open: Option<&ChatId>, words: &str) -> Self {
         let (opened, others): (Vec<_>, Vec<_>) = chats
             .iter()
-            .filter(|chat| is_found(chat))
+            .filter(|chat| chat.is_found(words))
             .partition(|chat| open == Some(&chat.id));
         Self {
             chats: others,
@@ -197,19 +193,33 @@ fn part(text: &str, at: &Range<usize>) -> String {
 mod tests {
     use std::sync::Arc;
 
+    use acton_ai::memory::SessionSummary;
     use acton_ai::types::ConversationId;
 
     use super::*;
     use crate::library::Findable;
 
     fn chat(title: Option<&str>, opening: Option<&str>, latest: Option<&str>) -> Listed {
+        let id = ChatId::new();
+        let conversation = ConversationId::new();
+        let listed: SessionSummary = serde_json::from_value(serde_json::json!({
+            "name": id.to_string(),
+            "conversation_id": conversation,
+            "created_at": "2026-12-25 10:00:00",
+            "last_active": "2026-12-25 10:05:00",
+            "message_count": 2,
+            "title": title,
+            "opening": opening,
+            "latest": latest,
+        }))
+        .expect("a chat of the engine's list");
         Listed {
-            id: ChatId::new(),
-            conversation: ConversationId::new(),
+            id,
+            conversation,
             title: title.map(Arc::from),
             opening: opening.map(Arc::from),
             latest: latest.map(Arc::from),
-            findable: Findable::default(),
+            findable: Findable::from(listed),
             folder: None,
             created: Arc::from("2026-12-25 10:00:00"),
             last_active: Arc::from("2026-12-25 10:05:00"),
@@ -228,25 +238,38 @@ mod tests {
     fn the_chat_that_is_open_is_found_and_not_among_the_others() {
         let mut chats = [titled("one"), titled("two"), titled("one more")];
         chats[2].under = Some(chats[0].id.clone());
-        let ones = |chat: &Listed| chat.title.as_deref().is_some_and(|it| it.contains("one"));
 
-        let found = Found::among(&chats, Some(&chats[0].id), ones);
+        let found = Found::among(&chats, Some(&chats[0].id), "One");
         // An earlier version is there without the chat it is of.
         assert_eq!(found.chats, [&chats[2]]);
         assert!(found.open);
         assert_eq!(found.says(), KEYS);
 
-        let only = Found::among(&chats[..2], Some(&chats[0].id), ones);
+        let only = Found::among(&chats[..2], Some(&chats[0].id), "One");
         assert_eq!(only.chats, Vec::<&Listed>::new());
         assert!(only.says().starts_with("Only the chat you have open"));
-        let none = Found::among(&chats, None, |_| false);
+        let none = Found::among(&chats, None, "four");
         assert!(none.says().starts_with("No saved chat"));
+    }
+
+    #[test]
+    fn each_word_may_be_in_another_text_of_the_chat() {
+        let chats = [
+            chat(Some("Trip"), Some("How do I get to Lisbon?"), None),
+            chat(None, Some("Bake bread"), Some("With which flour?")),
+        ];
+        let found = |words| Found::among(&chats, None, words).chats;
+        assert_eq!(found("lisbon trip"), [&chats[0]]);
+        assert_eq!(found("FLOUR"), [&chats[1]]);
+        assert_eq!(found("trip flour"), Vec::<&Listed>::new());
+        // The ID the chat is saved under is nothing a person can look for.
+        assert!(found(&chats[0].id.to_string()).is_empty());
     }
 
     #[test]
     fn the_keys_stay_in_the_list_and_begin_at_the_first_chat() {
         let chats = [titled("one"), titled("two"), titled("three")];
-        let found = Found::among(&chats, None, |_| true);
+        let found = Found::among(&chats, None, "");
         let id = |place: usize| Some(&chats[place].id);
         assert_eq!(found.place(None), 0);
         assert_eq!(found.step(None, Way::Up), 0);
@@ -257,7 +280,7 @@ mod tests {
 
         // The one they were at was deleted, or is no longer found.
         assert_eq!(found.place(Some(&ChatId::new())), 0);
-        let none = Found::among(&chats, None, |_| false);
+        let none = Found::among(&chats, None, "four");
         assert_eq!(none.step(None, Way::Down), 0);
     }
 
