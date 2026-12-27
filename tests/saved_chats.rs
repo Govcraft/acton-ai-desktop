@@ -1309,6 +1309,22 @@ async fn a_chat_that_goes_back_keeps_what_it_held_as_a_chat_of_its_own() -> Outc
     assert_eq!(&*mark.before, "two");
     assert!(mark.folded);
 
+    // Before either is deleted, the person hears that the other one has
+    // some of the same messages.
+    for (asked, other) in [(own[0], aside[0]), (aside[0], own[0])] {
+        bridge
+            .intents
+            .send(LibraryIntent::ThinkOfDeleting(asked.id.clone()));
+        let view = listed(&mut feed, "who shares", |view| {
+            view.shared
+                .as_ref()
+                .is_some_and(|shared| shared.chat == asked.id)
+        })
+        .await?;
+        let shared = view.shared.ok_or("it was there")?;
+        assert_eq!(shared.also_in, [other.id.clone()]);
+    }
+
     // Nobody has the other one open, so it can be opened.
     let earlier = bridge
         .shelf

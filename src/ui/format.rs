@@ -1357,6 +1357,60 @@ mod tests {
     use crate::missing::Missing;
     use crate::models::Standing;
 
+    #[test]
+    fn an_earlier_version_is_named_by_the_message_the_chat_went_back_to() {
+        let top = crate::library::ChatId::new();
+        let aside = |title| Listed {
+            set_aside: Some(crate::library::Aside {
+                by: acton_ai::types::ConversationId::new(),
+                at: Arc::from("2026-12-25 10:05:00"),
+                before: Arc::from("Write the plan"),
+                folded: true,
+            }),
+            ..listed(title, Some("Hello"))
+        };
+        let untitled = aside(None);
+        let entry = Entry {
+            chat: &untitled,
+            under: Some(&top),
+        };
+        assert_eq!(entry_name(entry), "Before \"Write the plan\"");
+        assert!(entry_meta(entry, 0).starts_with("until "));
+
+        let titled = aside(Some("Plans"));
+        let name = |chat, under| entry_name(Entry { chat, under });
+        assert_eq!(name(&titled, Some(&top)), "Plans");
+        // By itself in the list it is a chat like the others.
+        assert_eq!(name(&untitled, None), "Hello");
+    }
+
+    #[test]
+    fn a_chat_that_shares_messages_is_named_and_more_are_counted() {
+        assert_eq!(stays(&[]), None);
+        let names = ["Plans".to_owned(), "Hello".to_owned()];
+        assert!(stays(&names[..1]).is_some_and(|said| said.contains("Plans")));
+        assert!(stays(&names).is_some_and(|said| said.starts_with("2 other chats")));
+    }
+
+    #[test]
+    fn what_came_of_going_back_is_said() {
+        let leaving = Leaving {
+            before: 0,
+            of: 1,
+            message: Arc::from("Write the plan"),
+            files: None,
+            note: None,
+        };
+        let went = came_back(&leaving, None);
+        assert!(went.contains("from before \"Write the plan\""), "{went}");
+        assert!(!went.contains("file"), "{went}");
+        let stayed = came_back(&leaving, Some("the disk is full."));
+        assert!(
+            stayed.contains("did not go back: the disk is full. It"),
+            "{stayed}"
+        );
+    }
+
     fn listed(title: Option<&str>, opening: Option<&str>) -> Listed {
         Listed {
             id: crate::library::ChatId::new(),

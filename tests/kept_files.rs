@@ -16,7 +16,9 @@ use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{
     Answer, ApprovalId, ChatView, Consent, Did, Done, Ending, Intent, Offer, Stands,
 };
-use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
+use acton_ai_desktop::engine::{
+    self, Carried, Engine, Opened, Opening, Shutdown, Source, Starting, WentBack,
+};
 use acton_ai_desktop::library::{self, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
@@ -615,6 +617,152 @@ async fn a_reopened_chat_goes_back_too_and_says_what_it_does_not_know() -> Outco
         went(&mut bridge, Intent::Undo, Did::Undid).await?;
         engine.shutdown().await?;
     }
+    closing.close().await;
+    Ok(())
+}
+
+/// Lets the chat go back to before the message its session has given up on,
+/// as a front end does it, and says what came of it.
+async fn earlier(
+    engine: Engine,
+    bridge: &mut Bridge,
+    home: &Path,
+    folder: &Path,
+) -> Fallible<(WentBack, Engine, Bridge)> {
+    let view = until(bridge, |view| view.leaving().is_some()).await?;
+    let leaving = view.leaving().cloned().ok_or("it was there")?;
+    let source = Source::Files(vec![Candidate {
+        origin: Origin::Own,
+        file: home.join("config.toml"),
+    }]);
+    let (opening, said) = engine::reopen_earlier(
+        Shutdown::new(engine, tokio::runtime::Handle::current()),
+        source,
+        Ok(folder.to_owned()),
+        leaving,
+    );
+    let went = said.await.ok_or("the engine did not say")?;
+    let Opening::Starting(Starting { engine, .. }) = opening else {
+        return Err("it did not start".into());
+    };
+    let Opened { engine, bridge, .. } = engine
+        .opened()
+        .await
+        .map_err(|problem| format!("{problem:?}"))?;
+    Ok((went, engine, bridge))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_goes_back_and_leaves_the_files() -> Outcome {
+    let [first, first_said] = writes("notes.txt");
+    let [second, second_said] = writes("new.txt");
+    let model = MockServer::start(vec![
+        first,
+        first_said,
+        second,
+        second_said,
+        Round::text("I will look."),
+    ])
+    .await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let new = folder.path().join("new.txt");
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let mut chats = library.feed.clone();
+    let chat = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    changed(&mut bridge).await?;
+    changed(&mut bridge).await?;
+
+    offered(&mut bridge, 2).await?;
+    bridge.intents.send(Intent::TakeTheChatBack);
+    let (went, engine, mut bridge) =
+        earlier(engine, &mut bridge, home.path(), folder.path()).await?;
+    assert_eq!(went.why_not, None);
+    let view = bridge.feed.latest();
+    let rows: Vec<&str> = view.settled.iter().map(|row| &*row.text).collect();
+    assert_eq!(rows, ["Write it.", "Written."]);
+    // The file the second turn made is still there, and the model is to
+    // hear of it.
+    assert!(new.exists());
+    assert!(view.told);
+
+    // What the first turn changed can still go back in the shorter chat.
+    let offer = offered(&mut bridge, 0).await?;
+    assert_eq!((offer.goes_back().count(), offer.work.unknown), (1, 0));
+    bridge.intents.send(Intent::Stay);
+
+    bridge.intents.send(Intent::Submit {
+        text: "Go on.".to_owned(),
+    });
+    until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    let last = model.requests().pop().ok_or("nothing was sent")?;
+    let told = serde_json::to_string(&last["messages"])?;
+    assert!(told.contains("new.txt"), "{told}");
+    assert!(!told.contains("notes.txt\" holds"), "{told}");
+
+    // The chat as it was is kept under the one that goes on.
+    let view = listed(&mut chats, |view| {
+        view.chats.len() == 2 && view.chats.iter().any(|one| one.id == *chat.id())
+    })
+    .await?;
+    let under: Vec<_> = library::entries(&view.chats)
+        .into_iter()
+        .filter_map(|entry| entry.under)
+        .collect();
+    assert_eq!(under, [chat.id()]);
+
+    engine.shutdown().await?;
+    drop((chat, went));
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_and_the_files_go_back_together() -> Outcome {
+    let [first, first_said] = writes("notes.txt");
+    let model = MockServer::start(vec![first, first_said, Round::text("Hello.")]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let notes = folder.path().join("notes.txt");
+    std::fs::write(&notes, BEFORE)?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None).await;
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    changed(&mut bridge).await?;
+
+    offered(&mut bridge, 0).await?;
+    bridge.intents.send(Intent::PutBack {
+        also: Vec::new(),
+        and_the_chat: true,
+    });
+    let (went, engine, mut bridge) =
+        earlier(engine, &mut bridge, home.path(), folder.path()).await?;
+    assert_eq!(went.why_not, None);
+    assert_eq!(std::fs::read_to_string(&notes)?, BEFORE);
+    let view = bridge.feed.latest();
+    assert!(view.settled.is_empty());
+    // Neither the chat nor the folder has a trace of the turn, so there is
+    // nothing the model has to hear.
+    assert!(!view.told);
+
+    bridge.intents.send(Intent::Submit {
+        text: "Hello.".to_owned(),
+    });
+    until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    let last = model.requests().pop().ok_or("nothing was sent")?;
+    assert!(!serde_json::to_string(&last["messages"])?.contains("notes.txt"));
+
+    engine.shutdown().await?;
+    drop((chat, went));
     closing.close().await;
     Ok(())
 }
