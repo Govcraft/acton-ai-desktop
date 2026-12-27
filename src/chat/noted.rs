@@ -413,7 +413,6 @@ fn put_in<'a>(tries: &mut [Row], notes: &[Kept], said: impl Iterator<Item = &'a 
             (None, None) => (last, tries[last].text.len(), tries[last].tools.len()),
         };
         let put = Said {
-            id: EntryId::new(),
             text: Arc::clone(&message.text),
             at,
             after,
@@ -648,7 +647,6 @@ mod tests {
             )]
             .into(),
             said: [Said {
-                id: EntryId::new(),
                 text: Arc::from("all of it"),
                 at: 12,
                 after: 1,
@@ -727,7 +725,6 @@ mod tests {
         let row = Row {
             tools: [one("one"), one("two")].into(),
             said: [Said {
-                id: EntryId::new(),
                 text: Arc::from("shortly"),
                 at: 0,
                 after: 1,

@@ -928,7 +928,6 @@ mod tests {
     /// What the person said after `after` calls and `at` bytes of text.
     fn said(at: usize, after: usize) -> Said {
         Said {
-            id: EntryId::new(),
             text: Arc::from("And the tests."),
             at,
             after,

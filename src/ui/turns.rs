@@ -759,7 +759,6 @@ mod tests {
         let mut said = view(&[(Role::User, "one"), (Role::Assistant, "first")], None);
         let first = Row {
             said: [Said {
-                id: EntryId::new(),
                 text: Arc::from("and also"),
                 at: 0,
                 after: 1,

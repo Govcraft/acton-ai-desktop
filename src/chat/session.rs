@@ -41,7 +41,9 @@ pub use super::keys::Keys;
 use super::noted::{ends_in_a_note, restored_rows};
 use super::proposal::{Proposal, Verdict, chat_on};
 use super::questions::{LetGo, OpenCall};
-use super::state::{Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, take_out};
+use super::state::{
+    Answers, ChatState, ChatView, Effect, EntryId, Event, Row, Ruling, as_message, take_out,
+};
 use super::tools::{Answer, ApprovalId};
 use super::turn::{
     self, Asked, Ended, Ends, LookedAt, OfTheRecords, TookIn, TurnFinished, TurnToken, WentAlong,
@@ -403,7 +405,7 @@ async fn with_pictures(
 ) -> Vec<Addition> {
     let mut additions = Vec::with_capacity(waiting.len());
     for Waiting { id, text, .. } in waiting {
-        let Some(name) = id.as_message() else {
+        let Some(name) = as_message(&id) else {
             continue;
         };
         if text.contains('@') {
@@ -982,7 +984,7 @@ pub fn configure(
                 .filter(|_| waiting.iter().any(|message| message.text.contains('@')));
             let Some(files) = pictures else {
                 let additions = waiting.into_iter().filter_map(|message| {
-                    Some(Addition::new(message.id.as_message()?, &*message.text))
+                    Some(Addition::new(as_message(&message.id)?, &*message.text))
                 });
                 let answer = question.answer(additions);
                 return Reply::pending(async move { reply.send(answer).await });

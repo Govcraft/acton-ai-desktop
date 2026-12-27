@@ -10,7 +10,6 @@
 //! effects and publishes [`ChatState::view`] to the window.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +24,6 @@ use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
 use acton_ai::types::{MessageId, ProposalId, TurnId};
-use mti::prelude::*;
 use serde_json::Value;
 
 use super::Queue;
@@ -48,15 +46,14 @@ use crate::trust::Changes;
 /// not approve a call nobody has read.
 pub const OPENS_AFTER: Duration = Duration::from_millis(500);
 
-/// Names one row of the conversation.
+/// Names one row of the conversation, as the engine's chat session does.
 ///
 /// A question and its answer each get their own. The answer's identifier is
 /// made when the turn starts, so the row keeps it from the first streamed
 /// token to the finished answer, and it also names the turn in flight.
 ///
-/// Example: `entry_01h455vb4pex5vsknk084sn02q`
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct EntryId(MagicTypeId);
+/// Example: `row_01h455vb4pex5vsknk084sn02q`
+pub use acton_ai::session::row::RowId as EntryId;
 
 impl Row {
     /// The place of an answer that is not on record, with a fresh identifier.
@@ -112,40 +109,17 @@ impl Row {
     }
 }
 
-impl EntryId {
-    /// The TypeID prefix for conversation rows.
-    pub const PREFIX: &'static str = "entry";
-
-    /// A fresh, time-sortable identifier.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Self::PREFIX.create_type_id::<V7>())
-    }
-
-    /// The name the engine knows a message by that goes into a running
-    /// turn, which is this one behind the engine's own prefix.
-    ///
-    /// Nothing has to remember which name stands for which: a message the
-    /// engine names is found again by asking each one that waits. `None`
-    /// never happens, for the two kinds of name differ only in front.
-    #[must_use]
-    pub fn as_message(&self) -> Option<MessageId> {
-        let name = self.to_string();
-        let (_, suffix) = name.rsplit_once('_')?;
-        MessageId::parse(&format!("{}_{suffix}", MessageId::PREFIX)).ok()
-    }
-}
-
-impl Default for EntryId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for EntryId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
+/// The name the engine knows a message by that goes into a running turn,
+/// which is the row's behind the engine's own prefix.
+///
+/// Nothing has to remember which name stands for which: a message the
+/// engine names is found again by asking each one that waits. `None` never
+/// happens, for the two kinds of name differ only in front.
+#[must_use]
+pub fn as_message(id: &EntryId) -> Option<MessageId> {
+    let name = id.to_string();
+    let (_, suffix) = name.rsplit_once('_')?;
+    MessageId::parse(&format!("{}_{suffix}", MessageId::PREFIX)).ok()
 }
 
 /// Who wrote a row.
@@ -205,8 +179,6 @@ pub struct Receipt {
 /// went in between two steps of the turn, and the answer goes on after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {
-    /// Its name while it waited, and here.
-    pub id: EntryId,
     /// What they wrote.
     pub text: Arc<str>,
     /// How much of the answer's text stands before it, in bytes.
@@ -364,7 +336,7 @@ pub(super) fn take_out(queue: &mut Queue, messages: &[MessageId]) -> Vec<Waiting
         .waiting()
         .iter()
         .map(|waiting| &waiting.id)
-        .filter(|id| id.as_message().is_some_and(|id| messages.contains(&id)))
+        .filter(|id| as_message(id).is_some_and(|id| messages.contains(&id)))
         .cloned()
         .collect();
     queue.went_in(&names)
@@ -1997,7 +1969,6 @@ impl ChatState {
                     .unwrap_or_default();
                 live.said.push(Said {
                     text: message.text,
-                    id: message.id,
                     at,
                     after,
                     attached,
@@ -3657,18 +3628,18 @@ mod tests {
 
     /// The engine's name for a message that waits.
     fn named(waiting: &Waiting<EntryId>) -> MessageId {
-        waiting.id.as_message().expect("only the prefix changes")
+        as_message(&waiting.id).expect("only the prefix changes")
     }
 
     #[test]
     fn a_message_keeps_its_name_under_the_engines_prefix() {
         let id = EntryId::new();
-        let name = id.as_message().expect("only the prefix changes");
+        let name = as_message(&id).expect("only the prefix changes");
         assert_eq!(
             name.to_string().trim_start_matches("msg"),
-            id.to_string().trim_start_matches("entry")
+            id.to_string().trim_start_matches("row")
         );
-        assert_ne!(EntryId::new().as_message(), Some(name));
+        assert_ne!(as_message(&EntryId::new()), Some(name));
     }
 
     #[test]
@@ -3712,7 +3683,6 @@ mod tests {
             text: "Done.".to_owned(),
         });
         let said = Said {
-            id: tests.id.clone(),
             text: Arc::from("and the tests"),
             at: "On it.".len(),
             after: 1,
