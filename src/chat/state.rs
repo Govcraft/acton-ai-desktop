@@ -19,7 +19,7 @@ use acton_ai::config::tool::ProposalAnswer;
 use acton_ai::input::{Goes, Waiting};
 use acton_ai::kept_files::TurnChanges;
 use acton_ai::policy::Refused;
-use acton_ai::record::ContextFigures;
+use acton_ai::record::ContextAt;
 use acton_ai::session::note::{Bill, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::shell::{self, command_in};
 use acton_ai::types::{MessageId, ProposalId, TurnId};
@@ -36,7 +36,7 @@ use crate::caps::Caps;
 use crate::memory::{Beside, Checked, InQuestion};
 use crate::mention::{Attached, Unseen};
 use crate::own_command::{Line, Output, Ran};
-use crate::records::{News, OnRecord};
+use crate::records::News;
 use crate::trust::{Changes, Refusal};
 
 /// How long a question has to be on screen before an answer to it counts.
@@ -420,8 +420,8 @@ pub struct ChatView {
     /// What the last request of the last turn carried, and what the model
     /// no longer had by then. In a chat that was opened again it is the last
     /// turn on record. `None` before the first turn, and after one that
-    /// asked no model.
-    pub context: Option<Arc<ContextFigures>>,
+    /// nothing was written down of.
+    pub context: Option<Arc<ContextAt>>,
     /// The same of the turn the person looks at, which is the last one
     /// until they go to another, and the turns beside it.
     pub sent: Option<WasSent>,
@@ -805,8 +805,8 @@ pub enum Event {
     },
     /// The engine wrote down what the turn that ends now sent the model.
     Sent {
-        /// The figures of its last request, if it made one.
-        context: Option<Arc<ContextFigures>>,
+        /// What it sent. `None` when that is not known.
+        context: Option<Arc<ContextAt>>,
     },
     /// The person looks at what a turn sent the model.
     Look {
@@ -817,8 +817,9 @@ pub enum Event {
     RecordsRead {
         /// The turn whose record was asked for, or `None` for the last.
         asked: Option<TurnId>,
-        /// What they say.
-        on_record: OnRecord,
+        /// What the engine says of it, or why it does not answer. `None`
+        /// while no turn is on record.
+        answer: Result<Option<ContextAt>, Arc<str>>,
     },
     /// A turn's record was written, or was not, and there is something to
     /// say about it.
@@ -1419,7 +1420,7 @@ impl ChatState {
     /// The same conversation, whose last turn sent this. `kept` is whether
     /// its turns leave a record.
     #[must_use]
-    pub fn having_sent(mut self, context: Option<Arc<ContextFigures>>, kept: bool) -> Self {
+    pub fn having_sent(mut self, context: Option<Arc<ContextAt>>, kept: bool) -> Self {
         self.look = Look::of(context, kept);
         self
     }
@@ -1697,9 +1698,8 @@ impl ChatState {
                 .map(|turn| Effect::ReadRecord { turn })
                 .into_iter()
                 .collect(),
-            Event::RecordsRead { asked, on_record } => {
-                let running = self.live.as_ref().and_then(|live| live.engine.as_deref());
-                self.look.read(asked, on_record, running);
+            Event::RecordsRead { asked, answer } => {
+                self.look.read(asked.as_ref(), answer);
                 Vec::new()
             }
             Event::OfTheRecords(news) => {
@@ -1788,9 +1788,7 @@ impl ChatState {
             reached: self.reached.clone(),
             changes: self.changes,
             context: self.look.last().cloned(),
-            sent: self
-                .look
-                .shown(self.live.as_ref().and_then(|live| live.engine.as_deref())),
+            sent: self.look.shown(),
             records: self.records.clone(),
             goes_back: self.returning.is_kept(),
             saved: self.saved,
@@ -5155,7 +5153,7 @@ mod tests {
 
     #[test]
     fn what_a_turn_sent_is_shown_until_another_turn_ends() {
-        let context = Some(crate::records::tests::figures_of(
+        let context = Some(crate::records::tests::sent_in(
             &acton_ai::types::TurnId::new(),
         ));
 
@@ -5174,8 +5172,8 @@ mod tests {
         assert_eq!(state.view().context, context);
         assert_eq!(state.view().records, None);
 
-        // A turn that asked no model has none, and the older one is not
-        // shown as if it were its own.
+        // Nothing is known of a turn that was not written down, and the
+        // older one is not shown as if it were its own.
         state.apply(Event::Sent { context: None });
         assert_eq!(state.view().context, None);
         // It goes along to a session that takes the chat over.

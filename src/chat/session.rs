@@ -29,6 +29,7 @@ use acton_ai::llm::SamplingParams;
 use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_ai::prelude::LimitsChanged;
+use acton_ai::record::ContextAt;
 use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
 use acton_ai::shell::{CommandEnded, CommandPrinted, Ending, OutputShown, RunCommand, StopCommand};
 use acton_ai::types::{CommandId, ProposalId, TurnId};
@@ -51,7 +52,7 @@ use crate::copies::Copies;
 use crate::memory::{InQuestion, Remembering};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
-use crate::records::{OnRecord, Recording};
+use crate::records::Recording;
 use crate::trust::{self, Changes};
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -820,8 +821,8 @@ pub fn configure(
             Reply::pending(deliver(advance(actor, Event::OfTheRecords(news))))
         })
         .mutate_on::<FromTheRecords>(|actor, ctx| {
-            let FromTheRecords { asked, on_record } = ctx.message().clone();
-            let event = Event::RecordsRead { asked, on_record };
+            let FromTheRecords { asked, answer } = ctx.message().clone();
+            let event = Event::RecordsRead { asked, answer };
             Reply::pending(deliver(advance(actor, event)))
         })
         .mutate_on_sync::<Changed>(|actor, ctx| {
@@ -1106,7 +1107,7 @@ fn chat_is_on(actor: &ManagedActor<Started, Session>) -> Option<Handed> {
 struct FromTheRecords {
     /// The turn whose record was asked for, or `None` for the last one.
     asked: Option<TurnId>,
-    on_record: OnRecord,
+    answer: Result<Option<ContextAt>, Arc<str>>,
 }
 
 /// Has the record of `turn`, or the last one, read. Nothing happens in a
@@ -1119,10 +1120,9 @@ fn read_the_records(actor: &ManagedActor<Started, Session>, turn: Option<TurnId>
     // Tracked, so stopping the session waits for it, and the chat is let go
     // of after that. Each step of it ends by itself.
     drop(actor.handle().tracker().spawn(async move {
-        if let Some(on_record) = recording.read(turn.clone()).await {
-            let asked = turn;
-            session.send(FromTheRecords { asked, on_record }).await;
-        }
+        let answer = recording.read(turn.clone()).await;
+        let asked = turn;
+        session.send(FromTheRecords { asked, answer }).await;
     }));
 }
 

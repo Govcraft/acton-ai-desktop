@@ -10,7 +10,7 @@
 //! reaches their folder.
 //!
 //! What the window shows of a turn's requests is read from its record
-//! ([`ContextFigures`]). So a turn whose record is not kept has one all the
+//! ([`ContextAt`]). So a turn whose record is not kept has one all the
 //! same, in memory and for as long as the turn runs: in a chat that is not
 //! saved, under a setup that wants no records, and when the engine could
 //! not begin one. In the last case the person is told ([`News`]).
@@ -23,8 +23,8 @@ use acton_ai::audit::ContextSource;
 use acton_ai::conversation::TurnOptions;
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
-    ContextFigures, KeepConversation, LetGo, ListRecords, MemoryUse, ReadRecord, RecordKept,
-    RecordRead, RunRecord, RunRecorder, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
+    ContextAt, ContextSent, KeepConversation, LetGo, MemoryUse, ReadContext, RecordKept, RunRecord,
+    RunRecorder, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
 };
 use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
@@ -67,40 +67,6 @@ impl News {
             }),
         }
     }
-}
-
-/// What there is to say of what a turn sent the model.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Found {
-    /// What its last request carried.
-    Sent(Arc<ContextFigures>),
-    /// It ended before it asked a model anything.
-    Nothing,
-    /// It has no record: that was removed, or never kept.
-    Gone,
-    /// Its record cannot be read, and why.
-    Unread(Arc<str>),
-}
-
-impl Found {
-    /// What the engine's answer about one record comes to.
-    fn of(read: &RecordRead) -> Self {
-        match &read.result {
-            Ok(Some(stored)) => ContextFigures::of(&stored.turn, &stored.record)
-                .map_or(Self::Nothing, |figures| Self::Sent(Arc::new(figures))),
-            Ok(None) => Self::Gone,
-            Err(error) => Self::Unread(Arc::from(error.to_string())),
-        }
-    }
-}
-
-/// What the records of a chat say when one of them is asked for.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OnRecord {
-    /// The turns with a record, oldest first.
-    pub turns: Vec<TurnId>,
-    /// The turn that was asked for, or the last one with a record.
-    pub found: Found,
 }
 
 /// What a chat's records say of the chat.
@@ -221,28 +187,31 @@ impl Recording {
         self.keeping.is_some()
     }
 
-    /// Reads the record of `turn`, or the last one there is, and says which
-    /// turns have one. `None` for a chat whose turns leave no record.
-    pub async fn read(&self, turn: Option<TurnId>) -> Option<OnRecord> {
-        let Keeping { records, chat, .. } = self.keeping.as_ref()?;
+    /// What `turn` sent the model, or the last turn on record, and the turns
+    /// beside it. The turn that runs is none of them. `None` when no turn is
+    /// on record, and in a chat whose turns leave no record.
+    ///
+    /// # Errors
+    ///
+    /// Says why when the engine does not answer. A record that is gone or
+    /// cannot be read is an answer.
+    pub async fn read(&self, turn: Option<TurnId>) -> Result<Option<ContextAt>, Arc<str>> {
+        let Some(Keeping { records, chat, .. }) = &self.keeping else {
+            return Ok(None);
+        };
         let conversation = chat.conversation().clone();
-        let list = ListRecords::new(conversation.clone());
-        let turns = match records.ask_with_timeout(list, WAIT).await {
-            Ok(listed) => listed.records.into_iter().map(|file| file.turn).collect(),
-            Err(error) => {
-                tracing::warn!(%error, "it is not known which turns have a record");
-                Vec::new()
-            }
-        };
         let read = match turn {
-            Some(turn) => ReadRecord::of(conversation, turn),
-            None => ReadRecord::last(conversation),
+            Some(turn) => ReadContext::of(conversation, turn),
+            None => ReadContext::last(conversation),
         };
-        let found = match records.ask_with_timeout(read, WAIT).await {
-            Ok(read) => Found::of(&read),
-            Err(error) => Found::Unread(Arc::from(error.to_string())),
-        };
-        Some(OnRecord { turns, found })
+        records
+            .ask_with_timeout(read, WAIT)
+            .await
+            .map(|read| read.at)
+            .map_err(|error| {
+                tracing::warn!(%error, "it is not known what a turn sent");
+                Arc::from(error.to_string())
+            })
     }
 
     /// Lets go of the chat once the last of its records is written, for the
@@ -308,8 +277,8 @@ impl Recorded {
     }
 
     /// Ends the record of a turn that is over and has settled in its
-    /// conversation. Says what the turn's last request carried, `None` when
-    /// it sent nothing, and what there is to wait for.
+    /// conversation. Says what the turn sent the model, `None` when
+    /// nothing was written down, and what there is to wait for.
     ///
     /// `keeps_tool_work` is whether the chat gives a turn the tool work of
     /// the turns before it.
@@ -317,7 +286,7 @@ impl Recorded {
         self,
         ending: TurnEnding,
         keeps_tool_work: bool,
-    ) -> (Option<Arc<ContextFigures>>, Written) {
+    ) -> (Option<Arc<ContextAt>>, Written) {
         let Self {
             turn,
             recorder,
@@ -332,8 +301,8 @@ impl Recorded {
                 .map(Arc::new)
                 .map_err(|error| error.to_string()),
         };
-        let figures = match record {
-            Ok(record) => figures(&turn, &record, keeps_tool_work),
+        let sent = match record {
+            Ok(record) => Some(sent(&turn, &record, keeps_tool_work)),
             Err(why) => {
                 tracing::warn!(%why, "what the model was sent is not known");
                 None
@@ -344,24 +313,20 @@ impl Recorded {
             keeping,
             news,
         };
-        (figures, written)
+        (sent, written)
     }
 }
 
-/// What the last request of a turn carried, from the turn's record.
+/// What a turn sent, from its record.
 ///
 /// A record in memory does not say whether the chat keeps its tool work,
 /// and without it the engine goes by whether there is any.
-fn figures(
-    turn: &TurnId,
-    record: &RunRecord,
-    keeps_tool_work: bool,
-) -> Option<Arc<ContextFigures>> {
-    let mut figures = ContextFigures::of(turn, record)?;
-    if keeps_tool_work {
+fn sent(turn: &TurnId, record: &RunRecord, keeps_tool_work: bool) -> Arc<ContextAt> {
+    let mut at = ContextAt::of(turn, record);
+    if let (true, ContextSent::Request(figures)) = (keeps_tool_work, &mut at.sent) {
         figures.lost.turns_without_tool_work = 0;
     }
-    Some(Arc::new(figures))
+    Arc::new(at)
 }
 
 /// The record of a turn that is over, on its way to the disk.
@@ -395,7 +360,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// What `turn` sent in a turn that asked the model once.
-    pub(crate) fn figures_of(turn: &TurnId) -> Arc<ContextFigures> {
+    pub(crate) fn sent_in(turn: &TurnId) -> Arc<ContextAt> {
         let usage = serde_json::to_value(acton_ai::messages::Usage::default()).expect("a usage");
         let record = serde_json::from_value(serde_json::json!({
             "schemaVersion": 1,
@@ -430,6 +395,6 @@ pub(crate) mod tests {
             "tool_calls": [],
         }))
         .expect("a record");
-        figures(turn, &record, false).expect("it asked the model")
+        sent(turn, &record, false)
     }
 }

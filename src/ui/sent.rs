@@ -7,7 +7,9 @@
 //! it says is plain data, made by functions that know nothing of a window.
 
 use acton_ai::approval::make_safe;
-use acton_ai::record::{ContextCarried, ContextFigures, ContextLost, PartSize};
+use acton_ai::record::{
+    ContextAt, ContextCarried, ContextFigures, ContextLost, ContextSent, PartSize,
+};
 use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -18,7 +20,6 @@ use super::format;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
 use crate::chat::WasSent;
-use crate::records::Found;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// The page's name, which the button that opens it has too.
@@ -84,20 +85,42 @@ pub fn which(request: usize) -> String {
 
 /// Why there are no figures of a turn. `None` when there are.
 #[must_use]
-pub fn none_of(found: &Found) -> Option<String> {
-    match found {
-        Found::Sent(_) => None,
-        Found::Nothing => Some("This turn ended before it asked the model anything.".to_owned()),
-        Found::Gone => Some(
+pub fn none_of(sent: &ContextSent) -> Option<String> {
+    match sent {
+        ContextSent::Request(_) => None,
+        ContextSent::Nothing => {
+            Some("This turn ended before it asked the model anything.".to_owned())
+        }
+        ContextSent::StillRuns => {
+            Some("This turn still runs. What it sent is known when it ends.".to_owned())
+        }
+        ContextSent::NotOnRecord => Some(
             "This turn has no record. The oldest are removed when all of them take more room \
              than your setup gives them."
                 .to_owned(),
         ),
-        Found::Unread(why) => Some(format!(
+        ContextSent::NotRead { why } => Some(format!(
             "The record of this turn can't be read: {}",
             make_safe(why)
         )),
+        _ => Some("What this turn sent is not known to this version of the app.".to_owned()),
     }
+}
+
+/// The start of what the person wrote in a turn, to tell the turn by.
+#[must_use]
+pub fn wrote(message: Option<&str>) -> Option<String> {
+    let line = message?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(format!("You wrote: {}", format::chat_title(Some(line))))
+}
+
+/// That the turn the person wanted is not shown.
+#[must_use]
+pub fn not_there(why: &str) -> String {
+    format!("That turn can't be shown now: {}", make_safe(why))
 }
 
 /// What the model no longer had, a row for each thing.
@@ -311,10 +334,19 @@ pub(super) fn pane(
                         .child(head(cx))
                         .map(|page| match sent {
                             Some(sent) => page
-                                .child(place(sent, number, cx))
-                                .children(of_the_turn(&sent.found, palette)),
+                                .child(place(&sent.at, number, cx))
+                                .children(
+                                    wrote(sent.at.message.as_deref())
+                                        .map(|line| quiet(line, palette)),
+                                )
+                                .children(
+                                    sent.not_there
+                                        .as_deref()
+                                        .map(|why| quiet(not_there(why), palette)),
+                                )
+                                .children(of_the_turn(&sent.at.sent, palette)),
                             None => page.child(quiet(
-                                "The last turn ended before it asked the model anything.",
+                                "What the last turn sent the model was not written down.",
                                 palette,
                             )),
                         }),
@@ -342,7 +374,7 @@ fn head(cx: &Context<ChatWindow>) -> Div {
 
 /// The turn, and the way to the ones beside it. A chat with one turn to
 /// look at has no buttons.
-fn place(sent: &WasSent, number: Option<usize>, cx: &Context<ChatWindow>) -> Div {
+fn place(sent: &ContextAt, number: Option<usize>, cx: &Context<ChatWindow>) -> Div {
     let to = |id: &'static str, label: &'static str, turn: &Option<TurnId>| {
         let turn = turn.clone();
         Button::new(id)
@@ -371,9 +403,9 @@ fn place(sent: &WasSent, number: Option<usize>, cx: &Context<ChatWindow>) -> Div
 }
 
 /// What there is to say of the turn: its figures, or why there are none.
-fn of_the_turn(found: &Found, palette: Palette) -> Vec<Div> {
-    match found {
-        Found::Sent(figures) => drawn(figures, palette),
+fn of_the_turn(sent: &ContextSent, palette: Palette) -> Vec<Div> {
+    match sent {
+        ContextSent::Request(figures) => drawn(figures, palette),
         without => none_of(without)
             .map(|why| quiet(why, palette))
             .into_iter()
@@ -642,14 +674,26 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_told_by_the_start_of_what_was_written_in_it() {
+        assert_eq!(wrote(None), None);
+        assert_eq!(wrote(Some(" \n ")), None);
+        assert_eq!(
+            wrote(Some("\n  how many lines?\nand words")).as_deref(),
+            Some("You wrote: how many lines?")
+        );
+    }
+
+    #[test]
     fn a_turn_without_figures_says_why() {
-        let said = |found: Found| none_of(&found).unwrap_or_default();
-        assert!(said(Found::Nothing).contains("before it asked"));
-        assert!(said(Found::Gone).contains("no record"));
+        let said = |sent: ContextSent| none_of(&sent).unwrap_or_default();
+        assert!(said(ContextSent::Nothing).contains("before it asked"));
+        assert!(said(ContextSent::StillRuns).contains("still runs"));
+        assert!(said(ContextSent::NotOnRecord).contains("no record"));
         // A path is written as it is.
         let path = "'/home/dana/turn_a.json' could not be read";
-        assert!(said(Found::Unread(path.into())).ends_with(path));
-        let sent = crate::records::tests::figures_of(&TurnId::new());
-        assert_eq!(none_of(&Found::Sent(sent)), None);
+        let why = path.to_owned();
+        assert!(said(ContextSent::NotRead { why }).ends_with(path));
+        let at = crate::records::tests::sent_in(&TurnId::new());
+        assert_eq!(none_of(&at.sent), None);
     }
 }

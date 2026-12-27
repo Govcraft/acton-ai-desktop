@@ -24,7 +24,7 @@ use acton_ai::conversation::{Conversation, StreamToken, TurnOptions};
 use acton_ai::instructions::{InForce, InForceNow, LookNow};
 use acton_ai::memory::{CompactionRecord, MemoryNews, claims_a_change_it_did_not_make};
 use acton_ai::messages::{Content, Message, MessageRole, Usage};
-use acton_ai::record::{ContextFigures, TurnEnding};
+use acton_ai::record::{ContextAt, TurnEnding};
 use acton_ai::secrets::Secrets;
 use acton_ai::session::note::{AnsweredBy, Bill, Cost};
 use acton_ai::session::turn::{Added, Attempt, Saved};
@@ -129,9 +129,8 @@ pub struct TurnFinished {
     /// Where the engine's count stands after it. `None` when the engine
     /// keeps none, or did not say.
     pub counted: Option<Counted>,
-    /// What its last request carried. `None` when it made none, or nothing
-    /// was written down.
-    pub context: Option<Arc<ContextFigures>>,
+    /// What it sent the model. `None` when nothing was written down.
+    pub context: Option<Arc<ContextAt>>,
 }
 
 /// Something about the records of the chat's turns that the person should

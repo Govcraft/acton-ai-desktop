@@ -23,7 +23,7 @@ use acton_ai::memory::{FactStoreConfig, MemoryTools};
 use acton_ai::messages::Message;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
-use acton_ai::record::{ContextFigures, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
+use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::shell::{Shell, ShellOptions};
 use acton_ai::types::{ConversationId, TurnId};
@@ -501,7 +501,7 @@ pub struct Carried {
     /// behind the new engine, and goes when that has started.
     pub queue: Queue,
     /// What the last turn sent the model.
-    pub context: Option<Arc<ContextFigures>>,
+    pub context: Option<Arc<ContextAt>>,
     /// The saved chat it is, held open for writing. `None` for a chat
     /// that is not saved.
     pub saved: Option<OpenChat>,
@@ -1178,7 +1178,7 @@ impl Engine {
             unpriced,
             reached: None,
             changes: start.changes,
-            sent: context.as_ref().map(WasSent::last),
+            sent: context.clone().map(WasSent::last),
             context,
             records: None,
             goes_back: start.copies.is_some(),

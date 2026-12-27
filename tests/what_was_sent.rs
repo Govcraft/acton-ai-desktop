@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::record::{ContextAt, ContextFigures, ContextSent};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Intent, Step};
@@ -18,6 +19,14 @@ type Outcome = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// What the last request of a turn carried.
+fn figures(at: Option<&ContextAt>) -> Option<&ContextFigures> {
+    match &at?.sent {
+        ContextSent::Request(figures) => Some(figures),
+        _ => None,
+    }
+}
 
 /// An engine on `model`, in `project`, with these keys in its setup file.
 async fn open(model: &MockServer, project: &Path, context: &str) -> Fallible<Opened> {
@@ -93,7 +102,7 @@ async fn a_turn_says_what_its_last_request_carried() -> Outcome {
     assert!(bridge.feed.latest().context.is_none());
 
     let view = ask(&mut bridge, "What do the notes say?", 1).await?;
-    let first = view.context.ok_or("the first turn says what it sent")?;
+    let first = figures(view.context.as_deref()).ok_or("the first turn says what it sent")?;
     // It read the file, so it asked the model twice.
     assert_eq!(first.request, 2);
     assert_eq!(first.carried.tool_results.count, 1);
@@ -102,7 +111,7 @@ async fn a_turn_says_what_its_last_request_carried() -> Outcome {
     assert_eq!(first.lost.turns_without_tool_work, 0);
 
     let view = ask(&mut bridge, "Is that all?", 2).await?;
-    let second = view.context.ok_or("the second turn says what it sent")?;
+    let second = figures(view.context.as_deref()).ok_or("the second turn says what it sent")?;
     assert_ne!(second.turn, first.turn);
     assert_eq!(second.request, 1);
     assert!(second.carried.messages.count > first.carried.messages.count);
@@ -127,7 +136,7 @@ async fn tool_work_is_said_to_be_gone_only_where_the_setup_drops_it() -> Outcome
         ask(&mut bridge, "What do the notes say?", 1).await?;
         let view = ask(&mut bridge, "Is that all?", 2).await?;
 
-        let sent = view.context.ok_or("the turn says what it sent")?;
+        let sent = figures(view.context.as_deref()).ok_or("the turn says what it sent")?;
         assert_eq!(sent.lost.turns_without_tool_work, gone, "{setting}");
         let results = sent.carried.tool_results.count;
         assert_eq!(results, 1 - gone, "{setting}");
@@ -143,7 +152,7 @@ async fn a_chat_that_never_used_a_tool_lost_no_tool_work() -> Outcome {
     ask(&mut bridge, "one", 1).await?;
     let view = ask(&mut bridge, "two", 2).await?;
 
-    let sent = view.context.ok_or("the turn says what it sent")?;
+    let sent = figures(view.context.as_deref()).ok_or("the turn says what it sent")?;
     assert_eq!(sent.lost.turns_without_tool_work, 0);
     engine.shutdown().await?;
     Ok(())
@@ -172,7 +181,7 @@ async fn a_stopped_turn_says_what_it_had_sent() -> Outcome {
     })
     .await?;
 
-    let sent = view.context.ok_or("the request had gone out")?;
+    let sent = figures(view.context.as_deref()).ok_or("the request had gone out")?;
     assert_eq!(sent.carried.messages.count, 1);
     // Nobody counted it, and that is not a zero.
     assert_eq!(sent.carried.counted, None);

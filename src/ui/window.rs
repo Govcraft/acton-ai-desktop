@@ -2603,7 +2603,7 @@ impl ChatWindow {
         let number = self
             .sent
             .as_ref()
-            .and_then(|sent| turns::number_of(&self.turns, &sent.turn.to_string()));
+            .and_then(|sent| turns::number_of(&self.turns, &sent.at.turn.to_string()));
         sent::pane(
             self.sent.as_ref(),
             number,
