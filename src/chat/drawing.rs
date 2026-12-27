@@ -936,6 +936,7 @@ mod tests {
         rules.apply(Event::Prepared {
             turn: turn.clone(),
             memory: news.map(MemoryChanges::read),
+            skills: None,
             without,
         });
     }
