@@ -12,7 +12,7 @@
 //! dropped instead, because the turn was stopped or the session ended, is a
 //! no: the engine hears that no answer is coming and refuses the call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use acton_ai::messages::{LLMStreamStart, LLMStreamToolResult, TurnLifecycle};
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_ai::prelude::LimitsChanged;
 use acton_ai::record::ContextAt;
-use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
+use acton_ai::session::note::{AnsweredBy, Dollars};
 use acton_ai::shell::{CommandEnded, CommandPrinted, Ending, OutputShown, RunCommand, StopCommand};
 use acton_ai::types::{CommandId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
@@ -47,12 +47,13 @@ use super::turn::{
 };
 pub use super::turn::{Guided, Saving};
 use crate::account::Effort;
-use crate::caps::{Books, Caps, Counted, Prices};
+use crate::caps::{Books, Caps, Counted};
 use crate::copies::Copies;
 use crate::memory::{InQuestion, Remembering};
 use crate::mention::{Attached, Files};
 use crate::own_command::Line;
 use crate::records::Recording;
+use crate::roster::{Known, Roster};
 use crate::trust::{self, Changes};
 
 /// How often the elapsed time of a running turn is refreshed.
@@ -229,23 +230,44 @@ fn count_again(actor: &ManagedActor<Started, Session>) {
     }));
 }
 
+/// The model that `provider` serves, if the engine has it.
+///
+/// A person can add a model while the engine runs. The engine has it
+/// before it says so, so a name the session does not know yet is looked
+/// up in what the engine has now.
+fn model_of(actor: &mut ManagedActor<Started, Session>, provider: &str) -> Option<Arc<str>> {
+    if !actor.model.known.models.contains_key(provider) {
+        actor.model.known = actor.model.roster.as_ref()?.known();
+        price_again(actor);
+    }
+    let model = actor.model.known.models.get(provider)?;
+    Some(Arc::from(model.as_str()))
+}
+
+/// Shows which providers have no price now, and has the count made again
+/// with the prices there are.
+fn price_again(actor: &mut ManagedActor<Started, Session>) {
+    let Session { roster, known, .. } = &actor.model;
+    if let Some(unpriced) = roster.as_ref().map(|roster| roster.unpriced(known)) {
+        note(actor, Event::Priced { unpriced });
+    }
+    count_again(actor);
+}
+
 /// What a session starts with.
 #[derive(Clone, Debug, Default)]
 pub struct Start {
     /// What answers the first message.
     pub answers: Answers,
-    /// The providers the engine has, each with the model it serves. A
-    /// chat can only be handed to one of these.
-    pub providers: Arc<BTreeMap<String, String>>,
+    /// What the engine can answer with. The session asks it when it
+    /// starts, and again when it is handed to a model that joined since.
+    pub roster: Option<Roster>,
     /// The rows of a chat that goes on from another engine, as they were
     /// drawn there, and how many messages of history they stand for.
     pub carried: Option<(Arc<[Row]>, usize)>,
     /// Where each turn is saved when it ends. `None` for a session that
     /// is not saved.
     pub saving: Option<Saving>,
-    /// Where each provider's turns are sent, by the provider's name, for
-    /// what is kept with a saved turn.
-    pub places: Arc<BTreeMap<String, Sent>>,
     /// The tools the person is asked about every time, by name: the
     /// shell, where nothing else keeps a command from a saved sign-in.
     pub each_time: Arc<[Arc<str>]>,
@@ -265,9 +287,6 @@ pub struct Start {
     pub caps: Arc<Caps>,
     /// What was spent as the engine starts, where the engine can say.
     pub spend: Option<Dollars>,
-    /// The engine's prices, asked which are missing. `None` for an engine
-    /// whose answers all come free.
-    pub prices: Option<Prices>,
     /// The engine's configuration keeper. The session asks it what it
     /// holds when it starts, so that a session its supervisor starts
     /// again goes on by a rule that was changed while the engine ran.
@@ -289,10 +308,6 @@ pub struct Start {
     /// The engine's shell, which runs the person's own commands in the
     /// chat's folder. `None` where there is no way to run one.
     pub shell: Option<ActorHandle>,
-    /// How many tokens each provider's model has room for in messages, by
-    /// the provider's name. The note about a command is kept to a small
-    /// part of it.
-    pub rooms: Arc<BTreeMap<String, usize>>,
 }
 
 /// The engine asks whether a tool call may run. The reply is the decision.
@@ -443,16 +458,14 @@ pub struct Session {
     /// Where the engine waits for each open question's answer. Dropping an
     /// entry tells the engine that no answer is coming.
     waiting: HashMap<ApprovalId, OutboundEnvelope>,
-    /// The providers the engine has, each with the model it serves.
-    providers: Arc<BTreeMap<String, String>>,
+    /// What the engine can answer with, for asking it again.
+    roster: Option<Roster>,
+    /// What it last said it has.
+    known: Known,
     /// Where each turn is saved when it ends.
     saving: Option<Saving>,
-    /// Where each provider's turns are sent.
-    places: Arc<BTreeMap<String, Sent>>,
     /// The engine's books, for the task of each turn.
     books: Option<Books>,
-    /// The engine's prices, asked again when one of them changed.
-    prices: Option<Prices>,
     /// What writes down the requests of each turn.
     recording: Option<Recording>,
     /// What has a copy made of each file a turn changes.
@@ -473,8 +486,6 @@ pub struct Session {
     pictures: Option<Files>,
     /// The engine's shell.
     shell: Option<ActorHandle>,
-    /// How many tokens each provider's model has room for in messages.
-    rooms: Arc<BTreeMap<String, usize>>,
     /// The command that runs: the row it will be, and the shell's name for
     /// it. Gone once the shell has said how it ended.
     command: Option<(EntryId, CommandId)>,
@@ -496,11 +507,10 @@ impl Default for Session {
             stop: None,
             clock: None,
             waiting: HashMap::new(),
-            providers: Arc::default(),
+            roster: None,
+            known: Known::default(),
             saving: None,
-            places: Arc::default(),
             books: None,
-            prices: None,
             recording: None,
             copies: None,
             keys: None,
@@ -510,7 +520,6 @@ impl Default for Session {
             memory: None,
             pictures: None,
             shell: None,
-            rooms: Arc::default(),
             command: None,
             heard: 0,
             ended: None,
@@ -578,7 +587,8 @@ pub fn configure(
     let always = Arc::clone(&feed.borrow().always);
     // The engine has its prices at hand, so they are asked for here and not
     // carried over.
-    let unpriced = start.prices.as_ref().map(Prices::missing);
+    let known = start.roster.as_ref().map(Roster::known).unwrap_or_default();
+    let unpriced = start.roster.as_ref().map(|roster| roster.unpriced(&known));
     session.model.state = rows
         .queueing(queue)
         .having_sent(
@@ -597,22 +607,20 @@ pub fn configure(
         .being_saved(start.saving.is_some())
         .allowing(always);
     session.model.books.clone_from(&start.books);
-    session.model.prices.clone_from(&start.prices);
     session.model.recording.clone_from(&start.recording);
     session.model.copies.clone_from(&start.copies);
     session.model.keys.clone_from(&start.keys);
     session.model.conversation = Some(conversation.clone());
     session.model.feed = feed.clone();
-    session.model.providers = Arc::clone(&start.providers);
+    session.model.roster.clone_from(&start.roster);
+    session.model.known = known;
     session.model.saving.clone_from(&start.saving);
-    session.model.places = Arc::clone(&start.places);
     session.model.keeper.clone_from(&start.keeper);
     session.model.proposals.clone_from(&start.proposals);
     session.model.guided.clone_from(&start.guided);
     session.model.memory.clone_from(&start.memory);
     session.model.pictures.clone_from(&start.pictures);
     session.model.shell.clone_from(&start.shell);
-    session.model.rooms = Arc::clone(&start.rooms);
 
     // The handlers that can settle a question hand the decision back to the
     // engine before they take the next message. The rest never wait.
@@ -623,14 +631,13 @@ pub fn configure(
                 Intent::AnswerWith { provider } => {
                     // The engine refuses a name it does not have. Nothing
                     // is shown as answering that cannot answer.
-                    let Some((provider, model)) = actor.model.providers.get_key_value(provider)
-                    else {
+                    let Some(model) = model_of(actor, provider) else {
                         tracing::warn!(%provider, "the engine has no such provider to answer with");
                         return Reply::ready();
                     };
                     Event::Picked {
                         provider: Arc::from(provider.as_str()),
-                        model: Arc::from(model.as_str()),
+                        model,
                     }
                 }
                 Intent::Reason { effort } => Event::EffortPicked { effort: *effort },
@@ -722,10 +729,7 @@ pub fn configure(
             if ctx.message().prices.is_empty() {
                 return;
             }
-            if let Some(unpriced) = actor.model.prices.as_ref().map(Prices::missing) {
-                note(actor, Event::Priced { unpriced });
-            }
-            count_again(actor);
+            price_again(actor);
         })
         // Where the count stands since a cap or a price was changed.
         .mutate_on_sync::<Recounted>(|actor, ctx| {
@@ -1199,7 +1203,7 @@ async fn decline_saying(keys: Option<Keys>, words: Arc<str>, reply: OutboundEnve
 /// after the `!`, and never anything a model, a tool or a saved chat says.
 fn run(actor: &mut ManagedActor<Started, Session>, id: EntryId, command: &str) -> Option<Handed> {
     let provider = &actor.model.state.answers().provider;
-    let room = actor.model.rooms.get(&**provider).copied();
+    let room = actor.model.known.rooms.get(&**provider).copied();
     let run = RunCommand::new(command, actor.handle()).window(room);
     actor.model.command = Some((id.clone(), run.id().clone()));
     let handed = to_shell(actor, id.clone(), Told::Run(run));
@@ -1272,6 +1276,7 @@ fn perform(actor: &mut ManagedActor<Started, Session>, effect: Effect) -> Option
                 &*answers.model,
                 actor
                     .model
+                    .known
                     .places
                     .get(&*answers.provider)
                     .cloned()

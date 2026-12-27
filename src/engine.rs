@@ -3,7 +3,7 @@
 //! This is wiring only: the engine, the actors and the bridge are connected
 //! here and nothing is decided here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,7 +35,8 @@ use runtime::sync::{oneshot, watch};
 use crate::account::{Choice, Effort, Plan, Remembered};
 use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
 use crate::calling::{self, Caller};
-use crate::caps::{Books, Counted, Prices};
+use crate::caps::{Books, Counted};
+use crate::catalog::{self, Catalog};
 use crate::chat::gate::Gate;
 use crate::chat::proposal::{self, Asker};
 use crate::chat::session::{self, Session};
@@ -50,6 +51,7 @@ use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
 use crate::records::{self, Recording};
+use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
 use crate::settings::{self, SettingsView};
@@ -301,6 +303,10 @@ pub struct Engine {
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
     changes_asked: settings::Intents,
+    /// Where the catalog publishes the models each provider has.
+    catalog: watch::Sender<Catalog>,
+    /// Where the window says what the person does with them.
+    models_asked: catalog::Intents,
     /// Where a window reads the `AGENTS.md` files.
     files: instructions::Feed,
     /// Where the window says what the person answers about them.
@@ -1073,20 +1079,8 @@ impl Engine {
         let (bridge, inlet, publish) = bridge::open();
         let published = publish.clone();
 
-        let providers: BTreeMap<String, String> = ai
-            .provider_names()
-            .map(|name| {
-                let model = ai.provider_model(&name).unwrap_or_default();
-                (name, model)
-            })
-            .collect();
-        let rooms = providers
-            .keys()
-            .filter_map(|name| {
-                let window = ai.context_window_for(name)?;
-                Some((name.clone(), window.available_tokens()))
-            })
-            .collect();
+        let roster = Roster::of(&ai, offers);
+        let known = roster.known();
         // Runs what the person sends with a `!` in front, in the folder the
         // tools work in. Where the model has no tools the person's own
         // commands still run, in the folder the app was started in.
@@ -1096,15 +1090,7 @@ impl Engine {
         };
         let shell = Shell::start(&mut runtime, options).await;
         let answering = ai.default_provider_name();
-        let listed = ai.providers();
-        let prices = Prices::of(
-            &ai,
-            models::paid(
-                &models::as_running(offers.clone(), &listed),
-                &providers.keys().cloned().collect(),
-            ),
-        );
-        let unpriced = prices.missing();
+        let unpriced = roster.unpriced(&known);
         // Keeps a record of each turn of a saved chat, beside the chats.
         let about = records::About {
             workspace: folder
@@ -1133,13 +1119,12 @@ impl Engine {
         let start = session::Start {
             answers: Answers {
                 provider: Arc::from(answering),
-                model: Arc::from(providers.get(answering).map_or("", String::as_str)),
+                model: Arc::from(known.models.get(answering).map_or("", String::as_str)),
                 effort,
             },
-            providers: Arc::new(providers),
+            roster: Some(roster.clone()),
             carried,
             saving,
-            places: Arc::new(models::places(offers, &listed)),
             each_time: if safeguards.shell_each_time {
                 Arc::from([Arc::from(trust::SHELL)])
             } else {
@@ -1151,7 +1136,6 @@ impl Engine {
             keys: Some(keys),
             caps: Arc::clone(&caps),
             spend,
-            prices: Some(prices),
             keeper: Some(ai.config_keeper().clone()),
             changes: tools.changes(),
             proposals: settings_tool.as_ref().map(|tool| tool.proposals().clone()),
@@ -1159,7 +1143,6 @@ impl Engine {
             memory: remembering.cloned(),
             pictures,
             shell: Some(shell),
-            rooms: Arc::new(rooms),
         };
         // What answers, and a chat that came over, are on the bridge
         // before anybody can read it: the window is built from this, and
@@ -1221,6 +1204,8 @@ impl Engine {
         // What the engine holds, for the window to list: asked of the
         // engine's own keeper, which also announces every change to it.
         let (settings, _) = watch::channel(SettingsView::default());
+        // A model a person adds is only ever written to the app's own file.
+        let writes = written_by_the_keeper(source.as_ref()).is_some();
         let listing = settings::Start {
             keeper: ai.config_keeper().clone(),
             answer_within: settings::ANSWER_DEADLINE,
@@ -1240,6 +1225,30 @@ impl Engine {
             })
             .await
             .context("the settings did not start")?;
+
+        // Every model the setup's providers have, for the person to pick
+        // one the setup does not name.
+        let (catalog, _) = watch::channel(Catalog::default());
+        let looking = catalog::Start {
+            registry: ai.provider_registry().clone(),
+            keeper: ai.config_keeper().clone(),
+            asks: roster.asks(),
+            roster,
+            writes,
+            feed: catalog.clone(),
+        };
+        let config = ActorConfig::for_supervised_child(
+            "catalog",
+            (*workspace).clone(),
+            Some(runtime.broker()),
+        )
+        .context("the catalog could not be named")?;
+        let looked = workspace
+            .supervise_with::<catalog::actor::Models, _>(&runtime, config, move |actor| {
+                catalog::configure(actor, &looking);
+            })
+            .await
+            .context("the catalog did not start")?;
 
         // When the person is told something is the library's to decide. The
         // caller looks at what is published anyway and says what happened.
@@ -1275,6 +1284,12 @@ impl Engine {
                 .tracker()
                 .spawn(settings::actor::carry(asked, listed.clone())),
         );
+        let (models_asked, asked) = catalog::actor::intents();
+        drop(
+            workspace
+                .tracker()
+                .spawn(catalog::actor::carry(asked, looked)),
+        );
 
         let intents = bridge.intents.clone();
         let (changes, no_tools) = match tools {
@@ -1290,6 +1305,8 @@ impl Engine {
                 copies,
                 settings,
                 changes_asked,
+                catalog,
+                models_asked,
                 files: steering.files,
                 files_answered: steering.answered,
                 intents,
@@ -1376,6 +1393,16 @@ impl Engine {
     #[must_use]
     pub fn settings_intents(&self) -> settings::Intents {
         self.changes_asked.clone()
+    }
+
+    /// Every model the setup's providers have, and the way to have one
+    /// more of them answer, for a window.
+    #[must_use]
+    pub fn catalog(&self) -> catalog::Bridge {
+        catalog::Bridge {
+            intents: self.models_asked.clone(),
+            feed: catalog::Feed::of(&self.catalog),
+        }
     }
 
     /// The `AGENTS.md` files there are and where each stands, for a window
@@ -1505,6 +1532,7 @@ impl Engine {
         // ends it, so the workspace that tracks it can stop.
         self.intents.close();
         self.changes_asked.close();
+        self.models_asked.close();
         self.files_answered.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();

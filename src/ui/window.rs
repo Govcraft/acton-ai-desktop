@@ -31,6 +31,7 @@ use super::back::{GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::facts::FactsPanel;
+use super::more::More;
 use super::picker::{self, Shown};
 use super::queued::{self, WaitsFor};
 use super::reason::{self, Reason, Written};
@@ -46,6 +47,7 @@ use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, 
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
+use crate::catalog::{self, Catalog, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
     Answer, ApprovalId, Back, ChatView, EntryId, Intent, Leaving, Queue, Stands, Verdict, WasSent,
@@ -204,6 +206,9 @@ pub struct Behind {
     pub settings: SettingsFeed,
     /// Where the window says what the person does on the settings page.
     pub changes: SettingsIntents,
+    /// Every model the setup's providers have, and the way to have one
+    /// more of them answer.
+    pub catalog: catalog::Bridge,
     /// The `AGENTS.md` files, as the instructions actor publishes them.
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
@@ -316,6 +321,8 @@ pub struct ChatWindow {
     account_intents: Option<AccountIntents>,
     /// Whether the list of models is open.
     listing: bool,
+    /// The models the setup's providers have besides the ones in it.
+    more: More,
     /// What the engine holds, as the settings actor last published it.
     settings: SettingsView,
     /// Where the window says what the person does on the settings page.
@@ -507,6 +514,7 @@ impl ChatWindow {
             tools,
             settings: mut held,
             changes,
+            catalog,
             files: mut steering,
             answers: file_answers,
             calls:
@@ -552,6 +560,7 @@ impl ChatWindow {
                 }
             }
         });
+        let more = More::new(catalog, window, cx);
         let settings_now = held.latest();
         // The settings follow the engine's own keeper, through the actor
         // that listens to it.
@@ -728,6 +737,7 @@ impl ChatWindow {
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
+            more,
             settings: settings_now,
             changes,
             files: files_now,
@@ -1105,8 +1115,69 @@ impl ChatWindow {
     }
 
     /// Opens the list of models, or closes it again.
-    pub(super) fn toggle_models(&mut self, cx: &mut Context<Self>) {
-        self.listing = !self.listing;
+    pub(super) fn toggle_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing {
+            self.stop_finding(window, cx);
+            self.listing = false;
+        } else {
+            self.list_models();
+        }
+        cx.notify();
+    }
+
+    /// Gives the keyboard back to the message box where it is in the field
+    /// that finds a model, which is about to go: what is typed next would
+    /// reach nothing.
+    fn stop_finding(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.more.has_keyboard(window, cx) {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
+    }
+
+    /// Opens the list of models and has the providers' services asked
+    /// which others they have.
+    fn list_models(&mut self) {
+        self.listing = true;
+        self.more.look();
+    }
+
+    /// The catalog published what there is now. A model that joined is one
+    /// the engine has, and the one the person picked gets the chat.
+    pub(super) fn catalogued(
+        &mut self,
+        catalog: Catalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(running) = &catalog.running {
+            self.running.offers = running.offers.to_vec();
+            self.running.providers = (*running.providers).clone();
+        }
+        if let Some(name) = self.more.follow(catalog) {
+            self.stop_finding(window, cx);
+            self.pick(&name, cx);
+        }
+        cx.notify();
+    }
+
+    /// Lists the other models of a provider in full, or puts them away.
+    pub(super) fn more_of(
+        &mut self,
+        provider: &Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_finding(window, cx);
+        self.more.toggle(provider, window, cx);
+        cx.notify();
+    }
+
+    /// The person picked a model the engine does not have yet. The chat
+    /// goes to it like to any other once the engine has taken it in.
+    pub(super) fn add(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
+        self.missed = None;
+        self.more.add(wanted);
         cx.notify();
     }
 
@@ -1196,7 +1267,7 @@ impl ChatWindow {
     /// with the list of models and the effort levels open.
     pub(super) fn show_the_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.back_to_the_chat(window, cx);
-        self.listing = true;
+        self.list_models();
         cx.notify();
     }
 
@@ -1467,6 +1538,7 @@ impl ChatWindow {
         self.opening = None;
         cx.notify();
         self.missed = None;
+        self.more.picked_another();
         let menu = self.menu();
         let Some(line) = menu.line(provider) else {
             return;
@@ -1530,6 +1602,7 @@ impl ChatWindow {
                 self.intents.send(Intent::AnswerWith {
                     provider: line.offer.provider.clone(),
                 });
+                self.more.used(&line.offer.provider);
                 cx.emit(Answering(line.offer.choice()));
                 self.go_on();
             }
@@ -1764,6 +1837,8 @@ impl ChatWindow {
             home: home.as_deref(),
             ledger: self.running.ledger.as_deref(),
             spend: self.spend,
+            more: &self.more,
+            answers: &self.answers.provider,
         };
         Some(picker::panel(&shown, palette, cx))
     }
@@ -3008,7 +3083,9 @@ impl ChatWindow {
                                     .child(div().min_w_0().truncate().child(model))
                                     .child(div().flex_none().child(format!(" · {effort}"))),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_models(window, cx)),
+                            ),
                     )
                     .children(place.map(|place| div().min_w_0().truncate().child(place)))
                     .children(self.queued.as_ref().map(|waiting| {

@@ -7,12 +7,14 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::approval::make_safe;
+use acton_ai::prelude::ListedModel;
 use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
 use acton_ai::session::note::{Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
 
 use crate::account::Effort;
+use crate::catalog::{Keeping, Service};
 use crate::chat::tools::approved_by_person;
 use crate::chat::{Leaving, Receipt, ToolCall};
 use crate::engine::StartsFrom;
@@ -1306,6 +1308,70 @@ fn size(bytes: usize) -> String {
     } else {
         format!("{} MB", bytes.div_ceil(KIB * KIB))
     }
+}
+
+/// The line about the models a provider has besides the ones in the list:
+/// how many there are, or why nobody can say.
+pub fn more_models(service: &Service, more: usize, now: u64) -> String {
+    let provider = &service.provider;
+    let count = match more {
+        0 => format!("{provider} has no other models."),
+        1 => format!("{provider} has 1 more model."),
+        _ => format!("{provider} has {more} more models."),
+    };
+    let dated = |at| format!("{count} That is from {}.", since(at, now));
+    match (&service.why, service.at) {
+        _ if service.asking && service.at.is_none() => format!("Asking {provider} for its models…"),
+        (Some(why), None) => why.to_string(),
+        (Some(why), Some(at)) => format!("{why} {}", dated(at)),
+        (None, Some(_)) => count,
+        // Nobody has opened the list yet.
+        (None, None) => format!("{provider} was not asked for its models yet."),
+    }
+}
+
+/// What stands beside the name of a model a service listed: what the
+/// service calls it for people, and its size on disk.
+pub fn listed_note(model: &ListedModel) -> String {
+    let label = model.label.clone().filter(|label| *label != model.name);
+    label
+        .into_iter()
+        .chain(model.bytes.map(on_disk))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// What is said under a list that shows only the first `drawn` of `found`
+/// models, or none at all.
+pub fn left_out(found: usize, drawn: usize) -> Option<String> {
+    match found.checked_sub(drawn) {
+        _ if found == 0 => Some("No model has that in its name.".to_owned()),
+        None | Some(0) => None,
+        Some(left) => Some(format!("{left} more. Type part of a name to find one.")),
+    }
+}
+
+/// Whether a model that joined in this run is there at the next start.
+/// Nothing is said before the person has used it.
+pub fn keeping(keeping: &Keeping) -> Option<String> {
+    match keeping {
+        Keeping::NotYet | Keeping::Writing => None,
+        Keeping::Written => Some("The model that answers is saved in the app's setup file.".into()),
+        Keeping::OnlyNow(None) => Some(
+            "The model that answers is in the list until you open another chat. Your setup is \
+             the command's file, and the app writes only to its own."
+                .into(),
+        ),
+        Keeping::OnlyNow(Some(why)) => Some(format!(
+            "The model that answers is in the list until you open another chat. It was not \
+             saved: {why}"
+        )),
+    }
+}
+
+/// Why a model the person picked is not there.
+pub fn not_joined(model: &str, why: &str) -> String {
+    format!("{model} can't be used. {why}")
 }
 
 /// How large a model is on disk, as model servers say it: in thousands.
@@ -2662,5 +2728,57 @@ mod tests {
         assert_eq!(slow_start_note(Duration::from_secs(2)), None);
         assert!(slow_start_note(Duration::from_secs(8)).is_some());
         assert!(slow_start_note(Duration::from_secs(90)).is_some());
+    }
+
+    #[test]
+    fn the_line_about_more_models_says_what_the_service_said() {
+        let mut service = Service {
+            provider: "local".into(),
+            asking: true,
+            ..Service::default()
+        };
+        assert_eq!(
+            more_models(&service, 0, 100),
+            "Asking local for its models…"
+        );
+        service.asking = false;
+        service.at = Some(100);
+        assert_eq!(more_models(&service, 0, 100), "local has no other models.");
+        assert_eq!(more_models(&service, 1, 100), "local has 1 more model.");
+        // An older list stays while the service is asked again.
+        service.asking = true;
+        assert_eq!(more_models(&service, 12, 100), "local has 12 more models.");
+        service.asking = false;
+        service.why = Some("It did not answer.".into());
+        assert_eq!(
+            more_models(&service, 12, 100 + 5 * 60),
+            "It did not answer. local has 12 more models. That is from 5 min ago."
+        );
+        service.at = None;
+        assert_eq!(more_models(&service, 0, 100), "It did not answer.");
+    }
+
+    #[test]
+    fn a_listed_model_has_its_label_and_size_beside_it() {
+        let model = ListedModel::named("big");
+        assert_eq!(listed_note(&model), "");
+        assert_eq!(listed_note(&model.clone().with_label("big")), "");
+        let model = model.with_label("The Big One").with_bytes(3_100_000_000);
+        assert_eq!(listed_note(&model), "The Big One · 3.1 GB");
+    }
+
+    #[test]
+    fn a_long_list_says_how_many_it_leaves_out() {
+        assert_eq!(left_out(40, 40), None);
+        assert!(left_out(0, 40).is_some_and(|said| said.starts_with("No model")));
+        assert!(left_out(41, 40).is_some_and(|said| said.starts_with("1 more.")));
+    }
+
+    #[test]
+    fn a_model_that_is_not_saved_says_so() {
+        assert_eq!(keeping(&Keeping::NotYet), None);
+        assert!(keeping(&Keeping::Written).is_some_and(|said| said.contains("saved in")));
+        let only = keeping(&Keeping::OnlyNow(Some("It has no price.".into())));
+        assert!(only.is_some_and(|said| said.ends_with("not saved: It has no price.")));
     }
 }

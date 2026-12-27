@@ -387,38 +387,6 @@ impl Books {
     }
 }
 
-/// The engine's prices, for asking which are missing.
-#[derive(Clone, Debug)]
-pub struct Prices {
-    ai: ActonAI,
-    /// The providers whose answers cost money, by name.
-    paid: Arc<[String]>,
-}
-
-impl Prices {
-    /// The prices of an engine whose answers from the providers `paid`
-    /// cost money.
-    #[must_use]
-    pub fn of(ai: &ActonAI, paid: Vec<String>) -> Self {
-        Self {
-            ai: ai.clone(),
-            paid: Arc::from(paid),
-        }
-    }
-
-    /// The providers whose answers cost money and that have no price now.
-    /// The engine keeps its prices at hand, so this asks no actor and
-    /// waits for nothing.
-    #[must_use]
-    pub fn missing(&self) -> Arc<[String]> {
-        self.paid
-            .iter()
-            .filter(|name| !self.ai.is_priced(name))
-            .cloned()
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use acton_ai::session::note::Bill;

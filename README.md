@@ -90,6 +90,12 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 The list shows them after the main model, and **Settings** has a price and a temperature for each. Its name there, and in `default_provider` or under `[budget]`, is `claude/claude-opus-5-5`.
 
+You don't have to write such a table yourself. Each time you open the list, the app asks your providers which models they have, and says how many more there are than the list shows. **Show** beside a provider lists them, with a field to find one by name when there are many. **Use** gets the model ready and hands the chat to it, without a new start. The provider's address and key are used for it, as for the main model.
+
+- When your setup is the app's own file, a model you use is written to it, and is in the list at the next start. On the file of the `acton-ai` command, which the app only reads, the model is in the list until you open another chat or close the app. To keep it, add its table to that file yourself.
+- If a provider does not say which models it has, the list says why. A list it gave earlier stays, with its age.
+- If the engine can't use a model, the list says why and the chat stays with the model it has. Under a cap in dollars, for example, a model needs a price first.
+
 The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". The list shows the levels the engine knows for the model: the makers' own for Anthropic and OpenAI, and what the server says for Ollama. For any other model it shows all seven. A model that takes no effort is sent none, and the list says so. If you picked a level that the next model lacks, the row and the list say it before you send a message. If a model refuses a level all the same, the answer fails with the reason, which the list shows beside the levels so you can pick another.
 
 A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under such a cap alone the plan's models are listed and cannot be picked, and the list names the file. They can be picked once the ChatGPT sign-in has a cap in tokens as well. Only you change a cap, under **Settings**.

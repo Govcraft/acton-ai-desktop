@@ -16,6 +16,7 @@ use gpui_kit::{AnyElement, Context, Div, SharedString, div, px};
 
 use super::account::plan_notice;
 use super::format;
+use super::more::More;
 use super::window::ChatWindow;
 use crate::account::Effort;
 use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing, levels};
@@ -46,6 +47,10 @@ pub(super) struct Shown<'a> {
     pub(super) ends_the_cap: bool,
     /// What was spent so far, where the engine can say.
     pub(super) spend: Option<Dollars>,
+    /// The models the setup's providers have besides these.
+    pub(super) more: &'a More,
+    /// The engine's name for the provider that answers.
+    pub(super) answers: &'a str,
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -275,7 +280,9 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                                 .label("Done")
                                 .ghost()
                                 .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_models(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_models(window, cx)
+                                })),
                         ),
                 )
                 .children(own.map(|each| line(each, shown.queued, palette, cx)))
@@ -290,6 +297,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                         .map(|spend| note(format::spend_line(spend), palette)),
                 ),
         )
+        .children(shown.more.section(shown.answers, palette, cx))
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx))
         .into_any_element()

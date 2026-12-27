@@ -1,0 +1,289 @@
+//! Every model a provider has, and one more of them answering, through the
+//! real engine and the real actors, with no window.
+//!
+//! The test stands where the window stands. The provider is a server of
+//! the test's own on this machine, which says which models it has and
+//! records every request it gets.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai_desktop::account::{Choice, Remembered};
+use acton_ai_desktop::bridge::{Bridge, Feed};
+use acton_ai_desktop::catalog::{self, Catalog, Keeping, Wanted};
+use acton_ai_desktop::chat::{ChatView, Intent};
+use acton_ai_desktop::engine::{self, Opened};
+use acton_ai_desktop::models::Place;
+use acton_ai_desktop::setup::{self, Candidate, Origin};
+use acton_ai_desktop::trust::NoFolder;
+use acton_ai_testkit::{MockServer, Round};
+
+type Outcome = Result<(), Box<dyn std::error::Error>>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Waits until the models look the way `seen` says.
+async fn shown(
+    feed: &mut catalog::Feed,
+    what: &str,
+    seen: impl Fn(&Catalog) -> bool,
+) -> Result<Catalog, Box<dyn std::error::Error>> {
+    let waited = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if seen(&view) {
+                return Some(view);
+            }
+            if !feed.changed().await {
+                return None;
+            }
+        }
+    })
+    .await;
+    match waited {
+        Ok(Some(view)) => Ok(view),
+        Ok(None) => Err(format!("the catalog stopped before {what}").into()),
+        Err(_) => Err(format!("the catalog never showed {what}: {:?}", feed.latest()).into()),
+    }
+}
+
+/// Waits for the answer to the chat's first question.
+async fn answered(feed: &mut Feed) -> Result<ChatView, Box<dyn std::error::Error>> {
+    let waited = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if view.live.is_none() && view.settled.len() == 2 {
+                return Some(view);
+            }
+            if !feed.changed().await {
+                return None;
+            }
+        }
+    })
+    .await?;
+    waited.ok_or_else(|| "the chat stopped before the answer".into())
+}
+
+/// A provider with these models, and a setup file that names one of them.
+struct Lab {
+    server: MockServer,
+    folder: tempfile::TempDir,
+    origin: Origin,
+}
+
+impl Lab {
+    async fn start(origin: Origin, answers: &[&str], models: &[&str]) -> std::io::Result<Self> {
+        let script = answers.iter().map(|text| Round::text(text)).collect();
+        let lab = Self {
+            server: MockServer::start_with_models(script, models).await,
+            folder: tempfile::tempdir()?,
+            origin,
+        };
+        std::fs::write(lab.file(), lab.server.provider_toml("local", "main"))?;
+        Ok(lab)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.folder.path().join("setup.toml")
+    }
+
+    /// The engine on what the file says now, answering with what was
+    /// `picked`.
+    async fn open(&self, picked: &Remembered) -> Result<Opened, Box<dyn std::error::Error>> {
+        let setup = setup::read(&[Candidate {
+            origin: self.origin,
+            file: self.file(),
+        }])
+        .map_err(|problem| format!("{problem:?}"))?;
+        engine::open_signed(Some(setup), picked, None, Err(NoFolder::Home), None)
+            .await
+            .map_err(|problem| format!("{problem:?}").into())
+    }
+}
+
+fn wanted(model: &str) -> Wanted {
+    Wanted {
+        provider: Arc::from("local"),
+        model: Arc::from(model),
+    }
+}
+
+/// The models of the only provider that the engine does not have.
+fn more(view: &Catalog) -> Vec<&str> {
+    view.services
+        .first()
+        .map(|service| view.more(service).map(|model| &*model.name).collect())
+        .unwrap_or_default()
+}
+
+fn read(file: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(file)
+}
+
+/// The whole way: the list is asked for, a model of it joins the engine
+/// that runs, the chat goes to it, and the next start has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_the_setup_does_not_name_answers_and_is_there_at_the_next_start() -> Outcome {
+    let models = ["main", "vendor/big:2", "small"];
+    let lab = Lab::start(Origin::Own, &["From big.", "Again."], &models).await?;
+    let opened = lab.open(&Remembered::default()).await?;
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+
+    // Nobody is asked before the list is opened.
+    let view = shown(&mut feed, "what the engine has", |view| {
+        view.running.is_some()
+    })
+    .await?;
+    assert_eq!(view.services.len(), 1);
+    assert_eq!(view.services[0].at, None);
+
+    intents.send(catalog::Intent::Look);
+    let view = shown(&mut feed, "the list", |view| view.services[0].at.is_some()).await?;
+    assert_eq!(more(&view), ["vendor/big:2", "small"]);
+
+    intents.send(catalog::Intent::Add {
+        ask: 1,
+        wanted: wanted("vendor/big:2"),
+    });
+    let view = shown(&mut feed, "the model", |view| view.came.is_some()).await?;
+    let came = view.came.as_ref().ok_or("nothing came")?;
+    let name = &came.outcome.as_ref().map_err(ToString::to_string)?.name;
+    assert_eq!(&**name, "local/vendor/big:2");
+    // A window that is told that it came finds it among the engine's.
+    let running = view.running.as_ref().ok_or("no list")?;
+    assert!(running.providers.contains(&**name));
+    let offer = running
+        .offers
+        .iter()
+        .find(|offer| offer.provider == **name)
+        .ok_or("no offer")?;
+    assert_eq!(offer.model, "vendor/big:2");
+    assert_eq!(offer.place, Place::Here);
+    assert_eq!(more(&view), ["small"]);
+    // It is not written before the person has it answer.
+    assert_eq!(view.joined[name].1, Keeping::NotYet);
+    let before = read(&lab.file())?;
+    assert!(!before.contains("vendor/big"), "{before}");
+
+    let Bridge {
+        intents: chat,
+        feed: mut turns,
+    } = opened.bridge;
+    chat.send(Intent::AnswerWith {
+        provider: name.to_string(),
+    });
+    intents.send(catalog::Intent::Used {
+        name: Arc::clone(name),
+    });
+    chat.send(Intent::Submit {
+        text: "first".to_owned(),
+    });
+    let view = answered(&mut turns).await?;
+    assert_eq!(&*view.answers.provider, "local/vendor/big:2");
+    assert_eq!(&*view.answers.model, "vendor/big:2");
+    assert_eq!(lab.server.requests()[0]["model"], "vendor/big:2");
+
+    shown(&mut feed, "that it was written", |view| {
+        view.joined[name].1 == Keeping::Written
+    })
+    .await?;
+    opened.engine.shutdown().await?;
+
+    let opened = lab
+        .open(&Remembered {
+            choice: Choice::Provider {
+                name: name.to_string(),
+            },
+            effort: None,
+        })
+        .await?;
+    assert_eq!(opened.using.model, "vendor/big:2");
+    let Bridge {
+        intents: chat,
+        feed: mut turns,
+    } = opened.bridge;
+    chat.send(Intent::Submit {
+        text: "second".to_owned(),
+    });
+    answered(&mut turns).await?;
+    assert_eq!(lab.server.requests()[1]["model"], "vendor/big:2");
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+/// The file of the `acton-ai` command is read and never written: a model
+/// that joined from it is there until the engine stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_is_never_written_to_the_commands_own_file() -> Outcome {
+    let lab = Lab::start(Origin::Shared, &["From small."], &["main", "small"]).await?;
+    let before = read(&lab.file())?;
+    let opened = lab.open(&Remembered::default()).await?;
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+    intents.send(catalog::Intent::Add {
+        ask: 1,
+        wanted: wanted("small"),
+    });
+    let name: Arc<str> = Arc::from("local/small");
+    let view = shown(&mut feed, "the model", |view| view.came.is_some()).await?;
+    assert_eq!(view.joined[&name].1, Keeping::OnlyNow(None));
+
+    let Bridge {
+        intents: chat,
+        feed: mut turns,
+    } = opened.bridge;
+    chat.send(Intent::AnswerWith {
+        provider: name.to_string(),
+    });
+    intents.send(catalog::Intent::Used { name });
+    chat.send(Intent::Submit {
+        text: "first".to_owned(),
+    });
+    answered(&mut turns).await?;
+    assert_eq!(lab.server.requests()[0]["model"], "small");
+    opened.engine.shutdown().await?;
+    assert_eq!(read(&lab.file())?, before);
+    Ok(())
+}
+
+/// A service that has no list to give leaves the reason, and the engine
+/// goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_without_a_list_says_why() -> Outcome {
+    let mut lab = Lab::start(Origin::Own, &[], &[]).await?;
+    lab.server = MockServer::start(vec![Round::text("Still here.")]).await;
+    std::fs::write(lab.file(), lab.server.provider_toml("local", "main"))?;
+    let opened = lab.open(&Remembered::default()).await?;
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+    intents.send(catalog::Intent::Look);
+    let view = shown(&mut feed, "why", |view| view.services[0].why.is_some()).await?;
+    assert!(!view.services[0].asking);
+    assert_eq!(view.services[0].at, None);
+    assert!(more(&view).is_empty());
+
+    // A provider the engine does not have is refused, with the reason.
+    intents.send(catalog::Intent::Add {
+        ask: 7,
+        wanted: Wanted {
+            provider: Arc::from("nowhere"),
+            model: Arc::from("small"),
+        },
+    });
+    let view = shown(&mut feed, "the refusal", |view| view.came.is_some()).await?;
+    let came = view.came.as_ref().ok_or("nothing came")?;
+    assert_eq!(came.ask, 7);
+    assert!(came.outcome.is_err());
+    assert!(view.joined.is_empty());
+
+    let Bridge {
+        intents: chat,
+        feed: mut turns,
+    } = opened.bridge;
+    chat.send(Intent::Submit {
+        text: "first".to_owned(),
+    });
+    answered(&mut turns).await?;
+    opened.engine.shutdown().await?;
+    Ok(())
+}

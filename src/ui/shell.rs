@@ -456,6 +456,7 @@ impl Shell {
                             bridge,
                             settings: engine.settings(),
                             changes: engine.settings_intents(),
+                            catalog: engine.catalog(),
                             files: engine.instructions(),
                             answers: engine.instruction_intents(),
                             calls: engine.calls(),

@@ -17,6 +17,7 @@ mod format;
 mod guidance;
 mod help;
 mod mentions;
+mod more;
 mod own_command;
 mod picker;
 mod proposal;
