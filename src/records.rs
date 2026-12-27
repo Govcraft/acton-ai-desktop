@@ -23,8 +23,8 @@ use acton_ai::audit::ContextSource;
 use acton_ai::conversation::TurnOptions;
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
-    ContextAt, ContextSent, KeepConversation, LetGo, MemoryUse, ReadContext, RecordKept, RunRecord,
-    RunRecorder, Setup, SetupChange, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
+    ContextAt, KeepConversation, LetGo, MemoryUse, ReadContext, RecordKept, RunRecord, RunRecorder,
+    Setup, SetupChange, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
 };
 use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
@@ -320,10 +320,7 @@ impl Recorded {
 
     /// Ends the record of a turn that is over and has settled in its
     /// conversation. Says what it leaves.
-    ///
-    /// `keeps_tool_work` is whether the chat gives a turn the tool work of
-    /// the turns before it.
-    pub async fn over(self, ending: TurnEnding, keeps_tool_work: bool) -> Left {
+    pub async fn over(self, ending: TurnEnding) -> Left {
         let Self {
             turn,
             recorder,
@@ -340,7 +337,7 @@ impl Recorded {
         };
         let (sent, made_with) = match record {
             Ok((record, made_with)) => (
-                Some(sent(&turn, &record, keeps_tool_work)),
+                Some(Arc::new(ContextAt::of(&turn, &record))),
                 made_with.map(Arc::new),
             ),
             Err(why) => {
@@ -359,18 +356,6 @@ impl Recorded {
             written,
         }
     }
-}
-
-/// What a turn sent, from its record.
-///
-/// A record in memory does not say whether the chat keeps its tool work,
-/// and without it the engine goes by whether there is any.
-fn sent(turn: &TurnId, record: &RunRecord, keeps_tool_work: bool) -> Arc<ContextAt> {
-    let mut at = ContextAt::of(turn, record);
-    if let (true, ContextSent::Request(figures)) = (keeps_tool_work, &mut at.sent) {
-        figures.lost.turns_without_tool_work = 0;
-    }
-    Arc::new(at)
 }
 
 /// The record of a turn that is over, on its way to the disk.
@@ -405,7 +390,7 @@ pub(crate) mod tests {
 
     /// What `turn` sent in a turn that asked the model once.
     pub(crate) fn sent_in(turn: &TurnId) -> Arc<ContextAt> {
-        sent(turn, &asked(&[("local", "model-a")]), false)
+        Arc::new(ContextAt::of(turn, &asked(&[("local", "model-a")])))
     }
 
     /// What there is to say of a turn that asked these providers for these

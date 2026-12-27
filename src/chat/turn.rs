@@ -727,10 +727,7 @@ pub async fn run(
         session.send(TookIn { messages }).await;
     }
     let left = match recorded {
-        Some(recorded) => {
-            let keeps_tool_work = conversation.keeps_tool_rounds();
-            Some(recorded.over(ending, keeps_tool_work).await)
-        }
+        Some(recorded) => Some(recorded.over(ending).await),
         None => None,
     };
     let counted = match &books {

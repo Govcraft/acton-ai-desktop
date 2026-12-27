@@ -165,7 +165,7 @@ dependencies = [
 [[package]]
 name = "acton-ai"
 version = "0.44.0-dev"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "acton-ai-core",
  "acton-ai-macros",
@@ -230,7 +230,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-core"
 version = "0.1.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "crc",
  "mti",
@@ -259,7 +259,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-macros"
 version = "0.32.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -269,7 +269,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-testkit"
 version = "0.1.2"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -285,7 +285,7 @@ dependencies = [
 [[package]]
 name = "acton-audit"
 version = "0.2.1"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "blake3",
  "mti",
@@ -323,7 +323,7 @@ dependencies = [
 [[package]]
 name = "acton-inference-accounting"
 version = "0.6.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "acton-llm",
  "beankeeper",
@@ -334,7 +334,7 @@ dependencies = [
 [[package]]
 name = "acton-llm"
 version = "0.6.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -358,7 +358,7 @@ dependencies = [
 [[package]]
 name = "acton-mcp"
 version = "0.2.1"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -412,7 +412,7 @@ dependencies = [
 [[package]]
 name = "acton-sandbox"
 version = "0.3.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=de035bf#de035bf4583e183cdc3cb9195358e9d265e74f74"
+source = "git+https://github.com/Govcraft/acton-ai?rev=d644ada#d644ada627b1fc6228e1f8de5fda2d7d5a637b9d"
 dependencies = [
  "landlock",
  "libc",
