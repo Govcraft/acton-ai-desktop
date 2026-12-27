@@ -599,7 +599,7 @@ flowchart TD
     subgraph engine["Workers: an engine's runtime, one at a time"]
         F["front"]
         S["the engine's session"]
-        TR["turn records, kept files,<br/>typed messages, cases<br/>acton-ai's actors"]
+        TR["turn records, kept files,<br/>typed messages, cases, runs<br/>acton-ai's actors"]
     end
     SH -- "LibraryIntent (queue)" --> L
     L -- "LibraryView (latest value)" --> SH
@@ -640,7 +640,7 @@ The parts, all in `library`:
 - *An earlier turn is read from its record when the person asks for it.* `Intent::Look` names a turn, or the last one. The front starts a tracked task that asks the engine for it with `ReadContext` (`Recording::read`), and the answer comes back as a message. The engine says what the turn sent (`ContextSent`: its last request, that it asked no model, that its record is gone, or why it cannot be read) and which turns are beside it, and never offers the running one. `chat::look` keeps which turn is shown: an answer about a turn the person has left meanwhile is dropped, and a turn that ends leaves the page where it is. When the engine does not answer, the page stays and says why (`WasSent::not_there`). As a front starts it reads the last record the same way, so a chat that is opened again has its figures before the next turn.
 - *What changed since the last turn is the engine's to say.* A record that is kept comes back with the setup of the turn before it, also when that was another run's. `records::MadeWith` holds what `Setup::change_from` found and the providers that took over. The front reads it from the view and puts it on the answer's `Row`, and is not saved with the chat. A turn whose record is only in memory says nothing, as there is nothing to hold it against.
 - *A turn never fails for its record.* Where the engine cannot begin one, the turn goes on and the person is told (`Without::Record`). A chat that is saved nowhere and a setup with `record_chat = false` have no records, and the window then cannot say what the model was sent.
-- *Deleting is the library's runtime's.* The engine's `RecordsRemover` runs beside the store, which is where a deletion is told of. It gets every folder the engine keeps something of a chat in (`Place::files`, `ChatFiles::to_remove`): the records, the copies of changed files, what was typed, and the runs, which the app does not make yet. It tells what came of it (`RecordsRemoved`), and the library keeps the path of everything that is left, with the reason, until the person has read them (`LibraryView::remains`). They are no `Notice`, because a later notice would take their place and nothing else leads to them once the chat is gone.
+- *Deleting is the library's runtime's.* The engine's `RecordsRemover` runs beside the store, which is where a deletion is told of. It gets every folder the engine keeps something of a chat in (`Place::files`, `ChatFiles::to_remove`): the records, the copies of changed files, what was typed, and the runs of turns that were run again. It tells what came of it (`RecordsRemoved`), and the library keeps the path of everything that is left, with the reason, until the person has read them (`LibraryView::remains`). They are no `Notice`, because a later notice would take their place and nothing else leads to them once the chat is gone.
 - *A chat is let go of when its last record is written.* The engine's session does both as it closes, in that order. So no window can delete a chat whose record is still being written, which would leave the file behind.
 
 `tests/turn_records.rs` checks these on real files.
@@ -666,6 +666,16 @@ The parts, all in `library`:
 - *Whether the case was added can be unknown.* The engine gets thirty seconds, and what takes longer goes on. The page then says that it is not known, and does not call it failed.
 
 `tests/checked_answers.rs` checks these on real files.
+
+**Running a turn again is the engine's too.** `acton_ai::again::RunsAgain`, an actor in the runtime of the engine that answers, makes the runs from the turn's record. Each has a small runtime, a copy of the files and a record of its own. `checks::runs` starts the actor and asks it for plans, and draws nothing.
+
+- *The runs are launched with what the chat's engine was.* `engine::runs_with` gives them the same configuration, the file it came from and the models a file can't name: those of the ChatGPT plan and the scripted one.
+- *A plan comes first, and it starts nothing.* `Intent::PlanRuns` has the engine say what the runs would do (`RunPlan`). `StartRuns` names that plan and the reasons the person said yes to, which are the ones the page showed. When the engine has another reason by then, it starts nothing, and the plan is shown again with that reason.
+- *The front hears of each run as a message.* The engine's actor sends `RunFinished` and `RunsFinished` to the front, so no task waits for runs. Only the plan is asked for in a tracked task. `chat::running::Running` is pure state in the view: the plan, and the last batch of each turn. One batch is out at a time.
+- *A plan is for a turn, a number and the checks it was made with.* When the number or the checks change, the page takes the button away that starts it (`running::fits`). When another turn is shown, the plan is dropped.
+- *Runs end with the engine that makes them.* A chat that goes back, or another chat in its place, stops them, and so does a front that starts again, because the runs would report to one that is gone. When the engine stops, the actor stops its runs first, so runs do not keep the app open. A chat that is open can't be deleted, so no run is writing to the folder of a chat that goes.
+
+`tests/runs_again.rs` checks these on real files.
 
 **The copies of changed files are the engine's too.** `acton_ai::kept_files::KeptFiles`, an actor in the runtime of the engine that answers, copies a file before `write_file` or `edit_file` changes it, to `kept/<conversation>/` beside the chats. It counts the commands that ran, because nobody knows what those change. `copies` is the app's side of it and draws nothing.
 

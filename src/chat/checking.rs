@@ -3,7 +3,8 @@
 //! Which turn that is, what a model proposed for it and what became of
 //! keeping it. The checks they write are theirs until they keep them, so
 //! they are not in here: whoever shows them has them
-//! ([`crate::checks::draft`]).
+//! ([`crate::checks::draft`]). Running the turn again is
+//! [`Running`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use acton_ai::case::{Expect, Kept, Proposal};
 use acton_ai::types::TurnId;
 
+use super::running::Running;
 use crate::checks::{Checker, Not, Turn};
 
 /// Which turn is to be checked.
@@ -84,6 +86,8 @@ pub struct Checking {
     pub proposing: Proposing,
     /// What came of keeping it.
     pub keeping: Keeping,
+    /// What came of running the turns again.
+    pub running: Running,
     /// How often a model was asked.
     asked: u64,
 }
@@ -108,6 +112,7 @@ impl Checking {
             not_there: None,
             proposing: Proposing::No,
             keeping: Keeping::No,
+            running: Running::default(),
             asked: 0,
         }
     }
@@ -125,6 +130,7 @@ impl Checking {
         if matches!(self.keeping, Keeping::UnderWay(_)) {
             self.keeping = Keeping::Failed(Not::Unheard(Arc::from(LOST)));
         }
+        self.running = self.running.without_answers(LOST);
         self
     }
 
@@ -164,6 +170,7 @@ impl Checking {
             return false;
         }
         self.keeping = Keeping::No;
+        self.running.go_to_another();
         std::mem::take(&mut self.proposing) == Proposing::Asked
     }
 
@@ -262,6 +269,7 @@ mod tests {
             not_there: None,
             proposing: Proposing::No,
             keeping: Keeping::No,
+            running: Running::default(),
             asked: 0,
         }
     }

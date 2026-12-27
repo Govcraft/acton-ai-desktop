@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
+use acton_ai::again::NeedsYes;
 use acton_ai::case::{EarlierCalls, Expect};
 use acton_ai::messages::Image;
-use acton_ai::types::{ConversationId, ProposalId, TurnId};
+use acton_ai::types::{BatchId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 
 use super::checking::Which;
@@ -115,6 +116,23 @@ pub enum Intent {
         /// there was none.
         earlier: Option<EarlierCalls>,
     },
+    /// Find out what running the turn at hand again would do. No model is
+    /// asked, and nothing is started.
+    PlanRuns {
+        /// How often.
+        times: usize,
+        /// What each answer is held to. `None` where there is no check.
+        expect: Option<Box<Expect>>,
+    },
+    /// Start the runs of a plan. This is what can cost money.
+    StartRuns {
+        /// The plan.
+        batch: BatchId,
+        /// What the plan asked a yes for, as the person was shown it.
+        agreed: Vec<NeedsYes>,
+    },
+    /// Stop the runs that are out.
+    StopRuns,
     /// Look at what going back to before a message would do. Nothing goes
     /// back yet. Does nothing while something runs.
     GoBack {

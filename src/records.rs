@@ -26,6 +26,7 @@ use acton_ai::record::{
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 
+use crate::checks::runs::{LaunchedWith, Shelf};
 use crate::checks::{Checker, Desk};
 use crate::library::OpenChat;
 
@@ -132,18 +133,25 @@ impl Keeper {
     ///
     /// `limit_mb` is the most all records may take, 0 for no limit. `None`
     /// keeps none, and neither does a chat that is saved nowhere. A model
-    /// proposes checks for a turn only where `suggests` says so.
+    /// proposes checks for a turn only where `suggests` says so. A turn that
+    /// is run again is launched `with` what this engine was.
     pub async fn start(
         ai: &ActonAI,
         chat: Option<&OpenChat>,
         limit_mb: Option<u64>,
         about: About,
         suggests: bool,
+        with: LaunchedWith,
     ) -> Option<Self> {
-        let place = chat.and_then(OpenChat::records)?;
+        let chat = chat?;
+        let place = chat.records()?;
         let limit_mb = limit_mb?;
+        let shelf = Shelf {
+            folder: chat.runs()?,
+            limit_mb,
+        };
         let records = TurnRecords::start(ai, place.with_limit_mb(limit_mb)).await;
-        let cases = Desk::start(ai, &records, &about.workspace, suggests).await;
+        let cases = Desk::start(ai, &records, &about.workspace, suggests, with, shelf).await;
         Some(Self {
             records,
             limit_mb,

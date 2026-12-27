@@ -193,6 +193,13 @@ impl OpenChat {
         Some(RecordsConfig::new(files.turns))
     }
 
+    /// Where the records of turns that are run again go. `None` where the
+    /// chats are kept nowhere.
+    #[must_use]
+    pub fn runs(&self) -> Option<PathBuf> {
+        Some(self.shelf.place.files()?.runs)
+    }
+
     /// Where what the person types in the chats goes. `None` where the chats
     /// are kept nowhere.
     #[must_use]

@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::{NeedsYes, RunFinished, RunPlan, RunsFinished, RunsStarted};
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
@@ -46,7 +47,7 @@ use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
 use acton_ai::shell::{CommandEnded, CommandPrinted, CommandStarted, OutputShown};
 use acton_ai::skills::{Starts, called};
-use acton_ai::types::{CommandId, ConversationId, ProposalId, TurnId};
+use acton_ai::types::{BatchId, CommandId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
@@ -61,6 +62,7 @@ use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted};
+use crate::checks::runs::NotPlanned;
 use crate::checks::{self, Asking, Checker};
 use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
@@ -231,6 +233,13 @@ struct CheckKept {
     answer: Result<Kept, checks::Not>,
 }
 
+/// What running a turn again would do.
+#[acton_message]
+struct PlanCame {
+    nth: u64,
+    answer: Result<RunPlan, NotPlanned>,
+}
+
 /// What was changed since the message the person thinks of going back to.
 #[acton_message]
 struct Found {
@@ -337,6 +346,9 @@ pub fn configure(
         before.back = None;
         before.check = None;
     }
+    // Runs that report to the last front have nobody to tell any more.
+    let left_out = before.check.as_ref();
+    let left_out = left_out.and_then(|check| check.running.left_out());
     let models = start.roster.known();
     let model = &mut front.model;
     model.look = Look::of(before.context.clone(), open.recording.is_kept());
@@ -379,13 +391,17 @@ pub fn configure(
     of_the_records(front);
     of_going_back(front);
     of_the_checks(front);
+    of_the_runs(front);
 
     // The window may already be open, so show the chat as it is. The
     // changes are subscribed to before the keeper is asked what it holds,
     // so none falls between the list and the changes after it.
-    front.after_start(|actor| {
+    front.after_start(move |actor| {
         let handle = actor.handle().clone();
         follow(actor);
+        if let Some(batch) = &left_out {
+            stop_runs(actor, batch.clone());
+        }
         read_the_records(actor, None);
         let asked = start_of(actor)
             .and_then(|start| start.keeper.as_ref())
@@ -703,6 +719,78 @@ fn of_the_checks(front: &mut ManagedActor<Idle, Front>) {
         });
 }
 
+/// What comes back about running a turn again.
+fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
+    front
+        .mutate_on_sync::<PlanCame>(|actor, ctx| {
+            let PlanCame { nth, answer } = ctx.message().clone();
+            if let Some(check) = &mut actor.model.known.check {
+                check.running.planned(nth, answer);
+            }
+            publish(actor);
+        })
+        .mutate_on_sync::<RunsStarted>(|actor, ctx| {
+            let RunsStarted { batch, result, .. } = ctx.message().clone();
+            let has_begun = result.is_ok();
+            let check = actor.model.known.check.as_mut();
+            let wanted = check.is_some_and(|check| {
+                let result = result.map_err(|error| error.kind);
+                check.running.started(&batch, result)
+            });
+            if has_begun && !wanted {
+                stop_runs(actor, batch);
+            }
+            publish(actor);
+        })
+        .mutate_on_sync::<RunFinished>(|actor, ctx| {
+            let RunFinished { batch, run, .. } = ctx.message();
+            if let Some(check) = &mut actor.model.known.check {
+                check.running.came_in(batch, run);
+            }
+            publish(actor);
+        })
+        .mutate_on_sync::<RunsFinished>(|actor, ctx| {
+            if let Some(check) = &mut actor.model.known.check {
+                check.running.finished(ctx.message());
+            }
+            publish(actor);
+        });
+}
+
+/// Finds out what running the turn at hand again would do.
+fn plan_runs(actor: &mut Running, times: usize, expect: Option<Expect>) {
+    let checker = checker(actor);
+    let check = actor.model.known.check.as_mut();
+    if let Some(checker) = checker
+        && let Some(check) = check
+        && let Some(turn) = check.turn.clone()
+        && let Some(nth) = check.running.plan()
+    {
+        tell_the_front(actor, async move {
+            let answer = checker.plan(&turn, times, expect).await;
+            PlanCame { nth, answer }
+        });
+    }
+}
+
+/// Starts the runs of a plan. They report to this front.
+fn start_runs(actor: &mut Running, batch: &BatchId, agreed: &[NeedsYes]) {
+    let checker = checker(actor);
+    let check = actor.model.known.check.as_mut();
+    if let Some(checker) = checker
+        && check.is_some_and(|check| check.running.start(batch))
+    {
+        let runner = checker.runner();
+        runner.begin(batch.clone(), agreed.to_vec(), actor.handle());
+    }
+}
+
+fn stop_runs(actor: &Running, batch: BatchId) {
+    if let Some(checker) = checker(actor) {
+        checker.runner().stop(batch, actor.handle());
+    }
+}
+
 fn checker(actor: &Running) -> Option<Checker> {
     actor.model.open.as_ref()?.recording.checker().cloned()
 }
@@ -895,6 +983,8 @@ fn turn_over(actor: &mut Running) {
     if open.nth != model.known.opening {
         // Nobody would see what a model says about a turn of the last one.
         ask_no_model(model);
+        let running = model.known.check.as_ref().map(|check| &check.running);
+        let left_out = running.and_then(super::running::Running::left_out);
         model.known.check = open.recording.checker().map(Checking::with);
         model.view = open.session.view();
         model.look = Look::of(None, open.recording.is_kept());
@@ -912,6 +1002,9 @@ fn turn_over(actor: &mut Running) {
         model.closed = false;
         model.outbox.begin_anew();
         read_the_records(actor, None);
+        if let Some(batch) = left_out {
+            stop_runs(actor, batch);
+        }
     }
     let holds = goes(actor);
     actor.model.outbox.hold(holds);
@@ -1116,6 +1209,21 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             earlier,
         } => {
             keep_as_a_case(actor, turn.clone(), Expect::clone(expect), *earlier);
+            None
+        }
+        Intent::PlanRuns { times, expect } => {
+            plan_runs(actor, *times, expect.as_deref().cloned());
+            None
+        }
+        Intent::StartRuns { batch, agreed } => {
+            start_runs(actor, batch, agreed);
+            None
+        }
+        Intent::StopRuns => {
+            let check = actor.model.known.check.as_mut();
+            if let Some(batch) = check.and_then(|check| check.running.stop()) {
+                stop_runs(actor, batch);
+            }
             None
         }
         Intent::ReadTyped { of } => {

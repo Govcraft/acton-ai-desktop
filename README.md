@@ -270,6 +270,14 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 - An answer that misses a check can be kept too, to see when a later one gets it right.
 - A turn in which you said something while the model worked cannot be kept, and the page says so. A chat without records, as with `record_chat = false`, has no such page.
 
+**Run it again**, on the same page, asks the question of the turn up to 20 more times, with the messages and the prompt it was sent then. One answer says little about the next one, and this shows how steady it is.
+
+- **See what it would do** starts nothing and asks no model. It says which model is asked and where, what the runs cost as far as that is known, what is left of your spend cap, what the tools may do, and where the runs can't be the same as the turn. The button that starts them stands below that, says when it can spend money, and lists what you agree to by pressing it.
+- Each run works on a copy of the chat's folder, so your files stay as they are. A folder that is not in a git repository can't be copied, and the page says what that means.
+- Each answer is held to the checks on the page, kept or not. The page then says how many passed and how little a few runs prove. The turn itself stands above the runs and is not counted. Without checks it says how many answers began the same way.
+- The chat goes on meanwhile. A line over the message box says how far the runs are, and has **Stop**. Leaving the chat, going back in it, answering with another model or closing the app stops them.
+- The runs are not saved with the chat. Each has a record in the `again` folder beside the chats, which goes when the chat is deleted.
+
 ### Saved chats
 
 Each turn of a chat is saved when it ends: your question and the answer, as the engine holds them. While it runs, your question is saved, and each tool call as it begins and as it returns. If the app is killed or crashes then, the chat opens with the line "cut off when the app ended" under that turn. A call that had not returned says that it may have partly run, so look at what it was doing before you try again. The last words of the answer may be missing. A turn that you stopped, that failed, or that still ran when you left the chat keeps what had arrived of the answer, and says which of these it was. With your next message the model is told that its answer broke off and what it had written, and it goes on with that only when you ask. When you try it again, the question stays there once, with every try under it. Nothing is saved for a chat in which nothing was said.

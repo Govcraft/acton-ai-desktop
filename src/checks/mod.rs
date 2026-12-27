@@ -9,14 +9,17 @@
 //! The engine makes the cases ([`Cases`]) from the records of the turns
 //! ([`crate::records`]), so a chat whose turns leave none has nothing to
 //! check. What is here starts that for a chat's engine and asks it for one
-//! turn at a time. The checks as a person writes them are [`draft`].
+//! turn at a time. The checks as a person writes them are [`draft`], and
+//! asking a turn's question again is [`runs`].
 
 pub mod draft;
+pub mod runs;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::RunPlan;
 use acton_ai::case::{
     Carried, Case, CaseError, CaseOptions, Cases, CasesConfig, CasesErrorKind, EarlierCalls,
     Expect, KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
@@ -26,6 +29,8 @@ use acton_ai::record::{ReadContext, ReadRecord, RecordsError, RunRecord};
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
+
+use runs::{LaunchedWith, NotPlanned, Runner, Shelf};
 
 /// The dataset in the project's folder, as the `acton-ai` command names it.
 pub const DATASET: &str = "cases.jsonl";
@@ -54,24 +59,29 @@ impl Asking {
     }
 }
 
-/// The engine's actor that keeps cases, for the chat of this engine.
+/// The engine's actors that keep cases and run turns again, for the chat of
+/// this engine.
 #[derive(Clone, Debug)]
 pub struct Desk {
     cases: ActorHandle,
     records: ActorHandle,
     dataset: Arc<Path>,
     asks_a_model: bool,
+    runner: Runner,
 }
 
 impl Desk {
-    /// Starts it over the engine's `records`, with the dataset in
+    /// Starts them over the engine's `records`, with the dataset in
     /// `workspace`. A model is asked for checks only where `asks_a_model`
-    /// says so.
+    /// says so. Runs are launched `with` what the engine was, and go on
+    /// `shelf`.
     pub async fn start(
         ai: &ActonAI,
         records: &ActorHandle,
         workspace: &Path,
         asks_a_model: bool,
+        with: LaunchedWith,
+        shelf: Shelf,
     ) -> Self {
         let dataset: PathBuf = workspace.join(DATASET);
         let config = CasesConfig::new(dataset.clone());
@@ -85,6 +95,7 @@ impl Desk {
             records: records.clone(),
             dataset: Arc::from(dataset),
             asks_a_model,
+            runner: Runner::start(ai, with, shelf).await,
         }
     }
 
@@ -197,6 +208,28 @@ impl Checker {
     #[must_use]
     pub const fn asks_a_model(&self) -> bool {
         self.desk.asks_a_model
+    }
+
+    /// Who runs the chat's turns again.
+    #[must_use]
+    pub const fn runner(&self) -> &Runner {
+        &self.desk.runner
+    }
+
+    /// Finds out what running `turn` again `times` times would do, holding
+    /// each answer to `expect`. Nothing is sent to a model.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be run again, and why.
+    pub async fn plan(
+        &self,
+        turn: &Turn,
+        times: usize,
+        expect: Option<Expect>,
+    ) -> Result<RunPlan, NotPlanned> {
+        let of = self.conversation.clone();
+        self.desk.runner.plan(of, turn, times, expect).await
     }
 
     /// Reads `turn`, or the last one on record. `None` when there is none.

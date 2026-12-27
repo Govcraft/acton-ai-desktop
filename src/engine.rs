@@ -42,6 +42,7 @@ use crate::chat::drawing::finished;
 use crate::chat::front::{self, Front};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row, WasSent};
+use crate::checks::runs::LaunchedWith;
 use crate::copies;
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
@@ -758,6 +759,63 @@ fn with_model(
     })
 }
 
+/// What a model needs in a builder that no configuration can say.
+#[derive(Clone, Debug)]
+enum Beside {
+    /// Nothing.
+    Nothing,
+    /// The model built into the app, answering at this pace.
+    Scripted(Pace),
+    /// These models of the person's plan.
+    Plan(Vec<String>),
+}
+
+impl Beside {
+    fn of(model: &Model) -> Self {
+        match model {
+            Model::Scripted(pace) => Self::Scripted(*pace),
+            Model::Configured(_) => Self::Nothing,
+            Model::Signed(signed) => Self::Plan(signed.plan.clone()),
+        }
+    }
+
+    fn put_in(&self, builder: ActonAIBuilder) -> ActonAIBuilder {
+        match self {
+            Self::Nothing => builder,
+            Self::Scripted(pace) => builder.provider_client(
+                scripted::PROVIDER,
+                ProviderConfig::custom(scripted::MODEL),
+                Arc::new(ScriptedModel::new(*pace)),
+            ),
+            // A provider serves one model, so each of the plan's models is
+            // a provider of its own.
+            Self::Plan(plan) => plan.iter().fold(builder, |builder, model| {
+                builder.provider_named(
+                    models::plan_provider(model),
+                    ProviderConfig::chatgpt_plan(model),
+                )
+            }),
+        }
+    }
+}
+
+/// What the runs of a turn that is asked again are launched with: the
+/// models and the rules of the engine that answered with `model`.
+fn runs_with(model: &Model, tools: &ToolSetup, source: Option<&Candidate>) -> LaunchedWith {
+    let config = match model {
+        Model::Scripted(_) => ActonAIConfig::default(),
+        Model::Configured(config) => ActonAIConfig::clone(config),
+        Model::Signed(signed) => signed.config.clone(),
+    };
+    let beside = Beside::of(model);
+    LaunchedWith {
+        config: for_tools(config, tools),
+        file: source.map(|source| source.file.clone()),
+        // A run has nothing to save, whoever's file it was started from.
+        adds: Arc::new(move |builder| beside.put_in(builder).config_file_is_only_read()),
+    }
+}
+
 /// Gives the builder every provider it can answer with.
 fn with_providers(
     builder: ActonAIBuilder,
@@ -765,38 +823,27 @@ fn with_providers(
     tools: &ToolSetup,
     start: SafeStart,
 ) -> anyhow::Result<ActonAIBuilder> {
-    match model {
+    let beside = Beside::of(&model);
+    let builder = match model {
         // The built-in model reads no file. The engine is still told the
         // window's rule about changes, so the settings page can change it.
-        Model::Scripted(pace) => Ok(configured(builder, ActonAIConfig::default(), tools, start)?
-            .provider_client(
-                scripted::PROVIDER,
-                ProviderConfig::custom(scripted::MODEL),
-                Arc::new(ScriptedModel::new(pace)),
-            )),
+        Model::Scripted(_) => configured(builder, ActonAIConfig::default(), tools, start),
         Model::Configured(config) => configured(builder, *config, tools, start),
         Model::Signed(signed) => {
             let Signed {
                 config,
                 service,
-                plan,
                 apart,
+                ..
             } = *signed;
             let builder = configured(builder, config, tools, start)?.chatgpt_service(service);
-            // A provider serves one model, so each of the plan's models is
-            // a provider of its own.
-            let builder = plan.into_iter().fold(builder, |builder, model| {
-                builder.provider_named(
-                    models::plan_provider(&model),
-                    ProviderConfig::chatgpt_plan(model),
-                )
-            });
             Ok(match (tools, apart) {
                 (ToolSetup::Off(_), Some(apart)) => builder.workspace(apart),
                 _ => builder,
             })
         }
-    }
+    }?;
+    Ok(beside.put_in(builder))
 }
 
 /// Gives the builder the providers and the rules of a setup, and the
@@ -812,7 +859,14 @@ fn configured(
     tools: &ToolSetup,
     start: SafeStart,
 ) -> anyhow::Result<ActonAIBuilder> {
-    let config = match tools {
+    builder
+        .safe_start(for_tools(config, tools), start)
+        .context("the setup could not be applied")
+}
+
+/// A setup as an engine with these tools is given it.
+fn for_tools(config: ActonAIConfig, tools: &ToolSetup) -> ActonAIConfig {
+    match tools {
         ToolSetup::In {
             folder,
             changes,
@@ -837,10 +891,7 @@ fn configured(
             }
         }
         ToolSetup::Off(_) => config,
-    };
-    builder
-        .safe_start(config, start)
-        .context("the setup could not be applied")
+    }
 }
 
 impl Engine {
@@ -987,6 +1038,7 @@ impl Engine {
         } else {
             builder.spend_carried(before)
         };
+        let runs_with = runs_with(&model, &tools, source.as_ref());
         let builder = with_model(builder, model, &tools, start, answer_with.as_deref())?;
         let builder = started_from(builder, source.as_ref());
         let builder = match found_in {
@@ -1095,7 +1147,8 @@ impl Engine {
             memory: remembering.map(|memory| MemoryUse::of(memory.told())),
         };
         let kept = saved.as_ref().filter(|_| taken.is_some());
-        let records = records::Keeper::start(&ai, kept, records_limit, about, suggests).await;
+        let records =
+            records::Keeper::start(&ai, kept, records_limit, about, suggests, runs_with).await;
         let typed = typed::start(&ai, kept).await;
         // Only the tools change files, so a chat without them has no use
         // for copies.
