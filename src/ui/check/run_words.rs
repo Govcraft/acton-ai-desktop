@@ -3,11 +3,15 @@
 use std::path::Path;
 
 use acton_ai::again::{
-    Doubt, NeedsYes, NotOnRecord, PassRate, Run, RunEnding, RunPlan, Tally, ToolsRun, TurnAsked,
+    AgainErrorKind, Compared, Doubt, NeedsYes, NotOnRecord, PassRate, Run, RunEnding, RunPlan,
+    Tally, ToolsRun, TurnAsked,
 };
 use acton_ai::approval::make_safe;
 use acton_ai::case::{CheckFailure, Expect};
+use acton_ai::providers::ProviderLocation;
+use acton_ai::session::next::NotSaid;
 
+use super::beside_words;
 use super::words::many;
 use crate::chat::{Batch, Stage};
 use crate::checks::draft::Judged;
@@ -17,16 +21,21 @@ use crate::trust::shown::one_line;
 use crate::ui::format;
 
 /// The most of an answer's first line that stands in its row.
-const LINE_MAX: usize = 160;
+pub(super) const LINE_MAX: usize = 160;
 
-/// What the runs answer, and how to ask the other question.
+/// What running it as it was asked answers.
 pub const ABOUT: &str = "This asks the question again as this turn asked it, with the messages \
-     and the prompt it was sent then, to see how steady the answer is. To see what the chat would \
-     answer as it is set now, keep the question above and run it with the acton-ai command.";
+     and the prompt it was sent then, to see how steady the answer is.";
 
 /// `3 runs`.
 pub fn runs(number: usize) -> String {
     many(number, "run", "runs")
+}
+
+/// What the person asks for: `3 runs`, or `3 runs each way`.
+pub fn how_often(number: usize, compare: bool) -> String {
+    let each = if compare { " each way" } else { "" };
+    format!("{}{each}", runs(number))
 }
 
 /// `once`, `3 times`.
@@ -58,17 +67,38 @@ pub fn held_to(judged: &Judged) -> Option<String> {
 
 /// Whom the runs ask, and how many at once.
 pub fn asks(plan: &RunPlan) -> String {
-    let at_once = match plan.at_once {
-        _ if plan.times == 1 => String::new(),
-        0 | 1 => ", one after the other".to_owned(),
-        more => format!(", {more} at once"),
+    let whom = whom(&plan.model, &plan.provider, &plan.location);
+    // Where two ways are compared, that is said of all of them.
+    let at_once = if plan.compared.is_some() {
+        None
+    } else {
+        at_once(plan)
     };
+    let at_once = at_once.map_or_else(String::new, |at_once| format!(", {at_once}"));
+    format!("{} of {whom}{at_once}.", runs(plan.times))
+}
+
+/// How many of the runs are made at once.
+fn at_once(plan: &RunPlan) -> Option<String> {
+    match plan.at_once {
+        _ if plan.runs() == 1 => None,
+        0 | 1 => Some("one after the other".to_owned()),
+        more => Some(format!("{more} at once")),
+    }
+}
+
+/// The same, as a line of its own.
+pub fn in_all(plan: &RunPlan) -> Option<String> {
+    at_once(plan).map(|at_once| format!("That is {} in all, {at_once}.", runs(plan.runs())))
+}
+
+/// A model, and where it answers.
+pub(super) fn whom(model: &str, provider: &str, location: &ProviderLocation) -> String {
     format!(
-        "{} of {} through {}, {}{at_once}.",
-        runs(plan.times),
-        make_safe(&plan.model),
-        make_safe(&plan.provider),
-        place(&Place::of(&plan.location)),
+        "{} through {}, {}",
+        make_safe(model),
+        make_safe(provider),
+        place(&Place::of(location)),
     )
 }
 
@@ -121,7 +151,7 @@ pub fn cost(plan: &RunPlan) -> String {
 
 /// The same from the numbers. `turn` is what the turn cost, if that is
 /// known, for a model that has a price.
-fn costs(times: usize, turn: Option<Option<u64>>, here: bool) -> String {
+pub(super) fn costs(times: usize, turn: Option<Option<u64>>, here: bool) -> String {
     match turn {
         Some(Some(turn)) => format!(
             "This turn cost {}, so {} cost about {}.",
@@ -212,6 +242,18 @@ pub fn differs(plan: &RunPlan) -> Vec<String> {
     });
     [
         some(
+            !plan.skills.is_empty(),
+            format!(
+                "The model read a skill for this turn, and the runs can't: {}.{}",
+                names(&plan.skills),
+                if plan.compared.is_some() {
+                    " So this does not show what a change to it does."
+                } else {
+                    ""
+                }
+            ),
+        ),
+        some(
             !plan.live_tools.is_empty(),
             format!(
                 "The runs don't have the tools whose answers change from day to day: {}.",
@@ -273,25 +315,55 @@ fn starts_small(text: &str) -> String {
 
 /// The button that starts them. It says where that can cost money.
 pub fn start(plan: &RunPlan) -> String {
-    let spends = plan.priced || plan.needs_yes.contains(&NeedsYes::Cost);
     let here = Place::of(&plan.location).is_here();
-    starts(plan.times, !plan.needs_yes.is_empty(), spends, here)
+    let asks = !plan.needs_yes.is_empty();
+    starts(&times(plan.times), asks, spends(plan), here)
 }
 
-fn starts(number: usize, asks: bool, spends: bool, here: bool) -> String {
+/// Whether the plan is known to cost money.
+pub(super) fn spends(plan: &RunPlan) -> bool {
+    plan.priced || plan.needs_yes.contains(&NeedsYes::Cost)
+}
+
+pub(super) fn starts(times: &str, asks: bool, spends: bool, here: bool) -> String {
     let yes = if asks { "Yes, run it" } else { "Run it" };
     let money = match (spends, here) {
         (true, _) => " (this spends money)",
         (false, true) => "",
         (false, false) => " (this can spend money)",
     };
-    format!("{yes} {}{money}", times(number))
+    format!("{yes} {times}{money}")
 }
 
 /// That there is no plan, and why.
-pub fn not_planned(why: &NotPlanned) -> String {
+pub fn not_planned(why: &NotPlanned, home: Option<&Path>) -> String {
     let why = match why {
+        NotPlanned::Because(AgainErrorKind::NothingDiffers) => {
+            return "There is nothing to compare: the chat is set as it was for this turn. You \
+                    can run it as it was asked."
+                .to_owned();
+        }
+        NotPlanned::Because(AgainErrorKind::SetupChanged) => {
+            return "The chat is set differently since you looked. Look again to see what it \
+                    would do now."
+                .to_owned();
+        }
+        NotPlanned::Because(AgainErrorKind::FilesWait { files }) => {
+            let files: Vec<_> = files
+                .iter()
+                .map(|file| make_safe(&format::folder(file, home)))
+                .collect();
+            return format!(
+                "The chat has yet to hear from you whether to use {}. Answer that in the chat \
+                 first, then look again.",
+                files.join(" and ")
+            );
+        }
+        NotPlanned::Unsaid(NotSaid::Busy) => {
+            return "The chat is busy. Look again once it is done.".to_owned();
+        }
         NotPlanned::Because(why) => why.to_string(),
+        NotPlanned::Unsaid(why) => why.to_string(),
         NotPlanned::Unheard(why) => why.to_string(),
     };
     format!("It can't be run again now: {}.", make_safe(&why))
@@ -299,7 +371,7 @@ pub fn not_planned(why: &NotPlanned) -> String {
 
 /// How far the runs are, while they are out. `None` once they are over.
 pub fn progress(batch: &Batch) -> Option<String> {
-    let done = format!("{} of {} done", batch.runs.len(), runs(batch.plan.times));
+    let done = format!("{} of {} done", batch.runs.len(), runs(batch.plan.runs()));
     match batch.stage {
         Stage::Out => Some(format!("{done}.")),
         Stage::Stopping => Some(format!("{done}. The rest are being stopped.")),
@@ -321,6 +393,11 @@ pub fn headline(batch: &Batch) -> (String, bool) {
         }
         Stage::Over(over) => over,
     };
+    if let Some(compared) = &over.compared
+        && over.tally.answered > 0
+    {
+        return beside_words::headline(compared, batch.plan.expect.is_some());
+    }
     if let Some(rate) = over.rate {
         let said = format!("{} of {} passed.", rate.passed, runs(rate.of));
         return (said, rate.passed < rate.of);
@@ -384,26 +461,55 @@ pub fn left_aside(tally: &Tally) -> Option<String> {
     (!said.is_empty()).then(|| said.join(" "))
 }
 
-/// What the runs took.
-pub fn took(tally: &Tally, plan: &RunPlan) -> Option<String> {
-    let free = !plan.priced && Place::of(&plan.location).is_here();
-    used(tally, free)
+/// The answers that had no room to end. `counted` says whether the rate has
+/// them all the same, and is `None` where there is no rate.
+pub fn cut_off(tally: &Tally, counted: Option<bool>) -> Option<String> {
+    let (were, they) = match tally.cut_off {
+        0 => return None,
+        1 => ("1 answer was".to_owned(), "it"),
+        more => (format!("{more} answers were"), "they"),
+    };
+    let so = match counted {
+        Some(true) => format!(", so {they} can miss a check for want of room"),
+        Some(false) => {
+            format!(" and did not count, because {they} can miss a check for want of room")
+        }
+        None => String::new(),
+    };
+    Some(format!(
+        "{were} cut off at the token limit (max_tokens){so}."
+    ))
+}
+
+/// What the runs of a tally took. Those of a set as the chat is set now were
+/// priced by another provider than the rest, which is what `now` is for.
+pub fn took(tally: &Tally, plan: &RunPlan, now: Option<&Compared>) -> Option<String> {
+    let (priced, location) = now.map_or((plan.priced, &plan.location), |now| {
+        (now.priced, &now.location)
+    });
+    used(tally, !priced && Place::of(location).is_here())
 }
 
 /// The same. A model that is `free` has no cost to miss.
 fn used(tally: &Tally, free: bool) -> Option<String> {
     let usage = &tally.usage;
-    if tally.answered == 0 || usage.is_empty() {
+    if usage.is_empty() {
         return None;
     }
+    // What a provider did not report was used all the same.
+    let least = if tally.unreported > 0 {
+        "at least "
+    } else {
+        ""
+    };
     let sent = usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens;
     let cost = match tally.cost_microusd {
-        Some(cost) => format!(" That cost {}.", format::dollars(cost)),
+        Some(cost) => format!(" That cost {least}{}.", format::dollars(cost)),
         None if free => String::new(),
         None => " What that cost is not known.".to_owned(),
     };
     Some(format!(
-        "The runs that answered sent {} tokens and got {} back.{cost}",
+        "The runs sent {least}{} tokens and got {least}{} back.{cost}",
         format::count(sent),
         format::count(usage.output_tokens)
     ))
@@ -435,11 +541,14 @@ pub fn figures(run: &Run) -> Option<String> {
     if matches!(run.ending, RunEnding::Stopped) {
         return None;
     }
+    let least = if run.unreported { "at least " } else { "" };
     let took = format::took(run.took);
-    Some(match run.cost_microusd {
-        Some(cost) => format!("{took} · {}", format::dollars(cost)),
-        None => took,
-    })
+    let cost = run
+        .cost_microusd
+        .map(|cost| format!("{least}{}", format::dollars(cost)));
+    let cut_off = run.cut_off.then(|| "cut off at the token limit".to_owned());
+    let said: Vec<_> = [Some(took), cost, cut_off].into_iter().flatten().collect();
+    Some(said.join(" · "))
 }
 
 /// The line under a run's name: what it missed, why it broke, or how its
@@ -518,13 +627,13 @@ mod tests {
 
     #[test]
     fn the_button_that_starts_them_says_where_it_spends_money() {
-        assert_eq!(starts(1, false, false, true), "Run it once");
+        assert_eq!(starts("once", false, false, true), "Run it once");
         assert_eq!(
-            starts(3, true, true, false),
+            starts("3 times", true, true, false),
             "Yes, run it 3 times (this spends money)"
         );
         assert_eq!(
-            starts(3, false, false, false),
+            starts("3 times", false, false, false),
             "Run it 3 times (this can spend money)"
         );
     }
@@ -591,5 +700,54 @@ mod tests {
         assert_eq!(sentence("it costs money"), "It costs money.");
         assert_eq!(sentence("It does."), "It does.");
         assert_eq!(sentence(""), ".");
+    }
+
+    #[test]
+    fn what_was_used_is_a_least_where_a_run_did_not_say() {
+        let mut tally = Tally::default();
+        tally.cost_microusd = Some(20_000);
+        assert_eq!(used(&tally, false), None);
+        tally.usage.input_tokens = 300;
+        tally.usage.output_tokens = 20;
+        assert_eq!(
+            used(&tally, false).as_deref(),
+            Some("The runs sent 300 tokens and got 20 back. That cost $0.02.")
+        );
+        tally.unreported = 1;
+        assert_eq!(
+            used(&tally, false).as_deref(),
+            Some(
+                "The runs sent at least 300 tokens and got at least 20 back. That cost at least \
+                 $0.02."
+            )
+        );
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_off_is_named_with_what_that_means() {
+        let mut tally = Tally::default();
+        assert_eq!(cut_off(&tally, Some(true)), None);
+        tally.cut_off = 1;
+        let says = |tally: &Tally, counted| cut_off(tally, counted).unwrap_or_default();
+        assert_eq!(
+            says(&tally, Some(true)),
+            "1 answer was cut off at the token limit (max_tokens), so it can miss a check for \
+             want of room."
+        );
+        assert!(says(&tally, None).ends_with("(max_tokens)."));
+        tally.cut_off = 2;
+        assert!(says(&tally, Some(false)).contains("and did not count, because they can miss"));
+    }
+
+    #[test]
+    fn a_plan_that_was_refused_says_what_to_do_instead() {
+        let says = |why| not_planned(&why, None);
+        let nothing = says(NotPlanned::Because(AgainErrorKind::NothingDiffers));
+        assert!(
+            nothing.ends_with("You can run it as it was asked."),
+            "{nothing}"
+        );
+        let busy = says(NotPlanned::Unsaid(NotSaid::Busy));
+        assert_eq!(busy, "The chat is busy. Look again once it is done.");
     }
 }

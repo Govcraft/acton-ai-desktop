@@ -9,6 +9,8 @@
 //! again when the person comes back to it, for as long as the window has
 //! the chat.
 
+mod beside;
+mod beside_words;
 mod run_words;
 mod runs;
 mod words;

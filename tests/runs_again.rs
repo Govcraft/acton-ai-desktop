@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::again::{AgainErrorKind, NeedsYes, RunEnding, RunPlan};
+use acton_ai::again::{AgainErrorKind, Difference, NeedsYes, RunEnding, RunPlan, RunSet};
 use acton_ai::case::Expect;
+use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{
     Batch, ChatView, Checking, Intent, Over, Planning, Stage, Stands, Which, fits,
@@ -122,6 +123,13 @@ async fn open(bridge: &mut Bridge, which: Which) -> Fallible<Arc<Turn>> {
     page.turn.ok_or_else(|| "it was there".into())
 }
 
+/// Has the chat's model reason this much from now on.
+async fn reason(bridge: &mut Bridge, effort: Option<ReasoningEffort>) -> Outcome {
+    bridge.intents.send(Intent::Reason { effort });
+    until(bridge, |view| view.answers.effort == effort).await?;
+    Ok(())
+}
+
 fn contains(text: &str) -> Fallible<Expect> {
     let read = Line::new(Kind::Contains, text).read();
     read.map_err(|why| format!("{why:?}"))?
@@ -134,8 +142,23 @@ async fn plan(
     times: usize,
     expect: Option<&Expect>,
 ) -> Fallible<Arc<RunPlan>> {
+    match look(bridge, times, false, expect).await? {
+        Planning::There(plan) => Ok(plan),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+/// The same, whatever comes of it. With `compare`, as the chat is set now as
+/// well.
+async fn look(
+    bridge: &mut Bridge,
+    times: usize,
+    compare: bool,
+    expect: Option<&Expect>,
+) -> Fallible<Planning> {
     bridge.intents.send(Intent::PlanRuns {
         times,
+        compare,
         expect: expect.cloned().map(Box::new),
     });
     let page = checking(bridge, |page| {
@@ -145,7 +168,23 @@ async fn plan(
         )
     })
     .await?;
-    match page.running.planning {
+    Ok(page.running.planning)
+}
+
+/// Asks what running it both ways would do, and waits for a plan. One that
+/// was refused before can still be on the page.
+async fn plan_beside(
+    bridge: &mut Bridge,
+    times: usize,
+    expect: Option<&Expect>,
+) -> Fallible<Arc<RunPlan>> {
+    bridge.intents.send(Intent::PlanRuns {
+        times,
+        compare: true,
+        expect: expect.cloned().map(Box::new),
+    });
+    let is_there = |page: &Checking| matches!(page.running.planning, Planning::There(_));
+    match checking(bridge, is_there).await?.running.planning {
         Planning::There(plan) => Ok(plan),
         other => Err(format!("{other:?}").into()),
     }
@@ -211,9 +250,10 @@ async fn a_turn_is_run_again_once_the_person_agreed_to_what_it_costs() -> Outcom
     assert!(planned.priced);
     assert!(planned.turn_cost_microusd.is_some());
     assert_eq!(planned.needs_yes, [NeedsYes::Cost]);
-    assert!(fits(&planned, 3, Some(&three)));
-    assert!(!fits(&planned, 4, Some(&three)));
-    assert!(!fits(&planned, 3, None));
+    assert!(fits(&planned, 3, false, Some(&three)));
+    assert!(!fits(&planned, 4, false, Some(&three)));
+    assert!(!fits(&planned, 3, true, Some(&three)));
+    assert!(!fits(&planned, 3, false, None));
     assert_eq!(server.request_count(), 1);
 
     // A start without the yes starts nothing, and the plan still stands: it
@@ -306,6 +346,7 @@ async fn another_model_needs_a_yes_and_its_runs_can_be_stopped() -> Outcome {
     open(&mut bridge, Which::Turn(earlier)).await?;
     bridge.intents.send(Intent::PlanRuns {
         times: 1,
+        compare: false,
         expect: None,
     });
     bridge.intents.send(Intent::StopRuns);
@@ -345,6 +386,7 @@ async fn a_folder_that_is_gone_is_said() -> Outcome {
 
     bridge.intents.send(Intent::PlanRuns {
         times: 3,
+        compare: false,
         expect: None,
     });
     let page = checking(&mut bridge, |page| {
@@ -428,6 +470,113 @@ async fn a_chat_that_goes_back_stops_its_runs() -> Outcome {
         }
     };
     assert_eq!(tokio::time::timeout(PATIENCE, ended).await??.len(), 1);
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
+    let (data, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(data.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let three = || Round::text("Three.").with_usage(100, 10);
+    let server = MockServer::start(vec![
+        three(),
+        three(),
+        three(),
+        three(),
+        // It had no room to say it.
+        Round::text("Let me see")
+            .with_usage(100, 10)
+            .with_finish_reason("length"),
+    ])
+    .await;
+    let launch = chat_on(&server, PRICED, &chat, project.path())?;
+    let (engine, mut bridge) = Engine::launch(launch).await?;
+    ask(&mut bridge, "How many?", 1).await?;
+    let turn = open(&mut bridge, Which::Last).await?;
+    let expect = contains("Three")?;
+
+    // Nothing changed since the turn, so there is nothing to compare.
+    let same = look(&mut bridge, 2, true, Some(&expect)).await?;
+    let nothing = NotPlanned::Because(AgainErrorKind::NothingDiffers);
+    assert_eq!(same, Planning::None(nothing));
+
+    reason(&mut bridge, Some(ReasoningEffort::High)).await?;
+    let planned = plan_beside(&mut bridge, 2, Some(&expect)).await?;
+    let beside = planned.compared.as_ref().ok_or("it compares")?;
+    assert_eq!((planned.times, planned.runs()), (2, 4));
+    assert!(
+        matches!(&beside.differs[..], [Difference::Setting { name, from: None, to: Some(to) }]
+            if name == "reasoning_effort" && to == "high"),
+        "{:?}",
+        beside.differs
+    );
+    assert!(beside.raises_effort());
+    assert!(fits(&planned, 2, true, Some(&expect)));
+    assert!(!fits(&planned, 2, false, Some(&expect)));
+    assert_eq!(server.request_count(), 1);
+
+    start(&bridge, &planned, &planned.needs_yes);
+    let batch = runs(&mut bridge, &planned, |batch| !batch.is_out()).await?;
+    // Each way has its own runs, numbered from one.
+    let places: Vec<_> = batch.runs.iter().map(|run| (run.set, run.number)).collect();
+    let (then, now) = (RunSet::Recorded, RunSet::Now);
+    assert_eq!(places, [(then, 1), (then, 2), (now, 1), (now, 2)]);
+    let sets: Vec<_> = batch.in_order().iter().map(|run| run.set).collect();
+    assert_eq!(sets, [then, then, now, now]);
+    let efforts = |wanted: Option<&str>| {
+        let requests = server.requests();
+        let runs = requests.iter().skip(1);
+        runs.filter(|request| request.get("reasoning_effort").and_then(Value::as_str) == wanted)
+            .count()
+    };
+    assert_eq!((efforts(None), efforts(Some("high"))), (2, 2));
+
+    // The answer that was cut off is in neither rate, whichever way it was
+    // asked.
+    let sums = over(&batch)?;
+    let compared = sums.compared.as_ref().ok_or("it compared")?;
+    assert_eq!(compared.cut_off(), 1);
+    let (before, after) = (compared.recorded.rate, compared.now.rate);
+    let (before, after) = before.zip(after).ok_or("each has a whole answer")?;
+    assert_eq!((before.passed + after.passed, before.of + after.of), (3, 3));
+    let change = compared.change.as_ref().ok_or("both have a rate")?;
+    assert!(!change.is_shown(), "{change:?}");
+    assert_eq!(batch.plan.turn, turn.id);
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_is_set_anew_after_the_look_starts_nothing() -> Outcome {
+    let (data, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(data.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let server = MockServer::start(vec![Round::text("Three.")]).await;
+    let launch = chat_on(&server, "", &chat, project.path())?;
+    let (engine, mut bridge) = Engine::launch(launch).await?;
+    ask(&mut bridge, "How many?", 1).await?;
+    open(&mut bridge, Which::Last).await?;
+    reason(&mut bridge, Some(ReasoningEffort::High)).await?;
+    let planned = plan_beside(&mut bridge, 1, None).await?;
+    reason(&mut bridge, Some(ReasoningEffort::Low)).await?;
+
+    start(&bridge, &planned, &planned.needs_yes);
+    let page = checking(&mut bridge, |page| {
+        matches!(page.running.planning, Planning::None(_))
+    })
+    .await?;
+    let changed = NotPlanned::Because(AgainErrorKind::SetupChanged);
+    assert_eq!(page.running.planning, Planning::None(changed));
+    assert_eq!(page.running.of(&planned.turn), None);
+    assert_eq!(server.request_count(), 1);
     engine.shutdown().await?;
     drop(chat);
     closing.close().await;

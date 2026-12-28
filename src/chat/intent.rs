@@ -141,8 +141,11 @@ pub enum Intent {
     /// Find out what running the turn at hand again would do. No model is
     /// asked, and nothing is started.
     PlanRuns {
-        /// How often.
+        /// How often. Where two ways of asking are compared, each of them.
         times: usize,
+        /// Whether to ask it as often as the chat is set now as well, to
+        /// compare the two.
+        compare: bool,
         /// What each answer is held to. `None` where there is no check.
         expect: Option<Box<Expect>>,
     },

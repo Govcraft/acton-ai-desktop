@@ -11,6 +11,7 @@ use acton_ai::again::{
 use acton_ai::case::Expect;
 use acton_ai::types::{BatchId, TurnId};
 
+use crate::checks::compared::Compared;
 use crate::checks::runs::NotPlanned;
 
 /// How planning runs stands.
@@ -50,6 +51,9 @@ pub struct Over {
     pub rate: Option<PassRate>,
     /// What they add up to.
     pub tally: Tally,
+    /// What the two ways of asking come to beside each other, where the plan
+    /// compares them.
+    pub compared: Option<Box<Compared>>,
     /// How many records of older runs had to go.
     pub removed: usize,
 }
@@ -59,7 +63,9 @@ pub struct Over {
 pub struct Batch {
     /// What the person said yes to.
     pub plan: Arc<RunPlan>,
-    /// The runs that ended, in the order of their numbers.
+    /// The runs that ended, in the order of their numbers. Where two ways of
+    /// asking are compared, those as recorded come first, and each way has
+    /// numbers of its own.
     pub runs: Vec<Run>,
     /// How they stand.
     pub stage: Stage,
@@ -87,7 +93,7 @@ impl Batch {
     pub fn in_order(&self) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self.runs.iter().collect();
         if !self.is_out() {
-            runs.sort_by_key(|run| rank(&run.ending));
+            runs.sort_by_key(|run| (run.set, rank(&run.ending)));
         }
         runs
     }
@@ -158,22 +164,22 @@ impl Running {
         }
     }
 
-    /// The person starts the runs of the plan `batch`. Whether that is to be
-    /// done.
-    pub(super) fn start(&mut self, batch: &BatchId) -> bool {
+    /// The person starts the runs of the plan `batch`. The plan, when that is
+    /// to be done.
+    pub(super) fn start(&mut self, batch: &BatchId) -> Option<Arc<RunPlan>> {
         let plan = match &self.planning {
             Planning::There(plan) if plan.batch == *batch && self.out().is_none() => {
                 Arc::clone(plan)
             }
-            _ => return false,
+            _ => return None,
         };
-        self.planning = Planning::Starting(plan);
-        true
+        self.planning = Planning::Starting(Arc::clone(&plan));
+        Some(plan)
     }
 
     /// What the engine answered to that. Whether these runs are wanted: some
     /// that started and are not, have to be stopped.
-    pub(super) fn started(&mut self, batch: &BatchId, result: Result<(), AgainErrorKind>) -> bool {
+    pub(super) fn started(&mut self, batch: &BatchId, result: Result<(), NotPlanned>) -> bool {
         let plan = match &self.planning {
             Planning::Starting(plan) if plan.batch == *batch => Arc::clone(plan),
             _ => return false,
@@ -186,10 +192,10 @@ impl Running {
             }
             // Something asks for a yes that did not when it was planned.
             // The plan still stands, and the person sees that too.
-            Err(AgainErrorKind::NotAgreed { missing }) => {
+            Err(NotPlanned::Because(AgainErrorKind::NotAgreed { missing })) => {
                 Planning::There(Arc::new(asking_for(&plan, missing)))
             }
-            Err(why) => Planning::None(NotPlanned::Because(why)),
+            Err(why) => Planning::None(why),
         };
         true
     }
@@ -205,10 +211,11 @@ impl Running {
     /// A run of `batch` ended.
     pub(super) fn came_in(&mut self, batch: &BatchId, run: &Run) {
         if let Some(batch) = self.named(batch) {
-            batch.runs.retain(|other| other.number != run.number);
+            let place = |run: &Run| (run.set, run.number);
+            batch.runs.retain(|other| place(other) != place(run));
             let at = batch
                 .runs
-                .partition_point(|other| other.number < run.number);
+                .partition_point(|other| place(other) < place(run));
             batch.runs.insert(at, run.clone());
         }
     }
@@ -226,6 +233,11 @@ impl Running {
             batch.stage = Stage::Over(Over {
                 rate: finished.rate,
                 tally: finished.tally(),
+                compared: batch
+                    .plan
+                    .compared
+                    .is_some()
+                    .then(|| Box::new(Compared::of(finished))),
                 removed: finished.removed,
             });
         }
@@ -276,9 +288,10 @@ fn asking_for(plan: &RunPlan, missing: Vec<NeedsYes>) -> RunPlan {
     plan
 }
 
-/// How often a turn was run again, and with which checks, as the person has
-/// it on the page. A plan that was made with others is not theirs any more.
+/// Whether `plan` is what the person has on the page: so many runs, compared
+/// with the chat as it is set now or not, and with these checks. A plan that
+/// was made with others is not theirs any more.
 #[must_use]
-pub fn fits(plan: &RunPlan, times: usize, expect: Option<&Expect>) -> bool {
-    plan.times == times && plan.expect.as_ref() == expect
+pub fn fits(plan: &RunPlan, times: usize, compare: bool, expect: Option<&Expect>) -> bool {
+    plan.times == times && plan.compared.is_some() == compare && plan.expect.as_ref() == expect
 }

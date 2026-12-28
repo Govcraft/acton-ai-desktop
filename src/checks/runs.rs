@@ -11,12 +11,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::again::{AgainErrorKind, NeedsYes, PlanRuns, RunPlan, RunsAgain, RunsConfig};
-use acton_ai::again::{StartRuns, StopRuns};
+use acton_ai::again::{
+    AgainErrorKind, NeedsYes, PlanRuns, RunPlan, RunsAgain, RunsConfig, SentWith, StartRuns,
+    StopRuns,
+};
 use acton_ai::case::Expect;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::facade::ActonAIBuilder;
 use acton_ai::prelude::ActonAI;
+use acton_ai::session::next::NotSaid;
 use acton_ai::types::{BatchId, ConversationId};
 use acton_reactive::prelude::*;
 
@@ -63,6 +66,9 @@ pub struct Shelf {
 pub enum NotPlanned {
     /// The engine says why.
     Because(AgainErrorKind),
+    /// The chat could not say how it is set now, which the runs were to be
+    /// compared with, and why.
+    Unsaid(NotSaid),
     /// It did not answer, and why.
     Unheard(Arc<str>),
 }
@@ -90,20 +96,26 @@ impl Runner {
     }
 
     /// Finds out what running `turn` again would do. No model is asked.
+    ///
+    /// With `now`, which is how the chat is set, there are as many runs that
+    /// are sent the turn that way, to compare the two.
     pub(super) async fn plan(
         &self,
         conversation: ConversationId,
         turn: &Turn,
         times: usize,
         expect: Option<Expect>,
+        now: Option<SentWith>,
     ) -> Result<RunPlan, NotPlanned> {
         let workspace = worked_in(turn).await.map_err(NotPlanned::Because)?;
         let record = Arc::clone(&turn.record);
         let plan = PlanRuns::new(conversation, turn.id.clone(), record, workspace, times);
-        let planned = self
-            .runs
-            .ask_with_timeout(plan.checking(expect), PLAN_WAIT)
-            .await;
+        let plan = plan.checking(expect);
+        let plan = match now {
+            Some(now) => plan.compared_with(now),
+            None => plan,
+        };
+        let planned = self.runs.ask_with_timeout(plan, PLAN_WAIT).await;
         let planned = planned.map_err(|error| {
             tracing::warn!(%error, "the engine did not say what running a turn again would do");
             NotPlanned::Unheard(Arc::from(error.to_string()))
@@ -116,8 +128,21 @@ impl Runner {
     /// Starts the runs that were planned as `batch`. The person has said
     /// yes to `agreed`, and to nothing else. `front` is answered, and hears
     /// of every run after that.
-    pub fn begin(&self, batch: BatchId, agreed: Vec<NeedsYes>, front: &ActorHandle) {
+    ///
+    /// A plan that compares needs `now`: the engine starts nothing when the
+    /// chat is set otherwise than the plan says.
+    pub fn begin(
+        &self,
+        batch: BatchId,
+        agreed: Vec<NeedsYes>,
+        now: Option<SentWith>,
+        front: &ActorHandle,
+    ) {
         let start = StartRuns::new(batch, front).agreeing_to(agreed);
+        let start = match now {
+            Some(now) => start.set_as(now),
+            None => start,
+        };
         self.tell(start, front);
     }
 
