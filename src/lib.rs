@@ -77,3 +77,4 @@ pub mod theme;
 pub mod trust;
 pub mod typed;
 pub mod ui;
+mod whole_file;

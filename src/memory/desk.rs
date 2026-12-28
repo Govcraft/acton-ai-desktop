@@ -31,6 +31,7 @@ use super::facts::{
     Change, Effect, Elsewhere, Event, FactsState, FactsView, History, Outcome, ToFile, Why,
 };
 use crate::setup::APP;
+use crate::whole_file;
 
 /// How long the store gets for one answer. It may first have to wait for
 /// another program that writes to the same file.
@@ -518,7 +519,7 @@ async fn written(store: &ActorHandle, project: &str, file: PathBuf) -> anyhow::R
     };
     let export = ask(store, request).await?.result?;
     let text = export.to_json()?;
-    let file = tokio::task::spawn_blocking(move || std::fs::write(&file, text).map(|()| file));
+    let file = tokio::task::spawn_blocking(move || whole_file::put(&file, &text).map(|()| file));
     Ok(ToFile::Written {
         file: file.await??,
         facts: export.facts.len(),
