@@ -14,7 +14,7 @@ use crate::checks::draft::{self, Kind, Line};
 use crate::evals::came::{self, Paid, Question, Stands};
 use crate::evals::plan::{Asks, Plan, Whom};
 use crate::evals::shelf::Earlier;
-use crate::evals::state::{Ending, EvalsView, Found, Over, Stage};
+use crate::evals::state::{Ending, EvalsView, Found, Over, Stage, Wait};
 use crate::models::Place;
 use crate::trust::shown::one_line;
 use crate::ui::check::run_words::{LINE_MAX, begins, missed, money, sentence, times, whom};
@@ -76,6 +76,12 @@ fn share(summary: &Summary) -> Option<String> {
 /// The name of the way to the page, where the project has something to ask.
 pub fn way_in(view: &EvalsView) -> Option<String> {
     match (&view.stage, &view.found) {
+        // There is not much room, so a wait takes the place of a word.
+        (Stage::Asking { plan, .. }, _) if view.waits() => Some(format!(
+            "Kept questions: waiting, {} of {}",
+            view.answered(),
+            plan.trials
+        )),
         (Stage::Asking { plan, .. }, _) => Some(format!(
             "Kept questions: {} of {}",
             view.answered(),
@@ -403,7 +409,49 @@ pub fn progress(view: &EvalsView, plan: &Plan, stopping: bool) -> (String, bool)
 
 /// `5 of 15 answers are in.`
 pub(super) fn are_in(view: &EvalsView, plan: &Plan) -> String {
-    format!("{} of {} are in.", view.answered(), answers(plan.trials))
+    let are_in = format!("{} of {} are in.", view.answered(), answers(plan.trials));
+    match view.not_sent() {
+        0 => are_in,
+        unsent => format!("{are_in} {}.", were_not_sent(unsent)),
+    }
+}
+
+/// Why there is nothing to see of an answer that was never asked for.
+const NOT_SENT: &str = "Nothing was sent, because the provider still did not answer.";
+
+/// `3 were not sent`
+pub(super) fn were_not_sent(number: usize) -> String {
+    let were = if number == 1 { "was" } else { "were" };
+    format!("{number} {were} not sent")
+}
+
+/// What a model waits for with `left` to go, how often it has waited, and
+/// what comes after the last time.
+pub(super) fn waits(wait: &Wait, left: Duration) -> String {
+    // A part of a second counts as one, so that it says 0:00 for no time.
+    let left = Duration::from_secs(left.as_millis().div_ceil(1000).try_into().unwrap_or(0));
+    let when = if left.is_zero() {
+        "now".to_owned()
+    } else {
+        format!("in {}", format::clock(left))
+    };
+    let how = if wait.number <= 1 {
+        "failed several times in a row"
+    } else {
+        "still does not answer"
+    };
+    let last = if wait.number >= wait.of {
+        " If it fails again, the rest are not sent."
+    } else {
+        ""
+    };
+    format!(
+        "{} {how}, so nothing is sent to it for a while. One question tries it again {when}. \
+         This is wait {} of {}.{last}",
+        make_safe(&wait.provider),
+        wait.number,
+        wait.of
+    )
 }
 
 /// That the person had it stopped, while it still goes on.
@@ -428,18 +476,31 @@ pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
     let all = view.questions().len();
     let failed = came::standing(view.questions(), Stands::Failed);
     let untold = came::standing(view.questions(), Stands::Untold);
-    let not_judged = format!("{untold} could not be judged.");
-    match (failed, untold) {
-        (0, 0) if all == 1 => ("The question passed.".to_owned(), false),
-        (0, 0) => (format!("All {all} questions passed."), false),
-        (0, untold) if untold == all => ("No question could be judged.".to_owned(), true),
-        (0, _) => (format!("No question failed. {not_judged}"), true),
-        (failed, 0) => (format!("{failed} of {} failed.", questions(all)), true),
-        (failed, _) => (
-            format!("{failed} of {} failed. {not_judged}", questions(all)),
-            true,
-        ),
-    }
+    let unsent = came::standing(view.questions(), Stands::Unsent);
+    // Some of the answers to a question can be judged when others are not.
+    let in_part =
+        |question: &Question| question.stands() == Stands::Untold && question.answers().judged > 0;
+    let in_full = if view.questions().iter().any(in_part) {
+        " in full"
+    } else {
+        ""
+    };
+    let said = match (failed, untold, unsent) {
+        (0, 0, 0) if all == 1 => return ("The question passed.".to_owned(), false),
+        (0, 0, 0) => return (format!("All {all} questions passed."), false),
+        (_, untold, _) if untold == all => {
+            {
+                return (format!("No question could be judged{in_full}."), true);
+            };
+        }
+        (_, _, unsent) if unsent == all => return ("No question was sent.".to_owned(), true),
+        (0, ..) => "No question failed.".to_owned(),
+        (failed, ..) => format!("{failed} of {} failed.", questions(all)),
+    };
+    let untold = (untold > 0).then(|| format!("{untold} could not be judged{in_full}."));
+    let unsent = (unsent > 0).then(|| format!("{}.", were_not_sent(unsent)));
+    let said: Vec<_> = [Some(said), untold, unsent].into_iter().flatten().collect();
+    (said.join(" "), true)
 }
 
 /// How it ended before every answer was in, where it did. The flag says that
@@ -504,6 +565,7 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
         .map(|why| not_written(why, over.file.is_some()));
     [
         passed,
+        not_sent(view, plan, model),
         rest(view, plan, over),
         last.and_then(|last| compared(model, last, over, now)),
         spent(view, plan),
@@ -512,6 +574,19 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// How many answers nothing was sent for, and why.
+fn not_sent(view: &EvalsView, plan: &Plan, model: &Asks) -> Option<String> {
+    let unsent = view.not_sent();
+    (unsent > 0).then(|| {
+        format!(
+            "Nothing was sent for {unsent} of {}, because {} still did not answer after the last \
+             wait. That counts neither as passed nor as failed.",
+            answers(plan.trials),
+            make_safe(&model.provider)
+        )
+    })
 }
 
 /// What all of the answers cost, as far as that is known.
@@ -539,7 +614,7 @@ pub(super) fn not_written(why: &str, kept: bool) -> String {
 
 /// What became of the answers that never came, where it ended early.
 fn rest(view: &EvalsView, plan: &Plan, over: &Over) -> Option<String> {
-    let theirs = match plan.trials.saturating_sub(view.answered()) {
+    let theirs = match plan.trials.saturating_sub(view.done()) {
         0 => None,
         1 => Some("The other one never came, so it is not counted as failed.".to_owned()),
         more => Some(format!(
@@ -650,6 +725,7 @@ pub fn stands(question: &Question, times: usize, asks: bool) -> String {
         ..
     } = question.answers();
     let missing = times.saturating_sub(judged + untold);
+    let unsent = question.not_sent();
     if judged + untold == 0 {
         return match (asks, question.trials.is_empty()) {
             (true, true) => "waits",
@@ -659,9 +735,13 @@ pub fn stands(question: &Question, times: usize, asks: bool) -> String {
         .to_owned();
     }
     let passed = (judged > 0).then(|| format!("{right} of {judged} passed"));
-    let untold = (untold > 0).then(|| format!("{untold} not judged"));
+    let untold = (untold > unsent).then(|| format!("{} not judged", untold - unsent));
+    let unsent = (unsent > 0).then(|| format!("{unsent} not sent"));
     let missing = (missing > 0 && !asks).then(|| format!("{missing} never came"));
-    let said: Vec<_> = [passed, untold, missing].into_iter().flatten().collect();
+    let said: Vec<_> = [passed, untold, unsent, missing]
+        .into_iter()
+        .flatten()
+        .collect();
     said.join(" · ")
 }
 
@@ -681,8 +761,9 @@ pub fn stood(plan: &Plan, case: &str) -> Option<String> {
 }
 
 /// What came of a trial, in a word.
-pub const fn ended(outcome: Option<TrialOutcome>, asks: bool) -> &'static str {
-    match (outcome, asks) {
+pub fn ended(result: Option<&TrialResult>, asks: bool) -> &'static str {
+    match (result.map(TrialResult::outcome), asks) {
+        _ if result.is_some_and(|result| result.not_sent) => "Not sent",
         (Some(TrialOutcome::Right), _) => "Passed",
         (Some(TrialOutcome::Wrong), _) => "Failed",
         (Some(_), _) => "Not judged",
@@ -691,15 +772,19 @@ pub const fn ended(outcome: Option<TrialOutcome>, asks: bool) -> &'static str {
     }
 }
 
-/// How long a trial took and what it cost.
-pub fn figures(result: &TrialResult) -> String {
+/// How long a trial took and what it cost. One that was not sent has
+/// neither.
+pub fn figures(result: &TrialResult) -> Option<String> {
+    if result.not_sent {
+        return None;
+    }
     let took = format::took(Duration::from_millis(result.duration_ms));
     let cost = result.cost_microusd.map(format::dollars);
     let cut_off = result
         .cut_off
         .then(|| "cut off at the token limit".to_owned());
     let said: Vec<_> = [Some(took), cost, cut_off].into_iter().flatten().collect();
-    said.join(" · ")
+    Some(said.join(" · "))
 }
 
 /// What was wrong with an answer, a line for each.
@@ -708,6 +793,7 @@ pub fn misses(result: &TrialResult) -> Vec<String> {
         let why = sentence(&one_line(&error.message, LINE_MAX));
         match result.outcome() {
             TrialOutcome::Right | TrialOutcome::Wrong => why,
+            _ if result.not_sent => NOT_SENT.to_owned(),
             _ => format!("{why} This says nothing about the answer."),
         }
     });
@@ -745,7 +831,7 @@ mod tests {
 
     use super::*;
     use crate::evals::came::Trial;
-    use crate::evals::came::tests::result;
+    use crate::evals::came::tests::{not_sent, result};
     use crate::evals::shelf::tests::{earlier as earlier_with, results};
     use crate::evals::state::{self, Asked, Results, Turn};
 
@@ -804,6 +890,7 @@ mod tests {
         let asked = Asked {
             id: EvalId::new(),
             turn: Turn::Answers,
+            wait: None,
             questions: questions.collect(),
             file: None,
             not_written: None,
@@ -853,6 +940,80 @@ mod tests {
             way_in(&view).as_deref(),
             Some("Kept questions: 1 of 6 answers")
         );
+    }
+
+    fn wait(number: usize) -> Wait {
+        Wait {
+            provider: Arc::from("local"),
+            until: std::time::Instant::now(),
+            number,
+            of: 3,
+        }
+    }
+
+    #[test]
+    fn a_wait_says_for_whom_how_long_and_which_it_is() {
+        assert_eq!(
+            waits(&wait(1), Duration::from_millis(29_200)),
+            "local failed several times in a row, so nothing is sent to it for a while. One \
+             question tries it again in 0:30. This is wait 1 of 3."
+        );
+        let last = waits(&wait(3), Duration::ZERO);
+        assert!(last.starts_with("local still does not answer, so nothing is sent to it"));
+        assert!(last.contains("tries it again now. This is wait 3 of 3."));
+        assert!(last.ends_with("If it fails again, the rest are not sent."));
+    }
+
+    #[test]
+    fn the_way_in_says_that_it_waits() {
+        let mut view = view(&[("a", &[result(1, true, None)])]);
+        let mut asked = view.asked.to_vec();
+        asked[0].wait = Some(wait(1));
+        view.asked = Arc::from(asked);
+        view.stage = Stage::Asking {
+            plan: Arc::new(plan(&["a", "b"], |_| {})),
+            stopping: false,
+        };
+        assert_eq!(
+            way_in(&view).as_deref(),
+            Some("Kept questions: waiting, 1 of 6")
+        );
+    }
+
+    #[test]
+    fn what_was_never_sent_is_not_said_to_have_failed() {
+        let plan = plan(&["a", "b"], |_| {});
+        let over = over(Ending::Finished);
+        let first = [result(1, true, None), not_sent(2), not_sent(3)];
+        let none = [not_sent(1), not_sent(2), not_sent(3)];
+        let view = view(&[("a", &first), ("b", &none)]);
+
+        assert_eq!(
+            are_in(&view, &plan),
+            "1 of 6 answers are in. 5 were not sent."
+        );
+        assert_eq!(
+            headline(&view, &plan, &over),
+            (
+                "No question failed. 1 could not be judged in full. 1 was not sent.".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            sums(&view, &plan, &over, NOW)[1],
+            "Nothing was sent for 5 of 6 answers, because local still did not answer after the \
+             last wait. That counts neither as passed nor as failed."
+        );
+        let [one, other] = view.questions() else {
+            panic!("two questions");
+        };
+        assert_eq!(stands(one, 3, false), "1 of 1 passed · 2 not sent");
+        assert_eq!(stands(other, 3, false), "3 not sent");
+
+        let unsent = not_sent(1);
+        assert_eq!(ended(Some(&unsent), false), "Not sent");
+        assert_eq!(figures(&unsent), None);
+        assert_eq!(misses(&unsent), [NOT_SENT]);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use gpui_kit::{Context, Div, Pixels, SharedString, div};
 
 use super::beside_words::{self as words, Figures, Shows};
 use super::words::left;
-use super::{KeptPage, Rows, bar, headline, picked};
+use super::{KeptPage, Rows, bar, headline, picked, waiting};
 use crate::evals::came::Stands;
 use crate::evals::desk::Intent;
 use crate::evals::plan::{Asks, Choice, Picked, Plan};
@@ -23,9 +23,10 @@ use crate::ui::check::said;
 use crate::ui::{chrome, format, sent};
 
 /// The order in which the questions of a model stand: what was wrong first.
-const ORDER: [Stands; 4] = [
+const ORDER: [Stands; 5] = [
     Stands::Failed,
     Stands::Untold,
+    Stands::Unsent,
     Stands::Passed,
     Stands::Unasked,
 ];
@@ -420,7 +421,8 @@ impl KeptPage {
                         .children(is_there.then(|| self.fold(at, &asks.name, cx))),
                 )
                 .children(after.map(|after| sent::quiet(after, palette)))
-                .children((!waits).then(|| bar(asked.answered(), asks.trials, palette)))
+                .children((!waits).then(|| bar(asked.done(), asks.trials, palette)))
+                .children(waiting(asked, stopping, palette))
                 .children(self.answers_of(asked, rows, cx))
         });
         v_flex()
@@ -431,7 +433,7 @@ impl KeptPage {
                     .child(headline(progress, false, palette))
                     .child(Self::stop(stopping, cx)),
             )
-            .child(bar(self.view.answered(), plan.trials, palette))
+            .child(bar(self.view.done(), plan.trials, palette))
             .child(sent::quiet(words::RUNNING, palette))
             .children(models)
             .child(sent::quiet(words::NO_RATES, palette))
@@ -583,7 +585,7 @@ impl KeptPage {
                     asks: false,
                     palette,
                 };
-                let is_there = asked.answered() > 0;
+                let is_there = asked.done() > 0;
                 Some(
                     row(palette)
                         .child(

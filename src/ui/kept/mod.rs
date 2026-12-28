@@ -15,6 +15,7 @@ mod words;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use acton_ai::eval::{DatasetFile, TrialOutcome, TrialResult};
 use acton_ai::types::TurnId;
@@ -31,10 +32,13 @@ use super::{chrome, format, sent};
 use crate::evals::came::{Question, Stands, Trial};
 use crate::evals::desk::{EvalsBridge, Intent, Intents};
 use crate::evals::plan::{AskedAs, Asks, Choice, Plan, TIMES_MAX, Whom};
-use crate::evals::state::{EvalsView, Found, Opened, Over, Sent, Stage, Whole};
+use crate::evals::state::{Asked, EvalsView, Found, Opened, Over, Sent, Stage, Whole};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
 pub use words::NAME;
+
+/// How often what is left of a wait is drawn again.
+const TICK: Duration = Duration::from_secs(1);
 
 /// The page, without its name and the way back.
 pub(super) struct KeptPage {
@@ -56,6 +60,9 @@ pub(super) struct KeptPage {
     /// Whether the models to add are shown.
     adds: bool,
     _feed: Task<()>,
+    /// Has the page drawn again each second while a model waits for its
+    /// provider, for what is left of that.
+    clock: Option<Task<()>>,
 }
 
 /// What the rows under the questions share.
@@ -70,7 +77,7 @@ struct Rows<'a> {
 }
 
 impl KeptPage {
-    pub(super) fn new(evals: EvalsBridge, window: &Window, cx: &Context<Self>) -> Self {
+    pub(super) fn new(evals: EvalsBridge, window: &Window, cx: &mut Context<Self>) -> Self {
         let EvalsBridge { intents, mut feed } = evals;
         let view = feed.latest();
         let listening = cx.spawn_in(window, async move |this, cx| {
@@ -81,9 +88,9 @@ impl KeptPage {
                 }
             }
         });
-        Self {
+        let mut page = Self {
             intents,
-            view,
+            view: EvalsView::default(),
             answering: None,
             turned: HashSet::new(),
             open: None,
@@ -91,7 +98,10 @@ impl KeptPage {
             levels: None,
             adds: false,
             _feed: listening,
-        }
+            clock: None,
+        };
+        page.take(view, cx);
+        page
     }
 
     /// The name of the way here, where there is something to ask.
@@ -124,6 +134,18 @@ impl KeptPage {
             self.unfolded.clear();
         }
         self.view = view;
+        if !self.view.waits() {
+            self.clock = None;
+        } else if self.clock.is_none() {
+            self.clock = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         cx.notify();
     }
 
@@ -441,7 +463,13 @@ impl KeptPage {
                     .child(headline(progress, warns, palette))
                     .child(Self::stop(stopping, cx)),
             )
-            .child(bar(self.view.answered(), plan.trials, palette))
+            .child(bar(self.view.done(), plan.trials, palette))
+            .children(
+                self.view
+                    .asked
+                    .first()
+                    .and_then(|asked| waiting(asked, stopping, palette)),
+            )
             .child(sent::quiet(
                 "You can go on with the chat. Leaving it stops the rest.",
                 palette,
@@ -463,6 +491,7 @@ impl KeptPage {
         let groups = [
             ("FAILED", Stands::Failed),
             ("NOT JUDGED", Stands::Untold),
+            ("NOT SENT", Stands::Unsent),
             ("PASSED", Stands::Passed),
             ("NO ANSWER", Stands::Unasked),
         ];
@@ -502,7 +531,7 @@ impl KeptPage {
         let unfolds = self.unfolds(question, rows);
         let color = match question.stands() {
             Stands::Failed => palette.bad,
-            Stands::Untold => palette.warn,
+            Stands::Untold | Stands::Unsent => palette.warn,
             Stands::Passed => palette.ok,
             Stands::Unasked => palette.mute,
         };
@@ -549,18 +578,27 @@ impl KeptPage {
             .border_color(palette.line)
             .child(
                 h_flex()
+                    .items_start()
                     .gap(space::S4)
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .typeset(Type::UI_STRONG)
-                            .child(SharedString::from(name)),
-                    )
-                    .child(meta(words::stands(question, plan.times, asks), color))
-                    .children(
-                        words::stood(plan, &question.case).map(|stood| meta(stood, palette.mute)),
+                            .flex_wrap()
+                            .gap_x(space::S4)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(size::QUESTION)
+                                    .truncate()
+                                    .typeset(Type::UI_STRONG)
+                                    .child(SharedString::from(name)),
+                            )
+                            .child(meta(words::stands(question, plan.times, asks), color))
+                            .children(
+                                words::stood(plan, &question.case)
+                                    .map(|stood| meta(stood, palette.mute)),
+                            ),
                     )
                     .children(fold),
             )
@@ -586,14 +624,16 @@ impl KeptPage {
         let number = trial.number;
         let place = (model, Arc::clone(case), number);
         let is_open = self.open.as_ref() == Some(&place);
-        let outcome = trial.result.as_deref().map(TrialResult::outcome);
+        let result = trial.result.as_deref();
+        let outcome = result.map(TrialResult::outcome);
         let color = match outcome {
             Some(TrialOutcome::Right) => palette.ok,
             Some(TrialOutcome::Wrong) => palette.bad,
             Some(_) => palette.warn,
             None => palette.mute,
         };
-        let show = trial.result.is_some().then(|| {
+        // Of one that was not sent there is nothing more to see.
+        let show = result.is_some_and(|result| !result.not_sent).then(|| {
             let (label, says) = if is_open {
                 ("Hide", format!("Hide answer {number} to {name}"))
             } else {
@@ -610,7 +650,6 @@ impl KeptPage {
                     cx.notify();
                 }))
         });
-        let result = trial.result.as_deref();
         let refused = words::refused(&trial.refused);
         // What was refused comes before what is missing, as it can be why.
         let beneath = result.filter(|_| !is_open).and_then(words::beneath);
@@ -623,8 +662,8 @@ impl KeptPage {
             .gap(space::S3)
             .child(two_lines(
                 &format!("Answer {number}"),
-                (words::ended(outcome, asks), color),
-                result.map(words::figures),
+                (words::ended(result, asks), color),
+                result.and_then(words::figures),
                 show,
                 beneath,
                 palette,
@@ -710,6 +749,13 @@ fn headline(said: String, warns: bool, palette: Palette) -> impl IntoElement {
         .typeset(Type::UI_STRONG)
         .text_color(color)
         .child(SharedString::from(said))
+}
+
+/// What a model waits for, while it is not being stopped.
+fn waiting(asked: &Asked, stopping: bool, palette: Palette) -> Option<Div> {
+    let wait = asked.wait.as_ref().filter(|_| !stopping)?;
+    let said_so = words::waits(wait, wait.left(Instant::now()));
+    Some(said(said_so, palette.warn))
 }
 
 /// How much of it is done.
