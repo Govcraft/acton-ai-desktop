@@ -1,65 +1,16 @@
 //! What came of asking a kept question, as pure rules over what the engine
 //! reports.
 //!
-//! Only a wrong answer makes a question a failed one. A trial that never got
-//! as far as an answer, because the provider was down or a sign-in is
-//! missing, says nothing about the question, so it stands apart.
+//! Only a wrong answer makes a question a failed one. A trial that says
+//! nothing about its answer, as [`TrialResult::outcome`] tells them apart,
+//! stands apart here too.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use acton_ai::error::FailureClass;
-use acton_ai::eval::TrialResult;
-use acton_ai::record::{RunRecord, ToolDecision};
+use acton_ai::eval::{Answers, TrialResult};
+use acton_ai::record::RunRecord;
 use acton_ai::types::TurnId;
-
-/// How the engine names whoever decides on a call that needs a yes. Nobody
-/// is asked while kept questions run, so a refusal by it is one for want of
-/// a person.
-const ASKED: &str = "callback";
-
-/// How one finished trial counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Counts {
-    /// The answer has what a right one must have.
-    Right,
-    /// It has not, or the model ended without one.
-    Wrong,
-    /// There is no telling: the trial failed for a reason that is not the
-    /// model's.
-    Untold,
-}
-
-/// How a finished trial counts.
-///
-/// A model that ran in circles, used up its rounds or said nothing has not
-/// answered the question, which is a wrong answer. Whatever else ends a run
-/// is not the model's doing.
-#[must_use]
-pub fn counts(result: &TrialResult) -> Counts {
-    let the_models = [
-        FailureClass::NoAnswer,
-        FailureClass::LimitReached,
-        FailureClass::NoProgress,
-    ];
-    match &result.error {
-        _ if result.passed => Counts::Right,
-        None => Counts::Wrong,
-        Some(error) if the_models.iter().any(|class| class.name() == error.kind) => Counts::Wrong,
-        Some(_) => Counts::Untold,
-    }
-}
-
-/// How many of these answers were right, and how many could be judged.
-pub fn passed<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> (usize, usize) {
-    results
-        .into_iter()
-        .fold((0, 0), |(right, judged), result| match counts(result) {
-            Counts::Right => (right + 1, judged + 1),
-            Counts::Wrong => (right, judged + 1),
-            Counts::Untold => (right, judged),
-        })
-}
 
 /// One asking of a question.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -100,24 +51,30 @@ pub struct Question {
 }
 
 impl Question {
-    /// How many of its trials count as `wanted`.
+    /// What came of the trials that are over.
+    pub fn results(&self) -> impl Iterator<Item = &TrialResult> {
+        self.trials
+            .iter()
+            .filter_map(|trial| trial.result.as_deref())
+    }
+
+    /// How many of its answers were right, of those that could be judged.
     #[must_use]
-    pub fn how_many(&self, wanted: Counts) -> usize {
-        let results = self.trials.iter().filter_map(|trial| trial.result.as_ref());
-        results.filter(|result| counts(result) == wanted).count()
+    pub fn answers(&self) -> Answers {
+        Answers::of(self.results())
     }
 
     /// How it stands.
     #[must_use]
     pub fn stands(&self) -> Stands {
-        [
-            (Counts::Wrong, Stands::Failed),
-            (Counts::Untold, Stands::Untold),
-            (Counts::Right, Stands::Passed),
-        ]
-        .into_iter()
-        .find(|(wanted, _)| self.how_many(*wanted) > 0)
-        .map_or(Stands::Unasked, |(_, stands)| stands)
+        match self.answers() {
+            Answers { right, judged, .. } if judged > right => Stands::Failed,
+            Answers {
+                not_judged: 1.., ..
+            } => Stands::Untold,
+            Answers { judged: 1.., .. } => Stands::Passed,
+            _ => Stands::Unasked,
+        }
     }
 }
 
@@ -162,7 +119,7 @@ pub fn paid<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Paid {
 pub fn refused(record: &RunRecord) -> Arc<[Arc<str>]> {
     let calls = record.tool_calls.iter();
     let unasked = calls
-        .filter(|call| call.decision == ToolDecision::Refused && call.decided_by == ASKED)
+        .filter(|call| call.had_nobody_to_ask())
         .map(|call| call.name.as_str());
     let mut names: Vec<&str> = Vec::new();
     for name in unasked {
@@ -175,6 +132,7 @@ pub fn refused(record: &RunRecord) -> Arc<[Arc<str>]> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use acton_ai::approval::refusal;
     use serde_json::json;
 
     use super::*;
@@ -223,16 +181,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_share_leaves_out_the_answers_that_could_not_be_judged() {
-        let right = result(1, true, None);
-        let wrong = result(2, false, None);
-        let down = result(3, false, Some("provider"));
-
-        assert_eq!(passed([&right, &wrong, &down, &right]), (2, 3));
-        assert_eq!(passed([&down]), (0, 0));
-    }
-
-    #[test]
     fn what_answers_cost_says_how_many_have_no_known_cost() {
         let mut priced = result(1, true, None);
         priced.cost_microusd = Some(700);
@@ -242,18 +190,6 @@ pub(crate) mod tests {
 
         assert_eq!((paid.microusd, paid.unknown), (1400, 1));
         assert_eq!(super::paid([]), Paid::default());
-    }
-
-    #[test]
-    fn a_trial_that_failed_counts_by_whose_doing_it_was() {
-        for of_the_model in ["no_answer", "limit_reached", "no_progress"] {
-            let failed = result(1, false, Some(of_the_model));
-            assert_eq!(counts(&failed), Counts::Wrong, "{of_the_model}");
-        }
-        for of_another in ["provider", "sign_in_required", "runtime", "a new kind"] {
-            let failed = result(1, false, Some(of_another));
-            assert_eq!(counts(&failed), Counts::Untold, "{of_another}");
-        }
     }
 
     #[test]
@@ -272,14 +208,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_call_is_named_once_and_only_when_nobody_was_asked() {
-        let call = |name: &str, decision: &str, by: &str| {
+        let call = |name: &str, decision: &str, told: &str| {
             json!({
                 "turn_id": "t", "round": 1, "id": "c", "name": name, "arguments": {},
-                "arguments_run": null, "decision": decision, "decided_by": by,
+                "arguments_run": null, "decision": decision, "decided_by": "callback",
                 "started_at": "2026-12-28T10:00:00Z", "duration_ms": 1,
-                "result": {"error": "refused"},
+                "result": {"error": told},
             })
         };
+        let (unasked, by_mode) = (refusal::not_approved, refusal::by_mode);
         let record: RunRecord = serde_json::from_value(json!({
             "schemaVersion": 1,
             "started_at": "2026-12-28T10:00:00Z",
@@ -294,11 +231,11 @@ pub(crate) mod tests {
             "messages": [],
             "rounds": [],
             "tool_calls": [
-                call("bash", "refused", ASKED),
-                call("bash", "refused", ASKED),
-                call("read_file", "approved", "policy"),
-                call("write_file", "refused", "denylist"),
-                call("edit_file", "refused", ASKED),
+                call("bash", "refused", &unasked("bash")),
+                call("bash", "refused", &unasked("bash")),
+                call("read_file", "approved", "there is no such file"),
+                call("write_file", "refused", &by_mode("write_file")),
+                call("edit_file", "refused", &unasked("edit_file")),
             ],
         }))
         .expect("a record as the engine writes it");

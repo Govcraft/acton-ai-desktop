@@ -4,14 +4,13 @@
 use std::collections::HashMap;
 
 use acton_ai::again::{
-    Compared as Beside, Difference, PromptChange, PromptFrom, RateChange, Run, RunEnding, RunPlan,
+    Compared, Difference, PassRate, PromptChange, PromptFrom, RateChange, Run, RunEnding, RunPlan,
     RunSet,
 };
 use acton_ai::approval::make_safe;
 
 use super::run_words::{self as runs_say, LINE_MAX};
 use super::words::many;
-use crate::checks::compared::{Compared, Side};
 use crate::models::Place;
 use crate::trust::shown::one_line;
 use crate::ui::format;
@@ -40,13 +39,13 @@ pub const fn way(set: RunSet) -> &'static str {
 }
 
 /// Whom the runs as set now ask.
-pub fn asks(plan: &RunPlan, beside: &Beside) -> String {
+pub fn asks(plan: &RunPlan, beside: &Compared) -> String {
     let whom = runs_say::whom(&beside.model, &beside.provider, &beside.location);
     format!("{} of {whom}.", runs_say::runs(plan.times))
 }
 
 /// What the runs as set now cost, as far as anything says.
-pub fn cost(plan: &RunPlan, beside: &Beside) -> String {
+pub fn cost(plan: &RunPlan, beside: &Compared) -> String {
     let here = Place::of(&beside.location).is_here();
     costs(
         plan.times,
@@ -73,7 +72,7 @@ fn all_of(one: u64, times: usize) -> u64 {
 }
 
 /// What both sets cost together, where that is known of each.
-pub fn together(plan: &RunPlan, beside: &Beside) -> Option<String> {
+pub fn together(plan: &RunPlan, beside: &Compared) -> Option<String> {
     let turn = plan.turn_cost_microusd.filter(|_| plan.priced)?;
     let now = beside.cost_microusd.filter(|_| beside.priced)?;
     let all = all_of(turn, plan.times).saturating_add(all_of(now, plan.times));
@@ -85,7 +84,7 @@ pub fn together(plan: &RunPlan, beside: &Beside) -> Option<String> {
 }
 
 /// That the runs as set now can take longer.
-pub fn takes_longer(beside: &Beside) -> Option<&'static str> {
+pub fn takes_longer(beside: &Compared) -> Option<&'static str> {
     beside.raises_effort().then_some(
         "The model now reasons with more effort than for this turn, so those runs can take much \
          longer and use more tokens.",
@@ -189,7 +188,7 @@ pub fn texts(difference: &Difference) -> Option<&PromptChange> {
 }
 
 /// The button that starts both sets.
-pub fn start(plan: &RunPlan, beside: &Beside) -> String {
+pub fn start(plan: &RunPlan, beside: &Compared) -> String {
     let is_here = |location| Place::of(location).is_here();
     runs_say::starts(
         &format!("{} each way", runs_say::times(plan.times)),
@@ -201,13 +200,18 @@ pub fn start(plan: &RunPlan, beside: &Beside) -> String {
 
 /// What the two sets say beside each other. The flag says that the chat as
 /// it is set now does worse, or that nothing can be said.
-pub fn headline(compared: &Compared, has_checks: bool) -> (String, bool) {
-    let Some(change) = &compared.change else {
+pub fn headline(
+    recorded: Option<PassRate>,
+    now: Option<PassRate>,
+    change: Option<RateChange>,
+    has_checks: bool,
+) -> (String, bool) {
+    let Some(change) = change else {
         if !has_checks {
             let said = "There was no check to hold the answers to, so read and compare them.";
             return (said.to_owned(), false);
         }
-        let which = match (&compared.recorded.rate, &compared.now.rate) {
+        let which = match (recorded, now) {
             (None, None) => "no run",
             (None, _) => "no run as it was asked",
             _ => "no run as the chat is set now",
@@ -254,10 +258,9 @@ fn better_or_worse(part: f64) -> String {
     points(part).map_or_else(|| "none".to_owned(), |points| format!("{points} {way}"))
 }
 
-/// What the runs of one set come to.
-pub fn side(side: &Side, runs: &[&Run]) -> String {
-    let answered = side.tally.answered;
-    if let Some(rate) = side.rate {
+/// What the runs of one set come to, `answered` of which gave an answer.
+pub fn side(rate: Option<PassRate>, answered: usize, runs: &[&Run]) -> String {
+    if let Some(rate) = rate {
         return format!("{} of {} passed", rate.passed, rate.of);
     }
     let checked = |run: &&Run| !matches!(run.ending, RunEnding::Answered);
@@ -287,33 +290,29 @@ fn alike(runs: &[&Run]) -> Option<(String, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::again::{PassRate, Tally};
     use acton_ai::case::CheckFailure;
 
     use super::*;
 
-    fn side_of(passed: usize, of: usize) -> Side {
-        let mut tally = Tally::default();
-        tally.answered = of;
-        Side {
-            rate: PassRate::of(passed, of),
-            tally,
-        }
+    type Counted = (usize, usize);
+
+    fn change(before: Counted, after: Counted) -> Option<RateChange> {
+        let (before, after) = (rate(before)?, rate(after)?);
+        Some(RateChange::between(before, after))
     }
 
-    fn compared(before: (usize, usize), after: (usize, usize)) -> Compared {
-        let (recorded, now) = (side_of(before.0, before.1), side_of(after.0, after.1));
-        let rates = recorded.rate.zip(now.rate);
-        Compared {
-            change: rates.map(|(before, after)| RateChange::between(before, after)),
-            recorded,
-            now,
-        }
+    fn rate((passed, of): Counted) -> Option<PassRate> {
+        PassRate::of(passed, of)
+    }
+
+    fn says(before: Counted, after: Counted, has_checks: bool) -> (String, bool) {
+        let change = change(before, after);
+        headline(rate(before), rate(after), change, has_checks)
     }
 
     #[test]
     fn a_difference_is_named_only_when_the_runs_show_one() {
-        let says = |before, after| headline(&compared(before, after), true);
+        let says = |before, after| says(before, after, true);
         let (said, is_bad) = says((0, 10), (10, 10));
         assert_eq!(said, "It passes more often as the chat is set now.");
         assert!(!is_bad);
@@ -327,20 +326,20 @@ mod tests {
 
     #[test]
     fn a_way_without_a_whole_answer_leaves_nothing_to_compare() {
-        let says = |before, after| headline(&compared(before, after), true).0;
-        assert!(says((0, 0), (1, 2)).ends_with("no run as it was asked gave a whole answer."));
+        let said = |before, after| says(before, after, true).0;
+        assert!(said((0, 0), (1, 2)).ends_with("no run as it was asked gave a whole answer."));
         assert!(
-            says((1, 2), (0, 0)).ends_with("no run as the chat is set now gave a whole answer.")
+            said((1, 2), (0, 0)).ends_with("no run as the chat is set now gave a whole answer.")
         );
-        assert!(says((0, 0), (0, 0)).ends_with(": no run gave a whole answer."));
-        let unchecked = headline(&compared((0, 0), (0, 0)), false);
+        assert!(said((0, 0), (0, 0)).ends_with(": no run gave a whole answer."));
+        let unchecked = says((0, 0), (0, 0), false);
         assert!(unchecked.0.starts_with("There was no check"));
         assert!(!unchecked.1);
     }
 
     #[test]
     fn how_far_the_rates_are_apart_says_what_it_could_be() {
-        let says = |before, after| compared(before, after).change.map(|change| apart(&change));
+        let says = |before, after| change(before, after).map(|change| apart(&change));
         let same = says((2, 3), (2, 3)).unwrap_or_default();
         assert!(
             same.starts_with("The two passed equally often. With so few"),
@@ -399,11 +398,7 @@ mod tests {
             answered(2, "Four."),
             answered(3, "Three."),
         ];
-        let says = |runs: &[Run]| {
-            let mut all = side_of(0, 0);
-            all.tally.answered = runs.len();
-            side(&all, &runs.iter().collect::<Vec<_>>())
-        };
+        let says = |runs: &[Run]| side(None, runs.len(), &runs.iter().collect::<Vec<_>>());
         assert_eq!(says(&runs), "2 of 3 began: Three.");
         assert_eq!(says(&runs[..2]), "2 answers, and no two began the same way");
         assert_eq!(says(&runs[1..2]), "It began: Four.");
@@ -412,7 +407,7 @@ mod tests {
         let mut cut_off = Run::new(1, RunEnding::Failed(vec![CheckFailure::NotJson]));
         cut_off.cut_off = true;
         assert_eq!(says(&[cut_off]), "No whole answer");
-        assert_eq!(side(&side_of(1, 2), &[]), "1 of 2 passed");
+        assert_eq!(side(rate((1, 2)), 2, &[]), "1 of 2 passed");
     }
 
     #[test]

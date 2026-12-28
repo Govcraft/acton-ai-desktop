@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use acton_ai::approval::make_safe;
 use acton_ai::case::Case;
-use acton_ai::eval::{Comparison, DatasetFile, EvalNotice, TrialFailure, TrialResult};
+use acton_ai::eval::{
+    Answers, Comparison, DatasetFile, EvalNotice, TrialFailure, TrialOutcome, TrialResult,
+};
 use acton_ai::types::TurnId;
 
 use crate::checks::draft::{self, Kind, Line};
-use crate::evals::came::{self, Counts, Paid, Question, Stands};
+use crate::evals::came::{self, Paid, Question, Stands};
 use crate::evals::shelf::Earlier;
 use crate::evals::state::{Ending, EvalsView, Found, Over, Plan, Stage};
 use crate::models::Place;
@@ -228,7 +230,7 @@ pub fn tools(plan: &Plan, home: Option<&Path>) -> String {
 /// What else the person ought to know first.
 pub fn notes(plan: &Plan) -> Vec<String> {
     let left_out = plan.leaves_out_instructions.then(|| {
-        "AGENTS.md is left out, because you have not said yes to it as it is now.".to_owned()
+        "An AGENTS.md is left out, because you have not said yes to it as it is now.".to_owned()
     });
     let not_kept = (!plan.keeps_results).then(|| {
         "The results are not kept on this machine, so the next time has nothing to compare with."
@@ -263,11 +265,9 @@ fn notice(notice: &EvalNotice) -> Option<String> {
 
 /// An earlier asking to compare with.
 pub fn earlier(earlier: &Earlier, now: u64) -> String {
-    let (right, judged) = came::passed(earlier.answers());
-    let share = if judged == 0 {
-        "none could be judged".to_owned()
-    } else {
-        format!("{right} of {judged} passed")
+    let share = match earlier.results.answers() {
+        Answers { judged: 0, .. } => "none could be judged".to_owned(),
+        Answers { right, judged, .. } => format!("{right} of {judged} passed"),
     };
     format!("{} · {share}", when(earlier, now))
 }
@@ -290,7 +290,8 @@ pub fn not_planned(why: &str) -> String {
 
 /// How far it is. The flag says that an answer was wrong.
 pub fn progress(view: &EvalsView, plan: &Plan, stopping: bool) -> (String, bool) {
-    let wrong = total(&view.questions, Counts::Wrong);
+    let answers_in = together(&view.questions);
+    let wrong = answers_in.judged - answers_in.right;
     let so_far = match wrong {
         0 => String::new(),
         wrong => format!(" {wrong} failed."),
@@ -308,11 +309,9 @@ pub fn progress(view: &EvalsView, plan: &Plan, stopping: bool) -> (String, bool)
     (said, wrong > 0)
 }
 
-fn total(questions: &[Question], wanted: Counts) -> usize {
-    questions
-        .iter()
-        .map(|question| question.how_many(wanted))
-        .sum()
+/// What the answers to all of these questions come to.
+fn together(questions: &[Question]) -> Answers {
+    Answers::of(questions.iter().flat_map(Question::results))
 }
 
 /// What came of it. The flag says that something is not as it should be.
@@ -349,9 +348,12 @@ pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
 
 /// What the answers come to together.
 pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String> {
-    let right = total(&view.questions, Counts::Right);
-    let judged = right + total(&view.questions, Counts::Wrong);
-    let untold = total(&view.questions, Counts::Untold);
+    let Answers {
+        right,
+        judged,
+        not_judged: untold,
+        ..
+    } = together(&view.questions);
     let passed = match (judged, untold) {
         (0, _) => None,
         (_, 0) => Some(match &over.results {
@@ -371,9 +373,7 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
             answers(judged)
         )),
     };
-    let results = view.questions.iter().flat_map(|question| &question.trials);
-    let results = results.filter_map(|trial| trial.result.as_deref());
-    let paid = came::paid(results);
+    let paid = came::paid(view.questions.iter().flat_map(Question::results));
     let cost = match dollars(paid) {
         Some(cost) => Some(format!("That cost {cost}.")),
         None if plan.priced && paid.unknown > 0 => Some("What that cost is not known.".to_owned()),
@@ -382,7 +382,7 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     let kept = over
         .not_written
         .as_ref()
-        .map(|why| sentence(&format!("The results were not kept: {why}")));
+        .map(|why| not_written(why, over.file.is_some()));
     [
         passed,
         rest(view, plan, over),
@@ -393,6 +393,17 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// That the results are not where they should be. `kept` says that they are
+/// in another place, beside those of an earlier time.
+fn not_written(why: &str, kept: bool) -> String {
+    let what = if kept {
+        "The results could not take the place of the earlier ones. Both are kept"
+    } else {
+        "The results were not kept"
+    };
+    sentence(&format!("{what}: {why}"))
 }
 
 /// What became of the answers that never came, where it ended early.
@@ -432,9 +443,7 @@ fn compared(plan: &Plan, over: &Over, untold: usize, now: u64) -> Option<String>
     }
     let results = over.results.as_ref()?;
     let comparison = results.comparison.as_ref()?;
-    let untold_then = last
-        .answers()
-        .any(|then| came::counts(then) == Counts::Untold);
+    let untold_then = last.results.answers().not_judged > 0;
     let when = when(last, now);
     let shares = if untold > 0 || untold_then {
         format!(
@@ -494,9 +503,12 @@ fn shown(comparison: &Comparison) -> String {
 /// How a question stands, in a few words. `asks` says that answers are
 /// still to come.
 pub fn stands(question: &Question, times: usize, asks: bool) -> String {
-    let right = question.how_many(Counts::Right);
-    let judged = right + question.how_many(Counts::Wrong);
-    let untold = question.how_many(Counts::Untold);
+    let Answers {
+        right,
+        judged,
+        not_judged: untold,
+        ..
+    } = question.answers();
     let missing = times.saturating_sub(judged + untold);
     if judged + untold == 0 {
         return match (asks, question.trials.is_empty()) {
@@ -516,16 +528,16 @@ pub fn stands(question: &Question, times: usize, asks: bool) -> String {
 /// How the question stood the time before.
 pub fn stood(plan: &Plan, case: &str) -> Option<String> {
     let last = plan.last.as_ref().filter(|_| plan.compares)?;
-    let (passed, of) = last.of_case(case)?;
-    Some(format!("was {passed} of {of}"))
+    let then = last.of_case(case)?;
+    Some(format!("was {} of {}", then.right, then.judged))
 }
 
 /// What came of a trial, in a word.
-pub const fn ended(counts: Option<Counts>, asks: bool) -> &'static str {
-    match (counts, asks) {
-        (Some(Counts::Right), _) => "Passed",
-        (Some(Counts::Wrong), _) => "Failed",
-        (Some(Counts::Untold), _) => "Not judged",
+pub const fn ended(outcome: Option<TrialOutcome>, asks: bool) -> &'static str {
+    match (outcome, asks) {
+        (Some(TrialOutcome::Right), _) => "Passed",
+        (Some(TrialOutcome::Wrong), _) => "Failed",
+        (Some(_), _) => "Not judged",
         (None, true) => "Answering",
         (None, false) => "Never came",
     }
@@ -546,9 +558,9 @@ pub fn figures(result: &TrialResult) -> String {
 pub fn misses(result: &TrialResult) -> Vec<String> {
     let error = result.error.as_ref().map(|error| {
         let why = sentence(&one_line(&error.message, LINE_MAX));
-        match came::counts(result) {
-            Counts::Untold => format!("{why} This says nothing about the answer."),
-            Counts::Right | Counts::Wrong => why,
+        match result.outcome() {
+            TrialOutcome::Right | TrialOutcome::Wrong => why,
+            _ => format!("{why} This says nothing about the answer."),
         }
     });
     let failures = result.failures.iter().filter_map(|failure| match failure {
@@ -836,6 +848,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn results_in_another_place_are_not_said_to_be_lost() {
+        assert_eq!(
+            not_written("the disk is full", false),
+            "The results were not kept: the disk is full."
+        );
+        assert_eq!(
+            not_written("access was denied", true),
+            "The results could not take the place of the earlier ones. Both are kept: access was \
+             denied."
+        );
+    }
+
     /// What is said of a comparison with this in it.
     fn against(change: impl FnOnce(&mut Value), judged: bool) -> String {
         let plan = plan(&["a", "b"], |plan| plan.last = Some(last()));
@@ -933,7 +958,7 @@ mod tests {
         let notes = notes(&plan);
 
         assert_eq!(notes.len(), 2);
-        assert!(notes[0].starts_with("AGENTS.md is left out"));
+        assert!(notes[0].starts_with("An AGENTS.md is left out"));
         assert!(tools(&plan, None).starts_with("The model has no tools"));
     }
 }

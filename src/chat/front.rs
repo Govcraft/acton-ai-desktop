@@ -780,7 +780,7 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
             let has_begun = result.is_ok();
             let check = actor.model.known.check.as_mut();
             let wanted = check.is_some_and(|check| {
-                let result = result.map_err(|error| error.kind);
+                let result = result.map_err(|error| error.kind.into());
                 check.running.started(&batch, result)
             });
             if has_begun && !wanted {
@@ -791,7 +791,8 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
         .mutate_on_sync::<NotBegun>(|actor, ctx| {
             let NotBegun { batch, why } = ctx.message().clone();
             if let Some(check) = &mut actor.model.known.check {
-                check.not_begun(&batch, why);
+                // Nothing started, so there is nothing to stop.
+                let _ = check.running.started(&batch, Err(why));
             }
             publish(actor);
         })
@@ -819,8 +820,7 @@ async fn set_now(session: Option<Session>) -> Result<SentWith, NotPlanned> {
         tracing::warn!(%error, "the chat did not say how it is set now");
         NotPlanned::Unheard(Arc::from(error.to_string()))
     })?;
-    said.result
-        .map_err(|why| NotPlanned::Unheard(Arc::from(why.to_string())))
+    Ok(said.result?)
 }
 
 /// Finds out what running the turn at hand again would do. With `compare`,

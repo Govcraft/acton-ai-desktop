@@ -4,7 +4,7 @@
 //! No model is asked before the person has seen what that would do and has
 //! said yes to exactly that.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::eval::{DatasetFile, EvalNotice, EvalResults, TrialResult};
@@ -128,7 +128,8 @@ pub struct Over {
     pub results: Option<EvalResults>,
     /// The file the results are in.
     pub file: Option<PathBuf>,
-    /// Why they are in none, when they should be.
+    /// Why they are not where they should be. With a [file](Self::file) they
+    /// are in that one instead.
     pub not_written: Option<Arc<str>>,
 }
 
@@ -405,6 +406,9 @@ impl EvalsState {
             },
             Event::Ended(id, over) => {
                 let plan = self.plan(&id)?;
+                if let Some(file) = &over.file {
+                    self.records_beside(file);
+                }
                 self.stage = Stage::Over { plan, over };
                 Some(Effect::LetGo)
             }
@@ -421,6 +425,18 @@ impl EvalsState {
                     trial.refused = refused;
                 }
                 None
+            }
+        }
+    }
+
+    /// The records are where the results are, which need not be where they
+    /// were written while the questions were asked.
+    fn records_beside(&mut self, file: &Path) {
+        let trials = self.questions.iter_mut().flat_map(|one| &mut one.trials);
+        for trial in trials {
+            let result = trial.result.as_ref();
+            if let Some(record) = result.and_then(|result| result.record_beside(file)) {
+                trial.record = Some(record);
             }
         }
     }
@@ -869,6 +885,28 @@ pub(crate) mod tests {
             panic!("it is over");
         };
         assert_eq!(over.ending, Ending::Finished);
+    }
+
+    #[test]
+    fn records_are_looked_for_beside_the_results() {
+        let plan = plan(&["a"]);
+        let mut state = asking(&plan);
+        let (run, event) = began(&plan, "a", 1);
+        state.apply(event);
+        let mut result = came::tests::result(1, true, None);
+        result.record = Some("records/a-1.json".to_owned());
+        state.apply(ended(&plan, "a", result));
+
+        // The engine put them in their place when it was over.
+        let done = Over {
+            file: Some(PathBuf::from("asking/results.json")),
+            ..Over::clone(&over())
+        };
+        state.apply(Event::Ended(plan.id.clone(), Arc::new(done)));
+
+        let effect = state.apply(Event::Opened(run.clone()));
+        let record = PathBuf::from("asking/records/a-1.json");
+        assert_eq!(effect, Some(Effect::ReadSent(run, record)));
     }
 
     #[test]

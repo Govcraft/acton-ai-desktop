@@ -14,7 +14,6 @@ use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Checking, Intent, Keeping, Stands, Which};
 use acton_ai_desktop::checks::Turn;
-use acton_ai_desktop::checks::compared::{Compared, in_order};
 use acton_ai_desktop::checks::draft::{Kind, Line};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{self, LibraryIntent, OpenChat, Place};
@@ -574,7 +573,7 @@ async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
     let places: Vec<_> = batch.runs.iter().map(|run| (run.set, run.number)).collect();
     let (then, now) = (RunSet::Recorded, RunSet::Now);
     assert_eq!(places, [(then, 1), (then, 2), (now, 1), (now, 2)]);
-    let sets: Vec<_> = in_order(&batch).iter().map(|run| run.set).collect();
+    let sets: Vec<_> = batch.in_order().iter().map(|run| run.set).collect();
     assert_eq!(sets, [then, then, now, now]);
     let efforts = |wanted: Option<&str>| {
         let requests = server.requests();
@@ -586,12 +585,16 @@ async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
 
     // The answer that was cut off is in neither rate, whichever way it was
     // asked.
-    let compared = Compared::in_batch(&batch).ok_or("it compared")?;
-    assert_eq!(compared.cut_off(), 1);
-    let (before, after) = (compared.recorded.rate, compared.now.rate);
-    let (before, after) = before.zip(after).ok_or("each has a whole answer")?;
+    let Stage::Over(over) = &batch.stage else {
+        return Err(format!("{:?}", batch.stage).into());
+    };
+    assert_eq!(over.tally().cut_off, 1);
+    let (before, after) = over
+        .rate
+        .zip(over.rate_now)
+        .ok_or("each has a whole answer")?;
     assert_eq!((before.passed + after.passed, before.of + after.of), (3, 3));
-    let change = compared.change.as_ref().ok_or("both have a rate")?;
+    let change = over.change.as_ref().ok_or("both have a rate")?;
     assert!(!change.is_shown(), "{change:?}");
     assert_eq!(batch.plan.turn, turn.id);
     engine.shutdown().await?;

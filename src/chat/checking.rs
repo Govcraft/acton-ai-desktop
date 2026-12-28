@@ -9,11 +9,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use acton_ai::again::CasesFile;
 use acton_ai::again::follow::{Followed, NotPlanned, Planning};
 use acton_ai::case::{Expect, Kept, Proposal};
-use acton_ai::types::{BatchId, TurnId};
+use acton_ai::types::TurnId;
 
-use crate::checks::runs::{CasesFile, Planned};
+use crate::checks::runs::Planned;
 use crate::checks::{Checker, Not, Turn};
 
 /// Which turn is to be checked.
@@ -161,15 +162,7 @@ impl Checking {
         match self.cases {
             CasesFile::There => true,
             CasesFile::NotYet => matches!(self.keeping, Keeping::Done { .. }),
-            CasesFile::Elsewhere => false,
-        }
-    }
-
-    /// The runs of `batch` were not started, because the chat could not say
-    /// how it is set now.
-    pub(super) fn not_begun(&mut self, batch: &BatchId, why: NotPlanned) {
-        if matches!(&self.running.planning, Planning::Starting(plan) if plan.batch == *batch) {
-            self.running.planning = Planning::None(why);
+            _ => false,
         }
     }
 
