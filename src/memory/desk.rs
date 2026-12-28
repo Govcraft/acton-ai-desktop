@@ -15,8 +15,9 @@ use std::time::Duration;
 use acton_ai::clock::TimeSource;
 use acton_ai::memory::persistence::BUSY_WAIT;
 use acton_ai::memory::{
-    EraseFactHistory, Fact, FactAuthor, FactChange, FactError, FactStore, FactStoreConfig,
-    FactWatch, ForgetFact, ListFacts, NewFact, ProjectMemoryChanged, SaveFact, UpdateFact,
+    EraseFactHistory, Fact, FactAuthor, FactChange, FactError, FactEvent, FactStore,
+    FactStoreConfig, FactWatch, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, NewFact,
+    ProjectMemoryChanged, SaveFact, UpdateFact,
 };
 use acton_ai::project::Project;
 use acton_ai::secrets::SecretSource;
@@ -26,7 +27,9 @@ use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
-use super::facts::{Change, Effect, Event, FactsState, FactsView, History, Outcome, Why};
+use super::facts::{
+    Change, Effect, Elsewhere, Event, FactsState, FactsView, History, Outcome, Why,
+};
 use crate::setup::APP;
 
 /// How long the store gets for one answer. It may first have to wait for
@@ -40,6 +43,8 @@ pub enum Intent {
     Open,
     /// It shows them no more.
     Close,
+    /// It shows what was done to them too, or no more.
+    ShowPast(bool),
     /// The person wants something changed.
     Change(Change),
 }
@@ -129,6 +134,19 @@ struct StoreOpened {
 #[acton_message]
 struct FactsRead {
     result: Result<Arc<[Fact]>, Arc<str>>,
+}
+
+/// The other projects with facts, from the task that follows this one's.
+#[acton_message]
+struct ElsewhereRead {
+    projects: Arc<[Elsewhere]>,
+}
+
+/// What was done to the facts, from the task that read it.
+#[acton_message]
+struct PastRead {
+    look: u64,
+    result: Result<Arc<[FactEvent]>, Arc<str>>,
 }
 
 /// What came of a change, from the task that had it made.
@@ -228,6 +246,7 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
         let event = match ctx.message().clone() {
             Intent::Open => Event::Opened,
             Intent::Close => Event::Closed,
+            Intent::ShowPast(wanted) => Event::PastWanted(wanted),
             Intent::Change(change) => Event::Wanted(change),
         };
         advance(actor, event);
@@ -248,6 +267,16 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
     })
     .mutate_on::<FactsRead>(|actor, ctx| {
         advance(actor, Event::Read(ctx.message().result.clone()));
+        Reply::ready()
+    })
+    .mutate_on::<ElsewhereRead>(|actor, ctx| {
+        let projects = Arc::clone(&ctx.message().projects);
+        advance(actor, Event::ElsewhereRead(projects));
+        Reply::ready()
+    })
+    .mutate_on::<PastRead>(|actor, ctx| {
+        let PastRead { look, result } = ctx.message().clone();
+        advance(actor, Event::PastRead(look, result));
         Reply::ready()
     })
     .mutate_on::<ProjectMemoryChanged>(|actor, ctx| {
@@ -276,6 +305,7 @@ fn advance(actor: &mut ManagedActor<Started, Desk>, event: Event) {
     match effect {
         Some(Effect::Follow) => follow(actor),
         Some(Effect::LetGo) => actor.model.following.cancel(),
+        Some(Effect::ReadPast(look)) => start_looking_back(actor, look),
         Some(Effect::Make(change)) => start_changing(actor, change),
         None => {}
     }
@@ -317,6 +347,8 @@ fn follow(actor: &mut ManagedActor<Started, Desk>) {
         if !readable {
             return;
         }
+        let projects = elsewhere(&store, &project).await;
+        back.send(ElsewhereRead { projects }).await;
         let watch = FactWatch::start(&mut runtime, &store, &*project, &back).await;
         ended.cancelled().await;
         stop(&watch).await;
@@ -363,14 +395,52 @@ async fn read(store: &ActorHandle, project: &str) -> Result<Arc<[Fact]>, Arc<str
     let request = ListFacts {
         project: project.to_owned(),
     };
-    let listed = store
-        .ask_with_timeout(request, ANSWER_WAIT)
-        .await
-        .map_err(|error| Arc::from(error.to_string()))?;
+    let listed = ask(store, request).await.and_then(|listed| listed.result);
     listed
-        .result
         .map(Arc::from)
         .map_err(|error| Arc::from(error.to_string()))
+}
+
+/// The projects that have facts, without `project`. They stand beside the
+/// facts and never in their way, so a list that cannot be read is empty.
+async fn elsewhere(store: &ActorHandle, project: &str) -> Arc<[Elsewhere]> {
+    let listed = ask(store, ListFactProjects).await;
+    match listed.and_then(|listed| listed.result) {
+        Ok(projects) => projects
+            .into_iter()
+            .filter(|(other, _)| other != project)
+            .map(|(other, facts)| Elsewhere {
+                project: Arc::from(other),
+                facts,
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "the other projects with facts could not be read");
+            Arc::from([])
+        }
+    }
+}
+
+/// Starts the task that reads what was done to the facts.
+fn start_looking_back(actor: &ManagedActor<Started, Desk>, look: u64) {
+    let (Some(store), Some(start)) = (actor.model.store.clone(), &actor.model.start) else {
+        return;
+    };
+    let request = ListFactEvents {
+        project: start.project.as_ref().to_owned(),
+    };
+    let ended = actor.model.following.clone();
+    let back = actor.handle().clone();
+    drop(actor.handle().tracker().spawn(async move {
+        let listed = tokio::select! {
+            listed = ask(&store, request) => listed.and_then(|listed| listed.result),
+            () = ended.cancelled() => return,
+        };
+        let result = listed
+            .map(Arc::from)
+            .map_err(|error| Arc::from(error.to_string()));
+        back.send(PastRead { look, result }).await;
+    }));
 }
 
 /// Starts the task that has a change made and says what came of it. The
@@ -465,7 +535,9 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
             };
             let gone = ask(store, request).await?.result?;
             let history = if erase {
-                erased(store, project, &gone.id).await
+                erased(store, project, &gone.id)
+                    .await
+                    .unwrap_or_else(|error| History::NotErased(Arc::from(error.to_string())))
             } else {
                 History::Kept
             };
@@ -474,23 +546,24 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
                 history,
             })
         }
+        Change::Erase { fact } => erased(store, project, &fact).await.map(Outcome::Erased),
     }
 }
 
 /// Erases what a fact that is gone said from its history.
-async fn erased(store: &ActorHandle, project: String, fact: &MemoryId) -> History {
+async fn erased(
+    store: &ActorHandle,
+    project: String,
+    fact: &MemoryId,
+) -> Result<History, FactError> {
     let request = EraseFactHistory {
         project,
         reference: fact.to_string(),
         author: person(),
     };
-    let erased = match ask(store, request).await {
-        Ok(erased) => erased.result,
-        Err(error) => Err(error),
-    };
-    match erased {
-        Ok(erased) if erased.copies_left.is_empty() => History::Erased,
-        Ok(erased) => History::CopiesLeft(erased.copies_left.len()),
-        Err(error) => History::NotErased(Arc::from(error.to_string())),
-    }
+    let erased = ask(store, request).await?.result?;
+    Ok(match erased.copies_left.len() {
+        0 => History::Erased,
+        copies => History::CopiesLeft(copies),
+    })
 }
