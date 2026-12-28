@@ -151,9 +151,6 @@ pub struct Receipt {
     /// What the answer cost, and where the dollars stood against the
     /// setup's spend cap when the turn had ended.
     pub bill: Bill,
-    /// The least the answer cost, in millionths of a dollar, where a request
-    /// of the turn did not say what it used. It is not saved with the chat.
-    pub at_least: Option<u64>,
     /// Whether the tokens and the cost have in them what agents used that
     /// worked for the turn.
     pub agents: Agents,
@@ -224,7 +221,7 @@ pub struct Row {
     /// it is not known, as for a chat that was saved without it.
     pub elapsed: Option<Duration>,
     /// Whether the limit on what the model may write ended an answer before
-    /// the model did. It is not saved with the chat.
+    /// the model did.
     pub truncated: bool,
     /// What the person said while an answer was on its way, in the order
     /// it went in.

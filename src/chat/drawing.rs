@@ -130,12 +130,6 @@ pub struct OfRow {
     /// Of an answer: how its turn was asked, where there is something to
     /// say about it.
     pub made_with: Option<Arc<MadeWith>>,
-    /// Of an answer: whether the limit on what the model may write ended
-    /// it.
-    pub truncated: bool,
-    /// Of an answer: the least it cost, in millionths of a dollar, where a
-    /// request did not say what it used.
-    pub at_least: Option<u64>,
     /// Of a command: what it printed, as it was shown. The engine's row has
     /// what the model reads of it, which can be less and has no looks.
     pub output: Option<Output>,
@@ -152,8 +146,6 @@ impl OfRow {
             unseen: row.unseen.clone(),
             unchanged: row.memory.unchanged,
             made_with: row.made_with.clone(),
-            truncated: row.truncated,
-            at_least: row.receipt.as_ref().and_then(|receipt| receipt.at_least),
             output: row.ran.as_ref().map(|ran| ran.output.clone()),
         };
         (found != Self::default()).then_some(found)
@@ -880,11 +872,9 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
             // And whatever word a later engine has for it.
             _ => Ending::Unanswered,
         },
-        receipt: answer.receipt.map(|took| {
-            let mut receipt = receipt(took, answer.turn.as_ref(), model);
-            receipt.at_least = of.at_least;
-            receipt
-        }),
+        receipt: answer
+            .receipt
+            .map(|took| receipt(took, answer.turn.as_ref(), model)),
         ran: None,
         memory: Beside {
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
@@ -900,7 +890,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         made_with: of.made_with.clone(),
         asked_of: Arc::from(model),
         elapsed: answer.elapsed,
-        truncated: of.truncated,
+        truncated: answer.cut_at_limit,
         turn: answer.turn.clone(),
     }
 }

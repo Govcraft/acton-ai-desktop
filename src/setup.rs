@@ -27,7 +27,7 @@ use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::record::DEFAULT_RECORDS_LIMIT_MB;
 
 use crate::account::{Choice, Further};
-use crate::models::{plan_model, plan_provider};
+use crate::models::plan_provider;
 use crate::trust::Changes;
 
 /// The app's name, for its own files and for the engine.
@@ -545,40 +545,6 @@ pub fn joins_again<'a>(
         }
         _ => None,
     }
-}
-
-/// The pick that has the engine answer with its provider `name`, as a chat
-/// keeps the name: a model of the plan, a provider of the setup, or a further
-/// model of one, which can be one that has to join again
-/// ([`joins_again`]). `None` when the setup does not have it any more.
-#[must_use]
-pub fn named(setup: Option<(Origin, &ActonAIConfig)>, name: &str) -> Option<Choice> {
-    if let Some(model) = plan_model(name) {
-        return Some(Choice::Plan {
-            model: model.to_owned(),
-        });
-    }
-    let (origin, config) = setup?;
-    let main = config.providers.contains_key(name);
-    let further = || {
-        config
-            .providers
-            .keys()
-            .filter_map(|entry| Some((entry, name.strip_prefix(&model_name(entry, ""))?)))
-            .filter(|(_, model)| !model.is_empty())
-            // A provider can have a name that begins like another's further
-            // models do. The longer one is the provider.
-            .max_by_key(|(entry, _)| entry.len())
-            .map(|(entry, model)| Further {
-                provider: entry.clone(),
-                model: model.to_owned(),
-            })
-    };
-    let choice = Choice::Provider {
-        name: name.to_owned(),
-        further: if main { None } else { further() },
-    };
-    (has_provider(config, name) || joins_again(origin, config, &choice).is_some()).then_some(choice)
 }
 
 /// Whether a cap in the setup keeps the models of the plan's list out.
@@ -1457,52 +1423,6 @@ model = "gpt-from-the-file"
         ] {
             assert!(!again(Origin::Shared, &other));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn a_name_a_chat_keeps_is_found_in_the_setup_again() -> Result<(), Box<dyn std::error::Error>> {
-        let config = acton_ai::config::from_str(&format!(
-            "{TWO_PROVIDERS}\n[providers.local.models.\"in/file\"]\n\n\
-             [providers.\"local/second\"]\ntype = \"ollama\"\nmodel = \"other\"\n"
-        ))?;
-        let pick = |name: &str, further: Option<(&str, &str)>| {
-            Some(Choice::Provider {
-                name: name.to_owned(),
-                further: further.map(|(provider, model)| Further {
-                    provider: provider.to_owned(),
-                    model: model.to_owned(),
-                }),
-            })
-        };
-        let own = |name: &str| super::named(Some((Origin::Own, &config)), name);
-        let commands = |name: &str| super::named(Some((Origin::Shared, &config)), name);
-
-        assert_eq!(own("local"), pick("local", None));
-        // A provider whose name looks like another's further model.
-        assert_eq!(own("local/second"), pick("local/second", None));
-        assert_eq!(
-            own("local/in/file"),
-            pick("local/in/file", Some(("local", "in/file")))
-        );
-        // Only the command's file can lack a model that is to join again.
-        assert_eq!(own("local/new"), None);
-        assert_eq!(
-            commands("local/new"),
-            pick("local/new", Some(("local", "new")))
-        );
-        assert_eq!(
-            commands("local/second/new"),
-            pick("local/second/new", Some(("local/second", "new")))
-        );
-        for nothing in ["gone", "gone/new", "local/", ""] {
-            assert_eq!(commands(nothing), None, "{nothing}");
-        }
-        let plan = Choice::Plan {
-            model: "gpt-x".to_owned(),
-        };
-        assert_eq!(super::named(None, &plan_provider("gpt-x")), Some(plan));
-        assert_eq!(super::named(None, "local"), None);
         Ok(())
     }
 

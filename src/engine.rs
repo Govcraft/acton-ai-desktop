@@ -929,7 +929,9 @@ impl Engine {
         let saved = launch.carried.as_ref();
         let saved = saved.and_then(|carried| carried.saved.clone());
         let holds = taken.is_some();
-        let started = Self::with_chat(launch, taken).await;
+        // On the heap: a caller that opens one chat after the other holds this
+        // for each of them, which is more than the stack of a thread takes.
+        let started = Box::pin(Self::with_chat(launch, taken)).await;
         // No session has the chat then, so nobody else would let go of it.
         if let (true, Err(_), Some(chat)) = (holds, &started, saved) {
             chat.leave().await;
@@ -1197,16 +1199,12 @@ impl Engine {
         if let (Some(desk), Some(memory)) = (&approvals, remembering) {
             desk.show_facts_of(memory.handle());
         }
-        let provider = ai.provider_info(answering);
-        let hosted_at = provider
-            .as_ref()
-            .and_then(|provider| provider.location.hosted_host());
+        let provider = ai
+            .provider_info(answering)
+            .context("the engine does not know the model that answers")?;
         let settings = own_model::opened_with(
             &own,
-            &own_model::Answering {
-                name: answering,
-                hosted_at,
-            },
+            &provider,
             effort,
             // The model built into the app is for one run.
             for_now || scripted,
