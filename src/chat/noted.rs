@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::approval::refusal;
 use acton_ai::policy::Refused;
 use acton_ai::session::note;
 use acton_ai::types::TurnId;
@@ -34,6 +35,7 @@ pub(super) fn within(text: &str, at: usize) -> usize {
 /// were kept has only that there was one.
 fn restored_consent(tool: &note::Tool) -> Consent {
     match (&tool.consent, &tool.refused) {
+        (_, Some(Refused::Other)) if waited_for_a_plan(tool) => Consent::WaitsForPlan,
         (note::Consent::NotAsked, _) => Consent::NotAsked,
         (note::Consent::Allowed, _) => Consent::Allowed,
         (note::Consent::AlwaysAllowed, _) => Consent::AlwaysAllowed,
@@ -45,6 +47,13 @@ fn restored_consent(tool: &note::Tool) -> Consent {
         // And whatever word a later version has for it.
         _ => Consent::Unanswered,
     }
+}
+
+/// Whether a refused call was one that changes something before the person
+/// had agreed to a plan. The engine says so in what the model was told.
+fn waited_for_a_plan(tool: &note::Tool) -> bool {
+    let result = tool.result.as_ref();
+    result.is_some_and(|result| refusal::is_plan_first(&result.summary))
 }
 
 pub(super) fn restored_call(tool: &note::Tool, text: &str) -> ToolCall {
@@ -121,6 +130,22 @@ mod tests {
             restored_call(&tool, "né").at
         };
         assert_eq!([at(0), at(1), at(2), at(4_000)], [0, 1, 1, 3]);
+    }
+
+    #[test]
+    fn a_call_that_came_before_the_plan_is_told_from_one_that_failed() {
+        let came = |summary: String, why: Option<Refused>| {
+            let mut tool = note::Tool::new("a", "bash", json!({}), note::Consent::NotAsked);
+            tool.result = Some(note::Returned::new(false, summary));
+            tool.refused = why;
+            restored_call(&tool, "").consent
+        };
+        let waits = || refusal::plan_first("bash");
+        assert_eq!(came(waits(), Some(Refused::Other)), Consent::WaitsForPlan);
+        let by_a_rule = came("bash is not allowed".to_owned(), Some(Refused::Other));
+        assert_eq!(by_a_rule, Consent::NotAsked);
+        // A tool that ran can say the same words.
+        assert_eq!(came(waits(), None), Consent::NotAsked);
     }
 
     #[test]

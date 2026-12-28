@@ -125,6 +125,9 @@ pub enum Consent {
     /// The person had said no to this very call earlier in the turn, so
     /// the engine refused it without asking them again.
     DeclinedAlready,
+    /// The person wants a plan first and had not agreed to one, so the
+    /// engine refused a call that changes something without asking them.
+    WaitsForPlan,
     /// Nobody answered: the turn ended first, or there was nobody to ask.
     Unanswered,
 }
