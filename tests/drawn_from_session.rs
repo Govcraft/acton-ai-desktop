@@ -6,7 +6,6 @@
 //! this app takes part: the drawing is a function of what the session
 //! publishes, and the test says what time it is.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::approval::SETTINGS_TOOL;
@@ -41,6 +40,7 @@ fn at(millis: u64) -> EventTime {
 struct Rig {
     ai: ActonAI,
     session: Session,
+    approvals: Approvals,
     /// It answers for as long as it is held.
     model: Option<MockServer>,
     _folder: tempfile::TempDir,
@@ -62,7 +62,8 @@ impl Rig {
         let model = MockServer::start(script).await;
         let config: ActonAIConfig = toml_of(&model)?;
         let folder = tempfile::tempdir()?;
-        let defaults = SafeDefaults::new(folder.path()).ask_through(&Approvals::as_configured());
+        let approvals = Approvals::as_configured();
+        let defaults = SafeDefaults::new(folder.path()).ask_through(&approvals);
         let ai = ActonAI::builder()
             .app_name("drawn-from-session")
             .config_records_in(folder.path().join("records"))
@@ -94,6 +95,7 @@ impl Rig {
         Ok(Self {
             ai,
             session,
+            approvals,
             model: Some(model),
             _folder: folder,
         })
@@ -159,6 +161,7 @@ async fn a_call_that_waits_for_a_yes_is_drawn_as_a_question() -> Outcome {
         Round::text("It is blue."),
     ])
     .await?;
+    rig.approvals.ask_each_time("change").await;
     let _window = rig.session.attend().await;
     rig.say("make it blue").await?;
     let calls = |view: &View| {
@@ -170,10 +173,7 @@ async fn a_call_that_waits_for_a_yes_is_drawn_as_a_question() -> Outcome {
     let view = rig.until(asks).await?;
 
     let mut drawing = Drawing::default();
-    let known = Known {
-        each_time: [Arc::from("change")].into(),
-        ..Known::default()
-    };
+    let known = Known::default();
     let drawn = drawing.draw(&view, &known, at(0));
     // It is the call the answer shows, and not a second one.
     assert_eq!(live(&drawn).tools.len(), 1);

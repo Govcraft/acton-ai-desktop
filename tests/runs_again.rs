@@ -5,16 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::again::{AgainErrorKind, Difference, NeedsYes, RunEnding, RunPlan, RunSet};
+use acton_ai::again::follow::{Batch, NotPlanned, Planning, Stage, fits};
+use acton_ai::again::{
+    AgainErrorKind, Difference, NeedsYes, RunEnding, RunPlan, RunSet, RunsFinished,
+};
 use acton_ai::case::Expect;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{
-    Batch, ChatView, Checking, Intent, Over, Planning, Stage, Stands, Which, fits,
-};
+use acton_ai_desktop::chat::{ChatView, Checking, Intent, Stands, Which};
 use acton_ai_desktop::checks::Turn;
+use acton_ai_desktop::checks::compared::{Compared, in_order};
 use acton_ai_desktop::checks::draft::{Kind, Line};
-use acton_ai_desktop::checks::runs::NotPlanned;
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{self, LibraryBridge, LibraryIntent, OpenChat, Place};
 use acton_ai_desktop::scripted::Pace;
@@ -228,7 +229,7 @@ async fn runs(
     Ok(Batch::clone(batch))
 }
 
-fn over(batch: &Batch) -> Fallible<&Over> {
+fn over(batch: &Batch) -> Fallible<&RunsFinished> {
     match &batch.stage {
         Stage::Over(over) => Ok(over),
         other => Err(format!("{other:?}").into()),
@@ -266,10 +267,9 @@ async fn a_turn_is_run_again_once_the_person_agreed_to_what_it_costs() -> Outcom
     assert!(planned.priced);
     assert!(planned.turn_cost_microusd.is_some());
     assert_eq!(planned.needs_yes, [NeedsYes::Cost]);
-    assert!(fits(&planned, 3, false, Some(&three)));
-    assert!(!fits(&planned, 4, false, Some(&three)));
-    assert!(!fits(&planned, 3, true, Some(&three)));
-    assert!(!fits(&planned, 3, false, None));
+    assert!(fits(&planned, 3, Some(&three)));
+    assert!(!fits(&planned, 4, Some(&three)));
+    assert!(!fits(&planned, 3, None));
     assert_eq!(server.request_count(), 1);
 
     // A start without the yes starts nothing, and the plan still stands: it
@@ -292,8 +292,8 @@ async fn a_turn_is_run_again_once_the_person_agreed_to_what_it_costs() -> Outcom
     let sums = over(&batch)?;
     let rate = sums.rate.ok_or("there were checks")?;
     assert_eq!((rate.passed, rate.of), (2, 3));
-    assert_eq!(sums.tally.answered, 3);
-    assert!(sums.tally.cost_microusd.is_some());
+    assert_eq!(sums.tally().answered, 3);
+    assert!(sums.tally().cost_microusd.is_some());
     assert_eq!(server.request_count(), 4);
     // The one that went wrong is the first to look at, and all of them
     // keep their own numbers.
@@ -368,7 +368,8 @@ async fn another_model_needs_a_yes_and_its_runs_can_be_stopped() -> Outcome {
     bridge.intents.send(Intent::StopRuns);
     let batch = runs(&mut bridge, &planned, |batch| !batch.is_out()).await?;
     let sums = over(&batch)?;
-    assert_eq!((sums.tally.answered, sums.tally.stopped), (0, 2));
+    let tally = sums.tally();
+    assert_eq!((tally.answered, tally.stopped), (0, 2));
     assert_eq!(sums.rate, None);
     assert_eq!(
         bridge.feed.latest().check.map(|page| page.running.planning),
@@ -533,8 +534,7 @@ async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
         beside.differs
     );
     assert!(beside.raises_effort());
-    assert!(fits(&planned, 2, true, Some(&expect)));
-    assert!(!fits(&planned, 2, false, Some(&expect)));
+    assert!(fits(&planned, 2, Some(&expect)));
     assert_eq!(server.request_count(), 1);
 
     start(&bridge, &planned, &planned.needs_yes);
@@ -543,7 +543,7 @@ async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
     let places: Vec<_> = batch.runs.iter().map(|run| (run.set, run.number)).collect();
     let (then, now) = (RunSet::Recorded, RunSet::Now);
     assert_eq!(places, [(then, 1), (then, 2), (now, 1), (now, 2)]);
-    let sets: Vec<_> = batch.in_order().iter().map(|run| run.set).collect();
+    let sets: Vec<_> = in_order(&batch).iter().map(|run| run.set).collect();
     assert_eq!(sets, [then, then, now, now]);
     let efforts = |wanted: Option<&str>| {
         let requests = server.requests();
@@ -555,8 +555,7 @@ async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
 
     // The answer that was cut off is in neither rate, whichever way it was
     // asked.
-    let sums = over(&batch)?;
-    let compared = sums.compared.as_ref().ok_or("it compared")?;
+    let compared = Compared::in_batch(&batch).ok_or("it compared")?;
     assert_eq!(compared.cut_off(), 1);
     let (before, after) = (compared.recorded.rate, compared.now.rate);
     let (before, after) = before.zip(after).ok_or("each has a whole answer")?;

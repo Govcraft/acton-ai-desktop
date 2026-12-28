@@ -69,13 +69,17 @@ impl Rig {
     async fn start(script: Vec<Round>, asked: Asked) -> Result<Self, Box<dyn std::error::Error>> {
         let model = MockServer::start(script).await;
         let folder = tempfile::tempdir()?;
-        let defaults = SafeDefaults::new(folder.path()).ask_through(&Approvals::as_configured());
+        let approvals = Approvals::as_configured();
+        let defaults = SafeDefaults::new(folder.path()).ask_through(&approvals);
         let ai = ActonAI::builder()
             .app_name("front-of-session")
             .config_records_in(folder.path().join("records"))
             .with_safe_defaults(toml_of(&model)?, defaults)?
             .launch()
             .await?;
+        for tool in asked.each_time {
+            approvals.ask_each_time(tool).await;
+        }
         let change = ToolDefinition {
             name: "change".to_owned(),
             description: "For this test".to_owned(),
@@ -108,7 +112,6 @@ impl Rig {
             reopener: None,
             chat: None,
             roster: Roster::of(&ai, Vec::new()),
-            each_time: asked.each_time.into_iter().map(Arc::from).collect(),
             books: None,
             caps: Arc::default(),
             spend: None,

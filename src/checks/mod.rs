@@ -32,7 +32,8 @@ use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 
-use runs::{LaunchedWith, NotPlanned, Runner, Shelf};
+use acton_ai::again::follow::NotPlanned;
+use runs::{LaunchedWith, Runner, Shelf};
 
 /// The dataset in the project's folder, as the `acton-ai` command names it.
 pub const DATASET: &str = "cases.jsonl";

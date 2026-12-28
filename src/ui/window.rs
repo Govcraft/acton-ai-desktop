@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use acton_ai::again::follow::Batch;
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::config::conversation::NotChosen;
-use acton_ai::input::{Recall, chats_searched, sent_list};
+use acton_ai::input::{PlanWords, Recall, chats_searched, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
@@ -71,8 +72,8 @@ use crate::caps::Caps;
 use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, Batch, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue,
-    Returned, Room, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
+    Answer, ApprovalId, Back, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue, Returned,
+    Room, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Next, Shutdown};
 use crate::evals::desk::EvalsBridge;
@@ -91,7 +92,7 @@ use crate::moving::{self, Move, Moves, Own};
 use crate::opening;
 use crate::own_model::Comes;
 use crate::pictures::gallery::{Feed, Pictures};
-use crate::plan_first::{self, Guard, Typed as AboutPlan};
+use crate::plan_first::{self, Guard};
 use crate::records::News;
 use crate::settings::{
     Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
@@ -2565,22 +2566,22 @@ impl ChatWindow {
     /// What means nothing now stays in the box, with a note.
     fn do_about_a_plan(
         &mut self,
-        typed: AboutPlan<'_>,
+        typed: PlanWords<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let why_not = match typed {
-            AboutPlan::Turn | AboutPlan::First(_) if !self.can_plan() => Some(plan::NO_TOOLS),
-            AboutPlan::Turn | AboutPlan::First(_) => {
-                self.hold_to(plan_first::turned(self.guard));
+            PlanWords::TurnOver | PlanWords::First(_) if !self.can_plan() => Some(plan::NO_TOOLS),
+            PlanWords::TurnOver | PlanWords::First(_) => {
+                self.hold_to(self.guard.turned_over());
                 None
             }
-            AboutPlan::Unclear => Some(plan::UNCLEAR),
-            AboutPlan::GoAhead { .. } if self.may_be_a_plan().is_none() => Some(plan::NO_PLAN),
-            AboutPlan::GoAhead { asks } => {
+            PlanWords::GoAhead { .. } if self.may_be_a_plan().is_none() => Some(plan::NO_PLAN),
+            PlanWords::GoAhead { asks } => {
                 self.go_ahead(asks, window, cx);
                 None
             }
+            _ => Some(plan::UNCLEAR),
         };
         self.not_sent = why_not.map(str::to_owned);
         if why_not.is_none() {
@@ -3291,9 +3292,9 @@ impl ChatWindow {
             self.send_next(window, cx);
             return;
         }
-        let about_a_plan = plan_first::typed(sent);
+        let about_a_plan = PlanWords::read(sent);
         let message = match about_a_plan {
-            Some(AboutPlan::First(message)) if self.can_plan() => message,
+            Some(PlanWords::First(message)) if self.can_plan() => message,
             Some(typed) => {
                 self.do_about_a_plan(typed, window, cx);
                 return;
@@ -4750,6 +4751,7 @@ impl ChatWindow {
             place: self.place.clone(),
             servers: self.tools.servers().into(),
             guard: self.guard,
+            each_command: self.tools.shell_each_time(),
             reasons: Rc::new(self.written(cx)),
             sent: self.sent.is_some(),
             checks: self.checks,

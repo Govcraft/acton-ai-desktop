@@ -26,8 +26,8 @@
 //! - [`own_command`] knows what the person ran themself by starting a line
 //!   with `!`: what it printed, how it ended, and the note a saved chat has
 //!   of it.
-//! - [`plan_first`] knows what the person types to have a plan before
-//!   anything is changed, and which questions stay theirs meanwhile.
+//! - [`plan_first`] has the switch for a plan before anything is changed,
+//!   and the commands about one that do something now.
 //! - [`options`] reads the command line.
 //! - [`library`] keeps the chats, in the engine's own store on a file of the
 //!   app's. It lives as long as the app, beside whichever engine runs.

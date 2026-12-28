@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use acton_ai::again::follow::{Batch, NotPlanned, Stage};
 use acton_ai::again::{
     AgainErrorKind, Compared, Doubt, NeedsYes, NotOnRecord, PassRate, Run, RunEnding, RunPlan,
     Tally, ToolsRun, TurnAsked,
@@ -9,13 +10,11 @@ use acton_ai::again::{
 use acton_ai::approval::make_safe;
 use acton_ai::case::{CheckFailure, Expect};
 use acton_ai::providers::ProviderLocation;
-use acton_ai::session::next::NotSaid;
 
 use super::beside_words;
 use super::words::many;
-use crate::chat::{Batch, Stage};
+use crate::checks::compared::Compared as Beside;
 use crate::checks::draft::Judged;
-use crate::checks::runs::NotPlanned;
 use crate::models::Place;
 use crate::trust::shown::one_line;
 use crate::ui::format;
@@ -364,12 +363,9 @@ pub fn not_planned(why: &NotPlanned, home: Option<&Path>) -> String {
                 files.join(" and ")
             );
         }
-        NotPlanned::Unsaid(NotSaid::Busy) => {
-            return "The chat is busy. Look again once it is done.".to_owned();
-        }
         NotPlanned::Because(why) => why.to_string(),
-        NotPlanned::Unsaid(why) => why.to_string(),
         NotPlanned::Unheard(why) => why.to_string(),
+        _ => "the app does not know why".to_owned(),
     };
     format!("It can't be run again now: {}.", make_safe(&why))
 }
@@ -380,7 +376,7 @@ pub fn progress(batch: &Batch) -> Option<String> {
     match batch.stage {
         Stage::Out => Some(format!("{done}.")),
         Stage::Stopping => Some(format!("{done}. The rest are being stopped.")),
-        Stage::Over(_) | Stage::Lost => None,
+        _ => None,
     }
 }
 
@@ -390,32 +386,33 @@ pub fn headline(batch: &Batch) -> (String, bool) {
         Stage::Out | Stage::Stopping => {
             return (progress(batch).unwrap_or_default(), false);
         }
-        Stage::Lost => {
+        Stage::Over(over) => over,
+        _ => {
             return (
                 "Nobody heard how these runs ended. What came in before that is below.".to_owned(),
                 true,
             );
         }
-        Stage::Over(over) => over,
     };
-    if let Some(compared) = &over.compared
-        && over.tally.answered > 0
+    let tally = over.tally();
+    if let Some(compared) = Beside::in_batch(batch)
+        && tally.answered > 0
     {
-        return beside_words::headline(compared, batch.plan.expect.is_some());
+        return beside_words::headline(&compared, batch.plan.expect.is_some());
     }
     if let Some(rate) = over.rate {
         let said = format!("{} of {} passed.", rate.passed, runs(rate.of));
         return (said, rate.passed < rate.of);
     }
-    match over.tally.answered {
+    match tally.answered {
         // The person did that, so it is no news to them.
-        0 if over.tally.broke == 0 => ("The runs were stopped.".to_owned(), false),
+        0 if tally.broke == 0 => ("The runs were stopped.".to_owned(), false),
         0 => ("No run answered.".to_owned(), true),
         1 => ("1 run answered.".to_owned(), false),
         answered => (
             format!(
                 "{} of {} began the same way.",
-                over.tally.began_alike,
+                tally.began_alike,
                 many(answered, "answer", "answers")
             ),
             false,
@@ -752,7 +749,7 @@ mod tests {
             nothing.ends_with("You can run it as it was asked."),
             "{nothing}"
         );
-        let busy = says(NotPlanned::Unsaid(NotSaid::Busy));
-        assert_eq!(busy, "The chat is busy. Look again once it is done.");
+        let unheard = says(NotPlanned::Unheard("the chat is busy".into()));
+        assert_eq!(unheard, "It can't be run again now: the chat is busy.");
     }
 }

@@ -48,7 +48,6 @@ use crate::memory::{Beside, Checked, InQuestion, lifted_fact};
 use crate::mention::{Attached, Unseen};
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
-use crate::plan_first;
 use crate::records::{MadeWith, News};
 use crate::trust::Changes;
 use crate::typed::Elsewhere;
@@ -63,9 +62,6 @@ pub struct Known {
     /// What the command that runs has printed. The engine sends that only
     /// to whoever started it.
     pub printed: Option<Printed>,
-    /// The tools the person is asked about every time. "Always" is no
-    /// answer for one of them.
-    pub each_time: Arc<[Arc<str>]>,
     /// See [`ChatView::returned`].
     pub returned: Arc<[Returned]>,
     /// See [`ChatView::not_taken`].
@@ -287,7 +283,7 @@ impl Drawing {
                 .command
                 .as_ref()
                 .map(|command| running(command, known.printed.as_ref(), now)),
-            alone: self.alone(view, &known.each_time, now),
+            alone: self.alone(view, now),
             queue: view.queue.clone(),
             choosing: view.settings.choosing,
             not_made: view.settings.not_made.clone(),
@@ -505,7 +501,7 @@ impl Drawing {
                 call.progress = Progress::Running;
             }
         }
-        for (asked, question) in self.questions(view, &known.each_time, now) {
+        for (asked, question) in self.questions(view, now) {
             let (calls, place) = match belongs(asked, Some(turn)) {
                 Belongs::ToTheTurn => (&mut tools, place_of(asked, turn)),
                 Belongs::ToItsAgent => (&mut for_agents, place_at_agents(asked, turn)),
@@ -554,21 +550,18 @@ impl Drawing {
     fn questions<'a>(
         &'a self,
         view: &'a View,
-        each_time: &'a [Arc<str>],
         now: EventTime,
     ) -> impl Iterator<Item = (&'a AskedCall, ToolCall)> {
         view.asked_calls.iter().filter_map(move |asked| {
             let open = self.open_as(asked.ticket)?;
-            let each_time = each_time.iter().any(|tool| **tool == *asked.tool)
-                || plan_first::asks_each_time(view.guard, &asked.tool);
-            Some((asked, in_question(asked, open, each_time, now)))
+            Some((asked, in_question(asked, open, now)))
         })
     }
 
     /// The questions that fit nothing the chat shows.
-    fn alone(&self, view: &View, each_time: &[Arc<str>], now: EventTime) -> Arc<[ToolCall]> {
+    fn alone(&self, view: &View, now: EventTime) -> Arc<[ToolCall]> {
         let turn = view.turn.as_ref();
-        self.questions(view, each_time, now)
+        self.questions(view, now)
             .filter(|(asked, _)| belongs(asked, turn) == Belongs::Nowhere)
             .map(|(_, question)| question)
             .collect()
@@ -662,7 +655,7 @@ fn place_of(asked: &AskedCall, turn: &RunningTurn) -> Option<usize> {
 
 /// The call a question is about, as the question shows it: what will run,
 /// name and arguments both.
-fn in_question(asked: &AskedCall, open: &Open, each_time: bool, now: EventTime) -> ToolCall {
+fn in_question(asked: &AskedCall, open: &Open, now: EventTime) -> ToolCall {
     ToolCall {
         call: Arc::from(asked.call.as_str()),
         name: Arc::from(asked.tool.as_str()),
@@ -672,7 +665,7 @@ fn in_question(asked: &AskedCall, open: &Open, each_time: bool, now: EventTime) 
             approval: open.approval.clone(),
             waited: elapsed(open.since, now),
             open: has_been_read(open.since, now),
-            each_time,
+            each_time: asked.each_time,
         },
         progress: Progress::Running,
         shortened: Shortened::default(),

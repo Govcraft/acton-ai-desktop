@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::follow::NotPlanned;
 use acton_ai::again::{
     AgainErrorKind, NeedsYes, PlanRuns, RunPlan, RunsAgain, RunsConfig, SentWith, StartRuns,
     StopRuns,
@@ -19,7 +20,6 @@ use acton_ai::case::Expect;
 use acton_ai::config::ActonAIConfig;
 use acton_ai::facade::ActonAIBuilder;
 use acton_ai::prelude::ActonAI;
-use acton_ai::session::next::NotSaid;
 use acton_ai::types::{BatchId, ConversationId};
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
@@ -60,18 +60,6 @@ pub struct Shelf {
     pub folder: PathBuf,
     /// The most all of them may take, in MB. 0 for no limit.
     pub limit_mb: u64,
-}
-
-/// Why there is no plan.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NotPlanned {
-    /// The engine says why.
-    Because(AgainErrorKind),
-    /// The chat could not say how it is set now, which the runs were to be
-    /// compared with, and why.
-    Unsaid(NotSaid),
-    /// It did not answer, and why.
-    Unheard(Arc<str>),
 }
 
 /// The engine's actor that makes the runs of a chat.

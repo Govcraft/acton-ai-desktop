@@ -9,11 +9,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use acton_ai::tools::present_plan::GO_AHEAD;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Intent, Role, ToolCall};
 use acton_ai_desktop::engine::{self, Background, Carried, Engine, Opened};
-use acton_ai_desktop::plan_first::{AGREED, Guard};
+use acton_ai_desktop::plan_first::Guard;
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_testkit::{MockServer, Round, tool_results};
 use serde_json::json;
@@ -295,7 +296,7 @@ async fn an_always_from_before_waits_until_the_person_agrees_to_the_plan() -> Ou
     let view = chat.rests(6).await?;
     assert_eq!(view.guard, Guard::Nothing);
     assert_eq!(view.settled[4].role, Role::User);
-    assert_eq!(&*view.settled[4].text, AGREED);
+    assert_eq!(&*view.settled[4].text, GO_AHEAD);
     assert_eq!(only_call(&view, 5).consent, Consent::AlwaysAllowed);
     assert!(rig.file("three.md").exists());
     assert_eq!(rig.model.request_count(), 6);

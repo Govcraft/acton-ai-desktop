@@ -6,6 +6,7 @@
 //! [`plan_first`](crate::plan_first).
 
 use acton_ai::approval::{Limits, make_safe};
+use acton_ai::tools::present_plan;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -16,7 +17,7 @@ use super::reason::{self, About, Asked};
 use super::transcript;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, ToolCall};
-use crate::plan_first::{self, Guard};
+use crate::plan_first::Guard;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// What the buttons that agree to a plan say.
@@ -87,7 +88,7 @@ pub(super) fn switch(guard: Guard, palette: Palette, cx: &Context<ChatWindow>) -
 
 /// The plan a call shows, when all of it can be on the screen.
 pub(super) fn shown_by(tool: &ToolCall) -> Option<&str> {
-    plan_first::plan_in(&tool.name, &tool.arguments)
+    present_plan::plan_in(&tool.name, &tool.arguments)
         .filter(|plan| plan.len() <= Limits::default().whole_bytes)
 }
 
