@@ -304,11 +304,14 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 Where a project has a `cases.jsonl`, the side column says how many questions it keeps. That opens a page that asks them all again, to see after a change to a prompt or a model which answers are wrong now.
 
 - **As a chat** asks them as the chat is set now: its model, its prompt and its tools. What is remembered about the project, the date and skills from the app's own extra folders are left out. Each job of your setup file stands beside it and answers with its own prompt, model and tools.
+- **Compare models** has several models answer the same questions. They come from the list a chat picks from, each with an effort of its own, so one model can be there twice with two efforts.
 - **See what it would do** starts nothing and asks no model. It says who is asked and how many answers that makes, what the last time cost, what is left of your spend cap, where the tools work and what is left out. The button that has the questions asked stands below that and says when it can spend money.
 - The tools work in the project's folder itself, not in a copy. A call that would need your yes is refused, because nobody is asked, and the answer says so.
-- The page fills while the answers come in, and **Stop** ends it. You can go on with the chat meanwhile. Leaving the chat, answering with another model or closing the app stops the rest.
+- The page fills while the answers come in, and **Stop** ends it. You can go on with the chat meanwhile. Leaving the chat, answering with another model or closing the app stops the rest. While models are compared the app asks before you leave the chat, and says how many of them have a whole result by then.
 - At the end the wrong answers stand first. Each opens to its text, what was wrong with it, and what the model was sent. An answer that never came because the provider failed is not a wrong one: it stands under **NOT JUDGED**.
 - The page compares with the time before. It calls a change better or worse only when it is more than chance explains, which takes several questions.
+- Models that are compared stand side by side in the order you picked: how many answers passed, what they cost and how long one took. Below that the page says which model passes more often than which, again only when it is more than chance. It names no best model. One that was stopped before its last answer, or never answered, stands apart and has no rate.
+- When a model you compare would send the questions to a place this chat doesn't send to, the page asks you about that place first. Nothing is asked until you have said yes or left the model out.
 - When your spend cap ends it, the questions that were not asked do not count as failed, and that time is not compared with later.
 - The results are kept beside the app's chats, for each project, and are not removed by themselves.
 

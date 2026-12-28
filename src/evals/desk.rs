@@ -14,8 +14,10 @@ use std::time::Duration;
 use acton_ai::audit::ContextSource;
 use acton_ai::config::{ActonAIConfig, CliFileConfig};
 use acton_ai::eval::{
-    DatasetFile, EvalSetup, Evaluation, EvaluationEnding, EvaluationOver, EvaluationStarted,
-    StartEvaluation, StopEvaluation, TrialFinished, TrialStarted,
+    Candidate, CandidateFacts, CandidateOver, CandidateStarted, DatasetFile, EvalSetup, Evaluation,
+    EvaluationEnding, EvaluationOver, EvaluationStarted, Lineup, LineupOver, LineupSetup,
+    LineupStarted, StartEvaluation, StartLineup, StopEvaluation, StopLineup, TrialFinished,
+    TrialStarted,
 };
 use acton_ai::instructions::{AgentInstructions, InForce, InForceNow};
 use acton_ai::job::{JobOverrides, JobSetup};
@@ -24,21 +26,22 @@ use acton_ai::prelude::ActonAI;
 use acton_ai::project::Project;
 use acton_ai::providers::ProviderLocation;
 use acton_ai::record::{ContextAt, RunRecord};
-use acton_ai::types::{EvalId, TurnId};
+use acton_ai::session::note::{self, AnsweredBy, NewPlace};
+use acton_ai::types::TurnId;
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
 use super::came::{self, Trial};
-use super::shelf::{self, Earlier, Shelf};
-use super::state::{
-    AskedAs, Choice, Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Plan, Sent,
-};
+use super::plan::{self, AskedAs, AskingId, Asks, Choice, Picked, Plan, Whom};
+use super::shelf::{self, AskedBefore, Earlier, Shelf};
+use super::state::{Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Results, Sent};
 use crate::caps::{self, PaidBeside};
 use crate::chat::state::{Answers, ChatView};
 use crate::checks::DATASET;
 use crate::checks::runs::LaunchedWith;
+use crate::models::{self, Offer};
 use crate::trust::Closed;
 
 /// The engine's name for the chat among the jobs.
@@ -64,8 +67,12 @@ pub enum Intent {
     Choose(Choice),
     /// They want to see what that would do. No model is asked for it.
     Plan,
+    /// They let the questions go to this new place.
+    SendThere(NewPlace),
+    /// They want the models at this place left out.
+    LeaveOut(NewPlace),
     /// They said yes to this plan.
-    Agree(EvalId),
+    Agree(AskingId),
     /// They want it to stop.
     Stop,
     /// They go back to choosing.
@@ -167,7 +174,21 @@ struct Start {
     kit: Arc<Kit>,
     shelf: Option<Shelf>,
     jobs: Arc<[Arc<str>]>,
+    offers: Arc<[Offer]>,
     feed: watch::Sender<EvalsView>,
+}
+
+impl Start {
+    /// Nothing known yet but what could ask and what could answer.
+    fn nothing_known(&self) -> EvalsState {
+        EvalsState::new(Arc::clone(&self.jobs), Arc::clone(&self.offers))
+    }
+}
+
+/// What the engine prepared, for as long as it is held.
+enum Held {
+    One(Box<Evaluation>),
+    Several(Box<Lineup>),
 }
 
 /// What the engine prepared.
@@ -244,14 +265,16 @@ pub(crate) async fn start(
     let results = kit.results.as_deref();
     let shelf = results.map(|all| Shelf::of_project(all, &project.key()));
     let jobs = jobs_of(&kit.with.config);
-    let publish = watch::Sender::new(EvalsState::with_jobs(Arc::clone(&jobs)).view());
+    let publish = watch::Sender::new(EvalsView::default());
     let feed = Feed(publish.subscribe());
     let start = Start {
-        kit: Arc::new(kit),
         shelf,
         jobs,
+        offers: offers_of(&kit),
+        kit: Arc::new(kit),
         feed: publish,
     };
+    start.feed.send_replace(start.nothing_known().view());
     let config =
         ActorConfig::for_supervised_child("evals", (**supervisor).clone(), Some(runtime.broker()))
             .context("what asks the kept questions could not be named")?;
@@ -282,6 +305,15 @@ fn jobs_of(config: &ActonAIConfig) -> Arc<[Arc<str>]> {
     Arc::from(names)
 }
 
+/// The models that can be compared: those of the setup that the engine has.
+/// One that joined it later is not in the setup a comparison starts from.
+fn offers_of(kit: &Kit) -> Arc<[Offer]> {
+    let listed = kit.ai.providers();
+    let offers = models::as_running(models::of_setup(&kit.with.config), &listed);
+    let is_there = |offer: &Offer| listed.iter().any(|info| info.name == offer.provider);
+    offers.into_iter().filter(is_there).collect()
+}
+
 /// Carries what the person does from the queue to the actor, until the
 /// queue is closed. It follows the actor across a restart.
 async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, desk: SupervisedChild) {
@@ -296,15 +328,17 @@ async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, desk: SupervisedChil
 /// Sets up the actor. The supervisor calls this for every incarnation. What
 /// an earlier one had asked went down with it, so nothing is carried over.
 fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
-    desk.model.state = EvalsState::with_jobs(Arc::clone(&start.jobs));
+    desk.model.state = start.nothing_known();
     start.feed.send_replace(desk.model.state.view());
     desk.model.start = Some(start.clone());
 
     desk.mutate_on::<Intent>(|actor, ctx| {
         let event = match ctx.message().clone() {
             Intent::LookAgain => Event::LookAgain,
-            Intent::Choose(choice) => Event::Chose(choice),
+            Intent::Choose(choice) => Event::Chose(begun(actor, choice)),
             Intent::Plan => Event::PlanWanted,
+            Intent::SendThere(place) => Event::MaySend(place),
+            Intent::LeaveOut(place) => Event::LeaveOut(place),
             Intent::Agree(id) => Event::Agreed(id),
             Intent::Stop => Event::StopWanted,
             Intent::Back => Event::Back,
@@ -334,13 +368,16 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
     })
     .mutate_on::<EvaluationStarted>(|actor, ctx| {
         let EvaluationStarted { id, result, .. } = ctx.message().clone();
-        advance(
-            actor,
-            match result {
-                Ok(()) => Event::Begun(id),
-                Err(error) => Event::NotBegun(id, Arc::from(error.to_string())),
-            },
-        );
+        advance(actor, started(id.into(), result));
+        Reply::ready()
+    })
+    .mutate_on::<LineupStarted>(|actor, ctx| {
+        let LineupStarted { id, result, .. } = ctx.message().clone();
+        advance(actor, started(id.into(), result));
+        Reply::ready()
+    })
+    .mutate_on::<CandidateStarted>(|actor, ctx| {
+        advance(actor, Event::ModelBegan(ctx.message().evaluation.clone()));
         Reply::ready()
     })
     .mutate_on::<TrialStarted>(|actor, ctx| {
@@ -375,11 +412,37 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
         let id = over.id.clone();
         let over = Over {
             ending: ended(&over.ending),
-            results: Some(over.results.clone()),
+            results: Some(Results::One(Box::new(over.results.clone()))),
             file: over.file.clone(),
             not_written: over.not_written.as_deref().map(Arc::from),
         };
-        advance(actor, Event::Ended(id, Arc::new(over)));
+        advance(actor, Event::Ended(id.into(), Arc::new(over)));
+        Reply::pending(paid_beside(actor))
+    })
+    .mutate_on::<CandidateOver>(|actor, ctx| {
+        let over = &ctx.message().over;
+        let ended = Event::ModelEnded {
+            id: over.id.clone(),
+            file: over.file.clone(),
+            not_written: over.not_written.as_deref().map(Arc::from),
+        };
+        advance(actor, ended);
+        Reply::pending(paid_beside(actor))
+    })
+    .mutate_on::<LineupOver>(|actor, ctx| {
+        let over = ctx.message();
+        let id = over.id.clone();
+        let over = Over {
+            ending: if over.stopped {
+                Ending::Stopped
+            } else {
+                Ending::Finished
+            },
+            results: Some(Results::Several(Box::new(over.results.clone()))),
+            file: over.file.clone(),
+            not_written: over.not_written.as_deref().map(Arc::from),
+        };
+        advance(actor, Event::Ended(id.into(), Arc::new(over)));
         Reply::pending(paid_beside(actor))
     });
 
@@ -395,6 +458,40 @@ fn paid_beside(
 ) -> impl Future<Output = ()> + Send + Sync + 'static {
     let broker = actor.broker().clone();
     async move { broker.broadcast(PaidBeside).await }
+}
+
+/// What became of having the questions asked.
+fn started(id: AskingId, result: Result<(), impl fmt::Display>) -> Event {
+    match result {
+        Ok(()) => Event::Begun(id),
+        Err(error) => Event::NotBegun(id, Arc::from(error.to_string())),
+    }
+}
+
+/// The choice as the person starts with it: who turns to comparing models
+/// finds the one there that answers now.
+fn begun(actor: &ManagedActor<Started, Desk>, choice: Choice) -> Choice {
+    let had_several = actor.model.state.compares_models();
+    match &actor.model.start {
+        Some(start) if choice.several && !had_several && choice.models.is_empty() => {
+            let answers = start.kit.chat.borrow().answers.clone();
+            let provider = alone(&start.kit, &choice, &answers);
+            let picked = Picked {
+                effort: match choice.asked_as {
+                    AskedAs::Chat => answers.effort,
+                    AskedAs::Job(_) => None,
+                },
+                provider: Arc::from(provider),
+            };
+            let is_offered = |offer: &Offer| *offer.provider == *picked.provider;
+            let models = start.offers.iter().any(is_offered).then_some(picked);
+            Choice {
+                models: models.into_iter().collect(),
+                ..choice
+            }
+        }
+        _ => choice,
+    }
 }
 
 fn ended(ending: &EvaluationEnding) -> Ending {
@@ -431,13 +528,19 @@ fn advance(actor: &mut ManagedActor<Started, Desk>, event: Event) {
             });
         }
         Some(Effect::Begin(id)) => {
-            let begin = StartEvaluation::new(actor.handle());
-            tell(actor, &id, begin);
+            let desk = actor.handle();
+            match &id {
+                AskingId::One(_) => tell(actor, &id, StartEvaluation::new(desk)),
+                AskingId::Several(_) => tell(actor, &id, StartLineup::new(desk)),
+            }
             watch_over(actor, id);
         }
         Some(Effect::Stop) => {
-            if let Some(id) = actor.model.made.as_ref().map(|made| made.plan.id.clone()) {
-                tell(actor, &id, StopEvaluation);
+            let asked = actor.model.made.as_ref().map(|made| made.plan.id.clone());
+            match asked {
+                Some(id @ AskingId::One(_)) => tell(actor, &id, StopEvaluation),
+                Some(id @ AskingId::Several(_)) => tell(actor, &id, StopLineup),
+                None => {}
             }
         }
         Some(Effect::LetGo) => let_go(actor),
@@ -475,13 +578,13 @@ fn find_out(
 }
 
 /// What was prepared, if it is what goes by this name.
-fn made<'a>(actor: &'a ManagedActor<Started, Desk>, id: &EvalId) -> Option<&'a Made> {
+fn made<'a>(actor: &'a ManagedActor<Started, Desk>, id: &AskingId) -> Option<&'a Made> {
     let made = actor.model.made.as_ref()?;
     (made.plan.id == *id).then_some(made)
 }
 
 /// Tells the engine's actor something. What it answers comes here.
-fn tell(actor: &ManagedActor<Started, Desk>, id: &EvalId, message: impl ActonMessage) {
+fn tell(actor: &ManagedActor<Started, Desk>, id: &AskingId, message: impl ActonMessage) {
     let Some(made) = made(actor, id) else {
         return;
     };
@@ -494,7 +597,7 @@ fn tell(actor: &ManagedActor<Started, Desk>, id: &EvalId, message: impl ActonMes
 
 /// Has the desk hear of it when what asks the questions goes down without
 /// saying that it is over. It is watched until it is let go of.
-fn watch_over(actor: &ManagedActor<Started, Desk>, id: EvalId) {
+fn watch_over(actor: &ManagedActor<Started, Desk>, id: AskingId) {
     let Some(made) = made(actor, &id) else {
         return;
     };
@@ -530,7 +633,7 @@ fn start_preparing(
     let let_go = actor.model.holding.clone();
     let back = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        let (evaluation, made, folder) = match prepare(&start, &choice).await {
+        let (held, made, folder) = match prepare(&start, &choice).await {
             Ok(prepared) => prepared,
             Err(why) => {
                 let result = Err(why);
@@ -541,7 +644,7 @@ fn start_preparing(
         let result = Ok(made);
         back.send(Prepared { attempt, result }).await;
         let_go.cancelled().await;
-        shut_down(evaluation).await;
+        shut_down(held).await;
         if let Some(folder) = folder {
             put_away(folder).await;
         }
@@ -549,8 +652,19 @@ fn start_preparing(
 }
 
 /// Stops whatever is still asked, and then what asked it.
-async fn shut_down(evaluation: Evaluation) {
-    if let Err(error) = evaluation.shutdown(LET_GO_WAIT).await.stopped {
+async fn shut_down(held: Held) {
+    let usage = match held {
+        Held::One(evaluation) => evaluation.shutdown(LET_GO_WAIT).await,
+        Held::Several(lineup) => {
+            let done = lineup.shutdown(LET_GO_WAIT).await;
+            for folder in done.copies_left {
+                let folder = folder.display();
+                tracing::warn!(%folder, "a copy of the project's files could not be removed");
+            }
+            done.usage
+        }
+    };
+    if let Err(error) = usage.stopped {
         tracing::warn!(%error, "what asked the kept questions did not stop cleanly");
     }
 }
@@ -560,7 +674,7 @@ async fn shut_down(evaluation: Evaluation) {
 async fn prepare(
     start: &Start,
     choice: &Choice,
-) -> Result<(Evaluation, Made, Option<PathBuf>), Arc<str>> {
+) -> Result<(Held, Made, Option<PathBuf>), Arc<str>> {
     let kit = &start.kit;
     let questions = match look(kit).await {
         Found::There(questions) => questions,
@@ -569,71 +683,227 @@ async fn prepare(
             return Err(Arc::from("the project keeps no questions any more"));
         }
     };
-    let job = match &choice.asked_as {
-        AskedAs::Chat => CHAT,
-        AskedAs::Job(name) => name,
-    };
-    let last = last(start, job, &questions).await;
     let folder = new_asking(start).await?;
-
-    let answers = kit.chat.borrow().answers.clone();
-    let asks = asks(&kit.with.config, choice, &answers);
-    let location = kit
-        .ai
-        .provider_info(asks.unwrap_or_else(|| kit.ai.default_provider_name()))
-        .map_or(ProviderLocation::Unknown, |provider| provider.location);
-    let at_once = at_once(&location);
-    let setup = {
-        let setup = EvalSetup::new(DatasetFile::clone(&questions))
-            .trials(choice.times)
-            .at_once(at_once);
-        let baseline = last.as_ref().filter(|_| choice.compares);
-        let setup = match baseline.and_then(|last| last.as_baseline()) {
-            Some(baseline) => setup.baseline(baseline),
-            None => setup,
-        };
-        match &folder {
-            Some(folder) => setup.out(folder),
-            None => setup,
-        }
+    let setup = EvalSetup::new(DatasetFile::clone(&questions)).trials(choice.times);
+    let setup = match &folder {
+        Some(folder) => setup.out(folder),
+        None => setup,
     };
     let agreed = in_force(kit).await;
     let told: Arc<[ContextSource]> = Arc::from(agreed.sources.as_slice());
-    let job = job_setup(kit, choice, &answers).instructed_by(agreed);
-    let evaluation = match Evaluation::prepare_beside(job, setup, &kit.ai).await {
-        Ok(evaluation) => evaluation,
-        Err(error) => {
+    let answers = kit.chat.borrow().answers.clone();
+    let asking = Asking {
+        start,
+        choice,
+        questions: &questions,
+        job: job_setup(kit, choice, &answers).instructed_by(agreed),
+        setup,
+        answers,
+    };
+    let prepared = if choice.several {
+        asking.several().await
+    } else {
+        asking.one().await
+    };
+    let ready = match prepared {
+        Ok(ready) => ready,
+        Err(why) => {
             if let Some(folder) = folder {
                 put_away(folder).await;
             }
-            return Err(Arc::from(error.to_string()));
+            return Err(why);
         }
     };
-    let facts = evaluation.facts();
     let plan = Plan {
-        id: evaluation.id().clone(),
+        id: ready.id,
         questions,
-        works_in: (!facts.tools.is_empty()).then(|| facts.workspace.clone()),
-        notices: evaluation.notices(),
-        trials: evaluation.trials(),
+        whom: ready.whom,
+        works_in: ready.has_tools.then(|| kit.folder.clone()),
+        trials: ready.trials,
         times: choice.times,
-        at_once,
-        location,
-        priced: kit.ai.is_priced(&facts.provider),
         left: left_of_the_cap(&kit.ai).await,
-        provider: Arc::from(facts.provider),
-        model: facts.model.map(Arc::from),
-        last,
-        compares: choice.compares,
         leaves_out_instructions: leaves_out(kit, &told).await,
         keeps_results: folder.is_some(),
     };
     let made = Made {
         plan: Arc::new(plan),
-        asks: evaluation.handle().clone(),
+        asks: ready.asks,
         told,
     };
-    Ok((evaluation, made, folder))
+    Ok((ready.held, made, folder))
+}
+
+/// What an asking is prepared from.
+struct Asking<'a> {
+    start: &'a Start,
+    choice: &'a Choice,
+    questions: &'a Arc<DatasetFile>,
+    job: JobSetup,
+    setup: EvalSetup,
+    /// What answers in the chat.
+    answers: Answers,
+}
+
+/// What the engine says of what it prepared.
+struct Ready {
+    held: Held,
+    id: AskingId,
+    asks: ActorHandle,
+    whom: Whom,
+    trials: usize,
+    has_tools: bool,
+}
+
+impl Asking<'_> {
+    /// Has one model ready: the chat's, or that of the job.
+    async fn one(self) -> Result<Ready, Arc<str>> {
+        let kit = &self.start.kit;
+        let compares = self.choice.compares;
+        let provider = alone(kit, self.choice, &self.answers);
+        let location = located(kit, &provider);
+        let at_once = at_once(&location);
+        let last = last(self.start, self.choice, self.questions, None).await;
+        let baseline = last.as_ref().filter(|_| compares);
+        let setup = self.setup.at_once(at_once);
+        let setup = match baseline.and_then(|last| last.as_baseline()) {
+            Some(baseline) => setup.baseline(baseline),
+            None => setup,
+        };
+        let evaluation = Evaluation::prepare_beside(self.job, setup, &kit.ai)
+            .await
+            .map_err(|error| Arc::from(error.to_string()))?;
+        let facts = evaluation.facts();
+        let name = facts.model.as_deref().unwrap_or(&facts.provider);
+        let model = Asks {
+            id: evaluation.id().clone(),
+            name: Arc::from(name),
+            trials: evaluation.trials(),
+            at_once,
+            location,
+            priced: kit.ai.is_priced(&facts.provider),
+            provider: Arc::from(facts.provider.as_str()),
+            model: facts.model.as_deref().map(Arc::from),
+            last,
+            new: None,
+        };
+        Ok(Ready {
+            id: evaluation.id().clone().into(),
+            asks: evaluation.handle().clone(),
+            whom: Whom::One {
+                model: Box::new(model),
+                notices: evaluation.notices(),
+                compares,
+            },
+            trials: evaluation.trials(),
+            has_tools: !facts.tools.is_empty(),
+            held: Held::One(Box::new(evaluation)),
+        })
+    }
+
+    /// Has the picked models ready to answer side by side.
+    async fn several(self) -> Result<Ready, Arc<str>> {
+        let kit = &self.start.kit;
+        // Those on this machine get one at a time from the engine.
+        let setup = LineupSetup::new(self.setup.at_once(HOSTED_AT_ONCE));
+        let setup = candidates(kit, &self.choice.models)
+            .into_iter()
+            .fold(setup, LineupSetup::candidate);
+        let lineup = Lineup::prepare_beside(self.job, setup, &kit.ai)
+            .await
+            .map_err(|error| Arc::from(error.to_string()))?;
+        let candidates = lineup.candidates();
+        let provider = alone(kit, self.choice, &self.answers);
+        let goes = kit.ai.provider_info(&provider);
+        let goes = goes.map(|provider| AnsweredBy::of(&provider).place);
+        let mut models = Vec::with_capacity(candidates.len());
+        for facts in &candidates {
+            let before = AskedBefore::of(&facts.job);
+            let last = last(self.start, self.choice, self.questions, Some(before)).await;
+            models.push(in_line(kit, facts, last, goes.as_ref()));
+        }
+        let temperature = match self.choice.asked_as {
+            AskedAs::Chat => self.answers.temperature,
+            AskedAs::Job(_) => None,
+        };
+        Ok(Ready {
+            id: lineup.id().clone().into(),
+            asks: lineup.handle().clone(),
+            whom: Whom::Several {
+                models,
+                notices: lineup.notices().to_vec(),
+                temperature,
+            },
+            trials: lineup.trials(),
+            has_tools: candidates.iter().any(|facts| !facts.job.tools.is_empty()),
+            held: Held::Several(Box::new(lineup)),
+        })
+    }
+}
+
+/// The picked models, each under a name of its own.
+fn candidates(kit: &Kit, picked: &[Picked]) -> Vec<Candidate> {
+    let served = |pick: &Picked| {
+        let info = kit.ai.provider_info(&pick.provider);
+        info.map_or_else(|| pick.provider.to_string(), |info| info.model)
+    };
+    let served: Vec<String> = picked.iter().map(served).collect();
+    let each: Vec<_> = picked
+        .iter()
+        .zip(&served)
+        .map(|(pick, model)| (&*pick.provider, model.as_str(), pick.effort))
+        .collect();
+    let names = plan::names(&each);
+    names
+        .iter()
+        .zip(picked)
+        .map(|(name, pick)| {
+            let sampling = SamplingParams {
+                reasoning_effort: pick.effort,
+                ..SamplingParams::default()
+            };
+            Candidate::new(&**name)
+                .provider(&*pick.provider)
+                .sampling(sampling)
+        })
+        .collect()
+}
+
+/// One of several models, as the plan has it. `goes` is where the questions
+/// go when one model answers them alone.
+fn in_line(
+    kit: &Kit,
+    facts: &CandidateFacts,
+    last: Option<Arc<Earlier>>,
+    goes: Option<&note::Sent>,
+) -> Asks {
+    let provider = &facts.job.provider;
+    let by = kit.ai.provider_info(provider);
+    let by = by.map(|provider| AnsweredBy::of(&provider));
+    Asks {
+        id: facts.evaluation.clone(),
+        name: Arc::from(facts.name.as_str()),
+        provider: Arc::from(provider.as_str()),
+        model: facts.job.model.as_deref().map(Arc::from),
+        trials: facts.trials,
+        at_once: facts.at_once,
+        location: located(kit, provider),
+        priced: kit.ai.is_priced(provider),
+        last,
+        new: by.and_then(|by| note::new_place(&by, goes)),
+    }
+}
+
+/// Where a provider's model runs, as far as the engine knows.
+fn located(kit: &Kit, provider: &str) -> ProviderLocation {
+    let provider = kit.ai.provider_info(provider);
+    provider.map_or(ProviderLocation::Unknown, |provider| provider.location)
+}
+
+/// The provider that answers when one model does.
+fn alone(kit: &Kit, choice: &Choice, answers: &Answers) -> String {
+    asks(&kit.with.config, choice, answers)
+        .unwrap_or_else(|| kit.ai.default_provider_name())
+        .to_owned()
 }
 
 /// What is left of the engine's spend cap, where it has one and says so.
@@ -666,14 +936,11 @@ const fn at_once(location: &ProviderLocation) -> usize {
 /// files.
 fn job_setup(kit: &Kit, choice: &Choice, answers: &Answers) -> JobSetup {
     let LaunchedWith { config, file, adds } = kit.with.clone();
-    let name = match &choice.asked_as {
-        AskedAs::Chat => CHAT,
-        AskedAs::Job(name) => name,
-    };
+    let name = job_of(choice);
     let config = arranged(config, &choice.asked_as, &kit.prompt);
     let setup = JobSetup::new(config, name, &kit.folder).building(move |builder| adds(builder));
     let setup = match choice.asked_as {
-        AskedAs::Chat => setup.overriding(as_the_chat(answers)),
+        AskedAs::Chat => setup.overriding(as_the_chat(choice, answers)),
         AskedAs::Job(_) => setup,
     };
     let setup = match file {
@@ -683,6 +950,14 @@ fn job_setup(kit: &Kit, choice: &Choice, answers: &Answers) -> JobSetup {
     let Closed { sign_ins, own } = kit.closed.clone();
     let setup = own.into_iter().fold(setup, JobSetup::own_files);
     sign_ins.into_iter().fold(setup, JobSetup::sign_in)
+}
+
+/// The engine's name for what asks the questions.
+fn job_of(choice: &Choice) -> &str {
+    match &choice.asked_as {
+        AskedAs::Chat => CHAT,
+        AskedAs::Job(name) => name,
+    }
 }
 
 /// The setup's configuration as it is for one asking.
@@ -698,10 +973,12 @@ fn arranged(mut config: ActonAIConfig, asked_as: &AskedAs, prompt: &str) -> Acto
     config
 }
 
-/// What the chat asks its model for, over what the setup says.
-fn as_the_chat(answers: &Answers) -> JobOverrides {
+/// What the chat asks its model for, over what the setup says. Several
+/// models are each asked for the effort they were picked with, so that none
+/// answers with the chat's unsaid.
+fn as_the_chat(choice: &Choice, answers: &Answers) -> JobOverrides {
     let sampling = SamplingParams {
-        reasoning_effort: answers.effort,
+        reasoning_effort: answers.effort.filter(|_| !choice.several),
         temperature: answers.temperature.map(crate::number::Finite::get),
         ..SamplingParams::default()
     };
@@ -775,14 +1052,23 @@ fn found(file: &Path) -> Found {
     }
 }
 
-/// The last asking the next one can be compared with.
-async fn last(start: &Start, job: &str, questions: &Arc<DatasetFile>) -> Option<Arc<Earlier>> {
+/// The last asking the next one can be compared with. Where only one that
+/// was asked in a certain way will do, `before` says which.
+async fn last(
+    start: &Start,
+    choice: &Choice,
+    questions: &Arc<DatasetFile>,
+    before: Option<AskedBefore>,
+) -> Option<Arc<Earlier>> {
     let shelf = start.shelf.clone()?;
-    let (job, questions) = (job.to_owned(), Arc::clone(questions));
+    let (job, questions) = (job_of(choice).to_owned(), Arc::clone(questions));
     let last = beside(move || {
         let cases = questions.dataset.cases.iter();
         let cases: Vec<&str> = cases.map(|case| case.id.as_str()).collect();
-        shelf.last(&job, &cases)
+        match before {
+            Some(before) => shelf.last_of(&job, &cases, &before),
+            None => shelf.last(&job, &cases),
+        }
     });
     last.await.ok()?.map(Arc::new)
 }

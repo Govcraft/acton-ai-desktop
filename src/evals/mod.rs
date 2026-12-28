@@ -4,7 +4,8 @@
 //! A person keeps a question with what a right answer must have on the page
 //! that checks an answer ([`crate::checks`]) or with the `acton-ai`
 //! command's `/case`. The engine asks them all and judges the answers
-//! ([`acton_ai::eval`]). What is here decides what happens after what
+//! ([`acton_ai::eval`]), of one model or of several side by side. What is
+//! here says what can be chosen ([`plan`]), decides what happens after what
 //! ([`state`]), says how answers count ([`came`]), keeps the results
 //! ([`shelf`]), and has it done ([`desk`]).
 //!
@@ -13,5 +14,6 @@
 
 pub mod came;
 pub mod desk;
+pub mod plan;
 pub mod shelf;
 pub mod state;

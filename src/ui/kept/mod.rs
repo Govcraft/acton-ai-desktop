@@ -6,7 +6,11 @@
 //! what the person does. Seeing what it would do and having it done are two
 //! buttons, because the second one can spend money. Of its own the page
 //! holds only what is folded.
+//!
+//! Several models can answer them too, side by side: see [`beside`].
 
+mod beside;
+mod beside_words;
 mod words;
 
 use std::collections::HashSet;
@@ -26,9 +30,8 @@ use super::check::{said, two_lines};
 use super::{chrome, format, sent};
 use crate::evals::came::{Question, Stands, Trial};
 use crate::evals::desk::{EvalsBridge, Intent, Intents};
-use crate::evals::state::{
-    AskedAs, Choice, EvalsView, Found, Opened, Over, Plan, Sent, Stage, TIMES_MAX,
-};
+use crate::evals::plan::{AskedAs, Asks, Choice, Plan, TIMES_MAX, Whom};
+use crate::evals::state::{EvalsView, Found, Opened, Over, Sent, Stage, Whole};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
 pub use words::NAME;
@@ -37,11 +40,21 @@ pub use words::NAME;
 pub(super) struct KeptPage {
     intents: Intents,
     view: EvalsView,
-    /// The questions the person folded or unfolded: those whose answer was
+    /// The provider that answers in the chat, as it was when the page came
+    /// to the front.
+    answering: Option<Arc<str>>,
+    /// The questions the person folded or unfolded, each of a model by its
+    /// place in the plan. Where one model answers, those whose answer was
     /// wrong are open on their own, and the others are not.
-    turned: HashSet<Arc<str>>,
-    /// The trial whose answer is open, by its question and number.
-    open: Option<(Arc<str>, usize)>,
+    turned: HashSet<(usize, Arc<str>)>,
+    /// The trial whose answer is open, by its model, question and number.
+    open: Option<(usize, Arc<str>, usize)>,
+    /// The models of several whose questions are shown, by their places.
+    unfolded: HashSet<usize>,
+    /// The picked model whose efforts are shown, by its place.
+    levels: Option<usize>,
+    /// Whether the models to add are shown.
+    adds: bool,
     _feed: Task<()>,
 }
 
@@ -49,6 +62,8 @@ pub(super) struct KeptPage {
 #[derive(Clone, Copy)]
 struct Rows<'a> {
     plan: &'a Plan,
+    /// The model they are about, by its place in the plan.
+    model: usize,
     /// Whether answers are still to come.
     asks: bool,
     palette: Palette,
@@ -69,8 +84,12 @@ impl KeptPage {
         Self {
             intents,
             view,
+            answering: None,
             turned: HashSet::new(),
             open: None,
+            unfolded: HashSet::new(),
+            levels: None,
+            adds: false,
             _feed: listening,
         }
     }
@@ -80,8 +99,20 @@ impl KeptPage {
         words::way_in(&self.view)
     }
 
+    /// How many models have a whole result, while several are asked: the
+    /// person is asked before they leave that.
+    pub(super) fn at_stake(&self) -> Option<Whole> {
+        self.view.at_stake()
+    }
+
+    /// The page comes to the front, in a chat this provider answers.
+    pub(super) fn come_to(&mut self, answering: Option<&str>) {
+        self.answering = answering.map(Arc::from);
+        self.look_again();
+    }
+
     /// Has the file looked at again: it may have changed.
-    pub(super) fn look_again(&self) {
+    fn look_again(&self) {
         self.intents.send(Intent::LookAgain);
     }
 
@@ -90,6 +121,7 @@ impl KeptPage {
         if std::mem::discriminant(&view.stage) != std::mem::discriminant(&self.view.stage) {
             self.turned.clear();
             self.open = None;
+            self.unfolded.clear();
         }
         self.view = view;
         cx.notify();
@@ -102,18 +134,21 @@ impl KeptPage {
     }
 
     /// Whether the trials of a question are shown.
-    fn unfolds(&self, question: &Question, asks: bool) -> bool {
-        let on_its_own = !asks && matches!(question.stands(), Stands::Failed | Stands::Untold);
-        on_its_own != self.turned.contains(&question.case)
+    fn unfolds(&self, question: &Question, rows: Rows<'_>) -> bool {
+        let is_one = matches!(rows.plan.whom, Whom::One { .. });
+        let on_its_own =
+            is_one && !rows.asks && matches!(question.stands(), Stands::Failed | Stands::Untold);
+        let place = (rows.model, Arc::clone(&question.case));
+        on_its_own != self.turned.contains(&place)
     }
 
-    fn turn(&mut self, case: &Arc<str>) {
-        if !self.turned.remove(case) {
-            self.turned.insert(Arc::clone(case));
+    fn turn(&mut self, place: &(usize, Arc<str>)) {
+        if !self.turned.remove(place) {
+            self.turned.insert(place.clone());
         }
     }
 
-    fn turn_trial(&mut self, place: (Arc<str>, usize)) {
+    fn turn_trial(&mut self, place: (usize, Arc<str>, usize)) {
         self.open = if self.open.as_ref() == Some(&place) {
             None
         } else {
@@ -165,8 +200,19 @@ impl KeptPage {
             )
         });
         let about = match &choice.asked_as {
+            asked_as if choice.several => beside_words::about(asked_as),
             AskedAs::Chat => words::AS_CHAT.to_owned(),
             AskedAs::Job(name) => words::job(name),
+        };
+        let how_many = |id: &'static str, name: &'static str, several: bool| {
+            picked(
+                Button::new(id).label(name).xsmall(),
+                choice.several == several,
+            )
+            .disabled(is_preparing)
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.choose(|choice| choice.several = several);
+            }))
         };
         let times = choice.times;
         let step = |id: &'static str, label: &'static str, says: &'static str, to: usize| {
@@ -184,7 +230,7 @@ impl KeptPage {
             .label("See what it would do")
             .outline()
             .xsmall()
-            .disabled(is_preparing)
+            .disabled(is_preparing || choice.lacks().is_some())
             .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::Plan)));
         let row = h_flex()
             .flex_wrap()
@@ -218,6 +264,9 @@ impl KeptPage {
             Stage::Ready { plan, renewed } => Some(self.plan(plan, *renewed, palette, cx)),
             _ => None,
         };
+        let models = choice
+            .several
+            .then(|| self.models_to_compare(is_preparing, palette, cx));
         v_flex()
             .gap(space::S4)
             .child(
@@ -231,16 +280,21 @@ impl KeptPage {
                     ))
                     .children(jobs),
             )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .child(how_many("kept-one", "One model", false))
+                    .child(how_many("kept-several", "Compare models", true)),
+            )
             .child(sent::quiet(about, palette))
+            .children(models)
             .child(row)
             .children(planned)
     }
 
     /// What it would do, and the button that has it done.
     fn plan(&self, plan: &Arc<Plan>, renewed: bool, palette: Palette, cx: &Context<Self>) -> Div {
-        let now = format::now();
-        let line = |said: String| div().typeset(Type::UI).child(SharedString::from(said));
-        let quiet = |said: String| sent::quiet(said, palette);
         let renewed = renewed.then(|| {
             said(
                 "AGENTS.md changed since you looked, so nothing was asked. This is what it would \
@@ -248,12 +302,53 @@ impl KeptPage {
                 palette.warn,
             )
         });
-        let compare = plan.last.as_ref().map(|last| {
-            let side = |id: &'static str, name: SharedString, compares: bool| {
-                let is_picked = plan.compares == compares;
+        let does = match &plan.whom {
+            Whom::One {
+                model, compares, ..
+            } => self.of_one(plan, model, *compares, palette, cx),
+            Whom::Several { .. } => self.of_several(plan, palette, cx),
+        };
+        let open = self.view.unsettled();
+        let id = plan.id.clone();
+        let yes = Button::new("kept-start")
+            .label(SharedString::from(words::yes(plan)))
+            .primary()
+            .xsmall()
+            .disabled(!open.is_empty())
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.intents.send(Intent::Agree(id.clone()));
+            }));
+        let not_yet = beside_words::not_yet(&open);
+        v_flex()
+            .gap(space::S3)
+            .p(space::S4)
+            .rounded(size::RADIUS)
+            .border_1()
+            .border_color(palette.line)
+            .children(renewed)
+            .child(does)
+            .child(h_flex().child(yes))
+            .children(not_yet.map(|said| sent::quiet(said, palette)))
+    }
+
+    /// What asking one model would do.
+    fn of_one(
+        &self,
+        plan: &Plan,
+        model: &Asks,
+        compares: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let now = format::now();
+        let line = |said: String| div().typeset(Type::UI).child(SharedString::from(said));
+        let quiet = |said: String| sent::quiet(said, palette);
+        let compare = model.last.as_ref().map(|last| {
+            let side = |id: &'static str, name: SharedString, sets: bool| {
+                let is_picked = compares == sets;
                 picked(Button::new(id).label(name).xsmall(), is_picked).on_click(cx.listener(
                     move |this, _, _, _| {
-                        this.choose(|choice| choice.compares = compares);
+                        this.choose(|choice| choice.compares = sets);
                     },
                 ))
             };
@@ -264,53 +359,56 @@ impl KeptPage {
                 .child(side("kept-compare", words::earlier(last, now).into(), true))
                 .child(side("kept-alone", "Nothing".into(), false))
         });
-        let id = plan.id.clone();
-        let yes = Button::new("kept-start")
-            .label(SharedString::from(words::yes(plan)))
-            .primary()
-            .xsmall()
-            .on_click(cx.listener(move |this, _, _, _| {
-                this.intents.send(Intent::Agree(id.clone()));
-            }));
         v_flex()
             .gap(space::S3)
-            .p(space::S4)
-            .rounded(size::RADIUS)
-            .border_1()
-            .border_color(palette.line)
-            .children(renewed)
-            .child(line(words::who(plan)))
-            .child(line(words::cost(plan, now)))
+            .child(line(words::who(model)))
+            .child(line(words::cost(model, now)))
             .children(words::left(plan).map(quiet))
             .child(quiet(words::tools(plan, chrome::home().as_deref())))
             .children(words::notes(plan).into_iter().map(quiet))
             .children(compare)
-            .child(h_flex().child(yes))
     }
 
-    /// The answers while they come in.
-    fn under_way(&self, plan: &Plan, stopping: bool, palette: Palette, cx: &Context<Self>) -> Div {
-        let (progress, warns) = words::progress(&self.view, plan, stopping);
-        let stop = Button::new("kept-stop")
+    /// The button that has it stopped.
+    fn stop(stopping: bool, cx: &Context<Self>) -> Button {
+        Button::new("kept-stop")
             .label("Stop")
             .accessibility_label("Stop asking the kept questions")
             .outline()
             .xsmall()
             .disabled(stopping)
-            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::Stop)));
+            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::Stop)))
+    }
+
+    /// The button that goes back to asking them.
+    fn again(cx: &Context<Self>) -> Button {
+        Button::new("kept-again")
+            .label("Ask them again")
+            .outline()
+            .xsmall()
+            .on_click(cx.listener(|this, _, _, _| {
+                this.intents.send(Intent::Back);
+                this.look_again();
+            }))
+    }
+
+    /// The answers of one model while they come in.
+    fn under_way(&self, plan: &Plan, stopping: bool, palette: Palette, cx: &Context<Self>) -> Div {
+        let (progress, warns) = words::progress(&self.view, plan, stopping);
         let rows = Rows {
             plan,
+            model: 0,
             asks: true,
             palette,
         };
-        let questions = self.view.questions.iter();
+        let questions = self.view.questions().iter();
         v_flex()
             .gap(space::S4)
             .child(
                 h_flex()
                     .gap(space::S4)
                     .child(headline(progress, warns, palette))
-                    .child(stop),
+                    .child(Self::stop(stopping, cx)),
             )
             .child(bar(self.view.answered(), plan.trials, palette))
             .child(sent::quiet(
@@ -320,13 +418,14 @@ impl KeptPage {
             .children(questions.map(|question| self.question(question, rows, cx)))
     }
 
-    /// What came of it, with what was wrong first.
+    /// What came of asking one model, with what was wrong first.
     fn over(&self, plan: &Plan, over: &Over, palette: Palette, cx: &Context<Self>) -> Div {
         let (said, warns) = words::headline(&self.view, plan, over);
         let sums = words::sums(&self.view, plan, over, format::now());
         let sums = sums.into_iter().map(|said| sent::quiet(said, palette));
         let rows = Rows {
             plan,
+            model: 0,
             asks: false,
             palette,
         };
@@ -337,7 +436,7 @@ impl KeptPage {
             ("NO ANSWER", Stands::Unasked),
         ];
         let groups = groups.into_iter().filter_map(|(name, stands)| {
-            let questions = self.view.questions.iter();
+            let questions = self.view.questions().iter();
             let mut questions = questions
                 .filter(|question| question.stands() == stands)
                 .peekable();
@@ -349,14 +448,6 @@ impl KeptPage {
                 palette,
             ))
         });
-        let again = Button::new("kept-again")
-            .label("Ask them again")
-            .outline()
-            .xsmall()
-            .on_click(cx.listener(|this, _, _, _| {
-                this.intents.send(Intent::Back);
-                this.look_again();
-            }));
         v_flex()
             .gap(space::S6)
             .child(
@@ -364,7 +455,7 @@ impl KeptPage {
                     .gap(space::S3)
                     .child(headline(said, warns, palette))
                     .children(sums)
-                    .child(h_flex().child(again)),
+                    .child(h_flex().child(Self::again(cx))),
             )
             .children(groups)
     }
@@ -373,10 +464,11 @@ impl KeptPage {
     fn question(&self, question: &Question, rows: Rows<'_>, cx: &Context<Self>) -> Div {
         let Rows {
             plan,
+            model,
             asks,
             palette,
         } = rows;
-        let unfolds = self.unfolds(question, asks);
+        let unfolds = self.unfolds(question, rows);
         let color = match question.stands() {
             Stands::Failed => palette.bad,
             Stands::Untold => palette.warn,
@@ -388,7 +480,7 @@ impl KeptPage {
             .find(|case| case.id == *question.case)
             .map_or_else(|| (words::named(&question.case), None), words::titled);
         let fold = (!question.trials.is_empty()).then(|| {
-            let case = Arc::clone(&question.case);
+            let place = (model, Arc::clone(&question.case));
             let (label, says) = if unfolds {
                 ("Hide", format!("Hide the answers to {name}"))
             } else {
@@ -400,7 +492,7 @@ impl KeptPage {
                 .ghost()
                 .xsmall()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.turn(&case);
+                    this.turn(&place);
                     cx.notify();
                 }))
         });
@@ -454,9 +546,14 @@ impl KeptPage {
         rows: Rows<'_>,
         cx: &Context<Self>,
     ) -> Div {
-        let Rows { asks, palette, .. } = rows;
+        let Rows {
+            model,
+            asks,
+            palette,
+            ..
+        } = rows;
         let number = trial.number;
-        let place = (Arc::clone(case), number);
+        let place = (model, Arc::clone(case), number);
         let is_open = self.open.as_ref() == Some(&place);
         let outcome = trial.result.as_deref().map(TrialResult::outcome);
         let color = match outcome {
@@ -607,9 +704,10 @@ fn was_sent(opened: &Opened, palette: Palette) -> Div {
 }
 
 impl Render for KeptPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
         let page = v_flex().gap(space::S6);
+        let has_columns = window.viewport_size().width >= size::COLUMNS_FROM;
         let place = |file: &DatasetFile| {
             div()
                 .typeset(Type::META)
@@ -623,12 +721,18 @@ impl Render for KeptPage {
             (Stage::Starting(plan), _) => page
                 .child(place(&plan.questions))
                 .child(sent::quiet("Starting.", palette)),
-            (Stage::Asking { plan, stopping }, _) => page
-                .child(place(&plan.questions))
-                .child(self.under_way(plan, *stopping, palette, cx)),
-            (Stage::Over { plan, over }, _) => page
-                .child(place(&plan.questions))
-                .child(self.over(plan, over, palette, cx)),
+            (Stage::Asking { plan, stopping }, _) => {
+                page.child(place(&plan.questions)).child(match plan.whom {
+                    Whom::One { .. } => self.under_way(plan, *stopping, palette, cx),
+                    Whom::Several { .. } => self.all_under_way(plan, *stopping, palette, cx),
+                })
+            }
+            (Stage::Over { plan, over }, _) => {
+                page.child(place(&plan.questions)).child(match plan.whom {
+                    Whom::One { .. } => self.over(plan, over, palette, cx),
+                    Whom::Several { .. } => self.all_over(plan, over, has_columns, palette, cx),
+                })
+            }
             (_, Found::There(file)) => page
                 .child(place(file))
                 .child(self.before(file, palette, cx)),

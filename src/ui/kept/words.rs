@@ -12,8 +12,9 @@ use acton_ai::types::TurnId;
 
 use crate::checks::draft::{self, Kind, Line};
 use crate::evals::came::{self, Paid, Question, Stands};
+use crate::evals::plan::{Asks, Plan, Whom};
 use crate::evals::shelf::Earlier;
-use crate::evals::state::{Ending, EvalsView, Found, Over, Plan, Stage};
+use crate::evals::state::{Ending, EvalsView, Found, Over, Stage};
 use crate::models::Place;
 use crate::trust::shown::one_line;
 use crate::ui::check::run_words::{LINE_MAX, begins, missed, money, sentence, times, whom};
@@ -35,12 +36,12 @@ pub const NONE: &str = "This project keeps no questions yet. Check an answer in 
      it there, or use /case in the acton-ai command. Its question can then be asked again here.";
 
 /// `4 questions`.
-fn questions(number: usize) -> String {
+pub(super) fn questions(number: usize) -> String {
     many(number, "question", "questions")
 }
 
 /// `12 answers`.
-fn answers(number: usize) -> String {
+pub(super) fn answers(number: usize) -> String {
     many(number, "answer", "answers")
 }
 
@@ -147,25 +148,25 @@ pub fn how_often(number: usize) -> String {
 }
 
 /// Whom it asks, and how many at once.
-pub fn who(plan: &Plan) -> String {
-    let model = plan.model.as_deref();
+pub fn who(asked: &Asks) -> String {
+    let model = asked.model.as_deref();
     let whom = whom(
         model.unwrap_or("a model your setup does not name"),
-        &plan.provider,
-        &plan.location,
+        &asked.provider,
+        &asked.location,
     );
-    let at_once = match plan.at_once.min(plan.trials) {
-        _ if plan.trials == 1 => String::new(),
+    let at_once = match asked.at_once.min(asked.trials) {
+        _ if asked.trials == 1 => String::new(),
         0 | 1 => ", one after the other".to_owned(),
         more => format!(", {more} at once"),
     };
-    format!("{} of {whom}{at_once}.", answers(plan.trials))
+    format!("{} of {whom}{at_once}.", answers(asked.trials))
 }
 
 /// What it costs, as far as anything says.
-pub fn cost(plan: &Plan, now: u64) -> String {
-    let here = Place::of(&plan.location).is_here();
-    if !plan.priced {
+pub fn cost(asked: &Asks, now: u64) -> String {
+    let here = Place::of(&asked.location).is_here();
+    if !asked.priced {
         return if here {
             "The model has no price in your setup. It answers on this machine.".to_owned()
         } else {
@@ -173,8 +174,8 @@ pub fn cost(plan: &Plan, now: u64) -> String {
         };
     }
     // Only what the same model cost says anything about it.
-    let last = plan.last.as_ref();
-    let last = last.filter(|last| last.model() == plan.model.as_deref());
+    let last = asked.last.as_ref();
+    let last = last.filter(|last| last.model() == asked.model.as_deref());
     last.and_then(|last| {
         let cost = dollars(came::paid(last.answers()))?;
         Some(format!(
@@ -192,13 +193,13 @@ pub fn cost(plan: &Plan, now: u64) -> String {
 
 /// `$0.0310`, or `at least $0.0310` where some of it is not known. `None`
 /// where nothing is.
-fn dollars(paid: Paid) -> Option<String> {
+pub(super) fn dollars(paid: Paid) -> Option<String> {
     let least = if paid.unknown > 0 { "at least " } else { "" };
     (paid.microusd > 0).then(|| format!("{least}{}", format::dollars(paid.microusd)))
 }
 
 /// When an earlier asking was.
-fn when(earlier: &Earlier, now: u64) -> String {
+pub(super) fn when(earlier: &Earlier, now: u64) -> String {
     match format::ago(&earlier.results.started_at, now) {
         unknown if unknown.is_empty() => "the last time".to_owned(),
         ago => ago,
@@ -213,7 +214,7 @@ pub fn left(plan: &Plan) -> Option<String> {
     ))
 }
 
-/// Where the tools work and what they may do there.
+/// Where the tools of one model work and what they may do there.
 pub fn tools(plan: &Plan, home: Option<&Path>) -> String {
     plan.works_in.as_ref().map_or_else(
         || "The model has no tools for this.".to_owned(),
@@ -227,8 +228,18 @@ pub fn tools(plan: &Plan, home: Option<&Path>) -> String {
     )
 }
 
-/// What else the person ought to know first.
+/// What else the person ought to know before one model is asked.
 pub fn notes(plan: &Plan) -> Vec<String> {
+    let notices = match &plan.whom {
+        Whom::One { notices, .. } => notices.as_slice(),
+        Whom::Several { .. } => &[],
+    };
+    let notices = notices.iter().filter_map(notice);
+    notices.chain(left_out(plan)).collect()
+}
+
+/// What is left out, whoever answers.
+pub(super) fn left_out(plan: &Plan) -> Vec<String> {
     let left_out = plan.leaves_out_instructions.then(|| {
         "An AGENTS.md is left out, because you have not said yes to it as it is now.".to_owned()
     });
@@ -236,11 +247,10 @@ pub fn notes(plan: &Plan) -> Vec<String> {
         "The results are not kept on this machine, so the next time has nothing to compare with."
             .to_owned()
     });
-    let notices = plan.notices.iter().filter_map(notice);
-    notices.chain(left_out).chain(not_kept).collect()
+    left_out.into_iter().chain(not_kept).collect()
 }
 
-fn notice(notice: &EvalNotice) -> Option<String> {
+pub(super) fn notice(notice: &EvalNotice) -> Option<String> {
     let names = |tools: &[String]| {
         let names: Vec<_> = tools.iter().map(|name| make_safe(name)).collect();
         names.join(", ")
@@ -274,13 +284,21 @@ pub fn earlier(earlier: &Earlier, now: u64) -> String {
 
 /// The button that has them asked. It says where that can cost money.
 pub fn yes(plan: &Plan) -> String {
+    let models = plan.models();
+    let here = |asked: &Asks| Place::of(&asked.location).is_here();
+    let money = money(
+        models.iter().any(|asked| asked.priced),
+        models.iter().all(here),
+    );
+    let whom = match plan.whom {
+        Whom::One { .. } => String::new(),
+        Whom::Several { .. } => format!("{} models ", models.len()),
+    };
     let which = match plan.questions.dataset.cases.len() {
         1 => "the question".to_owned(),
         more => format!("all {more} questions"),
     };
-    let here = Place::of(&plan.location).is_here();
-    let money = money(plan.priced, here);
-    format!("Yes, ask {which} {}{money}", times(plan.times))
+    format!("Yes, ask {whom}{which} {}{money}", times(plan.times))
 }
 
 /// That there is no plan, and why.
@@ -290,23 +308,28 @@ pub fn not_planned(why: &str) -> String {
 
 /// How far it is. The flag says that an answer was wrong.
 pub fn progress(view: &EvalsView, plan: &Plan, stopping: bool) -> (String, bool) {
-    let answers_in = together(&view.questions);
+    let answers_in = together(view.questions());
     let wrong = answers_in.judged - answers_in.right;
     let so_far = match wrong {
         0 => String::new(),
         wrong => format!(" {wrong} failed."),
     };
-    let stops = if stopping {
+    let said = format!("{}{so_far}{}", are_in(view, plan), stops(stopping));
+    (said, wrong > 0)
+}
+
+/// `5 of 15 answers are in.`
+pub(super) fn are_in(view: &EvalsView, plan: &Plan) -> String {
+    format!("{} of {} are in.", view.answered(), answers(plan.trials))
+}
+
+/// That the person had it stopped, while it still goes on.
+pub(super) const fn stops(stopping: bool) -> &'static str {
+    if stopping {
         " The rest are being stopped."
     } else {
         ""
-    };
-    let said = format!(
-        "{} of {} are in.{so_far}{stops}",
-        view.answered(),
-        answers(plan.trials)
-    );
-    (said, wrong > 0)
+    }
 }
 
 /// What the answers to all of these questions come to.
@@ -316,22 +339,12 @@ fn together(questions: &[Question]) -> Answers {
 
 /// What came of it. The flag says that something is not as it should be.
 pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
-    let ended = |by: &str| {
-        format!(
-            "{by} after {} of {}.",
-            view.answered(),
-            answers(plan.trials)
-        )
-    };
-    match &over.ending {
-        Ending::Stopped => return (ended("This was stopped"), false),
-        Ending::Capped(_) => return (ended("Your cap ended this"), true),
-        Ending::BrokeOff => return (ended("This broke off"), true),
-        Ending::Finished => {}
+    if let Some(early) = ended_early(view, plan, &over.ending) {
+        return early;
     }
-    let all = view.questions.len();
-    let failed = came::standing(&view.questions, Stands::Failed);
-    let untold = came::standing(&view.questions, Stands::Untold);
+    let all = view.questions().len();
+    let failed = came::standing(view.questions(), Stands::Failed);
+    let untold = came::standing(view.questions(), Stands::Untold);
     let not_judged = format!("{untold} could not be judged.");
     match (failed, untold) {
         (0, 0) if all == 1 => ("The question passed.".to_owned(), false),
@@ -346,17 +359,44 @@ pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
     }
 }
 
-/// What the answers come to together.
+/// How it ended before every answer was in, where it did. The flag says that
+/// something is not as it should be.
+pub(super) fn ended_early(
+    view: &EvalsView,
+    plan: &Plan,
+    ending: &Ending,
+) -> Option<(String, bool)> {
+    let (by, warns) = match ending {
+        Ending::Finished => return None,
+        Ending::Stopped => ("This was stopped", false),
+        Ending::Capped(_) => ("Your cap ended this", true),
+        Ending::BrokeOff => ("This broke off", true),
+    };
+    let said = format!(
+        "{by} after {} of {}.",
+        view.answered(),
+        answers(plan.trials)
+    );
+    Some((said, warns))
+}
+
+/// What the answers of one model come to together.
 pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String> {
+    let (model, compares) = match &plan.whom {
+        Whom::One {
+            model, compares, ..
+        } => (model, *compares),
+        Whom::Several { .. } => return Vec::new(),
+    };
     let Answers {
         right,
         judged,
         not_judged: untold,
         ..
-    } = together(&view.questions);
+    } = together(view.questions());
     let passed = match (judged, untold) {
         (0, _) => None,
-        (_, 0) => Some(match &over.results {
+        (_, 0) => Some(match over.of_one() {
             Some(results) if over.ending == Ending::Finished => format!(
                 "{right} of {} passed: {}.",
                 answers(judged),
@@ -373,12 +413,7 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
             answers(judged)
         )),
     };
-    let paid = came::paid(view.questions.iter().flat_map(Question::results));
-    let cost = match dollars(paid) {
-        Some(cost) => Some(format!("That cost {cost}.")),
-        None if plan.priced && paid.unknown > 0 => Some("What that cost is not known.".to_owned()),
-        None => None,
-    };
+    let last = model.last.as_deref().filter(|_| compares);
     let kept = over
         .not_written
         .as_ref()
@@ -386,8 +421,8 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     [
         passed,
         rest(view, plan, over),
-        compared(plan, over, untold, now),
-        cost,
+        last.and_then(|last| compared(model, last, over, untold, now)),
+        spent(view, plan),
         kept,
     ]
     .into_iter()
@@ -395,15 +430,27 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     .collect()
 }
 
+/// What all of the answers cost, as far as that is known.
+pub(super) fn spent(view: &EvalsView, plan: &Plan) -> Option<String> {
+    let questions = view.asked.iter().flat_map(|asked| &asked.questions);
+    let paid = came::paid(questions.flat_map(Question::results));
+    match dollars(paid) {
+        Some(cost) => Some(format!("That cost {cost}.")),
+        None if plan.models().iter().any(|asked| asked.priced) && paid.unknown > 0 => {
+            Some("What that cost is not known.".to_owned())
+        }
+        None => None,
+    }
+}
+
 /// That the results are not where they should be. `kept` says that they are
 /// in another place, beside those of an earlier time.
-fn not_written(why: &str, kept: bool) -> String {
-    let what = if kept {
-        "The results could not take the place of the earlier ones. Both are kept"
-    } else {
-        "The results were not kept"
-    };
-    sentence(&format!("{what}: {why}"))
+pub(super) fn not_written(why: &str, kept: bool) -> String {
+    if kept {
+        // The engine's own words say what did not take whose place.
+        return format!("{} Both are kept.", sentence(why));
+    }
+    sentence(&format!("The results were not kept: {why}"))
 }
 
 /// What became of the answers that never came, where it ended early.
@@ -436,12 +483,11 @@ fn rest(view: &EvalsView, plan: &Plan, over: &Over) -> Option<String> {
 }
 
 /// How it stands to the time before.
-fn compared(plan: &Plan, over: &Over, untold: usize, now: u64) -> Option<String> {
-    let last = plan.last.as_ref().filter(|_| plan.compares)?;
+fn compared(model: &Asks, last: &Earlier, over: &Over, untold: usize, now: u64) -> Option<String> {
     if over.ending != Ending::Finished {
         return None;
     }
-    let results = over.results.as_ref()?;
+    let results = over.of_one()?;
     let comparison = results.comparison.as_ref()?;
     let untold_then = last.results.answers().not_judged > 0;
     let when = when(last, now);
@@ -454,7 +500,7 @@ fn compared(plan: &Plan, over: &Over, untold: usize, now: u64) -> Option<String>
     };
     let model = last
         .model()
-        .filter(|then| Some(*then) != plan.model.as_deref())
+        .filter(|then| Some(*then) != model.model.as_deref())
         .map(|then| format!("{} answered then.", one_line(then, CHECK_MAX)));
     let changed = comparison
         .dataset_changed
@@ -525,10 +571,18 @@ pub fn stands(question: &Question, times: usize, asks: bool) -> String {
     said.join(" · ")
 }
 
-/// How the question stood the time before.
+/// How the question stood the time before, where one model's answers are
+/// compared with those.
 pub fn stood(plan: &Plan, case: &str) -> Option<String> {
-    let last = plan.last.as_ref().filter(|_| plan.compares)?;
-    let then = last.of_case(case)?;
+    let Whom::One {
+        model,
+        compares: true,
+        ..
+    } = &plan.whom
+    else {
+        return None;
+    };
+    let then = model.last.as_ref()?.of_case(case)?;
     Some(format!("was {} of {}", then.right, then.judged))
 }
 
@@ -593,13 +647,14 @@ mod tests {
     use std::sync::Arc;
 
     use acton_ai::eval::EvalResults;
+    use acton_ai::types::EvalId;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::evals::came::Trial;
     use crate::evals::came::tests::result;
     use crate::evals::shelf::tests::results;
-    use crate::evals::state;
+    use crate::evals::state::{self, Asked, Results, Turn};
 
     const NOW: u64 = 1_798_466_400;
 
@@ -613,6 +668,19 @@ mod tests {
         plan
     }
 
+    /// The same with something else about the model that answers.
+    fn plan_of(cases: &[&str], change: impl FnOnce(&mut Asks)) -> Plan {
+        plan(cases, |plan| {
+            if let Whom::One { model, .. } = &mut plan.whom {
+                change(model);
+            }
+        })
+    }
+
+    fn of_one(results: Value) -> Option<Results> {
+        Some(Results::One(Box::new(read(results))))
+    }
+
     /// The last time the questions `a` and `b` were asked, once each.
     fn last() -> Arc<Earlier> {
         Arc::new(Earlier {
@@ -624,7 +692,7 @@ mod tests {
     fn over(ending: Ending) -> Over {
         Over {
             ending,
-            results: Some(read(results("chat", &["a", "b"]))),
+            results: of_one(results("chat", &["a", "b"])),
             file: None,
             not_written: None,
         }
@@ -643,8 +711,15 @@ mod tests {
                 })
                 .collect(),
         });
-        EvalsView {
+        let asked = Asked {
+            id: EvalId::new(),
+            turn: Turn::Answers,
             questions: questions.collect(),
+            file: None,
+            not_written: None,
+        };
+        EvalsView {
+            asked: Arc::from([asked]),
             ..EvalsView::default()
         }
     }
@@ -714,12 +789,12 @@ mod tests {
         let plan = plan(&["a", "b"], |_| {});
 
         assert_eq!(
-            who(&plan),
+            who(&plan.models()[0]),
             "6 answers of model-a through local, on this machine, one after the other."
         );
         assert_eq!(yes(&plan), "Yes, ask all 2 questions 3 times");
         assert_eq!(
-            cost(&plan, NOW),
+            cost(&plan.models()[0], NOW),
             "The model has no price in your setup. It answers on this machine."
         );
         assert_eq!(left(&plan), None);
@@ -727,26 +802,27 @@ mod tests {
 
     #[test]
     fn a_priced_model_says_what_the_last_time_cost_and_what_is_left() {
-        let priced = plan(&["a", "b"], |plan| {
-            plan.priced = true;
-            plan.left = Some(4_120_000);
-            plan.last = Some(last());
+        let mut priced = plan_of(&["a", "b"], |model| {
+            model.priced = true;
+            model.last = Some(last());
         });
+        priced.left = Some(4_120_000);
+        let said = cost(&priced.models()[0], NOW);
 
         assert!(yes(&priced).ends_with("(this spends money)"));
-        assert!(cost(&priced, NOW).starts_with("The last 2 answers, "));
-        assert!(cost(&priced, NOW).ends_with(&format!("cost {}.", format::dollars(2_000))));
+        assert!(said.starts_with("The last 2 answers, "));
+        assert!(said.ends_with(&format!("cost {}.", format::dollars(2_000))));
         assert_eq!(
             left(&priced).as_deref(),
             Some("$4.12 is left of your spend cap, and the answers count toward it.")
         );
 
-        let another = plan(&["a", "b"], |plan| {
-            plan.priced = true;
-            plan.model = Some(Arc::from("model-b"));
-            plan.last = Some(last());
+        let another = plan_of(&["a", "b"], |model| {
+            model.priced = true;
+            model.model = Some(Arc::from("model-b"));
+            model.last = Some(last());
         });
-        assert!(cost(&another, NOW).starts_with("What they cost can't be said yet"));
+        assert!(cost(&another.models()[0], NOW).starts_with("What they cost can't be said yet"));
     }
 
     #[test]
@@ -855,15 +931,18 @@ mod tests {
             "The results were not kept: the disk is full."
         );
         assert_eq!(
-            not_written("access was denied", true),
-            "The results could not take the place of the earlier ones. Both are kept: access was \
-             denied."
+            not_written(
+                "the results did not take the place of the earlier ones: access was denied",
+                true
+            ),
+            "The results did not take the place of the earlier ones: access was denied. Both are \
+             kept."
         );
     }
 
     /// What is said of a comparison with this in it.
     fn against(change: impl FnOnce(&mut Value), judged: bool) -> String {
-        let plan = plan(&["a", "b"], |plan| plan.last = Some(last()));
+        let plan = plan(&["a", "b"], |_| {});
         let mut now = results("chat", &["a", "b"]);
         now["comparison"] = json!({
             "baseline": "results.json", "shared_cases": 2, "baseline_pass_rate": 1.0,
@@ -873,10 +952,11 @@ mod tests {
         });
         change(&mut now["comparison"]);
         let over = Over {
-            results: Some(read(now)),
+            results: of_one(now),
             ..over(Ending::Finished)
         };
-        compared(&plan, &over, usize::from(!judged), NOW).expect("a comparison")
+        let untold = usize::from(!judged);
+        compared(&plan.models()[0], &last(), &over, untold, NOW).expect("a comparison")
     }
 
     #[test]
@@ -910,7 +990,7 @@ mod tests {
     fn a_question_says_how_its_answers_stand() {
         let of = |results: &[TrialResult]| {
             let view = view(&[("a", results)]);
-            view.questions[0].clone()
+            view.questions()[0].clone()
         };
         let mixed = of(&[result(1, true, None), result(2, false, Some("provider"))]);
 
