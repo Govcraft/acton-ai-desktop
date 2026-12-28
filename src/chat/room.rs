@@ -120,6 +120,7 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             effort: None,
+            temperature: None,
         }
     }
 

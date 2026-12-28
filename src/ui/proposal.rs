@@ -18,7 +18,6 @@ use gpui_kit::{Div, SharedString, div};
 use super::calls::{CallKey, Tooling, block, extent_note, label};
 use super::came::Seen;
 use super::reason::{self, About as NoTo, Asked};
-use super::settings::FOR_NOW;
 use crate::chat::{About, Proposal, Verdict};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -78,24 +77,25 @@ pub fn question(proposal: &Proposal) -> String {
     format!("Let the model change its {}?", setting(proposal.about))
 }
 
+/// The button for a yes that is kept with the chat.
+const IN_THIS_CHAT: &str = "Use in this chat";
+
 /// What a yes does, and what a no does.
 #[must_use]
 pub const fn consequence(proposal: &Proposal) -> &'static str {
     match (proposal.about, proposal.can_save) {
         (About::Effort(_), _) => {
-            "A yes counts from your next message, for as long as this chat is open. New chats, \
-             and this one when you open it again, have the effort you picked. Nothing changes \
-             until you answer."
+            "A yes counts from your next message, and this chat keeps it. New chats start with \
+             the effort you picked last. Nothing changes until you answer."
         }
         (About::Temperature, true) => {
-            "A yes counts from your next message. For now, it lasts until you open another chat \
-             or close the app, and a change of model can end it sooner. Saved, it is written to \
-             the app's own file as well. Nothing changes until you answer."
+            "A yes counts from your next message. In this chat, it is kept with the chat and \
+             with no other. Saved, it is written to the app's own file and counts in every chat \
+             that has no temperature of its own. Nothing changes until you answer."
         }
         (About::Temperature, false) => {
-            "A yes counts from your next message and is not saved. It lasts until you open \
-             another chat or close the app, and a change of model can end it sooner. Nothing \
-             changes until you answer."
+            "A yes counts from your next message, and this chat keeps it. Other chats and the \
+             setup file stay as they are. Nothing changes until you answer."
         }
     }
 }
@@ -106,7 +106,7 @@ pub fn choices(proposal: &Proposal) -> Vec<(Verdict, &'static str)> {
     let save = proposal
         .can_save
         .then_some((Verdict::Save, "Save to the app's file"));
-    [(Verdict::ForNow, FOR_NOW)]
+    [(Verdict::ForNow, IN_THIS_CHAT)]
         .into_iter()
         .chain(save)
         .chain([(Verdict::No, "Leave it as it is")])
@@ -316,27 +316,22 @@ mod tests {
             verdicts(&proposal(About::Temperature, false)),
             [Verdict::ForNow, Verdict::No]
         );
-        assert!(consequence(&proposal(About::Temperature, false)).contains("not saved"));
+        assert!(!consequence(&proposal(About::Temperature, false)).contains("Saved"));
     }
 
     #[test]
-    fn a_yes_to_an_effort_is_promised_only_while_the_chat_is_open() {
+    fn a_yes_to_an_effort_is_for_this_chat_and_not_for_new_ones() {
         let said = consequence(&proposal(About::Effort(ReasoningEffort::High), false));
-        assert!(said.contains("for as long as this chat is open"));
-        assert!(said.contains("this one when you open it again"));
+        assert!(said.contains("this chat keeps it"));
+        assert!(said.contains("New chats start with the effort you picked last"));
     }
 
     #[test]
-    fn a_yes_to_a_temperature_is_never_promised_to_the_chat() {
-        for can_save in [true, false] {
+    fn a_yes_to_a_temperature_stays_with_the_chat() {
+        for (can_save, said) in [(true, "kept with the chat"), (false, "this chat keeps it")] {
             let asked = proposal(About::Temperature, can_save);
-            assert!(consequence(&asked).contains("until you open another chat or close the app"));
-            assert!(consequence(&asked).contains("change of model can end it sooner"));
-            assert!(
-                choices(&asked)
-                    .iter()
-                    .all(|(_, text)| !text.contains("chat"))
-            );
+            assert!(consequence(&asked).contains(said));
+            assert_eq!(choices(&asked)[0], (Verdict::ForNow, "Use in this chat"));
         }
     }
 }

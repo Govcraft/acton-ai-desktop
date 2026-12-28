@@ -53,6 +53,7 @@ pub mod number;
 pub mod opening;
 pub mod options;
 pub mod own_command;
+pub mod own_model;
 pub mod pictures;
 pub mod plain_math;
 pub mod plan_first;

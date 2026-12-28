@@ -21,7 +21,7 @@ use acton_ai::launch::LaunchEvent;
 use acton_ai::memory::FactStoreConfig;
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::messages::Message;
-use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig, SamplingParams};
+use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
@@ -51,7 +51,9 @@ use crate::memory::{self, ForChat, MemoryView, Remembering};
 use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
+use crate::number::Finite;
 use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
+use crate::own_model::{self, Comes, Starts};
 use crate::pictures;
 use crate::plan_first::Guard;
 use crate::records;
@@ -485,9 +487,19 @@ pub struct Carried {
     /// It has another one after somebody went back in the chat. `None`
     /// where no engine could take it yet.
     pub conversation: Option<ConversationId>,
+    /// The model, the effort and the temperature it keeps for itself.
+    pub own: ConversationSettings,
 }
 
 impl Carried {
+    /// The same chat for a model the person just picked, in place of the
+    /// one it was on.
+    #[must_use]
+    pub fn for_another_model(mut self) -> Self {
+        self.own = own_model::without_a_model(&self.own);
+        self
+    }
+
     /// Whether there is anything to carry.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -502,6 +514,7 @@ impl From<Reopened> for Carried {
         let Reopened { chat, taken, rows } = reopened;
         Self {
             conversation: Some(taken.opened.session.conversation_id),
+            own: taken.opened.settings,
             messages: taken.opened.history,
             added: taken.opened.added,
             said: rows,
@@ -569,27 +582,6 @@ async fn claimed(chat: &OpenChat) -> Option<Taken> {
     }
 }
 
-/// What the person asked for in the window, over what the chat was saved
-/// with: `provider` answers, and with `effort` where they picked one.
-fn asked_for(taken: Option<&Taken>, provider: &str, effort: Effort) -> ConversationSettings {
-    let kept = taken.map(|taken| taken.opened.settings.clone());
-    kept.unwrap_or_default()
-        .asked_for(Some(provider.to_owned()), sampling(effort))
-}
-
-/// The sampling settings a chat is opened with: the effort the person
-/// picked, if they picked one.
-///
-/// Whatever is left unset is the provider's own, which is where a setup
-/// file's settings for it are and where the engine makes a change to them.
-/// What is set here wins over the provider's own and would hide a later
-/// change, so a temperature is never set.
-fn sampling(effort: Effort) -> SamplingParams {
-    effort.map_or_else(SamplingParams::default, |effort| {
-        SamplingParams::default().with_reasoning_effort(effort)
-    })
-}
-
 /// What to start the engine with.
 #[derive(Clone, Debug)]
 pub struct Launch {
@@ -602,6 +594,9 @@ pub struct Launch {
     pub answer_with: Option<String>,
     /// How much the model is asked to reason.
     pub effort: Effort,
+    /// Whether what answers only stands in for the model the chat is to
+    /// have, which joins again or is gone. The chat does not keep it then.
+    pub for_now: bool,
     /// The chat to go on with, if this engine takes one over.
     pub carried: Option<Carried>,
     /// Folders the tools are kept from, besides the ones every run of the
@@ -638,6 +633,7 @@ impl Launch {
             tools,
             answer_with: None,
             effort: None,
+            for_now: false,
             carried: None,
             closed: Closed {
                 sign_ins: Vec::new(),
@@ -930,6 +926,7 @@ impl Engine {
             tools,
             answer_with,
             effort,
+            for_now,
             carried,
             closed,
             source,
@@ -939,6 +936,7 @@ impl Engine {
             skills: places,
             own_instructions,
         } = launch;
+        let scripted = matches!(model, Model::Scripted(_));
         // Whether the setup lists the tools that may run.
         let lists_tools = match &model {
             Model::Scripted(_) => false,
@@ -1080,6 +1078,7 @@ impl Engine {
             guard,
             saved,
             conversation: kept_before,
+            own,
         } = carried.unwrap_or_default();
         let rows = if rows.is_empty() {
             finished(&said)
@@ -1167,11 +1166,25 @@ impl Engine {
         if let (Some(desk), Some(memory)) = (&approvals, remembering) {
             desk.show_facts_of(memory.handle());
         }
-        let settings = asked_for(taken.as_ref(), answering, effort);
+        let provider = ai.provider_info(answering);
+        let hosted_at = provider
+            .as_ref()
+            .and_then(|provider| provider.location.hosted_host());
+        let settings = own_model::opened_with(
+            &own,
+            &own_model::Answering {
+                name: answering,
+                hosted_at,
+            },
+            effort,
+            // The model built into the app is for one run.
+            for_now || scripted,
+        );
         let answers = Answers {
             provider: Arc::from(answering),
             model: Arc::from(known.models.get(answering).map_or("", String::as_str)),
             effort: settings.sampling().reasoning_effort,
+            temperature: settings.sampling().temperature.and_then(Finite::new),
         };
         let goes_back = copies.is_some();
         let opener = Opener {
@@ -1604,6 +1617,7 @@ impl Engine {
             guard: view.guard,
             saved: self.saved.clone(),
             conversation: open.saved_as,
+            own: own_model::kept(&view.settings.own),
         }
     }
 
@@ -1758,6 +1772,10 @@ pub struct Opened {
     /// because the setup does not name it and is not the app's to write.
     /// It is there once it is asked for again.
     pub joins_again: Option<catalog::Wanted>,
+    /// The chat's own model, by the engine's name for it, when the setup
+    /// does not have it any more. Nothing of the chat may be sent before the
+    /// person says what answers in its place.
+    pub gone: Option<String>,
 }
 
 /// Starts the engine on the scripted model.
@@ -1801,6 +1819,7 @@ pub async fn open_scripted(
         tools,
         running,
         joins_again: None,
+        gone: None,
     })
 }
 
@@ -1821,6 +1840,9 @@ pub async fn open(setup: Setup, folder: Folder) -> Result<Opened, Problem> {
 /// its sandbox and what it says about tools. With no setup at all the plan
 /// answers under the app's own defaults. Every provider that uses the
 /// sign-in gets its client from `account`.
+///
+/// A chat in `carried` that keeps a model of its own is answered by that one
+/// and not by the one that was picked last ([`own_model::starts`]).
 ///
 /// The models of the plan are ready in the engine when somebody is signed
 /// in with a plan and they were listed by the time it starts. One that was
@@ -1864,6 +1886,14 @@ pub async fn open_counting(
         memory,
         skills: places,
     } = background;
+    // The chat's own model comes before the last pick.
+    let Starts { with: picked, gone } = own_model::starts(
+        &carried
+            .as_ref()
+            .map_or_else(ConversationSettings::default, |chat| chat.own.clone()),
+        picked,
+        setup.as_ref(),
+    );
     // Closed to the file tools also where the setup wants no such files.
     let answers = instructions.kept_in().map(Path::to_path_buf);
     let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
@@ -1974,6 +2004,7 @@ pub async fn open_counting(
         tools,
         answer_with: answering,
         effort: picked.effort,
+        for_now: joins_again.is_some() || gone.is_some(),
         carried,
         closed,
         source,
@@ -2026,6 +2057,7 @@ pub async fn open_counting(
         tools,
         running,
         joins_again,
+        gone,
     })
 }
 
@@ -2139,12 +2171,75 @@ impl Source {
         }
     }
 
+    /// What an engine started from this would answer a saved chat with that
+    /// keeps `own`. It reads the setup, as the start of the engine does.
+    #[must_use]
+    pub fn comes(&self, own: &ConversationSettings) -> Comes {
+        let (files, last) = match self {
+            Self::Script(_) => {
+                return Comes {
+                    offer: Some(models::scripted()),
+                    gone: None,
+                };
+            }
+            Self::Files(files) => (files, Remembered::default()),
+            Self::Picked {
+                files,
+                answer_with,
+                effort,
+                ..
+            } => {
+                let choice = answer_with.clone();
+                let effort = *effort;
+                (files, Remembered { choice, effort })
+            }
+        };
+        let setup = setup::read(files).ok();
+        let Starts { with, gone } = own_model::starts(own, &last, setup.as_ref());
+        Comes {
+            offer: own_model::offer(&with.choice, setup.as_ref()),
+            gone,
+        }
+    }
+
     /// What the person picked to answer with, where there is a choice.
     #[must_use]
     pub const fn answer_with(&self) -> Option<&Choice> {
         match self {
             Self::Picked { answer_with, .. } => Some(answer_with),
             Self::Script(_) | Self::Files(_) => None,
+        }
+    }
+}
+
+/// What answers a saved chat once an engine has it, read from the setup
+/// before that engine is started.
+#[derive(Clone, Debug)]
+pub struct Next {
+    source: Source,
+    own: ConversationSettings,
+    /// What answers.
+    pub comes: Comes,
+}
+
+impl Next {
+    /// For a chat that keeps `own`, with an engine started from `source`.
+    /// The disk may be a slow one, so it is read beside the caller's work.
+    pub async fn of(source: Source, own: ConversationSettings) -> Self {
+        let looking = tokio::task::spawn_blocking({
+            let (source, own) = (source.clone(), own.clone());
+            move || source.comes(&own)
+        });
+        let comes = looking.await.unwrap_or_default();
+        Self { source, own, comes }
+    }
+
+    /// The same as the setup says it now. It reads the disk.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self {
+            comes: self.source.comes(&self.own),
+            ..self.clone()
         }
     }
 }
@@ -2241,8 +2336,10 @@ pub fn begin_carrying(
     spent: Option<&Keeper>,
 ) -> Opening {
     let kept_with = chat_folder(&folder);
+    let own = carried.as_ref().map(|chat| chat.own.clone());
     let first = on_shelf(std::future::ready(carried), shelf.cloned(), kept_with);
-    start(source, folder, workers, first, spent.cloned())
+    let own = own.unwrap_or_default();
+    start(source, folder, workers, &own, first, spent.cloned())
 }
 
 /// The folder that is kept with a chat started now: the one its tools
@@ -2298,7 +2395,8 @@ pub fn reopen(
         None
     };
     let first = on_shelf(first, shelf.cloned(), chat_folder(&folder));
-    start(source, folder, &workers, first, spent)
+    let own = ConversationSettings::default();
+    start(source, folder, &workers, &own, first, spent)
 }
 
 /// Stops an engine and starts another in its place that goes on with the
@@ -2316,12 +2414,13 @@ pub fn reopen_carrying(
 ) -> Opening {
     let workers = previous.workers.clone();
     let spent = previous.engine.spent.clone();
+    let own = carried.own.clone();
     let stopped = previous.begin();
     let first = async move {
         stopped.await;
         Some(carried)
     };
-    start(source, folder, &workers, first, spent)
+    start(source, folder, &workers, &own, first, spent)
 }
 
 /// Starts the engine on the workers once `first` has ended, with the chat
@@ -2331,10 +2430,14 @@ pub fn reopen_carrying(
 /// after it has told `spent` what it used. So the new engine asks `spent`
 /// only then, and its caps start from a count that has the old engine's
 /// last turn in it, once.
+///
+/// `own` is what that chat keeps for itself, which is known before the old
+/// engine has stopped and says what this one starts from.
 fn start(
     source: Source,
     folder: Folder,
     workers: &tokio::runtime::Handle,
+    own: &ConversationSettings,
     first: impl Future<Output = Option<Carried>> + Send + 'static,
     spent: Option<Keeper>,
 ) -> Opening {
@@ -2365,7 +2468,9 @@ fn start(
             background,
         ),
     };
-    let (setup, source) = match (setup::read(&files), picked.choice.plan()) {
+    let setup = setup::read(&files);
+    let starts = own_model::starts(own, &picked, setup.as_ref().ok());
+    let (setup, source) = match (setup, starts.with.choice.plan()) {
         (Ok(setup), Some(model)) => (Some(setup), StartsFrom::Plan(model.to_owned())),
         (Ok(setup), None) => {
             let from = StartsFrom::File(setup.source.file.clone());

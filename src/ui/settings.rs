@@ -537,6 +537,7 @@ pub const fn pick_label(picked: Picked) -> &'static str {
     match picked {
         Picked::Model => "Pick the model under the message box",
         Picked::Effort => "Pick the effort under the message box",
+        Picked::Temperature => "See this chat's own under the message box",
     }
 }
 

@@ -69,7 +69,8 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. That covers temperature, price, window, summaries, tool rounds, the caps and approval, for now or saved, and the answer limit, today's date, turn records, file copies, notifications and latest releases, which are saved and count in the next chat you open. The sandbox, unpriced providers and what the app reads by itself are changed in the file |
 | Take a changed setting back | `/settings temperature default` | **Settings**, **Back to what it was** for a change used for now, or **Back to the default** for one in the app's own file |
-| Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use for now**, **Save to the app's file** or **Leave it as it is** |
+| Answer a model that proposes a setting | Ask "Propose a lower temperature for yourself", then answer the question | The same request, then **Use in this chat**, **Save to the app's file** or **Leave it as it is** |
+| Come back to a chat with the model, the effort and the temperature it had | Pick them with `/model` and `/settings effort high --session`, start another chat with `/new`, then `/sessions NAME` | Pick them in the list under the message box, then **New chat**, then **Open** on the first one. A new chat starts with the model and the effort picked last, where the command's starts with those of the setup file. A temperature of its own comes from a proposal, and **Go by the settings again** in the list takes it away |
 | Say why with a no to a setting | The same request, press Tab on the question, type `make your answers shorter instead` and press Enter | The same request, then **Leave it and say why**, type the same and press Enter |
 | See what an answer took | `/receipt` | The line under each answer. Where another provider took over (`failover`), both price each request at the rates of the one that took it, from the turn's record. Both count what agents used for the turn, and the app's line names their part of it |
 | See that the setup changed since the last turn | A line under the answer, with the parts that changed and the short codes of both setups | The same line, with the old and the new model, provider or version where that is what changed. Both need the chat's records. The line is not saved with the chat |
@@ -105,7 +106,6 @@ The app follows edits to the setup file it was started from while it runs, its o
 ## Not in the app yet
 
 - **A word before a move to a model with a smaller context** than the one that answers now. The command says that a longer chat will be summarized or cut to fit, and waits for a word. In the app the list of models says how much each reads at once, and nothing is asked.
-- **A model, an effort and a temperature that stay with each chat.** The app has one pick for all chats.
 - **Taking away a cap or a price that the setup file has.** Do that in the file. The app shows the change.
 - **Colours in the code of an answer.**
 - **Tags on what is remembered about a project.** The app shows them, and only the command sets them. `acton-ai memory log`, `export` and `list --all` are only in the command too.

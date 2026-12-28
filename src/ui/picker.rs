@@ -20,6 +20,7 @@ use super::more::More;
 use super::window::ChatWindow;
 use crate::account::Effort;
 use crate::models::{Blocked, Line, Menu, Offer, Origin, PlanNote, Standing, levels};
+use crate::number::Finite;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// How tall the list gets before it scrolls.
@@ -31,6 +32,8 @@ pub(super) struct Shown<'a> {
     pub(super) menu: &'a Menu,
     /// The effort asked for from the next message on.
     pub(super) effort: Effort,
+    /// The temperature the chat has for itself.
+    pub(super) temperature: Option<Finite>,
     /// The model that takes over when the answer that is arriving has
     /// finished, by its provider, if the person picked one meanwhile.
     pub(super) queued: Option<&'a str>,
@@ -244,6 +247,37 @@ fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div
         }))
 }
 
+/// The temperature the chat has for itself, with the way to leave it to the
+/// setup again. A chat that has none shows nothing here.
+fn own_temperature(
+    temperature: Finite,
+    answering: Option<&Offer>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> impl IntoElement + use<> {
+    let refused = answering.is_some_and(|offer| offer.refuses(temperature));
+    let said = note(format::own_temperature(temperature, answering), palette);
+    v_flex()
+        .gap(space::S3)
+        .child(label("TEMPERATURE", palette))
+        .child(if refused {
+            said.text_color(palette.warn)
+        } else {
+            said
+        })
+        .child(
+            h_flex().child(
+                Button::new("temperature-of-the-setup")
+                    .label("Go by the settings again")
+                    .accessibility_label("Take this chat's own temperature away")
+                    .tooltip("Counts from your next message.")
+                    .outline()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, _, _| this.leave_temperature())),
+            ),
+        )
+}
+
 /// The list, as it stands above the message box while it is open.
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
     let own = shown
@@ -297,6 +331,12 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                         .map(|spend| note(format::spend_line(spend), palette)),
                 ),
         )
+        // Rare, and the settings page leads here for it: above the lists that
+        // can be long, so that it is in view when the list opens.
+        .children(shown.temperature.map(|temperature| {
+            let answering = shown.menu.answering().map(|line| &line.offer);
+            own_temperature(temperature, answering, palette, cx)
+        }))
         .children(shown.more.section(shown.answers, palette, cx))
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx))

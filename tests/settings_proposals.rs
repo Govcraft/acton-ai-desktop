@@ -14,6 +14,7 @@ use acton_ai_desktop::account::{Choice, Remembered};
 use acton_ai_desktop::bridge::{Feed, Intents};
 use acton_ai_desktop::chat::{About, ChatView, Intent, Progress, Proposal, Step, Verdict};
 use acton_ai_desktop::engine::{self, Engine, Opened};
+use acton_ai_desktop::number::Finite;
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_testkit::{MockServer, Round, tool_named, tool_results};
 use acton_reactive::prelude::*;
@@ -295,6 +296,32 @@ async fn a_temperature_is_for_now_or_saved_as_the_person_says() -> Outcome {
         assert_eq!(rig.last_request()?["temperature"], 0.25, "{verdict:?}");
         page.engine.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temperature_the_chat_has_already_is_changed_in_the_chat_only() -> Outcome {
+    let rig = Rig::start(proposes("temperature", "0.25")).await?;
+    let mut page = rig.open(Origin::Own, "").await?;
+    let before = rig.written()?;
+
+    page.chat.send(Intent::Vary {
+        temperature: Finite::new(0.75),
+    });
+    page.submit("be steady");
+    let asked = page.proposal().await?;
+    assert_eq!(rig.last_request()?["temperature"], 0.75);
+    assert_eq!(&*asked.now, "0.75");
+    assert!(!asked.can_save, "the chat's own would hide a saved one");
+    page.judge(&asked, Verdict::ForNow);
+    let view = page.settled().await?;
+    assert_eq!(view.answers.temperature, Finite::new(0.25));
+    assert_eq!(rig.last_result()?["changed"], true);
+
+    page.ask_unasked("another").await?;
+    assert_eq!(rig.last_request()?["temperature"], 0.25);
+    assert_eq!(rig.written()?, before);
+    page.engine.shutdown().await?;
     Ok(())
 }
 

@@ -145,16 +145,20 @@ output_per_mtok = 15.0
 - Where the file names other providers to try when the first cannot answer (`failover`), a receipt counts each request at the prices of the provider that took it. That comes from the record of the turn, so a chat without records shows no dollars there. When one of them has no price, or did not say what it used, the receipt names no figure, because the rest would be less than the answer cost. What agents used for the turn is in the tokens and the cost of its receipt, which names their part: "of that, agents 9,000 in, 400 out". Without a record, or when an agent was cut short, nobody can add it up, and the receipt says that it is without what its agents used.
 - A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
 
-The app remembers the model and the effort for its next start.
+The model and the effort you pick belong to the chat that is open, and are saved with it. When you open the chat again, it has its own again, whatever you picked in other chats meanwhile. A new chat starts with the model and the effort you picked last, also after a restart of the app, and keeps them from then on. A chat that was saved before the app did this has the last pick once more, and keeps that.
+
+If your setup file does not have a chat's model any more, the app does not choose another one for it. The chat opens, and the window says which model is missing and which one you picked last stands in for it. If that one runs on this machine, it answers what you send. If it runs anywhere else, what you send waits until you say whether the chat may go there. With **Stay with** that model, or a pick of another one, the chat has that model from then on. Until then it keeps the one it had, and has it again if your setup file gets it back.
 
 ### When the model proposes a setting
 
 A model that has tools can look up its settings, which changes nothing and asks nothing. It can also propose another **effort** or another **temperature** for itself. The proposal is a box in the answer that shows the value now, the value proposed and, apart from the app's own words, the reason the model gave. A long reason shows its start and its end, and **Show all** has the rest. The model's turn waits until you answer:
 
-- **Use for now** makes the change from your next message on. An effort holds for as long as this chat is open. New chats, and this one when you open it again, have the effort you picked under the message box. A temperature lasts until you open another chat or close the app. A model the engine was not started with needs another start of the engine, which ends it too.
-- **Save to the app's file** is there for a temperature, when the engine was started from the app's own file. An effort is never saved from here.
+- **Use in this chat** makes the change from your next message on. The chat keeps it, also when you open it again, and no other chat has it. New chats start with the effort you picked last under the message box, and with the temperature of your settings.
+- **Save to the app's file** is there for a temperature, when the engine was started from the app's own file. It then counts in every chat that has no temperature of its own. An effort is never saved from here.
 - **Leave it as it is** changes nothing. The same value is not proposed again until you have sent another message.
 - **Leave it and say why** opens a field on the box for why not, or what to do instead. Nothing changes, and what you write goes to the model as your next message, in the same turn. `Enter` there sends it and `Esc` goes back to the buttons.
+
+While a chat has a temperature of its own, the line under the message box names it, and a change to the temperature on the settings page is not felt in that chat. **Go by the settings again**, in the list of models, takes it away. The models of a ChatGPT plan take no temperature. When one is to answer in such a chat, the line and the list say before you send that it would refuse.
 
 Only the box's own buttons and that field answer. `Enter` in the message box never does, and the buttons take no click in the first moment, so that a box that appears under your pointer is not answered by accident. `Esc` or **Stop** takes the proposal away with the turn, and nothing is changed.
 
@@ -248,7 +252,7 @@ A few things to know:
   - In a sign-in's own folder or the app's, or inside one, the model gets no tools. The header says "tools off: ChatGPT sign-ins or the app's own files are kept in this folder", and "Choose a folder" picks another.
   - A setup that lists tools to run without a question gets no tools in a folder with a sign-in inside it, because nobody would read a command before it runs.
 - When you sign in again while a sign-in is still saved, to allow plan usage for one, the address of the sign-in page carries your email address as a hint of who you are, and no token. The app never logs the address. It hands it to your system's opener, and to the clipboard when you press "Copy the address".
-- The choice of model and of effort is kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux).
+- The model and the effort you picked last, which a new chat starts with, are kept in `acton-ai-desktop/answering.json` in your data folder (`~/.local/share` on Linux). What a chat has for itself is saved with the chat.
 
 ### When you look away
 

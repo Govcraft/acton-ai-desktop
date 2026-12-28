@@ -70,7 +70,7 @@ use crate::chat::{
     Answer, ApprovalId, Back, Batch, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue,
     Returned, Room, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
 };
-use crate::engine::{self, Shutdown};
+use crate::engine::{self, Next, Shutdown};
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
@@ -83,6 +83,7 @@ use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
 use crate::opening;
+use crate::own_model::Comes;
 use crate::pictures::gallery::{Feed, Pictures};
 use crate::plan_first::{self, Guard, Typed as AboutPlan};
 use crate::records::News;
@@ -229,6 +230,9 @@ pub struct Behind {
     /// The model that was picked and that this engine has to take in once
     /// more.
     pub joins_again: Option<Wanted>,
+    /// The chat's own model, by the engine's name for it, when the setup
+    /// does not have it any more.
+    pub gone: Option<String>,
     /// The tools the model has.
     pub tools: Tools,
     /// What the engine holds, as its settings actor publishes it.
@@ -581,6 +585,8 @@ struct Opening {
     /// The chat, read and held open for this window. Letting go of this
     /// lets go of the chat.
     reopened: Held,
+    /// What answers it.
+    next: Next,
     /// Where its latest question was answered, if its own record says.
     last: Option<Sent>,
     /// Where all of it would be sent and by which model, as the question
@@ -630,6 +636,7 @@ impl ChatWindow {
             shutdown,
             running,
             joins_again,
+            gone,
             tools,
             settings: mut held,
             changes,
@@ -863,12 +870,27 @@ impl ChatWindow {
                 }
             }
         });
-        let again = joins_again.map(|wanted| (Again::new(wanted, at), Instant::now()));
-        if let Some((again, _)) = &again {
-            // What the person sends is for the model they picked, and that
-            // is not there yet.
+        let again = match (joins_again, gone) {
+            (Some(wanted), _) => {
+                more.add(wanted.clone());
+                Some(Again::new(wanted, at))
+            }
+            (None, Some(name)) => {
+                let answering = running.offers.iter();
+                let mut answering =
+                    answering.filter(|offer| *offer.provider == *view.answers.provider);
+                let instead = answering.next().map(|offer| &offer.place);
+                let why = Arc::from(format::NOT_IN_THE_SETUP);
+                Some(Again::gone(&name, why, at, instead, first.is_empty()))
+            }
+            (None, None) => None,
+        };
+        let again = again.map(|again| (again, Instant::now()));
+        let pausing = again.as_ref().is_some_and(|(again, _)| again.holds());
+        if pausing {
+            // What the person sends is for the model the chat is to have,
+            // and that is not there.
             intents.send(Intent::Pause);
-            more.add(again.wanted().clone());
         } else if view.queue.is_paused() {
             // The chat came from another engine, and its messages with it.
             intents.send(Intent::GoOn);
@@ -951,7 +973,7 @@ impl ChatWindow {
             not_reopened: None,
             settings_focus,
             queued: None,
-            pausing: again.is_some(),
+            pausing,
             again,
             leaving: None,
             queue: view.queue,
@@ -1167,7 +1189,8 @@ impl ChatWindow {
     /// when the shell may go on with it at once. Keeps it, and asks, when
     /// the person has to say so first.
     ///
-    /// The model that answers gets the whole chat with the next message.
+    /// The chat's own model gets all of it with the next message, and `next`
+    /// says what that is.
     /// With a model on this machine nothing leaves. With any other the
     /// person is asked, as the picker asks, unless the chat's own record
     /// says that its latest question was answered from the same place.
@@ -1180,15 +1203,16 @@ impl ChatWindow {
         listed: Listed,
         reopened: Reopened,
         started: StartedIn,
+        next: Next,
         cx: &mut Context<Self>,
     ) -> Option<ChatAllowed> {
         self.fetching = false;
         cx.notify();
         let last = reopened.last_sent();
-        let leaves = self.opens_away(last.as_ref());
+        let leaves = self.opens_away(&next.comes, last.as_ref());
         let lost = matches!(started, StartedIn::Lost(_));
         if leaves.is_none() && !self.stakes().asks() && !lost {
-            self.opens_at = self.answers_next().map(|offer| offer.place);
+            self.opens_at = next.comes.lets_to(last.as_ref());
             return Some(ChatAllowed {
                 reopened,
                 folder: started.elsewhere().map(Path::to_path_buf),
@@ -1200,6 +1224,7 @@ impl ChatWindow {
         self.opening = Some(Opening {
             listed,
             reopened: Held::new(reopened, self.library.clone()),
+            next,
             last,
             leaves,
             started,
@@ -1208,35 +1233,18 @@ impl ChatWindow {
         None
     }
 
-    /// Where a saved chat would be sent with the next message, given
-    /// where its latest question was answered: `None` when neither what
-    /// answers nor what was picked to answer a moment ago would be sent
-    /// anything new.
-    fn opens_away(&self, last: Option<&Sent>) -> Option<Leaves> {
-        let menu = self.menu();
-        let answering = menu.answering().map(|line| &line.offer);
-        let next = self.answers_next();
-        // A model that is not there yet may not come. Either gets the chat.
-        models::opens_away_between(answering, next.as_ref(), last)
-    }
-
-    /// The model that answers the next message, as far as the window
-    /// knows: the one that was picked, although the engine has not said so
-    /// yet or does not have it yet, or else the one that answers.
-    fn answers_next(&self) -> Option<Offer> {
-        if let Some(handed) = &self.handed {
-            return Some(handed.clone());
-        }
-        let menu = self.menu();
-        let Some(again) = self.kept_for() else {
-            return menu.answering().map(|line| line.offer.clone());
-        };
-        // It runs where its provider does.
-        let wanted = again.wanted();
-        menu.line(&wanted.provider).map(|line| Offer {
-            name: wanted.model.to_string(),
-            ..line.offer.clone()
-        })
+    /// Where the chat that is asked about would be sent with the next
+    /// message: `None` when that is nobody new.
+    ///
+    /// A chat keeps the model it is on, and the engine that goes on with it
+    /// is started on that one. So neither what answers here nor what was
+    /// picked here counts, but for a chat that keeps no model.
+    fn opens_away(&self, comes: &Comes, last: Option<&Sent>) -> Option<Leaves> {
+        let named = comes.clone().named_like(|provider| {
+            let menu = self.menu();
+            menu.line(provider).map(|line| line.offer.name.clone())
+        });
+        named.leaves(last)
     }
 
     /// The person's answer to whether a saved chat may be gone on with,
@@ -1257,9 +1265,11 @@ impl ChatWindow {
         self.fetching = true;
         let agreed = self.stakes().asks();
         let before = asked.started.clone();
-        let looking = cx.background_spawn(async move { before.again() });
+        let next = asked.next.clone();
+        let looking = cx.background_spawn(async move { (before.again(), next.again()) });
         cx.spawn_in(window, async move |this, cx| {
-            let started = looking.await;
+            let (started, next) = looking.await;
+            let asked = Opening { next, ..asked };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.open_in(asked, started, agreed, window, cx);
             });
@@ -1297,9 +1307,9 @@ impl ChatWindow {
             });
             return;
         }
-        // What answers may have changed too. A yes counts for the place
-        // that was named and for no other.
-        let now = self.opens_away(asked.last.as_ref());
+        // The setup may have changed too. A yes counts for the place that
+        // was named and for no other.
+        let now = self.opens_away(&asked.next.comes, asked.last.as_ref());
         let new = match &asked.leaves {
             Some(leaves) => models::asks_again(leaves, now),
             None => now,
@@ -1312,10 +1322,7 @@ impl ChatWindow {
                 });
             }
             None => {
-                self.opens_at = asked
-                    .leaves
-                    .map(|leaves| leaves.place)
-                    .or_else(|| self.answers_next().map(|offer| offer.place));
+                self.opens_at = asked.next.comes.lets_to(asked.last.as_ref());
                 if let Some(reopened) = asked.reopened.go_on() {
                     cx.emit(ChatAllowed {
                         reopened,
@@ -1676,18 +1683,25 @@ impl ChatWindow {
     /// Asks the engine once more for the model that did not join.
     fn try_joining_again(&mut self, cx: &mut Context<Self>) {
         if let Some((again, _)) = &self.again {
-            self.join_in_place(again.wanted().clone(), cx);
+            self.wait_for(again.clone().once_more(), cx);
         }
     }
 
-    /// Asks the engine for `wanted` in the place of the model that joins
-    /// again, or did not, and keeps what the person sends until it is
-    /// there.
+    /// Asks the engine for `wanted`, which the person picked, in the place
+    /// of the model that joins again or did not.
     fn join_in_place(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
-        let Some((again, _)) = self.again.take() else {
+        if let Some((again, _)) = &self.again {
+            self.wait_for(again.clone().asks_for(wanted), cx);
+        }
+    }
+
+    /// Asks the engine for the model `again` is about, and keeps what the
+    /// person sends until it is there.
+    fn wait_for(&mut self, again: Again, cx: &mut Context<Self>) {
+        let Some(wanted) = again.wanted().cloned() else {
             return;
         };
-        self.again = Some((again.asks_for(wanted.clone()), Instant::now()));
+        self.again = Some((again, Instant::now()));
         self.pausing = true;
         self.intents.send(Intent::Pause);
         self.more.add(wanted);
@@ -1706,15 +1720,30 @@ impl ChatWindow {
         // It answers already, and only the record of the pick changes.
         self.again = None;
         if let Some(line) = self.menu().answering() {
-            cx.emit(Answering(line.offer.choice()));
+            self.keep_what_answers(&line.offer, cx);
         }
         cx.notify();
     }
 
+    /// Has the chat keep the model that answers in it, and new chats start
+    /// with it. It may answer in the place of another one until now.
+    fn keep_what_answers(&self, offer: &Offer, cx: &mut Context<Self>) {
+        self.intents.send(Intent::AnswerWith {
+            provider: offer.provider.clone(),
+        });
+        cx.emit(Answering(offer.choice()));
+    }
+
     /// The person said that the chat may go to the model that answers. The
-    /// one they had picked stays on record: the next engine may have it.
+    /// one they had picked stays on record: the next engine may have it. One
+    /// that is gone does not come back, so the chat keeps what answers.
     fn fall_back(&mut self, cx: &mut Context<Self>) {
-        self.again = None;
+        let before = self.again.take();
+        if before.is_some_and(|(again, _)| again.is_left())
+            && let Some(line) = self.menu().answering()
+        {
+            self.keep_what_answers(&line.offer, cx);
+        }
         self.more.picked_another();
         self.go_on();
         cx.notify();
@@ -1736,7 +1765,7 @@ impl ChatWindow {
             matches!(
                 offer.choice(),
                 Choice::Provider { further: Some(further), .. }
-                    if Wanted::from(&further) == *again.wanted()
+                    if again.wanted() == Some(&Wanted::from(&further))
             )
         })
     }
@@ -2250,6 +2279,10 @@ impl ChatWindow {
                 account.send(AccountIntent::Told);
             }
         };
+        // A model that joins again is what the chat had. It is not a pick
+        // that new chats start with, unless the person made it one.
+        let had = self.is_kept_for(&line.offer)
+            && self.kept_for().is_some_and(|again| !again.is_picked());
         if self.kept_for().is_some() {
             // One that cannot answer now does not take the place of the
             // model that joins again.
@@ -2258,9 +2291,6 @@ impl ChatWindow {
             }
             self.again = None;
             self.more.picked_another();
-            if line.standing == Standing::Answering {
-                cx.emit(Answering(line.offer.choice()));
-            }
         }
         // A newer pick takes the place of one that was waiting.
         self.queued = None;
@@ -2275,7 +2305,11 @@ impl ChatWindow {
                 self.pausing = true;
                 self.intents.send(Intent::Pause);
             }
-            Standing::Answering | Standing::Blocked(_) => self.go_on(),
+            Standing::Answering => {
+                self.keep_what_answers(&line.offer, cx);
+                self.go_on();
+            }
+            Standing::Blocked(_) => self.go_on(),
             Standing::Ready => {
                 told();
                 self.handed = Some(line.offer.clone());
@@ -2283,7 +2317,9 @@ impl ChatWindow {
                     provider: line.offer.provider.clone(),
                 });
                 self.more.used(&line.offer.provider);
-                cx.emit(Answering(line.offer.choice()));
+                if !had {
+                    cx.emit(Answering(line.offer.choice()));
+                }
                 self.go_on();
             }
             // The session says when nothing that was sent is still on its
@@ -2603,7 +2639,7 @@ impl ChatWindow {
         if self.asking.is_some() || self.opening.is_some() || self.going.is_some() {
             return None;
         }
-        let model = &again.wanted().model;
+        let model = again.name();
         let menu = self.menu();
         let answering = menu.answering().map(|line| &line.offer);
         let instead = answering.map_or(&*self.answers.model, |offer| offer.name.as_str());
@@ -2612,6 +2648,16 @@ impl ChatWindow {
                 .label("Try again")
                 .accessibility_label(format!("Try again to get {model} ready"))
                 .on_click(cx.listener(|this, _, _, cx| this.try_joining_again(cx)))
+        };
+        // A model that is gone cannot be tried again.
+        let other = || match again.wanted() {
+            Some(_) => once_more(),
+            None => Button::new("again-other")
+                .label("Pick another model")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.list_models();
+                    cx.notify();
+                })),
         };
         let stay = || {
             Button::new("again-stay")
@@ -2630,13 +2676,18 @@ impl ChatWindow {
                 format::fell_back(model, why, instead),
                 palette.warn,
                 h_flex()
-                    .child(once_more().outline().xsmall())
+                    .child(other().outline().xsmall())
                     .child(stay().ghost().xsmall()),
             ),
             Joins::Asks(why) => {
                 let elsewhere = Place::Away(models::UNLISTED.to_owned());
                 let place = answering.map_or(&elsewhere, |offer| &offer.place);
-                let said = format::fall_back_question(model, why, instead, place, self.turns.len());
+                let asks = if again.is_left() {
+                    format::gone_question
+                } else {
+                    format::fall_back_question
+                };
+                let said = asks(model, why, instead, place, self.turns.len());
                 let send = Button::new("again-send")
                     .label("Send the chat there")
                     .small()
@@ -2644,7 +2695,7 @@ impl ChatWindow {
                 return Some(Self::question(
                     [said],
                     send,
-                    once_more().outline().small(),
+                    other().outline().small(),
                     palette,
                 ));
             }
@@ -2774,6 +2825,11 @@ impl ChatWindow {
     pub(super) fn reason(&mut self, effort: Effort, cx: &mut Context<Self>) {
         self.intents.send(Intent::Reason { effort });
         cx.emit(Reasoning(effort));
+    }
+
+    /// The person leaves the temperature to the settings again.
+    pub(super) fn leave_temperature(&self) {
+        self.intents.send(Intent::Vary { temperature: None });
     }
 
     /// The question whether the chat may be left or sent somewhere new,
@@ -2915,6 +2971,7 @@ impl ChatWindow {
             ends_the_cap: menu.ends_the_sign_ins_cap(&self.caps, kept),
             menu: &menu,
             effort: self.answers.effort,
+            temperature: self.answers.temperature,
             queued: self
                 .queued
                 .as_ref()
@@ -4583,7 +4640,7 @@ impl ChatWindow {
         }
         self.kept_for()
             .filter(|again| *again.stands() == Joins::Joining)
-            .map(|again| &*again.wanted().model)
+            .map(Again::name)
     }
 
     /// What the messages in the queue wait for.
@@ -4593,7 +4650,7 @@ impl ChatWindow {
         }
         if let Some(again) = self.kept_for() {
             return match again.stands() {
-                Joins::Joining => WaitsFor::Model(&again.wanted().model),
+                Joins::Joining => WaitsFor::Model(again.name()),
                 Joins::Asks(_) | Joins::FellBack(_) => WaitsFor::Choice,
             };
         }
@@ -4766,7 +4823,11 @@ impl ChatWindow {
         let model = menu
             .who_answers()
             .unwrap_or_else(|| self.answers.model.to_string());
-        let effort = format::effort_next(self.answers.effort, answering);
+        let mut effort = format::effort_next(self.answers.effort, answering);
+        if let Some(temperature) = self.answers.temperature {
+            let temperature = format::temperature_next(temperature, answering);
+            effort = format!("{effort} · {temperature}");
+        }
         let place = answering.map(|offer| format::whereabouts(&offer.place));
         let now = if self.shutdown.is_none() {
             "Closing".to_owned()
