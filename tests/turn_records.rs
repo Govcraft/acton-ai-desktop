@@ -499,6 +499,50 @@ async fn an_answer_says_what_the_provider_that_took_over_charged() -> Outcome {
     Ok(())
 }
 
+/// An answer that the token limit ended, after a request whose cost is known
+/// and in one whose tokens nobody reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_opened_again_is_still_cut_off_and_costs_at_least_what_is_known() -> Outcome {
+    let known = Round::cut_off_tool_call("call-1", "read_file", "{\"path\": \"no");
+    let server = MockServer::start(vec![
+        known.with_usage(30_000, 10_000),
+        Round::text("Half of").with_finish_reason("length"),
+    ])
+    .await;
+    let setup = || {
+        let config = acton_ai::config::from_str(&format!(
+            "default_provider = \"local\"\n\n{}\n[providers.local.pricing]\n\
+             input_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
+            server.provider_toml("local", "model-a"),
+        ))?;
+        Fallible::Ok(Model::Configured(Box::new(setup::chat_only(config))))
+    };
+    let data = tempfile::tempdir()?;
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(of(setup()?, &chat, None)).await?;
+    let view = ask(&mut bridge, "Hello?", 1).await?;
+    let partly = Some(Bill::of(Cost::NotReported, None).at_least(Some(240_000)));
+    assert_eq!(server.request_count(), 2);
+    assert_eq!(billed(&view), partly);
+    assert!(view.settled[1].truncated, "{:?}", view.settled[1]);
+    engine.shutdown().await?;
+
+    // Another engine, which was told of no answer, reads both back.
+    let again = opened_again(&library).await?;
+    let (engine, mut bridge) = Engine::launch(of(setup()?, &chat, Some(again))).await?;
+    let view = until(&mut bridge, |view| view.settled.len() == 2).await?;
+    assert_eq!(&*view.settled[1].text, "Half of");
+    assert_eq!(billed(&view), partly);
+    assert!(view.settled[1].truncated, "{:?}", view.settled[1]);
+
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
 /// Has the page show what `turn` sent, and waits until it does.
 async fn look(bridge: &mut Bridge, turn: Option<TurnId>) -> Fallible<Arc<ContextAt>> {
     bridge.intents.send(Intent::Look { turn: turn.clone() });

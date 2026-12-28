@@ -10,10 +10,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use acton_ai::approval::SETTINGS_TOOL;
-use acton_ai::config::conversation::{ConversationSettings, Finds, OpensOn};
-use acton_ai::facade::ActonAI;
 use acton_ai::llm::ReasoningEffort;
-use acton_ai_desktop::account::{Choice, Effort, Remembered};
+use acton_ai_desktop::account::{Choice, Effort, Further, Remembered};
 use acton_ai_desktop::between::{Agreed, Between, Goes};
 use acton_ai_desktop::bridge::{Feed, Intents};
 use acton_ai_desktop::chat::{ChatView, Intent, Verdict};
@@ -21,7 +19,6 @@ use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
 use acton_ai_desktop::library::{self, ChatId, Closing, LibraryBridge, LibraryIntent, Place};
 use acton_ai_desktop::moving::Own;
 use acton_ai_desktop::number::Finite;
-use acton_ai_desktop::own_model::{self, Answering};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Setup};
 use acton_ai_testkit::{MockServer, Round};
 use serde_json::{Value, json};
@@ -75,9 +72,13 @@ impl Rig {
     /// An engine on a setup that names those models, for `carried`, where
     /// the person picked `last` most recently.
     async fn open(&self, names: &[&str], last: &Remembered, carried: Carried) -> Fallible<Page> {
+        self.start_on(self.setup(names)?, last, carried).await
+    }
+
+    /// The same on this setup.
+    async fn start_on(&self, setup: Setup, last: &Remembered, carried: Carried) -> Fallible<Page> {
         let folder = Ok(self.folder.path().canonicalize()?);
-        let setup = Some(self.setup(names)?);
-        let opened = engine::open_signed(setup, last, None, folder, Some(carried)).await;
+        let opened = engine::open_signed(Some(setup), last, None, folder, Some(carried)).await;
         let Opened {
             engine,
             bridge,
@@ -373,49 +374,53 @@ async fn a_yes_to_a_temperature_stays_with_the_chat_until_the_person_takes_it_ba
     Ok(())
 }
 
-/// What a new chat keeps is put together in the app, in the engine's saved
-/// form. The engine reads each part of it back: the model, where it runs,
-/// the effort, and the temperature the chat had. A part it calls by another
-/// name some day is missing here.
+/// A model that was one of a provider's further ones, and is the one the
+/// provider is set up with now, is still the chat's own.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_engine_reads_back_all_that_a_new_chat_keeps() -> Outcome {
-    // Nothing is asked of it, so nothing is sent to that address.
-    let config = acton_ai::config::from_str(
-        "default_provider = \"far\"\n\n[providers.far]\ntype = \"openai\"\nmodel = \"large\"\n\
-         base_url = \"https://api.example.com/v1\"\ncontext_window_tokens = 8000\n",
-    )?;
-    let records = tempfile::tempdir()?;
-    let ai = ActonAI::builder()
-        .app_name("own-model")
-        .config_records_in(records.path())
-        .apply_config(config)?
-        .launch()
-        .await?;
-    let far = ai.provider_info("far").ok_or("no such provider")?;
-
-    let before = ConversationSettings::read(Some(&json!({ "temperature": 0.25 }).to_string()));
-    let high = Some(ReasoningEffort::High);
-    let saved = |hosted_at| {
-        let answering = Answering {
-            name: "far",
-            hosted_at,
-        };
-        let new = own_model::opened_with(&before, &answering, high, false);
-        ConversationSettings::read(new.written().as_deref())
+async fn a_chat_finds_its_model_when_that_became_its_providers_main_one() -> Outcome {
+    let rig = Rig::start().await?;
+    let (window, closing) = rig.library();
+    let file = |model: &str, further: &str| {
+        let first = rig.a.provider_toml("a", model);
+        let other = rig.b.provider_toml("b", "model-b");
+        let text = format!(
+            "default_provider = \"b\"\n\n{first}\n{further}\n{other}\n[sandbox]\nenabled = false\n"
+        );
+        written(rig.home.path(), &text)
     };
-    let read = saved(far.location.hosted_host());
-    assert_eq!(
-        read.opens_on(&Finds::new(std::slice::from_ref(&far))),
-        OpensOn::Chosen("far".to_owned())
-    );
-    assert_eq!(read.sampling().reasoning_effort, high);
-    assert_eq!(read.sampling().temperature, Some(0.25));
-    // The engine goes on there unasked only where it reads the same place.
-    assert!(read.agreed_to(&far));
-    assert!(!saved(Some("elsewhere.example.com")).agreed_to(&far));
-    assert!(!saved(None).agreed_to(&far));
+    let high = Some(ReasoningEffort::High);
+    let big = Remembered {
+        choice: Choice::Provider {
+            name: "a/big".to_owned(),
+            further: Some(Further {
+                provider: "a".to_owned(),
+                model: "big".to_owned(),
+            }),
+        },
+        effort: high,
+    };
+    let setup = file("model-a", "[providers.a.models.big]")?;
+    let mut page = rig.start_on(setup, &big, new_chat(&window)).await?;
+    page.asks("one").await?;
+    assert_eq!(page.answers(), ("a/big".to_owned(), high));
+    let id = id_of(&page)?;
+    page.engine.shutdown().await?;
 
-    ai.shutdown().await?;
+    let chat = saved(&window, &id).await?;
+    let mut page = rig
+        .start_on(file("big", "")?, &last("b", None), chat)
+        .await?;
+    assert_eq!(page.gone, None);
+    assert_eq!(page.answers(), ("a".to_owned(), high));
+    page.asks("two").await?;
+    let sent = sent_last(&rig.a)?;
+    assert_eq!(
+        (&sent["model"], &sent["reasoning_effort"]),
+        (&json!("big"), &json!("high"))
+    );
+    assert_eq!(rig.b.request_count(), 0);
+    page.engine.shutdown().await?;
+    closing.close().await;
     Ok(())
 }
 

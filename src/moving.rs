@@ -2,11 +2,10 @@
 //! asks about it before anything happens.
 //!
 //! The engine says what changes between two of its providers
-//! ([`ProviderInfo::moving_to`]). Two things are added here. A model that no
-//! engine has yet, such as one of the ChatGPT plan's before the first chat
-//! with it, has no [`ProviderInfo`], so its efforts and its temperature are
-//! checked by what the list of models says of it. And whether a chat still
-//! fits a smaller model is worked out from what the engine measured last.
+//! ([`ProviderInfo::moving_to`]). A model that no engine has yet, such as one
+//! of the ChatGPT plan's before the first chat with it, is described to it as
+//! the list of models has it. One thing is added here: whether a chat still
+//! fits a smaller model, from what the engine measured last.
 //!
 //! Where a chat may be sent stays with [`is_new_place`]: a saved chat goes by
 //! where it was, not by the model that happens to answer now.
@@ -14,8 +13,8 @@
 //! Pure functions. A front end draws what they say in its own words.
 
 use acton_ai::config::conversation::{ConversationChoice, ConversationSettings};
-use acton_ai::llm::{ReasoningEffort, SamplingParams};
-use acton_ai::providers::MoveMeans;
+use acton_ai::llm::{ProviderConfig, SamplingParams};
+use acton_ai::providers::{MoveMeans, ProviderInfo};
 
 use crate::account::Effort;
 use crate::chat::Room;
@@ -116,18 +115,13 @@ pub fn moving(chat: &Moves<'_>, next: &Offer, running: &Running) -> Move {
         };
     }
     let known = |name: &str| running.listed.iter().find(|info| info.name == name);
-    let both = chat.answering.and_then(known).zip(known(&next.provider));
-    let Some((now, next)) = both else {
-        return Move {
-            elsewhere,
-            less_room: None,
-            refused: Own {
-                effort: chat.own.effort.filter(|level| !takes(next, *level)),
-                temperature: chat.own.temperature.filter(|own| next.refuses(*own)),
-            },
-        };
-    };
-    now.moving_to(next, &chat.own.sampling()).into_iter().fold(
+    let next = known(&next.provider)
+        .cloned()
+        .unwrap_or_else(|| as_listed(next));
+    // Where nobody can say what answers now, the next model is held against
+    // itself, which leaves what it does not take of the chat's own.
+    let now = chat.answering.and_then(known).unwrap_or(&next);
+    now.moving_to(&next, &chat.own.sampling()).into_iter().fold(
         Move {
             elsewhere,
             ..Move::default()
@@ -150,10 +144,14 @@ pub fn moving(chat: &Moves<'_>, next: &Offer, running: &Running) -> Move {
     )
 }
 
-/// Whether a model that no engine has yet takes an effort, by the check the
-/// engine makes when the chat goes to it.
-fn takes(next: &Offer, level: ReasoningEffort) -> bool {
-    acton_ai::providers::check_effort(&next.model, &next.efforts, level).is_ok()
+/// A model that no engine has yet, in the engine's own terms, as the list of
+/// models has it. How much it reads at once is not known.
+fn as_listed(next: &Offer) -> ProviderInfo {
+    let plan = ProviderConfig::chatgpt_plan(&next.model);
+    let mut info = ProviderInfo::of(&next.provider, &plan);
+    info.uses_chatgpt_plan = next.signed;
+    info.reasoning_efforts.clone_from(&next.efforts);
+    info
 }
 
 /// What is said of a model that reads `to` at once and not `from`. `None`
@@ -176,6 +174,8 @@ fn less_room(from: usize, to: usize, room: Option<Room>) -> Option<LessRoom> {
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::llm::ReasoningEffort;
+
     use super::*;
 
     fn offer(provider: &str, place: Place) -> Offer {

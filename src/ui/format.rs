@@ -283,7 +283,7 @@ pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
 /// did not say what it used, the rest is named as the least there is to pay:
 /// `at least $0.02`.
 fn cost_of(receipt: &Receipt) -> Option<String> {
-    match (receipt.bill.cost, receipt.at_least) {
+    match (receipt.bill.cost, receipt.bill.at_least) {
         (Cost::NotReported, Some(least)) => Some(format!("at least {}", dollars(least))),
         (known, _) => cost(known),
     }
@@ -2135,7 +2135,6 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
-            at_least: None,
             agents: Agents::default(),
         });
 
@@ -2178,7 +2177,6 @@ mod tests {
             model: Arc::from("far-model"),
             cap: None,
             bill,
-            at_least: None,
             agents: Agents::NoneWorked,
         })
     }
@@ -2194,8 +2192,7 @@ mod tests {
                 turn: Arc::default(),
                 model: Arc::default(),
                 cap: None,
-                bill: Bill::of(cost, None),
-                at_least,
+                bill: Bill::of(cost, None).at_least(at_least),
                 agents: Agents::default(),
             })
         };
@@ -2363,7 +2360,6 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
-            at_least: None,
             agents: Agents::default(),
         });
 
@@ -3086,7 +3082,6 @@ mod tests {
             model: Arc::from("gpt-5.2"),
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
             bill: Bill::default(),
-            at_least: None,
             agents: Agents::default(),
         });
 

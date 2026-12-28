@@ -1197,16 +1197,12 @@ impl Engine {
         if let (Some(desk), Some(memory)) = (&approvals, remembering) {
             desk.show_facts_of(memory.handle());
         }
-        let provider = ai.provider_info(answering);
-        let hosted_at = provider
-            .as_ref()
-            .and_then(|provider| provider.location.hosted_host());
+        let provider = ai
+            .provider_info(answering)
+            .context("the engine does not know the model that answers")?;
         let settings = own_model::opened_with(
             &own,
-            &own_model::Answering {
-                name: answering,
-                hosted_at,
-            },
+            &provider,
             effort,
             // The model built into the app is for one run.
             for_now || scripted,

@@ -219,9 +219,9 @@ const fn counted(entry: &Entry) -> Offer {
 }
 
 /// Whether the setting under this key is a whole number the page has a field
-/// for, beside those of a provider: how many rounds of tools a turn may take
-/// and how many times in a row it may repeat itself,
-/// and how much room the records and the copies of files may.
+/// for, beside those of a provider: how many rounds of tools a turn may take,
+/// how many times in a row it may repeat itself, and how much room the records
+/// and the copies of files may.
 fn is_a_count(table: &str, name: &str) -> bool {
     matches!(
         (table, name),

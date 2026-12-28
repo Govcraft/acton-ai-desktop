@@ -10,13 +10,13 @@
 //! It is opened, what is sent in it is held, and the person says what
 //! answers. Everything here is pure, and says nothing about how that looks.
 
-use acton_ai::config::conversation::{ConversationChoice, ConversationSettings};
+use acton_ai::config::conversation::{ConversationChoice, ConversationSettings, Finds, OpensOn};
 use acton_ai::config::{ActonAIConfig, model_name};
 use acton_ai::llm::SamplingParams;
+use acton_ai::providers::ProviderInfo;
 use acton_ai::session::note::Sent;
-use serde_json::{Value, json};
 
-use crate::account::{Choice, Effort, Remembered};
+use crate::account::{Choice, Effort, Further, Remembered};
 use crate::models::{self, Leaves, Offer, Place};
 use crate::setup::{self, Origin, Setup};
 
@@ -41,6 +41,7 @@ pub struct Starts {
 #[must_use]
 pub fn starts(own: &ConversationSettings, last: &Remembered, setup: Option<&Setup>) -> Starts {
     let effort = own.sampling().reasoning_effort;
+    let own = kept(own);
     let Some(name) = own.provider() else {
         return Starts {
             with: Remembered {
@@ -51,13 +52,55 @@ pub fn starts(own: &ConversationSettings, last: &Remembered, setup: Option<&Setu
         };
     };
     let setup = setup.map(|setup| (setup.source.origin, &setup.config));
-    let choice = setup::named(setup, name);
+    let choice = found(&own, name, setup);
     Starts {
         gone: choice.is_none().then(|| name.to_owned()),
         with: Remembered {
             choice: choice.unwrap_or_else(|| last.choice.clone()),
             effort,
         },
+    }
+}
+
+/// The pick that has an engine answer with the model `own` keeps, which it
+/// calls `name`: a model of the plan, a provider of the setup, or a further
+/// model of one, which can be one that has to join again
+/// ([`setup::joins_again`]). `None` when the setup does not have it any more.
+///
+/// The engine says which of its providers a chat's own is, so a further
+/// model that has become its provider's main one since is found as that.
+fn found(
+    own: &ConversationSettings,
+    name: &str,
+    setup: Option<(Origin, &ActonAIConfig)>,
+) -> Option<Choice> {
+    if let Some(model) = models::plan_model(name) {
+        return Some(Choice::Plan {
+            model: model.to_owned(),
+        });
+    }
+    let (origin, config) = setup?;
+    let providers = config.provider_infos();
+    let finds = match origin {
+        Origin::Shared => Finds::new(&providers),
+        // The app writes each model it uses to its own file, so one that is
+        // not there was taken out of it.
+        Origin::Own | Origin::Folder => Finds::new(&providers).with_every_model_listed(),
+    };
+    match own.opens_on(&finds) {
+        OpensOn::Chosen(name) => {
+            let info = providers.iter().find(|info| info.name == name)?;
+            let further = (info.service != info.name).then(|| Further {
+                provider: info.service.clone(),
+                model: info.model.clone(),
+            });
+            Some(Choice::Provider { name, further })
+        }
+        OpensOn::ToAdd { provider, model } => Some(Choice::Provider {
+            name: model_name(&provider, &model),
+            further: Some(Further { provider, model }),
+        }),
+        _ => None,
     }
 }
 
@@ -165,54 +208,26 @@ pub fn kept(own: &ConversationSettings) -> ConversationSettings {
 #[must_use]
 pub fn opened_with(
     own: &ConversationSettings,
-    answering: &Answering<'_>,
+    answering: &ProviderInfo,
     effort: Effort,
     for_now: bool,
 ) -> ConversationSettings {
     let own = kept(own);
     let has_one = own.provider().is_some();
+    if !for_now {
+        return if has_one {
+            own
+        } else {
+            own.starting_on(answering, effort)
+        };
+    }
     let own = if has_one {
         own
     } else {
-        starting_on(&own, (!for_now).then_some(answering), effort)
+        // It has the effort it starts with, and not the model.
+        without_a_model(&own.starting_on(answering, effort))
     };
-    if for_now {
-        own.asked_for(Some(answering.name.to_owned()), SamplingParams::default())
-    } else {
-        own
-    }
-}
-
-/// The provider that answers in an engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Answering<'a> {
-    /// The engine's name for it.
-    pub name: &'a str,
-    /// The host its requests go to, when that is beyond this machine and
-    /// the person's own network.
-    pub hosted_at: Option<&'a str>,
-}
-
-/// What a chat without a model keeps from now on: `answering`, if that is
-/// to stay, and `effort`. It keeps the rest it has.
-///
-/// This is written the way the engine keeps a chat's settings, because only
-/// a chat that is open takes a choice, and this is for one that opens.
-fn starting_on(
-    own: &ConversationSettings,
-    answering: Option<&Answering<'_>>,
-    effort: Effort,
-) -> ConversationSettings {
-    let mut kept: Value = own
-        .written()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| json!({}));
-    if let Some(Answering { name, hosted_at }) = answering {
-        kept["provider"] = json!(name);
-        kept["provider_hosted_at"] = json!(hosted_at);
-    }
-    kept["reasoning_effort"] = json!(effort);
-    ConversationSettings::read(Some(&kept.to_string()))
+    own.asked_for(Some(answering.name.clone()), SamplingParams::default())
 }
 
 /// The same chat without its model, for one the person just picked another
@@ -228,7 +243,8 @@ pub fn without_a_model(own: &ConversationSettings) -> ConversationSettings {
 mod tests {
     use std::path::PathBuf;
 
-    use acton_ai::llm::ReasoningEffort;
+    use acton_ai::llm::{ProviderConfig, ReasoningEffort};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::setup::Candidate;
@@ -270,7 +286,7 @@ mod tests {
     fn picked(name: &str, further: Option<(&str, &str)>) -> Choice {
         Choice::Provider {
             name: name.to_owned(),
-            further: further.map(|(provider, model)| crate::account::Further {
+            further: further.map(|(provider, model)| Further {
                 provider: provider.to_owned(),
                 model: model.to_owned(),
             }),
@@ -284,11 +300,8 @@ mod tests {
         }
     }
 
-    fn answering(name: &str) -> Answering<'_> {
-        Answering {
-            name,
-            hosted_at: None,
-        }
+    fn answering(name: &str) -> ProviderInfo {
+        ProviderInfo::of(name, &ProviderConfig::ollama("gemma"))
     }
 
     /// The provider, the effort and the temperature a chat keeps.
@@ -358,6 +371,49 @@ mod tests {
         let gone = |origin| starts(&kept, &last(), Some(&setup(origin))).gone;
         assert_eq!(gone(Origin::Own).as_deref(), Some("here/new"));
         assert_eq!(gone(Origin::Shared), None);
+    }
+
+    #[test]
+    fn a_name_a_chat_keeps_is_found_in_the_setup_again() -> Result<(), Box<dyn std::error::Error>> {
+        let config = acton_ai::config::from_str(&format!(
+            "{TWO}\n[providers.here.models.\"in/file\"]\n\n\
+             [providers.\"here/second\"]\ntype = \"ollama\"\nmodel = \"other\"\n"
+        ))?;
+        let find = |origin, name: &str| {
+            let own = own(&json!({ "provider": name }));
+            found(&own, name, Some((origin, &config)))
+        };
+        for (origin, name, choice) in [
+            (Origin::Own, "here", picked("here", None)),
+            // A provider whose name looks like another's further model.
+            (Origin::Own, "here/second", picked("here/second", None)),
+            (
+                Origin::Own,
+                "here/in/file",
+                picked("here/in/file", Some(("here", "in/file"))),
+            ),
+            (
+                Origin::Shared,
+                "here/new",
+                picked("here/new", Some(("here", "new"))),
+            ),
+            (
+                Origin::Shared,
+                "here/second/new",
+                picked("here/second/new", Some(("here/second", "new"))),
+            ),
+            // A further model once, and its provider's main one now.
+            (Origin::Own, "here/gemma", picked("here", None)),
+            (Origin::Shared, "far/large", picked("far", None)),
+        ] {
+            assert_eq!(find(origin, name), Some(choice), "{name}");
+        }
+        // Only the command's file can lack a model that is to join again.
+        assert_eq!(find(Origin::Own, "here/new"), None);
+        for nothing in ["gone", "gone/new", "here/"] {
+            assert_eq!(find(Origin::Shared, nothing), None, "{nothing}");
+        }
+        Ok(())
     }
 
     #[test]

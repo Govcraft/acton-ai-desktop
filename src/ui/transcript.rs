@@ -726,7 +726,6 @@ mod tests {
                 model: Arc::from("qwen3:8b"),
                 cap: None,
                 bill: Bill::default(),
-                at_least: None,
                 agents: Agents::default(),
             }),
         );
@@ -769,7 +768,6 @@ mod tests {
                     model: Arc::default(),
                     cap: None,
                     bill: Bill::default(),
-                    at_least: None,
                     agents: Agents::default(),
                 }),
             )
@@ -847,7 +845,6 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
-            at_least: None,
             agents: Agents::default(),
         });
         let line = receipt_line(&stopped).expect("it broke off");
