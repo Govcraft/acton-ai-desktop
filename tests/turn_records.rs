@@ -172,7 +172,13 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
         view.live.is_none() && view.settled.len() == 4
     })
     .await?;
-    assert_eq!(view.settled[3].ending, Ending::Stopped);
+    let stopped = &view.settled[3];
+    assert_eq!(stopped.ending, Ending::Stopped);
+    // It has no receipt, and yet says what is known of what it took.
+    assert_eq!(stopped.receipt, None);
+    assert!(stopped.elapsed.is_some(), "{stopped:?}");
+    assert!(!stopped.asked_of.is_empty(), "{stopped:?}");
+    assert_eq!(view.settled[1].elapsed, None);
     engine.shutdown().await?;
 
     // The chat is saved as the conversation its records are under.
