@@ -60,21 +60,21 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
         }
         Problem::Unusable { file: path, reason } => format!(
             "The app read {} and could not start a model from it:\n\n\
-             > {}\n\n\
+             {}\n\n\
              Fix the file, then start the app again. To look around without a model, start \
              the app with `--scripted`.",
             file(path),
-            format::plain(reason)
+            quoted(reason)
         ),
         Problem::Engine { reason } => format!(
             "The engine behind the window did not start:\n\n\
-             > {}\n\n\
+             {}\n\n\
              Start the app again. If it happens again, the engine's log says more: on \
              Linux it is in the journal under `acton-ai-desktop`.",
-            format::plain(reason)
+            quoted(reason)
         ),
         Problem::SignIn { model } => format!(
-            "The app is set to answer with `{}` on your ChatGPT plan, and nobody is signed in \
+            "The app is set to answer with {} on your ChatGPT plan, and nobody is signed in \
              with permission to use it.\n\n\
              Sign in below, then pick a model. The other button goes back to the model your \
              setup file names.",
@@ -96,12 +96,12 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
                 )
             });
             format!(
-                "The app could not start `{}` on your ChatGPT plan:\n\n\
-                 > {}\n\n\
+                "The app could not start {} on your ChatGPT plan:\n\n\
+                 {}\n\n\
                  {cap}\
                  Pick another model below, or go back to the model your setup file names.",
                 format::plain(model),
-                format::plain(reason)
+                quoted(reason)
             )
         }
         Problem::CapNeedsLedger {
@@ -126,6 +126,15 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
             )
         }
     }
+}
+
+/// What the engine said, as a quote in Markdown, however many lines it has.
+fn quoted(reason: &str) -> String {
+    let lines: Vec<String> = reason
+        .lines()
+        .map(|line| format!("> {}", format::plain(line)))
+        .collect();
+    lines.join("\n")
 }
 
 /// The window shown in place of the chat when no model could be started.
@@ -387,7 +396,7 @@ mod tests {
 
         let text = explanation(&problem, None);
 
-        assert!(text.contains("`gpt\\-stand\\-in` on your ChatGPT plan"));
+        assert!(text.contains("with gpt\\-stand\\-in on your ChatGPT plan"));
         assert!(text.contains("Sign in below"));
         assert_eq!(problem.headline(), "Sign in with ChatGPT to go on");
     }
@@ -396,14 +405,14 @@ mod tests {
     fn a_plan_that_did_not_start_quotes_the_engine_and_explains_a_cap() {
         let problem = |capped_in| Problem::Plan {
             model: "gpt-stand-in".to_owned(),
-            reason: "provider `chatgpt` has no pricing".to_owned(),
+            reason: "provider `chatgpt` has no pricing\n\nchatgpt_tokens = 1".to_owned(),
             capped_in,
         };
         let home = Some(Path::new("/home/dana"));
 
         let file = PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml");
         let capped = explanation(&problem(Some(file)), home);
-        assert!(capped.contains("> provider \\`chatgpt\\` has no pricing"));
+        assert!(capped.contains("> provider \\`chatgpt\\` has no pricing\n> \n> chatgpt"));
         assert!(capped.contains("`~/.config/acton-ai-desktop/config.toml` sets a spend cap"));
         assert!(capped.contains("`chatgpt_tokens` under `[budget]`"));
 

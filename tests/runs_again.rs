@@ -16,7 +16,7 @@ use acton_ai_desktop::checks::Turn;
 use acton_ai_desktop::checks::draft::{Kind, Line};
 use acton_ai_desktop::checks::runs::NotPlanned;
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
-use acton_ai_desktop::library::{self, LibraryIntent, OpenChat, Place};
+use acton_ai_desktop::library::{self, LibraryBridge, LibraryIntent, OpenChat, Place};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::trust::{Changes, Sandbox};
@@ -99,6 +99,22 @@ async fn ask(bridge: &mut Bridge, text: &str, turns: usize) -> Fallible<ChatView
         view.live.is_none() && view.settled.len() == turns * 2
     })
     .await
+}
+
+/// Waits until the chat, which is the only one, is listed with this many
+/// messages. The session has saved its last turn then: before that it doesn't
+/// say how it is set.
+async fn saved(library: &LibraryBridge, messages: usize) -> Outcome {
+    let mut feed = library.feed.clone();
+    let waiting = async {
+        while !matches!(&*feed.latest().chats, [chat] if chat.messages == messages) {
+            if !feed.changed().await {
+                return Err("the library stopped before that".into());
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?
 }
 
 /// What the page has once `wanted` is so.
@@ -497,6 +513,7 @@ async fn a_turn_is_run_beside_the_chat_as_it_is_set_now() -> Outcome {
     let launch = chat_on(&server, PRICED, &chat, project.path())?;
     let (engine, mut bridge) = Engine::launch(launch).await?;
     ask(&mut bridge, "How many?", 1).await?;
+    saved(&library, 2).await?;
     let turn = open(&mut bridge, Which::Last).await?;
     let expect = contains("Three")?;
 
@@ -563,6 +580,7 @@ async fn a_chat_that_is_set_anew_after_the_look_starts_nothing() -> Outcome {
     let launch = chat_on(&server, "", &chat, project.path())?;
     let (engine, mut bridge) = Engine::launch(launch).await?;
     ask(&mut bridge, "How many?", 1).await?;
+    saved(&library, 2).await?;
     open(&mut bridge, Which::Last).await?;
     reason(&mut bridge, Some(ReasoningEffort::High)).await?;
     let planned = plan_beside(&mut bridge, 1, None).await?;
