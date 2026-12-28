@@ -12,7 +12,7 @@ use std::time::Duration;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::account::{Choice, Remembered};
 use acton_ai_desktop::bridge::{Bridge, Feed};
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Room};
+use acton_ai_desktop::chat::{ChatView, Ending, Intent};
 use acton_ai_desktop::engine::{self, Opened};
 use acton_ai_desktop::models::Place;
 use acton_ai_desktop::moving::{LessRoom, Moves, Own, moving};
@@ -478,9 +478,9 @@ async fn a_chat_goes_to_a_smaller_model_once_it_gives_up_what_that_one_refuses()
     let unknown = moving(&chat(None, Own::default()), next, &opened.running);
     assert_eq!(unknown.less_room, less(false));
     assert!(!unknown.asks());
-    let long = view.room.map(|room| Room {
-        used: 9_000,
-        ..room
+    let long = view.room.map(|mut room| {
+        room.used = 9_000;
+        room
     });
     let too_long = moving(&chat(long, Own::default()), next, &opened.running);
     assert_eq!(too_long.less_room, less(true));

@@ -15,6 +15,7 @@ use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
 use acton_ai::pictures::{Feed, Pictures};
 use acton_ai::prelude::Remedy;
+use acton_ai::record::HistoryRoom;
 use acton_ai::session::note::{Dollars, Sent};
 use acton_ai::session::row::Question;
 use acton_ai::session::view::Leaving;
@@ -75,7 +76,7 @@ use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
     Answer, ApprovalId, Back, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue, Returned,
-    Room, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
+    Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Next, Shutdown};
 use crate::evals::desk::EvalsBridge;
@@ -453,7 +454,7 @@ pub struct ChatWindow {
     sent: Option<WasSent>,
     /// How much of the model's room the chat took, as the session last
     /// published it.
-    room: Option<Room>,
+    room: Option<HistoryRoom>,
     /// The page that checks an answer.
     check: Entity<CheckPage>,
     /// What has the keyboard while that page is open and nothing is written

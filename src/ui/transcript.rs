@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::approval::make_safe;
+use acton_ai::plain_math;
 use acton_ai::tools::{HowRead, Source};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewStyle};
@@ -35,7 +36,6 @@ use super::turns::{self, Answer, Turn};
 use crate::chat::{
     Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
 };
-use crate::plain_math;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Whether a window this wide has room for the margin column. In a narrow

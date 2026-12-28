@@ -4,8 +4,8 @@
 //! The engine says what changes between two of its providers
 //! ([`ProviderInfo::moving_to`]). A model that no engine has yet, such as one
 //! of the ChatGPT plan's before the first chat with it, is described to it as
-//! the list of models has it. One thing is added here: whether a chat still
-//! fits a smaller model, from what the engine measured last.
+//! the list of models has it. Whether a chat still fits a smaller model is
+//! the engine's word too, from what it measured last.
 //!
 //! Where a chat may be sent stays with [`is_new_place`]: a saved chat goes by
 //! where it was, not by the model that happens to answer now.
@@ -15,9 +15,9 @@
 use acton_ai::config::conversation::{ConversationChoice, ConversationSettings};
 use acton_ai::llm::{ProviderConfig, SamplingParams};
 use acton_ai::providers::{MoveMeans, ProviderInfo};
+use acton_ai::record::HistoryRoom;
 
 use crate::account::Effort;
-use crate::chat::Room;
 use crate::models::{Offer, Place, Running, is_new_place};
 use crate::number::Finite;
 
@@ -64,7 +64,7 @@ pub struct Moves<'a> {
     /// Whether it has turns. One without them takes nothing along.
     pub has_turns: bool,
     /// How full it is, as far as that is known.
-    pub room: Option<Room>,
+    pub room: Option<HistoryRoom>,
     /// What it sends of itself.
     pub own: Own,
 }
@@ -129,7 +129,10 @@ pub fn moving(chat: &Moves<'_>, next: &Offer, running: &Running) -> Move {
         |mut so_far, means| {
             match means {
                 MoveMeans::LessRoom { from, to } if chat.has_turns => {
-                    so_far.less_room = less_room(from, to, chat.room);
+                    let too_long = chat
+                        .room
+                        .map(|room| room.in_a_window_of(to, from).is_too_long());
+                    so_far.less_room = less_room(from, to, too_long);
                 }
                 MoveMeans::EffortRefused(effort) => so_far.refused.effort = Some(effort),
                 MoveMeans::TemperatureRefused(_) => {
@@ -154,17 +157,10 @@ fn as_listed(next: &Offer) -> ProviderInfo {
     info
 }
 
-/// What is said of a model that reads `to` at once and not `from`. `None`
-/// for a chat that fits in it.
-///
-/// What a request carries beside the chat is taken to stay the same: the
-/// instructions, the tools and the room kept for the answer.
-fn less_room(from: usize, to: usize, room: Option<Room>) -> Option<LessRoom> {
-    let too_long = room.map(|room| {
-        let size = |tokens: usize| u64::try_from(tokens).unwrap_or(u64::MAX);
-        let beside = size(from).saturating_sub(room.available);
-        room.used > size(to).saturating_sub(beside)
-    });
+/// What is said of a model that reads `to` at once and not `from`, for a
+/// chat that is `too_long` for it, as far as that is known. `None` for one
+/// that fits.
+fn less_room(from: usize, to: usize, too_long: Option<bool>) -> Option<LessRoom> {
     (too_long != Some(false)).then_some(LessRoom {
         from,
         to,
@@ -201,12 +197,6 @@ mod tests {
 
     #[test]
     fn a_smaller_model_is_named_unless_the_chat_fits_in_it() {
-        let room = |used| {
-            Some(Room {
-                used,
-                available: 90,
-            })
-        };
         let less = |too_long| {
             Some(LessRoom {
                 from: 100,
@@ -214,13 +204,9 @@ mod tests {
                 too_long,
             })
         };
-        // Ten of the hundred are taken by what goes beside the chat, which
-        // leaves thirty of the forty.
-        assert_eq!(less_room(100, 40, room(30)), None);
-        assert_eq!(less_room(100, 40, room(31)), less(true));
+        assert_eq!(less_room(100, 40, Some(false)), None);
+        assert_eq!(less_room(100, 40, Some(true)), less(true));
         assert_eq!(less_room(100, 40, None), less(false));
-        // What goes beside it is more than the smaller one has at all.
-        assert!(less_room(100, 5, room(1)).is_some_and(|less| less.too_long));
     }
 
     #[test]
