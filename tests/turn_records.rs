@@ -292,7 +292,7 @@ async fn the_oldest_records_make_room_and_the_person_is_told() -> Outcome {
     let earlier = library.shelf.new_chat(None);
     let model = set_up(&server, "record_chat_max_mb = 1")?;
     let (engine, mut bridge) = Engine::launch(of(model, &earlier, None)).await?;
-    ask(&mut bridge, &"long ".repeat(300_000), 1).await?;
+    ask(&mut bridge, &"long ".repeat(220_000), 1).await?;
     engine.shutdown().await?;
     let of_the_earlier = data
         .path()
