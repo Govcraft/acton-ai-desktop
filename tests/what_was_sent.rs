@@ -7,7 +7,7 @@ use std::time::Duration;
 use acton_ai::record::{ContextAt, ContextFigures, ContextSent};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Intent, LiveView, Room, Step};
+use acton_ai_desktop::chat::{ChatView, Intent, LiveView, Step};
 use acton_ai_desktop::engine::{self, Background, Carried, Engine, Model, Opened};
 use acton_ai_desktop::library::{self, Closing, OpenChat, Place};
 use acton_ai_desktop::scripted::Pace;
@@ -198,7 +198,7 @@ async fn how_full_the_chat_is_shows_while_a_turn_runs_and_not_for_another_model(
     let view = ask(&mut bridge, "And now?", 2).await?;
     let small = view.room.ok_or("the chat was measured")?;
     let sent = figures(view.context.as_deref()).ok_or("the turn says what it sent")?;
-    assert_eq!(sent.room.map(Room::from), Some(small));
+    assert_eq!(sent.room, Some(small));
 
     bridge.intents.send(Intent::AnswerWith {
         provider: "large".to_owned(),

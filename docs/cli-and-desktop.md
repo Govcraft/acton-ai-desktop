@@ -44,7 +44,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Send a picture you copied out of another app, such as a screenshot | Ctrl+V, or `/paste`. It stands above the box, and Ctrl+Z takes it out. Over SSH only some terminals hand it over | Paste it into the message box. It stands above the box with **Remove** beside it, and goes with your next message, with words or without |
 | See a picture a tool made, such as a graph | Not there: the answer names the file, and you open it yourself | Ask for a graph of something. The picture stands in the answer. It has to be a file in the folder the tools work in. A line under the answer says which ones are not shown, and why |
 | Read code in an answer in colors | Ask for a small Rust program. Keywords, texts, numbers and comments each have a color, in the languages the command knows | The same |
-| Read simple math in an answer | As the model wrote it | Degrees, fractions, powers and the like are written as plain characters, so `$90\%$` reads 90% |
+| Read simple math in an answer | After 0.44.0 the same as the app. In 0.44.0 it stands as the model wrote it | Degrees, fractions, powers and the like are written as plain characters, so `$90\%$` reads 90% |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
 | See a plan before anything is changed | Shift+Tab or `/plan`, then ask for a change. Answer the plan with `y`, `a` to be asked before each change, or Tab to say what should be different. `/go` agrees to a plan the model wrote as its answer | **Plan first** under the message box or `/plan`, then the same request. The plan has a button for each of these. Under an answer that may be a plan there are two of them, and `/go` works too. Shift+Tab moves between the buttons, as it does in any window |
@@ -61,6 +61,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Be told when a message went to the model without the project's rules, or when changed files are not kept | A line under the message, with the reason. It takes a fault to see one | The same, under the message |
 | See all of a long output | Ctrl+O | Click the call, then **Show all** under the result. A long command or change has its own **Show all**, also while it waits for your answer |
 | Change the model | `/model`, then `/model NAME` | The model's name under the message box, then **Use** |
+| Hear what a move to another model means for the chat | `/model NAME` says it before anything happens and waits until you type the name it asks for: that the chat leaves your machines, that the model has room for less, or that it doesn't take the chat's effort or temperature | The window asks before the move when the chat goes to a new place, when it is too long for the model, or when the model doesn't take its effort or temperature. The chat then follows the settings for those, where the command has you change them first. A chat that fits in the smaller model moves without a question |
 | See every model a provider has, and use one the setup does not name | `/model`, then `/model PROVIDER/NAME` | The model's name under the message box, **Show** beside the provider, then **Use**. The field there finds a model on the list, and takes the name of one that isn't. A provider with no list has **Type a name** instead. The app writes the model you use to its own setup file only. It never writes the command's file: when that is your setup, the app remembers the last model you used and gets it ready again at each start and in each new chat |
 | Have several models of one provider | `[providers.claude.models."NAME"]` in the setup file. `/model` lists each | The same table. The list of models shows each after the provider's main one, and **Settings** has a price and a temperature for each. A cap on the provider counts them all |
 | See which provider answers when two have a model of the same name | The bottom row says "qwen3 from local" | The model's name under the message box says the same |
@@ -120,7 +121,7 @@ The app follows edits to the setup file it was started from while it runs, its o
 
 ## Not in the app yet
 
-- **A word before a move to a model with a smaller context** than the one that answers now, or to one that does not take the effort the chat has. The command says what that means for the chat, and waits for a word. In the app the list of models says how much each reads at once, and nothing is asked.
+Nothing that is known of the version the list was read from. What acton-ai's main branch has had since is not looked through in full.
 
 ## Different on purpose
 

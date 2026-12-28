@@ -33,7 +33,6 @@ use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::input::{KeepTyped, ReadTyped, TypedRead};
 use acton_ai::memory::claims_a_change_it_did_not_make;
-use acton_ai::messages::TurnLifecycle;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::{
@@ -64,7 +63,6 @@ use super::intent::Intent;
 use super::look::Look;
 use super::outbox::{Errand, Item, Outbox, Parcel};
 use super::proposal::{About, Proposal, Verdict};
-use super::room::{Gauge, Room};
 use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
@@ -310,8 +308,6 @@ pub struct Front {
     /// Where the window reads the chat from.
     feed: Option<watch::Sender<ChatView>>,
     look: Look,
-    /// How full the chat is.
-    gauge: Gauge,
     /// What the engine last said it has.
     models: roster::Known,
     /// The keeper's revision with the latest change the front heard of. A
@@ -386,7 +382,6 @@ pub fn configure(
         // The chat went back since. None of that is in it any more.
         before.settled = Arc::default();
         before.context = None;
-        before.room = None;
         before.records = None;
         before.back = None;
         before.check = None;
@@ -397,7 +392,6 @@ pub fn configure(
     let models = start.roster.known();
     let model = &mut front.model;
     model.look = Look::of(before.context.clone(), open.recording.is_kept());
-    model.gauge = Gauge::of(before.room, before.answers);
     model.drawing = Drawing::after(&before.settled);
     model.known = drawing::Known {
         caps: if before.caps.is_empty() {
@@ -458,7 +452,6 @@ pub fn configure(
             handle.subscribe::<LimitsChanged>().await;
             handle.subscribe::<PaidBeside>().await;
             handle.subscribe::<CallAnswered>().await;
-            handle.subscribe::<TurnLifecycle>().await;
             if let Some(asked) = asked {
                 asked.send(ListSettings).await;
             }
@@ -620,17 +613,6 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
             }
             Arc::make_mut(&mut actor.model.known.always).insert(tool);
             publish(actor);
-        })
-        // The engine tells of every turn it runs, those of agents too.
-        .mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
-            let Some((turn, room)) = Room::measured(ctx.message()) else {
-                return;
-            };
-            let view = session_of(actor).map(|session| session.view());
-            if view.is_some_and(|view| is_own(&view, turn)) {
-                actor.model.gauge.measured(turn, room);
-                publish(actor);
-            }
         });
 }
 
@@ -1143,7 +1125,6 @@ fn turn_over(actor: &mut Running) {
         model.known.check = open.recording.checker().map(Checking::with);
         model.view = open.session.view();
         model.look = Look::of(None, open.recording.is_kept());
-        model.gauge = Gauge::of(None, model.known.answers.clone());
         model.drawing = Drawing::default();
         model.known.opening = open.nth;
         model.known.typed_before = open.typing.before();
@@ -1925,15 +1906,6 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
     }
 }
 
-/// Whether `turn` is the one that runs in the chat, or the last that did.
-/// What the engine says of a turn can arrive after its end. It never comes
-/// ahead of the view: the session publishes a turn before it asks the model.
-fn is_own(view: &View, turn: &TurnId) -> bool {
-    let running = view.turn.as_ref().map(|running| &running.turn);
-    let last = view.last_turn.as_ref().map(|last| &last.turn);
-    [running, last].contains(&Some(turn))
-}
-
 /// Why a turn has no record, where it should have one.
 fn not_kept(without: &[Without]) -> Option<News> {
     without.iter().find_map(|without| match without {
@@ -2005,9 +1977,6 @@ fn publish(actor: &mut Running) {
     model.known.answers = answers(&model.view.settings, default, &model.models);
     model.known.context = model.look.last().cloned();
     model.known.sent = model.look.shown();
-    let running = model.view.turn.as_ref().map(|running| &running.turn);
-    model.gauge.answered_by(&model.known.answers, running);
-    model.known.room = model.gauge.room();
     model.known.printed = model.printing.as_ref().and_then(|printing| {
         Some(Printed {
             row: printing.row.clone()?,
