@@ -65,7 +65,8 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Change the effort | `/settings effort high --session` | The same list, under **Reasoning effort** |
 | Have the model remember something about the project | Ask "Remember that the next release is called Grey Wagtail", then say yes. Needs 0.44 or newer | The same request, then **Allow once**. The two share what is remembered: open a chat about the same project in the other one and ask for it. A command started with `--config FILE` is an exception: it keeps its facts beside that file, where the app does not look, unless `memory_path` under `[persistence]` names the shared file |
 | Correct or forget a fact | Ask for it, then answer the question, which shows what the fact says now | The same |
-| Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget**. Tags are shown and can't be set there |
+| Go through what is remembered yourself | `acton-ai memory list`, with `add`, `edit` and `forget` beside it. `forget --erase` erases the history too | **Settings**, then **Show what is remembered**, with **Add a fact**, **Correct** and **Forget** |
+| File what is remembered under tags, and find it by them | `acton-ai memory add "The demo is on Thursday" --tag demo`, then `acton-ai memory list --tag demo`. `edit ID --tag` sets other tags and `edit ID --no-tags` takes them away | On the same page: the field under the fact's words takes the tags, with commas between them, when you add or correct a fact. Choose a tag on a fact to see only the facts that have it |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. That covers temperature, price, window, summaries, tool rounds, the caps and approval, for now or saved, and the answer limit, today's date, turn records, file copies, notifications and latest releases, which are saved and count in the next chat you open. The sandbox, unpriced providers and what the app reads by itself are changed in the file |
 | Take a changed setting back | `/settings temperature default` | **Settings**, **Back to what it was** for a change used for now, or **Back to the default** for one in the app's own file |
@@ -107,7 +108,7 @@ The app follows edits to the setup file it was started from while it runs, its o
 
 - **A word before a move to a model with a smaller context** than the one that answers now. The command says that a longer chat will be summarized or cut to fit, and waits for a word. In the app the list of models says how much each reads at once, and nothing is asked.
 - **Colours in the code of an answer.**
-- **Tags on what is remembered about a project.** The app shows them, and only the command sets them. `acton-ai memory log`, `export` and `list --all` are only in the command too.
+- **The history of what is remembered about a project.** `acton-ai memory log`, `export` and `list --all` are only in the command.
 
 ## Different on purpose
 

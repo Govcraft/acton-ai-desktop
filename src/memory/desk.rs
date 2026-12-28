@@ -416,12 +416,12 @@ where
 async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outcome, FactError> {
     let project = project.to_owned();
     match change {
-        Change::Add { content } => {
+        Change::Add { content, tags } => {
             let request = SaveFact {
                 fact: NewFact {
                     project,
                     content,
-                    tags: Vec::new(),
+                    tags,
                     author: person(),
                 },
                 // A person who words a fact means that wording.
@@ -438,13 +438,14 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
             fact,
             revision,
             content,
+            tags,
         } => {
             let request = UpdateFact {
                 project,
                 reference: fact.to_string(),
                 change: FactChange {
                     content: Some(content),
-                    tags: None,
+                    tags: Some(tags),
                 },
                 expected_revision: Some(revision),
                 author: person(),
