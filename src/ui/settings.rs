@@ -217,12 +217,15 @@ pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
     )
 }
 
-/// The button for the way back from a setting's value.
+/// The button for the way back from a setting's value. A cap and a price
+/// have no default: without one there is none.
 #[must_use]
-pub const fn back_label(back: Back) -> &'static str {
-    match back {
-        Back::ToWhatItWas => "Back to what it was",
-        Back::ToTheDefault => "Back to the default",
+pub const fn back_label(entry: &Entry, back: Back) -> &'static str {
+    match (back, &entry.takes) {
+        (Back::ToWhatItWas, _) => "Back to what it was",
+        (Back::ToTheDefault, Takes::Tokens | Takes::Dollars) => "Take the cap away",
+        (Back::ToTheDefault, Takes::Price) => "Take the price away",
+        (Back::ToTheDefault, _) => "Back to the default",
     }
 }
 
@@ -958,8 +961,8 @@ fn the_way_back(entry: &Entry, back: Back, shown: &Shown<'_>, cx: &Context<ChatW
         .as_ref()
         .is_some_and(|asked| asked.standing == Standing::Asking);
     Button::new(SharedString::from(format!("setting-back-{key}")))
-        .label(back_label(back))
-        .accessibility_label(format!("{}: {}", called(entry), back_label(back)))
+        .label(back_label(entry, back))
+        .accessibility_label(format!("{}: {}", called(entry), back_label(entry, back)))
         .ghost()
         .xsmall()
         .disabled(asking)
@@ -1743,6 +1746,23 @@ mod tests {
         }
         assert_eq!(change_label(&first), "Set a price");
         assert_eq!(change_label(&there), "Change");
+    }
+
+    #[test]
+    fn a_cap_and_a_price_are_taken_away_and_anything_else_has_a_default() {
+        for (takes, taken_out) in [
+            (Takes::Tokens, "Take the cap away"),
+            (Takes::Dollars, "Take the cap away"),
+            (Takes::Price, "Take the price away"),
+            (Takes::Whole { least: 1, most: 9 }, "Back to the default"),
+        ] {
+            let entry = Entry {
+                takes,
+                ..Entry::default()
+            };
+            assert_eq!(back_label(&entry, Back::ToTheDefault), taken_out);
+            assert_eq!(back_label(&entry, Back::ToWhatItWas), "Back to what it was");
+        }
     }
 
     #[test]
