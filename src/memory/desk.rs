@@ -184,6 +184,14 @@ impl Default for Desk {
     }
 }
 
+/// An actor that is cut off never gets to `before_stop`, and a store that
+/// was opened for it would stay open.
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.stopping.cancel();
+    }
+}
+
 /// Starts what a front end goes through the facts of the project with that
 /// `folder` belongs to.
 ///
@@ -578,4 +586,25 @@ async fn erased(
         0 => History::Erased,
         copies => History::CopiesLeft(copies),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hard_end::cut_off;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_store_and_the_look_at_it_end_when_the_desk_is_cut_off() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let (mut store, mut look) = (CancellationToken::new(), CancellationToken::new());
+
+        cut_off::<Desk>(&mut app, |desk| {
+            store = desk.stopping.clone();
+            look = desk.following.clone();
+        })
+        .await?;
+
+        assert!(store.is_cancelled() && look.is_cancelled());
+        app.shutdown_all().await
+    }
 }

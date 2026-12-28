@@ -21,6 +21,7 @@ use acton_ai::facade::ActonAIBuilder;
 use acton_ai::prelude::ActonAI;
 use acton_ai::session::next::NotSaid;
 use acton_ai::types::{BatchId, ConversationId};
+use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 
 use super::Turn;
@@ -76,7 +77,7 @@ pub enum NotPlanned {
 /// The engine's actor that makes the runs of a chat.
 #[derive(Clone, Debug)]
 pub struct Runner {
-    runs: ActorHandle,
+    pub(super) runs: ActorHandle,
 }
 
 impl Runner {
@@ -131,30 +132,35 @@ impl Runner {
     ///
     /// A plan that compares needs `now`: the engine starts nothing when the
     /// chat is set otherwise than the plan says.
+    ///
+    /// The runs end with the front, which `stopping` says: they would ask a
+    /// model for nobody. Runs that are over by then are left as they are.
     pub fn begin(
         &self,
         batch: BatchId,
         agreed: Vec<NeedsYes>,
         now: Option<SentWith>,
         front: &ActorHandle,
+        stopping: CancellationToken,
     ) {
-        let start = StartRuns::new(batch, front).agreeing_to(agreed);
+        let start = StartRuns::new(batch.clone(), front).agreeing_to(agreed);
         let start = match now {
             Some(now) => start.set_as(now),
             None => start,
         };
-        self.tell(start, front);
+        let runs = front.create_envelope(Some(self.runs.reply_address()));
+        drop(front.tracker().spawn(async move {
+            runs.send(start).await;
+            stopping.cancelled().await;
+            runs.send(StopRuns::new(batch)).await;
+        }));
     }
 
     /// Stops the runs of `batch`. What they had not answered is lost.
     pub fn stop(&self, batch: BatchId, front: &ActorHandle) {
-        self.tell(StopRuns::new(batch), front);
-    }
-
-    fn tell(&self, message: impl ActonMessage, front: &ActorHandle) {
-        let envelope = front.create_envelope(Some(self.runs.reply_address()));
+        let runs = front.create_envelope(Some(self.runs.reply_address()));
         drop(front.tracker().spawn(async move {
-            envelope.send(message).await;
+            runs.send(StopRuns::new(batch)).await;
         }));
     }
 }
@@ -166,5 +172,49 @@ async fn worked_in(turn: &Turn) -> Result<PathBuf, AgainErrorKind> {
     match tokio::fs::metadata(&workspace).await {
         Ok(found) if found.is_dir() => Ok(workspace),
         _ => Err(AgainErrorKind::WorkspaceGone { workspace }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_reactive::prelude::runtime::mpsc;
+    use acton_reactive::prelude::runtime::time::timeout;
+
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[acton_actor]
+    struct Anyone;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_are_stopped_when_there_is_no_front_for_them_any_more() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let (said, mut hears) = mpsc::unbounded_channel();
+        let stops = said.clone();
+        let mut runs = app.new_actor::<Anyone>();
+        runs.mutate_on_sync::<StartRuns>(move |_, ctx| {
+            // The test reads it as long as it runs.
+            let _ = said.send(("start", ctx.message().batch.clone()));
+        })
+        .mutate_on_sync::<StopRuns>(move |_, ctx| {
+            let _ = stops.send(("stop", ctx.message().batch.clone()));
+        });
+        let runner = Runner {
+            runs: runs.start().await,
+        };
+        let front = app.new_actor::<Anyone>().start().await;
+        let stopping = CancellationToken::new();
+        let batch = BatchId::new();
+
+        runner.begin(batch.clone(), Vec::new(), None, &front, stopping.clone());
+        let first = timeout(PATIENCE, hears.recv()).await?;
+        assert_eq!(first, Some(("start", batch.clone())));
+        assert!(hears.try_recv().is_err(), "nobody stopped them yet");
+        stopping.cancel();
+
+        let then = timeout(PATIENCE, hears.recv()).await?;
+        assert_eq!(then, Some(("stop", batch)));
+        app.shutdown_all().await
     }
 }

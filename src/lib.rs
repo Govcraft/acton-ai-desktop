@@ -47,6 +47,8 @@ pub mod copies;
 pub mod engine;
 pub mod evals;
 pub mod first_model;
+#[cfg(test)]
+mod hard_end;
 pub mod instructions;
 pub mod library;
 pub mod memory;

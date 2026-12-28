@@ -49,12 +49,20 @@ const KEEP_WAIT: Duration = Duration::from_secs(30);
 const PROPOSE_WAIT: Duration = Duration::from_secs(600);
 
 /// One asking of a model, for whoever may give it up.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Asking {
     given_up: CancellationToken,
 }
 
 impl Asking {
+    /// One that is given up with whoever asks, which `stopping` says.
+    #[must_use]
+    pub fn until(stopping: &CancellationToken) -> Self {
+        Self {
+            given_up: stopping.child_token(),
+        }
+    }
+
     /// Nobody waits for the answer any longer.
     pub fn give_up(&self) {
         self.given_up.cancel();
@@ -337,4 +345,62 @@ impl Checker {
 fn unread(error: &AskError) -> Arc<str> {
     tracing::warn!(%error, "the engine did not say what is on record");
     Arc::from(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_reactive::prelude::runtime::mpsc;
+    use acton_reactive::prelude::runtime::time::timeout;
+
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// Stands in for the engine's cases, and never has an answer.
+    #[acton_actor]
+    struct Asked {
+        /// Kept, so that who asked goes on waiting.
+        owed: Vec<OutboundEnvelope>,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_model_is_asked_for_a_check_when_nobody_waits_for_it() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let (said, mut hears) = mpsc::unbounded_channel();
+        let skips = said.clone();
+        let mut cases = app.new_actor::<Asked>();
+        cases
+            .mutate_on_sync::<ProposeCheck>(move |actor, ctx| {
+                actor.model.owed.push(ctx.reply_envelope());
+                // The test reads it as long as it runs.
+                let _ = said.send(("ask", Some(ctx.message().request.clone())));
+            })
+            .mutate_on_sync::<SkipCheck>(move |_, ctx| {
+                let _ = skips.send(("skip", ctx.message().request.clone()));
+            });
+        let cases = cases.start().await;
+        let checker = Checker {
+            desk: Desk {
+                cases: cases.clone(),
+                records: cases.clone(),
+                dataset: Arc::from(Path::new(DATASET)),
+                asks_a_model: true,
+                runner: Runner { runs: cases },
+            },
+            conversation: ConversationId::new(),
+        };
+        let stopping = CancellationToken::new();
+        let asking = Asking::until(&stopping);
+        let asked = tokio::spawn(async move { checker.propose(TurnId::new(), asking).await });
+
+        let Some(("ask", request)) = timeout(PATIENCE, hears.recv()).await? else {
+            anyhow::bail!("the model was to be asked first");
+        };
+        stopping.cancel();
+
+        let then = timeout(PATIENCE, hears.recv()).await?;
+        assert_eq!(then, Some(("skip", request)));
+        asked.abort();
+        app.shutdown_all().await
+    }
 }
