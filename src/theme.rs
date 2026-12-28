@@ -387,8 +387,8 @@ pub mod size {
     pub const FIGURES: Pixels = px(640.0);
     /// A column of short figures, such as what something cost.
     pub const COLUMN: Pixels = px(76.0);
-    /// A column of longer ones: a share with the doubt about it.
-    pub const COLUMN_WIDE: Pixels = px(92.0);
+    /// A column of longer ones: a share and where it most likely is.
+    pub const COLUMN_WIDE: Pixels = px(148.0);
     /// The place at the end of a row for the button that unfolds it.
     pub const COLUMN_FOLD: Pixels = px(44.0);
     /// The narrowest window that shows figures in columns. In a narrower one

@@ -982,7 +982,7 @@ fn took_over(setup: &Setup) -> String {
 }
 
 /// A size in MB, to a tenth where it is less than one.
-fn megabytes(bytes: u64) -> String {
+pub fn megabytes(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
     if bytes >= MB {
         return format!("{} MB", bytes.saturating_add(MB / 2) / MB);

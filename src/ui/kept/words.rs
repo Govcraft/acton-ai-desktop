@@ -6,7 +6,7 @@ use std::time::Duration;
 use acton_ai::approval::make_safe;
 use acton_ai::case::Case;
 use acton_ai::eval::{
-    Answers, Comparison, DatasetFile, EvalNotice, TrialFailure, TrialOutcome, TrialResult,
+    Answers, Comparison, DatasetFile, EvalNotice, Summary, TrialFailure, TrialOutcome, TrialResult,
 };
 use acton_ai::types::TurnId;
 
@@ -48,6 +48,29 @@ pub(super) fn answers(number: usize) -> String {
 /// `83%`.
 fn percent(part: f64) -> String {
     format!("{:.0}%", part * 100.0)
+}
+
+/// Where the share that passed most likely is, as the engine works it out:
+/// the least and the most.
+pub(super) fn likely(summary: &Summary) -> Option<(String, String)> {
+    let interval = summary.interval()?;
+    Some((percent(interval.low), percent(interval.high)))
+}
+
+/// The share that passed of what could be judged, and how far to trust it.
+fn share(summary: &Summary) -> Option<String> {
+    let share = percent(summary.rate_of_judged()?);
+    let Some((low, high)) = likely(summary) else {
+        return Some(share);
+    };
+    let more = if summary.cases == 1 {
+        "Asked many more times,"
+    } else {
+        "With many more questions of the same kind,"
+    };
+    Some(format!(
+        "{share}. {more} it would most likely be between {low} and {high}"
+    ))
 }
 
 /// The name of the way to the page, where the project has something to ask.
@@ -200,7 +223,7 @@ pub(super) fn dollars(paid: Paid) -> Option<String> {
 
 /// When an earlier asking was.
 pub(super) fn when(earlier: &Earlier, now: u64) -> String {
-    match format::ago(&earlier.results.started_at, now) {
+    match format::ago(&earlier.results().started_at, now) {
         unknown if unknown.is_empty() => "the last time".to_owned(),
         ago => ago,
     }
@@ -269,13 +292,17 @@ pub(super) fn notice(notice: &EvalNotice) -> Option<String> {
             many(*cases, "question goes", "questions go"),
             names(tools)
         )),
+        EvalNotice::WorksInPlace => Some(
+            "The tools can change files, and an answer can find what was done for an earlier one."
+                .to_owned(),
+        ),
         _ => None,
     }
 }
 
 /// An earlier asking to compare with.
 pub fn earlier(earlier: &Earlier, now: u64) -> String {
-    let share = match earlier.results.answers() {
+    let share = match earlier.results().answers() {
         Answers { judged: 0, .. } => "none could be judged".to_owned(),
         Answers { right, judged, .. } => format!("{right} of {judged} passed"),
     };
@@ -394,24 +421,25 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
         not_judged: untold,
         ..
     } = together(view.questions());
-    let passed = match (judged, untold) {
-        (0, _) => None,
-        (_, 0) => Some(match over.of_one() {
-            Some(results) if over.ending == Ending::Finished => format!(
-                "{right} of {} passed: {}.",
+    // A part of the answers has no share: the rest could change it.
+    let whole = over.of_one().filter(|_| over.ending == Ending::Finished);
+    let share = whole.and_then(|results| share(&results.summary));
+    let passed = match (judged, untold, share) {
+        (0, ..) => None,
+        (_, 0, Some(share)) => Some(format!("{right} of {} passed: {share}.", answers(judged))),
+        (1, 0, None) => {
+            let what = if right == 1 { "passed" } else { "failed" };
+            Some(format!("The one that came {what}."))
+        }
+        (_, 0, None) => Some(format!("{right} of the {} passed.", answers(judged))),
+        (_, _, share) => {
+            let share = share.map(|share| format!(": {share}"));
+            Some(format!(
+                "{right} of the {} that could be judged passed{}.",
                 answers(judged),
-                percent(results.summary.pass_rate)
-            ),
-            _ if judged == 1 => {
-                let what = if right == 1 { "passed" } else { "failed" };
-                format!("The one that came {what}.")
-            }
-            _ => format!("{right} of the {} passed.", answers(judged)),
-        }),
-        _ => Some(format!(
-            "{right} of the {} that could be judged passed.",
-            answers(judged)
-        )),
+                share.unwrap_or_default()
+            ))
+        }
     };
     let last = model.last.as_deref().filter(|_| compares);
     let kept = over
@@ -489,7 +517,7 @@ fn compared(model: &Asks, last: &Earlier, over: &Over, untold: usize, now: u64) 
     }
     let results = over.of_one()?;
     let comparison = results.comparison.as_ref()?;
-    let untold_then = last.results.answers().not_judged > 0;
+    let untold_then = last.results().answers().not_judged > 0;
     let when = when(last, now);
     let shares = if untold > 0 || untold_then {
         format!(
@@ -643,7 +671,6 @@ pub fn refused(tools: &[impl AsRef<str>]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use acton_ai::eval::EvalResults;
@@ -653,7 +680,7 @@ mod tests {
     use super::*;
     use crate::evals::came::Trial;
     use crate::evals::came::tests::result;
-    use crate::evals::shelf::tests::results;
+    use crate::evals::shelf::tests::{earlier as earlier_with, results};
     use crate::evals::state::{self, Asked, Results, Turn};
 
     const NOW: u64 = 1_798_466_400;
@@ -683,10 +710,7 @@ mod tests {
 
     /// The last time the questions `a` and `b` were asked, once each.
     fn last() -> Arc<Earlier> {
-        Arc::new(Earlier {
-            results: read(results("chat", &["a", "b"])),
-            file: PathBuf::from("results.json"),
-        })
+        Arc::new(earlier_with(&results("chat", &["a", "b"])))
     }
 
     fn over(ending: Ending) -> Over {
@@ -938,6 +962,47 @@ mod tests {
             "The results did not take the place of the earlier ones: access was denied. Both are \
              kept."
         );
+    }
+
+    #[test]
+    fn an_outage_does_not_lower_the_share() {
+        let said = |cases: &[&str], down: bool| {
+            let mut all = results("chat", cases);
+            if down {
+                all["cases"][0]["passed"] = json!(0);
+                all["cases"][0]["trials"][0]["passed"] = json!(false);
+                all["cases"][0]["trials"][0]["error"] =
+                    json!({"kind": "provider", "message": "it is down"});
+                all["summary"]["passed"] = json!(cases.len() - 1);
+                all["summary"]["not_judged"] = json!(1);
+                all["summary"]["pass_rate"] = json!(0.5);
+                all["summary"]["judged_rate"] = json!(1.0);
+                all["summary"]["judged_cases"] = json!(cases.len() - 1);
+            }
+            let right = [result(1, true, None)];
+            let first = [result(1, !down, down.then_some("provider"))];
+            let questions: Vec<_> = cases
+                .iter()
+                .enumerate()
+                .map(|(at, id)| (*id, if at == 0 { &first[..] } else { &right[..] }))
+                .collect();
+            let over = Over {
+                results: of_one(all),
+                ..over(Ending::Finished)
+            };
+            sums(&view(&questions), &plan(cases, |_| {}), &over, NOW)[0].clone()
+        };
+        assert_eq!(
+            said(&["a", "b"], false),
+            "2 of 2 answers passed: 100%. With many more questions of the same kind, it would \
+             most likely be between 34% and 100%."
+        );
+        assert_eq!(
+            said(&["a", "b"], true),
+            "1 of the 1 answer that could be judged passed: 100%. With many more questions of \
+             the same kind, it would most likely be between 21% and 100%."
+        );
+        assert!(said(&["a"], false).contains("Asked many more times, it would most likely be"));
     }
 
     /// What is said of a comparison with this in it.

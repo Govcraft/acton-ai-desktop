@@ -287,7 +287,7 @@ async fn several_models_answer_the_same_questions_side_by_side() -> Outcome {
     // What changes something needs a yes, and nobody is there to give it.
     assert!(!is_said(|notice| matches!(
         notice,
-        LineupNotice::WorkInCopies
+        LineupNotice::WorkInCopies { .. }
     )));
     // Both are on this machine, so nobody has to be asked about a place.
     assert!(plan.models().iter().all(|asks| asks.new.is_none()));
@@ -366,7 +366,9 @@ async fn models_that_can_change_files_do_so_in_copies() -> Outcome {
     let Whom::Several { notices, .. } = &plan.whom else {
         return Err("two were picked".into());
     };
-    assert!(notices.contains(&LineupNotice::WorkInCopies), "{notices:?}");
+    let mut copies = notices.iter();
+    let has_copies = copies.any(|notice| matches!(notice, LineupNotice::WorkInCopies { .. }));
+    assert!(has_copies, "{notices:?}");
     let (view, _) = asking.ask(&plan).await?;
     let passed = view.asked.iter().map(|asked| &asked.questions);
     let passed = passed.map(|questions| standing(questions, Stands::Passed));
@@ -500,7 +502,7 @@ async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     let mut asking = rig.open(&model, "").await?;
     let plan = asking.plan(times(1)).await?;
     let last = alone(&plan)?.0.last.clone().ok_or("there is a last one")?;
-    assert_eq!(last.file, file);
+    assert_eq!(last.file(), file);
     let then = last.of_case("count").ok_or("it was asked")?;
     assert_eq!((then.right, then.judged), (1, 1));
     // Looking at it without the comparison makes a plan of its own.
