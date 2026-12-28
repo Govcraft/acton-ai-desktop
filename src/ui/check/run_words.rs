@@ -21,7 +21,7 @@ use crate::trust::shown::one_line;
 use crate::ui::format;
 
 /// The most of an answer's first line that stands in its row.
-pub(super) const LINE_MAX: usize = 160;
+pub const LINE_MAX: usize = 160;
 
 /// What running it as it was asked answers.
 pub const ABOUT: &str = "This asks the question again as this turn asked it, with the messages \
@@ -93,7 +93,7 @@ pub fn in_all(plan: &RunPlan) -> Option<String> {
 }
 
 /// A model, and where it answers.
-pub(super) fn whom(model: &str, provider: &str, location: &ProviderLocation) -> String {
+pub fn whom(model: &str, provider: &str, location: &ProviderLocation) -> String {
     format!(
         "{} through {}, {}",
         make_safe(model),
@@ -293,7 +293,7 @@ pub fn reason(why: NeedsYes) -> String {
 }
 
 /// `text` with a capital at its start and a full stop at its end.
-fn sentence(text: &str) -> String {
+pub fn sentence(text: &str) -> String {
     let text = make_safe(text);
     let mut rest = text.chars();
     let first = rest.next().map(char::to_uppercase);
@@ -327,12 +327,17 @@ pub(super) fn spends(plan: &RunPlan) -> bool {
 
 pub(super) fn starts(times: &str, asks: bool, spends: bool, here: bool) -> String {
     let yes = if asks { "Yes, run it" } else { "Run it" };
-    let money = match (spends, here) {
+    format!("{yes} {times}{}", money(spends, here))
+}
+
+/// What a button adds that has a model asked. `spends` says that this is
+/// known to cost money, and `here` that the model is on this machine.
+pub const fn money(spends: bool, here: bool) -> &'static str {
+    match (spends, here) {
         (true, _) => " (this spends money)",
         (false, true) => "",
         (false, false) => " (this can spend money)",
-    };
-    format!("{yes} {times}{money}")
+    }
 }
 
 /// That there is no plan, and why.

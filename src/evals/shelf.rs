@@ -13,9 +13,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use acton_ai::eval::{Baseline, EvalResults};
+use acton_ai::eval::{Baseline, EvalResults, TrialResult};
 use mti::prelude::*;
 
+use super::came;
 use crate::library::owner;
 
 /// The file the engine writes the results into.
@@ -47,12 +48,23 @@ impl Earlier {
         Baseline::of(self.file.display().to_string(), &self.results)
     }
 
-    /// How many of a question's trials passed then, and how many there
-    /// were. `None` for a question it did not have.
+    /// Every answer there was.
+    pub fn answers(&self) -> impl Iterator<Item = &TrialResult> {
+        self.results.cases.iter().flat_map(|case| &case.trials)
+    }
+
+    /// The model that answered, where the engine wrote it down.
+    #[must_use]
+    pub fn model(&self) -> Option<&str> {
+        self.results.provider.get("model")?.as_str()
+    }
+
+    /// How many of a question's answers passed then, and how many could be
+    /// judged. `None` for a question it did not have, or had no answer to.
     #[must_use]
     pub fn of_case(&self, case: &str) -> Option<(usize, usize)> {
         let found = self.results.cases.iter().find(|then| then.id == case)?;
-        Some((found.passed, found.trials.len()))
+        Some(came::passed(&found.trials)).filter(|(_, judged)| *judged > 0)
     }
 }
 
@@ -198,6 +210,8 @@ pub(crate) mod tests {
         assert_eq!(earlier.file, last.join(RESULTS));
         assert_eq!(earlier.of_case("b"), Some((1, 1)));
         assert_eq!(earlier.of_case("c"), None);
+        assert_eq!(earlier.answers().count(), 2);
+        assert_eq!(earlier.model(), Some("model-a"));
         assert_eq!(shelf.last("chat", &["c"]), None, "they share no question");
         assert_eq!(shelf.last("other", &["a"]), None);
     }

@@ -35,6 +35,7 @@ use super::shelf::{self, Earlier, Shelf};
 use super::state::{
     AskedAs, Choice, Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Plan, Sent,
 };
+use crate::caps::{self, PaidBeside};
 use crate::chat::state::{Answers, ChatView};
 use crate::checks::DATASET;
 use crate::checks::runs::LaunchedWith;
@@ -310,6 +311,11 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
     })
     .mutate_on::<Prepared>(|actor, ctx| {
         let Prepared { attempt, result } = ctx.message().clone();
+        // One that another took the place of is let go of already. It must
+        // not push out what the person sees now.
+        if !actor.model.state.awaits(attempt) {
+            return Reply::ready();
+        }
         let planned = result.map(|made| {
             let plan = Arc::clone(&made.plan);
             actor.model.made = Some(made);
@@ -354,7 +360,7 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
         } = ctx.message().clone();
         let (case, result) = (Arc::from(case), Arc::new(result));
         advance(actor, Event::TrialEnded { id, case, result });
-        Reply::ready()
+        Reply::pending(paid_beside(actor))
     })
     .mutate_on::<EvaluationOver>(|actor, ctx| {
         let over = ctx.message();
@@ -366,13 +372,21 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
             not_written: over.not_written.as_deref().map(Arc::from),
         };
         advance(actor, Event::Ended(id, Arc::new(over)));
-        Reply::ready()
+        Reply::pending(paid_beside(actor))
     });
 
     desk.before_stop(|actor| {
         actor.model.stopping.cancel();
         Reply::ready()
     });
+}
+
+/// Says to whoever shows what is left of the caps that there is less now.
+fn paid_beside(
+    actor: &ManagedActor<Started, Desk>,
+) -> impl Future<Output = ()> + Send + Sync + 'static {
+    let broker = actor.broker().clone();
+    async move { broker.broadcast(PaidBeside).await }
 }
 
 fn ended(ending: &EvaluationEnding) -> Ending {
@@ -578,6 +592,7 @@ async fn prepare(
         at_once,
         location,
         priced: kit.ai.is_priced(&facts.provider),
+        left: left_of_the_cap(&kit.ai).await,
         provider: Arc::from(facts.provider),
         model: facts.model.map(Arc::from),
         last,
@@ -591,6 +606,12 @@ async fn prepare(
         told,
     };
     Ok((evaluation, made, folder))
+}
+
+/// What is left of the engine's spend cap, where it has one and says so.
+async fn left_of_the_cap(ai: &ActonAI) -> Option<u64> {
+    let spend = caps::spent(&caps::usage(ai).await?)?;
+    spend.cap.map(|cap| cap.saturating_sub(spend.spent))
 }
 
 /// The provider that is asked, where the choice or the setup names one.

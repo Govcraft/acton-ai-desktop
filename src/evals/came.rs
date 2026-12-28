@@ -50,6 +50,17 @@ pub fn counts(result: &TrialResult) -> Counts {
     }
 }
 
+/// How many of these answers were right, and how many could be judged.
+pub fn passed<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> (usize, usize) {
+    results
+        .into_iter()
+        .fold((0, 0), |(right, judged), result| match counts(result) {
+            Counts::Right => (right + 1, judged + 1),
+            Counts::Wrong => (right, judged + 1),
+            Counts::Untold => (right, judged),
+        })
+}
+
 /// One asking of a question.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trial {
@@ -119,6 +130,32 @@ pub fn standing(questions: &[Question], wanted: Stands) -> usize {
         .count()
 }
 
+/// What answers cost, as far as the engine knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Paid {
+    /// In millionths of a dollar.
+    pub microusd: u64,
+    /// How many answers have no known cost.
+    pub unknown: usize,
+}
+
+/// What these answers cost together.
+#[must_use]
+pub fn paid<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Paid {
+    results
+        .into_iter()
+        .fold(Paid::default(), |paid, result| match result.cost_microusd {
+            Some(cost) => Paid {
+                microusd: paid.microusd.saturating_add(cost),
+                ..paid
+            },
+            None => Paid {
+                unknown: paid.unknown + 1,
+                ..paid
+            },
+        })
+}
+
 /// The tools whose calls were refused in a run because nobody is asked, each
 /// once.
 #[must_use]
@@ -183,6 +220,28 @@ pub(crate) mod tests {
         assert_eq!(question(&[right, down]).stands(), Stands::Untold);
         assert_eq!(question(&[down, wrong]).stands(), Stands::Failed);
         assert_eq!(question(&[]).stands(), Stands::Unasked);
+    }
+
+    #[test]
+    fn a_share_leaves_out_the_answers_that_could_not_be_judged() {
+        let right = result(1, true, None);
+        let wrong = result(2, false, None);
+        let down = result(3, false, Some("provider"));
+
+        assert_eq!(passed([&right, &wrong, &down, &right]), (2, 3));
+        assert_eq!(passed([&down]), (0, 0));
+    }
+
+    #[test]
+    fn what_answers_cost_says_how_many_have_no_known_cost() {
+        let mut priced = result(1, true, None);
+        priced.cost_microusd = Some(700);
+        let free = result(2, true, None);
+
+        let paid = paid([&priced, &free, &priced]);
+
+        assert_eq!((paid.microusd, paid.unknown), (1400, 1));
+        assert_eq!(super::paid([]), Paid::default());
     }
 
     #[test]

@@ -514,7 +514,9 @@ fn the_turn(batch: &Batch, turn: &Turn, palette: Palette) -> Div {
     )
 }
 
-fn two_lines(
+/// A row: its name, how it stands, its figures and a button, with a line
+/// under them.
+pub(in crate::ui) fn two_lines(
     name: &str,
     (stands, color): (&'static str, Hsla),
     figures: Option<String>,

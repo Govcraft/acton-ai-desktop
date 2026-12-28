@@ -92,6 +92,9 @@ pub struct Plan {
     pub location: ProviderLocation,
     /// Whether the engine has a price for it.
     pub priced: bool,
+    /// What is left of the spend cap, in millionths of a dollar. `None`
+    /// where there is none.
+    pub left: Option<u64>,
     /// The last results of the same questions asked the same way.
     pub last: Option<Arc<Earlier>>,
     /// Whether the answers are compared with those.
@@ -461,8 +464,14 @@ impl EvalsState {
         Some(Effect::Prepare(self.attempt, self.choice.clone()))
     }
 
+    /// Whether the plan with this number is still waited for.
+    #[must_use]
+    pub fn awaits(&self, attempt: u64) -> bool {
+        attempt == self.attempt && self.stage == Stage::Preparing
+    }
+
     fn planned(&mut self, attempt: u64, made: Result<Arc<Plan>, Arc<str>>) -> Option<Effect> {
-        if attempt != self.attempt || self.stage != Stage::Preparing {
+        if !self.awaits(attempt) {
             return None;
         }
         self.stage = match made {
@@ -558,7 +567,7 @@ impl EvalsState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use super::super::came::Stands;
@@ -578,7 +587,8 @@ mod tests {
         Arc::new(file)
     }
 
-    fn plan(cases: &[&str]) -> Arc<Plan> {
+    /// What asking these questions three times each would do.
+    pub(crate) fn plan(cases: &[&str]) -> Arc<Plan> {
         Arc::new(Plan {
             id: EvalId::new(),
             questions: file(cases),
@@ -591,6 +601,7 @@ mod tests {
             at_once: 1,
             location: ProviderLocation::ThisMachine,
             priced: false,
+            left: None,
             last: None,
             compares: true,
             leaves_out_instructions: false,

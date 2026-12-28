@@ -458,7 +458,7 @@ fn place(sent: &ContextAt, number: Option<usize>, cx: &Context<ChatWindow>) -> D
 }
 
 /// What there is to say of the turn: its figures, or why there are none.
-fn of_the_turn(sent: &ContextSent, palette: Palette) -> Vec<Div> {
+pub(super) fn of_the_turn(sent: &ContextSent, palette: Palette) -> Vec<Div> {
     match sent {
         ContextSent::Request(figures) => drawn(figures, palette),
         without => none_of(without)

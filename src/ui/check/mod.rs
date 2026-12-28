@@ -11,9 +11,9 @@
 
 mod beside;
 mod beside_words;
-mod run_words;
+pub(super) mod run_words;
 mod runs;
-mod words;
+pub(super) mod words;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Div, Entity, FocusHandle, SharedString, Subscription,
-    Window, div,
+    WeakEntity, Window, div,
 };
 
 use super::calls::block;
@@ -40,7 +40,7 @@ use crate::checks::draft::{self, Judged, Kind, Line, Stands};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
 pub(super) use run_words::over_the_box;
-pub(super) use runs::stop_here;
+pub(super) use runs::{stop_here, two_lines};
 
 /// The page's name, on the button that opens it and at its top.
 pub const NAME: &str = "Check this answer";
@@ -57,6 +57,9 @@ struct Field {
 /// The page, without its name and the way back.
 pub(super) struct CheckPage {
     intents: Intents,
+    /// The window with the page that asks the kept questions, where there
+    /// is one.
+    to_the_kept: Option<WeakEntity<ChatWindow>>,
     checking: Option<Checking>,
     /// The number of the turn at hand in the chat, where that is known.
     number: Option<usize>,
@@ -76,9 +79,10 @@ pub(super) struct CheckPage {
 }
 
 impl CheckPage {
-    pub(super) fn new(intents: Intents) -> Self {
+    pub(super) fn new(intents: Intents, to_the_kept: Option<WeakEntity<ChatWindow>>) -> Self {
         Self {
             intents,
+            to_the_kept,
             checking: None,
             number: None,
             fields: Vec::new(),
@@ -92,17 +96,18 @@ impl CheckPage {
     }
 
     /// Takes in what the front says. `number` finds a turn's place in the
-    /// chat.
+    /// chat. Says whether a question was kept.
     pub(super) fn take(
         &mut self,
         checking: Option<&Checking>,
         number: impl FnOnce(&TurnId) -> Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.checking.as_ref() == checking {
-            return;
+            return false;
         }
+        let has_kept_one = keeps_another(self.checking.as_ref(), checking);
         self.checking = checking.cloned();
         let turn = checking.and_then(|checking| checking.turn.clone());
         self.number = turn.as_ref().and_then(|turn| number(&turn.id));
@@ -122,6 +127,7 @@ impl CheckPage {
             }
         }
         self.judge(cx);
+        has_kept_one
     }
 
     /// Puts away what was written for the last turn and takes out what
@@ -378,7 +384,7 @@ impl CheckPage {
             Keeping::No => None,
             Keeping::UnderWay(_) => Some(sent::quiet("Keeping it.", palette)),
             Keeping::Failed(why) => Some(said(words::not_kept(why), palette.warn)),
-            Keeping::Done { kept, .. } => Some(done(kept, palette)),
+            Keeping::Done { kept, .. } => Some(self.done(kept, palette)),
         };
         sent::section(
             "KEEP IT",
@@ -386,9 +392,9 @@ impl CheckPage {
                 .gap(space::S4)
                 .child(sent::quiet(
                     format!(
-                        "The question goes to {file} with these checks. The acton-ai command can \
-                         then ask it again after a change to a prompt or a model, and say \
-                         whether the answer is still right."
+                        "The question goes to {file} with these checks. It can then be asked \
+                         again after a change to a prompt or a model, here or by the acton-ai \
+                         command, to see whether the answer is still right."
                     ),
                     palette,
                 ))
@@ -397,6 +403,49 @@ impl CheckPage {
                 .children(outcome),
             palette,
         )
+    }
+
+    /// The case as it was kept, and what to do with it.
+    fn done(&self, kept: &Arc<Kept>, palette: Palette) -> Div {
+        let command = words::command(&kept.dataset, &kept.made.asks_first);
+        let copied = command.clone();
+        let notes = words::notes(kept)
+            .into_iter()
+            .map(|note| sent::quiet(note, palette));
+        let ask = self.to_the_kept.clone().map(|chat| {
+            Button::new("check-ask-kept")
+                .label("Ask the kept questions")
+                .outline()
+                .xsmall()
+                .on_click(move |_, window, cx| {
+                    // Fails only when the window has closed.
+                    let _ = chat.update(cx, |chat, cx| chat.toggle_kept(window, cx));
+                })
+        });
+        v_flex()
+            .gap(space::S4)
+            .child(said(
+                words::kept(kept, chrome::home().as_deref()),
+                palette.text,
+            ))
+            .children(ask.map(|ask| h_flex().child(ask)))
+            .child(sent::quiet(
+                "This asks every question in the file again, with the command's own setup:",
+                palette,
+            ))
+            .child(block("check-command", &command))
+            .child(
+                h_flex().child(
+                    Button::new("check-copy-command")
+                        .label("Copy the command")
+                        .outline()
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                        }),
+                ),
+            )
+            .children(notes)
     }
 }
 
@@ -438,7 +487,7 @@ impl Render for CheckPage {
     }
 }
 
-fn said(words: impl Into<SharedString>, color: gpui_kit::Hsla) -> Div {
+pub(super) fn said(words: impl Into<SharedString>, color: gpui_kit::Hsla) -> Div {
     div()
         .typeset(Type::UI)
         .text_color(color)
@@ -556,42 +605,17 @@ fn proposing(checking: &Checking, palette: Palette, cx: &Context<CheckPage>) -> 
     Some(v_flex().child(row))
 }
 
-/// The case as it was kept, and what to do with it.
-fn done(kept: &Arc<Kept>, palette: Palette) -> Div {
-    let command = words::command(&kept.dataset, &kept.made.asks_first);
-    let copied = command.clone();
-    let notes = words::notes(kept)
-        .into_iter()
-        .map(|note| sent::quiet(note, palette));
-    v_flex()
-        .gap(space::S4)
-        .child(said(
-            words::kept(kept, chrome::home().as_deref()),
-            palette.text,
-        ))
-        .child(sent::quiet(
-            "This asks every question in the file again, with the command's own setup:",
-            palette,
-        ))
-        .child(block("check-command", &command))
-        .child(
-            h_flex().child(
-                Button::new("check-copy-command")
-                    .label("Copy the command")
-                    .outline()
-                    .xsmall()
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                    }),
-            ),
-        )
-        .children(notes)
+/// Whether a question was kept between `was` and `is`.
+fn keeps_another(was: Option<&Checking>, is: Option<&Checking>) -> bool {
+    let now = is.map(|checking| &checking.keeping);
+    matches!(now, Some(Keeping::Done { .. })) && now != was.map(|checking| &checking.keeping)
 }
 
-/// The page, in the place of the chat. A chat that waits for the person
-/// says so above it, as it does above the settings.
-pub(super) fn pane(
-    page: &Entity<CheckPage>,
+/// A page with its name, in the place of the chat. A chat that waits for
+/// the person says so above it, as it does above the settings.
+pub(super) fn pane<P: Render>(
+    name: &'static str,
+    page: &Entity<P>,
     chat: Option<&Behind>,
     focus: &FocusHandle,
     palette: Palette,
@@ -607,7 +631,7 @@ pub(super) fn pane(
         )
         .child(
             div()
-                .id("check-pane")
+                .id(name)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -617,7 +641,7 @@ pub(super) fn pane(
                     v_flex()
                         .max_w(size::FIGURES)
                         .gap(space::S6)
-                        .child(sent::head(NAME, cx))
+                        .child(sent::head(name, cx))
                         .child(page.clone()),
                 ),
         )
