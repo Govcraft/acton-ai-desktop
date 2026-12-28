@@ -10,6 +10,7 @@ use acton_ai::approval::SETTINGS_TOOL;
 use acton_ai::kept_files::{
     FileNow, FileWas, KeptFiles, KeptFilesConfig, ListChanges, TurnChanges,
 };
+use acton_ai::pictures::Standing;
 use acton_ai::prelude::ActorHost;
 use acton_ai::session::back::{Did, Done};
 use acton_ai::types::ConversationId;
@@ -24,6 +25,8 @@ use acton_ai_desktop::opening::Again;
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
 use acton_reactive::prelude::*;
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use serde_json::json;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -34,6 +37,10 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The first bytes of a PNG picture, which is all that is looked at.
 const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";
+
+/// A whole PNG picture of one point.
+const A_POINT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mM4kKAAAAMkAUF3\
+                       KRqJAAAAAElFTkSuQmCC";
 
 const BEFORE: &str = "what the person wrote\n";
 const AFTER: &str = "what the model wrote\n";
@@ -770,6 +777,58 @@ async fn the_chat_and_the_files_go_back_together() -> Outcome {
     .await?;
     let last = model.requests().pop().ok_or("nothing was sent")?;
     assert!(!serde_json::to_string(&last["messages"])?.contains("notes.txt"));
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+/// The chat has another session after it went back. What reads the pictures
+/// has to look at that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_is_shown_in_a_chat_that_went_back() -> Outcome {
+    let [first, first_said] = writes("notes.txt");
+    let graph = Round::text("![A graph](graph.png)");
+    let model = MockServer::start(vec![first, first_said, graph]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let graph = BASE64_STANDARD.decode(A_POINT)?;
+    std::fs::write(folder.path().join("graph.png"), graph)?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    changed(&mut bridge).await?;
+    offered(&mut bridge, 0).await?;
+    bridge.intents.send(Intent::PutBack {
+        also: Vec::new(),
+        and_the_chat: true,
+    });
+    earlier(&mut bridge).await?;
+
+    bridge.intents.send(Intent::Submit {
+        text: "Draw me a graph.".to_owned(),
+    });
+    let view = until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    let mut pictures = engine.pictures();
+    let looked_at = async {
+        loop {
+            let hung = pictures.latest().of(&view.settled[1].id).cloned();
+            match hung.as_deref() {
+                Some([one]) if one.standing != Standing::Awaited => return Some(one.clone()),
+                _ if !pictures.changed().await => return None,
+                _ => {}
+            }
+        }
+    };
+    let hung = tokio::time::timeout(PATIENCE, looked_at).await?;
+    let hung = hung.ok_or("the pictures went away")?;
+    assert_eq!(&*hung.name, "graph.png");
+    assert!(matches!(hung.standing, Standing::Shown(_)));
 
     engine.shutdown().await?;
     drop(chat);

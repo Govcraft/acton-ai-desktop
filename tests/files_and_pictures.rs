@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use acton_ai::mention::{Coverage, Looking, MatchKind};
 use acton_ai::messages::Content;
+use acton_ai::pictures::{Hung, NotShown, Standing};
 use acton_ai::session::row;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
@@ -14,8 +15,6 @@ use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry};
 use acton_ai_desktop::engine::{self, Carried, Opened};
 use acton_ai_desktop::library::{self, Place};
 use acton_ai_desktop::mention;
-use acton_ai_desktop::pictures::NotShown;
-use acton_ai_desktop::pictures::gallery::{Hung, Standing};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
 use base64::prelude::*;

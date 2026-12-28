@@ -118,6 +118,10 @@ pub struct Start {
     pub ai: ActonAI,
     /// The chat as it is open, and each time it is opened again.
     pub standing: watch::Receiver<Standing>,
+    /// Where the front publishes the engine's view of the chat as it takes
+    /// it in. A session has a feed of its own, which ends with it. This one
+    /// goes on when the chat is opened again.
+    pub sees: watch::Sender<View>,
     /// What opens the chat again. `None` for a chat that never is.
     pub reopener: Option<SupervisedChild>,
     /// Which of the saved chats it is, for the list of them. `None` for a
@@ -1801,6 +1805,9 @@ fn take_in(actor: &mut Running) -> Bundle {
     let Some(view) = session_of(actor).map(|session| session.view()) else {
         return bundle(actor, Vec::new());
     };
+    if let Some(start) = start_of(actor) {
+        start.sees.send_replace(view.clone());
+    }
     let before = std::mem::replace(&mut actor.model.view, view);
     // An answer is lost with the session that would have given it, when its
     // supervisor starts another. Seeing the message is as good.

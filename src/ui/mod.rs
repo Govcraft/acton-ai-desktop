@@ -13,6 +13,7 @@ mod calls;
 mod came;
 mod check;
 mod chrome;
+mod code;
 mod copied;
 mod drops;
 mod facts;

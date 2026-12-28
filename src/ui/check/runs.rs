@@ -5,7 +5,7 @@
 //! because the second one can spend money.
 
 use acton_ai::again::follow::{Batch, Planning, Stage, fits};
-use acton_ai::again::{MOST_RUNS, PromptFrom, Run, RunEnding, RunPlan, RunSet, USUAL_RUNS};
+use acton_ai::again::{MOST_RUNS, Run, RunEnding, RunPlan, RunSet, USUAL_RUNS};
 use acton_ai::case::{CheckFailure, Observed};
 use acton_ai::types::BatchId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,8 +33,8 @@ pub(super) struct Asked {
     times: usize,
     /// Whether it is to be run as the chat is set now as well.
     compare: bool,
-    /// The part of the prompt whose texts are open.
-    pub(super) reads: Option<PromptFrom>,
+    /// The part of the prompt whose change is open.
+    pub(super) reads: Option<super::beside::Reading>,
     /// The run that is open under its row.
     open: Option<Place>,
     /// Whether the turn's own answer stands there in its place.

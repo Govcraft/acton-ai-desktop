@@ -13,6 +13,7 @@ use acton_ai::input::{PlanWords, Recall, chats_searched, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
+use acton_ai::pictures::{Feed, Pictures};
 use acton_ai::prelude::Remedy;
 use acton_ai::session::note::{Dollars, Sent};
 use acton_ai::session::row::Question;
@@ -40,6 +41,7 @@ use super::back::{self, GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
 use super::check::{self, CheckPage};
+use super::code;
 use super::copied::{self, Beside, Looked, Unsent};
 use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
@@ -91,7 +93,6 @@ use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Sta
 use crate::moving::{self, Move, Moves, Own};
 use crate::opening;
 use crate::own_model::Comes;
-use crate::pictures::gallery::{Feed, Pictures};
 use crate::plan_first::{self, Guard};
 use crate::records::News;
 use crate::settings::{
@@ -133,6 +134,7 @@ const KEY_CONTEXT: &str = "Chat";
 
 /// Registers the window's shortcuts. Call once, when the app starts.
 pub fn init(cx: &mut App) {
+    code::install(cx);
     cx.bind_keys([
         KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT)),
         KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),

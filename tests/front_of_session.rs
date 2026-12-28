@@ -109,6 +109,7 @@ impl Rig {
         let start = Start {
             ai: ai.clone(),
             standing: standing.subscribe(),
+            sees: watch::Sender::new(session.view()),
             reopener: None,
             chat: None,
             roster: Roster::of(&ai, Vec::new()),
