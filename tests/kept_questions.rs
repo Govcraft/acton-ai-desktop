@@ -389,6 +389,13 @@ async fn leaving_the_chat_ends_what_is_still_asked() -> Outcome {
     asking
         .until(|view| view.questions.iter().any(|one| !one.trials.is_empty()))
         .await?;
+    // The window hears of a question before the model does.
+    let asked = async {
+        while model.request_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, asked).await?;
 
     tokio::time::timeout(PATIENCE, asking.close()).await??;
     assert_eq!(model.request_count(), 1);
