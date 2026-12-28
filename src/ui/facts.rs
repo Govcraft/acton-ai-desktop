@@ -1,21 +1,23 @@
 //! Where the person goes through what is remembered about the project:
-//! sees each fact, adds one, corrects it or has it forgotten.
+//! sees each fact, adds one, corrects it, files it under tags or has it
+//! forgotten.
 //!
 //! The panel draws what the facts' actor publishes and sends back what the
 //! person does. It asks for the facts only when the person wants to see
-//! them. Of its own it holds the words that are being typed and the fact
-//! the person may be about to forget.
+//! them. Of its own it holds the words that are being typed, the fact the
+//! person may be about to forget, and the tags whose facts they want to
+//! see.
 //!
 //! What a fact says was written by a model or by a person, so it stands
 //! apart from the window's own words and with nothing hidden in it.
 
 use acton_ai::approval::make_safe;
-use acton_ai::memory::facts::MAX_FACTS_PER_PROJECT;
+use acton_ai::memory::facts::{MAX_FACT_TAGS, MAX_FACTS_PER_PROJECT, MAX_TAG_CHARS};
 use acton_ai::memory::{Fact, FactOrigin};
 use acton_ai::types::MemoryId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FocusHandle, SharedString, Subscription, Task, Window, div,
@@ -23,7 +25,7 @@ use gpui_kit::{
 
 use super::format;
 use crate::memory::desk::{FactsBridge, Intent, Intents};
-use crate::memory::facts::{Change, FactsView, History, Outcome, Why};
+use crate::memory::facts::{Change, FactsView, History, Outcome, Why, tagged, tags_in, tags_line};
 use crate::setup::APP;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -51,7 +53,26 @@ fn how_many(facts: usize) -> String {
     }
 }
 
-/// Who wrote a fact and when, and what it is filed under.
+/// How many of the facts carry the `tags` the person wants to see.
+fn how_many_of(found: usize, facts: usize, tags: &[String]) -> String {
+    let tags: Vec<String> = tags.iter().map(|tag| tag_shown(tag)).collect();
+    let (tags, every) = (
+        tags.join(" and "),
+        if facts == 1 { "fact" } else { "facts" },
+    );
+    match found {
+        0 => format!("No fact is tagged {tags}."),
+        1 => format!("1 of {facts} {every} is tagged {tags}."),
+        many => format!("{many} of {facts} {every} are tagged {tags}."),
+    }
+}
+
+/// A tag as it stands on a fact.
+fn tag_shown(tag: &str) -> String {
+    format!("#{}", shown::one_line(tag, MAX_TAG_CHARS))
+}
+
+/// Who wrote a fact and when.
 fn about(fact: &Fact, now: u64) -> String {
     let who = |origin| match origin {
         FactOrigin::Model => "a model",
@@ -81,9 +102,7 @@ fn about(fact: &Fact, now: u64) -> String {
             .map_or_else(String::new, |origin| format!(" by {}", who(origin)));
         format!("corrected{by}{}", when(at))
     });
-    let tags = (!fact.tags.is_empty())
-        .then(|| format!("tags: {}", shown::one_line(&fact.tags.join(", "), 200)));
-    [Some(saved), changed, tags]
+    [Some(saved), changed]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
@@ -94,7 +113,10 @@ fn about(fact: &Fact, now: u64) -> String {
 fn came_of_it(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Saved(_) => "Saved.".to_owned(),
-        Outcome::AlreadySaved(_) => "That is remembered already, word for word.".to_owned(),
+        Outcome::AlreadySaved(_) => {
+            "That is remembered already, word for word. Nothing was changed, its tags included."
+                .to_owned()
+        }
         Outcome::Corrected(_) => "Corrected.".to_owned(),
         Outcome::Forgotten { history, .. } => match history {
             History::Kept => "Forgotten. What it said is still in its history.".to_owned(),
@@ -162,14 +184,15 @@ impl Purpose {
         matches!(self, Self::Correct(id, _) if *id == fact.id)
     }
 
-    /// The change that `content` makes.
-    fn change(&self, content: String) -> Change {
+    /// The change that `content` and `tags` make.
+    fn change(&self, content: String, tags: Vec<String>) -> Change {
         match self {
-            Self::New | Self::Lost => Change::Add { content },
+            Self::New | Self::Lost => Change::Add { content, tags },
             Self::Correct(fact, revision) => Change::Correct {
                 fact: fact.clone(),
                 revision: *revision,
                 content,
+                tags,
             },
         }
     }
@@ -202,7 +225,8 @@ impl Purpose {
 struct Draft {
     purpose: Purpose,
     input: Entity<TextareaState>,
-    _events: Subscription,
+    tags: Entity<InputState>,
+    _events: [Subscription; 2],
 }
 
 /// Where the person asked for the latest change, which is where they look
@@ -224,6 +248,8 @@ pub(super) struct FactsPanel {
     draft: Option<Draft>,
     /// The fact the person may be about to forget.
     forgetting: Option<MemoryId>,
+    /// The tags whose facts the person wants to see. All facts without any.
+    only: Vec<String>,
     /// `None` once the person has gone on to something else.
     asked: Option<Asked>,
     /// What takes the keyboard when a field is put away.
@@ -257,6 +283,7 @@ impl FactsPanel {
             showing: false,
             draft: None,
             forgetting: None,
+            only: Vec::new(),
             asked: None,
             rest,
             _feed: listening,
@@ -308,6 +335,7 @@ impl FactsPanel {
         self.showing = false;
         self.draft = None;
         self.forgetting = None;
+        self.only.clear();
         self.asked = None;
         self.intents.send(Intent::Close);
         cx.notify();
@@ -324,6 +352,7 @@ impl FactsPanel {
     /// Opens the field for a new fact, or for the one given.
     fn write(&mut self, fact: Option<&Fact>, window: &mut Window, cx: &mut Context<Self>) {
         let says = fact.map_or_else(String::new, |fact| fact.content.clone());
+        let filed = fact.map_or_else(String::new, |fact| tags_line(&fact.tags));
         let purpose = fact.map_or(Purpose::New, |fact| {
             Purpose::Correct(fact.id.clone(), fact.revision)
         });
@@ -334,20 +363,71 @@ impl FactsPanel {
                 .placeholder("One thing worth knowing in every later chat")
                 .submit_on_enter(true)
         });
-        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.save(cx);
-            }
+        let tags = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(SharedString::from(filed))
+                .placeholder(format!(
+                    "Tags to find it by, such as build, style. {MAX_FACT_TAGS} at most"
+                ))
         });
+        let events = [
+            cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+                this.typed(event, cx);
+            }),
+            cx.subscribe_in(&tags, window, |this, _, event, _, cx| {
+                this.typed(event, cx);
+            }),
+        ];
         input.update(cx, |input, cx| input.focus(window, cx));
         self.draft = Some(Draft {
             purpose,
             input,
+            tags,
             _events: events,
         });
+        if fact.is_none() {
+            // The new one may carry none of the tags, and would not be seen.
+            self.only.clear();
+        }
         self.forgetting = None;
         self.asked = None;
         cx.notify();
+    }
+
+    /// Enter saves, in either field.
+    fn typed(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+            self.save(cx);
+        }
+    }
+
+    /// Shows only the facts with `tag` too, or no longer only those.
+    fn turn(&mut self, tag: &str, cx: &mut Context<Self>) {
+        if let Some(at) = self.only.iter().position(|only| only == tag) {
+            self.only.remove(at);
+        } else {
+            self.only.push(tag.to_owned());
+        }
+        self.asked = None;
+        cx.notify();
+    }
+
+    /// The facts the person wants to see, the newest first. One they are in
+    /// the middle of stays, whatever its tags have become.
+    fn wanted<'a>(&self, facts: &'a [Fact]) -> Vec<&'a Fact> {
+        let tagged = tagged(facts, &self.only);
+        let in_hand = |fact: &Fact| {
+            self.forgetting.as_ref() == Some(&fact.id)
+                || self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.purpose.is_about(fact))
+        };
+        facts
+            .iter()
+            .rev()
+            .filter(|fact| tagged.iter().any(|tagged| tagged.id == fact.id) || in_hand(fact))
+            .collect()
     }
 
     /// Sends what was typed. The field stays until it is saved, so that
@@ -357,11 +437,12 @@ impl FactsPanel {
             return;
         };
         let content = draft.input.read(cx).value().to_string();
+        let tags = tags_in(&draft.tags.read(cx).value());
         let row = match &draft.purpose {
             Purpose::Correct(id, _) => self.row_of(id),
             Purpose::New | Purpose::Lost => 0,
         };
-        let change = draft.purpose.change(content);
+        let change = draft.purpose.change(content, tags);
         self.send(change, Asked { row, typed: true }, cx);
     }
 
@@ -391,7 +472,7 @@ impl FactsPanel {
         self.view
             .facts
             .as_ref()
-            .and_then(|facts| facts.iter().rev().position(|fact| fact.id == *id))
+            .and_then(|facts| self.wanted(facts).iter().position(|fact| fact.id == *id))
             .unwrap_or(0)
     }
 
@@ -418,6 +499,11 @@ impl FactsPanel {
             .gap(space::S2)
             .children((draft.purpose == Purpose::Lost).then(|| line(LOST, palette.warn)))
             .child(Textarea::new(&draft.input).aria_label(name))
+            .child(
+                Input::new(&draft.tags)
+                    .small()
+                    .aria_label("Its tags, with commas between them"),
+            )
             .children(refused)
             .child(
                 h_flex()
@@ -480,6 +566,53 @@ impl FactsPanel {
             )
     }
 
+    /// What a fact is filed under. A tag shows the other facts that have it.
+    fn tags(&self, fact: &Fact, cx: &Context<Self>) -> Option<Div> {
+        let handle = fact.handle();
+        let tags = fact.tags.iter().map(|tag| {
+            let (on, pressed) = (self.only.contains(tag), tag.clone());
+            let name = tag_shown(tag);
+            let does = if on {
+                format!("Show facts without {name} too")
+            } else {
+                format!("Show only the facts tagged {name}")
+            };
+            Button::new(SharedString::from(format!("fact-tag-{handle}-{tag}")))
+                .label(name)
+                .accessibility_label(does)
+                .outline()
+                .xsmall()
+                .selected(on)
+                .on_click(cx.listener(move |this, _, _, cx| this.turn(&pressed, cx)))
+        });
+        (!fact.tags.is_empty()).then(|| h_flex().flex_wrap().gap(space::S2).children(tags))
+    }
+
+    /// Which facts are shown, when it is not all of them.
+    fn narrowed(&self, facts: &[Fact], palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let found = tagged(facts, &self.only).len();
+        (!self.only.is_empty()).then(|| {
+            h_flex()
+                .flex_wrap()
+                .gap(space::S3)
+                .child(line(
+                    how_many_of(found, facts.len(), &self.only),
+                    palette.text,
+                ))
+                .child(
+                    Button::new("facts-all")
+                        .label("Show all facts")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.only.clear();
+                            this.asked = None;
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
     /// One fact, with what can be done to it.
     fn row(&self, fact: &Fact, now: u64, palette: Palette, cx: &Context<Self>) -> Div {
         let handle = fact.handle();
@@ -528,6 +661,7 @@ impl FactsPanel {
             .border_color(palette.line)
             .child(div().typeset(Type::META).child(make_safe(&fact.content)))
             .child(line(about(fact, now), palette.mute))
+            .children(self.tags(fact, cx))
             .child(below)
     }
 
@@ -536,9 +670,9 @@ impl FactsPanel {
     fn list(&self, facts: &[Fact], palette: Palette, cx: &Context<Self>) -> Div {
         let now = format::now();
         let news = self.news().filter(|(asked, _)| !asked.typed);
-        let mut parts: Vec<AnyElement> = facts
-            .iter()
-            .rev()
+        let mut parts: Vec<AnyElement> = self
+            .wanted(facts)
+            .into_iter()
             .map(|fact| self.row(fact, now, palette, cx).into_any_element())
             .collect();
         if let Some((asked, outcome)) = news {
@@ -568,6 +702,7 @@ impl FactsPanel {
             .child(line(how_many(facts.len()), palette.mute))
             .child(line(SHARED, palette.mute))
             .child(add)
+            .children(self.narrowed(facts, palette, cx))
             .children(parts)
     }
 
@@ -682,12 +817,10 @@ mod tests {
             "source": { "origin": "model", "app": "acton-ai" },
             "updated_at": "1970-01-01T02:00:00Z",
             "updated_by": "person",
-            "tags": ["build", "style"],
         }));
         assert_eq!(
             about(&other, 3 * 3_600),
-            "Saved by a model in acton-ai, 3 h ago · corrected by you, 1 h ago · tags: build, \
-             style"
+            "Saved by a model in acton-ai, 3 h ago · corrected by you, 1 h ago"
         );
     }
 
@@ -718,9 +851,10 @@ mod tests {
         let lost = typing.after(&view(&[], None));
         assert_eq!(lost, Purpose::Lost);
         assert_eq!(
-            lost.change("Spaces.".to_owned()),
+            lost.change("Spaces.".to_owned(), vec!["style".to_owned()]),
             Change::Add {
-                content: "Spaces.".to_owned()
+                content: "Spaces.".to_owned(),
+                tags: vec!["style".to_owned()],
             }
         );
     }
@@ -758,6 +892,23 @@ mod tests {
         assert!(went_wrong(&left));
         assert!(came_of_it(&left).contains("one older file could not be reached and still has"));
         assert!(went_wrong(&gone(History::NotErased(Arc::from("busy")))));
+    }
+
+    #[test]
+    fn the_list_says_how_many_have_the_tags() {
+        let tags = |tags: &[&str]| tags.iter().map(|&tag| tag.to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            how_many_of(0, 1, &tags(&["build"])),
+            "No fact is tagged #build."
+        );
+        assert_eq!(
+            how_many_of(1, 12, &tags(&["build"])),
+            "1 of 12 facts is tagged #build."
+        );
+        assert_eq!(
+            how_many_of(3, 12, &tags(&["build", "style"])),
+            "3 of 12 facts are tagged #build and #style."
+        );
     }
 
     #[test]

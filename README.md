@@ -536,6 +536,7 @@ Tell the model something worth knowing in later chats, such as "Remember that th
 - The app and the `acton-ai` command share these facts, from version 0.44 of the command on. What you save in one is known in the other.
 - To correct or forget a fact, ask for it. The model names a fact only by an ID, so the question shows what the fact says now and what it would say.
 - **Settings**, then **Show what is remembered**, lists the facts, the newest first, with who saved each one and when. **Add a fact** writes one yourself. **Correct** and **Forget** stand under each. This also works in a chat that uses no project memory itself.
+- A fact can have up to five tags to find it by. Type them in the second field when you add or correct a fact, with commas between them. An empty field takes them away. Choose a tag on a fact to see only the facts that have it, choose more tags to see only those that have all of them, and **Show all facts** to go back.
 - A fact that is forgotten keeps what it said in its history on your machine. **Forget and erase its history** removes that too.
 - A fact that was changed elsewhere while you were typing is not written over. The app says so and shows what it says now, and **Save** then puts your words in its place.
 - When a fact is saved, corrected or forgotten outside the chat you have open, the model is told with your next message, and a line before its answer says so.

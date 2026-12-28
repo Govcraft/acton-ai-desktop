@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use acton_ai::memory::facts::search_facts;
 use acton_ai::memory::{Fact, FactError};
 use acton_ai::types::MemoryId;
 
@@ -16,8 +17,10 @@ pub enum Change {
     Add {
         /// What it says.
         content: String,
+        /// What it is filed under. The engine tidies these.
+        tags: Vec<String>,
     },
-    /// Have one say something else.
+    /// Have one say something else, or file it under something else.
     Correct {
         /// The fact.
         fact: MemoryId,
@@ -25,6 +28,8 @@ pub enum Change {
         revision: u32,
         /// What it is to say.
         content: String,
+        /// What it is to be filed under. None at all takes its tags away.
+        tags: Vec<String>,
     },
     /// Remove one.
     Forget {
@@ -44,7 +49,7 @@ pub enum Outcome {
     Saved(Fact),
     /// It was there already, word for word.
     AlreadySaved(Fact),
-    /// The fact says something else now.
+    /// The fact is as the person wants it now.
     Corrected(Fact),
     /// The fact is gone.
     Forgotten {
@@ -205,6 +210,37 @@ impl FactsState {
     }
 }
 
+/// What stands between two tags on a line.
+const BETWEEN_TAGS: [char; 3] = [',', '#', '\n'];
+
+/// The tags in a line that a person typed. What a tag may hold, and how
+/// many there may be, is for the engine to say.
+#[must_use]
+pub fn tags_in(line: &str) -> Vec<String> {
+    line.split(BETWEEN_TAGS)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `tags` as a line that [`tags_in`] reads back.
+#[must_use]
+pub fn tags_line(tags: &[String]) -> String {
+    tags.join(", ")
+}
+
+/// The facts that carry every one of `tags`, by the engine's rule, in the
+/// order they are in.
+#[must_use]
+pub fn tagged<'a>(facts: &'a [Fact], tags: &[String]) -> Vec<&'a Fact> {
+    let found = search_facts(facts, "", tags, facts.len());
+    facts
+        .iter()
+        .filter(|fact| found.iter().any(|found| found.id == fact.id))
+        .collect()
+}
+
 /// `facts` as they are after `outcome`.
 fn after(facts: &Arc<[Fact]>, outcome: &Outcome) -> Arc<[Fact]> {
     match outcome {
@@ -274,7 +310,53 @@ mod tests {
     fn add(content: &str) -> Change {
         Change::Add {
             content: content.to_owned(),
+            tags: Vec::new(),
         }
+    }
+
+    fn filed(content: &str, tags: &[&str]) -> Fact {
+        let mut fact = fact(content, 1);
+        fact.tags = tags.iter().map(|&tag| tag.to_owned()).collect();
+        fact
+    }
+
+    #[test]
+    fn a_line_of_tags_is_read_as_people_write_them() {
+        for line in [
+            "build, code style",
+            "build,code style,",
+            " #build #code style ",
+            "#build, #code style",
+        ] {
+            assert_eq!(tags_in(line), ["build", "code style"], "{line}");
+        }
+        for nothing in ["", "  ", ",", "# ,"] {
+            assert_eq!(tags_in(nothing), Vec::<String>::new(), "{nothing:?}");
+        }
+        let tags = filed("Tabs.", &["build", "code-style"]).tags;
+        assert_eq!(tags_in(&tags_line(&tags)), tags);
+    }
+
+    #[test]
+    fn only_the_facts_with_every_tag_are_found_and_they_stay_in_order() {
+        let facts = [
+            filed("One.", &["build"]),
+            filed("Two.", &["build", "style"]),
+            filed("Three.", &[]),
+            filed("Four.", &["build", "style"]),
+        ];
+        let found = |tags: &[&str]| -> Vec<String> {
+            let tags: Vec<String> = tags.iter().map(|&tag| tag.to_owned()).collect();
+            tagged(&facts, &tags)
+                .into_iter()
+                .map(|fact| fact.content.clone())
+                .collect()
+        };
+        assert_eq!(found(&["style"]), ["Two.", "Four."]);
+        assert_eq!(found(&["style", "build"]), ["Two.", "Four."]);
+        assert_eq!(found(&["build"]), ["One.", "Two.", "Four."]);
+        assert_eq!(found(&["buil"]), Vec::<String>::new());
+        assert_eq!(found(&[]).len(), 4);
     }
 
     #[test]

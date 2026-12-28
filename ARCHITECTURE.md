@@ -370,6 +370,7 @@ Two actors of the engine's do the work (`acton_ai::memory`). `FactStore` owns th
 - *A person goes through the facts by way of an actor of their own.* `memory::desk` owns a `FactsState`, which is pure (`memory::facts`), publishes a `FactsView` and takes `Intent`s, so another front end needs only `Engine::facts`. Its handlers start tracked tasks and never wait. The engine's `FactWatch` tells it what changed elsewhere, and runs only while somebody looks.
 - *The desk uses the chat's store, or opens one of its own at the first look.* A chat with memory turned off can still show the facts, and a chat nobody looks in opens nothing. A store it opened stops with it.
 - *A person's correction names the revision they saw.* The store refuses it when the fact has moved on, and the desk shows the fact as it is now. A change that was sent is seen through when the engine stops, since the person asked for it.
+- *What a tag may be, and which facts have it, is for the engine to say* (`fact_tags`, `search_facts`). The app adds how a line of tags is read (`memory::facts::tags_in`). Which tags the person wants to see is the front end's own and never reaches the actor.
 - `tests/project_memory.rs` has all of it with the real engine, on facts of its own.
 
 ### Files and pictures in a message

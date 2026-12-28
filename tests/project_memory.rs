@@ -543,10 +543,21 @@ impl Page {
     }
 
     async fn add(&mut self, content: &str) -> Fallible<Fact> {
-        let content = content.to_owned();
-        match self.change(Change::Add { content }).await? {
+        match self.change(addition(content, &[])).await? {
             facts::Outcome::Saved(fact) => Ok(fact),
             other => Err(format!("it was not saved: {other:?}").into()),
+        }
+    }
+
+    /// Has `fact` filed under `tags`, and says what it is afterwards.
+    async fn file(&mut self, fact: &Fact, tags: &[&str]) -> Fallible<Fact> {
+        let mut change = correction(fact, &fact.content);
+        if let Change::Correct { tags: filed, .. } = &mut change {
+            *filed = owned(tags);
+        }
+        match self.change(change).await? {
+            facts::Outcome::Corrected(fact) => Ok(fact),
+            other => Err(format!("it was not filed: {other:?}").into()),
         }
     }
 
@@ -560,13 +571,76 @@ impl Page {
     }
 }
 
-/// `fact` with `content` in the place of what it says.
+fn owned(tags: &[&str]) -> Vec<String> {
+    tags.iter().map(|&tag| tag.to_owned()).collect()
+}
+
+/// A new fact, filed under `tags`.
+fn addition(content: &str, tags: &[&str]) -> Change {
+    Change::Add {
+        content: content.to_owned(),
+        tags: owned(tags),
+    }
+}
+
+/// `fact` with `content` in the place of what it says, and its tags as they
+/// are.
 fn correction(fact: &Fact, content: &str) -> Change {
     Change::Correct {
         fact: fact.id.clone(),
         revision: fact.revision,
         content: content.to_owned(),
+        tags: fact.tags.clone(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_files_a_fact_under_tags_and_takes_them_away() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+
+    // The engine tidies what was typed.
+    let saved = page
+        .change(addition(FACT, &["Release", "code name", "release"]))
+        .await?;
+    let facts::Outcome::Saved(fact) = saved else {
+        panic!("it was not saved: {saved:?}");
+    };
+    assert_eq!(fact.tags, ["code-name", "release"]);
+
+    // The words change and the tags stay.
+    let corrected = page.change(correction(&fact, CORRECTED)).await?;
+    let facts::Outcome::Corrected(fact) = corrected else {
+        panic!("it was not corrected: {corrected:?}");
+    };
+    assert_eq!(fact.tags, ["code-name", "release"]);
+
+    // The tags change and the words stay.
+    let fact = page.file(&fact, &["birds"]).await?;
+    assert_eq!((fact.content.as_str(), fact.revision), (CORRECTED, 3));
+    assert_eq!(fact.tags, ["birds"]);
+
+    // More than a fact may have. Nothing is changed.
+    let mut many = correction(&fact, "Something else.");
+    if let Change::Correct { tags, .. } = &mut many {
+        *tags = owned(&["a", "b", "c", "d", "e", "f"]);
+    }
+    let refused = page.change(many).await?;
+    assert!(matches!(refused, facts::Outcome::NotDone(Why::Said(_))));
+    assert_eq!(page.says(), [CORRECTED]);
+
+    let fact = page.file(&fact, &[]).await?;
+    assert_eq!(fact.tags, Vec::<String>::new());
+    chat.close().await?;
+
+    // Another look reads the same from the file.
+    let chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+    let kept = page.0.feed.latest().facts.ok_or("they were read")?;
+    assert_eq!(kept.as_ref(), [fact]);
+    chat.close().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -640,18 +714,13 @@ async fn what_cannot_be_saved_or_found_says_why() -> Outcome {
     let chat = rig.open(&model).await?;
     let mut page = Page::of(&chat).await?;
 
-    let blank = Change::Add {
-        content: "  ".to_owned(),
-    };
-    let refused = page.change(blank).await?;
+    let refused = page.change(addition("  ", &[])).await?;
     assert!(matches!(refused, facts::Outcome::NotDone(Why::Said(_))));
 
     let fact = page.add(FACT).await?;
-    let again = Change::Add {
-        content: FACT.to_owned(),
-    };
+    // Its tags stay as they are too, which the page says.
     assert_eq!(
-        page.change(again).await?,
+        page.change(addition(FACT, &["release"])).await?,
         facts::Outcome::AlreadySaved(fact.clone())
     );
 
