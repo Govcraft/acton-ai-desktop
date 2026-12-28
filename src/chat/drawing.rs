@@ -37,6 +37,7 @@ use super::checking::Checking;
 use super::look::WasSent;
 use super::noted::{CUT_SHORT, agents_call, receipt, restored_call, within};
 use super::proposal::Proposal;
+use super::room::Room;
 use super::state::{
     Answers, ChatView, Ending, EntryId, LiveView, NotTaken, OPENS_AFTER, Returned, Role, Row,
     RunningView, Said, Step, WentWithout,
@@ -83,6 +84,8 @@ pub struct Known {
     pub context: Option<Arc<ContextAt>>,
     /// See [`ChatView::sent`].
     pub sent: Option<WasSent>,
+    /// See [`ChatView::room`].
+    pub room: Option<Room>,
     /// See [`ChatView::records`].
     pub records: Option<News>,
     /// See [`ChatView::goes_back`].
@@ -296,6 +299,7 @@ impl Drawing {
             changes: known.changes,
             context: known.context.clone(),
             sent: known.sent.clone(),
+            room: known.room,
             records: known.records.clone(),
             goes_back: known.goes_back,
             saved: known.saved,

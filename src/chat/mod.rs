@@ -9,6 +9,7 @@ mod look;
 pub mod noted;
 mod outbox;
 pub mod proposal;
+mod room;
 mod running;
 pub mod state;
 pub mod tools;
@@ -18,6 +19,7 @@ pub use checking::{Checking, Keeping, Proposing, Which};
 pub use intent::Intent;
 pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
+pub use room::Room;
 pub use running::{Batch, Over, Planning, Running, Stage, fits};
 pub use state::{
     ChatView, Ending, EntryId, LiveView, NotSent, NotTaken, Receipt, Retry, Returned, Role, Row,

@@ -22,7 +22,7 @@ use gpui_kit::{AnyElement, ClipboardItem, Context, Div, FocusHandle, SharedStrin
 use super::format;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
-use crate::chat::WasSent;
+use crate::chat::{Room, WasSent};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// The page's name, which the button that opens it has too.
@@ -293,15 +293,63 @@ pub fn total(counted: Option<u64>) -> Part {
 
 /// How much of the room the history took.
 #[must_use]
-pub fn room(used: u64, available: u64) -> String {
-    let room = format::count(available);
-    if used >= available {
-        return format!("The history filled the {room} tokens there is room for.");
+pub fn took(room: Room) -> String {
+    let tokens = format::count(room.available);
+    match room.percent() {
+        None => format!("The history filled the {tokens} tokens there is room for."),
+        Some(0) => {
+            format!("The history took less than 1% of the {tokens} tokens there is room for.")
+        }
+        Some(percent) => {
+            format!("The history took {percent}% of the {tokens} tokens there is room for.")
+        }
     }
-    match used.saturating_mul(100) / available {
-        0 => format!("The history took less than 1% of the {room} tokens there is room for."),
-        percent => format!("The history took {percent}% of the {room} tokens there is room for."),
+}
+
+/// The same in two words, for the status row.
+#[must_use]
+pub fn at_a_glance(room: Room) -> String {
+    room.percent().map_or_else(
+        || "context full".to_owned(),
+        |percent| format!("{percent}% context"),
+    )
+}
+
+/// What the two words stand for. A full history still gets an answer, so
+/// this says what the engine does then.
+fn stands_for(room: Room) -> String {
+    let took = took(room);
+    if room.percent().is_some() {
+        return took;
     }
+    format!("{took} The oldest of it is summarized or left out.")
+}
+
+/// How full the chat is, in the status row. It opens the page where there
+/// is a turn to look at.
+pub(super) fn gauge(
+    room: Room,
+    looks: bool,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> AnyElement {
+    let words = div()
+        .when(room.percent().is_none(), |words| {
+            words.text_color(palette.warn)
+        })
+        .child(at_a_glance(room));
+    if !looks {
+        // It stands where the button will, so the row does not jump.
+        return words.px(space::S2).into_any_element();
+    }
+    Button::new("room")
+        .accessibility_label(format!("{}. {NAME}", at_a_glance(room)))
+        .tooltip(stands_for(room))
+        .ghost()
+        .xsmall()
+        .child(words)
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_sent(window, cx)))
+        .into_any_element()
 }
 
 /// The page, in the place of the chat. A chat that waits for the person
@@ -440,7 +488,7 @@ fn drawn(figures: &ContextFigures, palette: Palette) -> Vec<Div> {
         .children(
             figures
                 .room
-                .map(|history| quiet(room(history.used, history.available), palette)),
+                .map(|history| quiet(took(history.into()), palette)),
         )
         .child(quiet(
             "Only the provider's figure is a count. The others are estimates.",
@@ -705,11 +753,24 @@ mod tests {
 
     #[test]
     fn the_room_is_a_share_of_what_there_is() {
+        let room = |used, available| took(Room { used, available });
         assert!(room(30, 120).contains("25% of the 120"));
         assert!(room(1, 100_000).contains("less than 1%"));
         assert!(room(120, 120).contains("filled"));
         // A window with no room left for a history.
         assert!(room(0, 0).contains("filled"));
+    }
+
+    #[test]
+    fn the_status_row_says_it_in_two_words() {
+        let room = |used| Room {
+            used,
+            available: 1_000,
+        };
+        assert_eq!(at_a_glance(room(412)), "41% context");
+        assert_eq!(at_a_glance(room(1_000)), "context full");
+        assert!(stands_for(room(1_200)).ends_with("summarized or left out."));
+        assert_eq!(stands_for(room(412)), took(room(412)));
     }
 
     #[test]

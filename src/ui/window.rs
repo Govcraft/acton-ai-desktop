@@ -68,7 +68,7 @@ use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
     Answer, ApprovalId, Back, Batch, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue,
-    Returned, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
+    Returned, Room, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Shutdown};
 use crate::instructions::{
@@ -416,6 +416,9 @@ pub struct ChatWindow {
     /// What a turn sent the model: the last one, or the one the person
     /// looks at.
     sent: Option<WasSent>,
+    /// How much of the model's room the chat took, as the session last
+    /// published it.
+    room: Option<Room>,
     /// The page that checks an answer.
     check: Entity<CheckPage>,
     /// What has the keyboard while that page is open and nothing is written
@@ -931,6 +934,7 @@ impl ChatWindow {
             checks: view.check.is_some(),
             runs,
             sent: view.sent,
+            room: view.room,
             records: view.records,
             goes_back,
             back: view.back.map(Rc::new),
@@ -2984,6 +2988,7 @@ impl ChatWindow {
         self.unpriced = Arc::clone(&view.unpriced);
         self.remedies = Arc::clone(&view.remedies);
         self.sent.clone_from(&view.sent);
+        self.room = view.room;
         self.checks = view.check.is_some();
         let looks = self.front == Front::Check;
         self.runs = runs_to_say(view.check.as_ref(), self.runs.as_deref(), looks);
@@ -4813,6 +4818,12 @@ impl ChatWindow {
                         div()
                             .flex_none()
                             .child(plan::switch(self.guard, palette, cx))
+                    }))
+                    .children(self.room.map(|room| {
+                        let looks = self.sent.is_some();
+                        div()
+                            .flex_none()
+                            .child(sent::gauge(room, looks, palette, cx))
                     }))
                     // The setup file by its name, which is the way to
                     // everything else it sets.

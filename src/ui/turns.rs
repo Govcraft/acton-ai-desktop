@@ -486,6 +486,7 @@ mod tests {
             changes: None,
             context: None,
             sent: None,
+            room: None,
             records: None,
             goes_back: false,
             back: None,
