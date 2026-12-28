@@ -196,6 +196,7 @@ A cap can be set and changed here too, in dollars for everything or for one prov
 - A first cap counts at once, and so does what was used before it: in this chat, and in your earlier chats since the app was started. A cap in dollars is counted with prices, so every provider of your setup needs a price or a cap in tokens first. Without one the engine refuses the cap and says which provider it is. The models of a ChatGPT plan have no price, so they need the cap on the sign-in. A cap in tokens needs no price.
 - A lower cap is changed at once, and the count in the list of models and the dollars on the page are against the new cap. A cap put below what this run has already used says on its line that it is reached and that the model's next message is refused.
 - A higher cap is held by the engine until you agree to it. The line shows what the change means in the engine's own sentences and what to type, with a field, **Go ahead** and **Leave it as it is**. Nothing is changed until you have typed it. What you type goes to the engine as you typed it, and the engine decides. The app never fills the field in and never checks it. The same goes for a cap saved to the file above the one the file has.
+- **Take the cap away** takes a cap out of the app's own file. More can be used without it, so the engine holds that too until you have typed what it asks for. It counts at once: a message the cap refused can be sent again. If the cap is the only one and `[budget]` has another key, such as `allow_unpriced`, the engine refuses and the line says why: take the whole section out in the file then. A cap you used for now has **Back to what it was** instead.
 - If what you typed is not what the engine asked for, nothing is changed and the engine drops the change. The field for the value comes back so that you can ask again.
 - A change that waits for you is given back to the engine when you leave it, ask for another change or close the settings. The engine then goes ahead with it for nobody.
 - When a cap refuses a message, **Change the cap** under it opens the settings at that cap, whichever of them it was.
@@ -206,7 +207,8 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 
 - The engine counts everything used since the app was started once more, at the new price, so the run's figure and the count against a spend cap change at once. A receipt keeps what its answer cost when it came.
 - Under a cap in dollars, a price that goes down would leave more room, so the engine holds it until you have typed what it asks for, as it does for a higher cap.
-- Prices for cached input that your setup file gives stay as they are.
+- Prices for cached input that your setup file gives stay as they are when you change the price.
+- **Take the price away** takes the whole price out of the app's own file, with what it says of cached input. Where a cap in dollars needs the price, the engine refuses and says why.
 
 **approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use for now** and **Save to the app's file**:
 
@@ -218,7 +220,7 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 - The choice is not offered when the model has no tools in this chat.
 - Where your setup lists the tools that may run under `[tool_policy]`, deny comes before the list: the listed tools are refused too, from the next call on. Going back to ask goes back to the list. That also holds for a chat that was opened with deny in the file.
 
-A cap or a price that the setup file has is not taken away here. That is done in the file.
+A cap or a price of the `acton-ai` command's file is not taken away here, since the app never writes to that file. Take it out there, or with the command.
 
 The model and the effort are picked under the message box, as above. Everything else is changed in the setup file.
 

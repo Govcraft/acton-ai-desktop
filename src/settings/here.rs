@@ -242,18 +242,10 @@ fn is_a_switch(table: &str, name: &str) -> bool {
 /// The way back the page offers from the value of `entry`, where it offers a
 /// change to it at all.
 ///
-/// A cap or a price that the file has is not taken out of it here: without
-/// it more can be spent, and that is done in the file. The rule about
-/// changes has none, since each of its two is there to pick.
+/// The rule about changes has none, since each of its two is there to pick.
 #[must_use]
 pub fn back(entry: &Entry) -> Option<Back> {
-    if &*entry.key == APPROVAL {
-        return None;
-    }
-    let holds_spending = matches!(entry.takes, Takes::Tokens | Takes::Dollars | Takes::Price);
-    entry
-        .back()
-        .filter(|back| *back == Back::ToWhatItWas || !holds_spending)
+    entry.back().filter(|_| &*entry.key != APPROVAL)
 }
 
 /// Which field of a provider this key under `[providers]` is: the
@@ -798,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_for_now_goes_back_and_a_cap_of_the_file_is_not_taken_out_of_it() {
+    fn a_change_for_now_goes_back_and_what_the_file_has_is_taken_out_of_it() {
         let for_now = |entry: Entry| Entry {
             came: Came::ThisRun,
             next: Some(Next {
@@ -819,7 +811,7 @@ mod tests {
         assert_eq!(back(&for_now(rounds())), Some(Back::ToWhatItWas));
         assert_eq!(back(&for_now(tokens())), Some(Back::ToWhatItWas));
         assert_eq!(back(&of_the_file(rounds())), Some(Back::ToTheDefault));
-        assert_eq!(back(&of_the_file(tokens())), None);
+        assert_eq!(back(&of_the_file(tokens())), Some(Back::ToTheDefault));
         // A default has nothing to go back to.
         assert_eq!(back(&rounds()), None);
         // Each of the two rules is there to pick.

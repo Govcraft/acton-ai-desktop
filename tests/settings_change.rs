@@ -288,6 +288,22 @@ impl Page {
         }
     }
 
+    /// The person takes what the file has for `key` out of it, and the
+    /// keeper holds that for the word.
+    async fn taking_away(&mut self, key: &str) -> Result<Held, Box<dyn std::error::Error>> {
+        let view = self.settings.latest();
+        let entry = setting(&view, key).ok_or("not listed")?;
+        assert_eq!(back(entry), Some(Back::ToTheDefault), "{key}");
+        self.changes.send(Intent::Back {
+            key: Arc::from(key),
+        });
+        let view = self.answered().await?;
+        match view.asked.map(|asked| asked.standing) {
+            Some(Standing::Held(held)) => Ok(held),
+            other => Err(format!("the change was not held: {other:?}").into()),
+        }
+    }
+
     /// The person types `typed` for the word and goes ahead.
     fn type_word(&self, typed: &str) {
         self.changes.send(Intent::Confirm {
@@ -362,6 +378,11 @@ const PRICE: &str = "providers.local.pricing";
 
 /// The key of the setup's spend cap.
 const SPEND: &str = "budget.total_usd";
+
+/// A price for each of the two models. `local` has one for cached input.
+const PRICES: &str = "\n[providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\
+                      cache_read_per_mtok = 0.3\n\n\
+                      [providers.other.pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n";
 
 /// The key of the cap on what `local` alone may spend.
 const ONE_SPENDS: &str = "budget.providers.local";
@@ -1711,6 +1732,162 @@ async fn a_saved_value_is_taken_out_of_the_apps_own_file_to_go_back() -> Outcome
         Some(&before.shown)
     );
     assert!(!rig.written()?.contains("max_tool_rounds"));
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_in_tokens_is_taken_out_of_the_file_once_the_person_typed_the_word() -> Outcome {
+    let rig = Rig {
+        budget: format!("\n[budget.provider_tokens]\nlocal = {EACH}\nother = 900\n"),
+        ..Rig::capped(EACH).await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+    page.ask("first").await?;
+    assert!(page.capped_at(EACH).await?.reached());
+
+    // Left as it is, the cap stands and the file has it.
+    let held = page.taking_away(CAP).await?;
+    assert!(!held.means.shown().is_empty());
+    page.changes.send(Intent::Leave);
+    shown(&mut page.settings, "nothing asked", |view| {
+        view.asked.is_none()
+    })
+    .await?;
+    assert_eq!(page.cap(), Some(EACH.to_string()));
+    assert_eq!(rig.written()?, before);
+
+    let held = page.taking_away(CAP).await?;
+    assert_eq!(rig.written()?, before);
+    let typed = held.word.shown().to_string();
+    page.type_word(&typed);
+    assert!(matches!(
+        page.after_the_word().await?,
+        Standing::Made { .. }
+    ));
+    said(&mut page.said, "no cap", |view| {
+        view.caps.get("local").is_none()
+    })
+    .await?;
+    assert_eq!(page.cap(), None);
+    let written = rig.written()?;
+    assert_eq!(written, before.replace("local = 40\n", ""));
+
+    // The model the cap had stopped answers again.
+    page.ask("second").await?;
+    assert_eq!(rig.local.requests().len(), 2);
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_cap_is_taken_out_of_the_file_once_the_person_typed_the_word() -> Outcome {
+    let rig = Rig {
+        budget: format!("{PRICES}\n[budget]\ntotal_usd = 0.20\n"),
+        ..Rig::spending("0.20").await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    let before = rig.written()?;
+    page.ask("first").await?;
+    assert!(page.may_spend(200_000).await?.reached());
+
+    let held = page.taking_away(SPEND).await?;
+    assert_eq!(rig.written()?, before);
+    let typed = held.word.shown().to_string();
+    page.type_word(&typed);
+    assert!(matches!(
+        page.after_the_word().await?,
+        Standing::Made { .. }
+    ));
+    // What was spent is still told, against nothing.
+    let view = said(&mut page.said, "no spend cap", |view| {
+        view.spend.is_some_and(|spend| spend.cap.is_none())
+    })
+    .await?;
+    assert_eq!(view.spend.map(|spend| spend.spent), Some(COSTS));
+    // It was all the section had, so the section goes with it.
+    let written = rig.written()?;
+    assert!(!written.contains("budget"), "{written}");
+    assert!(written.contains(PRICES.trim()), "{written}");
+    page.ask("second").await?;
+    assert_eq!(rig.local.requests().len(), 2);
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+/// The engine refuses a section on caps that has other keys and no cap.
+/// What it says is on the page, and nothing is changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_cap_stays_while_the_file_says_something_else_about_caps() -> Outcome {
+    let rig = Rig::spending("5.0").await?;
+    let mut page = rig.open(Origin::Own).await?;
+    page.changes.send(Intent::Back {
+        key: Arc::from(SPEND),
+    });
+    let view = page.answered().await?;
+    let Some(Standing::Refused(why)) = view.asked.map(|asked| asked.standing) else {
+        return Err("the engine took a section without a cap".into());
+    };
+    assert!(why.contains("sets no cap"), "{why}");
+    assert_eq!(rig.written()?, rig.text());
+    assert_eq!(page.may_spend(5_000_000).await?.spent, 0);
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_price_is_taken_away_only_where_no_cap_needs_it() -> Outcome {
+    // Under a cap in dollars the engine says why not.
+    let rig = Rig {
+        budget: format!("{PRICES}\n[budget]\ntotal_usd = 5.0\n"),
+        ..Rig::start().await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    page.changes.send(Intent::Back {
+        key: Arc::from(PRICE),
+    });
+    let view = page.answered().await?;
+    let Some(Standing::Refused(why)) = view.asked.map(|asked| asked.standing) else {
+        return Err("a price the cap needs was not kept".into());
+    };
+    assert!(why.contains("local"), "{why}");
+    assert_eq!(rig.written()?, rig.text());
+    page.engine.shutdown().await?;
+
+    // With no cap nothing is loosened, so no word is asked for. What the
+    // file says of cached input goes with the rest of the price.
+    let rig = Rig {
+        budget: PRICES.to_owned(),
+        ..Rig::start().await?
+    };
+    let mut page = rig.open(Origin::Own).await?;
+    page.changes.send(Intent::Back {
+        key: Arc::from(PRICE),
+    });
+    let view = page.answered().await?;
+    let standing = view.asked.map(|asked| asked.standing);
+    assert!(
+        matches!(standing, Some(Standing::Made { .. })),
+        "{standing:?}"
+    );
+    shown(&mut page.settings, "no price", |view| {
+        setting(view, PRICE).is_some_and(|entry| entry.value.is_none() && back(entry).is_none())
+    })
+    .await?;
+    let written = rig.written()?;
+    assert!(!written.contains("cache_read_per_mtok"), "{written}");
+    assert!(written.contains("[providers.other.pricing]"), "{written}");
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_of_the_commands_file_is_not_taken_out_of_it() -> Outcome {
+    let rig = Rig::capped(1000).await?;
+    let mut page = rig.open(Origin::Shared).await?;
+    let view = page.settings.latest();
+    assert_eq!(setting(&view, CAP).ok_or("not listed").map(back)?, None);
     page.engine.shutdown().await?;
     Ok(())
 }

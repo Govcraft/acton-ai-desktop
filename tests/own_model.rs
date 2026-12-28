@@ -10,6 +10,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use acton_ai::approval::SETTINGS_TOOL;
+use acton_ai::config::conversation::{ConversationSettings, OpensOn};
+use acton_ai::facade::ActonAI;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::account::{Choice, Effort, Remembered};
 use acton_ai_desktop::bridge::{Feed, Intents};
@@ -17,6 +19,7 @@ use acton_ai_desktop::chat::{ChatView, Intent, Verdict};
 use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
 use acton_ai_desktop::library::{self, ChatId, Closing, LibraryBridge, LibraryIntent, Place};
 use acton_ai_desktop::number::Finite;
+use acton_ai_desktop::own_model::{self, Answering};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Setup};
 use acton_ai_testkit::{MockServer, Round};
 use serde_json::{Value, json};
@@ -365,5 +368,51 @@ async fn a_yes_to_a_temperature_stays_with_the_chat_until_the_person_takes_it_ba
     assert_eq!((&*answers.provider, answers.temperature), ("b", None));
     page.engine.shutdown().await?;
     closing.close().await;
+    Ok(())
+}
+
+/// What a new chat keeps is put together in the app, in the engine's saved
+/// form. The engine reads each part of it back: the model, where it runs,
+/// the effort, and the temperature the chat had. A part it calls by another
+/// name some day is missing here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_reads_back_all_that_a_new_chat_keeps() -> Outcome {
+    // Nothing is asked of it, so nothing is sent to that address.
+    let config = acton_ai::config::from_str(
+        "default_provider = \"far\"\n\n[providers.far]\ntype = \"openai\"\nmodel = \"large\"\n\
+         base_url = \"https://api.example.com/v1\"\ncontext_window_tokens = 8000\n",
+    )?;
+    let records = tempfile::tempdir()?;
+    let ai = ActonAI::builder()
+        .app_name("own-model")
+        .config_records_in(records.path())
+        .apply_config(config)?
+        .launch()
+        .await?;
+    let far = ai.provider_info("far").ok_or("no such provider")?;
+
+    let before = ConversationSettings::read(Some(&json!({ "temperature": 0.25 }).to_string()));
+    let high = Some(ReasoningEffort::High);
+    let saved = |hosted_at| {
+        let answering = Answering {
+            name: "far",
+            hosted_at,
+        };
+        let new = own_model::opened_with(&before, &answering, high, false);
+        ConversationSettings::read(new.written().as_deref())
+    };
+    let read = saved(far.location.hosted_host());
+    assert_eq!(
+        read.opens_on(std::slice::from_ref(&far)),
+        OpensOn::Chosen("far".to_owned())
+    );
+    assert_eq!(read.sampling().reasoning_effort, high);
+    assert_eq!(read.sampling().temperature, Some(0.25));
+    // The engine goes on there unasked only where it reads the same place.
+    assert!(read.agreed_to(&far));
+    assert!(!saved(Some("elsewhere.example.com")).agreed_to(&far));
+    assert!(!saved(None).agreed_to(&far));
+
+    ai.shutdown().await?;
     Ok(())
 }
