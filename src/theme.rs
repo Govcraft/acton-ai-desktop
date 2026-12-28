@@ -341,6 +341,9 @@ pub mod size {
     pub const WORDMARK_SQUARE_LARGE: Pixels = px(9.0);
     /// How far an answer sits in from its question's mark.
     pub const INDENT: Pixels = px(22.0);
+    /// The least width the words of a line over the message box get. With less
+    /// the buttons go under them.
+    pub const NOTE: Pixels = px(240.0);
     /// The most height a text gets that is read before a question about it
     /// is answered. A longer one scrolls.
     pub const READING: Pixels = px(200.0);

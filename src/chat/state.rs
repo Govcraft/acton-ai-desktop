@@ -566,7 +566,9 @@ impl ChatView {
     #[must_use]
     pub fn is_putting_back(&self) -> bool {
         let goes = |back: &Back| back.stands == Stands::Going;
-        self.back.as_ref().is_some_and(goes) || self.again == Again::Opening
+        self.back.as_ref().is_some_and(goes)
+            || self.came.as_ref().is_some_and(Came::is_undoing)
+            || self.again == Again::Opening
     }
 }
 

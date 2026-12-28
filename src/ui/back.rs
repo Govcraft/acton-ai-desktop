@@ -34,6 +34,11 @@ const UNKNOWN: &str = "It is not known which files went back: there was no answe
                        may still be on their way. The model is told to read files again before it \
                        changes them. Looking again shows how they are now.";
 
+/// The same over the message box, where there is no card to look again on.
+const UNKNOWN_UNDONE: &str = "It is not known which files are as they were before: there was no \
+                              answer in time. Some may still be on their way. The model is told \
+                              to read files again before it changes them.";
+
 /// What the card says when the engine did not say what was changed.
 const UNREAD: &str = "It is not known what was changed: there was no answer in time. Nothing went \
                       back.";
@@ -275,9 +280,13 @@ pub fn refused(why: &NotBack) -> String {
 }
 
 /// What came of taking the chat back to an earlier message, and of its
-/// files if they went too.
+/// files if they went too. Once those were undone from there, what came of
+/// that.
 #[must_use]
 pub fn came(came: &Came) -> String {
+    if let Some(stands) = &came.undone {
+        return undone(stands, matches!(came.went, Went::Back(_)));
+    }
     let chat = match &came.went {
         Went::Back(_) => {
             let message = match came.message.trim() {
@@ -304,16 +313,55 @@ pub fn came(came: &Came) -> String {
             reason(why)
         ),
     };
-    let files = |count: usize, one: &str, more: &str| match count {
+    let (back, left) = came.files.unwrap_or_default();
+    let back = counted(back, "went back.", "went back.");
+    let said: Vec<String> = [Some(chat), back, stayed_put(left)]
+        .into_iter()
+        .flatten()
+        .collect();
+    said.join(" ")
+}
+
+/// How many files it was, with what is said of `one` and of `more` of them.
+fn counted(count: usize, one: &str, more: &str) -> Option<String> {
+    match count {
         0 => None,
         1 => Some(format!("1 file {one}")),
         _ => Some(format!("{} {more}", many(count, "file", "files"))),
+    }
+}
+
+fn stayed_put(left: usize) -> Option<String> {
+    counted(left, "stayed as it is.", "stayed as they are.")
+}
+
+/// The same with the reason, where it is only one file: no card has it.
+fn stayed_because(left: &[(PathBuf, WhyLeft)]) -> Option<String> {
+    let [(path, why)] = left else {
+        return stayed_put(left.len());
     };
-    let (back, left) = came.files.unwrap_or_default();
-    let back = files(back, "went back.", "went back.");
-    let left = files(left, "stayed as it is.", "stayed as they are.");
-    let said: Vec<String> = [Some(chat), back, left].into_iter().flatten().collect();
-    said.join(" ")
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = make_safe(&name.to_string_lossy()).replace('\n', " ");
+    Some(format!("{name} stayed as it is: {}.", stayed(why)))
+}
+
+/// What came of undoing, said over the message box. `went` is whether the
+/// chat had gone back too.
+fn undone(stands: &Stands, went: bool) -> String {
+    match stands {
+        Stands::Done { done, .. } => {
+            let what = Some(outcome(done.did, done.files.len()));
+            let chat = went.then(|| ONLY_FILES.to_owned());
+            let said: Vec<String> = [what, stayed_because(&done.left), chat]
+                .into_iter()
+                .flatten()
+                .collect();
+            said.join(" ")
+        }
+        Stands::Refused(why) => refused(why),
+        Stands::Going => "Undoing…".to_owned(),
+        _ => UNKNOWN_UNDONE.to_owned(),
+    }
 }
 
 /// What the window says of a chat that went back and could not be opened
@@ -693,6 +741,8 @@ mod tests {
                 pictures,
                 went,
                 files,
+                undo: None,
+                undone: None,
             })
         };
         let said = |went, files| of("make it blue\nand green", Vec::new(), went, files);
@@ -713,6 +763,41 @@ mod tests {
         );
         assert!(said(Went::Stayed(None), None).contains("not known which files"));
         assert!(said(Went::Unknown(Arc::from("no answer")), None).contains("opened again"));
+    }
+
+    #[test]
+    fn what_came_of_undoing_takes_the_place_of_what_was_said() {
+        let of = |went, stands| {
+            came(&Came {
+                at: EntryId::new(),
+                message: Arc::from("make it blue"),
+                pictures: Vec::new(),
+                went,
+                files: Some((1, 0)),
+                undo: None,
+                undone: Some(stands),
+            })
+        };
+        assert_eq!(of(Went::Back(None), Stands::Going), "Undoing…");
+        let refused = Stands::Refused(NotBack::CannotUndo);
+        assert_eq!(
+            of(Went::Back(None), refused),
+            "Nothing went back: the last going back can no longer be undone."
+        );
+        let unknown = of(Went::Back(None), Stands::Unknown);
+        assert!(unknown.starts_with("It is not known which files"));
+        assert!(!unknown.contains("Looking again"));
+
+        let left = |name: &str| (PathBuf::from("/work").join(name), WhyLeft::ChangedSince);
+        assert_eq!(stayed_because(&[]), None);
+        assert_eq!(
+            stayed_because(&[left("notes.txt")]).as_deref(),
+            Some("notes.txt stayed as it is: changed since by you or another program.")
+        );
+        assert_eq!(
+            stayed_because(&[left("a.txt"), left("b.txt")]).as_deref(),
+            Some("2 files stayed as they are.")
+        );
     }
 
     #[test]

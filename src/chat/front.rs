@@ -54,7 +54,7 @@ use acton_ai::types::{BatchId, CommandId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
-use super::back::{Back, Offer, Outcome, Stands};
+use super::back::{Back, Came, Offer, Outcome, Stands};
 use super::checking::{Ask, Checking, Which};
 use super::drawing::{self, Drawing, Known, OfRow, Printed};
 use super::intent::Intent;
@@ -382,7 +382,7 @@ pub fn configure(
         goes_back: start.goes_back,
         saved: open.session.name().is_some(),
         back: before.back.and_then(Back::without_its_answer),
-        came: before.came,
+        came: before.came.map(Came::without_its_answer),
         opening: open.nth,
         typed_before: open.typing.before(),
         again,
@@ -702,6 +702,11 @@ fn of_going_back(front: &mut ManagedActor<Idle, Front>) {
             } = ctx.message().clone();
             let outcome = Outcome::of(&at, answer);
             let known = &mut actor.model.known;
+            let asked = |came: &&mut Came| came.at == at && came.is_undoing();
+            if let Some(came) = known.came.as_mut().filter(asked) {
+                came.hear(outcome.stands.unwrap_or(Stands::Unknown));
+                return Reply::pending(take_in(actor).go());
+            }
             if outcome.came.is_some() {
                 known.came = outcome.came;
             }
@@ -946,12 +951,11 @@ fn tell_the_front<M: ActonMessage>(
 /// It takes a name for what the chat held, which it needs only when the chat
 /// goes back too.
 fn go_back(actor: &mut Running, asks: impl FnOnce(&Back, Option<String>) -> Option<GoBack>) {
-    let busy = !(actor.model.outbox.is_empty() && actor.model.unanswered.is_empty());
+    let busy = has_more_on_its_way(actor);
     // The list knows a chat by a name of its own making, and what is set
     // aside becomes one of them.
     let chat = start_of(actor).and_then(|start| start.chat.as_ref());
     let set_aside_as = chat.map(|chat| chat.another().id().to_string());
-    let session = session_of(actor);
     let Some(back) = &mut actor.model.known.back else {
         return;
     };
@@ -959,13 +963,43 @@ fn go_back(actor: &mut Running, asks: impl FnOnce(&Back, Option<String>) -> Opti
         return;
     };
     if busy {
-        // Something the person did before this is still on its way.
         back.stands = Stands::Refused(NotBack::Waiting);
         return;
     }
     back.stands = Stands::Going;
     let at = back.at.clone();
     actor.model.known.came = None;
+    have_go_back(actor, at, asked);
+}
+
+/// Undoes the last going back where no card offers it: a chat that went back
+/// to before its first message has nothing a card could stand under.
+fn undo_what_came(actor: &mut Running) {
+    let busy = has_more_on_its_way(actor);
+    let Some(came) = &mut actor.model.known.came else {
+        return;
+    };
+    let Some(undo) = came.undo.clone() else {
+        return;
+    };
+    if busy {
+        came.hear(Stands::Refused(NotBack::Waiting));
+        return;
+    }
+    came.undone = Some(Stands::Going);
+    let at = came.at.clone();
+    have_go_back(actor, at, GoBack::undoing(undo));
+}
+
+/// Whether something the person did before is still on its way.
+fn has_more_on_its_way(actor: &Running) -> bool {
+    !(actor.model.outbox.is_empty() && actor.model.unanswered.is_empty())
+}
+
+/// Asks the session for `asked`, which is about the message `at`. What came
+/// of it is a message, and nothing else is sent until then.
+fn have_go_back(actor: &mut Running, at: EntryId, asked: GoBack) {
+    let session = session_of(actor);
     actor.model.outbox.hold(true);
     let opening = actor.model.known.opening;
     tell_the_front(actor, async move {
@@ -992,6 +1026,7 @@ fn goes(actor: &Running) -> bool {
     model.ended
         || model.known.again == Again::Opening
         || model.known.back.as_ref().is_some_and(going)
+        || model.known.came.as_ref().is_some_and(Came::is_undoing)
 }
 
 /// Goes over to the chat as it is open now, if it was opened again.
@@ -1325,11 +1360,13 @@ fn turn_back(actor: &mut Running, intent: &Intent) {
             let name = set_aside_as.filter(|_| offered)?;
             Some(GoBack::conversation(back.at.clone(), name))
         }),
-        Intent::Undo => go_back(actor, |back, _| match &back.stands {
-            Stands::Offered(Offer { undo, .. }) => undo.clone().map(GoBack::undoing),
-            Stands::Done { done, .. } => done.undo.clone().map(GoBack::undoing),
-            _ => None,
-        }),
+        Intent::Undo => {
+            let card = actor.model.known.back.as_ref().and_then(Back::undo);
+            match card.cloned() {
+                Some(undo) => go_back(actor, |_, _| Some(GoBack::undoing(undo))),
+                None => undo_what_came(actor),
+            }
+        }
         Intent::OpenAgain => {
             open_again(actor);
         }

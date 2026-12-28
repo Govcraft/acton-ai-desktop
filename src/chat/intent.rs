@@ -179,7 +179,9 @@ pub enum Intent {
     /// Open the chat again that went back and could not be opened
     /// ([`ChatView::again`]).
     OpenAgain,
-    /// Undo the last going back.
+    /// Undo the last going back, which brings only files forward again. The
+    /// card of the message has what comes of it. Where no card offers it,
+    /// this is about what [`ChatView::came`] offers, which has it then.
     Undo,
     /// Read what the person typed in other chats, to find a message in it.
     /// The view has it once it is read ([`ChatView::typed_elsewhere`]). With no
