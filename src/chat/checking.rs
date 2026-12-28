@@ -4,15 +4,15 @@
 //! keeping it. The checks they write are theirs until they keep them, so
 //! they are not in here: whoever shows them has them
 //! ([`crate::checks::draft`]). Running the turn again is
-//! [`Running`].
+//! [`Followed`].
 
 use std::path::Path;
 use std::sync::Arc;
 
+use acton_ai::again::follow::{Followed, NotPlanned, Planning};
 use acton_ai::case::{Expect, Kept, Proposal};
-use acton_ai::types::TurnId;
+use acton_ai::types::{BatchId, TurnId};
 
-use super::running::Running;
 use crate::checks::{Checker, Not, Turn};
 
 /// Which turn is to be checked.
@@ -87,7 +87,7 @@ pub struct Checking {
     /// What came of keeping it.
     pub keeping: Keeping,
     /// What came of running the turns again.
-    pub running: Running,
+    pub running: Followed,
     /// How often a model was asked.
     asked: u64,
 }
@@ -112,7 +112,7 @@ impl Checking {
             not_there: None,
             proposing: Proposing::No,
             keeping: Keeping::No,
-            running: Running::default(),
+            running: Followed::default(),
             asked: 0,
         }
     }
@@ -132,6 +132,14 @@ impl Checking {
         }
         self.running = self.running.without_answers(LOST);
         self
+    }
+
+    /// The runs of `batch` were not started, because the chat could not say
+    /// how it is set now.
+    pub(super) fn not_begun(&mut self, batch: &BatchId, why: NotPlanned) {
+        if matches!(&self.running.planning, Planning::Starting(plan) if plan.batch == *batch) {
+            self.running.planning = Planning::None(why);
+        }
     }
 
     /// The person wants to check `which`. Whether it is to be read: while
@@ -269,7 +277,7 @@ mod tests {
             not_there: None,
             proposing: Proposing::No,
             keeping: Keeping::No,
-            running: Running::default(),
+            running: Followed::default(),
             asked: 0,
         }
     }

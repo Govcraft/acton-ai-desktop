@@ -729,16 +729,20 @@ pub enum EachTime {
     PlanFirst,
     /// They wanted to be asked before each change.
     EachChange,
+    /// One of these held when the question came up, and neither does now.
+    WhenItCameUp,
 }
 
 impl EachTime {
-    /// The reason in a chat that is held to `guard`.
+    /// The reason in a chat that is held to `guard`. With `asks_anyway` the
+    /// call is asked about every time under no guard too.
     #[must_use]
-    pub const fn under(guard: Guard) -> Self {
+    pub const fn under(guard: Guard, asks_anyway: bool) -> Self {
         match guard {
             Guard::PlanFirst => Self::PlanFirst,
             Guard::EachChange => Self::EachChange,
-            _ => Self::SignIns,
+            _ if asks_anyway => Self::SignIns,
+            _ => Self::WhenItCameUp,
         }
     }
 }
@@ -770,6 +774,9 @@ pub fn answers_note(readable: bool, each_time: Option<EachTime>, alone: bool) ->
             "You have not agreed to a plan yet. Until you do, you are asked about each of these."
         }
         Some(EachTime::EachChange) => "You wanted to be asked before each change.",
+        Some(EachTime::WhenItCameUp) => {
+            "You were asked about each of these when it came up, so this one still waits for you."
+        }
     };
     format!("{waits} {lasts}")
 }
@@ -2667,14 +2674,15 @@ mod tests {
     #[test]
     fn the_note_under_a_question_says_what_always_means_or_why_it_is_not_there() {
         assert!(answers_note(true, None, false).contains("\"Always\" lasts until"));
-        let under = |guard| answers_note(true, Some(EachTime::under(guard)), false);
+        let under = |guard, anyway| answers_note(true, Some(EachTime::under(guard, anyway)), false);
         let reasons = [
-            (Guard::Nothing, "Every command is asked about"),
-            (Guard::PlanFirst, "not agreed to a plan yet"),
-            (Guard::EachChange, "before each change"),
+            (Guard::Nothing, true, "Every command is asked about"),
+            (Guard::Nothing, false, "this one still waits for you"),
+            (Guard::PlanFirst, true, "not agreed to a plan yet"),
+            (Guard::EachChange, false, "before each change"),
         ];
-        for (guard, reason) in reasons {
-            let note = under(guard);
+        for (guard, anyway, reason) in reasons {
+            let note = under(guard, anyway);
             assert!(!note.contains("Always"), "{note}");
             assert!(note.contains(reason), "{note}");
         }

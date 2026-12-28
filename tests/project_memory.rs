@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{Fact, FactAction, FactEvent, FactOrigin, FactStoreConfig};
+use acton_ai::memory::{Fact, FactAction, FactEvent, FactExport, FactOrigin, FactStoreConfig};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent, Progress, Retry, Row, ToolCall};
 use acton_ai_desktop::engine::{self, Background, Engine, Opened};
 use acton_ai_desktop::memory::desk::{self, FactsBridge};
-use acton_ai_desktop::memory::facts::{self, Change, FactsView, History, Past, Why, can_be_erased};
+use acton_ai_desktop::memory::facts::{
+    self, Change, FactsView, History, Past, ToFile, Why, can_be_erased,
+};
 use acton_ai_desktop::memory::{Beside, Checked, InQuestion, MemoryView, Off, Wanted};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
@@ -622,6 +624,37 @@ async fn the_page_names_the_other_projects_that_have_facts() -> Outcome {
         .collect();
     assert_eq!(named, [(other.path().canonicalize()?, 2)]);
     assert_eq!(page.says(), Vec::<String>::new());
+    chat.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_saves_everything_to_a_file() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+    let fact = page.add(FACT).await?;
+    page.change(correction(&fact, CORRECTED)).await?;
+    let ended = |view: &FactsView| !matches!(view.to_file, None | Some(ToFile::Writing));
+
+    let file = rig.data.path().join("facts.json");
+    page.0.intents.send(desk::Intent::Save(file.clone()));
+
+    let written = ToFile::Written {
+        file: file.clone(),
+        facts: 1,
+        history: 2,
+    };
+    assert_eq!(page.until(ended).await?.to_file, Some(written));
+    let export: FactExport = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    assert_eq!(export.facts[0].content, CORRECTED);
+    assert_eq!(export.history[0].content.as_deref(), Some(FACT));
+
+    // A folder that is not there gets no file, and the page says why.
+    let nowhere = rig.data.path().join("nowhere/facts.json");
+    page.0.intents.send(desk::Intent::Save(nowhere));
+    let refused = |view: &FactsView| matches!(view.to_file, Some(ToFile::NotWritten(_)));
+    page.until(refused).await?;
     chat.close().await
 }
 

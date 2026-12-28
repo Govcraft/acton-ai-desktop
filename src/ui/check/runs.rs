@@ -4,6 +4,7 @@
 //! Finding out what the runs would do and starting them are two buttons,
 //! because the second one can spend money.
 
+use acton_ai::again::follow::{Batch, Planning, Stage, fits};
 use acton_ai::again::{MOST_RUNS, PromptFrom, Run, RunEnding, RunPlan, RunSet, USUAL_RUNS};
 use acton_ai::case::{CheckFailure, Observed};
 use acton_ai::types::BatchId;
@@ -16,8 +17,9 @@ use super::super::calls::{block, label};
 use super::super::{chrome, sent};
 use super::{CheckPage, beside, beside_words, run_words as words, said};
 use crate::bridge::Intents;
-use crate::chat::{Batch, Checking, Intent, Planning, Stage, Which, fits};
+use crate::chat::{Checking, Intent, Which};
 use crate::checks::Turn;
+use crate::checks::compared::{Compared, in_order};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// A run of a batch.
@@ -189,7 +191,9 @@ impl CheckPage {
                 let why = words::not_planned(why, chrome::home().as_deref());
                 Some(said(why, palette.warn))
             }
-            Planning::There(plan) if fits(plan, self.asked.times, compare, expect) => {
+            Planning::There(plan)
+                if fits(plan, self.asked.times, expect) && plan.compared.is_some() == compare =>
+            {
                 Some(self.plan(plan, palette, cx))
             }
             Planning::There(_) => Some(sent::quiet(
@@ -197,6 +201,7 @@ impl CheckPage {
                  now.",
                 palette,
             )),
+            _ => None,
         };
         sent::section(
             "RUN IT AGAIN",
@@ -306,17 +311,20 @@ impl CheckPage {
             Stage::Over(over) => Some(over),
             _ => None,
         };
-        let compared = over.and_then(|over| over.compared.as_ref());
-        let beside = compared.map(|compared| beside::sums(batch, compared, palette));
+        let compared = Compared::in_batch(batch);
+        let beside = compared
+            .as_ref()
+            .map(|compared| beside::sums(batch, compared, palette));
         // Beside each other, each way has its own.
         let alone = over.filter(|_| compared.is_none()).into_iter();
         let sums = alone.flat_map(|over| {
             let has_checks = batch.plan.expect.is_some();
+            let tally = over.tally();
             [
                 over.rate.as_ref().map(words::doubt),
-                words::cut_off(&over.tally, has_checks.then_some(true)),
-                words::left_aside(&over.tally),
-                words::took(&over.tally, &batch.plan, None),
+                words::cut_off(&tally, has_checks.then_some(true)),
+                words::left_aside(&tally),
+                words::took(&tally, &batch.plan, None),
             ]
         });
         let removed = over.and_then(|over| words::removed(over.removed));
@@ -327,7 +335,7 @@ impl CheckPage {
         let ends = batch
             .is_out()
             .then(|| quiet("You can go on with the chat. Leaving it stops the runs.".into()));
-        let rows = batch.in_order();
+        let rows = in_order(batch);
         // Each way has its runs under its name.
         let mut under = None;
         let rows = rows.into_iter().map(|run| {

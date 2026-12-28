@@ -1,6 +1,7 @@
 //! Running the turn at hand in two ways, drawn beside each other: as it was
 //! asked, and as the chat is set now.
 
+use acton_ai::again::follow::Batch;
 use acton_ai::again::{Compared as Beside, PromptChange, PromptFrom, Run, RunPlan, RunSet};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -10,7 +11,6 @@ use gpui_kit::{Context, Div, SharedString, div};
 use super::super::calls::{block, label};
 use super::super::sent;
 use super::{CheckPage, beside_words as words, run_words, said};
-use crate::chat::Batch;
 use crate::checks::compared::{Compared, Side};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 

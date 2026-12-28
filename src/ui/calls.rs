@@ -25,6 +25,7 @@ use std::sync::Arc;
 use acton_ai::approval::{
     Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, make_safe, outcome,
 };
+use acton_ai::tools::present_plan::{self, PRESENT_PLAN_TOOL};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
@@ -44,10 +45,10 @@ use super::remembered;
 use super::transcript::mark;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, Said, ToolCall};
-use crate::plan_first::{self, Guard};
+use crate::plan_first::Guard;
 use crate::servers::{self, Server};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
-use crate::trust::shown;
+use crate::trust::{self, shown};
 
 /// Names one call in the window: the answer it belongs to and its place in
 /// it. It is the same while the answer arrives and after it has ended, so a
@@ -100,6 +101,9 @@ pub struct Tooling {
     pub servers: Arc<[Server]>,
     /// What the chat is held to beside its approvals.
     pub guard: Guard,
+    /// Whether the person is asked about every shell command, whatever the
+    /// chat is held to.
+    pub each_command: bool,
     /// What the person is writing to go with a no.
     pub reasons: Rc<Reasons>,
     /// Whether there is anything to show of what the last turn sent.
@@ -211,7 +215,7 @@ pub fn note(tool: &ToolCall) -> String {
             success,
             summary,
             output,
-        } if plan_first::shows_a_plan(&tool.name) && *success => {
+        } if *tool.name == *PRESENT_PLAN_TOOL && *success => {
             return allowed.map_or("shown", |_| "you agreed").to_owned();
         }
         Progress::Finished {
@@ -239,7 +243,7 @@ fn settings_note(tool: &ToolCall, output: Option<&Value>) -> Option<&'static str
 
 /// A call, as a screen reader names it.
 fn spoken(tool: &str) -> String {
-    if plan_first::shows_a_plan(tool) {
+    if tool == PRESENT_PLAN_TOOL {
         "the plan".to_owned()
     } else {
         format!("the {} call", shown::name(tool))
@@ -250,8 +254,8 @@ fn spoken(tool: &str) -> String {
 /// setting names the setting and the value, and a plan says how it begins.
 #[must_use]
 pub fn headline(tool: &ToolCall) -> String {
-    if let Some(plan) = plan_first::plan_in(&tool.name, &tool.arguments) {
-        return shown::one_line(plan_first::first_line(plan), HEADLINE_MAX);
+    if let Some(plan) = present_plan::plan_in(&tool.name, &tool.arguments) {
+        return shown::one_line(present_plan::first_line(plan), HEADLINE_MAX);
     }
     let proposed = (&*tool.name == SETTINGS_TOOL)
         .then(|| tool.arguments.get("propose"))
@@ -785,7 +789,10 @@ fn answers(
             .text_color(palette.mute)
             .child(format::answers_note(
                 readable,
-                each_time.then(|| EachTime::under(tooling.guard)),
+                each_time.then(|| {
+                    let asks_anyway = tooling.each_command && *tool.name == *trust::SHELL;
+                    EachTime::under(tooling.guard, asks_anyway)
+                }),
                 turn.is_none(),
             )),
     )
@@ -839,7 +846,7 @@ pub fn call(
             div()
                 .flex_none()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(if plan_first::shows_a_plan(&tool.name) {
+                .child(if *tool.name == *PRESENT_PLAN_TOOL {
                     "plan".into()
                 } else {
                     shown::name(&tool.name)

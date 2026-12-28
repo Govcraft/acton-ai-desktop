@@ -8,14 +8,14 @@
 //! Only what a person does comes here. A model has its own tools for the
 //! facts, and the person is asked about what those would change.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::clock::TimeSource;
 use acton_ai::memory::persistence::BUSY_WAIT;
 use acton_ai::memory::{
-    EraseFactHistory, Fact, FactAuthor, FactChange, FactError, FactEvent, FactStore,
+    EraseFactHistory, ExportFacts, Fact, FactAuthor, FactChange, FactError, FactEvent, FactStore,
     FactStoreConfig, FactWatch, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, NewFact,
     ProjectMemoryChanged, SaveFact, UpdateFact,
 };
@@ -28,13 +28,16 @@ use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
 use super::facts::{
-    Change, Effect, Elsewhere, Event, FactsState, FactsView, History, Outcome, Why,
+    Change, Effect, Elsewhere, Event, FactsState, FactsView, History, Outcome, ToFile, Why,
 };
 use crate::setup::APP;
 
 /// How long the store gets for one answer. It may first have to wait for
 /// another program that writes to the same file.
 const ANSWER_WAIT: Duration = BUSY_WAIT.saturating_add(Duration::from_secs(5));
+
+/// Why nothing is done before the store is there.
+const NOT_OPEN: &str = "the facts are not open yet";
 
 /// What a front end says about the facts.
 #[acton_message]
@@ -47,6 +50,9 @@ pub enum Intent {
     ShowPast(bool),
     /// The person wants something changed.
     Change(Change),
+    /// The person wants the facts and their history in this file, which
+    /// they chose. One that is there is written over.
+    Save(PathBuf),
 }
 
 /// What travels from a front end to the actor.
@@ -104,6 +110,8 @@ pub struct FactsBridge {
     pub intents: Intents,
     /// Where it reads what there is.
     pub feed: Feed,
+    /// The project's folder.
+    pub project: Arc<str>,
 }
 
 /// The engine's store of facts.
@@ -153,6 +161,12 @@ struct PastRead {
 #[acton_message]
 struct ChangeSettled {
     outcome: Outcome,
+}
+
+/// What came of writing the facts to a file, from the task that did it.
+#[acton_message]
+struct FileSettled {
+    to_file: ToFile,
 }
 
 /// The facts of one project, for one front end.
@@ -207,9 +221,10 @@ pub async fn start(
     let project = Project::of_folder(folder).context("the project's folder could not be found")?;
     let publish = watch::Sender::new(FactsView::default());
     let feed = Feed(publish.subscribe());
+    let project: Arc<str> = Arc::from(project.key());
     let start = Start {
         store,
-        project: Arc::from(project.key()),
+        project: Arc::clone(&project),
         feed: publish,
     };
     let config =
@@ -225,6 +240,7 @@ pub async fn start(
     Ok(FactsBridge {
         intents: Intents(intents),
         feed,
+        project,
     })
 }
 
@@ -256,6 +272,7 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
             Intent::Close => Event::Closed,
             Intent::ShowPast(wanted) => Event::PastWanted(wanted),
             Intent::Change(change) => Event::Wanted(change),
+            Intent::Save(file) => Event::FileWanted(file),
         };
         advance(actor, event);
         Reply::ready()
@@ -295,6 +312,10 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
     .mutate_on::<ChangeSettled>(|actor, ctx| {
         advance(actor, Event::Settled(ctx.message().outcome.clone()));
         Reply::ready()
+    })
+    .mutate_on::<FileSettled>(|actor, ctx| {
+        advance(actor, Event::FileSettled(ctx.message().to_file.clone()));
+        Reply::ready()
     });
 
     desk.before_stop(|actor| {
@@ -315,6 +336,7 @@ fn advance(actor: &mut ManagedActor<Started, Desk>, event: Event) {
         Some(Effect::LetGo) => actor.model.following.cancel(),
         Some(Effect::ReadPast(look)) => start_looking_back(actor, look),
         Some(Effect::Make(change)) => start_changing(actor, change),
+        Some(Effect::Write(file)) => start_writing(actor, file),
         None => {}
     }
 }
@@ -455,22 +477,53 @@ fn start_looking_back(actor: &ManagedActor<Started, Desk>, look: u64) {
 /// actor waits for it when it stops: the person asked for the change.
 fn start_changing(actor: &ManagedActor<Started, Desk>, change: Change) {
     let back = actor.handle().clone();
-    let ends = actor.model.store.clone().zip(
-        actor
-            .model
-            .start
-            .as_ref()
-            .map(|start| start.project.clone()),
-    );
+    let ends = ends(&actor.model);
     drop(actor.handle().tracker().spawn(async move {
         let outcome = match ends {
             Some((store, project)) => make(&store, &project, change)
                 .await
                 .unwrap_or_else(|error| Outcome::NotDone(Why::from(error))),
-            None => Outcome::NotDone(Why::Said(Arc::from("the facts are not open yet"))),
+            None => Outcome::NotDone(Why::Said(Arc::from(NOT_OPEN))),
         };
         back.send(ChangeSettled { outcome }).await;
     }));
+}
+
+/// The store, once there is one, and the project whose facts are wanted.
+fn ends(desk: &Desk) -> Option<(ActorHandle, Arc<str>)> {
+    let project = &desk.start.as_ref()?.project;
+    desk.store.clone().zip(Some(Arc::clone(project)))
+}
+
+/// Starts the task that writes the facts and their history to `file` and
+/// says what came of it. The actor waits for it when it stops, so that no
+/// half of a file is left.
+fn start_writing(actor: &ManagedActor<Started, Desk>, file: PathBuf) {
+    let back = actor.handle().clone();
+    let ends = ends(&actor.model);
+    drop(actor.handle().tracker().spawn(async move {
+        let written = match ends {
+            Some((store, project)) => written(&store, &project, file).await,
+            None => Err(anyhow::anyhow!(NOT_OPEN)),
+        };
+        let to_file = written.unwrap_or_else(|why| ToFile::NotWritten(Arc::from(why.to_string())));
+        back.send(FileSettled { to_file }).await;
+    }));
+}
+
+/// Writes what the engine gives out about a project's facts to `file`.
+async fn written(store: &ActorHandle, project: &str, file: PathBuf) -> anyhow::Result<ToFile> {
+    let request = ExportFacts {
+        project: project.to_owned(),
+    };
+    let export = ask(store, request).await?.result?;
+    let text = export.to_json()?;
+    let file = tokio::task::spawn_blocking(move || std::fs::write(&file, text).map(|()| file));
+    Ok(ToFile::Written {
+        file: file.await??,
+        facts: export.facts.len(),
+        history: export.history.len(),
+    })
 }
 
 /// The person, in this app and outside any chat.

@@ -8,7 +8,7 @@ repository = "https://github.com/Govcraft/acton-ai-desktop"
 publish = false
 
 [dependencies]
-acton-ai = { git = "https://github.com/Govcraft/acton-ai", rev = "30afb115ad369304938c36485818a02ef4e27653", version = "0.45.0-dev" }
+acton-ai = { git = "https://github.com/Govcraft/acton-ai", rev = "c8eab0fa402dd0be77d98db49ab4e4fe10d8e896", version = "0.45.0-dev" }
 acton-reactive = "12.0.1"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
@@ -30,7 +30,7 @@ tracing = "0.1.45"
 driver = ["gpui-kit/driver"]
 
 [dev-dependencies]
-acton-ai-testkit = { git = "https://github.com/Govcraft/acton-ai", rev = "30afb115ad369304938c36485818a02ef4e27653", features = ["chatgpt"] }
+acton-ai-testkit = { git = "https://github.com/Govcraft/acton-ai", rev = "c8eab0fa402dd0be77d98db49ab4e4fe10d8e896", features = ["chatgpt"] }
 tempfile = "3.27.0"
 
 # The sandbox starts the running program again, so this test has a `main` of

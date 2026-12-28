@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::follow::{Followed, NotPlanned, Planning};
 use acton_ai::again::{NeedsYes, RunFinished, RunPlan, RunsFinished, RunsStarted, SentWith};
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
@@ -51,6 +52,7 @@ use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
 use acton_ai::shell::{CommandEnded, CommandPrinted, CommandStarted, OutputShown};
 use acton_ai::skills::{Starts, called};
+use acton_ai::tools::present_plan::{GO_AHEAD, PRESENT_PLAN_TOOL};
 use acton_ai::types::{BatchId, CommandId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
@@ -67,14 +69,13 @@ use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted, PaidBeside};
-use crate::checks::runs::NotPlanned;
 use crate::checks::{self, Asking, Checker};
 use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
 use crate::number::Finite;
 use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
-use crate::plan_first::{self, Guard};
+use crate::plan_first::Guard;
 use crate::records::{MadeWith, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills;
@@ -125,9 +126,6 @@ pub struct Start {
     /// What the engine can answer with. The front asks it when it starts,
     /// and again when the chat is handed to a model that joined since.
     pub roster: Roster,
-    /// The tools the desk has the person asked about every time, by name:
-    /// the shell, where nothing else keeps a command from a saved sign-in.
-    pub each_time: Arc<[Arc<str>]>,
     /// The engine's books, where it keeps a count.
     pub books: Option<Books>,
     /// Where the setup's caps stand as the engine starts.
@@ -339,9 +337,6 @@ pub struct Front {
     /// The questions that were answered with the "always" from another
     /// engine, by the session's names for them.
     settled: BTreeSet<u64>,
-    /// The questions no earlier "always" answers, because they came up
-    /// while the person was to be asked about each change.
-    theirs: BTreeSet<u64>,
     /// The last time a model was asked for a check.
     asking: Option<Asking>,
     /// Says to this incarnation's tasks that it is stopping.
@@ -400,7 +395,6 @@ pub fn configure(
     model.gauge = Gauge::of(before.room, before.answers);
     model.drawing = Drawing::after(&before.settled);
     model.known = drawing::Known {
-        each_time: Arc::clone(&start.each_time),
         caps: if before.caps.is_empty() {
             Arc::clone(&start.caps)
         } else {
@@ -799,7 +793,7 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
             let has_begun = result.is_ok();
             let check = actor.model.known.check.as_mut();
             let wanted = check.is_some_and(|check| {
-                let result = result.map_err(|error| NotPlanned::Because(error.kind));
+                let result = result.map_err(|error| error.kind);
                 check.running.started(&batch, result)
             });
             if has_begun && !wanted {
@@ -810,14 +804,13 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
         .mutate_on_sync::<NotBegun>(|actor, ctx| {
             let NotBegun { batch, why } = ctx.message().clone();
             if let Some(check) = &mut actor.model.known.check {
-                check.running.started(&batch, Err(why));
+                check.not_begun(&batch, why);
             }
             publish(actor);
         })
         .mutate_on_sync::<RunFinished>(|actor, ctx| {
-            let RunFinished { batch, run, .. } = ctx.message();
             if let Some(check) = &mut actor.model.known.check {
-                check.running.came_in(batch, run);
+                check.running.came_in(ctx.message());
             }
             count_again(actor);
             publish(actor);
@@ -839,7 +832,8 @@ async fn set_now(session: Option<Session>) -> Result<SentWith, NotPlanned> {
         tracing::warn!(%error, "the chat did not say how it is set now");
         NotPlanned::Unheard(Arc::from(error.to_string()))
     })?;
-    said.result.map_err(NotPlanned::Unsaid)
+    said.result
+        .map_err(|why| NotPlanned::Unheard(Arc::from(why.to_string())))
 }
 
 /// Finds out what running the turn at hand again would do. With `compare`,
@@ -874,13 +868,20 @@ fn start_runs(actor: &mut Running, batch: &BatchId, agreed: &[NeedsYes]) {
         return;
     };
     let check = actor.model.known.check.as_mut();
-    let Some(plan) = check.and_then(|check| check.running.start(batch)) else {
+    let Some(running) = check.map(|check| &mut check.running) else {
         return;
     };
+    if !running.start(batch) {
+        return;
+    }
+    let compares = matches!(
+        &running.planning,
+        Planning::Starting(plan) if plan.compared.is_some()
+    );
     let (batch, agreed) = (batch.clone(), agreed.to_vec());
     let runner = checker.runner().clone();
     let stopping = actor.model.stopping.clone();
-    if plan.compared.is_none() {
+    if !compares {
         runner.begin(batch, agreed, None, actor.handle(), stopping);
         return;
     }
@@ -1133,7 +1134,7 @@ fn turn_over(actor: &mut Running) {
         // Nobody would see what a model says about a turn of the last one.
         ask_no_model(model);
         let running = model.known.check.as_ref().map(|check| &check.running);
-        let left_out = running.and_then(super::running::Running::left_out);
+        let left_out = running.and_then(Followed::left_out);
         model.known.check = open.recording.checker().map(Checking::with);
         model.view = open.session.view();
         model.look = Look::of(None, open.recording.is_kept());
@@ -1150,7 +1151,6 @@ fn turn_over(actor: &mut Running) {
         model.printing = None;
         model.uncounted = None;
         model.settled = BTreeSet::new();
-        model.theirs = BTreeSet::new();
         model.closed = false;
         model.outbox.begin_anew();
         read_the_records(actor, None);
@@ -1735,9 +1735,9 @@ fn go_ahead(actor: &mut Running, asks: bool) {
     if !(all_there && there) || goes(actor) {
         return;
     }
-    let guard = plan_first::after_a_yes(asks);
+    let guard = Guard::after_a_yes(asks);
     actor.model.outbox.post(Parcel::Guard(guard));
-    say(actor, Question::new(plan_first::AGREED));
+    say(actor, Question::new(GO_AHEAD));
 }
 
 /// The person answered a question about a call. `None` when it is not open
@@ -1747,23 +1747,14 @@ fn go_ahead(actor: &mut Running, asks: bool) {
 fn answered(actor: &mut Running, approval: &ApprovalId, answer: &Answer) -> Option<Parcel> {
     let now = start_of(actor)?.ai.now();
     let ticket = actor.model.drawing.ticket(approval, now)?;
-    let tool: Arc<str> = {
-        let asked = actor.model.view.asked_calls.iter();
-        Arc::from(
-            asked
-                .into_iter()
-                .find(|it| it.ticket == ticket)?
-                .tool
-                .as_str(),
-        )
-    };
+    let mut asked = actor.model.view.asked_calls.iter();
+    let asked = asked.find(|asked| asked.ticket == ticket)?;
+    let tool: Arc<str> = Arc::from(asked.tool.as_str());
     // The window offers no "always" for a question that is put every time.
     // One that arrives anyway is a yes to this call alone.
-    let once = actor.model.known.each_time.contains(&tool)
-        || plan_first::asks_each_time(actor.model.view.guard, &tool)
-        || plan_first::shows_a_plan(&tool);
+    let once = asked.each_time;
     let said = match answer {
-        Answer::YesAskingEach if plan_first::shows_a_plan(&tool) => {
+        Answer::YesAskingEach if *tool == *PRESENT_PLAN_TOOL => {
             let yes = AnswerCall::new(ticket, desk::Answer::Yes);
             return Some(Parcel::AnswerAndAsk(yes));
         }
@@ -1841,19 +1832,13 @@ fn take_in(actor: &mut Running) -> Bundle {
     keep_time(actor);
     let known = &actor.model.known;
     let asked = &actor.model.view.asked_calls;
-    let theirs = plan_first::left_to_the_person(
-        actor.model.view.guard,
-        asked.iter().map(|asked| (asked.ticket, &*asked.tool)),
-        &actor.model.theirs,
-    );
-    let told = told_before(asked, &known.always, &known.each_time, &theirs);
+    let told = told_before(asked, &known.always);
     let news: Vec<_> = told
         .iter()
         .filter(|ticket| !actor.model.settled.contains(ticket))
         .map(|ticket| Parcel::Answer(AnswerCall::new(*ticket, desk::Answer::Always)))
         .collect();
     actor.model.settled = told;
-    actor.model.theirs = theirs;
     let mut on_its_way = send_on(actor);
     on_its_way.parcels.splice(0..0, news);
     publish(actor);
@@ -1883,20 +1868,13 @@ fn last_saved(view: &View) -> Option<&EntryId> {
 }
 
 /// The questions the person has answered already, with an "always" that the
-/// desk does not know of: they gave it in the engine before this one. One
-/// from before the tool was asked about every time does not count, and none
-/// answers a question that is `theirs`.
-fn told_before(
-    asked: &[AskedCall],
-    always: &BTreeSet<Arc<str>>,
-    each_time: &[Arc<str>],
-    theirs: &BTreeSet<u64>,
-) -> BTreeSet<u64> {
+/// desk does not know of: they gave it in the engine before this one. None
+/// answers a question that the person is asked every time.
+fn told_before(asked: &[AskedCall], always: &BTreeSet<Arc<str>>) -> BTreeSet<u64> {
     asked
         .iter()
-        .filter(|asked| !theirs.contains(&asked.ticket))
+        .filter(|asked| !asked.each_time)
         .filter(|asked| always.contains(asked.tool.as_str()))
-        .filter(|asked| each_time.iter().all(|tool| **tool != *asked.tool))
         .map(|asked| asked.ticket)
         .collect()
 }

@@ -1260,11 +1260,6 @@ impl Engine {
             reopener: Some(opening),
             chat: saved.clone().filter(|_| taken.is_some()),
             roster: roster.clone(),
-            each_time: if safeguards.shell_each_time {
-                Arc::from([Arc::from(trust::SHELL)])
-            } else {
-                Arc::default()
-            },
             books,
             caps: Arc::clone(&caps),
             spend,

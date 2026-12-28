@@ -5,7 +5,17 @@
 //! It says nothing of which way of asking is better, so it is left out of
 //! both rates and counted apart.
 
+use acton_ai::again::follow::{Batch, Stage};
 use acton_ai::again::{PassRate, RateChange, Run, RunEnding, RunSet, RunsFinished, Tally};
+
+/// The runs in the order to look at them, each set for itself: the engine
+/// puts the ones that went wrong first, whichever set they are of.
+#[must_use]
+pub fn in_order(batch: &Batch) -> Vec<&Run> {
+    let mut runs = batch.in_order();
+    runs.sort_by_key(|run| run.set);
+    runs
+}
 
 /// What the runs of one set come to.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +56,17 @@ impl Compared {
             recorded,
             now,
             change,
+        }
+    }
+
+    /// The same of a batch that is over. `None` where its plan compares
+    /// nothing, and while runs of it are out.
+    #[must_use]
+    pub fn in_batch(batch: &Batch) -> Option<Self> {
+        batch.plan.compared.as_ref()?;
+        match &batch.stage {
+            Stage::Over(finished) => Some(Self::of(finished)),
+            _ => None,
         }
     }
 
