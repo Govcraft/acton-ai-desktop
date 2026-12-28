@@ -1784,6 +1784,7 @@ pub async fn open_scripted(
     let running = Running {
         offers: models::as_running(vec![models::scripted()], &engine.listed()),
         providers: engine.providers().collect(),
+        windows: models::windows(&engine.listed()),
         capped_in: None,
         ledger: None,
         signs_in: false,
@@ -2000,11 +2001,13 @@ pub async fn open_counting(
     let (name, model) = engine.answering();
     let tools = engine.tools();
     // The engine that runs has the last word on its own providers.
-    let offers = models::as_running(offers, &engine.listed());
+    let listed = engine.listed();
+    let offers = models::as_running(offers, &listed);
     let providers: BTreeSet<String> = engine.providers().collect();
     let running = Running {
         offers,
         providers,
+        windows: models::windows(&listed),
         capped_in,
         ledger,
         signs_in: account.is_some(),

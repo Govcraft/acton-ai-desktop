@@ -122,7 +122,8 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
 
 /// One model of the list. This is where a long name is read in full: it
 /// goes on over as many lines as it takes, and the note stands under it
-/// where both do not fit side by side.
+/// where both do not fit side by side. The note goes on as well: a number
+/// that is cut off reads as a smaller one.
 fn line(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let answers = line.standing == Standing::Answering;
     h_flex()
@@ -147,7 +148,6 @@ fn line(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<ChatWi
                     div()
                         .min_w_0()
                         .max_w_full()
-                        .truncate()
                         .typeset(Type::META)
                         .text_color(palette.mute)
                         .child(format::line_note(line)),

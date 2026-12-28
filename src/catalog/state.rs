@@ -446,6 +446,7 @@ mod tests {
                 offer("cloud", None, "big"),
             ]),
             providers: Arc::default(),
+            windows: Arc::default(),
         }));
         assert_eq!(names(&state), ["big", "other"]);
     }

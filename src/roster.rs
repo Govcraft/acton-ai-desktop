@@ -12,7 +12,7 @@ use std::sync::Arc;
 use acton_ai::prelude::ActonAI;
 use acton_ai::session::note::Sent;
 
-use crate::models::{self, Offer, Origin};
+use crate::models::{self, ContextWindow, Offer, Origin};
 
 /// Everything the engine can answer with, for asking it again.
 #[derive(Clone, Debug)]
@@ -33,8 +33,6 @@ pub struct Known {
     /// Where each one's turns are sent, for what is kept with a saved
     /// turn.
     pub places: BTreeMap<String, Sent>,
-    /// How many tokens each one has room for in messages.
-    pub rooms: BTreeMap<String, usize>,
     /// The providers whose answers cost money.
     pub paid: Vec<String>,
 }
@@ -48,6 +46,8 @@ pub struct Grown {
     pub offers: Arc<[Offer]>,
     /// The names of the providers the engine has.
     pub providers: Arc<BTreeSet<String>>,
+    /// How much each of them reads at once.
+    pub windows: Arc<BTreeMap<String, ContextWindow>>,
 }
 
 impl Roster {
@@ -77,19 +77,11 @@ impl Roster {
             .iter()
             .map(|info| (info.name.clone(), info.model.clone()))
             .collect();
-        let rooms = models
-            .keys()
-            .filter_map(|name| {
-                let window = self.ai.context_window_for(name)?;
-                Some((name.clone(), window.available_tokens()))
-            })
-            .collect();
         let running = models::as_running(self.main.to_vec(), &listed);
         Known {
             paid: models::paid(&running, &models.keys().cloned().collect()),
             places: models::places(self.main.to_vec(), &listed),
             models,
-            rooms,
         }
     }
 
@@ -99,6 +91,7 @@ impl Roster {
         let listed = self.ai.providers();
         Grown {
             offers: Arc::from(models::as_running(self.main.to_vec(), &listed)),
+            windows: Arc::new(models::windows(&listed)),
             providers: Arc::new(listed.into_iter().map(|info| info.name).collect()),
         }
     }

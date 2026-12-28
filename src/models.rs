@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort};
+use acton_ai::memory::ContextWindowSource;
 use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
 use acton_ai::session::note::{AnsweredBy, Dollars, NewPlace, Sent, TokenCap, new_place};
 
@@ -336,6 +337,31 @@ fn further(main: &Offer, info: &ProviderInfo) -> Offer {
     }
 }
 
+/// How much a model reads at once: its instructions, the chat and its
+/// answer together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextWindow {
+    /// Its size in tokens, as the engine goes by it.
+    pub tokens: usize,
+    /// Whether nothing is known of the model, so that the engine goes by a
+    /// careful size. The real one is likely larger.
+    pub guessed: bool,
+}
+
+/// The context windows of the engine that runs, by the names of its
+/// providers. One without a window is left out.
+#[must_use]
+pub fn windows(listed: &[ProviderInfo]) -> BTreeMap<String, ContextWindow> {
+    listed
+        .iter()
+        .filter_map(|info| {
+            let (tokens, source) = info.context_window?;
+            let guessed = source == ContextWindowSource::Default;
+            Some((info.name.clone(), ContextWindow { tokens, guessed }))
+        })
+        .collect()
+}
+
 /// The model built into the app.
 #[must_use]
 pub fn scripted() -> Offer {
@@ -360,6 +386,8 @@ pub struct Running {
     /// The names of the providers the engine was started with. Only these
     /// can take over a chat without a new engine.
     pub providers: BTreeSet<String>,
+    /// How much each of them reads at once.
+    pub windows: BTreeMap<String, ContextWindow>,
     /// The setup file whose cap in dollars keeps the plan's listed models
     /// out, if it has one.
     pub capped_in: Option<PathBuf>,
@@ -442,6 +470,9 @@ pub struct Line {
     pub cap: Option<TokenCap>,
     /// What it has spent against a cap in dollars of its own.
     pub spent: Option<Dollars>,
+    /// How much it reads at once. `None` for a model the engine that runs
+    /// does not have.
+    pub window: Option<ContextWindow>,
 }
 
 /// What the picker says about the person's ChatGPT plan.
@@ -632,6 +663,7 @@ pub fn menu(running: &Running, account: Option<&AccountView>, answering: &str, b
         .map(|offer| {
             let standing = standing(&offer, running, answering, on_plan, busy);
             Line {
+                window: running.windows.get(&offer.provider).copied(),
                 offer,
                 standing,
                 cap: None,
@@ -1435,6 +1467,25 @@ base_url = "http://127.0.0.1:11434"
 
         // A machine on the same network is another machine.
         assert_eq!(offers[1].place, Place::Away("gpu-box.lan".to_owned()));
+    }
+
+    #[test]
+    fn a_line_has_the_context_window_the_engine_goes_by() {
+        let window = ContextWindow {
+            tokens: 32_000,
+            guessed: false,
+        };
+        let running = Running {
+            offers: of_setup(&setup(TWO)),
+            windows: BTreeMap::from([("local".to_owned(), window)]),
+            ..Running::default()
+        };
+        let menu = menu(&running, None, "local", false);
+        let of = |provider: &str| menu.line(provider).and_then(|line| line.window);
+
+        assert_eq!(of("local"), Some(window));
+        // Nothing is said of a model the engine says nothing about.
+        assert_eq!(of("box"), None);
     }
 
     #[test]

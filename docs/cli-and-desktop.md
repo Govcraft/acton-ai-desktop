@@ -104,7 +104,7 @@ The app follows edits to the setup file it was started from while it runs, its o
 
 ## Not in the app yet
 
-- **A word before you pick a model with less room** than the chat already takes. The command says that the chat will be summarized or cut to fit.
+- **A word before a move to a model with a smaller context** than the one that answers now. The command says that a longer chat will be summarized or cut to fit, and waits for a word. In the app the list of models says how much each reads at once, and nothing is asked.
 - **A model, an effort and a temperature that stay with each chat.** The app has one pick for all chats.
 - **Taking away a cap or a price that the setup file has.** Do that in the file. The app shows the change.
 - **Colours in the code of an answer.**

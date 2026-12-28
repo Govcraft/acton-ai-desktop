@@ -18,7 +18,8 @@ use acton_ai::config::{
     Caller, ChangeSettings, SettingChange, SettingsOutcome as Saved, WithdrawChange,
 };
 use acton_ai::prelude::{
-    AddModel, ListProviderModels, ModelAdded, ModelList, ProviderModels, ProvidersChanged,
+    AddModel, LimitsChanged, ListProviderModels, ModelAdded, ModelList, ProviderModels,
+    ProvidersChanged,
 };
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
@@ -208,7 +209,13 @@ pub fn configure(models: &mut ManagedActor<Idle, Models>, start: &Start) {
             }
             advance(actor, event);
         })
-        .mutate_on_sync::<ProvidersChanged>(|actor, _| read_the_roster(actor));
+        .mutate_on_sync::<ProvidersChanged>(|actor, _| read_the_roster(actor))
+        .mutate_on_sync::<LimitsChanged>(|actor, ctx| {
+            // A price or a limit on rounds is nothing the list says.
+            if !ctx.message().windows.is_empty() {
+                read_the_roster(actor);
+            }
+        });
 
     models.before_stop(|actor| {
         actor.model.stopping.cancel();
@@ -224,6 +231,7 @@ pub fn configure(models: &mut ManagedActor<Idle, Models>, start: &Start) {
             // Subscribed to before the engine is read, so no change falls
             // between the two.
             handle.subscribe::<ProvidersChanged>().await;
+            handle.subscribe::<LimitsChanged>().await;
             if let Some(roster) = roster {
                 handle.send(Heard(Event::Runs(roster.grown()))).await;
             }
