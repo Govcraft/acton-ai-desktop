@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use acton_ai::approval::SETTINGS_TOOL;
-use acton_ai::config::conversation::{ConversationSettings, OpensOn};
+use acton_ai::config::conversation::{ConversationSettings, Finds, OpensOn};
 use acton_ai::facade::ActonAI;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::account::{Choice, Effort, Remembered};
@@ -405,7 +405,7 @@ async fn the_engine_reads_back_all_that_a_new_chat_keeps() -> Outcome {
     };
     let read = saved(far.location.hosted_host());
     assert_eq!(
-        read.opens_on(std::slice::from_ref(&far)),
+        read.opens_on(&Finds::new(std::slice::from_ref(&far))),
         OpensOn::Chosen("far".to_owned())
     );
     assert_eq!(read.sampling().reasoning_effort, high);
