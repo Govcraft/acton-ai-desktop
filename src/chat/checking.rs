@@ -13,6 +13,7 @@ use acton_ai::again::follow::{Followed, NotPlanned, Planning};
 use acton_ai::case::{Expect, Kept, Proposal};
 use acton_ai::types::{BatchId, TurnId};
 
+use crate::checks::runs::{CasesFile, Planned};
 use crate::checks::{Checker, Not, Turn};
 
 /// Which turn is to be checked.
@@ -88,6 +89,8 @@ pub struct Checking {
     pub keeping: Keeping,
     /// What came of running the turns again.
     pub running: Followed,
+    /// How the runs that were planned last find the file with the cases.
+    cases: CasesFile,
     /// How often a model was asked.
     asked: u64,
 }
@@ -113,6 +116,7 @@ impl Checking {
             proposing: Proposing::No,
             keeping: Keeping::No,
             running: Followed::default(),
+            cases: CasesFile::default(),
             asked: 0,
         }
     }
@@ -132,6 +136,33 @@ impl Checking {
         }
         self.running = self.running.without_answers(LOST);
         self
+    }
+
+    /// What was answered to the asking `nth` for a plan of runs.
+    pub(super) fn planned(&mut self, nth: u64, answer: Result<Planned, NotPlanned>) {
+        let (answer, cases) = match answer {
+            Ok(Planned { plan, cases }) => (Ok(plan), cases),
+            Err(why) => (Err(why), CasesFile::default()),
+        };
+        let batch = answer.as_ref().ok().map(|plan| plan.batch.clone());
+        self.running.planned(nth, answer);
+        // An answer that came too late is not taken in.
+        if let Planning::There(plan) = &self.running.planning
+            && Some(&plan.batch) == batch.as_ref()
+        {
+            self.cases = cases;
+        }
+    }
+
+    /// Whether the runs that were planned last can open the file with the
+    /// kept cases. One that was kept since they were planned counts.
+    #[must_use]
+    pub const fn runs_find_the_cases(&self) -> bool {
+        match self.cases {
+            CasesFile::There => true,
+            CasesFile::NotYet => matches!(self.keeping, Keeping::Done { .. }),
+            CasesFile::Elsewhere => false,
+        }
     }
 
     /// The runs of `batch` were not started, because the chat could not say
@@ -278,6 +309,7 @@ mod tests {
             proposing: Proposing::No,
             keeping: Keeping::No,
             running: Followed::default(),
+            cases: CasesFile::default(),
             asked: 0,
         }
     }

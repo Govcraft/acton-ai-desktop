@@ -215,6 +215,21 @@ pub fn tools(plan: &RunPlan, home: Option<&Path>) -> String {
     format!("{place} {rule}")
 }
 
+/// That a run can read what its answer is held to. `None` where it is held to
+/// nothing.
+pub fn finds_cases(plan: &RunPlan) -> Option<&'static str> {
+    plan.expect.as_ref().map(|_| can_open_cases(plan.copies))
+}
+
+const fn can_open_cases(copies: bool) -> &'static str {
+    if copies {
+        "A run can open cases.jsonl, where the checks you kept are written down, unless git \
+         ignores that file."
+    } else {
+        "A run can open cases.jsonl, where the checks you kept are written down."
+    }
+}
+
 /// Why the runs can differ from the turn, whatever the model does.
 pub fn differs(plan: &RunPlan) -> Vec<String> {
     let names = |tools: &[String]| {

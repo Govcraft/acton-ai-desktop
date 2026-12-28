@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::again::{RunPlan, SentWith};
+use acton_ai::again::SentWith;
 use acton_ai::case::{
     Carried, Case, CaseError, CaseOptions, Cases, CasesConfig, CasesErrorKind, EarlierCalls,
     Expect, KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
@@ -33,7 +33,7 @@ use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 
 use acton_ai::again::follow::NotPlanned;
-use runs::{LaunchedWith, Runner, Shelf};
+use runs::{CasesFile, LaunchedWith, Planned, Runner, Shelf};
 
 /// The dataset in the project's folder, as the `acton-ai` command names it.
 pub const DATASET: &str = "cases.jsonl";
@@ -239,9 +239,11 @@ impl Checker {
         times: usize,
         expect: Option<Expect>,
         now: Option<SentWith>,
-    ) -> Result<RunPlan, NotPlanned> {
+    ) -> Result<Planned, NotPlanned> {
         let of = self.conversation.clone();
-        self.desk.runner.plan(of, turn, times, expect, now).await
+        let plan = self.desk.runner.plan(of, turn, times, expect, now).await?;
+        let cases = CasesFile::of(self.dataset(), &plan.workspace).await;
+        Ok(Planned { plan, cases })
     }
 
     /// Reads `turn`, or the last one on record. `None` when there is none.

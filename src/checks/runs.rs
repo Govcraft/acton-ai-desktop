@@ -7,7 +7,7 @@
 //! chat's engine and asks it for plans.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -153,6 +153,49 @@ impl Runner {
     }
 }
 
+/// What running a turn again would do.
+#[derive(Clone, Debug)]
+pub struct Planned {
+    /// The engine's plan.
+    pub plan: RunPlan,
+    /// Whether its runs come across the kept cases.
+    pub cases: CasesFile,
+}
+
+/// The file with the kept cases, as runs that work in a folder find it. A
+/// model that opens it reads what a right answer must have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CasesFile {
+    /// It has its place outside of that folder.
+    #[default]
+    Elsewhere,
+    /// Its place is in the folder, and no case was kept yet.
+    NotYet,
+    /// It is in the folder.
+    There,
+}
+
+impl CasesFile {
+    /// How runs in `workspace` find `dataset`.
+    pub(super) async fn of(dataset: &Path, workspace: &Path) -> Self {
+        // The same folder can have two names, one of them a link.
+        let real = |path: PathBuf| async move { tokio::fs::canonicalize(path).await.ok() };
+        let folder = dataset.parent().unwrap_or(dataset);
+        let folder = real(folder.to_path_buf()).await;
+        let workspace = real(workspace.to_path_buf()).await;
+        let is_inside = folder
+            .zip(workspace)
+            .is_some_and(|(folder, workspace)| folder.starts_with(workspace));
+        if !is_inside {
+            return Self::Elsewhere;
+        }
+        match tokio::fs::try_exists(dataset).await {
+            Ok(true) => Self::There,
+            _ => Self::NotYet,
+        }
+    }
+}
+
 /// The folder the tools of `turn` worked in, which its runs get copies of.
 async fn worked_in(turn: &Turn) -> Result<PathBuf, AgainErrorKind> {
     let folder = turn.record.meta["settings"]["workspace"].as_str();
@@ -169,6 +212,26 @@ mod tests {
     use acton_reactive::prelude::runtime::time::timeout;
 
     use super::*;
+
+    #[tokio::test]
+    async fn runs_come_across_the_cases_only_in_their_own_folder() {
+        let (project, other) = (tempfile::tempdir(), tempfile::tempdir());
+        let (project, other) = (project.expect("a folder"), other.expect("a folder"));
+        let dataset = project.path().join("cases.jsonl");
+
+        let found = CasesFile::of(&dataset, project.path()).await;
+        assert_eq!(found, CasesFile::NotYet);
+        std::fs::write(&dataset, "{}").expect("a case");
+        let found = CasesFile::of(&dataset, project.path()).await;
+        assert_eq!(found, CasesFile::There);
+        let found = CasesFile::of(&dataset, other.path()).await;
+        assert_eq!(found, CasesFile::Elsewhere);
+        // A turn that worked in a folder below never sees the file.
+        let below = project.path().join("below");
+        std::fs::create_dir(&below).expect("a folder");
+        let found = CasesFile::of(&dataset, &below).await;
+        assert_eq!(found, CasesFile::Elsewhere);
+    }
 
     const PATIENCE: Duration = Duration::from_secs(20);
 

@@ -12,7 +12,7 @@ use acton_ai::again::{
 use acton_ai::case::Expect;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Checking, Intent, Stands, Which};
+use acton_ai_desktop::chat::{ChatView, Checking, Intent, Keeping, Stands, Which};
 use acton_ai_desktop::checks::Turn;
 use acton_ai_desktop::checks::compared::{Compared, in_order};
 use acton_ai_desktop::checks::draft::{Kind, Line};
@@ -384,6 +384,54 @@ async fn another_model_needs_a_yes_and_its_runs_can_be_stopped() -> Outcome {
     tokio::time::timeout(PATIENCE, engine.shutdown()).await??;
     drop(chat);
     closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_knows_whether_its_runs_find_the_kept_cases() -> Outcome {
+    let (data, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(data.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let server = MockServer::start(vec![Round::text("Three.")]).await;
+    let launch = chat_on(&server, "", &chat, project.path())?;
+    let (engine, mut bridge) = Engine::launch(launch).await?;
+    ask(&mut bridge, "How many?", 1).await?;
+    let turn = open(&mut bridge, Which::Last).await?;
+    let three = contains("Three")?;
+
+    // No case was kept yet, so there is no file to come across.
+    plan(&mut bridge, 2, Some(&three)).await?;
+    let page = checking(&mut bridge, |_| true).await?;
+    assert!(!page.runs_find_the_cases());
+
+    // One that is kept while the plan stands is there for its runs.
+    bridge.intents.send(Intent::KeepCheck {
+        turn: turn.id.clone(),
+        expect: Box::new(three.clone()),
+        earlier: None,
+    });
+    let is_kept = |page: &Checking| matches!(page.keeping, Keeping::Done { .. });
+    let page = checking(&mut bridge, is_kept).await?;
+    assert!(matches!(page.running.planning, Planning::There(_)));
+    assert!(page.runs_find_the_cases());
+
+    // The next look finds it there.
+    bridge.intents.send(Intent::PlanRuns {
+        times: 3,
+        compare: false,
+        expect: Some(Box::new(three.clone())),
+    });
+    let is_new = |page: &Checking| {
+        let planning = &page.running.planning;
+        matches!(planning, Planning::There(plan) if fits(plan, 3, Some(&three)))
+    };
+    let page = checking(&mut bridge, is_new).await?;
+    assert!(page.runs_find_the_cases());
+
+    engine.shutdown().await?;
+    chat.leave().await;
+    tokio::time::timeout(PATIENCE, closing.close()).await?;
     Ok(())
 }
 

@@ -118,6 +118,24 @@ pub fn difference(difference: &Difference) -> String {
     }
 }
 
+/// What the runs of the question as it was asked read otherwise than the turn
+/// did. Only what a model is sent can be as it was: the files are those of
+/// today.
+pub fn reads_of_today(differs: &[Difference]) -> Option<&'static str> {
+    differs.iter().find_map(|difference| match difference {
+        Difference::Prompt(change) => file_of_today(change.part),
+        _ => None,
+    })
+}
+
+/// The same for one part of the prompt that is not what it was.
+fn file_of_today(part: PromptFrom) -> Option<&'static str> {
+    (part == PromptFrom::Instructions).then_some(
+        "The question as it was asked goes out with the instruction files as they were then. A \
+         run that opens AGENTS.md itself finds it as it is now.",
+    )
+}
+
 /// A setting by the name the window has for it, or by its name in the setup
 /// file.
 fn setting(name: &str) -> String {
@@ -347,6 +365,9 @@ mod tests {
         };
         assert_eq!(difference(&setting), "Effort: not set then, high now.");
         assert!(texts(&setting).is_none());
+        assert_eq!(reads_of_today(&[setting]), None);
+        assert!(file_of_today(PromptFrom::Instructions).is_some());
+        assert_eq!(file_of_today(PromptFrom::Memory), None);
         assert_eq!(
             prompt(PromptFrom::Memory, "", "- Likes tea"),
             "The list of saved facts was not sent then and is now."

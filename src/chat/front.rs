@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::again::follow::{Followed, NotPlanned, Planning};
-use acton_ai::again::{NeedsYes, RunFinished, RunPlan, RunsFinished, RunsStarted, SentWith};
+use acton_ai::again::{NeedsYes, RunFinished, RunsFinished, RunsStarted, SentWith};
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
@@ -69,6 +69,7 @@ use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::caps::{Books, Caps, Counted, PaidBeside};
+use crate::checks::runs::Planned;
 use crate::checks::{self, Asking, Checker};
 use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
@@ -250,7 +251,7 @@ struct CheckKept {
 #[acton_message]
 struct PlanCame {
     nth: u64,
-    answer: Result<RunPlan, NotPlanned>,
+    answer: Result<Planned, NotPlanned>,
 }
 
 /// The runs of a plan were not started, because the chat could not say how
@@ -788,7 +789,7 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
         .mutate_on_sync::<PlanCame>(|actor, ctx| {
             let PlanCame { nth, answer } = ctx.message().clone();
             if let Some(check) = &mut actor.model.known.check {
-                check.running.planned(nth, answer);
+                check.planned(nth, answer);
             }
             publish(actor);
         })
