@@ -17,8 +17,8 @@ use acton_ai::eval::{
 use acton_ai::session::note::NewPlace;
 
 use super::words::{
-    answers, are_in, dollars, ended_early, how_often, left_out, likely, not_written, notice,
-    questions, spent, stops, tools, when,
+    answers, are_in, dollars, ended_early, how_often, in_copies, left_out, likely, listed,
+    not_copied, not_written, notice, questions, spent, stops, tools, when,
 };
 use crate::account::choice::Effort;
 use crate::evals::came::{self, Question};
@@ -280,21 +280,6 @@ fn one_at_a_time(names: &[String], plan: &Plan) -> String {
     )
 }
 
-fn not_copied(servers: &[String], folders: &[std::path::PathBuf]) -> Option<String> {
-    let servers = servers.iter().map(|name| make_safe(name));
-    let folders = folders
-        .iter()
-        .map(|path| make_safe(&path.to_string_lossy()));
-    let all: Vec<String> = servers.chain(folders).collect();
-    (!all.is_empty()).then(|| {
-        format!(
-            "What the tools reach through {} is not copied, so there a model can find what was \
-             done for an earlier answer.",
-            listed(&all)
-        )
-    })
-}
-
 fn tools_work(plan: &Plan, home: Option<&Path>) -> String {
     let copies = notices(plan).iter().find_map(|notice| match notice {
         LineupNotice::WorkInCopies { each, shared } => Some((*each, *shared)),
@@ -302,15 +287,7 @@ fn tools_work(plan: &Plan, home: Option<&Path>) -> String {
     });
     match (&plan.works_in, copies) {
         (None, _) => "The models have no tools for this.".to_owned(),
-        (Some(folder), Some((each, shared))) => format!(
-            "The tools can change files, so every answer gets a fresh copy of {}, which is \
-             removed after it. Files that git ignores are not in it. A copy takes {}, and git's \
-             history {} once for all of them. What would need your yes is refused, because \
-             nobody is asked.",
-            make_safe(&format::folder(folder, home)),
-            format::megabytes(each),
-            format::megabytes(shared),
-        ),
+        (Some(folder), Some((each, shared))) => in_copies(folder, each, shared, home),
         (Some(_), None) => tools(plan, home),
     }
 }
@@ -790,25 +767,6 @@ fn subject(names: &[String]) -> String {
         format!("{said},")
     } else {
         said
-    }
-}
-
-/// `a`, `a and b`, `a, b and c`.
-fn listed(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => {
-            // A name with a comma in it would run into the next one.
-            let is_plain = first.iter().all(|name| !name.contains(','));
-            let and = match first {
-                _ if is_plain => " and ",
-                [_] => ", and ",
-                _ => "; and ",
-            };
-            let first = first.join(if is_plain { ", " } else { "; " });
-            format!("{first}{and}{last}")
-        }
     }
 }
 

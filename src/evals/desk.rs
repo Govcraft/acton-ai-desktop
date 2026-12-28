@@ -768,6 +768,11 @@ impl Asking<'_> {
         let last = last(self.start, self.choice, self.questions, None).await;
         let baseline = last.as_ref().filter(|_| compares);
         let setup = self.setup.at_once(at_once);
+        let setup = if self.choice.in_copies {
+            setup.in_a_copy()
+        } else {
+            setup
+        };
         let setup = match baseline.map(|last| last.baseline().clone()) {
             Some(baseline) => setup.baseline(baseline),
             None => setup,

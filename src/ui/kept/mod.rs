@@ -260,7 +260,7 @@ impl KeptPage {
                 "Looking at what it would do. No model is asked.",
                 palette,
             )),
-            Stage::NotPlanned(why) => Some(said(words::not_planned(why), palette.warn)),
+            Stage::NotPlanned(why) => Some(self.not_planned(why, palette, cx)),
             Stage::Ready { plan, renewed } => Some(self.plan(plan, *renewed, palette, cx)),
             _ => None,
         };
@@ -291,6 +291,34 @@ impl KeptPage {
             .children(models)
             .child(row)
             .children(planned)
+    }
+
+    /// Why there is no plan. Copies that were asked for can be what is in the
+    /// way, so the choice between them and the folder stays there.
+    fn not_planned(&self, why: &str, palette: Palette, cx: &Context<Self>) -> Div {
+        let choice = &self.view.choice;
+        let in_copies = choice.in_copies && !choice.several;
+        v_flex()
+            .gap(space::S3)
+            .child(said(words::not_planned(why), palette.warn))
+            .children(in_copies.then(|| self.where_tools_work(true, palette, cx)))
+    }
+
+    /// Whether the tools work in the project's folder or in copies of it.
+    fn where_tools_work(&self, in_copies: bool, palette: Palette, cx: &Context<Self>) -> Div {
+        let side = |id: &'static str, name: &'static str, sets: bool| {
+            picked(Button::new(id).label(name).xsmall(), in_copies == sets).on_click(cx.listener(
+                move |this, _, _, _| {
+                    this.choose(|choice| choice.in_copies = sets);
+                },
+            ))
+        };
+        h_flex()
+            .flex_wrap()
+            .gap(space::S3)
+            .child(label("TOOLS WORK IN", palette))
+            .child(side("kept-in-place", "The project's folder", false))
+            .child(side("kept-in-copies", "A fresh copy for each answer", true))
     }
 
     /// What it would do, and the button that has it done.
@@ -359,6 +387,8 @@ impl KeptPage {
                 .child(side("kept-compare", words::earlier(last, now).into(), true))
                 .child(side("kept-alone", "Nothing".into(), false))
         });
+        let copies = plan.in_copies();
+        let copies = copies.map(|in_copies| self.where_tools_work(in_copies, palette, cx));
         v_flex()
             .gap(space::S3)
             .child(line(words::who(model)))
@@ -366,6 +396,7 @@ impl KeptPage {
             .children(words::left(plan).map(quiet))
             .child(quiet(words::tools(plan, chrome::home().as_deref())))
             .children(words::notes(plan).into_iter().map(quiet))
+            .children(copies)
             .children(compare)
     }
 

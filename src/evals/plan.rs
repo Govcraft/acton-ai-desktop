@@ -65,6 +65,9 @@ pub struct Choice {
     pub times: usize,
     /// Whether the answers are compared with the last ones.
     pub compares: bool,
+    /// Whether the tools of one model, where they can change files, get a
+    /// fresh copy of the project for each answer. Several models always do.
+    pub in_copies: bool,
     /// Whether several models answer, side by side.
     pub several: bool,
     /// Those that do. They are kept while one model answers.
@@ -77,6 +80,7 @@ impl Default for Choice {
             asked_as: AskedAs::default(),
             times: TIMES,
             compares: true,
+            in_copies: false,
             several: false,
             models: Vec::new(),
         }
@@ -202,6 +206,21 @@ impl Plan {
             Whom::One { model, .. } => std::slice::from_ref(model.as_ref()),
             Whom::Several { models, .. } => models,
         }
+    }
+
+    /// Whether the tools of the one model work in a fresh copy of the
+    /// project for each answer. `None` where that is no question: the tools
+    /// change no files, or several models answer.
+    #[must_use]
+    pub fn in_copies(&self) -> Option<bool> {
+        let Whom::One { notices, .. } = &self.whom else {
+            return None;
+        };
+        notices.iter().find_map(|notice| match notice {
+            EvalNotice::WorksInPlace => Some(false),
+            EvalNotice::WorksInCopies { .. } => Some(true),
+            _ => None,
+        })
     }
 
     /// The places the questions would go to that the person has not said

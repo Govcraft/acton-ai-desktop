@@ -570,13 +570,15 @@ impl EvalsState {
             times: choice.times.clamp(1, TIMES_MAX),
             ..choice
         };
-        let only_the_comparison = Choice {
+        let only_on_the_plan = Choice {
             compares: self.choice.compares,
+            in_copies: self.choice.in_copies,
             ..choice.clone()
         } == self.choice;
         self.choice = choice;
-        // The comparison is chosen on the plan itself, which stays in sight.
-        if only_the_comparison && matches!(self.stage, Stage::Ready { .. }) {
+        // These two are chosen on the plan itself, so there is one again. The
+        // copies are also given up where they kept it from being made.
+        if only_on_the_plan && matches!(self.stage, Stage::Ready { .. } | Stage::NotPlanned(_)) {
             return self.prepare(false);
         }
         self.back()
@@ -953,17 +955,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_comparison_can_be_changed_on_the_plan() {
-        let mut state = ready(&plan(&["a"]));
-        let choice = Choice {
+    fn the_comparison_and_the_copies_can_be_changed_on_the_plan() {
+        let not_compared = Choice {
             compares: false,
             ..Choice::default()
         };
+        let in_copies = Choice {
+            in_copies: true,
+            ..Choice::default()
+        };
+        for choice in [not_compared, in_copies] {
+            let mut state = ready(&plan(&["a"]));
+            let effect = state.apply(Event::Chose(choice.clone()));
+            assert!(matches!(effect, Some(Effect::Prepare(_, made)) if made == choice));
+            assert_eq!(state.view().stage, Stage::Preparing);
+        }
+    }
 
-        let effect = state.apply(Event::Chose(choice.clone()));
+    #[test]
+    fn copies_that_can_not_be_made_are_given_up_for_a_new_plan() {
+        let mut state = ready(&plan(&["a"]));
+        let in_copies = Choice {
+            in_copies: true,
+            ..Choice::default()
+        };
+        let attempt = attempt(state.apply(Event::Chose(in_copies)));
+        let why: Arc<str> = Arc::from("the folder is in no git repository");
+        state.apply(Event::Planned(attempt, Err(why)));
+        assert!(matches!(state.view().stage, Stage::NotPlanned(_)));
 
-        assert!(matches!(effect, Some(Effect::Prepare(_, made)) if made == choice));
-        assert_eq!(state.view().stage, Stage::Preparing);
+        let effect = state.apply(Event::Chose(Choice::default()));
+
+        assert!(matches!(effect, Some(Effect::Prepare(_, made)) if made == Choice::default()));
     }
 
     #[test]
