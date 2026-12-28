@@ -13,6 +13,7 @@
 //!
 //! Pure functions. A front end draws what they say in its own words.
 
+use acton_ai::config::conversation::{ConversationChoice, ConversationSettings};
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
 use acton_ai::providers::MoveMeans;
 
@@ -36,6 +37,19 @@ impl Own {
         own.reasoning_effort = self.effort;
         own.temperature = self.temperature.map(Finite::get);
         own
+    }
+
+    /// The settings a chat keeps, without these. The chat follows the
+    /// configuration in them from then on.
+    #[must_use]
+    pub fn left_out_of(self, mut settings: ConversationSettings) -> ConversationSettings {
+        if self.effort.is_some() {
+            settings.follow(ConversationChoice::Effort(None));
+        }
+        if self.temperature.is_some() {
+            settings.follow(ConversationChoice::Temperature(None));
+        }
+        settings
     }
 }
 

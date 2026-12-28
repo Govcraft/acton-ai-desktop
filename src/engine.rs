@@ -2153,6 +2153,15 @@ impl Source {
         }
     }
 
+    /// The effort it asks for.
+    #[must_use]
+    pub const fn effort(&self) -> Effort {
+        match self {
+            Self::Picked { effort, .. } => *effort,
+            _ => None,
+        }
+    }
+
     /// The same source, asking for another effort.
     #[must_use]
     pub fn reasoning(self, effort: Effort) -> Self {

@@ -20,6 +20,7 @@ use super::window::{
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
+use crate::between::{Agreed, Between, Goes};
 use crate::engine::{self, Carried, Next, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
 use crate::program_end::ProgramEnd;
@@ -77,8 +78,8 @@ pub struct Shell {
     /// The chat that is between two engines: the one it was in was stopped
     /// for a model it did not have, and the next one takes the chat over.
     /// It is kept until an engine has started, so a start that fails does
-    /// not end the chat.
-    carried: Option<Carried>,
+    /// not end the chat and costs it nothing it had.
+    between: Option<Between>,
     /// What the next chat window has from the last one: above all what the
     /// person had written and not sent when that was replaced.
     brought: Brought,
@@ -111,7 +112,7 @@ impl Shell {
         Self {
             folder: chrome::folder_named(start.folder.as_deref().ok()),
             start,
-            carried: None,
+            between: None,
             brought: Brought::default(),
             naming: None,
             picking: false,
@@ -145,8 +146,13 @@ impl Shell {
     }
 
     fn show(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Self::opening(opening, &self.start, self.carried.is_some(), window, cx);
+        self.screen = Self::opening(opening, &self.start, self.keeps_chat(), window, cx);
         cx.notify();
+    }
+
+    /// Whether a chat waits for an engine that starts.
+    fn keeps_chat(&self) -> bool {
+        self.between.as_ref().is_some_and(Between::has_a_chat)
     }
 
     /// Remembers what the person picked to answer with: for the next
@@ -168,32 +174,35 @@ impl Shell {
 
     /// Goes on with the chat behind an engine that has the model the
     /// person picked: the engine that runs is stopped and another is
-    /// started with it. The window says it is loading in between.
+    /// started with it. The window says it is loading in between. What the
+    /// person agreed to give up for the model goes once that has started.
     fn take_over(
         &mut self,
         chat: &Entity<ChatWindow>,
-        choice: Choice,
+        agreed: Agreed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.remember(choice);
+        let choice = agreed.choice.clone();
+        self.remember(choice.clone());
         // The messages that wait go with the chat.
         self.brought = Self::the_same_chat(chat.read(cx), cx);
-        // What the chat was on until now counts no more.
-        let carried = shutdown.carried().for_another_model();
-        self.carried = (!carried.is_empty()).then(|| carried.clone());
         // The chat goes on with the effort it has. That is not always the
         // one that is remembered for new chats: the person may have said
         // yes to another that the model proposed.
         let effort = chat.read(cx).effort();
+        let between = self
+            .between
+            .insert(Between::new(shutdown.carried(), Some(agreed)));
+        let Goes { chat, effort } = between.goes_to(&choice, effort);
         let opening = engine::reopen_carrying(
             shutdown,
             self.start.source.clone().reasoning(effort),
             self.start.folder.clone(),
-            carried,
+            chat,
         );
         self.show(opening, window, cx);
     }
@@ -383,7 +392,7 @@ impl Shell {
         self.move_to(to, chat, cx);
         self.brought.from = moves.then_some(from);
         let carried = Carried::from(reopened);
-        self.carried = (!carried.is_empty()).then(|| carried.clone());
+        self.between = Some(Between::new(carried.clone(), None));
         let opening = engine::reopen_carrying(
             shutdown,
             self.start.source.clone(),
@@ -400,14 +409,19 @@ impl Shell {
         if !matches!(self.screen, Screen::Setup(_)) {
             return;
         }
-        self.remember(choice);
+        self.remember(choice.clone());
         // The pick is for the chat that waits here, whatever it was on.
-        self.carried = self.carried.take().map(Carried::for_another_model);
+        let last = self.start.source.effort();
+        let goes = self
+            .between
+            .as_mut()
+            .map(|between| between.goes_to(&choice, last));
+        let effort = goes.as_ref().map_or(last, |goes| goes.effort);
         let opening = engine::begin_carrying(
-            self.start.source.clone(),
+            self.start.source.clone().reasoning(effort),
             self.start.folder.clone(),
             &self.start.workers,
-            self.carried.clone(),
+            goes.map(|goes| goes.chat),
             Some(&self.start.library.shelf),
             Some(&self.start.spent),
         );
@@ -472,8 +486,15 @@ impl Shell {
                         ..
                     }) => {
                         // The chat that was between two engines is in
-                        // this one now.
-                        this.carried = None;
+                        // this one now, and has given up what it went
+                        // without.
+                        let went_without = this
+                            .between
+                            .take()
+                            .and_then(|between| between.went_without().effort);
+                        if went_without.is_some() {
+                            this.remember_effort(None);
+                        }
                         let chats = Chats {
                             library: this.start.library.clone(),
                             open: engine.chat().cloned(),
@@ -534,8 +555,8 @@ impl Shell {
                         cx.subscribe_in(
                             &chat,
                             window,
-                            |this, chat, EngineNeeded(choice), window, cx| {
-                                this.take_over(chat, choice.clone(), window, cx);
+                            |this, chat, EngineNeeded(agreed), window, cx| {
+                                this.take_over(chat, agreed.clone(), window, cx);
                             },
                         )
                         .detach();
@@ -550,7 +571,7 @@ impl Shell {
                         Screen::Chat(chat)
                     }
                     Err(problem) => {
-                        Self::setup(&problem, &this.start, this.carried.is_some(), window, cx)
+                        Self::setup(&problem, &this.start, this.keeps_chat(), window, cx)
                     }
                 };
                 cx.notify();

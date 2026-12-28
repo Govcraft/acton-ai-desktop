@@ -14,10 +14,12 @@ use acton_ai::config::conversation::{ConversationSettings, OpensOn};
 use acton_ai::facade::ActonAI;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::account::{Choice, Effort, Remembered};
+use acton_ai_desktop::between::{Agreed, Between, Goes};
 use acton_ai_desktop::bridge::{Feed, Intents};
 use acton_ai_desktop::chat::{ChatView, Intent, Verdict};
 use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
 use acton_ai_desktop::library::{self, ChatId, Closing, LibraryBridge, LibraryIntent, Place};
+use acton_ai_desktop::moving::Own;
 use acton_ai_desktop::number::Finite;
 use acton_ai_desktop::own_model::{self, Answering};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Setup};
@@ -414,5 +416,80 @@ async fn the_engine_reads_back_all_that_a_new_chat_keeps() -> Outcome {
     assert!(!saved(None).agreed_to(&far));
 
     ai.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_chat_gives_up_for_a_model_is_gone_only_once_that_has_started() -> Outcome {
+    let rig = Rig::start().await?;
+    let (window, closing) = rig.library();
+    let high = Some(ReasoningEffort::High);
+    let mut page = rig
+        .open(&["a", "b"], &last("b", high), new_chat(&window))
+        .await?;
+    page.chat.send(Intent::Vary {
+        temperature: Finite::new(0.2),
+    });
+    page.asks("one").await?;
+    let id = id_of(&page)?;
+    let own = Own {
+        effort: high,
+        temperature: Finite::new(0.2),
+    };
+
+    // Nobody is signed in, so the plan's model does not start.
+    let plan = Choice::Plan {
+        model: "small".to_owned(),
+    };
+    let agreed = Agreed {
+        choice: plan.clone(),
+        gives_up: own,
+    };
+    let mut between = Between::new(page.engine.carried(), Some(agreed));
+    page.engine.shutdown().await?;
+    let Goes { chat, effort } = between.goes_to(&plan, high);
+    assert_eq!(effort, None);
+    let picked = Remembered {
+        choice: plan,
+        effort,
+    };
+    assert!(rig.open(&["a", "b"], &picked, chat).await.is_err());
+
+    // The one that is picked next gets the chat as it was.
+    let picked = last("a", None);
+    let Goes { chat, effort } = between.goes_to(&picked.choice, high);
+    let mut page = rig
+        .open(&["a", "b"], &Remembered { effort, ..picked }, chat)
+        .await?;
+    assert_eq!(page.answers(), ("a".to_owned(), high));
+    page.asks("two").await?;
+    let sent = sent_last(&rig.a)?;
+    assert_eq!(sent["reasoning_effort"], "high");
+    assert_eq!(sent["temperature"], 0.2);
+
+    // A model that does start has the chat without them, and so has the
+    // chat when it is opened again.
+    let picked = last("b", None);
+    let agreed = Agreed {
+        choice: picked.choice.clone(),
+        gives_up: own,
+    };
+    let mut between = Between::new(page.engine.carried(), Some(agreed));
+    page.engine.shutdown().await?;
+    let Goes { chat, effort } = between.goes_to(&picked.choice, high);
+    let mut page = rig
+        .open(&["a", "b"], &Remembered { effort, ..picked }, chat)
+        .await?;
+    page.asks("three").await?;
+    let sent = sent_last(&rig.b)?;
+    assert!(sent.get("reasoning_effort").is_none(), "{sent}");
+    assert!(sent.get("temperature").is_none(), "{sent}");
+    page.engine.shutdown().await?;
+    let mut page = rig
+        .open(&["a", "b"], &last("a", high), saved(&window, &id).await?)
+        .await?;
+    assert_eq!(page.answers(), ("b".to_owned(), None));
+    page.engine.shutdown().await?;
+    closing.close().await;
     Ok(())
 }

@@ -61,6 +61,7 @@ use super::{
     transcript,
 };
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
+use crate::between::Agreed;
 use crate::bridge::{Bridge, Intents};
 use crate::calling::{Bridge as CallsBridge, Calls};
 use crate::caps::Caps;
@@ -173,9 +174,10 @@ pub struct Answering(pub Choice);
 impl EventEmitter<Answering> for ChatWindow {}
 
 /// The person picked a model the engine that runs was not started with.
-/// It takes an engine that has it, and the chat goes on behind that one.
+/// It takes an engine that has it, and the chat goes on behind that one,
+/// without what the person agreed to give up for the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngineNeeded(pub Choice);
+pub struct EngineNeeded(pub Agreed);
 
 impl EventEmitter<EngineNeeded> for ChatWindow {}
 
@@ -320,6 +322,14 @@ struct Waiting {
     name: String,
     /// What the person agreed the chat gives up for it.
     gives_up: Own,
+}
+
+/// A model the chat was handed to, until the engine says that it answers.
+struct Handed {
+    offer: Offer,
+    /// What the chat gave up for it. It gets that back if the model does
+    /// not take over.
+    gave_up: Own,
 }
 
 /// A model the person picked, and what they have to know before it answers.
@@ -475,7 +485,7 @@ pub struct ChatWindow {
     /// What the chat is moving to, from the moment the session is told to
     /// get ready until it is. Nothing is sent in between: what is typed
     /// stays in the box and goes along.
-    leaving: Option<Choice>,
+    leaving: Option<Agreed>,
     /// The messages that wait for their turn, as the session last
     /// published them.
     queue: Queue,
@@ -567,7 +577,7 @@ pub struct ChatWindow {
     fetching: bool,
     /// The model the person picked a moment ago, until the engine says
     /// that it answers. Either may get the next message until then.
-    handed: Option<Offer>,
+    handed: Option<Handed>,
     turns: Rc<[Turn]>,
     /// The questions that belong to none of them.
     alone: Arc<[ToolCall]>,
@@ -1160,7 +1170,7 @@ impl ChatWindow {
         }
         self.handed.as_ref().map_or_else(
             || self.menu().answering().map(|line| line.offer.place.clone()),
-            |handed| Some(handed.place.clone()),
+            |handed| Some(handed.offer.place.clone()),
         )
     }
 
@@ -2344,8 +2354,16 @@ impl ChatWindow {
             Standing::Blocked(_) => self.go_on(),
             Standing::Ready => {
                 told();
-                self.give_up(gives_up, cx);
-                self.handed = Some(line.offer.clone());
+                if gives_up.effort.is_some() {
+                    self.intents.send(Intent::Reason { effort: None });
+                }
+                if gives_up.temperature.is_some() {
+                    self.intents.send(Intent::Vary { temperature: None });
+                }
+                self.handed = Some(Handed {
+                    offer: line.offer.clone(),
+                    gave_up: gives_up,
+                });
                 self.intents.send(Intent::AnswerWith {
                     provider: line.offer.provider.clone(),
                 });
@@ -2356,24 +2374,44 @@ impl ChatWindow {
                 self.go_on();
             }
             // The session says when nothing that was sent is still on its
-            // way to it. Then the chat can move.
+            // way to it. Then the chat can move. It gives nothing up here:
+            // the next engine may not start.
             Standing::Restart => {
                 told();
-                self.give_up(gives_up, cx);
-                self.leaving = Some(line.offer.choice());
+                self.leaving = Some(Agreed {
+                    choice: line.offer.choice(),
+                    gives_up,
+                });
                 self.intents.send(Intent::HandOver);
             }
         }
         cx.notify();
     }
 
-    /// Leaves to the settings again what the next model does not take.
-    fn give_up(&mut self, own: Own, cx: &mut Context<Self>) {
-        if own.effort.is_some() {
-            self.reason(None, cx);
+    /// The model that was picked answers now. Going without an effort is
+    /// what new chats start with too, as they start with the model.
+    fn has_taken_over(&mut self, cx: &mut Context<Self>) {
+        let provider = self.answers.provider.as_ref();
+        let taken = self
+            .handed
+            .take_if(|handed| handed.offer.provider == provider);
+        if taken.is_some_and(|handed| handed.gave_up.effort.is_some()) {
+            cx.emit(Reasoning(None));
         }
-        if own.temperature.is_some() {
-            self.leave_temperature();
+    }
+
+    /// Gives the chat back what it gave up for a model that did not take
+    /// over.
+    fn give_back(&self, own: Own) {
+        if let Some(effort) = own.effort {
+            self.intents.send(Intent::Reason {
+                effort: Some(effort),
+            });
+        }
+        if let Some(temperature) = own.temperature {
+            self.intents.send(Intent::Vary {
+                temperature: Some(temperature),
+            });
         }
     }
 
@@ -2418,7 +2456,10 @@ impl ChatWindow {
             self.not_taken = last.nth;
             let of_a_model = format::refuses_a_model(&last.why);
             let handed = of_a_model.then(|| self.handed.take()).flatten();
-            let name = handed.as_ref().map(|handed| handed.name.as_str());
+            if let Some(handed) = &handed {
+                self.give_back(handed.gave_up);
+            }
+            let name = handed.as_ref().map(|handed| handed.offer.name.as_str());
             self.missed = Some(format::not_taken(name, &last.why));
         }
         if self.not_made.is_some() {
@@ -2881,12 +2922,19 @@ impl ChatWindow {
 
     /// The person picked how much the model reasons.
     pub(super) fn reason(&mut self, effort: Effort, cx: &mut Context<Self>) {
+        // A pick of the person's own counts more than what a model costs.
+        if let Some(handed) = &mut self.handed {
+            handed.gave_up.effort = None;
+        }
         self.intents.send(Intent::Reason { effort });
         cx.emit(Reasoning(effort));
     }
 
     /// The person leaves the temperature to the settings again.
-    pub(super) fn leave_temperature(&self) {
+    pub(super) fn leave_temperature(&mut self) {
+        if let Some(handed) = &mut self.handed {
+            handed.gave_up.temperature = None;
+        }
         self.intents.send(Intent::Vary { temperature: None });
     }
 
@@ -3134,14 +3182,7 @@ impl ChatWindow {
         if let Some(changes) = view.changes {
             self.tools.rule(changes);
         }
-        // The engine says the model that was picked answers now.
-        if self
-            .handed
-            .as_ref()
-            .is_some_and(|handed| handed.provider == self.answers.provider.as_ref())
-        {
-            self.handed = None;
-        }
+        self.has_taken_over(cx);
         self.queue = view.queue.clone();
         self.picking = view.choosing;
         self.not_made.clone_from(&view.not_made);
@@ -3190,8 +3231,8 @@ impl ChatWindow {
             // Asked again, in case a session that was started again since
             // never heard it. Asking twice does nothing more.
             self.intents.send(Intent::HandOver);
-        } else if let Some(choice) = self.leaving.take() {
-            cx.emit(EngineNeeded(choice));
+        } else if let Some(agreed) = self.leaving.take() {
+            cx.emit(EngineNeeded(agreed));
         }
     }
 
