@@ -115,6 +115,8 @@ pub enum Ending {
     Stopped,
     /// The spend cap was reached, in the engine's words.
     Capped(Arc<str>),
+    /// What asked them went down without a word.
+    BrokeOff,
 }
 
 /// What came of an asking.
@@ -122,8 +124,8 @@ pub enum Ending {
 pub struct Over {
     /// How it ended.
     pub ending: Ending,
-    /// What the engine makes of the answers.
-    pub results: EvalResults,
+    /// What the engine makes of the answers, where it came to say so.
+    pub results: Option<EvalResults>,
     /// The file the results are in.
     pub file: Option<PathBuf>,
     /// Why they are in none, when they should be.
@@ -272,6 +274,8 @@ pub enum Event {
     StopWanted,
     /// It is over.
     Ended(EvalId, Arc<Over>),
+    /// What asked them is gone, and nothing more comes from it.
+    WentQuiet(EvalId),
     /// They go back to choosing.
     Back,
     /// They look into a trial.
@@ -404,6 +408,7 @@ impl EvalsState {
                 self.stage = Stage::Over { plan, over };
                 Some(Effect::LetGo)
             }
+            Event::WentQuiet(id) => self.went_quiet(&id),
             Event::Back => self.back(),
             Event::Opened(run) => self.open(run),
             Event::SentRead(run, sent) => {
@@ -519,6 +524,22 @@ impl EvalsState {
         Some(Effect::Begin(id.clone()))
     }
 
+    /// What had come in stays, and the rest is not waited for.
+    fn went_quiet(&mut self, id: &EvalId) -> Option<Effect> {
+        let plan = self.plan(id)?;
+        if !self.stage.asks() {
+            return None;
+        }
+        let over = Arc::new(Over {
+            ending: Ending::BrokeOff,
+            results: None,
+            file: None,
+            not_written: None,
+        });
+        self.stage = Stage::Over { plan, over };
+        Some(Effect::LetGo)
+    }
+
     fn trial_ended(&mut self, case: &str, result: Arc<TrialResult>) -> Option<Effect> {
         let question = self.question(case)?;
         let mut trials = question.trials.iter_mut();
@@ -613,7 +634,9 @@ pub(crate) mod tests {
         let results = shelf::tests::results("chat", &["a"]);
         Arc::new(Over {
             ending: Ending::Finished,
-            results: serde_json::from_value(results).expect("results as the engine writes them"),
+            results: Some(
+                serde_json::from_value(results).expect("results as the engine writes them"),
+            ),
             file: None,
             not_written: None,
         })
@@ -815,6 +838,37 @@ pub(crate) mod tests {
         // There is nothing left to let go of.
         assert_eq!(state.apply(Event::Back), None);
         assert!(state.view().questions.is_empty());
+    }
+
+    #[test]
+    fn an_asking_whose_engine_goes_quiet_ends_with_what_had_come_in() {
+        let plan = plan(&["a", "b"]);
+        let mut state = asking(&plan);
+        let (_, event) = began(&plan, "a", 1);
+        state.apply(event);
+        state.apply(ended(&plan, "a", came::tests::result(1, true, None)));
+
+        // That of an earlier asking says nothing about this one.
+        assert_eq!(state.apply(Event::WentQuiet(EvalId::new())), None);
+        assert!(state.view().stage.asks());
+
+        let quiet = Event::WentQuiet(plan.id.clone());
+        assert_eq!(state.apply(quiet.clone()), Some(Effect::LetGo));
+        let view = state.view();
+        assert_eq!(view.answered(), 1);
+        let Stage::Over { over, .. } = &view.stage else {
+            panic!("it is over, not {:?}", view.stage);
+        };
+        assert_eq!(over.ending, Ending::BrokeOff);
+
+        // One that did say how it ended keeps that.
+        let mut state = asking(&plan);
+        state.apply(Event::Ended(plan.id.clone(), super::tests::over()));
+        assert_eq!(state.apply(quiet), None);
+        let Stage::Over { over, .. } = state.view().stage else {
+            panic!("it is over");
+        };
+        assert_eq!(over.ending, Ending::Finished);
     }
 
     #[test]

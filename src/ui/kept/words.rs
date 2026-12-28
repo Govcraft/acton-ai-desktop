@@ -327,6 +327,7 @@ pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
     match &over.ending {
         Ending::Stopped => return (ended("This was stopped"), false),
         Ending::Capped(_) => return (ended("Your cap ended this"), true),
+        Ending::BrokeOff => return (ended("This broke off"), true),
         Ending::Finished => {}
     }
     let all = view.questions.len();
@@ -353,12 +354,18 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     let untold = total(&view.questions, Counts::Untold);
     let passed = match (judged, untold) {
         (0, _) => None,
-        (_, 0) if over.ending == Ending::Finished => Some(format!(
-            "{right} of {} passed: {}.",
-            answers(judged),
-            percent(over.results.summary.pass_rate)
-        )),
-        (_, 0) => Some(format!("{right} of the {} passed.", answers(judged))),
+        (_, 0) => Some(match &over.results {
+            Some(results) if over.ending == Ending::Finished => format!(
+                "{right} of {} passed: {}.",
+                answers(judged),
+                percent(results.summary.pass_rate)
+            ),
+            _ if judged == 1 => {
+                let what = if right == 1 { "passed" } else { "failed" };
+                format!("The one that came {what}.")
+            }
+            _ => format!("{right} of the {} passed.", answers(judged)),
+        }),
         _ => Some(format!(
             "{right} of the {} that could be judged passed.",
             answers(judged)
@@ -399,6 +406,9 @@ fn rest(view: &EvalsView, plan: &Plan, over: &Over) -> Option<String> {
     match &over.ending {
         Ending::Finished => None,
         Ending::Stopped => Some(format!("{theirs} {not_kept}")),
+        Ending::BrokeOff => Some(format!(
+            "What asked the questions stopped without being told to. {theirs} {not_kept}"
+        )),
         Ending::Capped(cap) => Some(format!(
             "{} {theirs} {not_kept} The settings page can raise the cap too.",
             sentence(cap)
@@ -412,7 +422,8 @@ fn compared(plan: &Plan, over: &Over, untold: usize, now: u64) -> Option<String>
     if over.ending != Ending::Finished {
         return None;
     }
-    let comparison = over.results.comparison.as_ref()?;
+    let results = over.results.as_ref()?;
+    let comparison = results.comparison.as_ref()?;
     let untold_then = last
         .answers()
         .any(|then| came::counts(then) == Counts::Untold);
@@ -422,7 +433,7 @@ fn compared(plan: &Plan, over: &Over, untold: usize, now: u64) -> Option<String>
             "Its share is not set beside that of {when}, because some answers could not be judged."
         )
     } else {
-        shares(comparison, &when, over.results.cases.len())
+        shares(comparison, &when, results.cases.len())
     };
     let model = last
         .model()
@@ -593,7 +604,7 @@ mod tests {
     fn over(ending: Ending) -> Over {
         Over {
             ending,
-            results: read(results("chat", &["a", "b"])),
+            results: Some(read(results("chat", &["a", "b"]))),
             file: None,
             not_written: None,
         }
@@ -775,6 +786,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_asking_that_broke_off_says_so_and_counts_what_came() {
+        let plan = plan(&["a", "b"], |_| {});
+        let view = view(&[("a", &[result(1, true, None)])]);
+        let over = Over {
+            results: None,
+            ..over(Ending::BrokeOff)
+        };
+
+        assert_eq!(
+            headline(&view, &plan, &over),
+            ("This broke off after 1 of 6 answers.".to_owned(), true)
+        );
+        let sums = sums(&view, &plan, &over, NOW);
+        assert_eq!(sums[0], "The one that came passed.");
+        assert_eq!(
+            sums[1],
+            "What asked the questions stopped without being told to. The other 5 never came, so \
+             they are not counted as failed. This is not kept to compare with."
+        );
+    }
+
     /// What is said of a comparison with this in it.
     fn against(change: impl FnOnce(&mut Value), judged: bool) -> String {
         let plan = plan(&["a", "b"], |plan| plan.last = Some(last()));
@@ -787,7 +820,7 @@ mod tests {
         });
         change(&mut now["comparison"]);
         let over = Over {
-            results: read(now),
+            results: Some(read(now)),
             ..over(Ending::Finished)
         };
         compared(&plan, &over, usize::from(!judged), NOW).expect("a comparison")

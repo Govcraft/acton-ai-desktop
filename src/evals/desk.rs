@@ -220,6 +220,14 @@ impl Default for Desk {
     }
 }
 
+/// An actor that is cut off never gets to `before_stop`, and a model that is
+/// asked for nobody still costs money.
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.stopping.cancel();
+    }
+}
+
 /// Starts what a front end has the kept questions of the kit's project
 /// asked through.
 ///
@@ -367,7 +375,7 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
         let id = over.id.clone();
         let over = Over {
             ending: ended(&over.ending),
-            results: over.results.clone(),
+            results: Some(over.results.clone()),
             file: over.file.clone(),
             not_written: over.not_written.as_deref().map(Arc::from),
         };
@@ -425,6 +433,7 @@ fn advance(actor: &mut ManagedActor<Started, Desk>, event: Event) {
         Some(Effect::Begin(id)) => {
             let begin = StartEvaluation::new(actor.handle());
             tell(actor, &id, begin);
+            watch_over(actor, id);
         }
         Some(Effect::Stop) => {
             if let Some(id) = actor.model.made.as_ref().map(|made| made.plan.id.clone()) {
@@ -480,6 +489,26 @@ fn tell(actor: &ManagedActor<Started, Desk>, id: &EvalId, message: impl ActonMes
     let envelope = handle.create_envelope(Some(made.asks.reply_address()));
     drop(handle.tracker().spawn(async move {
         envelope.send(message).await;
+    }));
+}
+
+/// Has the desk hear of it when what asks the questions goes down without
+/// saying that it is over. It is watched until it is let go of.
+fn watch_over(actor: &ManagedActor<Started, Desk>, id: EvalId) {
+    let Some(made) = made(actor, &id) else {
+        return;
+    };
+    let gone = made.asks.tracker();
+    let let_go = actor.model.holding.clone();
+    let back = actor.handle().clone();
+    drop(actor.handle().tracker().spawn(async move {
+        tokio::select! {
+            () = let_go.cancelled() => {}
+            () = gone.wait() => {
+                let event = Event::WentQuiet(id);
+                back.send(FoundOut { event }).await;
+            }
+        }
     }));
 }
 
@@ -821,4 +850,89 @@ async fn beside<T: Send + 'static>(
     tokio::task::spawn_blocking(does)
         .await
         .map_err(|error| Arc::from(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use acton_reactive::prelude::runtime::time::timeout;
+
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[acton_actor]
+    struct Worker;
+
+    #[acton_message]
+    struct WatchOver;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_desk_hears_of_it_when_what_asks_goes_down_without_a_word() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let asks = app.new_actor::<Worker>().start().await;
+        let plan = super::super::state::tests::plan(&["a"]);
+        let id = plan.id.clone();
+        let mut desk = app.new_actor::<Desk>();
+        desk.model.made = Some(Made {
+            plan,
+            asks: asks.clone(),
+            told: Arc::default(),
+        });
+        let (heard, mut hears) = mpsc::unbounded_channel();
+        desk.mutate_on::<WatchOver>(|actor, _| {
+            let id = actor.model.made.as_ref().map(|made| made.plan.id.clone());
+            watch_over(actor, id.expect("something was prepared"));
+            Reply::ready()
+        })
+        .mutate_on::<FoundOut>(move |_, ctx| {
+            // The test reads it as long as it runs.
+            let _ = heard.send(ctx.message().event.clone());
+            Reply::ready()
+        });
+        let desk = desk.start().await;
+        desk.send(WatchOver).await;
+
+        asks.stop().await?;
+
+        let event = timeout(PATIENCE, hears.recv()).await?;
+        assert!(matches!(event, Some(Event::WentQuiet(quiet)) if quiet == id));
+        app.shutdown_all().await
+    }
+
+    /// Cuts a desk off for real: as a supervisor that cannot keep its worker
+    /// running it cancels itself, and gets to none of its last words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_asked_is_let_go_of_when_the_desk_is_cut_off() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let config = ActorConfig::new_with_name("desk")?
+            .with_supervision_strategy(SupervisionStrategy::OneForOne)
+            .with_escalation(Escalation::StopSupervisor);
+        let mut desk = app.new_supervisor_with_config::<Desk>(config);
+        let holding = desk.model.holding.clone();
+        let (last_words, had_them) = watch::channel(false);
+        desk.before_stop(move |_| {
+            last_words.send_replace(true);
+            Reply::ready()
+        });
+        let desk = desk.start().await;
+        let config = ActorConfig::for_supervised_child("worker", (*desk).clone(), None)?
+            .with_restart_policy(RestartPolicy::Permanent)
+            .with_restart_limiter(RestartLimiterConfig {
+                max_restarts: 0,
+                ..RestartLimiterConfig::default()
+            });
+        let mut worker = desk
+            .supervise_with::<Worker, _>(&app, config, |_| {})
+            .await?;
+        let running = timeout(PATIENCE, worker.wait_running()).await??;
+        assert!(!holding.is_cancelled());
+
+        running.stop().await?;
+
+        timeout(PATIENCE, holding.cancelled()).await?;
+        assert!(!*had_them.borrow(), "it was to be cut off");
+        app.shutdown_all().await
+    }
 }

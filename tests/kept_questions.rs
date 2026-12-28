@@ -248,7 +248,8 @@ async fn the_questions_are_asked_once_the_person_said_yes() -> Outcome {
         ("count", 1)
     );
     // What the answers cost is on the results, and those are kept.
-    assert!(over.results.summary.cost_usd.is_some_and(|cost| cost > 0.0));
+    let results = over.results.as_ref().ok_or("it says what came of it")?;
+    assert!(results.summary.cost_usd.is_some_and(|cost| cost > 0.0));
     assert_eq!(over.not_written, None);
     assert_eq!(over.file.as_ref(), rig.results().first());
 
@@ -282,7 +283,8 @@ async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     let mut asking = rig.open(&model, "").await?;
     let first = asking.plan(times(1)).await?;
     let (_, over) = asking.ask(&first).await?;
-    assert!(over.results.comparison.is_none());
+    let results = over.results.as_ref().ok_or("it says what came of it")?;
+    assert!(results.comparison.is_none());
     let file = over.file.clone().ok_or("it is kept")?;
     asking.close().await?;
 
@@ -303,7 +305,8 @@ async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     let plan = asking.plan(times(1)).await?;
     // Plans that nothing came of leave nothing behind.
     let (_, over) = asking.ask(&plan).await?;
-    let comparison = over.results.comparison.as_ref().ok_or("it is compared")?;
+    let results = over.results.as_ref().ok_or("it says what came of it")?;
+    let comparison = results.comparison.as_ref().ok_or("it is compared")?;
     assert_eq!(comparison.regressed.len(), 1);
     assert!(!comparison.is_shown(), "one question is too few to say");
     asking.close().await?;
