@@ -10,7 +10,7 @@ mod system {
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     use std::path::Path;
 
-    pub(in crate::library) fn folder(folder: &Path) -> io::Result<()> {
+    pub(crate) fn folder(folder: &Path) -> io::Result<()> {
         if folder.is_dir() {
             return Ok(());
         }
@@ -43,7 +43,7 @@ mod system {
     use std::io;
     use std::path::Path;
 
-    pub(in crate::library) fn folder(folder: &Path) -> io::Result<()> {
+    pub(crate) fn folder(folder: &Path) -> io::Result<()> {
         fs::create_dir_all(folder)
     }
 
@@ -59,7 +59,7 @@ mod system {
 /// Makes the folder and whatever is missing above it. Only a folder this
 /// call makes is closed to others: one that was there is the person's to
 /// arrange.
-pub(super) use system::folder;
+pub(crate) use system::folder;
 
 /// Opens the file, making it if it is not there, and closes it to
 /// everyone but its owner either way. Nothing in it is changed.

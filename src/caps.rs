@@ -303,6 +303,11 @@ pub async fn usage(ai: &ActonAI) -> Option<UsageSnapshot> {
     }
 }
 
+/// Something beside the chat's own turns was paid for with its engine, so
+/// the count has gone on. Told to everyone, for whoever shows the count.
+#[acton_message]
+pub struct PaidBeside;
+
 /// The engine's books, for asking where the count stands.
 ///
 /// Asking waits for the engine's accountant, so it is done by a task and

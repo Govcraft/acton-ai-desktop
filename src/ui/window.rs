@@ -24,7 +24,9 @@ use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::{Disableable as _, IconName, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, IconName, Selectable as _, Sizable as _, TitleBar, h_flex, v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle,
@@ -41,6 +43,7 @@ use super::copied::{self, Beside, Looked, Unsent};
 use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
 use super::found::{self, Finding, Found};
+use super::kept::{self, KeptPage};
 use super::leaving::{Going, Stakes};
 use super::more::More;
 use super::named::{self, Taken};
@@ -72,6 +75,7 @@ use crate::chat::{
     Returned, Room, Stands, Step, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Next, Shutdown};
+use crate::evals::desk::EvalsBridge;
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
@@ -149,6 +153,8 @@ enum Front {
     Sent,
     /// An answer, and what a right one must have.
     Check,
+    /// The questions the project keeps.
+    Kept,
 }
 
 impl Front {
@@ -258,6 +264,9 @@ pub struct Behind {
     pub memory: MemoryView,
     /// The window's ends of the project's facts, where it has any.
     pub facts: Option<FactsBridge>,
+    /// The window's ends of the project's kept questions, where they can be
+    /// asked.
+    pub evals: Option<EvalsBridge>,
     /// The window's ends of the project's files, where the model has any.
     pub mentions: Option<mention::Bridge>,
     /// The pictures that the answers show.
@@ -447,6 +456,10 @@ pub struct ChatWindow {
     /// What has the keyboard while that page is open and nothing is written
     /// on it.
     check_focus: FocusHandle,
+    /// The page that asks the project's kept questions.
+    kept: Option<Entity<KeptPage>>,
+    /// What has the keyboard while that page is open.
+    kept_focus: FocusHandle,
     /// Whether an answer in this chat can be checked.
     checks: bool,
     /// The runs of a turn that are being made, or that ended while the
@@ -674,6 +687,7 @@ impl ChatWindow {
                 },
             memory,
             facts,
+            evals,
             mentions,
             pictures: mut hung,
             own_instructions,
@@ -915,7 +929,13 @@ impl ChatWindow {
             intents.send(Intent::GoOn);
         }
 
-        let check = cx.new(|_| CheckPage::new(intents.clone()));
+        let kept = evals.map(|evals| cx.new(|cx| KeptPage::new(evals, window, cx)));
+        if let Some(kept) = &kept {
+            // The way to the page says how many there are and how far it is.
+            cx.observe(kept, |_, _, cx| cx.notify()).detach();
+        }
+        let to_the_kept = kept.is_some().then(|| cx.weak_entity());
+        let check = cx.new(|_| CheckPage::new(intents.clone(), to_the_kept));
         let runs = runs_to_say(view.check.as_ref(), None, false);
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
@@ -978,6 +998,8 @@ impl ChatWindow {
             sent_focus: cx.focus_handle(),
             check,
             check_focus: cx.focus_handle(),
+            kept,
+            kept_focus: cx.focus_handle(),
             checks: view.check.is_some(),
             runs,
             sent: view.sent,
@@ -1874,6 +1896,12 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Check), window, cx);
     }
 
+    /// Opens the page with the project's kept questions, or goes back to the
+    /// chat.
+    pub(super) fn toggle_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Kept), window, cx);
+    }
+
     /// Has the page show what another turn sent, or the last one.
     pub(super) fn look_at(&self, turn: Option<TurnId>) {
         self.intents.send(Intent::Look { turn });
@@ -1915,9 +1943,17 @@ impl ChatWindow {
                 self.runs = self.runs.take().filter(|batch| batch.is_out());
                 self.intents.send(Intent::Check { which: Which::Last });
             }
+            Front::Kept => self.look_at_the_kept(cx),
         }
         self.focus_front(window, cx);
         cx.notify();
+    }
+
+    /// Has the project's kept questions read again.
+    fn look_at_the_kept(&self, cx: &Context<Self>) {
+        if let Some(kept) = &self.kept {
+            kept.read(cx).look_again();
+        }
     }
 
     /// Gives the keyboard to what is in front.
@@ -1930,6 +1966,7 @@ impl ChatWindow {
             Front::Help => window.focus(&self.help_focus, cx),
             Front::Sent => window.focus(&self.sent_focus, cx),
             Front::Check => window.focus(&self.check_focus, cx),
+            Front::Kept => window.focus(&self.kept_focus, cx),
         }
     }
 
@@ -3168,10 +3205,13 @@ impl ChatWindow {
         let looks = self.front == Front::Check;
         self.runs = runs_to_say(view.check.as_ref(), self.runs.as_deref(), looks);
         let turns = Rc::clone(&self.turns);
-        self.check.update(cx, |page, cx| {
+        let has_kept_one = self.check.update(cx, |page, cx| {
             let number = |turn: &TurnId| turns::number_of(&turns, &turn.to_string());
-            page.take(view.check.as_ref(), number, window, cx);
+            page.take(view.check.as_ref(), number, window, cx)
         });
+        if has_kept_one {
+            self.look_at_the_kept(cx);
+        }
         self.records.clone_from(&view.records);
         if let (Some(searching), Some(typed)) = (&mut self.searching, &view.typed_elsewhere) {
             searching.hears(typed);
@@ -4410,6 +4450,7 @@ impl ChatWindow {
                         .child(said)
                 }),
             )
+            .children(self.way_to_the_kept(cx))
             .child(sidebar::panel(&shown, palette, cx))
             .children(self.account.clone().map(|panel| {
                 div()
@@ -4500,11 +4541,41 @@ impl ChatWindow {
     /// The answer that is checked, in the place of the chat.
     fn check_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         check::pane(
+            check::NAME,
             &self.check,
             self.behind().as_ref(),
             &self.check_focus,
             palette,
             cx,
+        )
+    }
+
+    /// The project's kept questions, in the place of the chat.
+    fn kept_pane(&self, palette: Palette, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let page = self.kept.as_ref()?;
+        Some(check::pane(
+            kept::NAME,
+            page,
+            self.behind().as_ref(),
+            &self.kept_focus,
+            palette,
+            cx,
+        ))
+    }
+
+    /// The way to that page, under the project's folder, where the project
+    /// keeps a question.
+    fn way_to_the_kept(&self, cx: &Context<Self>) -> Option<gpui_kit::Div> {
+        let way_in = self.kept.as_ref()?.read(cx).way_in()?;
+        Some(
+            h_flex().child(
+                Button::new("kept-questions")
+                    .label(way_in)
+                    .ghost()
+                    .xsmall()
+                    .selected(self.front == Front::Kept)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_kept(window, cx))),
+            ),
         )
     }
 
@@ -5106,6 +5177,11 @@ impl Render for ChatWindow {
                             .min_w_0()
                             .h_full()
                             .child(self.check_pane(palette, cx)),
+                        Front::Kept => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(self.kept_pane(palette, cx)),
                         Front::Chat => v_flex()
                             .flex_1()
                             .min_w_0()

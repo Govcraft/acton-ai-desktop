@@ -21,6 +21,8 @@
 //! - [`first_model`] is the choosing of a model where none is set up. The
 //!   engine's own actors keep it, look at the machine and write the setup
 //!   file. They run only while there is something to choose.
+//! - [`evals`] asks a project's kept questions again and says which of the
+//!   answers are wrong now.
 //! - [`own_command`] knows what the person ran themself by starting a line
 //!   with `!`: what it printed, how it ended, and the note a saved chat has
 //!   of it.
@@ -43,6 +45,7 @@ pub mod chat;
 pub mod checks;
 pub mod copies;
 pub mod engine;
+pub mod evals;
 pub mod first_model;
 pub mod instructions;
 pub mod library;

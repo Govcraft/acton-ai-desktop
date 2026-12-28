@@ -164,6 +164,9 @@ pub fn left_unread(candidates: &[Candidate], exists: impl Fn(&Path) -> bool) -> 
 /// take, the same for the copies of changed files, and whether a model is
 /// asked for suggestions.
 ///
+/// The jobs are kept because one of them can be what a project's kept
+/// questions are asked by. A chat has no use for them.
+///
 /// Everything else is left out on purpose. The rest of `[cli]` is the
 /// command's. Four of those settings are read on their own: what the
 /// window does about a change ([`Changes::in_setup`]), whether `AGENTS.md`
@@ -184,6 +187,7 @@ pub fn chat_only(config: ActonAIConfig) -> ActonAIConfig {
         mcp_servers: config.mcp_servers,
         web_search: config.web_search,
         skills: config.skills,
+        jobs: config.jobs,
         defaults: config.defaults.and_then(|defaults| of_a_turn(&defaults)),
         cli: config.cli.and_then(|cli| of_chats(&cli)),
         ..ActonAIConfig::default()
@@ -371,7 +375,7 @@ pub fn with_approval(config: ActonAIConfig, changes: Changes) -> ActonAIConfig {
 }
 
 /// The tables and top keys of a setup file that [`chat_only`] keeps whole.
-const KEPT_WHOLE: [&str; 9] = [
+const KEPT_WHOLE: [&str; 10] = [
     "providers",
     "default_provider",
     "context",
@@ -381,6 +385,7 @@ const KEPT_WHOLE: [&str; 9] = [
     "mcp_servers",
     "web_search",
     "skills",
+    "jobs",
 ];
 
 /// The keys of `[defaults]` that [`chat_only`] keeps: the limits of a turn,
@@ -1075,6 +1080,9 @@ base_url = "http://localhost:8888"
 
 [skills]
 paths = ["skills"]
+
+[jobs.review]
+system_prompt = "Review it."
 "#,
         )?;
 

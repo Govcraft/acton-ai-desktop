@@ -510,6 +510,7 @@ impl Shell {
                             calls: engine.calls(),
                             memory: engine.memory(),
                             facts: engine.facts(),
+                            evals: engine.evals(),
                             mentions: engine.mentions(),
                             pictures: engine.pictures(),
                             own_instructions: engine.own_instructions(),

@@ -30,6 +30,10 @@ const STAND_IN_ANSWERS: &str = "agreed-files-stand-in.jsonl";
 /// chats.
 const FACTS: &str = "project-memory.db";
 
+/// The folder the answers to the projects' kept questions are in, beside
+/// the chats.
+const EVALS: &str = "evals";
+
 /// What the folders beside the chats of a run against a stand-in for OpenAI
 /// have after their names.
 const STAND_IN_FOLDER: &str = "-stand-in";
@@ -81,7 +85,7 @@ impl Place {
             return None;
         };
         let mut files = ChatFiles::beside(file);
-        if file.file_name().is_some_and(|name| name == STAND_IN_FILE) {
+        if is_stand_in(file) {
             for folder in [
                 &mut files.turns,
                 &mut files.runs,
@@ -92,6 +96,20 @@ impl Place {
             }
         }
         Some(files)
+    }
+
+    /// The folder for the answers to the kept questions of the projects.
+    /// `None` where the chats are kept nowhere: the answers are not either.
+    #[must_use]
+    pub fn evals(&self) -> Option<PathBuf> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        let mut folder = file.with_file_name(EVALS);
+        if is_stand_in(file) {
+            folder.as_mut_os_string().push(STAND_IN_FOLDER);
+        }
+        Some(folder)
     }
 
     /// Where the copies of the files that the chats' tools change are kept.
@@ -106,6 +124,11 @@ impl Place {
             chats: file.clone(),
         })
     }
+}
+
+/// Whether these are the chats of a run against a stand-in for OpenAI.
+fn is_stand_in(chats: &Path) -> bool {
+    chats.file_name().is_some_and(|name| name == STAND_IN_FILE)
 }
 
 /// What kind of run this is.
@@ -541,6 +564,20 @@ mod tests {
         assert!(closed.contains(&app));
         // Chats that are kept nowhere leave nothing beside them either.
         assert_eq!(Place::Memory(Unsaved::Driven).files(), None);
+    }
+
+    #[test]
+    fn the_answers_to_the_kept_questions_are_beside_the_chats() {
+        let evals = |run| place(Some(Path::new(DATA)), None, run).evals();
+        let app = Path::new(DATA).join(APP);
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+
+        assert_eq!(evals(own()), Some(app.join("evals")));
+        assert_eq!(evals(stand_in), Some(app.join("evals-stand-in")));
+        assert_eq!(Place::Memory(Unsaved::Driven).evals(), None);
     }
 
     #[test]

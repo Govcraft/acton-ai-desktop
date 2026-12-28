@@ -21,6 +21,7 @@ mod format;
 mod found;
 mod guidance;
 mod help;
+mod kept;
 mod leaving;
 mod mentions;
 mod more;

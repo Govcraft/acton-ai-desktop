@@ -283,7 +283,7 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 **Check this answer**, under the last question, opens a page with the answer and room for what a right one must have: words it contains or must not contain, an exact text, a pattern, JSON, and tools it must or must not have called. Each check says at once whether this answer passes it. **Earlier turn** goes to any other turn that has a record.
 
 - **Ask the model to propose checks** has the model of the turn think of some. That is a request of its own and costs what a short question costs. What it proposes is added to the page for you to change or remove. Nothing is kept by itself. `suggestions = false` under `[cli]` in your setup file takes the button away.
-- **Keep** adds the question with its checks to `cases.jsonl` in the chat's folder, or in the folder the app was started in when the chat has none. The page names the file. It is the file that `/case` of the `acton-ai` command writes to, and the page has the command that asks every question in it again: after a change to a prompt or a model it says which answers are still right.
+- **Keep** adds the question with its checks to `cases.jsonl` in the chat's folder, or in the folder the app was started in when the chat has none. The page names the file. It is the file that `/case` of the `acton-ai` command writes to, and **Ask the kept questions** asks every question in it again: see [Asking the kept questions](#asking-the-kept-questions).
 - When tools had worked in the chat before the question, the page lists their calls with how much each returned, and you choose whether the results go into the file. They can hold what was in your files, so read the file before you share it.
 - An answer that misses a check can be kept too, to see when a later one gets it right.
 - A turn in which you said something while the model worked cannot be kept, and the page says so. A chat without records, as with `record_chat = false`, has no such page.
@@ -298,6 +298,19 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 - When both ways are compared, the page first says what differs, with both texts of a part of the prompt that changed. The results stand in two columns, and the page says whether the runs show a difference at all. An answer that was cut off at the token limit is in neither rate. A fact that was saved after the chat was opened is not in its prompt, so the runs don't have it, and a change to a skill can't be measured this way.
 - The chat goes on meanwhile. A line over the message box says how far the runs are, and has **Stop**. Leaving the chat, going back in it, answering with another model or closing the app stops them.
 - The runs are not saved with the chat. Each has a record in the `again` folder beside the chats, which goes when the chat is deleted.
+
+### Asking the kept questions
+
+Where a project has a `cases.jsonl`, the side column says how many questions it keeps. That opens a page that asks them all again, to see after a change to a prompt or a model which answers are wrong now.
+
+- **As a chat** asks them as the chat is set now: its model, its prompt and its tools. What is remembered about the project, the date and skills from the app's own extra folders are left out. Each job of your setup file stands beside it and answers with its own prompt, model and tools.
+- **See what it would do** starts nothing and asks no model. It says who is asked and how many answers that makes, what the last time cost, what is left of your spend cap, where the tools work and what is left out. The button that has the questions asked stands below that and says when it can spend money.
+- The tools work in the project's folder itself, not in a copy. A call that would need your yes is refused, because nobody is asked, and the answer says so.
+- The page fills while the answers come in, and **Stop** ends it. You can go on with the chat meanwhile. Leaving the chat, answering with another model or closing the app stops the rest.
+- At the end the wrong answers stand first. Each opens to its text, what was wrong with it, and what the model was sent. An answer that never came because the provider failed is not a wrong one: it stands under **NOT JUDGED**.
+- The page compares with the time before. It calls a change better or worse only when it is more than chance explains, which takes several questions.
+- When your spend cap ends it, the questions that were not asked do not count as failed, and that time is not compared with later.
+- The results are kept beside the app's chats, for each project, and are not removed by themselves.
 
 ### Saved chats
 

@@ -46,6 +46,7 @@ flowchart TD
         IN["instructions, the engine's InstructionFiles<br/>owns which files are in force"]
         FA["facts<br/>owns FactsState"]
         CA["caller<br/>owns what was last seen"]
+        EV["evals<br/>owns EvalsState"]
         PF["project-files, the engine's ProjectFiles<br/>owns what is known of the folder"]
         FF["files-found<br/>holds nothing"]
         CT["catalog<br/>owns CatalogState"]
@@ -62,6 +63,7 @@ flowchart TD
             TR["turn records, kept files"]
             FS["fact store and its watch"]
             AT["attention"]
+            EA["evaluation"]
             B(("broker"))
         end
     end
@@ -74,6 +76,7 @@ flowchart TD
     WS -- supervises --> IN
     WS -- supervises --> FA
     WS -- supervises --> CA
+    WS -- supervises --> EV
     WS -- supervises --> PF
     WS -- supervises --> FF
     WS -- supervises --> CT
@@ -90,6 +93,11 @@ flowchart TD
     FA -- "FactsView (latest value)" --> W
     W -- "catalog Intent (queue)" --> CT
     CT -- "Catalog (latest value)" --> W
+    W -- "evals Intent (queue)" --> EV
+    EV -- "EvalsView (latest value)" --> W
+    EV -- "StartEvaluation, StopEvaluation" --> EA
+    EA -- "TrialStarted, TrialFinished, EvaluationOver" --> EV
+    EV -- "PaidBeside" --> B
     CT -. "tracked tasks ask ListProviderModels and AddModel, with a deadline" .-> PR
     CT -. "a tracked task asks ChangeSettings, with a deadline" .-> CK
     B -- "ProvidersChanged, LimitsChanged" --> CT
@@ -130,6 +138,7 @@ flowchart TD
 - **settings** owns what the window shows of the engine's settings. See "The settings" below.
 - **instructions** owns which `AGENTS.md` files are in force. It is the engine's actor (`acton_ai::instructions::InstructionFiles`), which `workspace` supervises here. See "A project's AGENTS.md" below.
 - **facts** owns what a person sees when they go through what is remembered. It runs where the chat has a project. See "What is remembered about a project" below.
+- **evals** has the project's kept questions asked again. See "Asking the kept questions is the engine's as well" under "Saved chats".
 - **caller** tells the engine's attention actor what happens in the chat, and the window what the person is to be told. See "Calling the person back" below.
 - **project-files** finds the files an `@` may mean and reads the pictures a message names. It is the engine's actor (`acton_ai::mention::ProjectFiles`), and **files-found** passes what it finds on to the window. See "Files and pictures in a message" below.
 - The **gallery** owns the pictures the answers name: which there are, what came of reading them, and which are kept. See "Pictures in an answer" below.
@@ -714,6 +723,17 @@ The parts, all in `library`:
 
 `tests/runs_again.rs` checks these on real files.
 
+**Asking the kept questions is the engine's as well.** `acton_ai::eval::Evaluation` asks every question of the project's `cases.jsonl` on the engine that answers in the chat, so what it costs counts on the same books and under the same cap. `evals` is the app's side of it and draws nothing. Its actor, the desk (`evals::desk`), runs where the chat has a project.
+
+- *The desk decides by a pure state.* `evals::state::EvalsState` takes what happens (`Event`) and says what to do (`Effect`). What a front end reads is `EvalsView`, by a `watch`, and what it says is an `Intent`, by a queue.
+- *A plan comes first, and it asks no model.* `Evaluation::prepare_beside` has the engine work out what asking would do. The person's yes names that plan (`Intent::Agree`). Right before the start the desk looks whether the `AGENTS.md` files are still the ones agreed to, and prepares again when they are not.
+- *No handler waits.* The engine's actor reports `TrialStarted`, `TrialFinished` and `EvaluationOver` to the desk as messages. The task that prepared the evaluation holds it and shuts it down when the desk lets go, which is before the engine stops.
+- *Only a wrong answer is a failed one.* `evals::came` tells it from one the provider never gave, and finds in a trial's record which tools were refused because nobody is asked.
+- *What was paid is told to everyone.* The desk broadcasts `PaidBeside` after each answer, and the front counts again, so the line with the chat's spending is never behind.
+- *The results are the app's own.* `evals::shelf` keeps a folder for each project and asking, and finds the last whole one of the same job to compare with. Whether a change is more than chance is the engine's to say (`Comparison::is_shown`).
+
+`tests/kept_questions.rs` checks these against a model of its own.
+
 **The copies of changed files are the engine's too.** `acton_ai::kept_files::KeptFiles`, an actor in the runtime of the engine that answers, copies a file before `write_file` or `edit_file` changes it, to `kept/<conversation>/` beside the chats. It counts the commands that ran, because nobody knows what those change. `copies` is the app's side of it and draws nothing.
 
 - *The session asks for them*, turn by turn, once the turn's record has begun and under the name the record has (`TurnId`), so what a turn changed can be told from what it was.
@@ -768,7 +788,7 @@ The parts, all in `library`:
 | Read-only handlers (`act_on`) | No | The window reads the published view, and nobody asks the front anything. |
 | Supervision and restart | Yes | The engine supervises the session of the chat. `workspace` supervises `front`, one for one. `Engine::front` hands out the supervisor's view of it, which the restart tests use to end one incarnation and wait for the next generation. `standing` supervises `account` the same way, on the sign-in's own runtime, and the saved chats have a `standing` of their own over `library`. `workspace` supervises `settings` and `caller` too. `workspace` supervises `instructions` as well: its state is all on disk, so a new incarnation looks again. It supervises `catalog` too, which goes on from what it last published. The tally has no supervisor: it cannot fail in a handler, and it holds nothing a restart could bring back, since the count it stands for is only in it. The choosing of a first model has none either: it lives as long as one page, and looking again finds all it held. |
 | Blueprints (`supervise_with`) | Yes | `chat::front::configure` builds every incarnation of the front, from what was published last. `opening::configure` builds every incarnation of `Reopener`, which goes on with an opening that was not finished. `account::actor::configure` builds every incarnation of the account actor, and `library::actor::configure` every incarnation of the library, which reads the list afresh. `settings::actor::configure` builds every incarnation of the settings actor, which asks the keeper afresh and keeps the run's record of changes. `catalog::actor::configure` builds every incarnation of the catalog. |
-| Broker (publish and subscribe) | Yes | `Reopener` subscribes to `SessionClosed`, which says that a chat goes on as another conversation. The front subscribes to `CallAnswered` (what the desk was told), `LimitsChanged` (new prices), `ConfigChanged` (the rule about tool calls, and the caps) and `TurnLifecycle` (how full the chat is). The account actor subscribes to the sign-in service's `SessionEnded`. The task that asks the engine where a cap in tokens stands asks the broker `FlushBroadcasts` first, so that what the turn used is in the accountant's mailbox. The catalog subscribes to `ProvidersChanged`, and to `LimitsChanged` for the size of a model's context window. The settings actor subscribes to the keeper's `ConfigChanged`. |
+| Broker (publish and subscribe) | Yes | `Reopener` subscribes to `SessionClosed`, which says that a chat goes on as another conversation. The front subscribes to `CallAnswered` (what the desk was told), `LimitsChanged` (new prices), `ConfigChanged` (the rule about tool calls, and the caps), `TurnLifecycle` (how full the chat is) and the app's own `PaidBeside` (something was paid for beside the chat). The account actor subscribes to the sign-in service's `SessionEnded`. The task that asks the engine where a cap in tokens stands asks the broker `FlushBroadcasts` first, so that what the turn used is in the accountant's mailbox. The catalog subscribes to `ProvidersChanged`, and to `LimitsChanged` for the size of a model's context window. The settings actor subscribes to the keeper's `ConfigChanged`. |
 | Request and reply (`ask`) | Yes | No handler ever asks: a handler that waits for a reply holds its mailbox. The window does not ask either, because it needs the newest state continuously, which is what the watch channel is for. An engine on its way asks the account actor for the sign-in service (`ServiceWanted`), also from a task of its own. The saved chats ask outside every mailbox only: while starting, whether the store opened its file and which chats are empty, and when a chat is claimed, made or read. The front asks from tasks it tracks: the session, to take a choice; the engine, where the count stands; the records, what a turn sent. Each has a deadline, and the answer comes to the front as a message. An engine asks the tally what was used so far from the task that starts it, and the task that stops an engine asks the engine for its last count. |
 | Reply envelopes | Yes | What the front sends the session names the front as the place the answer comes back to (`create_envelope`), so `Submitted` is a message like any other. It answers each `CommandPrinted` of the engine's shell with `OutputShown`, which is how the shell knows that it may send more. The account actor keeps the envelope of a `ServiceWanted` that came before the saved sign-in was read. The library sends every request to the store in an envelope that names itself as the return address, and handles the answer as a message. The settings actor asks the engine's configuration keeper for its list the same way. |
 | Scheduled sends | Yes | The elapsed time of a running turn is a `Tick` from `send_every`, cancelled when the turn ends. |

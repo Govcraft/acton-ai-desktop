@@ -66,7 +66,7 @@ use super::room::{Gauge, Room};
 use super::state::{Answers, ChatView, EntryId, NotSent, NotTaken, Returned};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
-use crate::caps::{Books, Caps, Counted};
+use crate::caps::{Books, Caps, Counted, PaidBeside};
 use crate::checks::runs::NotPlanned;
 use crate::checks::{self, Asking, Checker};
 use crate::library::OpenChat;
@@ -439,6 +439,7 @@ pub fn configure(
         Reply::pending(async move {
             handle.subscribe::<ConfigChanged>().await;
             handle.subscribe::<LimitsChanged>().await;
+            handle.subscribe::<PaidBeside>().await;
             handle.subscribe::<CallAnswered>().await;
             handle.subscribe::<TurnLifecycle>().await;
             if let Some(asked) = asked {
@@ -652,6 +653,8 @@ fn of_the_engine(front: &mut ManagedActor<Idle, Front>) {
                 publish(actor);
             }
         })
+        // What this chat's engine did beside it counts against the same caps.
+        .mutate_on_sync::<PaidBeside>(|actor, _| count_again(actor))
         .mutate_on_sync::<Recounted>(|actor, ctx| {
             let Recounted { counted, after } = ctx.message().clone();
             if let Some(Counted { caps, spend }) = counted {
@@ -801,12 +804,14 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
             if let Some(check) = &mut actor.model.known.check {
                 check.running.came_in(batch, run);
             }
+            count_again(actor);
             publish(actor);
         })
         .mutate_on_sync::<RunsFinished>(|actor, ctx| {
             if let Some(check) = &mut actor.model.known.check {
                 check.running.finished(ctx.message());
             }
+            count_again(actor);
             publish(actor);
         });
 }
