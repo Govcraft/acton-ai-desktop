@@ -17,8 +17,8 @@ use acton_ai::eval::{
 use acton_ai::session::note::NewPlace;
 
 use super::words::{
-    answers, are_in, dollars, ended_early, how_often, left_out, not_written, notice, questions,
-    spent, stops, tools, when,
+    answers, are_in, dollars, ended_early, how_often, left_out, likely, not_written, notice,
+    questions, spent, stops, tools, when,
 };
 use crate::account::choice::Effort;
 use crate::evals::came::{self, Question};
@@ -29,7 +29,7 @@ use crate::trust::shown::one_line;
 use crate::ui::check::run_words::{LINE_MAX, place, sentence};
 use crate::ui::format;
 
-/// The most pairs that show no difference and are still named one by one.
+/// The most pairs that are named one by one where little is to say of them.
 const PAIRS_NAMED: usize = 3;
 
 /// Where the models to add are from.
@@ -49,10 +49,6 @@ pub const PASSING_ONLY: &str = "This is about passing only. What a model costs a
 
 /// That no difference shown is not the same as none.
 const NOT_EQUAL: &str = "That does not mean that they are equally good.";
-
-/// Why models can look far apart and still show no difference.
-const IN_DOUBT: &str = "Answers that could not be judged count here for the model that did \
-     worse, so that an outage never makes a model look worse than it is.";
 
 /// What every one of the models gets.
 pub fn about(asked_as: &AskedAs) -> String {
@@ -219,6 +215,11 @@ fn told(said: &LineupNotice, plan: &Plan) -> Option<String> {
         LineupNotice::InTurn { candidates, why } => Some(in_turn(candidates, why)),
         LineupNotice::OneTrialAtATime { candidates } => Some(one_at_a_time(candidates, plan)),
         LineupNotice::NotCopied { servers, folders } => not_copied(servers, folders),
+        LineupNotice::LeftOver { folder } => Some(format!(
+            "{} has results of an earlier time that ended while they were put in place. They are \
+             not used here.",
+            make_safe(&folder.to_string_lossy())
+        )),
         _ => None,
     }
 }
@@ -287,26 +288,30 @@ fn not_copied(servers: &[String], folders: &[std::path::PathBuf]) -> Option<Stri
     let all: Vec<String> = servers.chain(folders).collect();
     (!all.is_empty()).then(|| {
         format!(
-            "What the tools reach through {} is not copied, so a model can find there what \
-             another one did.",
+            "What the tools reach through {} is not copied, so there a model can find what was \
+             done for an earlier answer.",
             listed(&all)
         )
     })
 }
 
 fn tools_work(plan: &Plan, home: Option<&Path>) -> String {
-    let has_copies = notices(plan)
-        .iter()
-        .any(|notice| matches!(notice, LineupNotice::WorkInCopies));
-    match &plan.works_in {
-        None => "The models have no tools for this.".to_owned(),
-        Some(folder) if has_copies => format!(
-            "The tools can change files, so each model works in its own copy of {}. Files that \
-             git ignores are not in it. What would need your yes is refused, because nobody is \
-             asked.",
-            make_safe(&format::folder(folder, home))
+    let copies = notices(plan).iter().find_map(|notice| match notice {
+        LineupNotice::WorkInCopies { each, shared } => Some((*each, *shared)),
+        _ => None,
+    });
+    match (&plan.works_in, copies) {
+        (None, _) => "The models have no tools for this.".to_owned(),
+        (Some(folder), Some((each, shared))) => format!(
+            "The tools can change files, so every answer gets a fresh copy of {}, which is \
+             removed after it. Files that git ignores are not in it. A copy takes {}, and git's \
+             history {} once for all of them. What would need your yes is refused, because \
+             nobody is asked.",
+            make_safe(&format::folder(folder, home)),
+            format::megabytes(each),
+            format::megabytes(shared),
         ),
-        Some(_) => tools(plan, home),
+        (Some(_), None) => tools(plan, home),
     }
 }
 
@@ -475,7 +480,7 @@ fn kept_apart(view: &EvalsView, over: &Over) -> bool {
 
 /// The figures of a model that answered every question.
 pub struct Figures {
-    /// The share that passed, with the doubt about it.
+    /// The share that passed, and where it most likely is.
     pub passed: String,
     /// What its answers cost.
     pub cost: String,
@@ -507,27 +512,16 @@ impl Figures {
     }
 }
 
-/// How much of what a model was asked it got right.
-///
-/// The engine's rate counts an answer that could not be judged as one that
-/// did not pass. Where there are any, the ones that passed are counted out of
-/// those that were judged, and no rate is given.
+/// How much of what a model was asked it got right, of what could be judged.
 fn share(summary: &Summary) -> String {
-    let answers = summary.answers();
-    if answers.not_judged > 0 {
-        return format!("{} of {}", answers.right, answers.judged);
-    }
-    let share = format!("{:.1}%", summary.pass_rate * 100.0);
-    match doubt(summary) {
-        Some(doubt) => format!("{share} ± {:.1}", doubt * 100.0),
+    let Some(rate) = summary.rate_of_judged() else {
+        return "none judged".to_owned();
+    };
+    let share = format!("{:.1}%", rate * 100.0);
+    match likely(summary) {
+        Some((low, high)) => format!("{share} ({low} to {high})"),
         None => share,
     }
-}
-
-/// The doubt in the rate, where one is given.
-fn doubt(summary: &Summary) -> Option<f64> {
-    let has_rate = summary.answers().not_judged == 0;
-    summary.pass_rate_stderr.filter(|_| has_rate)
 }
 
 /// That some answers of a model could not be judged, so that a provider
@@ -557,12 +551,13 @@ pub fn not_kept(view: &EvalsView, asked: &Asked, over: &Over) -> Option<String> 
 /// What the figures mean.
 pub fn figures_note(results: &LineupResults, plan: &Plan) -> String {
     let mut finished = results.finished.iter();
-    let has_doubt = finished.any(|one| doubt(&one.summary).is_some());
-    let doubt = has_doubt.then(|| {
-        format!(
-            "The figure after ± is the doubt that comes from having only {}. ",
-            questions(plan.questions.dataset.cases.len())
-        )
+    let has_brackets = finished.any(|one| likely(&one.summary).is_some());
+    let brackets = has_brackets.then(|| {
+        let more = match plan.questions.dataset.cases.len() {
+            1 => "if this question was asked many more times",
+            _ => "with many more questions of the same kind",
+        };
+        format!("In brackets is where the share would most likely be {more}. ")
     });
     let each = plan.models().first().map_or(0, |asks| asks.trials);
     let took = if each == 1 {
@@ -570,7 +565,7 @@ pub fn figures_note(results: &LineupResults, plan: &Plan) -> String {
     } else {
         format!("\"Per answer\" is the middle one of the {each}.")
     };
-    format!("{}{took}", doubt.unwrap_or_default())
+    format!("{}{took}", brackets.unwrap_or_default())
         .trim_end()
         .to_owned()
 }
@@ -600,27 +595,41 @@ impl Shows {
                 said: Vec::new(),
             });
         }
-        let is_open = results.pairs.iter().any(|pair| !pair.is_shown());
-        let mut finished = results.finished.iter();
-        let has_doubt = finished.any(|one| one.summary.answers().not_judged > 0);
-        let doubt = (is_open && has_doubt).then(|| IN_DOUBT.to_owned());
-        let said = differences(&results.pairs).into_iter().chain(doubt);
         Some(Self {
             nothing: None,
-            said: said.collect(),
+            said: differences(results, cases),
         })
     }
 }
 
-fn differences(pairs: &[Pair]) -> Vec<String> {
-    let (shown, open): (Vec<&Pair>, Vec<&Pair>) = pairs.iter().partition(|pair| pair.is_shown());
-    if shown.is_empty() {
-        return vec![format!(
+/// What each pair shows, over `cases` questions.
+fn differences(results: &LineupResults, cases: usize) -> Vec<String> {
+    let pairs = results.pairs.iter();
+    let (compared, apart): (Vec<&Pair>, Vec<&Pair>) = pairs.partition(|pair| pair.shared_cases > 0);
+    let some = compared.iter().filter(|pair| pair.shared_cases < cases);
+    let some: Vec<&Pair> = some.copied().collect();
+    let (shown, open): (Vec<&Pair>, Vec<&Pair>) =
+        compared.into_iter().partition(|pair| pair.is_shown());
+    let (unsettled, open): (Vec<&Pair>, Vec<&Pair>) = open
+        .into_iter()
+        .partition(|pair| pair.may_be_shown_once_judged());
+    let of_them = if open.len() == results.pairs.len() {
+        vec![format!(
             "This run shows no difference between these models. {NOT_EQUAL}"
-        )];
-    }
+        )]
+    } else {
+        let better = better(&shown).into_iter();
+        let unsettled = not_settled(&unsettled, results);
+        better.chain(unsettled).chain(left_open(&open)).collect()
+    };
+    let apart = not_compared(&apart).into_iter();
+    apart.chain(of_them).chain(on_some(&some, cases)).collect()
+}
+
+/// Which models pass more often than which.
+fn better(shown: &[&Pair]) -> Vec<String> {
     let mut worse: Vec<&str> = Vec::new();
-    for pair in &shown {
+    for pair in shown {
         if !worse.contains(&pair.worse()) {
             worse.push(pair.worse());
         }
@@ -636,7 +645,73 @@ fn differences(pairs: &[Pair]) -> Vec<String> {
         let worse = make_safe(worse);
         format!("{} {passes} more often than {worse}.", subject(&better))
     });
-    better.chain(left_open(&open)).collect()
+    better.collect()
+}
+
+/// Both models of a pair, before a verb.
+fn both(pair: &Pair) -> String {
+    subject(&[pair.one.clone(), pair.other.clone()])
+}
+
+/// The pairs that have nothing to go by. Nothing else is said of them.
+fn not_compared(pairs: &[&Pair]) -> Option<String> {
+    let why = "no question has an answer from both that could be judged";
+    match pairs {
+        [] => None,
+        few if few.len() <= PAIRS_NAMED => {
+            let few = few.iter();
+            let few = few.map(|pair| format!("{} can't be compared: {why}.", both(pair)));
+            Some(few.collect::<Vec<_>>().join(" "))
+        }
+        more => Some(format!("{} pairs can't be compared: {why}.", more.len())),
+    }
+}
+
+/// The pairs that may show a difference once every answer is judged.
+fn not_settled(pairs: &[&Pair], results: &LineupResults) -> Option<String> {
+    let not_judged = |name: &str| {
+        let mut finished = results.finished.iter();
+        let one = finished.find(|one| one.name == name);
+        one.map_or(0, |one| one.summary.answers().not_judged)
+    };
+    let said = match pairs {
+        [] => return None,
+        few if few.len() <= PAIRS_NAMED => {
+            let few = few.iter().map(|pair| {
+                let untold = not_judged(&pair.one) + not_judged(&pair.other);
+                format!(
+                    "{} can't be told apart, because {} could not be judged.",
+                    both(pair),
+                    answers(untold)
+                )
+            });
+            few.collect::<Vec<_>>().join(" ")
+        }
+        more => format!(
+            "{} pairs can't be told apart, because some answers could not be judged.",
+            more.len()
+        ),
+    };
+    Some(format!("{said} Asking again may settle it."))
+}
+
+/// The pairs that are compared on some of the questions only.
+fn on_some(pairs: &[&Pair], cases: usize) -> Option<String> {
+    let which = "where both have an answer that could be judged";
+    match pairs {
+        [] => None,
+        few if few.len() <= PAIRS_NAMED => {
+            let few = few.iter().map(|pair| {
+                let (two, shared) = (both(pair), pair.shared_cases);
+                let all = questions(cases);
+                format!("{two} are compared on {shared} of {all}, {which}.")
+            });
+            Some(few.collect::<Vec<_>>().join(" "))
+        }
+        _ => Some(format!(
+            "Two models are compared on the questions {which}, which are not all of them here."
+        )),
+    }
 }
 
 /// The pairs that show no difference.
@@ -645,7 +720,7 @@ fn left_open(open: &[&Pair]) -> Option<String> {
         [] => return None,
         few if few.len() <= PAIRS_NAMED => {
             let few = few.iter().map(|pair| {
-                let two = subject(&[pair.one.clone(), pair.other.clone()]);
+                let two = both(pair);
                 let comma = if two.ends_with(',') { "" } else { "," };
                 format!("Between {two}{comma} this run shows no difference.")
             });
@@ -748,8 +823,7 @@ mod tests {
 
     use super::*;
     use crate::evals::plan::tests::{asks, away};
-    use crate::evals::shelf::Earlier;
-    use crate::evals::shelf::tests::results;
+    use crate::evals::shelf::tests::{earlier, results};
     use crate::evals::state::Results;
     use crate::evals::state::tests::beside;
 
@@ -773,6 +847,34 @@ mod tests {
             case["pass_rate"] = json!(0.0);
             case["trials"][0]["passed"] = json!(false);
         }
+        read(all)
+    }
+
+    /// Results in which the provider failed at the questions `down`, and the
+    /// others came out as `right` says.
+    fn with_an_outage(
+        cases: &[&str],
+        right: impl Fn(usize) -> bool,
+        down: &[usize],
+    ) -> EvalResults {
+        let mut all = results("chat", cases);
+        let each = all["cases"].as_array_mut().expect("cases").iter_mut();
+        let mut passed = 0;
+        for (at, case) in each.enumerate() {
+            let is_down = down.contains(&at);
+            let is_right = right(at) && !is_down;
+            passed += usize::from(is_right);
+            case["passed"] = json!(usize::from(is_right));
+            case["pass_rate"] = json!(if is_right { 1.0 } else { 0.0 });
+            case["trials"][0]["passed"] = json!(is_right);
+            if is_down {
+                let error = json!({"kind": "provider", "message": "it is down"});
+                case["trials"][0]["error"] = error;
+            }
+        }
+        all["summary"]["passed"] = json!(passed);
+        all["summary"]["not_judged"] = json!(down.len());
+        all["summary"]["errors"] = json!(down.len());
         read(all)
     }
 
@@ -827,10 +929,7 @@ mod tests {
             cost(&priced, NOW)
                 .ends_with("What they cost can't be said yet: there is no earlier time to go by.")
         );
-        priced.last = Some(Arc::new(Earlier {
-            results: passed(&["a", "b"], 2),
-            file: PathBuf::from("results.json"),
-        }));
+        priced.last = Some(Arc::new(earlier(&results("chat", &["a", "b"]))));
         let said = cost(&priced, NOW);
         assert!(said.contains("The last 2, "), "{said}");
         assert!(said.ends_with("cost $0.002."), "{said}");
@@ -886,8 +985,8 @@ mod tests {
                 "near and far, effort high, answer one after another, because they are on this \
                  machine and they spend under one cap. So what is left pays for whole results.",
                 "near answers one question at a time, because it is on this machine.",
-                "What the tools reach through notes and /data/shared is not copied, so a model \
-                 can find there what another one did.",
+                "What the tools reach through notes and /data/shared is not copied, so there a \
+                 model can find what was done for an earlier answer.",
             ]
         );
         // The turn of a model is after the one before it, and the first
@@ -903,14 +1002,24 @@ mod tests {
     #[test]
     fn copies_are_named_where_the_tools_can_change_files() {
         let plan = beside(&["a"], vec![asks("near", 1), asks("other", 1)]);
-        let mut plan = with(&plan, vec![LineupNotice::WorkInCopies]);
+        let copies = LineupNotice::WorkInCopies {
+            each: 3 * 1024 * 1024,
+            shared: 200 * 1024 * 1024,
+        };
+        let left_over = LineupNotice::LeftOver {
+            folder: PathBuf::from("/results/unfinished"),
+        };
+        let mut plan = with(&plan, vec![copies, left_over]);
         plan.works_in = Some(PathBuf::from("/work/garden"));
         let said = how(&plan, None);
-        assert!(said[0].starts_with(
-            "The tools can change files, so each model works in its own copy of /work/garden."
+        assert!(said[0].starts_with("/results/unfinished has results of an earlier time"));
+        assert!(said[1].starts_with(
+            "The tools can change files, so every answer gets a fresh copy of /work/garden, which \
+             is removed after it."
         ));
+        assert!(said[1].contains("A copy takes 3 MB, and git's history 200 MB once"));
         plan.works_in = None;
-        assert_eq!(how(&plan, None)[0], "The models have no tools for this.");
+        assert_eq!(how(&plan, None)[1], "The models have no tools for this.");
         let missing = LineupNotice::Cases(EvalNotice::LiveToolsMissing {
             cases: 1,
             tools: vec!["search".to_owned()],
@@ -976,35 +1085,51 @@ mod tests {
     #[test]
     fn what_could_not_be_judged_is_why_a_wide_gap_shows_nothing() {
         let cases = &EIGHT[..7];
-        let half_down = |right: bool| {
-            let mut one = results("chat", cases);
-            for case in one["cases"].as_array_mut().expect("the questions") {
-                case["trials"][0]["passed"] = json!(right);
-                case["pass_rate"] = json!(if right { 1.0 } else { 0.0 });
-            }
-            let last = &mut one["cases"][6];
-            last["pass_rate"] = json!(0.0);
-            last["trials"][0]["passed"] = json!(false);
-            last["trials"][0]["error"] = json!({"kind": "provider", "message": "it is down"});
-            one["summary"]["passed"] = json!(if right { 6 } else { 0 });
-            one["summary"]["not_judged"] = json!(1);
-            one["summary"]["errors"] = json!(1);
-            read(one)
-        };
-        let results = LineupResults::of([
-            LineupEntry::new("good", half_down(true)),
-            LineupEntry::new("poor", half_down(false)),
-        ])
-        .expect("they answered the same questions");
+        let models = [("good", &[true; 7]), ("poor", &[false; 7])];
+        let down = [6];
+        let entries = models.map(|(name, right)| {
+            LineupEntry::new(name, with_an_outage(cases, |at| right[at], &down))
+        });
+        let results = LineupResults::of(entries).expect("they answered the same questions");
         let plan = beside(cases, vec![asks("good", 7), asks("poor", 7)]);
         let shows = Shows::of(&results, &plan).expect("two to compare");
         assert_eq!(
             shows.said,
             [
-                format!("This run shows no difference between these models. {NOT_EQUAL}"),
-                IN_DOUBT.to_owned(),
+                "good and poor can't be told apart, because 2 answers could not be judged. Asking \
+                 again may settle it.",
+                "good and poor are compared on 6 of 7 questions, where both have an answer that \
+                 could be judged.",
             ]
         );
+    }
+
+    #[test]
+    fn models_with_no_question_in_common_are_not_compared() {
+        let entries = [
+            ("first", &[4, 5, 6, 7][..]),
+            ("second", &[0, 1, 2, 3][..]),
+            ("whole", &[][..]),
+        ];
+        let plan = beside(&EIGHT, entries.map(|(name, _)| asks(name, 8)).to_vec());
+        let entries = entries
+            .map(|(name, down)| LineupEntry::new(name, with_an_outage(&EIGHT, |_| true, down)));
+        let results = LineupResults::of(entries).expect("they answered the same questions");
+        let shows = Shows::of(&results, &plan).expect("three to compare");
+        assert_eq!(
+            shows.said[0],
+            "first and second can't be compared: no question has an answer from both that could \
+             be judged."
+        );
+        assert_eq!(
+            shows.said[1],
+            format!(
+                "Between first and whole, this run shows no difference. Between second and whole, \
+                 this run shows no difference. {NOT_EQUAL}"
+            )
+        );
+        assert!(shows.said[2].starts_with("first and whole are compared on 4 of 8 questions"));
+        assert_eq!(shows.said.len(), 3);
     }
 
     #[test]
@@ -1023,22 +1148,21 @@ mod tests {
 
     #[test]
     fn answers_that_could_not_be_judged_are_no_worse_model() {
-        let mut down = results("chat", &["a", "b"]);
-        let trial = &mut down["cases"][1]["trials"][0];
-        trial["passed"] = json!(false);
-        trial["error"] = json!({"kind": "provider", "message": "it is down"});
-        down["summary"]["passed"] = json!(1);
-        down["summary"]["not_judged"] = json!(1);
-        down["summary"]["errors"] = json!(1);
+        let down = with_an_outage(&["a", "b"], |_| true, &[1]);
         let results = LineupResults::of([
             LineupEntry::new("good", passed(&["a", "b"], 2)),
-            LineupEntry::new("down", read(down)),
+            LineupEntry::new("down", down),
         ])
         .expect("they answered the same questions");
         assert_eq!(not_judged(&results.finished[0]), None);
-        assert_eq!(share(&results.finished[0].summary), "100.0%");
-        assert_eq!(share(&results.finished[1].summary), "1 of 1");
+        // An outage lowers no share. It widens where the share may be.
+        assert_eq!(share(&results.finished[0].summary), "100.0% (34% to 100%)");
+        assert_eq!(share(&results.finished[1].summary), "100.0% (21% to 100%)");
         let plan = beside(&["a", "b"], vec![asks("good", 2), asks("down", 2)]);
+        assert!(figures_note(&results, &plan).starts_with(
+            "In brackets is where the share would most likely be with many more questions of \
+                 the same kind."
+        ));
         assert_eq!(
             headline(&EvalsView::default(), &plan, &over(results.clone())),
             ("Every model has a result.".to_owned(), true)

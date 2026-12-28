@@ -20,7 +20,7 @@ use acton_ai::eval::{
     TrialStarted,
 };
 use acton_ai::instructions::{AgentInstructions, InForce, InForceNow};
-use acton_ai::job::{JobOverrides, JobSetup};
+use acton_ai::job::{JobFacts, JobOverrides, JobSetup};
 use acton_ai::llm::SamplingParams;
 use acton_ai::prelude::ActonAI;
 use acton_ai::project::Project;
@@ -35,7 +35,7 @@ use anyhow::Context as _;
 
 use super::came::{self, Trial};
 use super::plan::{self, AskedAs, AskingId, Asks, Choice, Picked, Plan, Whom};
-use super::shelf::{self, AskedBefore, Earlier, Shelf};
+use super::shelf::{self, Earlier, Shelf};
 use super::state::{Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Results, Sent};
 use crate::caps::{self, PaidBeside};
 use crate::chat::state::{Answers, ChatView};
@@ -653,17 +653,20 @@ fn start_preparing(
 
 /// Stops whatever is still asked, and then what asked it.
 async fn shut_down(held: Held) {
-    let usage = match held {
-        Held::One(evaluation) => evaluation.shutdown(LET_GO_WAIT).await,
+    let (usage, copies) = match held {
+        Held::One(evaluation) => {
+            let done = evaluation.shutdown(LET_GO_WAIT).await;
+            (done.usage, done.copy_left)
+        }
         Held::Several(lineup) => {
             let done = lineup.shutdown(LET_GO_WAIT).await;
-            for folder in done.copies_left {
-                let folder = folder.display();
-                tracing::warn!(%folder, "a copy of the project's files could not be removed");
-            }
-            done.usage
+            (done.usage, done.copies_left)
         }
     };
+    if let Some(folder) = copies {
+        let folder = folder.display();
+        tracing::warn!(%folder, "copies of the project's files could not be removed");
+    }
     if let Err(error) = usage.stopped {
         tracing::warn!(%error, "what asked the kept questions did not stop cleanly");
     }
@@ -765,7 +768,7 @@ impl Asking<'_> {
         let last = last(self.start, self.choice, self.questions, None).await;
         let baseline = last.as_ref().filter(|_| compares);
         let setup = self.setup.at_once(at_once);
-        let setup = match baseline.and_then(|last| last.as_baseline()) {
+        let setup = match baseline.map(|last| last.baseline().clone()) {
             Some(baseline) => setup.baseline(baseline),
             None => setup,
         };
@@ -817,8 +820,7 @@ impl Asking<'_> {
         let goes = goes.map(|provider| AnsweredBy::of(&provider).place);
         let mut models = Vec::with_capacity(candidates.len());
         for facts in &candidates {
-            let before = AskedBefore::of(&facts.job);
-            let last = last(self.start, self.choice, self.questions, Some(before)).await;
+            let last = last(self.start, self.choice, self.questions, Some(&facts.job)).await;
             models.push(in_line(kit, facts, last, goes.as_ref()));
         }
         let temperature = match self.choice.asked_as {
@@ -1052,25 +1054,26 @@ fn found(file: &Path) -> Found {
     }
 }
 
-/// The last asking the next one can be compared with. Where only one that
-/// was asked in a certain way will do, `before` says which.
+/// The last asking the next one can be compared with. Where only one of the
+/// same model asked in the same way will do, `asked` says how that is.
 async fn last(
     start: &Start,
     choice: &Choice,
     questions: &Arc<DatasetFile>,
-    before: Option<AskedBefore>,
+    asked: Option<&JobFacts>,
 ) -> Option<Arc<Earlier>> {
     let shelf = start.shelf.clone()?;
     let (job, questions) = (job_of(choice).to_owned(), Arc::clone(questions));
+    let asked = asked.cloned();
     let last = beside(move || {
         let cases = questions.dataset.cases.iter();
-        let cases: Vec<&str> = cases.map(|case| case.id.as_str()).collect();
-        match before {
-            Some(before) => shelf.last_of(&job, &cases, &before),
-            None => shelf.last(&job, &cases),
+        let cases = cases.map(|case| case.id.as_str());
+        match asked {
+            Some(asked) => shelf.results().last_of(&asked, cases),
+            None => shelf.results().last(&job, cases),
         }
     });
-    last.await.ok()?.map(Arc::new)
+    last.await.ok()?.map(|found| Arc::new(found.into()))
 }
 
 /// Makes the folder for the results of an asking, where they are kept.
