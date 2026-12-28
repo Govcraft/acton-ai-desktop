@@ -30,7 +30,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
 | Go on after an answer that was stopped, that failed or that you left | Ask it to count slowly to fifty, press Esc, and ask "How far did you get?" The model is told what it had written and that it broke off, and goes on with it only when you ask | The same. The line under the answer says whether you stopped it, you left the chat or it failed |
 | Say something while the model works | Type and press Enter during an answer that uses tools. The model reads it at its next step, or after the answer when there is no other step. Up in the empty box takes the last one back | The same, and each message that waits has **Take back** beside it. After an answer that failed they wait until you press Enter in the empty box, or **Send** |
-| Earlier messages in the box | Up and Down. The list goes on from one chat to the next | Up and Down, for the messages of the chat that is open |
+| Earlier messages in the box | Up and Down go through what you typed in the chat that is open, also after a restart, and also what is not part of the chat any more: from before you went back, or never sent | The same |
 | Find an earlier message | `Ctrl+R`, then some letters of it. It looks in this chat and in the others of the project and of none. Enter takes it into the box, Esc goes back | The same, in a field over the message box. A message from another chat says which one. A chat you last opened before the app kept what you type is searched once you have opened it again |
 | Be called back to a chat you looked away from | Ask for something that needs a yes and go to another window. After three seconds you are told. Also when an answer or a command of ten seconds or more is over. The terminal's title shows how the chat stands | The same, with a notification of the system. The window's title and the chat's card show how it stands |
 | Do something about an answer that failed | Under the failure, the command that may put it right: `/login`, `/settings`, `/model`, or `/clear` | A button for the same step under the turn: **Sign in with ChatGPT**, **Change the cap**, **Pick another model**, or **Start a new chat**. A new chat leaves this one among the saved chats |
@@ -104,7 +104,6 @@ The app follows edits to the setup file it was started from while it runs, its o
 
 ## Not in the app yet
 
-- **Up and Down through the messages of earlier chats.** In the app they go through the open chat. `Ctrl+R` finds a message of the others.
 - **A word before you pick a model with less room** than the chat already takes. The command says that the chat will be summarized or cut to fit.
 - **A model, an effort and a temperature that stay with each chat.** The app has one pick for all chats.
 - **Taking away a cap or a price that the setup file has.** Do that in the file. The app shows the change.

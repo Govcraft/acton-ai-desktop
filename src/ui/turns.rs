@@ -500,6 +500,7 @@ mod tests {
             plan_in_answer: false,
             not_held: 0,
             always: Arc::default(),
+            typed_before: Arc::default(),
             typed_elsewhere: None,
             check: None,
             settled: rows
