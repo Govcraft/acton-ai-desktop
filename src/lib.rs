@@ -57,6 +57,7 @@ pub mod own_model;
 pub mod pictures;
 pub mod plain_math;
 pub mod plan_first;
+pub mod program_end;
 pub mod records;
 pub mod roster;
 pub mod scripted;

@@ -21,7 +21,7 @@ mti = "2.0.0"
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "signal"] }
 tracing = "0.1.45"
 
 [features]

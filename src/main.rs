@@ -16,6 +16,7 @@ use acton_ai_desktop::instructions;
 use acton_ai_desktop::library;
 use acton_ai_desktop::memory;
 use acton_ai_desktop::options::{self, Asked};
+use acton_ai_desktop::program_end::ProgramEnd;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::skills;
@@ -69,6 +70,9 @@ fn main() -> anyhow::Result<ExitCode> {
         .thread_name("acton-ai-worker")
         .build()
         .context("the workers did not start")?;
+    // From here on a signal closes the app in order, as its window does.
+    let end = ProgramEnd::default();
+    end.listen(workers.handle());
     // The ChatGPT sign-in lives as long as the app, beside whichever engine
     // is running. The scripted model reads no file and signs in nowhere.
     let (account, closing) = if asked.scripted {
@@ -115,6 +119,7 @@ fn main() -> anyhow::Result<ExitCode> {
         account,
         library,
         spent,
+        end: end.clone(),
     };
     let opening = engine::begin(
         start.source.clone(),
@@ -124,12 +129,21 @@ fn main() -> anyhow::Result<ExitCode> {
         Some(&start.spent),
     );
 
+    let at_quit = workers.handle().clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::install(cx);
             ui::init(cx);
+            // The window has closed its chat by now, unless the desktop went
+            // away under it. Then the chat is still open and is saved here,
+            // because on macOS nothing after `run` is reached.
+            cx.on_app_quit(move |_| {
+                at_quit.block_on(end.save_all());
+                std::future::ready(())
+            })
+            .detach();
             cx.set_app_identity(env!("CARGO_PKG_NAME"), ui::APP_NAME);
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);

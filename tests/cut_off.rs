@@ -1,6 +1,7 @@
-//! What a chat shows of a turn whose program was killed while it ran,
-//! through the real engine, the real library and the real files, with no
-//! window. The program that is killed is this one, started once more.
+//! What a chat shows of a turn whose program was killed, or told to end,
+//! while it ran, through the real engine, the real library and the real
+//! files, with no window. The program that ends is this one, started once
+//! more.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -11,8 +12,9 @@ use std::time::Duration;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Consent, Ending, Intent, Progress, Retry};
-use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
+use acton_ai_desktop::engine::{self, Carried, Engine, Opened, Shutdown};
 use acton_ai_desktop::library::{self, LibraryBridge, LibraryIntent, Place};
+use acton_ai_desktop::program_end::{ENDS_WITHIN, ProgramEnd};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round, tool_results};
 use serde_json::json;
@@ -211,5 +213,150 @@ async fn a_turn_whose_program_was_killed_comes_back_with_what_it_had_done() -> O
     assert!(!told[1].contains("half"), "{told:?}");
     engine.shutdown().await?;
     closing.close().await;
+    Ok(())
+}
+
+/// Tells the program that is told to end where its files are.
+#[cfg(unix)]
+const PLACE_TO_END: &str = "ACTON_AI_DESKTOP_TEST_TOLD_TO_END";
+
+/// Set when that program has no window left that could close.
+#[cfg(unix)]
+const NO_WINDOW: &str = "ACTON_AI_DESKTOP_TEST_NO_WINDOW";
+
+/// What it says before the words of the answer that its person has seen.
+#[cfg(unix)]
+const SEEN: &str = "seen so far: ";
+
+/// The program that is told to end in the middle of an answer. It does
+/// nothing in an ordinary run.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_program_that_is_told_to_end() -> Outcome {
+    let Ok(home) = std::env::var(PLACE_TO_END) else {
+        return Ok(());
+    };
+    let home = Path::new(&home);
+    let workers = tokio::runtime::Handle::current();
+    let end = ProgramEnd::default();
+    end.listen(&workers);
+    let answer = "One word comes after another and the last is far away. ".repeat(100);
+    let slow = Round::text_by_word(&answer).paced(Duration::from_millis(50));
+    let model = MockServer::start(vec![slow]).await;
+    let (library, closing) = library_in(home);
+    let carried = Carried {
+        saved: Some(library.shelf.new_chat(None)),
+        ..Carried::default()
+    };
+    let (engine, mut bridge) = opened(&model, home, carried).await?;
+    let shutdown = Shutdown::new(engine, workers).guarded_by(&end);
+    bridge.intents.send(Intent::Submit {
+        text: "Take your time.".to_owned(),
+    });
+    let view = until(&mut bridge, |view| {
+        let live = view.live.as_ref();
+        live.is_some_and(|live| live.text.contains("another"))
+    })
+    .await?;
+    let seen = view.live.map(|live| live.text.to_string());
+    let mut out = std::io::stdout();
+    writeln!(out, "\n{SEEN}{}", seen.unwrap_or_default().trim())?;
+    out.flush()?;
+
+    tokio::time::timeout(PATIENCE, end.has_come()).await?;
+    if std::env::var_os(NO_WINDOW).is_none() {
+        shutdown.begin().await;
+    }
+    end.save_all().await;
+    closing.close().await;
+    Ok(())
+}
+
+/// Has another program answer in `home`, sends it `signal` in the middle of
+/// it, and gives the words its person had seen by then.
+#[cfg(unix)]
+fn told_to_end_in(home: &Path, signal: &str, window: bool) -> Fallible<String> {
+    std::fs::create_dir(home.join("work"))?;
+    let mut program = Command::new(std::env::current_exe()?);
+    program
+        .args(["the_program_that_is_told_to_end", "--exact", "--nocapture"])
+        .env(PLACE_TO_END, home)
+        .stdout(Stdio::piped());
+    if !window {
+        program.env(NO_WINDOW, "1");
+    }
+    let mut program = program.spawn()?;
+    let mut out = BufReader::new(program.stdout.take().ok_or("it says nothing")?).lines();
+    let seen = out
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix(SEEN).map(str::to_owned));
+    let told = Command::new("kill")
+        .args(["-s", signal, &program.id().to_string()])
+        .status()?;
+    let since = std::time::Instant::now();
+    // It ends its output when it ends.
+    out.for_each(drop);
+    let ended = program.wait()?;
+    assert!(told.success(), "{signal} was not sent");
+    assert!(since.elapsed() < ENDS_WITHIN, "{:?}", since.elapsed());
+    assert!(ended.success(), "{signal} ended it with {ended}");
+    seen.ok_or_else(|| "no word was ever seen".into())
+}
+
+/// The last row of the one chat in `home`, as the app shows it when it is
+/// opened again.
+#[cfg(unix)]
+async fn shown_again(home: &Path) -> Fallible<(Ending, String)> {
+    let (library, closing) = library_in(home);
+    let mut feed = library.feed.clone();
+    library.intents.send(LibraryIntent::Refresh);
+    let waiting = async {
+        while feed.latest().chats.is_empty() {
+            assert!(feed.changed().await, "the library stopped");
+        }
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?;
+    let listed = feed.latest().chats[0].clone();
+    let reopened = library.shelf.open(&listed).await;
+    let reopened = reopened.map_err(|why| format!("{why:?}"))?;
+    let model = MockServer::start(Vec::new()).await;
+    let (engine, mut bridge) = opened(&model, home, Carried::from(reopened)).await?;
+    let view = bridge.feed.latest();
+    let row = view.settled.last().ok_or("the chat is empty")?;
+    let shown = (row.ending.clone(), row.text.to_string());
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(shown)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_words_a_person_has_seen_survive_each_signal_that_ends_the_app() -> Outcome {
+    // The other two are listened to only where the system says that the app
+    // was not started to ignore them.
+    let signals: &[&str] = if cfg!(target_os = "linux") {
+        &["TERM", "HUP", "INT"]
+    } else {
+        &["TERM"]
+    };
+    for signal in signals {
+        let folder = tempfile::tempdir()?;
+        let seen = told_to_end_in(folder.path(), signal, true)?;
+        let (ending, text) = shown_again(folder.path()).await?;
+        assert_eq!(ending, Ending::CutOff, "{signal}");
+        assert!(text.starts_with(&seen), "{signal}: {seen:?} in {text:?}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_words_survive_when_the_window_is_gone_before_it_could_close() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let seen = told_to_end_in(folder.path(), "TERM", false)?;
+    let (ending, text) = shown_again(folder.path()).await?;
+    assert_eq!(ending, Ending::CutOff);
+    assert!(text.starts_with(&seen), "{seen:?} in {text:?}");
     Ok(())
 }

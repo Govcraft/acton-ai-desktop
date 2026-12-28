@@ -22,6 +22,7 @@ use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
 use crate::engine::{self, Carried, Next, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
+use crate::program_end::ProgramEnd;
 use crate::setup::Problem;
 use crate::spent::Keeper;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
@@ -64,6 +65,8 @@ pub struct Start {
     /// Where the count against the setup's caps is kept between the
     /// engines of this run.
     pub spent: Keeper,
+    /// Says when the system ends the program.
+    pub end: ProgramEnd,
 }
 
 /// The root view of the app's window.
@@ -98,6 +101,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         calling::bring_back(window, cx);
+        let end = start.end.clone();
+        cx.spawn(async move |this, cx| {
+            end.has_come().await;
+            let _ = this.update(cx, |this, cx| this.close(cx));
+        })
+        .detach();
         let screen = Self::opening(opening, &start, false, window, cx);
         Self {
             folder: chrome::folder_named(start.folder.as_deref().ok()),
@@ -123,6 +132,15 @@ impl Shell {
         match opening {
             Opening::Refused(problem) => Self::setup(&problem, start, keeps_chat, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
+        }
+    }
+
+    /// Closes the window for a program that has to end, the way its close
+    /// button does.
+    fn close(&self, cx: &mut Context<Self>) {
+        match &self.screen {
+            Screen::Chat(chat) => chat.update(cx, ChatWindow::close),
+            Screen::Starting { .. } | Screen::Setup(_) => cx.quit(),
         }
     }
 
@@ -474,7 +492,7 @@ impl Shell {
                             mentions: engine.mentions(),
                             pictures: engine.pictures(),
                             own_instructions: engine.own_instructions(),
-                            shutdown: Shutdown::new(engine, workers),
+                            shutdown: Shutdown::new(engine, workers).guarded_by(&this.start.end),
                             running,
                             tools,
                             joins_again,
