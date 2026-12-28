@@ -23,6 +23,7 @@ use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Feed as ChatFeed;
 use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
 use acton_ai_desktop::engine::{self, Engine, Opened};
+use acton_ai_desktop::models::ContextWindow;
 use acton_ai_desktop::settings::actor::Settings;
 use acton_ai_desktop::settings::{
     self, Back, By, Came, Entry, Feed, ForEyes, Found, GIVEN_BACK, Held, Intent, Intents, Keep,
@@ -1581,6 +1582,39 @@ async fn a_change_for_now_goes_back_to_what_the_setup_file_has() -> Outcome {
         assert_eq!(rig.written()?, rig.text());
         page.engine.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_of_models_follows_a_changed_context_window() -> Outcome {
+    let rig = Rig::start().await?;
+    let mut page = rig.open(Origin::Own).await?;
+    let mut feed = page.engine.catalog().feed;
+
+    page.change(WINDOW, "32,000", Keep::ThisRun);
+    page.answered().await?;
+
+    let known = ContextWindow {
+        tokens: 32_000,
+        guessed: false,
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while feed
+            .latest()
+            .running
+            .is_none_or(|grown| grown.windows.get("local") != Some(&known))
+        {
+            if !feed.changed().await {
+                return Err("the catalog stopped");
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    // The other model has the window it had.
+    let windows = feed.latest().running.ok_or("nothing runs")?.windows;
+    assert!(windows.get("other").is_some_and(|window| window.guessed));
+    page.engine.shutdown().await?;
     Ok(())
 }
 

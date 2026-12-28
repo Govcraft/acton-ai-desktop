@@ -123,6 +123,7 @@ mod tests {
                     offer("cloud", None, "big"),
                 ]),
                 providers: Arc::default(),
+                windows: Arc::default(),
             }),
             ..Catalog::default()
         }

@@ -21,7 +21,9 @@ use crate::chat::tools::approved_by_person;
 use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, ToolCall, WentWithout};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
-use crate::models::{Blocked, Line, Missed, Offer, Origin, Place, PlanNote, Running};
+use crate::models::{
+    Blocked, ContextWindow, Line, Missed, Offer, Origin, Place, PlanNote, Running,
+};
 use crate::plan_first::Guard;
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
@@ -1222,11 +1224,23 @@ pub fn offer_note(offer: &Offer) -> String {
     }
 }
 
-/// One line of the picker under a model's name, with where it stands
-/// against the caps that hold it.
+/// How much a model reads at once: `context of 32,000 tokens`. A size the
+/// engine goes by for want of a known one is not said as the model's own.
+pub fn window_size(window: ContextWindow) -> String {
+    let tokens = count(window.tokens as u64);
+    if window.guessed {
+        format!("context not known, taken as {tokens} tokens")
+    } else {
+        format!("context of {tokens} tokens")
+    }
+}
+
+/// One line of the picker under a model's name, with how much it reads at
+/// once and where it stands against the caps that hold it.
 pub fn line_note(line: &Line) -> String {
     [
         Some(offer_note(&line.offer)),
+        line.window.map(window_size),
         line.cap.map(token_cap),
         line.spent.and_then(provider_cap),
     ]
@@ -2843,6 +2857,7 @@ mod tests {
             standing: Standing::Ready,
             cap,
             spent,
+            window: None,
         };
         let own = |used| Some(TokenCap::exact(used, 2_000_000));
         let whole = |used| own(used).map(TokenCap::of_the_whole_sign_in);
@@ -2866,6 +2881,25 @@ mod tests {
             "plan · on this machine · $0.42 of the $2.00 cap on it used"
         );
         assert!(line_note(&line(None, spent(2_000_000))).ends_with("used, cap reached"));
+    }
+
+    #[test]
+    fn a_models_line_says_how_much_it_reads_at_once() {
+        let line = |guessed| Line {
+            offer: offer(Origin::Setup, "local", "gemma3", Place::Here),
+            standing: Standing::Ready,
+            cap: Some(TokenCap::exact(300, 2_000)),
+            spent: None,
+            window: Some(ContextWindow {
+                tokens: 131_072,
+                guessed,
+            }),
+        };
+        assert_eq!(
+            line_note(&line(false)),
+            "local · on this machine · context of 131,072 tokens · 300 of 2,000 tokens used"
+        );
+        assert!(line_note(&line(true)).contains("context not known, taken as 131,072 tokens"));
     }
 
     #[test]

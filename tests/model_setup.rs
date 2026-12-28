@@ -4,7 +4,7 @@ use std::path::Path;
 
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::engine::{self, Opening, Source, StartsFrom};
-use acton_ai_desktop::models::{self, Place};
+use acton_ai_desktop::models::{self, ContextWindow, Place};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem, Via};
 use acton_ai_desktop::trust::{Changes, Folder, NoFolder, Tools};
@@ -201,6 +201,14 @@ async fn the_engine_starts_on_the_provider_the_setup_names() -> anyhow::Result<(
     assert_eq!(local.provider, "local");
     assert_eq!(local.place, Place::Here);
     assert_eq!(local.efforts, ReasoningEffort::ALL);
+    // How much it reads at once, which the setup file says here.
+    assert_eq!(
+        opened.running.windows.get("local"),
+        Some(&ContextWindow {
+            tokens: 32_768,
+            guessed: false,
+        })
+    );
 
     // Whatever was worked out before the engine ran, its word wins.
     let mut guessed = local.clone();

@@ -1609,6 +1609,7 @@ impl ChatWindow {
         if let Some(running) = &catalog.running {
             self.running.offers = running.offers.to_vec();
             self.running.providers = (*running.providers).clone();
+            self.running.windows = (*running.windows).clone();
         }
         self.more.follow(catalog);
         self.joined(window, cx);
