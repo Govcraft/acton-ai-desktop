@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use acton_ai::approval::make_safe;
 use acton_ai::record::{
-    ContextAt, ContextCarried, ContextFigures, ContextLost, ContextSent, PartSize,
+    ContextAt, ContextCarried, ContextFigures, ContextLost, ContextSent, HistoryRoom, PartSize,
 };
 use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,7 +22,7 @@ use gpui_kit::{AnyElement, ClipboardItem, Context, Div, FocusHandle, SharedStrin
 use super::format;
 use super::settings::{self, Behind};
 use super::window::ChatWindow;
-use crate::chat::{Room, WasSent};
+use crate::chat::WasSent;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// The page's name, which the button that opens it has too.
@@ -291,11 +291,12 @@ pub fn total(counted: Option<u64>) -> Part {
     }
 }
 
-/// How much of the room the history took.
+/// How much of the room the history took: `percent` of `available` tokens.
+/// `None` is all of it, or more than there is.
 #[must_use]
-pub fn took(room: Room) -> String {
-    let tokens = format::count(room.available);
-    match room.percent() {
+pub fn took(percent: Option<u64>, available: u64) -> String {
+    let tokens = format::count(available);
+    match percent {
         None => format!("The history filled the {tokens} tokens there is room for."),
         Some(0) => {
             format!("The history took less than 1% of the {tokens} tokens there is room for.")
@@ -308,8 +309,8 @@ pub fn took(room: Room) -> String {
 
 /// The same in two words, for the status row.
 #[must_use]
-pub fn at_a_glance(room: Room) -> String {
-    room.percent().map_or_else(
+pub fn at_a_glance(percent: Option<u64>) -> String {
+    percent.map_or_else(
         || "context full".to_owned(),
         |percent| format!("{percent}% context"),
     )
@@ -317,9 +318,9 @@ pub fn at_a_glance(room: Room) -> String {
 
 /// What the two words stand for. A full history still gets an answer, so
 /// this says what the engine does then.
-fn stands_for(room: Room) -> String {
-    let took = took(room);
-    if room.percent().is_some() {
+fn stands_for(percent: Option<u64>, available: u64) -> String {
+    let took = took(percent, available);
+    if percent.is_some() {
         return took;
     }
     format!("{took} The oldest of it is summarized or left out.")
@@ -328,23 +329,22 @@ fn stands_for(room: Room) -> String {
 /// How full the chat is, in the status row. It opens the page where there
 /// is a turn to look at.
 pub(super) fn gauge(
-    room: Room,
+    room: HistoryRoom,
     looks: bool,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> AnyElement {
+    let percent = room.percent();
     let words = div()
-        .when(room.percent().is_none(), |words| {
-            words.text_color(palette.warn)
-        })
-        .child(at_a_glance(room));
+        .when(percent.is_none(), |words| words.text_color(palette.warn))
+        .child(at_a_glance(percent));
     if !looks {
         // It stands where the button will, so the row does not jump.
         return words.px(space::S2).into_any_element();
     }
     Button::new("room")
-        .accessibility_label(format!("{}. {NAME}", at_a_glance(room)))
-        .tooltip(stands_for(room))
+        .accessibility_label(format!("{}. {NAME}", at_a_glance(percent)))
+        .tooltip(stands_for(percent, room.available))
         .ghost()
         .xsmall()
         .child(words)
@@ -488,7 +488,7 @@ fn drawn(figures: &ContextFigures, palette: Palette) -> Vec<Div> {
         .children(
             figures
                 .room
-                .map(|history| quiet(took(history.into()), palette)),
+                .map(|room| quiet(took(room.percent(), room.available), palette)),
         )
         .child(quiet(
             "Only the provider's figure is a count. The others are estimates.",
@@ -753,24 +753,17 @@ mod tests {
 
     #[test]
     fn the_room_is_a_share_of_what_there_is() {
-        let room = |used, available| took(Room { used, available });
-        assert!(room(30, 120).contains("25% of the 120"));
-        assert!(room(1, 100_000).contains("less than 1%"));
-        assert!(room(120, 120).contains("filled"));
-        // A window with no room left for a history.
-        assert!(room(0, 0).contains("filled"));
+        assert!(took(Some(25), 120).contains("25% of the 120"));
+        assert!(took(Some(0), 100_000).contains("less than 1%"));
+        assert!(took(None, 120).contains("filled"));
     }
 
     #[test]
     fn the_status_row_says_it_in_two_words() {
-        let room = |used| Room {
-            used,
-            available: 1_000,
-        };
-        assert_eq!(at_a_glance(room(412)), "41% context");
-        assert_eq!(at_a_glance(room(1_000)), "context full");
-        assert!(stands_for(room(1_200)).ends_with("summarized or left out."));
-        assert_eq!(stands_for(room(412)), took(room(412)));
+        assert_eq!(at_a_glance(Some(41)), "41% context");
+        assert_eq!(at_a_glance(None), "context full");
+        assert!(stands_for(None, 1_000).ends_with("summarized or left out."));
+        assert_eq!(stands_for(Some(41), 1_000), took(Some(41), 1_000));
     }
 
     #[test]

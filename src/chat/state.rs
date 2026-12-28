@@ -12,7 +12,7 @@ use std::time::Duration;
 use acton_ai::config::conversation::NotChosen;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
-use acton_ai::record::ContextAt;
+use acton_ai::record::{ContextAt, HistoryRoom};
 use acton_ai::session::note::{Agents, Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
@@ -23,7 +23,6 @@ use super::back::{Back, Came, Stands};
 use super::checking::Checking;
 use super::look::WasSent;
 use super::proposal::Proposal;
-use super::room::Room;
 use super::tools::ToolCall;
 use crate::account::Effort;
 use crate::caps::Caps;
@@ -494,7 +493,7 @@ pub struct ChatView {
     /// How much of the model's room the chat took when the model was last
     /// asked, while a turn runs as well. `None` until the model that is to
     /// answer has been asked, and where the size of its window is not known.
-    pub room: Option<Room>,
+    pub room: Option<HistoryRoom>,
     /// What the person should know about the records of the turns. `None`
     /// once another turn was started.
     pub records: Option<News>,
