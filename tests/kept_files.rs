@@ -777,6 +777,77 @@ async fn the_chat_and_the_files_go_back_together() -> Outcome {
     Ok(())
 }
 
+/// What came of undoing where no card can say it.
+async fn undone(bridge: &mut Bridge) -> Fallible<(ChatView, Done)> {
+    let before = bridge.feed.latest().came;
+    bridge.intents.send(Intent::Undo);
+    let view = until(bridge, |view| {
+        view.came != before && !view.is_putting_back()
+    })
+    .await?;
+    let came = view.came.clone().ok_or("nothing is said of it")?;
+    match came.undone {
+        Some(Stands::Done { done, .. }) => Ok((view, done)),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_come_forward_again_in_a_chat_with_no_message_left() -> Outcome {
+    let [first, first_said] = writes("notes.txt");
+    let model = MockServer::start(vec![first, first_said, Round::text("Hello.")]).await;
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let notes = folder.path().join("notes.txt");
+    std::fs::write(&notes, BEFORE)?;
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = started(&model, home.path(), folder.path(), Some(&chat), "").await?;
+    changed(&mut bridge).await?;
+
+    offered(&mut bridge, 0).await?;
+    bridge.intents.send(Intent::PutBack {
+        also: Vec::new(),
+        and_the_chat: true,
+    });
+    let view = earlier(&mut bridge).await?;
+    assert_eq!(std::fs::read_to_string(&notes)?, BEFORE);
+    let first = view.came.ok_or("it went back")?;
+    assert!(first.undo.is_some() && first.undone.is_none());
+
+    // Forward, back and forward again. The chat stays as it is, and so does
+    // what is said of it.
+    for wanted in [AFTER, BEFORE, AFTER] {
+        let (view, done) = undone(&mut bridge).await?;
+        assert_eq!((done.did, done.files.len()), (Did::Undid, 1));
+        assert!(done.left.is_empty(), "{:?}", done.left);
+        assert_eq!(std::fs::read_to_string(&notes)?, wanted);
+        assert!(view.settled.is_empty() && view.back.is_none());
+        let came = view.came.ok_or("it is still said")?;
+        assert_eq!((&came.at, &came.went), (&first.at, &first.went));
+        assert!(came.undo.is_some());
+    }
+
+    // Once something is sent it is over.
+    bridge.intents.send(Intent::Submit {
+        text: "Hello.".to_owned(),
+    });
+    let view = until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    assert_eq!(view.came, None);
+    bridge.intents.send(Intent::Undo);
+    assert!(offered(&mut bridge, 0).await?.undo.is_none());
+    assert_eq!(std::fs::read_to_string(&notes)?, AFTER);
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn undoing_names_the_chat_that_has_what_was_said_before_it_went_back() -> Outcome {
     let [write, written] = writes("notes.txt");

@@ -2545,11 +2545,25 @@ impl ChatWindow {
             .accessibility_label("Put the note about going back away")
             .ghost()
             .on_click(cx.listener(|this, _, window, cx| this.stay(window, cx)));
-        let color = if went { palette.mute } else { palette.warn };
+        // Only the files come forward again, so the button says so beside
+        // the one that opens the chat as it was.
+        let undo = came.undo.as_ref().map(|_| {
+            Button::new("came-undo")
+                .label("Undo for files")
+                .outline()
+                .disabled(self.is_working() || self.leaving.is_some())
+                .on_click(cx.listener(|this, _, window, cx| this.undo_back(window, cx)))
+        });
+        let is_known = !matches!(came.undone, Some(Stands::Refused(_) | Stands::Unknown));
+        let color = if went && is_known {
+            palette.mute
+        } else {
+            palette.warn
+        };
         Some(line_above(
             back::came(came),
             color,
-            open.into_iter().chain([read]),
+            undo.into_iter().chain(open).chain([read]),
         ))
     }
 
@@ -4936,17 +4950,20 @@ fn runs_to_say(
     running.out().or_else(ended).cloned()
 }
 
-/// A line above the message box, with what can be done about it.
+/// A line above the message box, with what can be done about it. In a narrow
+/// window the buttons go under the words.
 fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item = Button>) -> Div {
     h_flex()
         .flex_none()
+        .flex_wrap()
         .mx(space::S7)
         .mb(space::S3)
-        .gap(space::S4)
+        .gap_x(space::S4)
+        .gap_y(space::S2)
         .justify_between()
         .typeset(Type::SMALL)
         .text_color(color)
-        .child(div().min_w_0().child(says))
+        .child(div().flex_1().min_w(size::NOTE).child(says))
         .child(
             h_flex()
                 .flex_none()

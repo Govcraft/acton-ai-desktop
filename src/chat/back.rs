@@ -34,6 +34,15 @@ pub struct Back {
 }
 
 impl Back {
+    /// What the card offers to undo.
+    pub(super) const fn undo(&self) -> Option<&TurnId> {
+        match &self.stands {
+            Stands::Offered(offer) => offer.undo.as_ref(),
+            Stands::Done { done, .. } => done.undo.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The same for a front that will not hear the engine's answer, because
     /// another one asked.
     pub(super) fn without_its_answer(self) -> Option<Self> {
@@ -138,6 +147,40 @@ pub struct Came {
     /// How many files went back and how many stayed as they are. `None`
     /// where files were not asked for or nothing is known of them.
     pub files: Option<(usize, usize)>,
+    /// The engine's name for what [`Intent::Undo`](super::Intent::Undo)
+    /// takes back from here. `None` where no file went, and where the card
+    /// of the message is still there and has it.
+    pub undo: Option<TurnId>,
+    /// How far an undoing asked for from here is, and what came of the last
+    /// one. The chat may have no message left that a card could stand under.
+    pub undone: Option<Stands>,
+}
+
+impl Came {
+    /// Whether the files are on their way.
+    pub(super) fn is_undoing(&self) -> bool {
+        self.undone == Some(Stands::Going)
+    }
+
+    /// Takes over how the undoing that was asked for ended.
+    pub(super) fn hear(&mut self, stands: Stands) {
+        match &stands {
+            Stands::Done { done, .. } => self.undo.clone_from(&done.undo),
+            // Nothing was done, so it can be asked for again.
+            Stands::Refused(why) if !matches!(why, NotBack::CannotUndo | NotBack::LetGo) => {}
+            _ => self.undo = None,
+        }
+        self.undone = Some(stands);
+    }
+
+    /// The same for a front that will not hear the engine's answer, because
+    /// another one asked.
+    pub(super) fn without_its_answer(mut self) -> Self {
+        if self.is_undoing() {
+            self.hear(Stands::Unknown);
+        }
+        self
+    }
 }
 
 /// Whether the chat went back.
@@ -202,6 +245,11 @@ impl Outcome {
             Some(ConversationBack::Unknown { why }) => (Went::Unknown(why), true),
             Some(_) => (Went::Stayed(None), false),
         };
+        // Where the card goes on it has this itself.
+        let undo = match &stands {
+            Some(Stands::Done { done, .. }) if ended => done.undo.clone(),
+            _ => None,
+        };
         Self {
             // The card belongs to a message of the chat as it was.
             stands: stands.filter(|_| !ended),
@@ -211,6 +259,8 @@ impl Outcome {
                 message: message.map(|said| said.text).unwrap_or_default(),
                 went,
                 files: counted,
+                undo,
+                undone: None,
             }),
             ended,
         }
@@ -276,6 +326,33 @@ mod tests {
         let came = outcome.came.expect("the chat was asked for");
         assert_eq!((&came.at, &*came.message), (&at, "one"));
         assert_eq!((came.went, came.files), (Went::Back(Some(before)), None));
+    }
+
+    #[test]
+    fn an_undoing_nobody_heard_of_is_not_asked_for_again() {
+        let undo = Some(TurnId::new());
+        let came = |undone| Came {
+            at: EntryId::new(),
+            message: Arc::from("one"),
+            pictures: Vec::new(),
+            went: Went::Back(None),
+            files: Some((1, 0)),
+            undo: undo.clone(),
+            undone,
+        };
+        let lost = came(Some(Stands::Going)).without_its_answer();
+        assert_eq!((lost.undone, lost.undo), (Some(Stands::Unknown), None));
+        let kept = came(None).without_its_answer();
+        assert_eq!((kept.undone, &kept.undo), (None, &undo));
+
+        // What was only refused for now can be asked for again.
+        let refused = |why| {
+            let mut came = came(Some(Stands::Going));
+            came.hear(Stands::Refused(why));
+            came.undo
+        };
+        assert_eq!(refused(NotBack::Busy), undo);
+        assert_eq!(refused(NotBack::CannotUndo), None);
     }
 
     #[test]
