@@ -4,7 +4,7 @@
 //! Finding out what the runs would do and starting them are two buttons,
 //! because the second one can spend money.
 
-use acton_ai::again::{MOST_RUNS, RunEnding, RunPlan, USUAL_RUNS};
+use acton_ai::again::{MOST_RUNS, PromptFrom, Run, RunEnding, RunPlan, RunSet, USUAL_RUNS};
 use acton_ai::case::{CheckFailure, Observed};
 use acton_ai::types::BatchId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,21 +12,29 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, ClipboardItem, Context, Div, Hsla, SharedString, div};
 
-use super::super::calls::block;
+use super::super::calls::{block, label};
 use super::super::{chrome, sent};
-use super::{CheckPage, run_words as words, said};
+use super::{CheckPage, beside, beside_words, run_words as words, said};
 use crate::bridge::Intents;
 use crate::chat::{Batch, Checking, Intent, Planning, Stage, Which, fits};
 use crate::checks::Turn;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
+/// A run of a batch.
+type Place = (BatchId, RunSet, usize);
+
 /// What the person set about the runs, and what they look at.
 #[derive(Debug)]
 pub(super) struct Asked {
-    /// How often the turn is to be run.
+    /// How often the turn is to be run. Where two ways are compared, each
+    /// of them.
     times: usize,
+    /// Whether it is to be run as the chat is set now as well.
+    compare: bool,
+    /// The part of the prompt whose texts are open.
+    pub(super) reads: Option<PromptFrom>,
     /// The run that is open under its row.
-    open: Option<(BatchId, usize)>,
+    open: Option<Place>,
     /// Whether the turn's own answer stands there in its place.
     shows_the_turn: bool,
 }
@@ -35,6 +43,8 @@ impl Default for Asked {
     fn default() -> Self {
         Self {
             times: USUAL_RUNS,
+            compare: false,
+            reads: None,
             open: None,
             shows_the_turn: false,
         }
@@ -44,28 +54,44 @@ impl Default for Asked {
 impl Asked {
     /// One more run, or one less.
     fn count(&mut self, more: bool) {
-        self.times = stepped(self.times, more);
+        self.times = self.stepped(more);
     }
 
-    fn is_open(&self, batch: &Batch, number: usize) -> bool {
-        self.open.as_ref() == Some(&(batch.plan.batch.clone(), number))
+    fn stepped(&self, more: bool) -> usize {
+        stepped(self.times, more, most(self.compare))
+    }
+
+    /// Whether the turn is to be run both ways. The engine makes only so
+    /// many runs in all, so there can be fewer of each.
+    fn go_beside(&mut self, compare: bool) {
+        self.compare = compare;
+        self.times = self.times.min(most(compare));
+    }
+
+    fn is_open(&self, batch: &Batch, run: &Run) -> bool {
+        self.open.as_ref() == Some(&(batch.plan.batch.clone(), run.set, run.number))
     }
 
     /// Opens a run, or closes it when it is the one that is open.
-    fn turn_to(&mut self, batch: &BatchId, number: usize) {
-        let run = Some((batch.clone(), number));
+    fn turn_to(&mut self, run: Place) {
+        let run = Some(run);
         self.open = if self.open == run { None } else { run };
         self.shows_the_turn = false;
     }
 }
 
-fn stepped(times: usize, more: bool) -> usize {
+/// The most runs of one way.
+const fn most(compare: bool) -> usize {
+    if compare { MOST_RUNS / 2 } else { MOST_RUNS }
+}
+
+fn stepped(times: usize, more: bool, most: usize) -> usize {
     let times = if more {
         times.saturating_add(1)
     } else {
         times.saturating_sub(1)
     };
-    times.clamp(1, MOST_RUNS)
+    times.clamp(1, most)
 }
 
 impl CheckPage {
@@ -89,12 +115,34 @@ impl CheckPage {
                 .accessibility_label(says)
                 .outline()
                 .xsmall()
-                .disabled(stepped(self.asked.times, more) == self.asked.times)
+                .disabled(self.asked.stepped(more) == self.asked.times)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.asked.count(more);
                     cx.notify();
                 }))
         };
+        let compare = self.asked.compare;
+        let way = |id: &'static str, label: &'static str, beside: bool| {
+            let button = Button::new(id).label(label).xsmall();
+            let button = if compare == beside {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.asked.go_beside(beside);
+                cx.notify();
+            }))
+        };
+        let ways = h_flex()
+            .flex_wrap()
+            .gap(space::S3)
+            .child(way("runs-as-asked", "As it was asked", false))
+            .child(way(
+                "runs-both-ways",
+                "Compare with the chat as it is set now",
+                true,
+            ));
         let look = Button::new("runs-plan")
             .label("See what it would do")
             .outline()
@@ -109,7 +157,10 @@ impl CheckPage {
                 div()
                     .id("runs-times")
                     .typeset(Type::UI_STRONG)
-                    .child(SharedString::from(words::runs(self.asked.times))),
+                    .child(SharedString::from(words::how_often(
+                        self.asked.times,
+                        compare,
+                    ))),
             )
             .child(step("runs-more", "+", "One run more", true))
             .child(look)
@@ -134,13 +185,16 @@ impl CheckPage {
                 palette,
             )),
             Planning::Starting(_) => Some(sent::quiet("Starting the runs.", palette)),
-            Planning::None(why) => Some(said(words::not_planned(why), palette.warn)),
-            Planning::There(plan) if fits(plan, self.asked.times, expect) => {
-                Some(self.plan(plan, palette))
+            Planning::None(why) => {
+                let why = words::not_planned(why, chrome::home().as_deref());
+                Some(said(why, palette.warn))
+            }
+            Planning::There(plan) if fits(plan, self.asked.times, compare, expect) => {
+                Some(self.plan(plan, palette, cx))
             }
             Planning::There(_) => Some(sent::quiet(
-                "The number of runs or the checks changed since you looked. Look again to see \
-                 what it would do now.",
+                "What you ask for changed since you looked. Look again to see what it would do \
+                 now.",
                 palette,
             )),
         };
@@ -148,7 +202,15 @@ impl CheckPage {
             "RUN IT AGAIN",
             v_flex()
                 .gap(space::S4)
-                .child(sent::quiet(words::ABOUT, palette))
+                .child(ways)
+                .child(sent::quiet(
+                    if compare {
+                        beside_words::ABOUT
+                    } else {
+                        words::ABOUT
+                    },
+                    palette,
+                ))
                 .child(row)
                 .child(held_to)
                 .children(elsewhere)
@@ -160,13 +222,14 @@ impl CheckPage {
     fn plan_runs(&self) {
         self.intents.send(Intent::PlanRuns {
             times: self.asked.times,
+            compare: self.asked.compare,
             expect: self.judged.expect.clone().map(Box::new),
         });
     }
 
     /// What the runs would do, what the person has to agree to, and the
     /// button that starts them.
-    fn plan(&self, plan: &RunPlan, palette: Palette) -> Div {
+    fn plan(&self, plan: &RunPlan, palette: Palette, cx: &Context<Self>) -> Div {
         let line = |said: String| div().typeset(Type::UI).child(SharedString::from(said));
         let quiet = |said: String| sent::quiet(said, palette);
         let reasons = plan
@@ -185,7 +248,10 @@ impl CheckPage {
             // Exactly what is on the page, and nothing that is not.
             let agreed = plan.needs_yes.clone();
             Button::new("runs-start")
-                .label(SharedString::from(words::start(plan)))
+                .label(SharedString::from(plan.compared.as_ref().map_or_else(
+                    || words::start(plan),
+                    |beside| beside_words::start(plan, beside),
+                )))
                 .primary()
                 .xsmall()
                 .on_click(move |_, _, _| {
@@ -195,18 +261,31 @@ impl CheckPage {
                     });
                 })
         };
+        let asks_whom = plan.compared.as_ref().map_or_else(
+            || {
+                v_flex()
+                    .gap(space::S3)
+                    .child(line(words::asks(plan)))
+                    .children(words::asked_before(plan).map(line))
+                    .child(line(words::cost(plan)))
+            },
+            |beside| self.both_ways(plan, beside, palette, cx),
+        );
+        let later = plan
+            .compared
+            .is_some()
+            .then(|| sent::quiet(beside_words::LATER_FACTS, palette));
         v_flex()
             .gap(space::S3)
             .p(space::S4)
             .rounded(size::RADIUS)
             .border_1()
             .border_color(palette.line)
-            .child(line(words::asks(plan)))
-            .children(words::asked_before(plan).map(line))
-            .child(line(words::cost(plan)))
+            .child(asks_whom)
             .children(words::left(plan).map(quiet))
             .child(quiet(words::tools(plan, chrome::home().as_deref())))
             .children(words::differs(plan).into_iter().map(quiet))
+            .children(later)
             .children(asks)
             .child(h_flex().child(start))
     }
@@ -227,14 +306,20 @@ impl CheckPage {
             Stage::Over(over) => Some(over),
             _ => None,
         };
-        let sums = over.into_iter().flat_map(|over| {
+        let compared = over.and_then(|over| over.compared.as_ref());
+        let beside = compared.map(|compared| beside::sums(batch, compared, palette));
+        // Beside each other, each way has its own.
+        let alone = over.filter(|_| compared.is_none()).into_iter();
+        let sums = alone.flat_map(|over| {
+            let has_checks = batch.plan.expect.is_some();
             [
                 over.rate.as_ref().map(words::doubt),
+                words::cut_off(&over.tally, has_checks.then_some(true)),
                 words::left_aside(&over.tally),
-                words::took(&over.tally, &batch.plan),
-                words::removed(over.removed),
+                words::took(&over.tally, &batch.plan, None),
             ]
         });
+        let removed = over.and_then(|over| words::removed(over.removed));
         let changed = batch.plan.expect != self.judged.expect;
         let changed = changed.then(|| {
             quiet("The checks above changed since. These runs keep what they were held to.".into())
@@ -243,10 +328,16 @@ impl CheckPage {
             .is_out()
             .then(|| quiet("You can go on with the chat. Leaving it stops the runs.".into()));
         let rows = batch.in_order();
+        // Each way has its runs under its name.
+        let mut under = None;
         let rows = rows.into_iter().map(|run| {
-            let open = self.asked.is_open(batch, run.number);
+            let open = self.asked.is_open(batch, run);
+            let is_first = under.replace(run.set) != Some(run.set);
+            let way = (is_first && batch.plan.compared.is_some())
+                .then(|| label(beside_words::way(run.set), palette).pt(space::S3));
             v_flex()
                 .gap(space::S3)
+                .children(way)
                 .child(self.row(batch, run, open, palette, cx))
                 .children(open.then(|| self.opened(run, turn, palette, cx)))
         });
@@ -260,13 +351,15 @@ impl CheckPage {
                         .child(
                             div()
                                 .id("runs-headline")
+                                .min_w_0()
                                 .typeset(Type::UI_STRONG)
                                 .text_color(color)
                                 .child(SharedString::from(headline)),
                         )
                         .children(stop),
                 )
-                .children(sums.flatten().map(quiet))
+                .children(beside)
+                .children(sums.flatten().chain(removed).map(quiet))
                 .children(changed)
                 .children(ends)
                 .child(the_turn(batch, turn, palette))
@@ -279,28 +372,37 @@ impl CheckPage {
     fn row(
         &self,
         batch: &Batch,
-        run: &acton_ai::again::Run,
+        run: &Run,
         open: bool,
         palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
         let number = run.number;
         let name = format!("Run {number}");
-        let of = batch.plan.batch.clone();
+        let place = (batch.plan.batch.clone(), run.set, number);
         let has_more = run.answer.is_some() || run.record.is_some();
+        let id = match run.set {
+            RunSet::Now => "runs-open-now",
+            _ => "runs-open",
+        };
+        let which = match (&batch.plan.compared, run.set) {
+            (None, _) => "",
+            (_, RunSet::Now) => " as the chat is set now",
+            _ => " as it was asked",
+        };
         let look = has_more.then(|| {
             let (label, says) = if open {
-                ("Hide", format!("Hide what run {number} answered"))
+                ("Hide", format!("Hide what run {number}{which} answered"))
             } else {
-                ("Show", format!("Show what run {number} answered"))
+                ("Show", format!("Show what run {number}{which} answered"))
             };
-            Button::new(("runs-open", number))
+            Button::new((id, number))
                 .label(label)
                 .accessibility_label(says)
                 .ghost()
                 .xsmall()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.asked.turn_to(&of, number);
+                    this.asked.turn_to(place.clone());
                     cx.notify();
                 }))
         });
@@ -320,13 +422,7 @@ impl CheckPage {
     }
 
     /// The answer of a run, or the turn's own in its place.
-    fn opened(
-        &self,
-        run: &acton_ai::again::Run,
-        turn: &Turn,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn opened(&self, run: &Run, turn: &Turn, palette: Palette, cx: &Context<Self>) -> Div {
         let shows_the_turn = self.asked.shows_the_turn;
         let side = |id: &'static str, label: String, is_turn: bool| {
             let button = Button::new(id).label(SharedString::from(label)).xsmall();
@@ -345,7 +441,11 @@ impl CheckPage {
         } else {
             run.answer.as_deref().unwrap_or_default()
         };
-        let which = if shows_the_turn { 0 } else { run.number };
+        let which = match run.set {
+            _ if shows_the_turn => 0,
+            RunSet::Now => MOST_RUNS + run.number,
+            _ => run.number,
+        };
         let body: AnyElement = if answer.trim().is_empty() {
             sent::quiet("There is no answer.", palette).into_any_element()
         } else {
@@ -503,23 +603,33 @@ mod tests {
 
     #[test]
     fn the_number_of_runs_stays_within_what_the_engine_makes() {
-        assert_eq!(stepped(USUAL_RUNS, true), USUAL_RUNS + 1);
-        assert_eq!(stepped(USUAL_RUNS, false), USUAL_RUNS - 1);
-        assert_eq!(stepped(1, false), 1);
-        assert_eq!(stepped(MOST_RUNS, true), MOST_RUNS);
+        let mut asked = Asked::default();
+        assert_eq!(asked.stepped(true), USUAL_RUNS + 1);
+        assert_eq!(asked.stepped(false), USUAL_RUNS - 1);
+        asked.times = 1;
+        assert_eq!(asked.stepped(false), 1);
+        asked.times = MOST_RUNS;
+        assert_eq!(asked.stepped(true), MOST_RUNS);
+        // Both ways together are no more than that.
+        asked.go_beside(true);
+        assert_eq!(
+            (asked.times, asked.stepped(true)),
+            (MOST_RUNS / 2, MOST_RUNS / 2)
+        );
     }
 
     #[test]
     fn a_run_opens_and_closes_and_begins_with_its_own_answer() {
         let batch = BatchId::new();
         let mut asked = Asked::default();
-        asked.turn_to(&batch, 2);
-        assert_eq!(asked.open, Some((batch.clone(), 2)));
+        let run = |set, number| (batch.clone(), set, number);
+        asked.turn_to(run(RunSet::Recorded, 2));
+        assert_eq!(asked.open, Some(run(RunSet::Recorded, 2)));
         asked.shows_the_turn = true;
-        asked.turn_to(&batch, 1);
-        assert_eq!(asked.open, Some((batch.clone(), 1)));
+        asked.turn_to(run(RunSet::Now, 2));
+        assert_eq!(asked.open, Some(run(RunSet::Now, 2)));
         assert!(!asked.shows_the_turn);
-        asked.turn_to(&batch, 1);
+        asked.turn_to(run(RunSet::Now, 2));
         assert_eq!(asked.open, None);
     }
 }

@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::again::{NeedsYes, RunFinished, RunPlan, RunsFinished, RunsStarted};
+use acton_ai::again::{NeedsYes, RunFinished, RunPlan, RunsFinished, RunsStarted, SentWith};
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
@@ -43,6 +43,7 @@ use acton_ai::session::chat::{
     Hold, Pause, Resume, SendNext, Stop, Submit, Submitted, TakeBack, TryAgain,
 };
 use acton_ai::session::choices::{ChatSettings, ChoiceMade, ChooseForConversation};
+use acton_ai::session::next::NextIsSentWith;
 use acton_ai::session::note::Dollars;
 use acton_ai::session::row::{Question, What};
 use acton_ai::session::rules::Refusal;
@@ -89,6 +90,10 @@ const CHOICE_WAIT: Duration = Duration::from_secs(20);
 /// How long the session may take to say that it has a message. It answers
 /// from memory, so one that is silent this long never got it.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the chat may take to say how it is set now. It reads the
+/// instruction files for that.
+const SET_WAIT: Duration = Duration::from_secs(30);
 
 /// How long the engine may take to say what was changed since a message. It
 /// compares each file with its copy.
@@ -244,6 +249,14 @@ struct CheckKept {
 struct PlanCame {
     nth: u64,
     answer: Result<RunPlan, NotPlanned>,
+}
+
+/// The runs of a plan were not started, because the chat could not say how
+/// it is set now.
+#[acton_message]
+struct NotBegun {
+    batch: BatchId,
+    why: NotPlanned,
 }
 
 /// What was changed since the message the person thinks of going back to.
@@ -768,11 +781,18 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
             let has_begun = result.is_ok();
             let check = actor.model.known.check.as_mut();
             let wanted = check.is_some_and(|check| {
-                let result = result.map_err(|error| error.kind);
+                let result = result.map_err(|error| NotPlanned::Because(error.kind));
                 check.running.started(&batch, result)
             });
             if has_begun && !wanted {
                 stop_runs(actor, batch);
+            }
+            publish(actor);
+        })
+        .mutate_on_sync::<NotBegun>(|actor, ctx| {
+            let NotBegun { batch, why } = ctx.message().clone();
+            if let Some(check) = &mut actor.model.known.check {
+                check.running.started(&batch, Err(why));
             }
             publish(actor);
         })
@@ -791,9 +811,22 @@ fn of_the_runs(front: &mut ManagedActor<Idle, Front>) {
         });
 }
 
-/// Finds out what running the turn at hand again would do.
-fn plan_runs(actor: &mut Running, times: usize, expect: Option<Expect>) {
+/// How the chat is set at this moment: what its next question would be sent
+/// with. The person is asked nothing.
+async fn set_now(session: Option<Session>) -> Result<SentWith, NotPlanned> {
+    let said = asked_of(session, NextIsSentWith, SET_WAIT).await;
+    let said = said.map_err(|error| {
+        tracing::warn!(%error, "the chat did not say how it is set now");
+        NotPlanned::Unheard(Arc::from(error.to_string()))
+    })?;
+    said.result.map_err(NotPlanned::Unsaid)
+}
+
+/// Finds out what running the turn at hand again would do. With `compare`,
+/// there are as many runs as the chat is set now beside them.
+fn plan_runs(actor: &mut Running, times: usize, compare: bool, expect: Option<Expect>) {
     let checker = checker(actor);
+    let session = session_of(actor);
     let check = actor.model.known.check.as_mut();
     if let Some(checker) = checker
         && let Some(check) = check
@@ -801,7 +834,15 @@ fn plan_runs(actor: &mut Running, times: usize, expect: Option<Expect>) {
         && let Some(nth) = check.running.plan()
     {
         tell_the_front(actor, async move {
-            let answer = checker.plan(&turn, times, expect).await;
+            let now = if compare {
+                set_now(session).await.map(Some)
+            } else {
+                Ok(None)
+            };
+            let answer = match now {
+                Ok(now) => checker.plan(&turn, times, expect, now).await,
+                Err(why) => Err(why),
+            };
             PlanCame { nth, answer }
         });
     }
@@ -809,14 +850,35 @@ fn plan_runs(actor: &mut Running, times: usize, expect: Option<Expect>) {
 
 /// Starts the runs of a plan. They report to this front.
 fn start_runs(actor: &mut Running, batch: &BatchId, agreed: &[NeedsYes]) {
-    let checker = checker(actor);
+    let Some(checker) = checker(actor) else {
+        return;
+    };
     let check = actor.model.known.check.as_mut();
-    if let Some(checker) = checker
-        && check.is_some_and(|check| check.running.start(batch))
-    {
-        let runner = checker.runner();
-        runner.begin(batch.clone(), agreed.to_vec(), actor.handle());
+    let Some(plan) = check.and_then(|check| check.running.start(batch)) else {
+        return;
+    };
+    let (batch, agreed) = (batch.clone(), agreed.to_vec());
+    let runner = checker.runner().clone();
+    if plan.compared.is_none() {
+        runner.begin(batch, agreed, None, actor.handle());
+        return;
     }
+    // The person can have set the chat otherwise since the plan was made.
+    // The engine finds that out from how it is set at this moment.
+    let session = session_of(actor);
+    let front = actor.handle().clone();
+    let stopping = actor.model.stopping.clone();
+    drop(actor.handle().tracker().spawn(async move {
+        let now = tokio::select! {
+            biased;
+            () = stopping.cancelled() => return,
+            now = set_now(session) => now,
+        };
+        match now {
+            Ok(now) => runner.begin(batch, agreed, Some(now), &front),
+            Err(why) => front.send(NotBegun { batch, why }).await,
+        }
+    }));
 }
 
 fn stop_runs(actor: &Running, batch: BatchId) {
@@ -1300,8 +1362,12 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             keep_as_a_case(actor, turn.clone(), Expect::clone(expect), *earlier);
             None
         }
-        Intent::PlanRuns { times, expect } => {
-            plan_runs(actor, *times, expect.as_deref().cloned());
+        Intent::PlanRuns {
+            times,
+            compare,
+            expect,
+        } => {
+            plan_runs(actor, *times, *compare, expect.as_deref().cloned());
             None
         }
         Intent::StartRuns { batch, agreed } => {

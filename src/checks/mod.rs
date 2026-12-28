@@ -10,8 +10,10 @@
 //! ([`crate::records`]), so a chat whose turns leave none has nothing to
 //! check. What is here starts that for a chat's engine and asks it for one
 //! turn at a time. The checks as a person writes them are [`draft`], and
-//! asking a turn's question again is [`runs`].
+//! asking a turn's question again is [`runs`], with [`compared`] for the runs
+//! that are asked in two ways.
 
+pub mod compared;
 pub mod draft;
 pub mod runs;
 
@@ -19,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::again::RunPlan;
+use acton_ai::again::{RunPlan, SentWith};
 use acton_ai::case::{
     Carried, Case, CaseError, CaseOptions, Cases, CasesConfig, CasesErrorKind, EarlierCalls,
     Expect, KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
@@ -227,9 +229,10 @@ impl Checker {
         turn: &Turn,
         times: usize,
         expect: Option<Expect>,
+        now: Option<SentWith>,
     ) -> Result<RunPlan, NotPlanned> {
         let of = self.conversation.clone();
-        self.desk.runner.plan(of, turn, times, expect).await
+        self.desk.runner.plan(of, turn, times, expect, now).await
     }
 
     /// Reads `turn`, or the last one on record. `None` when there is none.

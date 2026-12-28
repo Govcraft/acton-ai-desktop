@@ -290,9 +290,12 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 
 **Run it again**, on the same page, asks the question of the turn up to 20 more times, with the messages and the prompt it was sent then. One answer says little about the next one, and this shows how steady it is.
 
+**Compare with the chat as it is set now** asks it both ways, up to 10 times each: as the turn asked it, and with the model, the prompt and the settings the chat has now. So you can change something and see whether the answers get better.
+
 - **See what it would do** starts nothing and asks no model. It says which model is asked and where, what the runs cost as far as that is known, what is left of your spend cap, what the tools may do, and where the runs can't be the same as the turn. The button that starts them stands below that, says when it can spend money, and lists what you agree to by pressing it.
 - Each run works on a copy of the chat's folder, so your files stay as they are. A folder that is not in a git repository can't be copied, and the page says what that means.
 - Each answer is held to the checks on the page, kept or not. The page then says how many passed and how little a few runs prove. The turn itself stands above the runs and is not counted. Without checks it says how many answers began the same way.
+- When both ways are compared, the page first says what differs, with both texts of a part of the prompt that changed. The results stand in two columns, and the page says whether the runs show a difference at all. An answer that was cut off at the token limit is in neither rate. A fact that was saved after the chat was opened is not in its prompt, so the runs don't have it, and a change to a skill can't be measured this way.
 - The chat goes on meanwhile. A line over the message box says how far the runs are, and has **Stop**. Leaving the chat, going back in it, answering with another model or closing the app stops them.
 - The runs are not saved with the chat. Each has a record in the `again` folder beside the chats, which goes when the chat is deleted.
 
