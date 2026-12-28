@@ -44,6 +44,7 @@ use crate::chat::state::Answers;
 use crate::chat::{ChatView, Queue, Row, WasSent};
 use crate::checks::runs::LaunchedWith;
 use crate::copies;
+use crate::evals::{self, desk::EvalsBridge, desk::Kit};
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
@@ -229,6 +230,19 @@ async fn facts_of(
         .ok()
 }
 
+/// Starts what the person has the project's kept questions asked through.
+/// `None` where the model works in no folder: there is no project then.
+async fn evals_of(
+    runtime: &ActorRuntime,
+    workspace: &SupervisorHandle,
+    kit: Option<Kit>,
+) -> Option<EvalsBridge> {
+    evals::desk::start(runtime, workspace, kit?)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "the kept questions cannot be asked"))
+        .ok()
+}
+
 /// Starts what finds the project's files for an `@`, and reads the pictures
 /// a message names. `None` where the model works in no folder: it could
 /// read none of them.
@@ -302,6 +316,9 @@ pub struct Engine {
     memory: Result<Remembering, memory::Off>,
     /// The way to the project's facts, for the person to go through.
     facts: Option<FactsBridge>,
+    /// The way to the project's kept questions, for the person to have them
+    /// asked again.
+    evals: Option<EvalsBridge>,
     /// The way to the project's files, for the person to name one in a
     /// message.
     mentions: Option<mention::Bridge>,
@@ -971,11 +988,12 @@ impl Engine {
         // Nor do the file tools reach into the file of the facts. That is
         // no reason to take them away: the memory tools change the same
         // facts. So it is closed to them here, and not above.
+        let closed = closed.and(Closed {
+            own: remembered.kept_in().into_iter().collect(),
+            ..Closed::default()
+        });
         let start = tools.start(
-            &closed.and(Closed {
-                own: remembered.kept_in().into_iter().collect(),
-                ..Closed::default()
-            }),
+            &closed,
             source.as_ref().map(|source| source.file.as_path()),
             approvals.as_ref(),
         );
@@ -1131,6 +1149,18 @@ impl Engine {
 
         let (bridge, inlet, publish) = bridge::open();
         let published = publish.clone();
+
+        let kit = folder.clone().map(|folder| Kit {
+            ai: ai.clone(),
+            with: runs_with.clone(),
+            folder,
+            closed,
+            prompt: Arc::from(prompt.as_str()),
+            instructions: steering.by.clone(),
+            chat: published.subscribe(),
+            results: saved.as_ref().and_then(OpenChat::evals),
+        });
+        let evals = evals_of(&runtime, &workspace, kit).await;
 
         let roster = Roster::of(&ai, offers);
         let known = roster.known();
@@ -1429,6 +1459,7 @@ impl Engine {
                 missing,
                 memory,
                 facts,
+                evals,
                 mentions,
                 hung,
                 own_instructions,
@@ -1551,6 +1582,13 @@ impl Engine {
     #[must_use]
     pub fn facts(&self) -> Option<FactsBridge> {
         self.facts.clone()
+    }
+
+    /// The way to the kept questions of the chat's project, for a person to
+    /// have them asked again. `None` where the chat works in no folder.
+    #[must_use]
+    pub fn evals(&self) -> Option<EvalsBridge> {
+        self.evals.clone()
     }
 
     /// The way to the project's files, for the person to name one in a
@@ -1712,6 +1750,9 @@ impl Engine {
         self.skills.answers.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();
+        }
+        if let Some(evals) = &self.evals {
+            evals.intents.close();
         }
         if let Some(mentions) = &self.mentions {
             mentions.intents.close();

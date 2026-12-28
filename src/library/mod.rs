@@ -32,7 +32,7 @@
 mod actor;
 pub mod id;
 mod more;
-mod owner;
+pub(crate) mod owner;
 pub mod place;
 pub mod state;
 mod store;
@@ -199,6 +199,13 @@ impl OpenChat {
     #[must_use]
     pub fn runs(&self) -> Option<PathBuf> {
         Some(self.shelf.place.files()?.runs)
+    }
+
+    /// Where the answers to the kept questions of the projects go. `None`
+    /// where the chats are kept nowhere.
+    #[must_use]
+    pub fn evals(&self) -> Option<PathBuf> {
+        self.shelf.place.evals()
     }
 
     /// Where what the person types in the chats goes. `None` where the chats
