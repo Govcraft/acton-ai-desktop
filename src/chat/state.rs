@@ -76,6 +76,7 @@ impl Row {
             made_with: None,
             asked_of: Arc::default(),
             elapsed: None,
+            truncated: false,
             said: Arc::default(),
             turn: None,
         }
@@ -150,6 +151,9 @@ pub struct Receipt {
     /// What the answer cost, and where the dollars stood against the
     /// setup's spend cap when the turn had ended.
     pub bill: Bill,
+    /// The least the answer cost, in millionths of a dollar, where a request
+    /// of the turn did not say what it used. It is not saved with the chat.
+    pub at_least: Option<u64>,
     /// Whether the tokens and the cost have in them what agents used that
     /// worked for the turn.
     pub agents: Agents,
@@ -216,9 +220,12 @@ pub struct Row {
     /// The model an answer was asked of, however it ended. Empty where it
     /// is not known.
     pub asked_of: Arc<str>,
-    /// How long the turn of an answer took that did not run to its end. The
-    /// others have it on their receipt. It is not saved with the chat.
+    /// How long the turn of an answer took, however it ended. `None` where
+    /// it is not known, as for a chat that was saved without it.
     pub elapsed: Option<Duration>,
+    /// Whether the limit on what the model may write ended an answer before
+    /// the model did. It is not saved with the chat.
+    pub truncated: bool,
     /// What the person said while an answer was on its way, in the order
     /// it went in.
     pub said: Arc<[Said]>,

@@ -124,6 +124,7 @@ mod tests {
                 ]),
                 providers: Arc::default(),
                 windows: Arc::default(),
+                listed: Arc::default(),
             }),
             ..Catalog::default()
         }

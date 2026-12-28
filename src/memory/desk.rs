@@ -490,7 +490,7 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
             let request = SaveFact {
                 fact: NewFact {
                     project,
-                    content,
+                    content: content.clone(),
                     tags,
                     author: person(),
                 },
@@ -499,7 +499,10 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
             };
             let saved = ask(store, request).await?.result?;
             Ok(if saved.created {
-                Outcome::Saved(saved.fact)
+                Outcome::Saved {
+                    lost_a_secret: saved.fact.lost_a_secret_of(&content),
+                    fact: saved.fact,
+                }
             } else {
                 Outcome::AlreadySaved(saved.fact)
             })
@@ -514,13 +517,17 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
                 project,
                 reference: fact.to_string(),
                 change: FactChange {
-                    content: Some(content),
+                    content: Some(content.clone()),
                     tags: Some(tags),
                 },
                 expected_revision: Some(revision),
                 author: person(),
             };
-            Ok(Outcome::Corrected(ask(store, request).await?.result?))
+            let fact = ask(store, request).await?.result?;
+            Ok(Outcome::Corrected {
+                lost_a_secret: fact.lost_a_secret_of(&content),
+                fact,
+            })
         }
         Change::Forget {
             fact,

@@ -34,7 +34,7 @@ use acton_ai::input::{KeepTyped, ReadTyped, TypedRead};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::messages::TurnLifecycle;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
-use acton_ai::record::ContextAt;
+use acton_ai::record::{ContextAt, TurnReceipt};
 use acton_ai::session::asked::{
     AnswerCall, AnswerSetting, AskedCall, ChatGuarded, GuardChat, SettingAnswer,
 };
@@ -1817,6 +1817,7 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
     let remembers = start_of(actor).is_some_and(|start| start.remembers);
     let mut of_row = OfRow::default();
     if let Ok(response) = &last.result {
+        of_row.truncated = response.is_truncated();
         of_row.unchanged = remembers && claims_a_change_it_did_not_make(response);
         let left_out = response.images_left_out.as_ref();
         of_row.unseen = left_out.and_then(Unseen::of).map(Arc::new);
@@ -1826,9 +1827,7 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
             let setups = &recorded.receipt.setups;
             let made_with = MadeWith::of(recorded.earlier_setup.as_ref(), setups);
             of_row.made_with = made_with.map(Arc::new);
-            if last.result.is_err() {
-                of_row.elapsed = Some(Duration::from_millis(recorded.receipt.duration_ms));
-            }
+            of_row.at_least = at_least(&recorded.receipt);
             Some(Arc::new(ContextAt::of(&last.turn, &recorded.record)))
         }
         Some(Err(why)) => {
@@ -1851,6 +1850,15 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
         actor.model.uncounted = Some(last.turn.clone());
         count(actor, Some(last.turn.clone()));
     }
+}
+
+/// The least a turn cost, in millionths of a dollar, where a request of it
+/// did not say what it used. `None` where the cost is known whole, and where
+/// the rest of it is nothing.
+fn at_least(receipt: &TurnReceipt) -> Option<u64> {
+    receipt
+        .at_least_microusd
+        .filter(|least| receipt.cost_microusd.is_none() && receipt.unreported > 0 && *least > 0)
 }
 
 /// Whether `turn` is the one that runs in the chat, or the last that did.

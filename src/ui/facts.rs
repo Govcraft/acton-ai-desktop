@@ -214,15 +214,28 @@ fn copies_left(copies: usize) -> String {
     )
 }
 
+/// What was `done` with a fact, and that a key or token of the person was
+/// left out of it, where one was.
+fn and_the_secret(done: &str, lost_a_secret: bool) -> String {
+    if lost_a_secret {
+        format!(
+            "{done} It held a key or token that is in use here. That was left out, and [redacted] \
+             stands in its place."
+        )
+    } else {
+        done.to_owned()
+    }
+}
+
 /// What came of a change, in the window's words.
 fn came_of_it(outcome: &Outcome) -> String {
     match outcome {
-        Outcome::Saved(_) => "Saved.".to_owned(),
+        Outcome::Saved { lost_a_secret, .. } => and_the_secret("Saved.", *lost_a_secret),
         Outcome::AlreadySaved(_) => {
             "That is remembered already, word for word. Nothing was changed, its tags included."
                 .to_owned()
         }
-        Outcome::Corrected(_) => "Corrected.".to_owned(),
+        Outcome::Corrected { lost_a_secret, .. } => and_the_secret("Corrected.", *lost_a_secret),
         Outcome::Forgotten { history, .. } => match history {
             History::Kept => "Forgotten. What it said is still in its history.".to_owned(),
             History::Erased => "Forgotten, and what it said is erased from its history.".to_owned(),
@@ -1293,6 +1306,15 @@ mod tests {
                 tags: vec!["style".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn a_key_that_was_left_out_is_told_after_what_was_done() {
+        let done = "The fact was saved.";
+        assert_eq!(and_the_secret(done, false), done);
+        let said = and_the_secret(done, true);
+        assert!(said.starts_with(done), "{said}");
+        assert!(said.contains("[redacted]"), "{said}");
     }
 
     #[test]

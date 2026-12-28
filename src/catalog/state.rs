@@ -447,6 +447,7 @@ mod tests {
             ]),
             providers: Arc::default(),
             windows: Arc::default(),
+            listed: Arc::default(),
         }));
         assert_eq!(names(&state), ["big", "other"]);
     }

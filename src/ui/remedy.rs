@@ -14,6 +14,9 @@ use std::sync::Arc;
 pub enum Fix {
     /// Open the setting that holds the cap, by its key.
     ChangeTheCap(Arc<str>),
+    /// Open the setting that says how often a model may repeat itself, by
+    /// its key. It is offered once the engine lists that setting.
+    AllowRepeats(Arc<str>),
     /// Sign in with ChatGPT.
     SignIn,
     /// Open the list of models.
@@ -28,6 +31,7 @@ impl Fix {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::ChangeTheCap(_) => "Change the cap",
+            Self::AllowRepeats(_) => "Allow more repeats",
             Self::SignIn => "Sign in with ChatGPT",
             Self::PickModel => "Pick another model",
             Self::NewChat => "Start a new chat",
@@ -43,15 +47,17 @@ impl Fix {
 /// setting, by its key, whether the settings page can change it.
 #[must_use]
 pub fn fixes(remedies: &[Remedy], signs_in: bool, changes: impl Fn(&str) -> bool) -> Vec<Fix> {
+    let setting = |setting: &[String], fix: fn(Arc<str>) -> Fix| {
+        let key = setting.join(".");
+        changes(&key).then(|| fix(key.into()))
+    };
     let mut fixes = Vec::new();
     for remedy in remedies {
         let fix = match remedy {
-            Remedy::RaiseCap { setting } => {
-                let key = setting.join(".");
-                changes(&key).then(|| Fix::ChangeTheCap(key.into()))
-            }
+            Remedy::RaiseCap { setting: key } => setting(key, Fix::ChangeTheCap),
+            Remedy::AllowMoreRepeats { setting: key } => setting(key, Fix::AllowRepeats),
             Remedy::SignIn { .. } => signs_in.then_some(Fix::SignIn),
-            Remedy::PickModel { .. } => Some(Fix::PickModel),
+            Remedy::PickModel { .. } | Remedy::UseStrongerModel => Some(Fix::PickModel),
             Remedy::Shorten => Some(Fix::NewChat),
             // Taken elsewhere, or by the button that is always there.
             _ => None,
@@ -98,6 +104,22 @@ mod tests {
             [Fix::ChangeTheCap("budget.total_usd".into())]
         );
         assert_eq!(fixes(&remedies, true, |_| false), []);
+    }
+
+    #[test]
+    fn a_model_that_repeats_itself_has_a_button_for_each_way_on() {
+        let key = "defaults.max_repeated_rounds";
+        let remedies = [
+            Remedy::UseStrongerModel,
+            Remedy::AllowMoreRepeats {
+                setting: key.split('.').map(ToOwned::to_owned).collect(),
+            },
+        ];
+        assert_eq!(
+            fixes(&remedies, true, |asked| asked == key),
+            [Fix::PickModel, Fix::AllowRepeats(key.into())]
+        );
+        assert_eq!(fixes(&remedies, true, |_| false), [Fix::PickModel]);
     }
 
     #[test]

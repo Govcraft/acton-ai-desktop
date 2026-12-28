@@ -12,9 +12,10 @@ use std::time::Duration;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::account::{Choice, Remembered};
 use acton_ai_desktop::bridge::{Bridge, Feed};
-use acton_ai_desktop::chat::{ChatView, Intent};
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Room};
 use acton_ai_desktop::engine::{self, Opened};
 use acton_ai_desktop::models::Place;
+use acton_ai_desktop::moving::{LessRoom, Moves, Own, moving};
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::NoFolder;
 use acton_ai_testkit::{MockServer, Round};
@@ -413,5 +414,133 @@ async fn a_chat_goes_on_behind_a_new_engine_as_it_was_drawn() -> Outcome {
     assert_eq!(spoken(&two.b.requests()[0]), ["first", "From A.", "second"]);
 
     second.engine.shutdown().await?;
+    Ok(())
+}
+
+/// What the engine says of its own providers decides what the person is
+/// asked, and what they agree to give up is what lets the chat go there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_goes_to_a_smaller_model_once_it_gives_up_what_that_one_refuses() -> Outcome {
+    let two = Two::start().await?;
+    let small = "[providers.b]\ntype = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n\
+                 api_key = \"none\"\nbase_url = \"http://127.0.0.1:9\"\n\
+                 context_window_tokens = 8192\n";
+    let text = format!(
+        "default_provider = \"a\"\n\n{}context_window_tokens = 32768\n\n{small}",
+        two.a.provider_toml("a", "model-a"),
+    );
+    let setup = setup_file(two.folder.path(), &text)?;
+    let opened = engine::open_signed(
+        Some(setup),
+        &Remembered::default(),
+        None,
+        Err(NoFolder::Home),
+        None,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    let Bridge { intents, mut feed } = opened.bridge;
+    let next = opened
+        .running
+        .offers
+        .iter()
+        .find(|offer| offer.provider == "b")
+        .ok_or("the setup has it")?;
+
+    let effort = Some(ReasoningEffort::Minimal);
+    intents.send(Intent::Reason { effort });
+    ask(&intents, "first");
+    let view = answered(&mut feed, 1).await?;
+    let own = Own {
+        effort: view.answers.effort,
+        temperature: None,
+    };
+    let chat = |room, own| Moves {
+        at: Some(&Place::Here),
+        answering: Some("a"),
+        has_turns: true,
+        room,
+        own,
+    };
+    let less = |too_long| {
+        Some(LessRoom {
+            from: 32_768,
+            to: 8_192,
+            too_long,
+        })
+    };
+    let means = moving(&chat(view.room, own), next, &opened.running);
+    // The one short turn fits, and is measured. The effort does not.
+    assert!(view.room.is_some());
+    assert_eq!(means.less_room, None);
+    assert_eq!(means.refused, own);
+    assert!(means.asks() && !means.elsewhere);
+    let unknown = moving(&chat(None, Own::default()), next, &opened.running);
+    assert_eq!(unknown.less_room, less(false));
+    assert!(!unknown.asks());
+    let long = view.room.map(|room| Room {
+        used: 9_000,
+        ..room
+    });
+    let too_long = moving(&chat(long, Own::default()), next, &opened.running);
+    assert_eq!(too_long.less_room, less(true));
+
+    // With its effort the chat stays where it is, and says so.
+    let there = || Intent::AnswerWith {
+        provider: "b".to_owned(),
+    };
+    intents.send(there());
+    let view = said(&mut feed, "the refusal", |view| view.not_taken.is_some()).await?;
+    assert_eq!(&*view.answers.provider, "a");
+    // Without it the chat goes.
+    intents.send(Intent::Reason { effort: None });
+    intents.send(there());
+    let moved = |view: &ChatView| &*view.answers.provider == "b";
+    let view = said(&mut feed, "the other model", moved).await?;
+    assert_eq!(view.answers.effort, None);
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+/// An answer that the token limit ended is an answer, and is marked. A call
+/// that was cut off never runs, and the turn says why it failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_token_limit_cut_off_is_not_taken_for_whole() -> Outcome {
+    let cut = |id| Round::cut_off_tool_call(id, "read_file", "{\"path\": \"no");
+    let server = MockServer::start_looping(vec![
+        Round::text("All of it."),
+        Round::text("Half of").with_finish_reason("length"),
+        // The model is asked for a shorter call before the turn fails.
+        cut("call-1"),
+        cut("call-2"),
+        cut("call-3"),
+    ])
+    .await;
+    let folder = tempfile::tempdir()?;
+    let text = server.provider_toml("a", "model-a");
+    let opened = engine::open(setup_file(folder.path(), &text)?, Err(NoFolder::Home))
+        .await
+        .map_err(|problem| format!("{problem:?}"))?;
+    let Bridge { intents, mut feed } = opened.bridge;
+
+    ask(&intents, "first");
+    ask(&intents, "second");
+    let view = answered(&mut feed, 2).await?;
+    assert!(!view.settled[1].truncated);
+    let cut = &view.settled[3];
+    assert_eq!(&*cut.text, "Half of");
+    assert_eq!(cut.ending, Ending::Complete);
+    assert!(cut.truncated && cut.receipt.is_some(), "{cut:?}");
+
+    ask(&intents, "third");
+    let view = answered(&mut feed, 3).await?;
+    let failed = &view.settled[5];
+    assert!(
+        matches!(&failed.ending, Ending::Failed(why) if why.contains("max_tokens")),
+        "{failed:?}"
+    );
+
+    opened.engine.shutdown().await?;
     Ok(())
 }

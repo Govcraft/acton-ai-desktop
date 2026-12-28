@@ -86,6 +86,11 @@ Once the model has been asked, the row also says how full the chat is: "41% cont
 
 The whole chat is sent to whichever model answers next. So before a chat with messages in it goes to a service it has not been sent to, the window asks: from a model on this machine to a hosted one, and from one service to another. Only a model at an address of this machine itself counts as "this machine". A machine on your network is named by its address.
 
+The window also asks when the chat would lose something with the next model:
+
+- The next model does not take the effort or the temperature you gave the chat. When you go on, the chat goes by the settings again for that.
+- The chat is longer than what the next model reads at once, so its oldest turns would be summarized or left out. The question names both sizes, as far as the engine knows them.
+
 A provider can have more models than its main one. Each gets a table of its own in the setup file, and takes the address and the key over from the provider:
 
 ```toml
@@ -106,7 +111,7 @@ You don't have to write such a table yourself. Each time you open the list, the 
 - If a model is not on the list, type or paste its name into the same field and press **Use** or Enter. A provider with no list has **Type a name** in place of **Show**. The name goes to the provider as you typed it. If the provider gave a list without that name, the app says that it may refuse the model.
 - If the engine can't use a model, the list says why and the chat stays with the model it has. Under a cap in dollars, for example, a model needs a price first.
 
-The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". The list shows the levels the engine knows for the model: the makers' own for Anthropic and OpenAI, and what the server says for Ollama. For any other model it shows all seven. A model that takes no effort is sent none, and the list says so. If you picked a level that the next model lacks, the row and the list say it before you send a message. If a model refuses a level all the same, the answer fails with the reason, which the list shows beside the levels so you can pick another.
+The effort is picked in the same list and goes out with your next message. "the model's own" sends none, which leaves it to the model. When your setup file sets a `reasoning_effort` for the provider, that is what goes out instead, and the button and the row name it: "the setup file's: medium". The list shows the levels the engine knows for the model: the makers' own for Anthropic and OpenAI, and what the server says for Ollama. For any other model it shows all seven. A model that takes no effort is sent none, and the list says so. If you picked a level that the next model lacks, the window asks before the chat goes to that model, and the chat then goes by the settings again. If a model refuses a level all the same, the answer fails with the reason, which the list shows beside the levels so you can pick another.
 
 A spend cap in your setup file is kept. It counts dollars and a plan has no prices, so under such a cap alone the plan's models are listed and cannot be picked, and the list names the file. They can be picked once the ChatGPT sign-in has a cap in tokens as well. Only you change a cap, under **Settings**.
 
@@ -144,7 +149,8 @@ output_per_mtok = 15.0
 - Some servers do not say what a request used. The engine then estimates it, and the run's figure reads "about" from there on. The receipt of such an answer says "cost not reported", not that it cost nothing.
 - Where the file names other providers to try when the first cannot answer (`failover`), a receipt counts each request at the prices of the provider that took it. That comes from the record of the turn, so a chat without records shows no dollars there. When one of them has no price, or did not say what it used, the receipt names no figure, because the rest would be less than the answer cost. What agents used for the turn is in the tokens and the cost of its receipt, which names their part: "of that, agents 9,000 in, 400 out". Without a record, or when an agent was cut short, nobody can add it up, and the receipt says that it is without what its agents used.
 - A turn saved with a chat keeps what its answer cost, so a chat you open again shows the same receipts.
-- Under an answer that you stopped, that failed or that broke off otherwise, the line says how it ended, how long it ran, how many tools it called, which model was asked and which turn it was. It names no tokens and no cost: the request that broke off reports none, so a figure would be too low. The time comes from the record of the turn and is not saved with the chat, so it is not there in a chat you open again.
+- Under an answer that you stopped, that failed or that broke off otherwise, the line says how it ended, how long it ran, how many tools it called, which model was asked and which turn it was. When a request of that turn reported what it used, the line has that too, as "at least 14,210 in, 1,932 out" and "at least $0.02": the request that broke off reports nothing, so the turn took more. The tokens and the time come from the record of the turn. They are saved with the chat. The amount in dollars is not, so a chat you open again says "cost not reported" there.
+- Under an answer that the token limit ended (`max_tokens` in the setup), a line says that it is not complete. That line is not saved with the chat. When the limit cut off a tool call, the call does not run. The model is asked for a shorter one, and if that does not help the turn fails and says why.
 
 The model and the effort you pick belong to the chat that is open, and are saved with it. When you open the chat again, it has its own again, whatever you picked in other chats meanwhile. A new chat starts with the model and the effort you picked last, also after a restart of the app, and keeps them from then on. A chat that was saved before the app did this has the last pick once more, and keeps that.
 
@@ -536,7 +542,7 @@ Tell the model something worth knowing in later chats, such as "Remember that th
 
 - The app and the `acton-ai` command share these facts, from version 0.44 of the command on. What you save in one is known in the other.
 - To correct or forget a fact, ask for it. The model names a fact only by an ID, so the question shows what the fact says now and what it would say.
-- **Settings**, then **Show what is remembered**, lists the facts, the newest first, with who saved each one and when. **Add a fact** writes one yourself. **Correct** and **Forget** stand under each. This also works in a chat that uses no project memory itself.
+- **Settings**, then **Show what is remembered**, lists the facts, the newest first, with who saved each one and when. **Add a fact** writes one yourself. **Correct** and **Forget** stand under each. This also works in a chat that uses no project memory itself. A key or token the app uses is taken out of a fact before it is saved, `[redacted]` stands in its place, and the page says so.
 - A fact can have up to five tags to find it by. Type them in the second field when you add or correct a fact, with commas between them. An empty field takes them away. Choose a tag on a fact to see only the facts that have it, choose more tags to see only those that have all of them, and **Show all facts** to go back.
 - **History** under a fact shows every change to it: who made it, where and when, and what the fact said then. **Show what was changed** shows the same for all facts of the project, those that are gone too. **Erase what it said** stands there under a fact that was forgotten.
 - When other projects have facts too, a line under the list says how many, and **Show** names them.

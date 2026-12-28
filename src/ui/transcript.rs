@@ -108,6 +108,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 ))
                 .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
+                .children(settled.and_then(|row| truncated(row, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
                 .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
                 .children(of_the_records(turn, tooling, palette))
@@ -119,6 +120,17 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
         )
         .children(with_margin.then(|| margin(&turn.answer, palette)))
         .into_any_element()
+}
+
+/// That an answer is not whole, under it.
+fn truncated(row: &Row, palette: Palette) -> Option<Div> {
+    row.truncated.then(|| {
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::SMALL)
+            .text_color(palette.warn)
+            .child(TRUNCATED)
+    })
 }
 
 /// What the question went to the model without, before the answer.
@@ -561,8 +573,8 @@ fn receipt_line(row: &Row) -> Option<String> {
 }
 
 /// How a turn ended that did not run to its end, and what is known of what
-/// it took. Its tokens and its cost are not: nobody reports what the request
-/// used that broke off.
+/// it took. Nobody reports what the request used that broke off, so its
+/// tokens are the least it can have been.
 ///
 /// What it took stands in a paragraph of its own under a `reason`, which can
 /// be long and is what the person has to read.
@@ -574,6 +586,11 @@ fn broke_off(row: &Row, how: &str) -> String {
         .into_iter()
         .chain(format::tool_count(&row.tools))
         .chain((!row.asked_of.is_empty()).then(|| row.asked_of.to_string()))
+        .chain(
+            row.receipt
+                .as_ref()
+                .map(|receipt| format!("at least {}", format::used(receipt))),
+        )
         .chain(turn.map(|turn| format!("turn `{}`", format::id_tail(&turn.to_string()))))
         .collect();
     let took = (!took.is_empty()).then(|| took.join(" · "));
@@ -587,6 +604,10 @@ fn broke_off(row: &Row, how: &str) -> String {
         .collect::<Vec<_>>()
         .join(between)
 }
+
+/// What stands under an answer that the token limit ended.
+pub const TRUNCATED: &str = "This answer is not complete. It reached the limit on how much the \
+                             model may write, which is max_tokens in the setup.";
 
 /// Less time than this would read "0.0s".
 const WORTH_SAYING: Duration = Duration::from_millis(100);
@@ -705,6 +726,7 @@ mod tests {
                 model: Arc::from("qwen3:8b"),
                 cap: None,
                 bill: Bill::default(),
+                at_least: None,
                 agents: Agents::default(),
             }),
         );
@@ -747,6 +769,7 @@ mod tests {
                     model: Arc::default(),
                     cap: None,
                     bill: Bill::default(),
+                    at_least: None,
                     agents: Agents::default(),
                 }),
             )
@@ -813,6 +836,22 @@ mod tests {
                 "failed · no route\n\nafter 38s · qwen3:8b · turn `{tail}`"
             ))
         );
+        // The library has figures for what was reported before the stop.
+        let mut stopped = row(Ending::Stopped, after);
+        stopped.receipt = Some(Receipt {
+            elapsed: Duration::from_secs(38),
+            input_tokens: 1_200,
+            output_tokens: 34,
+            cached_tokens: 0,
+            turn: Arc::from(turn.to_string()),
+            model: Arc::from("qwen3:8b"),
+            cap: None,
+            bill: Bill::default(),
+            at_least: None,
+            agents: Agents::default(),
+        });
+        let line = receipt_line(&stopped).expect("it broke off");
+        assert!(line.contains("· at least 1,200 in, 34 out ·"), "{line}");
         // Too short to be a figure.
         let at_once = Some(Duration::from_millis(40));
         assert_eq!(

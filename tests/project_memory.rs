@@ -544,7 +544,7 @@ impl Page {
 
     async fn add(&mut self, content: &str) -> Fallible<Fact> {
         match self.change(addition(content, &[])).await? {
-            facts::Outcome::Saved(fact) => Ok(fact),
+            facts::Outcome::Saved { fact, .. } => Ok(fact),
             other => Err(format!("it was not saved: {other:?}").into()),
         }
     }
@@ -556,7 +556,7 @@ impl Page {
             *filed = owned(tags);
         }
         match self.change(change).await? {
-            facts::Outcome::Corrected(fact) => Ok(fact),
+            facts::Outcome::Corrected { fact, .. } => Ok(fact),
             other => Err(format!("it was not filed: {other:?}").into()),
         }
     }
@@ -681,6 +681,46 @@ async fn a_person_reads_the_history_and_erases_what_a_forgotten_fact_said() -> O
     chat.close().await
 }
 
+/// The store keeps none of the keys in use. The person who typed one is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_in_a_fact_is_left_out_and_the_person_is_told() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let opening = Opening {
+        provider: "api_key = \"sk-made-up-0123456789\"\n",
+        ..rig.usual()
+    };
+    let chat = rig.open_with(&model, opening).await?;
+    let mut page = Page::of(&chat).await?;
+
+    let with_a_key = "The staging key is sk-made-up-0123456789.";
+    let saved = page.change(addition(with_a_key, &[])).await?;
+    let facts::Outcome::Saved {
+        fact,
+        lost_a_secret: true,
+    } = saved
+    else {
+        panic!("nothing is said of the key: {saved:?}");
+    };
+    assert_eq!(fact.content, "The staging key is [redacted].");
+
+    // The mark that stands there now is no key of its own.
+    let corrected = page
+        .change(correction(&fact, &fact.content.replace("staging", "test")))
+        .await?;
+    assert!(
+        matches!(
+            corrected,
+            facts::Outcome::Corrected {
+                lost_a_secret: false,
+                ..
+            }
+        ),
+        "{corrected:?}"
+    );
+    chat.close().await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_files_a_fact_under_tags_and_takes_them_away() -> Outcome {
     let rig = Rig::new()?;
@@ -692,14 +732,14 @@ async fn a_person_files_a_fact_under_tags_and_takes_them_away() -> Outcome {
     let saved = page
         .change(addition(FACT, &["Release", "code name", "release"]))
         .await?;
-    let facts::Outcome::Saved(fact) = saved else {
+    let facts::Outcome::Saved { fact, .. } = saved else {
         panic!("it was not saved: {saved:?}");
     };
     assert_eq!(fact.tags, ["code-name", "release"]);
 
     // The words change and the tags stay.
     let corrected = page.change(correction(&fact, CORRECTED)).await?;
-    let facts::Outcome::Corrected(fact) = corrected else {
+    let facts::Outcome::Corrected { fact, .. } = corrected else {
         panic!("it was not corrected: {corrected:?}");
     };
     assert_eq!(fact.tags, ["code-name", "release"]);
@@ -746,7 +786,7 @@ async fn a_person_adds_corrects_and_forgets_and_the_open_chat_is_told() -> Outco
     assert!(told(&model)?.contains(FACT));
 
     let corrected = page.change(correction(&fact, CORRECTED)).await?;
-    assert!(matches!(corrected, facts::Outcome::Corrected(_)));
+    assert!(matches!(corrected, facts::Outcome::Corrected { .. }));
     assert_eq!(page.says(), [CORRECTED]);
     chat.ask(Answer::No).await?;
     assert!(told(&model)?.contains(CORRECTED));
