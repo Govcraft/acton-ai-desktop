@@ -4210,7 +4210,7 @@ impl ChatWindow {
 
     /// Stops everything behind the window, then quits. Asking twice does
     /// nothing more.
-    fn close(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         let Some(shutdown) = self.shutdown.take() else {
             return;
         };

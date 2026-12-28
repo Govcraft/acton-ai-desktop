@@ -56,6 +56,7 @@ use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
 use crate::own_model::{self, Comes, Starts};
 use crate::pictures;
 use crate::plan_first::Guard;
+use crate::program_end::{self, ProgramEnd};
 use crate::records;
 use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
@@ -2514,13 +2515,26 @@ pub const SETTLE_DEADLINE: Duration = Duration::from_secs(1);
 pub struct Shutdown {
     engine: Engine,
     workers: tokio::runtime::Handle,
+    guard: Option<program_end::Guard>,
 }
 
 impl Shutdown {
     /// Pairs the engine with the workers it runs on.
     #[must_use]
     pub const fn new(engine: Engine, workers: tokio::runtime::Handle) -> Self {
-        Self { engine, workers }
+        Self {
+            engine,
+            workers,
+            guard: None,
+        }
+    }
+
+    /// Has the chat saved when the program ends without anybody having
+    /// closed the window.
+    #[must_use]
+    pub fn guarded_by(mut self, end: &ProgramEnd) -> Self {
+        self.guard = Some(end.guard(&self.engine, &self.workers));
+        self
     }
 
     /// The chat as it stands, for an engine that takes it over. See
@@ -2533,9 +2547,17 @@ impl Shutdown {
     /// Starts stopping the engine. The returned future ends when the actors
     /// have stopped, or after a few seconds if they have not.
     pub fn begin(self) -> impl Future<Output = ()> + Send + 'static {
-        let Self { engine, workers } = self;
-        let stopping = workers
-            .spawn(async move { tokio::time::timeout(STOP_DEADLINE, engine.shutdown()).await });
+        let Self {
+            engine,
+            workers,
+            guard,
+        } = self;
+        let stopping = workers.spawn(async move {
+            if let Some(guard) = guard {
+                guard.saved().await;
+            }
+            tokio::time::timeout(STOP_DEADLINE, engine.shutdown()).await
+        });
         async move {
             match stopping.await {
                 Ok(Ok(Ok(()))) => tracing::debug!("the actors stopped"),
