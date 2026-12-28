@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use acton_ai::prelude::ActonAI;
+use acton_ai::providers::ProviderInfo;
 use acton_ai::session::note::Sent;
 
 use crate::models::{self, ContextWindow, Offer, Origin};
@@ -48,6 +49,8 @@ pub struct Grown {
     pub providers: Arc<BTreeSet<String>>,
     /// How much each of them reads at once.
     pub windows: Arc<BTreeMap<String, ContextWindow>>,
+    /// What the engine says of each of them.
+    pub listed: Arc<[ProviderInfo]>,
 }
 
 impl Roster {
@@ -92,7 +95,8 @@ impl Roster {
         Grown {
             offers: Arc::from(models::as_running(self.main.to_vec(), &listed)),
             windows: Arc::new(models::windows(&listed)),
-            providers: Arc::new(listed.into_iter().map(|info| info.name).collect()),
+            providers: Arc::new(listed.iter().map(|info| info.name.clone()).collect()),
+            listed: Arc::from(listed),
         }
     }
 

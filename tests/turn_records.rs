@@ -178,7 +178,8 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     assert_eq!(stopped.receipt, None);
     assert!(stopped.elapsed.is_some(), "{stopped:?}");
     assert!(!stopped.asked_of.is_empty(), "{stopped:?}");
-    assert_eq!(view.settled[1].elapsed, None);
+    // The answered one came with the chat, which keeps its time too.
+    assert!(view.settled[1].elapsed.is_some(), "{:?}", view.settled[1]);
     engine.shutdown().await?;
 
     // The chat is saved as the conversation its records are under.

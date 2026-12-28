@@ -82,6 +82,7 @@ use crate::memory::MemoryView;
 use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
+use crate::moving::{self, Move, Moves, Own};
 use crate::opening;
 use crate::own_model::Comes;
 use crate::pictures::gallery::{Feed, Pictures};
@@ -317,6 +318,14 @@ struct Waiting {
     provider: String,
     /// What the person knows it as.
     name: String,
+    /// What the person agreed the chat gives up for it.
+    gives_up: Own,
+}
+
+/// A model the person picked, and what they have to know before it answers.
+struct NextModel {
+    offer: Offer,
+    means: Move,
 }
 
 /// A way through the message box and the earlier messages.
@@ -522,8 +531,8 @@ pub struct ChatWindow {
     /// Where the person signs in with ChatGPT.
     account: Option<Entity<AccountPanel>>,
     /// The model the person picked, while the window asks whether the chat
-    /// may be sent where that model runs.
-    asking: Option<Offer>,
+    /// may go on with it, for all that this means.
+    asking: Option<NextModel>,
     /// Where the window says what the person does about the saved chats.
     library: LibraryIntents,
     /// The saved chats, as the library last published them.
@@ -1617,6 +1626,7 @@ impl ChatWindow {
             self.running.offers = running.offers.to_vec();
             self.running.providers = (*running.providers).clone();
             self.running.windows = (*running.windows).clone();
+            self.running.listed = Arc::clone(&running.listed);
         }
         self.more.follow(catalog);
         self.joined(window, cx);
@@ -1958,9 +1968,9 @@ impl ChatWindow {
     /// the message again: that is the person's to do.
     pub(super) fn take(&mut self, fix: &Fix, window: &mut Window, cx: &mut Context<Self>) {
         match fix {
-            // The settings open at the cap with its field open, and the
+            // The settings open at the setting with its field open, and the
             // person decides what it becomes.
-            Fix::ChangeTheCap(key) => {
+            Fix::ChangeTheCap(key) | Fix::AllowRepeats(key) => {
                 self.turn_to(Front::Settings, window, cx);
                 self.edit_setting(key, window, cx);
             }
@@ -2213,7 +2223,9 @@ impl ChatWindow {
     ///
     /// The chat stays and goes to the model with the next message, all of
     /// it. So a chat with messages in it is only handed to a place it has
-    /// not been sent to when the person says so once more.
+    /// not been sent to when the person says so once more. They are asked
+    /// as well where the model has no room for the chat, or does not take
+    /// what the chat sends of itself.
     pub(super) fn pick(&mut self, provider: &str, cx: &mut Context<Self>) {
         // A saved chat is on its way here, let through for the model
         // that answers now. Another model is picked once it is open, and
@@ -2240,18 +2252,35 @@ impl ChatWindow {
             Some(again) => again.at().cloned(),
             None => menu.answering().map(|from| from.offer.place.clone()),
         };
-        if models::is_new_place(at.as_ref(), &line.offer.place) && !self.turns.is_empty() {
-            self.asking = Some(line.offer.clone());
+        let chat = Moves {
+            at: at.as_ref(),
+            answering: match self.kept_for() {
+                Some(_) => None,
+                None => Some(&self.answers.provider),
+            },
+            has_turns: !self.turns.is_empty(),
+            room: self.room,
+            own: Own {
+                effort: self.answers.effort,
+                temperature: self.answers.temperature,
+            },
+        };
+        let means = moving::moving(&chat, &line.offer, &self.running);
+        if means.asks() {
+            self.asking = Some(NextModel {
+                offer: line.offer.clone(),
+                means,
+            });
             cx.notify();
         } else {
-            self.hand_to(line, cx);
+            self.hand_to(line, Own::default(), cx);
         }
     }
 
-    /// The person's answer to whether the chat may be sent where the model
-    /// they picked runs.
+    /// The person's answer to whether the chat may go on with the model
+    /// they picked.
     fn settle(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(offer) = self.asking.take() else {
+        let Some(NextModel { offer, means }) = self.asking.take() else {
             return;
         };
         cx.notify();
@@ -2266,12 +2295,14 @@ impl ChatWindow {
         }
         // What picking it does may have changed while the question stood.
         if let Some(line) = self.menu().line(&offer.provider) {
-            self.hand_to(line, cx);
+            self.hand_to(line, means.refused, cx);
         }
     }
 
-    /// Hands the chat to a model, the way its line says.
-    fn hand_to(&mut self, line: &Line, cx: &mut Context<Self>) {
+    /// Hands the chat to a model, the way its line says. What the model
+    /// does not take, and the person agreed to do without, goes first: the
+    /// chat does not go to a model that lacks its effort.
+    fn hand_to(&mut self, line: &Line, gives_up: Own, cx: &mut Context<Self>) {
         let told = || {
             // The notice about the plan stands above its models, so
             // somebody who picks one has been shown it.
@@ -2299,6 +2330,7 @@ impl ChatWindow {
                 self.queued = Some(Waiting {
                     provider: line.offer.provider.clone(),
                     name: line.offer.name.clone(),
+                    gives_up,
                 });
                 // What the person sends from here on, and what waits
                 // already, is for the model they picked.
@@ -2312,6 +2344,7 @@ impl ChatWindow {
             Standing::Blocked(_) => self.go_on(),
             Standing::Ready => {
                 told();
+                self.give_up(gives_up, cx);
                 self.handed = Some(line.offer.clone());
                 self.intents.send(Intent::AnswerWith {
                     provider: line.offer.provider.clone(),
@@ -2326,11 +2359,22 @@ impl ChatWindow {
             // way to it. Then the chat can move.
             Standing::Restart => {
                 told();
+                self.give_up(gives_up, cx);
                 self.leaving = Some(line.offer.choice());
                 self.intents.send(Intent::HandOver);
             }
         }
         cx.notify();
+    }
+
+    /// Leaves to the settings again what the next model does not take.
+    fn give_up(&mut self, own: Own, cx: &mut Context<Self>) {
+        if own.effort.is_some() {
+            self.reason(None, cx);
+        }
+        if own.temperature.is_some() {
+            self.leave_temperature();
+        }
     }
 
     /// The person took back a pick that waits for the answer to finish.
@@ -2355,7 +2399,7 @@ impl ChatWindow {
             return;
         };
         match self.menu().after_waiting(&waited.provider) {
-            Ok(line) => self.hand_to(line, cx),
+            Ok(line) => self.hand_to(line, waited.gives_up, cx),
             // What waits was for that model, so the person says whether
             // it goes to the one that answers.
             Err(why) => {
@@ -2922,10 +2966,15 @@ impl ChatWindow {
                 .on_click(cx.listener(|this, _, window, cx| this.settle_going(false, window, cx)));
             return Some(Self::question(self.stakes().said(), leave, stay, palette));
         }
-        let offer = self.asking.as_ref()?;
-        let said = format::leave_question(&offer.name, &offer.place, self.turns.len());
+        let NextModel { offer, means } = self.asking.as_ref()?;
+        let said = format::move_question(offer, *means, self.turns.len());
+        let yes = if means.elsewhere {
+            "Send the chat there".to_owned()
+        } else {
+            format!("Go on with {}", offer.name)
+        };
         let send = Button::new("leave-send")
-            .label("Send the chat there")
+            .label(yes)
             .small()
             .on_click(cx.listener(|this, _, window, cx| this.settle(true, window, cx)));
         // With a model still on its way, a no is no word on which answers.
@@ -2939,7 +2988,7 @@ impl ChatWindow {
             .outline()
             .small()
             .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
-        Some(Self::question([said], send, stay, palette))
+        Some(Self::question(said, send, stay, palette))
     }
 
     /// A question about leaving a chat or sending it somewhere, with its

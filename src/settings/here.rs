@@ -219,12 +219,14 @@ const fn counted(entry: &Entry) -> Offer {
 }
 
 /// Whether the setting under this key is a whole number the page has a field
-/// for, beside those of a provider: how many rounds of tools a turn may take,
+/// for, beside those of a provider: how many rounds of tools a turn may take
+/// and how many times in a row it may repeat itself,
 /// and how much room the records and the copies of files may.
 fn is_a_count(table: &str, name: &str) -> bool {
     matches!(
         (table, name),
-        ("defaults", "max_tool_rounds") | ("cli", "record_chat_max_mb" | "keep_changes_max_mb")
+        ("defaults", "max_tool_rounds" | "max_repeated_rounds")
+            | ("cli", "record_chat_max_mb" | "keep_changes_max_mb")
     )
 }
 
@@ -739,6 +741,7 @@ mod tests {
                 "context_window_tokens",
             ],
             &["defaults", "max_tool_rounds"],
+            &["defaults", "max_repeated_rounds"],
             &["cli", "record_chat_max_mb"],
             &["cli", "keep_changes_max_mb"],
         ];

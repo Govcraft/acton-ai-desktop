@@ -49,6 +49,7 @@ pub mod memory;
 pub mod mention;
 pub mod missing;
 pub mod models;
+pub mod moving;
 pub mod number;
 pub mod opening;
 pub mod options;

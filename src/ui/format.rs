@@ -24,6 +24,7 @@ use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{
     Blocked, ContextWindow, Line, Missed, Offer, Origin, Place, PlanNote, Running,
 };
+use crate::moving::Move;
 use crate::number::Finite;
 use crate::plan_first::Guard;
 use crate::records::{MadeWith, News};
@@ -278,6 +279,16 @@ pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
     }
 }
 
+/// What the answer of a receipt cost, as [`cost`] says it. Where a request
+/// did not say what it used, the rest is named as the least there is to pay:
+/// `at least $0.02`.
+fn cost_of(receipt: &Receipt) -> Option<String> {
+    match (receipt.bill.cost, receipt.at_least) {
+        (Cost::NotReported, Some(least)) => Some(format!("at least {}", dollars(least))),
+        (known, _) => cost(known),
+    }
+}
+
 /// The measured part of a receipt: `38s · 14,210 in, 1,932 out`.
 ///
 /// The count going in is the whole prompt. When a prompt cache served part
@@ -294,6 +305,12 @@ pub fn cap_scope(ledger: Option<&Path>, home: Option<&Path>) -> String {
 /// after them.
 #[must_use]
 pub fn receipt(receipt: &Receipt) -> String {
+    format!("{} · {}", took(receipt.elapsed), used(receipt))
+}
+
+/// The same without the time: `14,210 in, 1,932 out · $0.0421`.
+#[must_use]
+pub fn used(receipt: &Receipt) -> String {
     let cached = match receipt.cached_tokens {
         0 => String::new(),
         cached => format!(" ({} from cache)", count(cached)),
@@ -302,11 +319,10 @@ pub fn receipt(receipt: &Receipt) -> String {
         .cap
         .map_or_else(String::new, |cap| format!(" · {}", token_cap(cap)));
     format!(
-        "{} · {} in{cached}, {} out{}{}{capped}{}",
-        took(receipt.elapsed),
+        "{} in{cached}, {} out{}{}{capped}{}",
         count(receipt.input_tokens),
         count(receipt.output_tokens),
-        cost(receipt.bill.cost).map_or_else(String::new, |cost| format!(" · {cost}")),
+        cost_of(receipt).map_or_else(String::new, |cost| format!(" · {cost}")),
         agents(receipt.agents, receipt.bill.cost)
             .map_or_else(String::new, |agents| format!(" · {agents}")),
         receipt
@@ -1458,6 +1474,44 @@ pub fn leave_question(name: &str, place: &Place, turns: usize) -> String {
     )
 }
 
+/// What the window asks before a chat goes on with another model, a
+/// sentence or two for each thing that changes.
+pub fn move_question(to: &Offer, means: Move, turns: usize) -> Vec<String> {
+    let name = &to.name;
+    let place = means
+        .elsewhere
+        .then(|| leave_question(name, &to.place, turns));
+    let size = |tokens: usize| count(u64::try_from(tokens).unwrap_or(u64::MAX));
+    let less = means.less_room.map(|less| {
+        let what = if less.too_long {
+            "This chat is longer than that, so its oldest turns are summarized or left out."
+        } else {
+            "If this chat is longer than that, its oldest turns are summarized or left out."
+        };
+        format!(
+            "{name} reads {} tokens at once, and the model before it {}. {what}",
+            size(less.to),
+            size(less.from)
+        )
+    });
+    let effort = means
+        .refused
+        .effort
+        .map(|level| format!("effort of \"{level}\""));
+    let temperature = means
+        .refused
+        .temperature
+        .map(|own| format!("temperature of {own}"));
+    let own: Vec<String> = effort.into_iter().chain(temperature).collect();
+    let gives_up = (!own.is_empty()).then(|| {
+        format!(
+            "{name} does not take this chat's {}. The chat goes by the settings again for that.",
+            own.join(" and ")
+        )
+    });
+    place.into_iter().chain(less).chain(gives_up).collect()
+}
+
 /// The turns of a chat that go along when it is sent somewhere.
 fn its_turns(turns: usize) -> String {
     match turns {
@@ -1782,6 +1836,7 @@ mod tests {
     use super::*;
     use crate::missing::Missing;
     use crate::models::Standing;
+    use crate::moving::{LessRoom, Own};
 
     #[test]
     fn a_pick_that_was_not_taken_is_named_with_the_reason() {
@@ -2080,6 +2135,7 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
+            at_least: None,
             agents: Agents::default(),
         });
 
@@ -2122,8 +2178,37 @@ mod tests {
             model: Arc::from("far-model"),
             cap: None,
             bill,
+            at_least: None,
             agents: Agents::NoneWorked,
         })
+    }
+
+    #[test]
+    fn a_cost_that_is_not_known_whole_is_named_as_the_least_there_is_to_pay() {
+        let of = |cost, at_least| {
+            cost_of(&Receipt {
+                elapsed: Duration::ZERO,
+                input_tokens: 0,
+                cached_tokens: 0,
+                output_tokens: 0,
+                turn: Arc::default(),
+                model: Arc::default(),
+                cap: None,
+                bill: Bill::of(cost, None),
+                at_least,
+                agents: Agents::default(),
+            })
+        };
+        let not_reported = Cost::NotReported;
+        assert_eq!(
+            of(not_reported, Some(20_000)).as_deref(),
+            Some("at least $0.02")
+        );
+        assert_eq!(of(not_reported, None).as_deref(), Some("cost not reported"));
+        assert_eq!(
+            of(Cost::Micros(30_000), Some(20_000)).as_deref(),
+            Some("$0.03")
+        );
     }
 
     #[test]
@@ -2278,6 +2363,7 @@ mod tests {
             model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
+            at_least: None,
             agents: Agents::default(),
         });
 
@@ -3000,6 +3086,7 @@ mod tests {
             model: Arc::from("gpt-5.2"),
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
             bill: Bill::default(),
+            at_least: None,
             agents: Agents::default(),
         });
 
@@ -3094,6 +3181,53 @@ mod tests {
         assert!(
             leave_question("m", &Place::Away("x".to_owned()), 1).contains("its one turn would go")
         );
+    }
+
+    #[test]
+    fn a_move_to_another_model_names_each_thing_that_changes() {
+        let mut to = crate::models::scripted();
+        to.name = "small".to_owned();
+        to.place = Place::Away("api.example.com".to_owned());
+        let less = |too_long| {
+            Some(LessRoom {
+                from: 32_768,
+                to: 8_192,
+                too_long,
+            })
+        };
+        let all = move_question(
+            &to,
+            Move {
+                elsewhere: true,
+                less_room: less(true),
+                refused: Own {
+                    effort: Some(ReasoningEffort::High),
+                    temperature: Finite::new(0.2),
+                },
+            },
+            3,
+        );
+        assert_eq!(all[0], leave_question("small", &to.place, 3));
+        assert_eq!(
+            all[1..],
+            [
+                "small reads 8,192 tokens at once, and the model before it 32,768. This chat is \
+                 longer than that, so its oldest turns are summarized or left out.",
+                "small does not take this chat's effort of \"high\" and temperature of 0.2. The \
+                 chat goes by the settings again for that."
+            ]
+        );
+        // What is not known is not claimed.
+        let unknown = move_question(
+            &to,
+            Move {
+                less_room: less(false),
+                ..Move::default()
+            },
+            3,
+        );
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("If this chat is longer"), "{unknown:?}");
     }
 
     #[test]

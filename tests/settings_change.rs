@@ -1829,7 +1829,8 @@ async fn the_last_cap_stays_while_the_file_says_something_else_about_caps() -> O
     let Some(Standing::Refused(why)) = view.asked.map(|asked| asked.standing) else {
         return Err("the engine took a section without a cap".into());
     };
-    assert!(why.contains("sets no cap"), "{why}");
+    assert!(why.contains("the last cap"), "{why}");
+    assert!(why.contains("allow_unpriced"), "{why}");
     assert_eq!(rig.written()?, rig.text());
     assert_eq!(page.may_spend(5_000_000).await?.spent, 0);
     page.engine.shutdown().await?;

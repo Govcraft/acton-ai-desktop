@@ -16,6 +16,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use acton_ai::config::ActonAIConfig;
 use acton_ai::llm::{ProviderConfig, ReasoningEffort, SamplingParams};
@@ -416,6 +417,9 @@ pub struct Running {
     pub providers: BTreeSet<String>,
     /// How much each of them reads at once.
     pub windows: BTreeMap<String, ContextWindow>,
+    /// What the engine says of each of them, for a chat that moves from one
+    /// to another.
+    pub listed: Arc<[ProviderInfo]>,
     /// The setup file whose cap in dollars keeps the plan's listed models
     /// out, if it has one.
     pub capped_in: Option<PathBuf>,

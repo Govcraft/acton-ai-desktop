@@ -993,6 +993,7 @@ mod tests {
                 model: Arc::from("model-a"),
                 cap: None,
                 bill: acton_ai::session::note::Bill::default(),
+                at_least: None,
                 agents: acton_ai::session::note::Agents::default(),
             }),
             ..Row::complete(Role::Assistant, "Yes.")

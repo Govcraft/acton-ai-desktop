@@ -51,11 +51,21 @@ pub enum Change {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The fact is saved.
-    Saved(Fact),
+    Saved {
+        /// The fact.
+        fact: Fact,
+        /// Whether a key or token was taken out of what the person typed.
+        lost_a_secret: bool,
+    },
     /// It was there already, word for word.
     AlreadySaved(Fact),
     /// The fact is as the person wants it now.
-    Corrected(Fact),
+    Corrected {
+        /// The fact.
+        fact: Fact,
+        /// Whether a key or token was taken out of what the person typed.
+        lost_a_secret: bool,
+    },
     /// The fact is gone.
     Forgotten {
         /// The fact.
@@ -340,13 +350,13 @@ pub fn can_be_erased(events: &[FactEvent], event: &FactEvent) -> bool {
 /// `facts` as they are after `outcome`.
 fn after(facts: &Arc<[Fact]>, outcome: &Outcome) -> Arc<[Fact]> {
     match outcome {
-        Outcome::Saved(new) => facts
+        Outcome::Saved { fact: new, .. } => facts
             .iter()
             .filter(|fact| fact.id != new.id)
             .chain([new])
             .cloned()
             .collect(),
-        Outcome::Corrected(new) => with(facts, new),
+        Outcome::Corrected { fact: new, .. } => with(facts, new),
         // What is there now is what the person is to see beside the words
         // they typed.
         Outcome::NotDone(Why::ChangedSince(now)) => with(facts, now),
@@ -384,6 +394,13 @@ mod tests {
             "revision": revision,
         }))
         .expect("it is a fact")
+    }
+
+    fn saved(fact: Fact) -> Outcome {
+        Outcome::Saved {
+            fact,
+            lost_a_secret: false,
+        }
     }
 
     fn says(state: &FactsState) -> Vec<String> {
@@ -517,7 +534,7 @@ mod tests {
         assert_eq!(state.view().past, Some(Past::Read(Arc::clone(&past))));
 
         // What is known stays while it is read again.
-        let settled = Event::Settled(Outcome::Saved(fact("Spaces.", 1)));
+        let settled = Event::Settled(saved(fact("Spaces.", 1)));
         assert_eq!(state.apply(settled), Some(Effect::ReadPast(3)));
         assert_eq!(state.view().past, Some(Past::Read(past)));
 
@@ -573,7 +590,7 @@ mod tests {
         );
         assert_eq!(state.apply(Event::Wanted(add("Spaces."))), None);
 
-        state.apply(Event::Settled(Outcome::Saved(fact("Tabs.", 1))));
+        state.apply(Event::Settled(saved(fact("Tabs.", 1))));
         assert!(!state.view().changing);
         assert_eq!(says(&state), ["Tabs."]);
         assert!(state.apply(Event::Wanted(add("Spaces."))).is_some());
@@ -586,7 +603,10 @@ mod tests {
 
         let mut wide = tabs;
         wide.content = "Wide tabs.".to_owned();
-        state.apply(Event::Settled(Outcome::Corrected(wide.clone())));
+        state.apply(Event::Settled(Outcome::Corrected {
+            fact: wide.clone(),
+            lost_a_secret: false,
+        }));
         assert_eq!(says(&state), ["Wide tabs.", "Spaces."]);
 
         state.apply(Event::Settled(Outcome::Forgotten {
@@ -596,7 +616,7 @@ mod tests {
         assert_eq!(says(&state), ["Wide tabs."]);
 
         // The look may have brought the new fact first.
-        state.apply(Event::Settled(Outcome::Saved(wide)));
+        state.apply(Event::Settled(saved(wide)));
         assert_eq!(says(&state), ["Wide tabs."]);
     }
 
@@ -642,7 +662,7 @@ mod tests {
         state.apply(Event::Opened);
         assert_eq!(state.apply(Event::Wanted(add("Tabs."))), None);
 
-        state.apply(Event::Settled(Outcome::Saved(fact("Tabs.", 1))));
+        state.apply(Event::Settled(saved(fact("Tabs.", 1))));
         // Not read yet, so there is no list to add it to.
         assert_eq!(state.view().facts, None);
         assert!(!state.view().changing);
