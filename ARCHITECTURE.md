@@ -389,6 +389,7 @@ Two actors of the engine's do the work (`acton_ai::memory`). `FactStore` owns th
 - *A person's correction names the revision they saw.* The store refuses it when the fact has moved on, and the desk shows the fact as it is now. A change that was sent is seen through when the engine stops, since the person asked for it.
 - *What a tag may be, and which facts have it, is for the engine to say* (`fact_tags`, `search_facts`). The app adds how a line of tags is read (`memory::facts::tags_in`). Which tags the person wants to see is the front end's own and never reaches the actor.
 - *The history is read only while somebody wants to see it*, and again after each change (`Intent::ShowPast`, `memory::facts::Past`). Every look has a number, and only the answer to the latest one counts, since two can be under way. What a fact that is gone said can be erased there. `memory::facts::can_be_erased` says for which line, and the engine refuses it for a fact that is still saved.
+- *What a file with all of it holds is the engine's* (`ExportFacts`, `FactExport::to_json`). `Intent::Save` names a file the person chose, a tracked task of the desk writes it, and `FactsView::to_file` says what came of it. The system's own window asks for the file, and before one that is there is written over.
 - *The other projects are read once, when the facts are opened* (`FactsView::elsewhere`). They stand beside the facts, so a list that cannot be read goes to the log and leaves the page as it is.
 - `tests/project_memory.rs` has all of it with the real engine, on facts of its own.
 

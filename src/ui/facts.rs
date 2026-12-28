@@ -12,6 +12,7 @@
 //! apart from the window's own words and with nothing hidden in it.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use acton_ai::approval::make_safe;
 use acton_ai::memory::facts::{MAX_FACT_TAGS, MAX_FACTS_PER_PROJECT, MAX_TAG_CHARS};
@@ -29,8 +30,8 @@ use super::{chrome, format};
 use crate::library::ChatId;
 use crate::memory::desk::{FactsBridge, Intent, Intents};
 use crate::memory::facts::{
-    Change, Elsewhere, FactsView, History, Outcome, Past, Why, can_be_erased, done_to, tagged,
-    tags_in, tags_line,
+    Change, Elsewhere, FactsView, History, Outcome, Past, ToFile, Why, can_be_erased, done_to,
+    tagged, tags_in, tags_line,
 };
 use crate::setup::APP;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
@@ -95,6 +96,43 @@ fn how_many_elsewhere(projects: usize) -> String {
     match projects {
         1 => "1 other project has facts.".to_owned(),
         many => format!("{many} other projects have facts."),
+    }
+}
+
+/// What a file with everything remembered about `project` is called at
+/// first. The person can call it something else.
+fn name_of_file(project: &str) -> String {
+    let folder = Path::new(project).file_name();
+    folder.map_or_else(
+        || "remembered.json".to_owned(),
+        |folder| format!("{}-remembered.json", folder.to_string_lossy()),
+    )
+}
+
+/// What came of saving everything to a file.
+fn came_of_the_file(to_file: &ToFile, home: Option<&Path>) -> String {
+    match to_file {
+        ToFile::Writing => "Writing the file…".to_owned(),
+        ToFile::Written {
+            file,
+            facts,
+            history,
+        } => {
+            let facts = match facts {
+                1 => "1 fact".to_owned(),
+                many => format!("{many} facts"),
+            };
+            let history = match history {
+                1 => "1 change".to_owned(),
+                many => format!("{many} changes"),
+            };
+            let file = shown::one_line(&format::folder(file, home), REASON_MAX);
+            format!("Saved {facts} and {history} to {file}")
+        }
+        ToFile::NotWritten(why) => format!(
+            "The file was not saved: {}",
+            shown::one_line(why, REASON_MAX)
+        ),
     }
 }
 
@@ -373,6 +411,10 @@ enum Reading {
 pub(super) struct FactsPanel {
     intents: Intents,
     view: FactsView,
+    /// The project's folder.
+    project: Arc<str>,
+    /// Why the person could not be asked for a file.
+    no_question: Option<String>,
     /// Whether the person wants to see them.
     showing: bool,
     draft: Option<Draft>,
@@ -406,7 +448,11 @@ impl FactsPanel {
         window: &Window,
         cx: &Context<Self>,
     ) -> Self {
-        let FactsBridge { intents, mut feed } = facts;
+        let FactsBridge {
+            intents,
+            mut feed,
+            project,
+        } = facts;
         let view = feed.latest();
         let listening = cx.spawn_in(window, async move |this, cx| {
             while feed.changed().await {
@@ -420,6 +466,8 @@ impl FactsPanel {
         Self {
             intents,
             view,
+            project,
+            no_question: None,
             showing: false,
             draft: None,
             forgetting: None,
@@ -502,6 +550,7 @@ impl FactsPanel {
         self.erasing = None;
         self.elsewhere = false;
         self.asked = None;
+        self.no_question = None;
         self.intents.send(Intent::Close);
         cx.notify();
     }
@@ -641,6 +690,48 @@ impl FactsPanel {
         self.asked = Some(asked);
         self.intents.send(Intent::Change(change));
         cx.notify();
+    }
+
+    /// Asks the person for a file, and has everything remembered about the
+    /// project written to it. The system's own window asks, also before it
+    /// takes a file that is there.
+    fn save_to_a_file(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.no_question = None;
+        let start = chrome::home().unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&start, Some(&name_of_file(&self.project)));
+        cx.spawn_in(window, async move |this, cx| {
+            // Without an answer the question went away with the window.
+            let Ok(answer) = picked.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match answer {
+                    Ok(Some(file)) => this.intents.send(Intent::Save(file)),
+                    Ok(None) => {}
+                    Err(why) => this.no_question = Some(why.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What came of saving everything to a file, if the person did.
+    fn file(&self, palette: Palette) -> Option<Div> {
+        if let Some(why) = &self.no_question {
+            let why = shown::one_line(why, REASON_MAX);
+            let says = format!("The system could not ask for a file: {why}");
+            return Some(line(says, palette.warn));
+        }
+        let to_file = self.view.to_file.as_ref()?;
+        let color = match to_file {
+            ToFile::Writing => palette.mute,
+            ToFile::Written { .. } => palette.ok,
+            ToFile::NotWritten(_) => palette.warn,
+        };
+        let home = chrome::home();
+        Some(line(came_of_the_file(to_file, home.as_deref()), color))
     }
 
     /// Where a fact stands in the list, which begins with the newest.
@@ -1088,6 +1179,17 @@ impl FactsPanel {
                                 this.read(Some(Reading::All), cx);
                             })),
                     )
+                    .child(
+                        Button::new("facts-to-file")
+                            .label("Save to a file…")
+                            .accessibility_label("Save the facts and their history to a file")
+                            .ghost()
+                            .xsmall()
+                            .disabled(self.view.to_file == Some(ToFile::Writing))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_to_a_file(window, cx);
+                            })),
+                    )
             },
             |draft| self.editor(draft, palette, cx),
         );
@@ -1096,6 +1198,7 @@ impl FactsPanel {
             .child(line(how_many(facts.len()), palette.mute))
             .child(line(SHARED, palette.mute))
             .child(add)
+            .children(self.file(palette))
             .children(self.narrowed(facts, palette, cx))
             .children(parts)
             .children(self.others(palette, cx))
@@ -1201,6 +1304,26 @@ mod tests {
             outcome,
             ..FactsView::default()
         }
+    }
+
+    #[test]
+    fn a_file_is_named_after_the_project_and_says_what_is_in_it() {
+        assert_eq!(name_of_file("/work/heron"), "heron-remembered.json");
+        assert_eq!(name_of_file("/"), "remembered.json");
+        let written = |facts, history| ToFile::Written {
+            file: "/home/sam/heron.json".into(),
+            facts,
+            history,
+        };
+        let home = Some(Path::new("/home/sam"));
+        assert_eq!(
+            came_of_the_file(&written(1, 3), home),
+            "Saved 1 fact and 3 changes to ~/heron.json"
+        );
+        assert_eq!(
+            came_of_the_file(&written(0, 1), None),
+            "Saved 0 facts and 1 change to /home/sam/heron.json"
+        );
     }
 
     #[test]

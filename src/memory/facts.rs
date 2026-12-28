@@ -2,6 +2,7 @@
 //! they do to them. This decides and starts nothing itself: it says what
 //! is to be done.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::memory::facts::search_facts;
@@ -137,6 +138,24 @@ pub enum Past {
     Unread(Arc<str>),
 }
 
+/// What came of saving the facts and their history to a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToFile {
+    /// It is being written.
+    Writing,
+    /// It is written.
+    Written {
+        /// The file.
+        file: PathBuf,
+        /// How many facts are in it.
+        facts: usize,
+        /// How many lines of their history are.
+        history: usize,
+    },
+    /// It is not, for the reason given.
+    NotWritten(Arc<str>),
+}
+
 /// A project that facts are saved for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Elsewhere {
@@ -162,6 +181,9 @@ pub struct FactsView {
     /// The other projects that have facts, as they were when this one's
     /// were opened.
     pub elsewhere: Arc<[Elsewhere]>,
+    /// What came of the latest saving to a file. `None` before the first
+    /// one, and once the facts were changed here after it.
+    pub to_file: Option<ToFile>,
     /// Whether a change is being made. Another one waits for it.
     pub changing: bool,
     /// What came of the latest change.
@@ -191,6 +213,10 @@ pub enum Event {
     Wanted(Change),
     /// A change has come to its end.
     Settled(Outcome),
+    /// The person wants the facts and their history in this file.
+    FileWanted(PathBuf),
+    /// That has come to its end.
+    FileSettled(ToFile),
 }
 
 /// What is to be done about an event.
@@ -204,6 +230,8 @@ pub enum Effect {
     ReadPast(u64),
     /// Make this change.
     Make(Change),
+    /// Write the facts and their history to this file.
+    Write(PathBuf),
 }
 
 /// The facts as they are known here.
@@ -285,6 +313,8 @@ impl FactsState {
             Event::Wanted(change) if !view.changing => {
                 view.changing = true;
                 view.outcome = None;
+                // What the file has is about to be out of date.
+                view.to_file = view.to_file.take().filter(|it| *it == ToFile::Writing);
                 Some(Effect::Make(change))
             }
             Event::Settled(outcome) => {
@@ -297,7 +327,21 @@ impl FactsState {
                 view.outcome = view.open.then_some(outcome);
                 self.look_back()
             }
-            Event::Opened | Event::Closed | Event::PastWanted(true) | Event::Wanted(_) => None,
+            Event::FileWanted(file) if view.open && view.to_file != Some(ToFile::Writing) => {
+                view.to_file = Some(ToFile::Writing);
+                Some(Effect::Write(file))
+            }
+            Event::FileSettled(to_file) => {
+                if view.to_file.is_some() {
+                    view.to_file = Some(to_file);
+                }
+                None
+            }
+            Event::Opened
+            | Event::Closed
+            | Event::PastWanted(true)
+            | Event::Wanted(_)
+            | Event::FileWanted(_) => None,
         }
     }
 }
@@ -438,6 +482,43 @@ mod tests {
         let mut fact = fact(content, 1);
         fact.tags = tags.iter().map(|&tag| tag.to_owned()).collect();
         fact
+    }
+
+    #[test]
+    fn the_facts_go_to_one_file_at_a_time() {
+        let mut state = open_with(&[fact("One.", 1)]);
+        let [first, second] = ["first.json", "second.json"].map(PathBuf::from);
+        let wanted = |file: &PathBuf| Event::FileWanted(file.clone());
+
+        let effect = state.apply(wanted(&first));
+        assert_eq!(effect, Some(Effect::Write(first.clone())));
+        assert_eq!(state.apply(wanted(&second)), None);
+
+        let written = ToFile::Written {
+            file: first,
+            facts: 1,
+            history: 1,
+        };
+        assert_eq!(state.apply(Event::FileSettled(written.clone())), None);
+        assert_eq!(state.view().to_file, Some(written));
+
+        // A change here makes the file one of before.
+        state.apply(Event::Wanted(add("Two.")));
+        assert_eq!(state.view().to_file, None);
+        let effect = state.apply(wanted(&second));
+        assert_eq!(effect, Some(Effect::Write(second)));
+    }
+
+    #[test]
+    fn nobody_is_told_of_a_file_they_asked_for_before_they_left() {
+        let mut state = open_with(&[]);
+        state.apply(Event::FileWanted(PathBuf::from("facts.json")));
+        state.apply(Event::Closed);
+        state.apply(Event::Opened);
+
+        state.apply(Event::FileSettled(ToFile::NotWritten(Arc::from("no"))));
+
+        assert_eq!(state.view().to_file, None);
     }
 
     #[test]

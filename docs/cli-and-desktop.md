@@ -70,6 +70,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | File what is remembered under tags, and find it by them | `acton-ai memory add "The demo is on Thursday" --tag demo`, then `acton-ai memory list --tag demo`. `edit ID --tag` sets other tags and `edit ID --no-tags` takes them away | On the same page: the field under the fact's words takes the tags, with commas between them, when you add or correct a fact. Choose a tag on a fact to see only the facts that have it |
 | See what was ever done to what is remembered | `acton-ai memory log`, and `log ID` for one fact. `forget ID --erase` also erases what a fact that is gone already said | On the same page: **Show what was changed**, and **History** under one fact. **Erase what it said** stands under a fact that was forgotten |
 | See which projects have something remembered | `acton-ai memory list --all` | A line under the facts says how many other projects have some, and **Show** names them |
+| Save what is remembered, and its history, to a file | `acton-ai memory export -o facts.json` | On the same page: **Save to a file…**. The file is the same |
 | See the settings | `/settings` | **Settings**, or the setup file's name under the message box |
 | Change a setting | `/settings temperature 0.4 --session`. Without `--session` it is saved to the setup file | **Settings**, **Change**. That covers temperature, price, window, summaries, tool rounds, the caps and approval, for now or saved, and the answer limit, today's date, turn records, file copies, the room for those copies, notifications and latest releases, which are saved and count in the next chat you open. The sandbox, unpriced providers and what the app reads by itself are changed in the file |
 | Take a changed setting back | `/settings temperature default` | **Settings**, **Back to what it was** for a change used for now, or **Back to the default** for one in the app's own file |
@@ -120,7 +121,6 @@ The app follows edits to the setup file it was started from while it runs, its o
 
 - **A word before a move to a model with a smaller context** than the one that answers now, or to one that does not take the effort the chat has. The command says what that means for the chat, and waits for a word. In the app the list of models says how much each reads at once, and nothing is asked.
 - **Colours in the code of an answer.**
-- **Saving what is remembered about a project to a file.** `acton-ai memory export` is only in the command.
 
 ## Different on purpose
 
