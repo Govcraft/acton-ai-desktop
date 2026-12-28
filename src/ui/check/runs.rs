@@ -276,6 +276,15 @@ impl CheckPage {
             },
             |beside| self.both_ways(plan, beside, palette, cx),
         );
+        let finds_cases = self
+            .checking
+            .as_ref()
+            .filter(|checking| checking.runs_find_the_cases())
+            .and_then(|_| words::finds_cases(plan));
+        let of_today = plan
+            .compared
+            .as_ref()
+            .and_then(|beside| beside_words::reads_of_today(&beside.differs));
         let later = plan
             .compared
             .is_some()
@@ -289,7 +298,9 @@ impl CheckPage {
             .child(asks_whom)
             .children(words::left(plan).map(quiet))
             .child(quiet(words::tools(plan, chrome::home().as_deref())))
+            .children(finds_cases.map(|said| sent::quiet(said, palette)))
             .children(words::differs(plan).into_iter().map(quiet))
+            .children(of_today.map(|said| sent::quiet(said, palette)))
             .children(later)
             .children(asks)
             .child(h_flex().child(start))
