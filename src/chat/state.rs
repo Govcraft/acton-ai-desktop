@@ -23,6 +23,7 @@ use super::back::{Back, Came, Stands};
 use super::checking::Checking;
 use super::look::WasSent;
 use super::proposal::Proposal;
+use super::room::Room;
 use super::tools::ToolCall;
 use crate::account::Effort;
 use crate::caps::Caps;
@@ -474,6 +475,10 @@ pub struct ChatView {
     /// The same of the turn the person looks at, which is the last one
     /// until they go to another, and the turns beside it.
     pub sent: Option<WasSent>,
+    /// How much of the model's room the chat took when the model was last
+    /// asked, while a turn runs as well. `None` until the model that is to
+    /// answer has been asked, and where the size of its window is not known.
+    pub room: Option<Room>,
     /// What the person should know about the records of the turns. `None`
     /// once another turn was started.
     pub records: Option<News>,

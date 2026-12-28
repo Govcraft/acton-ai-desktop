@@ -1253,6 +1253,7 @@ impl Engine {
             remedies: Arc::default(),
             changes: start.changes,
             sent: context.clone().map(WasSent::last),
+            room: None,
             context,
             records: None,
             goes_back,

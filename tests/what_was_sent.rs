@@ -7,7 +7,7 @@ use std::time::Duration;
 use acton_ai::record::{ContextAt, ContextFigures, ContextSent};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Intent, Step};
+use acton_ai_desktop::chat::{ChatView, Intent, LiveView, Room, Step};
 use acton_ai_desktop::engine::{self, Background, Carried, Engine, Model, Opened};
 use acton_ai_desktop::library::{self, Closing, OpenChat, Place};
 use acton_ai_desktop::scripted::Pace;
@@ -73,14 +73,14 @@ impl Saved {
 }
 
 /// An engine on `model`, in `project`, that goes on with `chat` and has
-/// these keys in its setup file.
+/// these keys in its setup file. The model has a window of 32,000 tokens.
 async fn open(model: &MockServer, project: &Path, context: &str, chat: &Saved) -> Fallible<Opened> {
     let data = tempfile::tempdir()?;
     let file = data.path().join("config.toml");
     std::fs::write(
         &file,
         format!(
-            "default_provider = \"local\"\n\n{}\n[sandbox]\nenabled = false\n\n[context]\n{context}\n",
+            "default_provider = \"local\"\n\n{}context_window_tokens = 32000\n\n[sandbox]\nenabled = false\n\n[context]\n{context}\n",
             model.provider_toml("local", "model-a"),
         ),
     )?;
@@ -161,6 +161,55 @@ async fn a_turn_says_what_its_last_request_carried() -> Outcome {
     assert_ne!(second.turn, first.turn);
     assert_eq!(second.request, 1);
     assert!(second.carried.messages.count > first.carried.messages.count);
+
+    engine.shutdown().await?;
+    chat.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn how_full_the_chat_is_shows_while_a_turn_runs_and_not_for_another_model() -> Outcome {
+    let project = tempfile::tempdir()?;
+    let slow = Round::text_chunks(["a", "b"]).paced(Duration::from_secs(600));
+    let model = MockServer::start(vec![slow, Round::text("Yes."), Round::text("Yes.")]).await;
+    let chat = Saved::new()?;
+    let large = format!(
+        "\n{}context_window_tokens = 200000\n",
+        model.provider_toml("large", "model-b"),
+    );
+    let Opened {
+        engine, mut bridge, ..
+    } = open(&model, project.path(), &large, &chat).await?;
+    assert_eq!(bridge.feed.latest().room, None);
+
+    bridge.intents.send(Intent::Submit {
+        text: "Is it so?".to_owned(),
+    });
+    // The measure comes before the request, and the request has to be out
+    // for the server to go on to its next answer.
+    until(&mut bridge, |view| {
+        let writes = |live: &LiveView| live.step == Step::Answering;
+        view.live.as_ref().is_some_and(writes) && view.room.is_some()
+    })
+    .await?;
+    bridge.intents.send(Intent::Stop);
+    until(&mut bridge, |view| view.live.is_none()).await?;
+
+    let view = ask(&mut bridge, "And now?", 2).await?;
+    let small = view.room.ok_or("the chat was measured")?;
+    let sent = figures(view.context.as_deref()).ok_or("the turn says what it sent")?;
+    assert_eq!(sent.room.map(Room::from), Some(small));
+
+    bridge.intents.send(Intent::AnswerWith {
+        provider: "large".to_owned(),
+    });
+    let view = until(&mut bridge, |view| &*view.answers.provider == "large").await?;
+    assert_eq!(view.room, None, "that model was not asked yet");
+    let view = ask(&mut bridge, "And there?", 3).await?;
+    let large = view
+        .room
+        .ok_or("the chat was measured for the other model")?;
+    assert!(large.available > small.available);
 
     engine.shutdown().await?;
     chat.close().await;

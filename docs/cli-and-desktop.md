@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from acton-ai's main branch at `0263b6c`, after 0.43.0, and changing chats inside a running one at `cf658eb`. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from acton-ai's main branch at `c403e33b`, which becomes 0.44.0. An older `acton-ai` on your machine can lack some of it: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -40,7 +40,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Name a file of the project | Type `@` and a few letters of its name, and pick it from the list with Enter | The same, or click it |
 | Send a picture with a message | `acton-ai chat -m "What is this?" --image FILE` | Type `What is @` and pick the picture from the list. Those in the folder the tools work in are there. A line under the question says how many pictures are part of it, and which are not. A line under the answer says which ones the model was not shown, because it takes none |
 | Send a picture from anywhere on the computer | Drop its file on the terminal, or paste its path. The path becomes a name behind an `@`, and Ctrl+Z puts it back | Drop the file on the chat, or paste its path or the copied file into the message box. The same happens, and a line under the box says that the picture goes along. For a picture that was copied out of another app and is no file, see the next line |
-| Send a picture you copied out of another app, such as a screenshot | Not there: a terminal does not hand it over. Save it first | Paste it into the message box. It stands above the box with **Remove** beside it, and goes with your next message, with words or without |
+| Send a picture you copied out of another app, such as a screenshot | Ctrl+V, or `/paste`. It stands above the box, and Ctrl+Z takes it out. Over SSH only some terminals hand it over | Paste it into the message box. It stands above the box with **Remove** beside it, and goes with your next message, with words or without |
 | See a picture a tool made, such as a graph | Not there: the answer names the file, and you open it yourself | Ask for a graph of something. The picture stands in the answer. It has to be a file in the folder the tools work in. A line under the answer says which ones are not shown, and why |
 | Read simple math in an answer | As the model wrote it | Degrees, fractions, powers and the like are written as plain characters, so `$90\%$` reads 90% |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
@@ -73,6 +73,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Say why with a no to a setting | The same request, press Tab on the question, type `make your answers shorter instead` and press Enter | The same request, then **Leave it and say why**, type the same and press Enter |
 | See what an answer took | `/receipt` | The line under each answer. Where another provider took over (`failover`), both price each request at the rates of the one that took it, from the turn's record. Both count what agents used for the turn, and the app's line names their part of it |
 | See that the setup changed since the last turn | A line under the answer, with the parts that changed and the short codes of both setups | The same line, with the old and the new model, provider or version where that is what changed. Both need the chat's records. The line is not saved with the chat |
+| See how full the chat is | The bottom row says "41% context": how much of the model's room the chat takes. For a model whose window is not known it says how many tokens the last answer used | The same words under the message box. They open **What the model was sent**. For a model whose window is not known there is no figure, and the line under each answer has its tokens |
 | See what the model was sent, and what it no longer had | `/context`, `/context earlier` and `/context later` for another turn, and `/context summary` for the summary it read | **What the model was sent** under the last question. The page has the summary too, when there is one. A chat you go on with has it at once in both, from the last turn's record. **Earlier turn** and **Later turn** on the page go to the other turns that have a record |
 | Have a record of each turn: what the model was sent, what its tools did and how it ended | On by default. `/receipt` says where the last one is. The records go with `acton-ai session delete`. `record_chat = false` under `[cli]` keeps none, and `record_chat_max_mb` says how much room they may take | The same, under the same two keys. **What the model was sent** says where the record of the turn it shows is, and copies the path or shows the file in its folder. They are in `turns` beside the app's chats, and go when the chat is deleted. When older ones had to make room, or one could not be kept, a line under the last turn says so |
 | Have a copy kept of each file a tool changes, as it was | On by default. `keep_changes = false` under `[cli]` keeps none, and `keep_changes_max_mb` says how much room they may take. They go with `acton-ai session delete` | The same, under the same two keys. They are in `kept` beside the app's chats, and go when the chat is deleted |
@@ -100,6 +101,15 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 These sections of the setup file count in both: `providers` and `default_provider`, `[context]`, `[budget]`, `[sandbox]`, `[tool_policy]`, `[mcp_servers]`, `[web_search]`, `[skills]`, and `max_tool_rounds`, `max_repeated_rounds`, `tool_timeout_secs` and `date_in_prompt` under `[defaults]`. `agents_md`, `memory`, `default_system_prompt`, `notify`, `record_chat`, `record_chat_max_mb`, `keep_changes`, `keep_changes_max_mb` and `suggestions` under `[cli]` do too, and so does `approval`, except that the app asks where the file says `auto`.
 
 The app follows edits to the setup file it was started from while it runs, its own or the command's, and **Settings** says what counts at once, what waits and what was not taken.
+
+## Not in the app yet
+
+- **Up and Down through the messages of earlier chats.** In the app they go through the open chat. `Ctrl+R` finds a message of the others.
+- **A word before you pick a model with less room** than the chat already takes. The command says that the chat will be summarized or cut to fit.
+- **A model, an effort and a temperature that stay with each chat.** The app has one pick for all chats.
+- **Taking away a cap or a price that the setup file has.** Do that in the file. The app shows the change.
+- **Colours in the code of an answer.**
+- **Tags on what is remembered about a project.** The app shows them, and only the command sets them. `acton-ai memory log`, `export` and `list --all` are only in the command too.
 
 ## Different on purpose
 
