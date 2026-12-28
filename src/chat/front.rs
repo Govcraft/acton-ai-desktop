@@ -348,6 +348,24 @@ pub struct Front {
     stopping: CancellationToken,
 }
 
+impl Front {
+    /// Has the tasks of this incarnation end.
+    fn let_go(&self) {
+        self.stopping.cancel();
+        if let Some(clock) = &self.clock {
+            clock.cancel();
+        }
+    }
+}
+
+/// A front that is cut off never gets to `before_stop`. What it had run
+/// again would go on asking a model for nobody.
+impl Drop for Front {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
 type Running = ManagedActor<Started, Front>;
 
 /// Sets up a front: its state, its handlers and its hooks.
@@ -449,10 +467,7 @@ pub fn configure(
     });
 
     front.before_stop(|actor| {
-        actor.model.stopping.cancel();
-        if let Some(clock) = actor.model.clock.as_ref() {
-            clock.cancel();
-        }
+        actor.model.let_go();
         Reply::ready()
     });
 }
@@ -864,15 +879,15 @@ fn start_runs(actor: &mut Running, batch: &BatchId, agreed: &[NeedsYes]) {
     };
     let (batch, agreed) = (batch.clone(), agreed.to_vec());
     let runner = checker.runner().clone();
+    let stopping = actor.model.stopping.clone();
     if plan.compared.is_none() {
-        runner.begin(batch, agreed, None, actor.handle());
+        runner.begin(batch, agreed, None, actor.handle(), stopping);
         return;
     }
     // The person can have set the chat otherwise since the plan was made.
     // The engine finds that out from how it is set at this moment.
     let session = session_of(actor);
     let front = actor.handle().clone();
-    let stopping = actor.model.stopping.clone();
     drop(actor.handle().tracker().spawn(async move {
         let now = tokio::select! {
             biased;
@@ -880,7 +895,7 @@ fn start_runs(actor: &mut Running, batch: &BatchId, agreed: &[NeedsYes]) {
             now = set_now(session) => now,
         };
         match now {
-            Ok(now) => runner.begin(batch, agreed, Some(now), &front),
+            Ok(now) => runner.begin(batch, agreed, Some(now), &front, stopping),
             Err(why) => front.send(NotBegun { batch, why }).await,
         }
     }));
@@ -918,12 +933,15 @@ fn propose_a_check(actor: &mut Running) {
     if let Some(checker) = checker
         && let Some(ask) = check.and_then(Checking::propose)
     {
-        let asking = Asking::default();
+        let asking = Asking::until(&actor.model.stopping);
         actor.model.asking = Some(asking.clone());
-        tell_the_front(actor, async move {
+        let front = actor.handle().clone();
+        // Not dropped when the front stops: it has the engine stop asking
+        // first, and ends soon after.
+        drop(actor.handle().tracker().spawn(async move {
             let answer = checker.propose(ask.turn.clone(), asking).await;
-            CheckCame { ask, answer }
-        });
+            front.send(CheckCame { ask, answer }).await;
+        }));
     }
 }
 
@@ -2174,6 +2192,18 @@ mod tests {
     use acton_ai::shell::Ending;
 
     use super::*;
+    use crate::hard_end::cut_off;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_front_has_run_hears_of_it_when_the_front_is_cut_off() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let mut stopping = CancellationToken::new();
+
+        cut_off::<Front>(&mut app, |front| stopping = front.stopping.clone()).await?;
+
+        assert!(stopping.is_cancelled());
+        app.shutdown_all().await
+    }
 
     fn unsaved(view: &View, rows: &[RowId]) -> View {
         let mut view = view.clone();

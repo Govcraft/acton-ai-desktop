@@ -859,6 +859,7 @@ mod tests {
     use acton_reactive::prelude::runtime::time::timeout;
 
     use super::*;
+    use crate::hard_end::cut_off;
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -901,38 +902,14 @@ mod tests {
         app.shutdown_all().await
     }
 
-    /// Cuts a desk off for real: as a supervisor that cannot keep its worker
-    /// running it cancels itself, and gets to none of its last words.
     #[tokio::test(flavor = "multi_thread")]
     async fn what_is_asked_is_let_go_of_when_the_desk_is_cut_off() -> anyhow::Result<()> {
         let mut app = ActonApp::launch_async().await;
-        let config = ActorConfig::new_with_name("desk")?
-            .with_supervision_strategy(SupervisionStrategy::OneForOne)
-            .with_escalation(Escalation::StopSupervisor);
-        let mut desk = app.new_supervisor_with_config::<Desk>(config);
-        let holding = desk.model.holding.clone();
-        let (last_words, had_them) = watch::channel(false);
-        desk.before_stop(move |_| {
-            last_words.send_replace(true);
-            Reply::ready()
-        });
-        let desk = desk.start().await;
-        let config = ActorConfig::for_supervised_child("worker", (*desk).clone(), None)?
-            .with_restart_policy(RestartPolicy::Permanent)
-            .with_restart_limiter(RestartLimiterConfig {
-                max_restarts: 0,
-                ..RestartLimiterConfig::default()
-            });
-        let mut worker = desk
-            .supervise_with::<Worker, _>(&app, config, |_| {})
-            .await?;
-        let running = timeout(PATIENCE, worker.wait_running()).await??;
-        assert!(!holding.is_cancelled());
+        let mut holding = CancellationToken::new();
 
-        running.stop().await?;
+        cut_off::<Desk>(&mut app, |desk| holding = desk.holding.clone()).await?;
 
-        timeout(PATIENCE, holding.cancelled()).await?;
-        assert!(!*had_them.borrow(), "it was to be cut off");
+        assert!(holding.is_cancelled());
         app.shutdown_all().await
     }
 }

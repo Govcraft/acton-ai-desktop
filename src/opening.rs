@@ -368,6 +368,14 @@ pub struct Reopener {
     stopping: CancellationToken,
 }
 
+/// An actor that is cut off never gets to `before_stop`, and a chat that is
+/// opened for nobody would stay taken.
+impl Drop for Reopener {
+    fn drop(&mut self) {
+        self.stopping.cancel();
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Parts {
     opener: Arc<Opener>,
@@ -491,6 +499,18 @@ fn start_opening(actor: &Running, parts: &Parts, from: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hard_end::cut_off;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_opens_the_chat_hears_that_it_is_for_nobody() -> anyhow::Result<()> {
+        let mut app = ActonApp::launch_async().await;
+        let mut stopping = CancellationToken::new();
+
+        cut_off::<Reopener>(&mut app, |opening| stopping = opening.stopping.clone()).await?;
+
+        assert!(stopping.is_cancelled());
+        app.shutdown_all().await
+    }
 
     #[test]
     fn the_model_can_say_where_the_person_changes_a_setting() {

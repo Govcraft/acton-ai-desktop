@@ -397,23 +397,31 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
 
 /// What became of the answers that never came, where it ended early.
 fn rest(view: &EvalsView, plan: &Plan, over: &Over) -> Option<String> {
-    let missing = plan.trials.saturating_sub(view.answered());
-    let theirs = match missing {
-        1 => "The other one never came, so it is not counted as failed.".to_owned(),
-        more => format!("The other {more} never came, so they are not counted as failed."),
+    let theirs = match plan.trials.saturating_sub(view.answered()) {
+        0 => None,
+        1 => Some("The other one never came, so it is not counted as failed.".to_owned()),
+        more => Some(format!(
+            "The other {more} never came, so they are not counted as failed."
+        )),
     };
-    let not_kept = "This is not kept to compare with.";
-    match &over.ending {
-        Ending::Finished => None,
-        Ending::Stopped => Some(format!("{theirs} {not_kept}")),
-        Ending::BrokeOff => Some(format!(
-            "What asked the questions stopped without being told to. {theirs} {not_kept}"
-        )),
-        Ending::Capped(cap) => Some(format!(
-            "{} {theirs} {not_kept} The settings page can raise the cap too.",
-            sentence(cap)
-        )),
-    }
+    let not_kept = Some("This is not kept to compare with.".to_owned());
+    let (before, after) = match &over.ending {
+        Ending::Finished => return None,
+        Ending::Stopped => (None, None),
+        Ending::BrokeOff => (
+            Some("What asked the questions stopped without being told to.".to_owned()),
+            None,
+        ),
+        Ending::Capped(cap) => (
+            Some(sentence(cap)),
+            Some("The settings page can raise the cap too.".to_owned()),
+        ),
+    };
+    let said: Vec<String> = [before, theirs, not_kept, after]
+        .into_iter()
+        .flatten()
+        .collect();
+    Some(said.join(" "))
 }
 
 /// How it stands to the time before.
@@ -805,6 +813,26 @@ mod tests {
             sums[1],
             "What asked the questions stopped without being told to. The other 5 never came, so \
              they are not counted as failed. This is not kept to compare with."
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_of_a_rest_when_every_answer_came() {
+        let plan = plan(&["a"], |_| {});
+        let answers: Vec<_> = (1..=3).map(|n| result(n, true, None)).collect();
+        let view = view(&[("a", &answers)]);
+        let said = |ending| rest(&view, &plan, &over(ending));
+
+        assert_eq!(
+            said(Ending::BrokeOff).as_deref(),
+            Some(
+                "What asked the questions stopped without being told to. \
+                 This is not kept to compare with."
+            )
+        );
+        assert_eq!(
+            said(Ending::Stopped).as_deref(),
+            Some("This is not kept to compare with.")
         );
     }
 
