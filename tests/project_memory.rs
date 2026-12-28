@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::memory::{Fact, FactOrigin, FactStoreConfig};
+use acton_ai::memory::{Fact, FactAction, FactEvent, FactOrigin, FactStoreConfig};
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent, Progress, Retry, Row, ToolCall};
 use acton_ai_desktop::engine::{self, Background, Engine, Opened};
 use acton_ai_desktop::memory::desk::{self, FactsBridge};
-use acton_ai_desktop::memory::facts::{self, Change, FactsView, History, Why};
+use acton_ai_desktop::memory::facts::{self, Change, FactsView, History, Past, Why, can_be_erased};
 use acton_ai_desktop::memory::{Beside, Checked, InQuestion, MemoryView, Off, Wanted};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round};
@@ -592,6 +592,93 @@ fn correction(fact: &Fact, content: &str) -> Change {
         content: content.to_owned(),
         tags: fact.tags.clone(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_names_the_other_projects_that_have_facts() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let other = tempfile::tempdir()?;
+    std::fs::create_dir(other.path().join(".git"))?;
+    let elsewhere = Opening {
+        folder: other.path().to_owned(),
+        ..rig.usual()
+    };
+    let chat = rig.open_with(&model, elsewhere).await?;
+    let mut page = Page::of(&chat).await?;
+    page.add(FACT).await?;
+    page.add(CORRECTED).await?;
+    // Its own project is not among them.
+    assert_eq!(page.0.feed.latest().elsewhere.len(), 0);
+    chat.close().await?;
+
+    let chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+    let view = page.until(|view| !view.elsewhere.is_empty()).await?;
+    let named: Vec<(PathBuf, usize)> = view
+        .elsewhere
+        .iter()
+        .map(|other| (PathBuf::from(&*other.project), other.facts))
+        .collect();
+    assert_eq!(named, [(other.path().canonicalize()?, 2)]);
+    assert_eq!(page.says(), Vec::<String>::new());
+    chat.close().await
+}
+
+/// What was done to the facts, as the page has it once `wanted` holds.
+async fn past(page: &mut Page, wanted: impl Fn(&[FactEvent]) -> bool) -> Fallible<Vec<FactEvent>> {
+    let read = |view: &FactsView| match &view.past {
+        Some(Past::Read(events)) => Some(events.to_vec()),
+        _ => None,
+    };
+    let view = page
+        .until(|view| read(view).is_some_and(|events| wanted(&events)))
+        .await?;
+    Ok(read(&view).unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_reads_the_history_and_erases_what_a_forgotten_fact_said() -> Outcome {
+    let rig = Rig::new()?;
+    let model = MockServer::start_looping(vec![Round::text("Done.")]).await;
+    let chat = rig.open(&model).await?;
+    let mut page = Page::of(&chat).await?;
+    let fact = page.add(FACT).await?;
+    assert_eq!(page.0.feed.latest().past, None);
+
+    page.0.intents.send(desk::Intent::ShowPast(true));
+    let events = past(&mut page, |events| events.len() == 1).await?;
+    assert_eq!(events[0].action, FactAction::Saved);
+    assert_eq!(events[0].app.as_deref(), Some("acton-ai-desktop"));
+
+    // A fact that is still there has to be forgotten first.
+    let erase = || Change::Erase {
+        fact: fact.id.clone(),
+    };
+    let refused = page.change(erase()).await?;
+    assert!(matches!(refused, facts::Outcome::NotDone(Why::Said(_))));
+
+    // The history follows what is done.
+    let forget = Change::Forget {
+        fact: fact.id.clone(),
+        revision: fact.revision,
+        erase: false,
+    };
+    page.change(forget).await?;
+    let events = past(&mut page, |events| events.len() == 2).await?;
+    assert_eq!(events[1].content.as_deref(), Some(FACT));
+    assert!(can_be_erased(&events, &events[1]));
+
+    let erased = page.change(erase()).await?;
+    assert_eq!(erased, facts::Outcome::Erased(History::Erased));
+    let events = past(&mut page, |events| events.len() == 3).await?;
+    assert_eq!(events[2].action, FactAction::Erased);
+    assert!(events.iter().all(|event| event.content.is_none()));
+    assert!(events.iter().all(|event| !can_be_erased(&events, event)));
+
+    page.0.intents.send(desk::Intent::ShowPast(false));
+    page.until(|view| view.past.is_none()).await?;
+    chat.close().await
 }
 
 #[tokio::test(flavor = "multi_thread")]

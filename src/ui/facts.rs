@@ -1,19 +1,21 @@
 //! Where the person goes through what is remembered about the project:
 //! sees each fact, adds one, corrects it, files it under tags or has it
-//! forgotten.
+//! forgotten, and reads what was ever done to them.
 //!
 //! The panel draws what the facts' actor publishes and sends back what the
 //! person does. It asks for the facts only when the person wants to see
 //! them. Of its own it holds the words that are being typed, the fact the
-//! person may be about to forget, and the tags whose facts they want to
-//! see.
+//! person may be about to forget, the tags whose facts they want to see,
+//! and whose history they are reading.
 //!
 //! What a fact says was written by a model or by a person, so it stands
 //! apart from the window's own words and with nothing hidden in it.
 
+use std::path::Path;
+
 use acton_ai::approval::make_safe;
 use acton_ai::memory::facts::{MAX_FACT_TAGS, MAX_FACTS_PER_PROJECT, MAX_TAG_CHARS};
-use acton_ai::memory::{Fact, FactOrigin};
+use acton_ai::memory::{Fact, FactAction, FactEvent, FactOrigin};
 use acton_ai::types::MemoryId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -23,9 +25,13 @@ use gpui_kit::{
     AnyElement, Context, Div, Entity, FocusHandle, SharedString, Subscription, Task, Window, div,
 };
 
-use super::format;
+use super::{chrome, format};
+use crate::library::ChatId;
 use crate::memory::desk::{FactsBridge, Intent, Intents};
-use crate::memory::facts::{Change, FactsView, History, Outcome, Why, tagged, tags_in, tags_line};
+use crate::memory::facts::{
+    Change, Elsewhere, FactsView, History, Outcome, Past, Why, can_be_erased, done_to, tagged,
+    tags_in, tags_line,
+};
 use crate::setup::APP;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -38,8 +44,16 @@ const SHARED: &str = "The app and the acton-ai command share these. A chat that 
                       memory is told of a change with your next message.";
 
 /// What the person is asked before a fact is forgotten.
-const SURE: &str = "Forget this? What it said stays in the fact's history on this machine, unless \
+const SURE: &str = "Forget this? What it said stays in the fact's history on this machine until \
                     you erase it too. Neither can be taken back here.";
+
+/// What the person is asked before what a forgotten fact said is erased.
+const SURE_TO_ERASE: &str = "Erase what this fact said from its whole history? This cannot be \
+                             taken back.";
+
+/// How many lines of history are drawn at first, and how many more each
+/// time the person asks for older ones.
+const LINES: usize = 50;
 
 /// What stands over the words of a person whose fact went away meanwhile.
 const LOST: &str = "The fact you were correcting is gone. Your words are saved as a new one.";
@@ -67,46 +81,137 @@ fn how_many_of(found: usize, facts: usize, tags: &[String]) -> String {
     }
 }
 
+/// How many changes there were.
+fn how_many_changes(changes: usize) -> String {
+    match changes {
+        0 => "Nothing was ever remembered about this project.".to_owned(),
+        1 => "1 change.".to_owned(),
+        many => format!("{many} changes, the newest first."),
+    }
+}
+
+/// How many other projects have facts.
+fn how_many_elsewhere(projects: usize) -> String {
+    match projects {
+        1 => "1 other project has facts.".to_owned(),
+        many => format!("{many} other projects have facts."),
+    }
+}
+
+/// Another project and how much is remembered about it.
+fn elsewhere_line(project: &Elsewhere, home: Option<&Path>) -> String {
+    let folder = format::folder(Path::new(&*project.project), home);
+    let facts = if project.facts == 1 { "fact" } else { "facts" };
+    format!(
+        "{}: {} {facts}",
+        shown::one_line(&folder, REASON_MAX),
+        project.facts
+    )
+}
+
 /// A tag as it stands on a fact.
 fn tag_shown(tag: &str) -> String {
     format!("#{}", shown::one_line(tag, MAX_TAG_CHARS))
 }
 
-/// Who wrote a fact and when.
-fn about(fact: &Fact, now: u64) -> String {
-    let who = |origin| match origin {
+/// Who did something to a fact.
+const fn who(origin: FactOrigin) -> &'static str {
+    match origin {
         FactOrigin::Model => "a model",
         FactOrigin::Person => "you",
-    };
-    let place = fact
-        .source
-        .app
-        .as_deref()
-        .map(|app| match app {
-            APP => " in this app".to_owned(),
-            other => format!(" in {}", shown::one_line(other, 40)),
-        })
-        .unwrap_or_default();
-    let when = |stamp: &str| match format::ago(stamp, now) {
+    }
+}
+
+/// The application something was done in, as it follows who did it.
+fn place(app: Option<&str>) -> String {
+    app.map(|app| match app {
+        APP => " in this app".to_owned(),
+        other => format!(" in {}", shown::one_line(other, 40)),
+    })
+    .unwrap_or_default()
+}
+
+/// The turn of a chat something was done in, as it follows the place. A
+/// chat of this app has no name a person would know it by.
+fn turn_of(session: Option<&str>, turn: Option<u32>) -> String {
+    let chat = session.map(|session| match ChatId::of_session(session) {
+        Some(_) => "a chat".to_owned(),
+        None => format!("the chat {}", shown::one_line(session, 40)),
+    });
+    match (chat, turn) {
+        (Some(chat), Some(turn)) => format!(", in turn {turn} of {chat}"),
+        (Some(chat), None) => format!(", in {chat}"),
+        (None, _) => String::new(),
+    }
+}
+
+/// When something was done, as it follows the rest.
+fn when(stamp: &str, now: u64) -> String {
+    match format::ago(stamp, now) {
         ago if ago.is_empty() => ago,
         ago => format!(", {ago}"),
+    }
+}
+
+/// What was done to a fact, by whom, where and when.
+fn done(event: &FactEvent, now: u64) -> String {
+    let did = match event.action {
+        FactAction::Saved => "Saved",
+        FactAction::Updated => "Corrected",
+        FactAction::Forgotten => "Forgotten",
+        FactAction::Erased => "Erased",
     };
+    format!(
+        "{did} by {}{}{}{}",
+        who(event.by),
+        place(event.app.as_deref()),
+        turn_of(event.session.as_deref(), event.turn),
+        when(&event.at, now)
+    )
+}
+
+/// What stands in the place of the words when there are none.
+const fn without_words(action: FactAction) -> &'static str {
+    match action {
+        FactAction::Erased => "What it said was erased from its earlier lines.",
+        FactAction::Saved | FactAction::Updated | FactAction::Forgotten => {
+            "What it said is erased."
+        }
+    }
+}
+
+/// Who wrote a fact and when.
+fn about(fact: &Fact, now: u64) -> String {
     let saved = format!(
-        "Saved by {}{place}{}",
+        "Saved by {}{}{}",
         who(fact.source.origin),
-        when(&fact.created_at)
+        place(fact.source.app.as_deref()),
+        when(&fact.created_at, now)
     );
     let changed = fact.updated_at.as_deref().map(|at| {
         let by = fact
             .updated_by
             .map_or_else(String::new, |origin| format!(" by {}", who(origin)));
-        format!("corrected{by}{}", when(at))
+        format!("corrected{by}{}", when(at, now))
     });
     [Some(saved), changed]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// What is said when older copies of a file still have what was erased.
+fn copies_left(copies: usize) -> String {
+    let (files, have) = if copies == 1 {
+        ("one older file".to_owned(), "has")
+    } else {
+        (format!("{copies} older files"), "have")
+    };
+    format!(
+        "{files} could not be reached and still {have} it. It is erased there when project memory \
+         is next opened."
+    )
 }
 
 /// What came of a change, in the window's words.
@@ -121,20 +226,21 @@ fn came_of_it(outcome: &Outcome) -> String {
         Outcome::Forgotten { history, .. } => match history {
             History::Kept => "Forgotten. What it said is still in its history.".to_owned(),
             History::Erased => "Forgotten, and what it said is erased from its history.".to_owned(),
-            History::CopiesLeft(copies) => format!(
-                "Forgotten and erased, but {} could not be reached and still {} it. It is erased \
-                 there when project memory is next opened.",
-                if *copies == 1 {
-                    "one older file".to_owned()
-                } else {
-                    format!("{copies} older files")
-                },
-                if *copies == 1 { "has" } else { "have" },
-            ),
+            History::CopiesLeft(copies) => {
+                format!("Forgotten and erased, but {}", copies_left(*copies))
+            }
             History::NotErased(why) => format!(
                 "Forgotten, but what it said could not be erased from its history: {}",
                 shown::one_line(why, REASON_MAX)
             ),
+        },
+        Outcome::Erased(history) => match history {
+            History::CopiesLeft(copies) => format!("Erased, but {}", copies_left(*copies)),
+            History::NotErased(why) => format!(
+                "What it said could not be erased: {}",
+                shown::one_line(why, REASON_MAX)
+            ),
+            History::Kept | History::Erased => "Done.".to_owned(),
         },
         Outcome::NotDone(why) => match why {
             Why::Gone => "Nothing was done: that fact is not there any more.".to_owned(),
@@ -161,6 +267,7 @@ const fn went_wrong(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::NotDone(_)
+            | Outcome::Erased(History::CopiesLeft(_) | History::NotErased(_))
             | Outcome::Forgotten {
                 history: History::CopiesLeft(_) | History::NotErased(_),
                 ..
@@ -239,6 +346,16 @@ struct Asked {
     typed: bool,
 }
 
+/// Whose history the person is reading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reading {
+    /// That of all facts, those that are gone too, in the place of the
+    /// facts.
+    All,
+    /// That of one fact, under it.
+    Of(MemoryId),
+}
+
 /// The facts of the project, for the person to go through.
 pub(super) struct FactsPanel {
     intents: Intents,
@@ -250,6 +367,16 @@ pub(super) struct FactsPanel {
     forgetting: Option<MemoryId>,
     /// The tags whose facts the person wants to see. All facts without any.
     only: Vec<String>,
+    /// `None` while they read no history.
+    reading: Option<Reading>,
+    /// How many lines of the history of all facts are drawn at most.
+    lines: usize,
+    /// The fact whose words the person may be about to erase.
+    erasing: Option<MemoryId>,
+    /// The fact whose words they had erased last.
+    erased: Option<MemoryId>,
+    /// Whether they want to see the other projects.
+    elsewhere: bool,
     /// `None` once the person has gone on to something else.
     asked: Option<Asked>,
     /// What takes the keyboard when a field is put away.
@@ -284,6 +411,11 @@ impl FactsPanel {
             draft: None,
             forgetting: None,
             only: Vec::new(),
+            reading: None,
+            lines: LINES,
+            erasing: None,
+            erased: None,
+            elsewhere: false,
             asked: None,
             rest,
             _feed: listening,
@@ -297,6 +429,7 @@ impl FactsPanel {
         // The actor was started again and knows nothing of this window.
         if self.showing && !self.view.open {
             self.intents.send(Intent::Open);
+            self.intents.send(Intent::ShowPast(self.reading.is_some()));
         }
         let refused = matches!(self.view.outcome, Some(Outcome::NotDone(_)));
         if settled && !refused && self.asked.is_some_and(|asked| asked.typed) {
@@ -317,6 +450,21 @@ impl FactsPanel {
         if self.forgetting.as_ref().is_some_and(|id| !there(id)) {
             self.forgetting = None;
         }
+        if matches!(&self.reading, Some(Reading::Of(id)) if !there(id)) {
+            // What came of forgetting it is still to be read.
+            self.reading = None;
+            self.intents.send(Intent::ShowPast(false));
+        }
+        cx.notify();
+    }
+
+    /// Shows the history the person wants to read, or none.
+    fn read(&mut self, reading: Option<Reading>, cx: &mut Context<Self>) {
+        self.intents.send(Intent::ShowPast(reading.is_some()));
+        self.reading = reading;
+        self.lines = LINES;
+        self.erasing = None;
+        self.asked = None;
         cx.notify();
     }
 
@@ -336,6 +484,10 @@ impl FactsPanel {
         self.draft = None;
         self.forgetting = None;
         self.only.clear();
+        self.reading = None;
+        self.lines = LINES;
+        self.erasing = None;
+        self.elsewhere = false;
         self.asked = None;
         self.intents.send(Intent::Close);
         cx.notify();
@@ -455,6 +607,17 @@ impl FactsPanel {
             erase,
         };
         self.send(change, Asked { row, typed: false }, cx);
+    }
+
+    /// Has what a fact that is gone said erased from its history.
+    fn erase(&mut self, fact: MemoryId, cx: &mut Context<Self>) {
+        self.erasing = None;
+        self.erased = Some(fact.clone());
+        let asked = Asked {
+            row: 0,
+            typed: false,
+        };
+        self.send(Change::Erase { fact }, asked, cx);
     }
 
     fn send(&mut self, change: Change, asked: Asked, cx: &mut Context<Self>) {
@@ -626,7 +789,9 @@ impl FactsPanel {
             self.question(fact, palette, cx)
         } else {
             let (to_correct, to_forget) = (fact.clone(), fact.id.clone());
-            h_flex()
+            let this_one = Reading::Of(fact.id.clone());
+            let read = self.reading.as_ref() == Some(&this_one);
+            let buttons = h_flex()
                 .gap(space::S3)
                 .child(
                     Button::new(SharedString::from(format!("fact-correct-{handle}")))
@@ -650,6 +815,25 @@ impl FactsPanel {
                             cx.notify();
                         })),
                 )
+                .child(
+                    Button::new(SharedString::from(format!("fact-history-{handle}")))
+                        .label("History")
+                        .accessibility_label(if read {
+                            "Hide the history of this fact"
+                        } else {
+                            "Show the history of this fact"
+                        })
+                        .ghost()
+                        .xsmall()
+                        .selected(read)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.read((!read).then(|| this_one.clone()), cx);
+                        })),
+                );
+            v_flex()
+                .gap(space::S2)
+                .child(buttons)
+                .children(read.then(|| self.history_of(&fact.id, now, palette, cx)))
         };
         v_flex()
             .gap(space::S2)
@@ -663,6 +847,191 @@ impl FactsPanel {
             .child(line(about(fact, now), palette.mute))
             .children(self.tags(fact, cx))
             .child(below)
+    }
+
+    /// One line of history: what was done, and what the fact said then.
+    fn past_line(event: &FactEvent, now: u64, palette: Palette) -> Div {
+        let tags: Vec<String> = event.tags.iter().map(|tag| tag_shown(tag)).collect();
+        let words = event.content.as_ref().map_or_else(
+            || line(without_words(event.action), palette.mute),
+            |content| div().typeset(Type::META).child(make_safe(content)),
+        );
+        v_flex()
+            .gap(space::S1)
+            .pl(space::S3)
+            .border_l_1()
+            .border_color(palette.line)
+            .child(line(done(event, now), palette.mute))
+            .child(words)
+            .children((!tags.is_empty()).then(|| line(tags.join(" "), palette.mute)))
+    }
+
+    /// What stands in the place of a history that is not there to read.
+    fn no_past(past: Option<&Past>, palette: Palette, cx: &Context<Self>) -> Div {
+        let Some(Past::Unread(why)) = past else {
+            return line("Reading the history…", palette.mute);
+        };
+        let why = shown::one_line(why, REASON_MAX);
+        v_flex()
+            .gap(space::S3)
+            .child(line(
+                format!("The history could not be read: {why}"),
+                palette.warn,
+            ))
+            .child(
+                h_flex().child(
+                    Button::new("past-again")
+                        .label("Try again")
+                        .accessibility_label("Try to read the history again")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.intents.send(Intent::ShowPast(true));
+                        })),
+                ),
+            )
+    }
+
+    /// The history of one fact, the newest first.
+    fn history_of(&self, fact: &MemoryId, now: u64, palette: Palette, cx: &Context<Self>) -> Div {
+        let Some(Past::Read(events)) = &self.view.past else {
+            return Self::no_past(self.view.past.as_ref(), palette, cx);
+        };
+        v_flex().gap(space::S3).children(
+            done_to(events, fact)
+                .rev()
+                .map(|event| Self::past_line(event, now, palette)),
+        )
+    }
+
+    /// What the person can do about the words of a fact that is gone: have
+    /// them erased, after a question.
+    fn eraser(&self, fact: &MemoryId, palette: Palette, cx: &Context<Self>) -> Div {
+        let (id, to_erase) = (fact.as_ref().to_owned(), fact.clone());
+        if self.erasing.as_ref() != Some(fact) {
+            return h_flex().child(
+                Button::new(SharedString::from(format!("past-erase-{id}")))
+                    .label("Erase what it said")
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.erasing = Some(to_erase.clone());
+                        this.asked = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        v_flex()
+            .gap(space::S2)
+            .child(line(SURE_TO_ERASE, palette.warn))
+            .child(
+                h_flex()
+                    .gap(space::S3)
+                    .child(
+                        Button::new(SharedString::from(format!("past-erase-yes-{id}")))
+                            .label("Erase")
+                            .accessibility_label("Erase what this fact said")
+                            .outline()
+                            .xsmall()
+                            .disabled(self.view.changing)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.erase(to_erase.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("past-keep")
+                            .label("Keep")
+                            .accessibility_label("Keep what this fact said")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.erasing = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// The history of all facts, the newest first.
+    fn history(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let back = h_flex().child(
+            Button::new("past-hide")
+                .label("Back to the facts")
+                .outline()
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| this.read(None, cx))),
+        );
+        let page = v_flex().gap(space::S4).child(back);
+        let Some(Past::Read(events)) = &self.view.past else {
+            return page.child(Self::no_past(self.view.past.as_ref(), palette, cx));
+        };
+        let now = format::now();
+        let news = self
+            .news()
+            .and_then(|(_, outcome)| Some((self.erased.as_ref()?, outcome)));
+        let lines = events.iter().rev().take(self.lines).map(|event| {
+            let gone = event.action == FactAction::Forgotten;
+            Self::past_line(event, now, palette)
+                .children(
+                    can_be_erased(events, event).then(|| self.eraser(&event.fact, palette, cx)),
+                )
+                .children(
+                    news.filter(|(fact, _)| gone && **fact == event.fact)
+                        .map(|(_, outcome)| said(outcome, palette)),
+                )
+        });
+        let older = events.len().saturating_sub(self.lines);
+        page.child(line(how_many_changes(events.len()), palette.mute))
+            .children(lines)
+            .children((older > 0).then(|| {
+                h_flex().child(
+                    Button::new("past-older")
+                        .label("Show older changes")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lines += LINES;
+                            cx.notify();
+                        })),
+                )
+            }))
+    }
+
+    /// The other projects that have facts.
+    fn others(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let projects = &self.view.elsewhere;
+        let home = chrome::home();
+        let lines = projects.iter().filter(|_| self.elsewhere).map(|project| {
+            div()
+                .typeset(Type::META)
+                .child(make_safe(&elsewhere_line(project, home.as_deref())))
+        });
+        (!projects.is_empty()).then(|| {
+            v_flex()
+                .gap(space::S2)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(space::S3)
+                        .child(line(how_many_elsewhere(projects.len()), palette.mute))
+                        .child(
+                            Button::new("facts-elsewhere")
+                                .label(if self.elsewhere { "Hide" } else { "Show" })
+                                .accessibility_label(if self.elsewhere {
+                                    "Hide the other projects"
+                                } else {
+                                    "Show the other projects"
+                                })
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.elsewhere = !this.elsewhere;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(lines)
+        })
     }
 
     /// The facts, the newest first, with what came of the latest change
@@ -685,15 +1054,27 @@ impl FactsPanel {
             .filter(|draft| !matches!(draft.purpose, Purpose::Correct(..)));
         let add = new.map_or_else(
             || {
-                h_flex().child(
-                    Button::new("fact-add")
-                        .label("Add a fact")
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.write(None, window, cx);
-                        })),
-                )
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .child(
+                        Button::new("fact-add")
+                            .label("Add a fact")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.write(None, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("past-show")
+                            .label("Show what was changed")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.read(Some(Reading::All), cx);
+                            })),
+                    )
             },
             |draft| self.editor(draft, palette, cx),
         );
@@ -704,6 +1085,7 @@ impl FactsPanel {
             .child(add)
             .children(self.narrowed(facts, palette, cx))
             .children(parts)
+            .children(self.others(palette, cx))
     }
 
     /// Why the facts could not be read, and another try.
@@ -768,6 +1150,7 @@ impl Render for FactsPanel {
         );
         let body = match (&self.view.unread, &self.view.facts) {
             (Some(why), _) => Self::unread(why, palette, cx),
+            (None, Some(_)) if self.reading == Some(Reading::All) => self.history(palette, cx),
             (None, Some(facts)) => self.list(facts, palette, cx),
             (None, None) => line("Reading what is remembered…", palette.mute),
         };
@@ -822,6 +1205,59 @@ mod tests {
             about(&other, 3 * 3_600),
             "Saved by a model in acton-ai, 3 h ago · corrected by you, 1 h ago"
         );
+    }
+
+    fn event(extra: &serde_json::Value) -> FactEvent {
+        let mut whole = json!({
+            "id": acton_ai::types::MemoryChangeId::new(),
+            "fact": MemoryId::new(),
+            "project": "/work",
+            "action": "saved",
+            "content": "Tabs.",
+            "by": "person",
+            "app": APP,
+            "revision": 1,
+            "at": "1970-01-01T00:00:00Z",
+        });
+        for (name, value) in extra.as_object().into_iter().flatten() {
+            whole[name] = value.clone();
+        }
+        serde_json::from_value(whole).expect("it is a line of history")
+    }
+
+    #[test]
+    fn a_line_of_history_says_who_did_what_where_and_when() {
+        let says = |extra| done(&event(&extra), 3 * 3_600);
+        assert_eq!(says(json!({})), "Saved by you in this app, 3 h ago");
+        assert_eq!(
+            says(json!({
+                "action": "updated", "by": "model", "app": "acton-ai",
+                "session": "main", "turn": 3,
+            })),
+            "Corrected by a model in acton-ai, in turn 3 of the chat main, 3 h ago"
+        );
+        let ours = ChatId::new().to_string();
+        assert_eq!(
+            says(json!({ "action": "forgotten", "by": "model", "session": ours, "turn": 1 })),
+            "Forgotten by a model in this app, in turn 1 of a chat, 3 h ago"
+        );
+        assert_eq!(
+            says(json!({ "action": "erased", "app": null, "at": "?" })),
+            "Erased by you"
+        );
+    }
+
+    #[test]
+    fn another_project_is_named_as_a_person_writes_it() {
+        let named = |facts| {
+            let project = Elsewhere {
+                project: Arc::from("/home/dana/demo"),
+                facts,
+            };
+            elsewhere_line(&project, Some(Path::new("/home/dana")))
+        };
+        assert_eq!(named(1), "~/demo: 1 fact");
+        assert_eq!(named(3), "~/demo: 3 facts");
     }
 
     #[test]

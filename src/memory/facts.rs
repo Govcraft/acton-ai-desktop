@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use acton_ai::memory::facts::search_facts;
-use acton_ai::memory::{Fact, FactError};
+use acton_ai::memory::{Fact, FactAction, FactError, FactEvent};
 use acton_ai::types::MemoryId;
 
 /// What a person can do to the facts. A fact is named by its ID and by the
@@ -40,6 +40,11 @@ pub enum Change {
         /// Whether what it said goes from its history too.
         erase: bool,
     },
+    /// Have what a fact that is gone once said erased from its history.
+    Erase {
+        /// The fact.
+        fact: MemoryId,
+    },
 }
 
 /// What came of a change.
@@ -58,6 +63,8 @@ pub enum Outcome {
         /// What became of its history.
         history: History,
     },
+    /// What a fact that was gone already once said was to be erased.
+    Erased(History),
     /// Nothing was done.
     NotDone(Why),
 }
@@ -104,6 +111,26 @@ pub enum History {
     NotErased(Arc<str>),
 }
 
+/// What was ever done to the facts, as far as it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Past {
+    /// The first look has not come back.
+    Reading,
+    /// Every save, correction and forgetting, the oldest first.
+    Read(Arc<[FactEvent]>),
+    /// Why it could not be read.
+    Unread(Arc<str>),
+}
+
+/// A project that facts are saved for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// Its folder.
+    pub project: Arc<str>,
+    /// How many facts it has.
+    pub facts: usize,
+}
+
 /// What a front end shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FactsView {
@@ -115,6 +142,11 @@ pub struct FactsView {
     pub facts: Option<Arc<[Fact]>>,
     /// Why they could not be read.
     pub unread: Option<Arc<str>>,
+    /// What was done to them. `None` while nobody wants to see it.
+    pub past: Option<Past>,
+    /// The other projects that have facts, as they were when this one's
+    /// were opened.
+    pub elsewhere: Arc<[Elsewhere]>,
     /// Whether a change is being made. Another one waits for it.
     pub changing: bool,
     /// What came of the latest change.
@@ -133,6 +165,13 @@ pub enum Event {
     Closed,
     /// They were read, or could not be.
     Read(Result<Arc<[Fact]>, Arc<str>>),
+    /// The other projects with facts were read.
+    ElsewhereRead(Arc<[Elsewhere]>),
+    /// A front end shows what was done to the facts, or shows it no more.
+    PastWanted(bool),
+    /// What was done to them was read, or could not be. The number is the
+    /// one of the [`Effect::ReadPast`] that asked for it.
+    PastRead(u64, Result<Arc<[FactEvent]>, Arc<str>>),
     /// The person wants something changed.
     Wanted(Change),
     /// A change has come to its end.
@@ -146,24 +185,39 @@ pub enum Effect {
     Follow,
     /// Follow them no more.
     LetGo,
+    /// Read what was done to them, and answer with this number.
+    ReadPast(u64),
     /// Make this change.
     Make(Change),
 }
 
 /// The facts as they are known here.
 #[derive(Clone, Debug, Default)]
-pub struct FactsState(FactsView);
+pub struct FactsState {
+    view: FactsView,
+    /// How often what was done to the facts was asked for. Only the latest
+    /// answer counts: an older one can come in after it.
+    looks: u64,
+}
 
 impl FactsState {
     /// What a front end shows.
     #[must_use]
     pub fn view(&self) -> FactsView {
-        self.0.clone()
+        self.view.clone()
+    }
+
+    /// Has what was done to the facts read again, if somebody wants to see
+    /// it. What is known of it stays until then.
+    fn look_back(&mut self) -> Option<Effect> {
+        self.view.past.as_ref()?;
+        self.looks += 1;
+        Some(Effect::ReadPast(self.looks))
     }
 
     /// Takes in an event and says what is to be done.
     pub fn apply(&mut self, event: Event) -> Option<Effect> {
-        let view = &mut self.0;
+        let view = &mut self.view;
         match event {
             // Asked for again after they could not be read, too.
             Event::Opened if !view.open || view.unread.is_some() => {
@@ -184,10 +238,33 @@ impl FactsState {
             Event::Read(Ok(facts)) => {
                 view.facts = Some(facts);
                 view.unread = None;
-                None
+                self.look_back()
             }
             Event::Read(Err(why)) => {
                 view.unread = Some(why);
+                None
+            }
+            Event::ElsewhereRead(projects) => {
+                if view.open {
+                    view.elsewhere = projects;
+                }
+                None
+            }
+            // Asked for again after it could not be read, too.
+            Event::PastWanted(true)
+                if view.open && matches!(view.past, None | Some(Past::Unread(_))) =>
+            {
+                view.past = Some(Past::Reading);
+                self.look_back()
+            }
+            Event::PastWanted(false) => {
+                view.past = None;
+                None
+            }
+            Event::PastRead(look, read) => {
+                if look == self.looks && view.past.is_some() {
+                    view.past = Some(read.map_or_else(Past::Unread, Past::Read));
+                }
                 None
             }
             Event::Wanted(change) if !view.changing => {
@@ -203,9 +280,9 @@ impl FactsState {
                     view.facts = Some(after(facts, &outcome));
                 }
                 view.outcome = view.open.then_some(outcome);
-                None
+                self.look_back()
             }
-            Event::Opened | Event::Closed | Event::Wanted(_) => None,
+            Event::Opened | Event::Closed | Event::PastWanted(true) | Event::Wanted(_) => None,
         }
     }
 }
@@ -241,6 +318,25 @@ pub fn tagged<'a>(facts: &'a [Fact], tags: &[String]) -> Vec<&'a Fact> {
         .collect()
 }
 
+/// What was done to `fact`, out of what was done to all of them.
+pub fn done_to<'a>(
+    events: &'a [FactEvent],
+    fact: &'a MemoryId,
+) -> impl DoubleEndedIterator<Item = &'a FactEvent> {
+    events.iter().filter(move |event| event.fact == *fact)
+}
+
+/// Whether `event` is where a person can have what a fact said erased: the
+/// fact is gone since then, and its history still has the words.
+#[must_use]
+pub fn can_be_erased(events: &[FactEvent], event: &FactEvent) -> bool {
+    event.action == FactAction::Forgotten
+        && event.content.is_some()
+        && done_to(events, &event.fact)
+            .next_back()
+            .is_some_and(|last| last.id == event.id)
+}
+
 /// `facts` as they are after `outcome`.
 fn after(facts: &Arc<[Fact]>, outcome: &Outcome) -> Arc<[Fact]> {
     match outcome {
@@ -259,7 +355,7 @@ fn after(facts: &Arc<[Fact]>, outcome: &Outcome) -> Arc<[Fact]> {
             .filter(|fact| &fact.id != gone)
             .cloned()
             .collect(),
-        Outcome::AlreadySaved(_) | Outcome::NotDone(_) => Arc::clone(facts),
+        Outcome::AlreadySaved(_) | Outcome::Erased(_) | Outcome::NotDone(_) => Arc::clone(facts),
     }
 }
 
@@ -381,6 +477,91 @@ mod tests {
 
         assert_eq!(state.apply(Event::Opened), Some(Effect::Follow));
         assert_eq!(state.view().unread, None);
+    }
+
+    fn event(fact: &MemoryId, action: &str, content: Option<&str>) -> FactEvent {
+        serde_json::from_value(json!({
+            "id": acton_ai::types::MemoryChangeId::new(),
+            "fact": fact,
+            "project": "/work",
+            "action": action,
+            "content": content,
+            "by": "person",
+            "revision": 1,
+            "at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("it is a line of history")
+    }
+
+    #[test]
+    fn the_history_is_read_only_while_it_is_wanted_and_again_after_a_change() {
+        let past: Arc<[FactEvent]> = Arc::from([event(&MemoryId::new(), "saved", Some("Tabs."))]);
+        let mut state = FactsState::default();
+        // Nobody shows the facts yet.
+        assert_eq!(state.apply(Event::PastWanted(true)), None);
+
+        state.apply(Event::Opened);
+        assert_eq!(
+            state.apply(Event::PastWanted(true)),
+            Some(Effect::ReadPast(1))
+        );
+        assert_eq!(state.view().past, Some(Past::Reading));
+        assert_eq!(state.apply(Event::PastWanted(true)), None);
+
+        // Something changes before the first answer, which is then too old.
+        let facts = Event::Read(Ok(Arc::from([])));
+        assert_eq!(state.apply(facts), Some(Effect::ReadPast(2)));
+        state.apply(Event::PastRead(1, Ok(Arc::from([]))));
+        assert_eq!(state.view().past, Some(Past::Reading));
+        state.apply(Event::PastRead(2, Ok(Arc::clone(&past))));
+        assert_eq!(state.view().past, Some(Past::Read(Arc::clone(&past))));
+
+        // What is known stays while it is read again.
+        let settled = Event::Settled(Outcome::Saved(fact("Spaces.", 1)));
+        assert_eq!(state.apply(settled), Some(Effect::ReadPast(3)));
+        assert_eq!(state.view().past, Some(Past::Read(past)));
+
+        assert_eq!(state.apply(Event::PastWanted(false)), None);
+        state.apply(Event::PastRead(3, Ok(Arc::from([]))));
+        assert_eq!(state.view().past, None);
+        assert_eq!(state.apply(Event::Read(Ok(Arc::from([])))), None);
+    }
+
+    #[test]
+    fn a_history_that_could_not_be_read_can_be_asked_for_again() {
+        let mut state = open_with(&[]);
+        state.apply(Event::PastWanted(true));
+        state.apply(Event::PastRead(1, Err(Arc::from("the file is busy"))));
+        assert_eq!(
+            state.view().past,
+            Some(Past::Unread(Arc::from("the file is busy")))
+        );
+        assert_eq!(
+            state.apply(Event::PastWanted(true)),
+            Some(Effect::ReadPast(2))
+        );
+        assert_eq!(state.view().past, Some(Past::Reading));
+
+        state.apply(Event::Closed);
+        assert_eq!(state.view().past, None);
+    }
+
+    #[test]
+    fn only_the_words_of_a_fact_that_is_gone_can_be_erased() {
+        let (gone, kept, erased) = (MemoryId::new(), MemoryId::new(), MemoryId::new());
+        let events = [
+            event(&gone, "saved", Some("Tabs.")),
+            event(&kept, "saved", Some("Spaces.")),
+            event(&erased, "forgotten", None),
+            event(&gone, "forgotten", Some("Tabs.")),
+            event(&erased, "erased", None),
+        ];
+        let can: Vec<bool> = events
+            .iter()
+            .map(|event| can_be_erased(&events, event))
+            .collect();
+        assert_eq!(can, [false, false, false, true, false]);
+        assert_eq!(done_to(&events, &gone).count(), 2);
     }
 
     #[test]
