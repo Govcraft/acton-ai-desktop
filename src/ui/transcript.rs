@@ -9,6 +9,7 @@
 //! looks the same wherever it is drawn.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use acton_ai::approval::make_safe;
 use acton_ai::tools::{HowRead, Source};
@@ -542,15 +543,53 @@ fn receipt_line(row: &Row) -> Option<String> {
                 .join(" · "),
         ),
         (Ending::Complete, None) => None,
-        (Ending::Stopped, _) => Some("stopped by you · what had arrived is kept".to_owned()),
-        (Ending::Left, _) => Some("you left the chat · what had arrived is kept".to_owned()),
-        (Ending::CutOff, _) => {
-            Some("cut off when the app ended · its last words may be missing".to_owned())
-        }
-        (Ending::Failed(reason), _) => Some(format!("failed · {}", format::plain(reason))),
+        (Ending::Stopped, _) => Some(broke_off(row, "stopped by you · what had arrived is kept")),
+        (Ending::Left, _) => Some(broke_off(
+            row,
+            "you left the chat · what had arrived is kept",
+        )),
+        (Ending::CutOff, _) => Some(broke_off(
+            row,
+            "cut off when the app ended · its last words may be missing",
+        )),
+        (Ending::Failed(reason), _) => Some(broke_off(
+            row,
+            &format!("failed · {}", format::plain(reason)),
+        )),
         (Ending::Unanswered, _) => Some("no answer on record for this turn".to_owned()),
     }
 }
+
+/// How a turn ended that did not run to its end, and what is known of what
+/// it took. Its tokens and its cost are not: nobody reports what the request
+/// used that broke off.
+///
+/// What it took stands in a paragraph of its own under a `reason`, which can
+/// be long and is what the person has to read.
+fn broke_off(row: &Row, how: &str) -> String {
+    let after = row.elapsed.filter(|took| *took >= WORTH_SAYING);
+    let after = after.map(|elapsed| format!("after {}", format::took(elapsed)));
+    let turn = row.turn.as_ref();
+    let took: Vec<String> = after
+        .into_iter()
+        .chain(format::tool_count(&row.tools))
+        .chain((!row.asked_of.is_empty()).then(|| row.asked_of.to_string()))
+        .chain(turn.map(|turn| format!("turn `{}`", format::id_tail(&turn.to_string()))))
+        .collect();
+    let took = (!took.is_empty()).then(|| took.join(" · "));
+    let between = match row.ending {
+        Ending::Failed(_) => "\n\n",
+        _ => " · ",
+    };
+    [Some(how.to_owned()), took]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(between)
+}
+
+/// Less time than this would read "0.0s".
+const WORTH_SAYING: Duration = Duration::from_millis(100);
 
 /// What a finished turn took, between two dashed rules. The line is a text
 /// view, so it can be selected and copied like the answer above it.
@@ -638,6 +677,7 @@ fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
 #[cfg(test)]
 mod tests {
     use acton_ai::session::note::{Agents, Bill};
+    use acton_ai::types::TurnId;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -746,6 +786,46 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some("cut off when the app ended · its last words may be missing")
+        );
+    }
+
+    #[test]
+    fn a_turn_that_broke_off_says_what_is_known_of_what_it_took() {
+        let turn = TurnId::new();
+        let tail = format::id_tail(&turn.to_string());
+        let row = |ending, elapsed| Row {
+            asked_of: Arc::from("qwen3:8b"),
+            elapsed,
+            turn: Some(turn.clone()),
+            ..answer(ending, None)
+        };
+        let after = Some(Duration::from_secs(38));
+
+        assert_eq!(
+            receipt_line(&row(Ending::Stopped, after)),
+            Some(format!(
+                "stopped by you · what had arrived is kept · after 38s · qwen3:8b · turn `{tail}`"
+            ))
+        );
+        assert_eq!(
+            receipt_line(&row(Ending::Failed(Arc::from("no route")), after)),
+            Some(format!(
+                "failed · no route\n\nafter 38s · qwen3:8b · turn `{tail}`"
+            ))
+        );
+        // Too short to be a figure.
+        let at_once = Some(Duration::from_millis(40));
+        assert_eq!(
+            receipt_line(&row(Ending::Failed(Arc::from("no route")), at_once)),
+            Some(format!("failed · no route\n\nqwen3:8b · turn `{tail}`"))
+        );
+        // One of a chat that was opened again.
+        assert_eq!(
+            receipt_line(&row(Ending::CutOff, None)),
+            Some(format!(
+                "cut off when the app ended · its last words may be missing · qwen3:8b · \
+                 turn `{tail}`"
+            ))
         );
     }
 

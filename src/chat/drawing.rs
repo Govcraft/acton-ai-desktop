@@ -130,6 +130,9 @@ pub struct OfRow {
     /// Of an answer: how its turn was asked, where there is something to
     /// say about it.
     pub made_with: Option<Arc<MadeWith>>,
+    /// Of an answer that did not run to its end: how long its turn took. The
+    /// engine's row has it for the others only.
+    pub elapsed: Option<Duration>,
     /// Of a command: what it printed, as it was shown. The engine's row has
     /// what the model reads of it, which can be less and has no looks.
     pub output: Option<Output>,
@@ -146,6 +149,7 @@ impl OfRow {
             unseen: row.unseen.clone(),
             unchanged: row.memory.unchanged,
             made_with: row.made_with.clone(),
+            elapsed: row.elapsed,
             output: row.ran.as_ref().map(|ran| ran.output.clone()),
         };
         (found != Self::default()).then_some(found)
@@ -888,6 +892,8 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         skill: None,
         unseen: of.unseen.clone(),
         made_with: of.made_with.clone(),
+        asked_of: Arc::from(model),
+        elapsed: of.elapsed,
         turn: answer.turn.clone(),
     }
 }

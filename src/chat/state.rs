@@ -74,6 +74,8 @@ impl Row {
             skill: None,
             unseen: None,
             made_with: None,
+            asked_of: Arc::default(),
+            elapsed: None,
             said: Arc::default(),
             turn: None,
         }
@@ -211,6 +213,12 @@ pub struct Row {
     /// the setup changed since the turn before, and who took over. It is
     /// not saved with the chat.
     pub made_with: Option<Arc<MadeWith>>,
+    /// The model an answer was asked of, however it ended. Empty where it
+    /// is not known.
+    pub asked_of: Arc<str>,
+    /// How long the turn of an answer took that did not run to its end. The
+    /// others have it on their receipt. It is not saved with the chat.
+    pub elapsed: Option<Duration>,
     /// What the person said while an answer was on its way, in the order
     /// it went in.
     pub said: Arc<[Said]>,

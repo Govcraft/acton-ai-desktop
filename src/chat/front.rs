@@ -1789,6 +1789,9 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
             let setups = &recorded.receipt.setups;
             let made_with = MadeWith::of(recorded.earlier_setup.as_ref(), setups);
             of_row.made_with = made_with.map(Arc::new);
+            if last.result.is_err() {
+                of_row.elapsed = Some(Duration::from_millis(recorded.receipt.duration_ms));
+            }
             Some(Arc::new(ContextAt::of(&last.turn, &recorded.record)))
         }
         Some(Err(why)) => {
