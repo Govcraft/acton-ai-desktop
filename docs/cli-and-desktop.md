@@ -43,6 +43,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Send a picture from anywhere on the computer | Drop its file on the terminal, or paste its path. The path becomes a name behind an `@`, and Ctrl+Z puts it back | Drop the file on the chat, or paste its path or the copied file into the message box. The same happens, and a line under the box says that the picture goes along. For a picture that was copied out of another app and is no file, see the next line |
 | Send a picture you copied out of another app, such as a screenshot | Ctrl+V, or `/paste`. It stands above the box, and Ctrl+Z takes it out. Over SSH only some terminals hand it over | Paste it into the message box. It stands above the box with **Remove** beside it, and goes with your next message, with words or without |
 | See a picture a tool made, such as a graph | Not there: the answer names the file, and you open it yourself | Ask for a graph of something. The picture stands in the answer. It has to be a file in the folder the tools work in. A line under the answer says which ones are not shown, and why |
+| Read code in an answer in colors | Ask for a small Rust program. Keywords, texts, numbers and comments each have a color, in the languages the command knows | The same |
 | Read simple math in an answer | As the model wrote it | Degrees, fractions, powers and the like are written as plain characters, so `$90\%$` reads 90% |
 | Let the model read files | Ask "What is in this folder?" It answers without a question | The same. Click a call's line to see what it was given and what came back |
 | Say yes or no to a change | Ask it to write `notes.txt`, then `y`, `a` or `n` | The same request, then **Allow once**, **Always allow this tool** or **Deny** |
@@ -120,7 +121,6 @@ The app follows edits to the setup file it was started from while it runs, its o
 ## Not in the app yet
 
 - **A word before a move to a model with a smaller context** than the one that answers now, or to one that does not take the effort the chat has. The command says what that means for the chat, and waits for a word. In the app the list of models says how much each reads at once, and nothing is asked.
-- **Colours in the code of an answer.**
 
 ## Different on purpose
 

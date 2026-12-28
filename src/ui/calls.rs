@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use acton_ai::approval::{
-    Change, ChangeKind, Extent, Limits, SETTINGS_TOOL, call_parts, make_safe, outcome,
+    Change, ChangeKind, ChangeRow, Extent, Limits, SETTINGS_TOOL, call_parts, make_safe, outcome,
 };
 use acton_ai::tools::present_plan::{self, PRESENT_PLAN_TOOL};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -400,40 +400,48 @@ pub(super) fn label(text: impl Into<SharedString>, palette: Palette) -> Div {
 
 /// The lines of a change: what goes, what comes, and what stays between.
 fn change(change: &Change, palette: Palette) -> Div {
-    let lines = change.rows.iter().map(|line| {
-        let (sign, color, ground) = match line.kind {
-            ChangeKind::Kept => (" ", palette.mute, None),
-            ChangeKind::Removed => ("−", palette.bad, Some(palette.wash(palette.bad))),
-            ChangeKind::Added => ("+", palette.ok, Some(palette.wash(palette.ok))),
-            // Stands for lines that are not here.
-            _ => (" ", palette.warn, None),
-        };
-        // A long line has its start in one place and its end in another.
-        let text = line.cut.as_ref().map_or_else(
-            || line.text.clone(),
-            |cut| format!("{}{}{}", line.text, cut.note, cut.tail),
+    let lines = change.rows.iter().map(|line| change_row(line, palette));
+    change_box(lines, palette)
+}
+
+/// One line of a change.
+pub(super) fn change_row(line: &ChangeRow, palette: Palette) -> Div {
+    let (sign, color, ground) = match line.kind {
+        ChangeKind::Kept => (" ", palette.mute, None),
+        ChangeKind::Removed => ("−", palette.bad, Some(palette.wash(palette.bad))),
+        ChangeKind::Added => ("+", palette.ok, Some(palette.wash(palette.ok))),
+        // Stands for lines that are not here.
+        _ => (" ", palette.warn, None),
+    };
+    // A long line has its start in one place and its end in another.
+    let text = line.cut.as_ref().map_or_else(
+        || line.text.clone(),
+        |cut| format!("{}{}{}", line.text, cut.note, cut.tail),
+    );
+    let row = h_flex()
+        .items_start()
+        .px(space::S3)
+        .gap(space::S3)
+        .child(div().flex_none().text_color(color).child(sign))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(if line.kind == ChangeKind::Kept {
+                    palette.mute
+                } else {
+                    palette.text
+                })
+                .child(SharedString::from(text)),
         );
-        let row = h_flex()
-            .items_start()
-            .px(space::S3)
-            .gap(space::S3)
-            .child(div().flex_none().text_color(color).child(sign))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(if line.kind == ChangeKind::Kept {
-                        palette.mute
-                    } else {
-                        palette.text
-                    })
-                    .child(SharedString::from(text)),
-            );
-        match ground {
-            Some(ground) => row.bg(ground),
-            None => row,
-        }
-    });
+    match ground {
+        Some(ground) => row.bg(ground),
+        None => row,
+    }
+}
+
+/// What the lines of a change stand in.
+pub(super) fn change_box(lines: impl IntoIterator<Item = Div>, palette: Palette) -> Div {
     v_flex()
         .py(space::S2)
         .rounded(size::RADIUS)
@@ -454,7 +462,7 @@ fn caution(text: impl Into<SharedString>, palette: Palette) -> Div {
 
 /// What stands above the lines of a change: what the call does to the
 /// file, and anything about it the lines alone do not say.
-fn change_heading(lines: &Change, palette: Palette) -> Div {
+pub(super) fn change_heading(lines: &Change, palette: Palette) -> Div {
     let heading = v_flex().gap(space::S1);
     if lines.replaces_file {
         heading

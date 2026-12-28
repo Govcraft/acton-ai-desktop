@@ -11,9 +11,12 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use acton_ai::code;
 use acton_ai::shell::Color;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, FontWeight, Hsla, Pixels, SharedString, Styled, WindowAppearance, px, rgb};
+use gpui_kit::{
+    App, FontWeight, HighlightStyle, Hsla, Pixels, SharedString, Styled, WindowAppearance, px, rgb,
+};
 
 /// The family for text a person or the model wrote.
 pub const SANS: &str = "IBM Plex Sans";
@@ -145,6 +148,26 @@ impl Palette {
             Kind::Green => self.ok,
             Kind::Blue => self.ink,
         }
+    }
+
+    /// How a part of the code in an answer looks. `None` for one that looks
+    /// like the rest of it.
+    #[must_use]
+    pub fn code(self, kind: code::Kind) -> Option<HighlightStyle> {
+        let color = match kind {
+            code::Kind::Keyword | code::Kind::Name | code::Kind::Position => self.ink,
+            code::Kind::Quoted | code::Kind::Added => self.ok,
+            code::Kind::Number => self.warn,
+            code::Kind::Comment => self.mute,
+            code::Kind::Removed => self.bad,
+            _ => return None,
+        };
+        Some(HighlightStyle {
+            color: Some(color),
+            // What tells the language's own words from the names.
+            font_weight: (kind == code::Kind::Keyword).then_some(FontWeight::SEMIBOLD),
+            ..HighlightStyle::default()
+        })
     }
 }
 

@@ -2,20 +2,20 @@
 //! there is to say about the ones it can't draw.
 //!
 //! What an answer names is never loaded from here. The window draws what
-//! the [`gallery`](crate::pictures::gallery) has read, and nothing else.
+//! the engine's [`ChatPictures`](acton_ai::pictures::ChatPictures) has read,
+//! and nothing else.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use acton_ai::mention::WhyLeftOut;
+use acton_ai::pictures::{Hung, Kind, NotShown, Picture, Pictures, Standing};
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Div, Image, ImageCacheError, ImageFormat, ImageSource, SharedUri, div};
 
 use crate::chat::EntryId;
-use crate::pictures::gallery::{Hung, Pictures, Standing};
-use crate::pictures::{Kind, NotShown, Picture};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -89,15 +89,16 @@ impl Album {
             let known = before.and_then(|album| album.drawn.get(&one.name));
             let drawn = match (&one.standing, known) {
                 (Standing::Awaited, _) => Drawn::Awaited,
-                (Standing::Not(_), _) => Drawn::Refused,
                 (Standing::Shown(picture), Some(Drawn::Shown(same, image))) if picture == same => {
                     Drawn::Shown(same.clone(), Arc::clone(image))
                 }
                 (Standing::Shown(picture), _) => {
-                    let bytes = picture.bytes().to_vec();
-                    let image = Image::from_bytes(format_of(picture.kind()), bytes);
-                    Drawn::Shown(picture.clone(), Arc::new(image))
+                    format_of(picture.kind()).map_or(Drawn::Refused, |format| {
+                        let image = Image::from_bytes(format, picture.bytes().to_vec());
+                        Drawn::Shown(picture.clone(), Arc::new(image))
+                    })
                 }
+                _ => Drawn::Refused,
             };
             if let Drawn::Shown(_, image) = &drawn {
                 image.claim_asset(cx);
@@ -106,7 +107,10 @@ impl Album {
         });
         Self {
             drawn: Arc::new(drawn.collect()),
-            says: hung.iter().filter_map(said).collect(),
+            says: hung
+                .iter()
+                .filter_map(|one| said(&one.path, &one.standing, one.changed))
+                .collect(),
         }
     }
 
@@ -119,12 +123,14 @@ impl Album {
     }
 }
 
-const fn format_of(kind: Kind) -> ImageFormat {
+/// What the window decodes a picture as. `None` for a kind it does not know.
+const fn format_of(kind: Kind) -> Option<ImageFormat> {
     match kind {
-        Kind::Jpeg => ImageFormat::Jpeg,
-        Kind::Png => ImageFormat::Png,
-        Kind::Gif => ImageFormat::Gif,
-        Kind::Webp => ImageFormat::Webp,
+        Kind::Jpeg => Some(ImageFormat::Jpeg),
+        Kind::Png => Some(ImageFormat::Png),
+        Kind::Gif => Some(ImageFormat::Gif),
+        Kind::Webp => Some(ImageFormat::Webp),
+        _ => None,
     }
 }
 
@@ -162,16 +168,25 @@ fn refused() -> ImageSource {
     }))
 }
 
-/// What there is to say about a picture, with its path, so that the person
-/// can open the file themselves.
-fn said(hung: &Hung) -> Option<String> {
-    let path = shown::one_line(&hung.path, PATH_MAX);
-    match &hung.standing {
+/// What there is to say about the picture at `path`, so that the person can
+/// open the file themselves. `changed` says that the file is another one than
+/// when the answer was written.
+fn said(path: &str, standing: &Standing, changed: bool) -> Option<String> {
+    let path = shown::one_line(path, PATH_MAX);
+    match standing {
         Standing::Not(why) => Some(format!("{path} is not shown: {}.", reason(why))),
-        Standing::Shown(_) if hung.changed => Some(format!("{path} has changed since the answer.")),
+        Standing::Shown(picture) if format_of(picture.kind()).is_none() => {
+            Some(format!("{path} is not shown: {UNKNOWN}."))
+        }
+        Standing::Shown(_) if changed => Some(format!("{path} has changed since the answer.")),
         Standing::Shown(_) | Standing::Awaited => None,
+        _ => Some(format!("{path} is not shown: {UNKNOWN}.")),
     }
 }
+
+/// Said where the engine has something this version of the app has no words
+/// for.
+const UNKNOWN: &str = "this version of the app cannot draw it";
 
 /// Why a picture is not shown.
 fn reason(why: &NotShown) -> String {
@@ -210,6 +225,7 @@ fn reason(why: &NotShown) -> String {
             format!("it is too large to draw, at {width} by {height}{frames}")
         }
         NotShown::PutAway => "only the newest pictures of a long chat are kept".to_owned(),
+        _ => UNKNOWN.to_owned(),
     }
 }
 
@@ -230,18 +246,9 @@ pub(super) fn after(album: Option<&Album>, palette: Palette) -> Option<Div> {
 mod tests {
     use super::*;
 
-    fn hung(path: &str, standing: Standing) -> Hung {
-        Hung {
-            name: Arc::from(path),
-            path: Arc::from(path),
-            standing,
-            changed: false,
-        }
-    }
-
     #[test]
     fn a_picture_that_is_not_shown_is_named_with_its_path_and_why() {
-        let says = |why| said(&hung("out/plot.png", Standing::Not(why)));
+        let says = |why| said("out/plot.png", &Standing::Not(why), false);
         assert_eq!(
             says(NotShown::Refused(WhyLeftOut::NotAPicture)).as_deref(),
             Some("out/plot.png is not shown: it is not a JPEG, PNG, GIF or WebP picture.")
@@ -255,7 +262,7 @@ mod tests {
             .as_deref(),
             Some("out/plot.png is not shown: it is too large to draw, at 9000 by 8000.")
         );
-        assert_eq!(said(&hung("out/plot.png", Standing::Awaited)), None);
+        assert_eq!(said("out/plot.png", &Standing::Awaited, false), None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use acton_ai::llm::ReasoningEffort;
 use serde_json::{Value, json};
 
 use crate::setup::APP;
+use crate::whole_file;
 
 /// The name of the file inside the app's data folder.
 const FILE: &str = "answering.json";
@@ -161,8 +162,8 @@ pub fn read(file: &Path) -> Remembered {
     std::fs::read_to_string(file).map_or_else(|_| Remembered::default(), |text| parse(&text))
 }
 
-/// Remembers a choice. The file is written beside its place and moved in,
-/// so a crash leaves the old choice or the new one and never half of one.
+/// Remembers a choice. A crash leaves the old choice or the new one and never
+/// half of one.
 ///
 /// # Errors
 ///
@@ -172,9 +173,7 @@ pub fn write(file: &Path, remembered: &Remembered) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("the choice has no folder to go in"))?;
     std::fs::create_dir_all(folder)?;
-    let beside = file.with_extension("json.new");
-    std::fs::write(&beside, render(remembered))?;
-    std::fs::rename(&beside, file)
+    whole_file::put(file, &render(remembered))
 }
 
 #[cfg(test)]

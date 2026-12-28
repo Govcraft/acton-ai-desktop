@@ -21,12 +21,14 @@ use acton_ai::launch::LaunchEvent;
 use acton_ai::memory::FactStoreConfig;
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::messages::Message;
+use acton_ai::pictures::{self, ChatPictures, PicturesConfig};
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::session::row;
 use acton_ai::session::sessions::{Session, Sessions};
+use acton_ai::session::view::View;
 use acton_ai::shell::ShellOptions;
 use acton_ai::types::ConversationId;
 use acton_reactive::prelude::*;
@@ -55,7 +57,6 @@ use crate::models::{self, Running};
 use crate::number::Finite;
 use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
 use crate::own_model::{self, Comes, Starts};
-use crate::pictures;
 use crate::plan_first::Guard;
 use crate::program_end::{self, ProgramEnd};
 use crate::records;
@@ -259,6 +260,36 @@ async fn files_of(
         .ok()
 }
 
+/// Starts what has the pictures of the chat's answers ready. `from` is the
+/// folder they are files in, and what reads them there. Without it none can be
+/// shown, and the feed says so of each.
+async fn shown_pictures(
+    runtime: &ActorRuntime,
+    workspace: &SupervisorHandle,
+    chat: watch::Receiver<View>,
+    from: Option<(&Path, mention::Files)>,
+) -> anyhow::Result<pictures::Feed> {
+    let of_the_chat = PicturesConfig::of(chat);
+    let pictures = match from {
+        Some((folder, files)) => of_the_chat.in_folder(folder, files.actor()),
+        None => of_the_chat,
+    };
+    let feed = pictures.feed();
+    let config = ActorConfig::for_supervised_child(
+        "pictures",
+        (**workspace).clone(),
+        Some(runtime.broker()),
+    )
+    .context("the pictures of the chat could not be named")?;
+    workspace
+        .supervise_with::<ChatPictures, _>(runtime, config, move |actor| {
+            ChatPictures::configure(actor, &pictures);
+        })
+        .await
+        .context("the pictures of the chat did not start")?;
+    Ok(feed)
+}
+
 /// The root of the app's own actors. It starts each of them again if one
 /// ever ends by accident.
 #[acton_actor]
@@ -323,7 +354,7 @@ pub struct Engine {
     /// message.
     mentions: Option<mention::Bridge>,
     /// Where the pictures that the answers show are read.
-    hung: pictures::gallery::Feed,
+    hung: pictures::Feed,
     /// What the person's setup has the model told with every message.
     own_instructions: Option<Arc<str>>,
     /// Which of the saved chats this is. The store has it claimed for this
@@ -1240,6 +1271,8 @@ impl Engine {
         };
         let open = opener.open(0, taken.as_ref(), before).await?;
         let is_saved = open.session.name().is_some();
+        // The chat as the front sees it, whichever session it has by then.
+        let (sees, seen) = watch::channel(open.session.view());
         let (stands, standing) = watch::channel(Standing::from(open));
         let config = ActorConfig::for_supervised_child(
             "opening",
@@ -1257,6 +1290,7 @@ impl Engine {
         let start = front::Start {
             ai: ai.clone(),
             standing: standing.clone(),
+            sees,
             reopener: Some(opening),
             chat: saved.clone().filter(|_| taken.is_some()),
             roster: roster.clone(),
@@ -1383,13 +1417,8 @@ impl Engine {
         );
         // The pictures the answers show are read from the model's folder.
         // Nothing else of the chat waits for them.
-        let hung = pictures::gallery::start(
-            &runtime,
-            &workspace,
-            folder.as_deref().zip(pictures),
-            published.subscribe(),
-        )
-        .await?;
+        let hung =
+            shown_pictures(&runtime, &workspace, seen, folder.as_deref().zip(pictures)).await?;
         let config = ActorConfig::for_supervised_child(
             "caller",
             (*workspace).clone(),
@@ -1593,7 +1622,7 @@ impl Engine {
 
     /// The pictures that the chat's answers show.
     #[must_use]
-    pub fn pictures(&self) -> pictures::gallery::Feed {
+    pub fn pictures(&self) -> pictures::Feed {
         self.hung.clone()
     }
 

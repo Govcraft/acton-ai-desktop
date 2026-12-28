@@ -295,7 +295,7 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 - **See what it would do** starts nothing and asks no model. It says which model is asked and where, what the runs cost as far as that is known, what is left of your spend cap, what the tools may do, and where the runs can't be the same as the turn. The button that starts them stands below that, says when it can spend money, and lists what you agree to by pressing it.
 - Each run works on a copy of the chat's folder, so your files stay as they are. A folder that is not in a git repository can't be copied, and the page says what that means.
 - Each answer is held to the checks on the page, kept or not. The page then says how many passed and how little a few runs prove. The turn itself stands above the runs and is not counted. Without checks it says how many answers began the same way.
-- When both ways are compared, the page first says what differs, with both texts of a part of the prompt that changed. The results stand in two columns, and the page says whether the runs show a difference at all. An answer that was cut off at the token limit is in neither rate. A fact that was saved after the chat was opened is not in its prompt, so the runs don't have it, and a change to a skill can't be measured this way.
+- When both ways are compared, the page first says what differs. **Show the change** has the lines of the prompt that went and the ones that came, such as those of an edited `AGENTS.md`. The results stand in two columns, and the page says whether the runs show a difference at all. An answer that was cut off at the token limit is in neither rate. A fact that was saved after the chat was opened is not in its prompt, so the runs don't have it, and a change to a skill can't be measured this way.
 - The chat goes on meanwhile. A line over the message box says how far the runs are, and has **Stop**. Leaving the chat, going back in it, answering with another model or closing the app stops them.
 - The runs are not saved with the chat. Each has a record in the `again` folder beside the chats, which goes when the chat is deleted.
 
@@ -515,6 +515,10 @@ When a tool makes a picture, such as a graph, the model can show it in its answe
 - It shows JPEG, PNG, GIF and WebP files that the model's file tools can read in the folder of the chat. Nothing is loaded from the web, whatever an answer names. A line under the answer says which pictures are not shown and why, with their paths.
 - The chat keeps the path and not the picture. A chat you open again shows the file as it is by then. When it is newer than the answer, a line under the answer says that it has changed since.
 - Simple math is written as plain characters, so `$32^\circ\text{C}$` reads 32°C. What the app does not know stays as the model wrote it, and so do prices and code.
+
+#### Code in an answer
+
+Keywords, texts, numbers and comments in a code block each have a color, where the model names a language that the app knows. In a diff, the lines that come and the ones that go do.
 
 #### Your own commands
 

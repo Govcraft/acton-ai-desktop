@@ -24,12 +24,11 @@
 
 mod attached;
 
-use std::path::Path;
 use std::time::Duration;
 
 use acton_ai::mention::{
     self as engine, FilesFound, FindFiles, Looking, MessagePrepared, PasteRead, PrepareMessage,
-    ProjectFiles, ProjectFilesConfig, ReadPaste, StopFinding, WhyLeftOut,
+    ProjectFiles, ProjectFilesConfig, ReadPaste, StopFinding,
 };
 use acton_ai::session::row::Question;
 use acton_reactive::prelude::*;
@@ -38,8 +37,6 @@ use runtime::mpsc;
 use runtime::sync::{oneshot, watch};
 
 pub use attached::{Attached, Unseen};
-
-use crate::pictures::NotShown;
 
 /// How many files a list has at most. More of them are found by typing on.
 pub const LISTED: usize = 8;
@@ -150,25 +147,10 @@ impl Files {
         }
     }
 
-    /// The picture at `path` in `folder`, which is the one the model's tools
-    /// work in. The engine reads it by the rules for one the person names,
-    /// so it is never a file the tools may not read. There is none in what
-    /// comes back, and no reason either, where no picture file has that path.
-    ///
-    /// # Errors
-    ///
-    /// Says why the file was not read at all.
-    pub(crate) async fn named(
-        &self,
-        folder: &Path,
-        path: &Path,
-    ) -> Result<MessagePrepared, NotShown> {
-        // Only a name that is no text can't be written as a mention.
-        let named = engine::mention_of(folder, &folder.join(path)).ok_or(NotShown::Missing)?;
-        self.ask(PrepareMessage::new(named)).await.map_err(|why| {
-            tracing::warn!(%why, "a picture of an answer could not be read");
-            NotShown::Refused(WhyLeftOut::Unreadable { reason: why })
-        })
+    /// The actor that reads them, for something else of the engine's that
+    /// needs it.
+    pub(crate) fn actor(&self) -> SupervisedChild {
+        self.0.clone()
     }
 
     async fn ask(&self, request: PrepareMessage) -> Result<MessagePrepared, String> {
@@ -299,9 +281,9 @@ async fn read(files: ActorHandle, paste: ReadPaste, answer: oneshot::Sender<Past
 /// what it reads can be made by nothing else.
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::path::Path;
+
     use super::*;
-    use crate::chat::ChatView;
-    use crate::pictures::gallery;
 
     /// The first bytes of a PNG picture, which is all that is looked at.
     pub(crate) const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";
@@ -311,7 +293,6 @@ pub(crate) mod testing {
         pub(crate) files: Files,
         pub(crate) bridge: Bridge,
         runtime: ActorRuntime,
-        supervisor: SupervisorHandle,
         /// The folder goes away with this.
         folder: tempfile::TempDir,
     }
@@ -339,7 +320,6 @@ pub(crate) mod testing {
                 files,
                 bridge,
                 runtime,
-                supervisor,
                 folder,
             }
         }
@@ -347,19 +327,6 @@ pub(crate) mod testing {
         /// Where its files are.
         pub(crate) fn folder(&self) -> &Path {
             self.folder.path()
-        }
-
-        /// The pictures that the answers of `chat` name.
-        pub(crate) async fn gallery(&self, chat: watch::Receiver<ChatView>) -> gallery::Feed {
-            let files = self.files.clone();
-            gallery::start(
-                &self.runtime,
-                &self.supervisor,
-                Some((self.folder(), files)),
-                chat,
-            )
-            .await
-            .expect("the pictures of the chat start")
         }
 
         /// What fits `typed`, once the whole project was looked through.
