@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from acton-ai's main branch at `247c4b97`, on the way to 0.45. The newest release is 0.44.0, and a line says so where the command can do it only after that one. An older `acton-ai` on your machine can lack more: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from acton-ai's main branch at `33e6c8aa`, on the way to 0.45. The newest release is 0.44.0, and a line says so where the command can do it only after that one. An older `acton-ai` on your machine can lack more: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 

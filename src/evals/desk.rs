@@ -14,10 +14,10 @@ use std::time::Duration;
 use acton_ai::audit::ContextSource;
 use acton_ai::config::{ActonAIConfig, CliFileConfig};
 use acton_ai::eval::{
-    DatasetFile, EvalSetup, Evaluation, EvaluationEnding, EvaluationError, EvaluationOver,
-    EvaluationStarted, StartEvaluation, StopEvaluation, TrialFinished, TrialStarted,
+    DatasetFile, EvalSetup, Evaluation, EvaluationEnding, EvaluationOver, EvaluationStarted,
+    StartEvaluation, StopEvaluation, TrialFinished, TrialStarted,
 };
-use acton_ai::instructions::{AgentInstructions, InForceNow};
+use acton_ai::instructions::{AgentInstructions, InForce, InForceNow};
 use acton_ai::job::{JobOverrides, JobSetup};
 use acton_ai::llm::SamplingParams;
 use acton_ai::prelude::ActonAI;
@@ -597,12 +597,11 @@ async fn prepare(
             None => setup,
         }
     };
-    let ready = with_agreed(kit, |told| {
-        (job_setup(kit, choice, &answers, told), setup.clone())
-    })
-    .await;
-    let (evaluation, told, leaves_out) = match ready {
-        Ok(ready) => ready,
+    let agreed = in_force(kit).await;
+    let told: Arc<[ContextSource]> = Arc::from(agreed.sources.as_slice());
+    let job = job_setup(kit, choice, &answers).instructed_by(agreed);
+    let evaluation = match Evaluation::prepare_beside(job, setup, &kit.ai).await {
+        Ok(evaluation) => evaluation,
         Err(error) => {
             if let Some(folder) = folder {
                 put_away(folder).await;
@@ -626,7 +625,7 @@ async fn prepare(
         model: facts.model.map(Arc::from),
         last,
         compares: choice.compares,
-        leaves_out_instructions: leaves_out,
+        leaves_out_instructions: leaves_out(kit, &told).await,
         keeps_results: folder.is_some(),
     };
     let made = Made {
@@ -663,15 +662,15 @@ const fn at_once(location: &ProviderLocation) -> usize {
     }
 }
 
-/// What the engine needs to ask the questions. `told` says whether the
-/// model is told what the `AGENTS.md` files say.
-fn job_setup(kit: &Kit, choice: &Choice, answers: &Answers, told: bool) -> JobSetup {
+/// What the engine needs to ask the questions, but for the `AGENTS.md`
+/// files.
+fn job_setup(kit: &Kit, choice: &Choice, answers: &Answers) -> JobSetup {
     let LaunchedWith { config, file, adds } = kit.with.clone();
     let name = match &choice.asked_as {
         AskedAs::Chat => CHAT,
         AskedAs::Job(name) => name,
     };
-    let config = arranged(config, &choice.asked_as, &kit.prompt, told);
+    let config = arranged(config, &choice.asked_as, &kit.prompt);
     let setup = JobSetup::new(config, name, &kit.folder).building(move |builder| adds(builder));
     let setup = match choice.asked_as {
         AskedAs::Chat => setup.overriding(as_the_chat(answers)),
@@ -687,17 +686,9 @@ fn job_setup(kit: &Kit, choice: &Choice, answers: &Answers, told: bool) -> JobSe
 }
 
 /// The setup's configuration as it is for one asking.
-fn arranged(
-    mut config: ActonAIConfig,
-    asked_as: &AskedAs,
-    prompt: &str,
-    told: bool,
-) -> ActonAIConfig {
-    let cli = config.cli.get_or_insert_with(CliFileConfig::default);
-    if !told {
-        cli.agents_md = Some(false);
-    }
+fn arranged(mut config: ActonAIConfig, asked_as: &AskedAs, prompt: &str) -> ActonAIConfig {
     if *asked_as == AskedAs::Chat {
+        let cli = config.cli.get_or_insert_with(CliFileConfig::default);
         cli.default_system_prompt = Some(prompt.to_owned());
         // A job by that name would be asked in the chat's place.
         if let Some(jobs) = &mut config.jobs {
@@ -722,42 +713,17 @@ fn as_the_chat(answers: &Answers) -> JobOverrides {
     }
 }
 
-/// Prepares it with the `AGENTS.md` files that the person said yes to, or
-/// with none. The engine reads the files itself, so whether what it read is
-/// what they agreed to is looked at afterwards.
-///
-/// With it come the files the model is told, and whether there is one that
-/// it is not.
-async fn with_agreed(
-    kit: &Kit,
-    setups: impl Fn(bool) -> (JobSetup, EvalSetup),
-) -> Result<(Evaluation, Arc<[ContextSource]>, bool), EvaluationError> {
-    let agreed = in_force(kit).await;
-    if !agreed.is_empty() {
-        let (job, setup) = setups(true);
-        let evaluation = Evaluation::prepare_beside(job, setup, &kit.ai).await?;
-        let told = evaluation.facts().instruction_files;
-        if same(&told, &agreed) {
-            return Ok((evaluation, Arc::from(told), false));
-        }
-        shut_down(evaluation).await;
-    }
-    let (job, setup) = setups(false);
-    let evaluation = Evaluation::prepare_beside(job, setup, &kit.ai).await?;
-    Ok((evaluation, Arc::default(), has_instructions(kit).await))
-}
-
 /// The `AGENTS.md` files the person said yes to, as they are now. None when
 /// the engine does not say in time.
-async fn in_force(kit: &Kit) -> Vec<ContextSource> {
+async fn in_force(kit: &Kit) -> InForce {
     let Some(files) = &kit.instructions else {
-        return Vec::new();
+        return InForce::default();
     };
     match files.ask_with_timeout(InForceNow, IN_FORCE_WAIT).await {
-        Ok(said) => said.in_force.sources,
+        Ok(said) => said.in_force,
         Err(error) => {
             tracing::warn!(%error, "which AGENTS.md files are in force was not said");
-            Vec::new()
+            InForce::default()
         }
     }
 }
@@ -765,7 +731,7 @@ async fn in_force(kit: &Kit) -> Vec<ContextSource> {
 /// Whether the files the model would be told are still the ones the person
 /// said yes to.
 async fn still_agreed(kit: &Kit, told: &[ContextSource]) -> bool {
-    told.is_empty() || same(told, &in_force(kit).await)
+    told.is_empty() || same(told, &in_force(kit).await.sources)
 }
 
 /// Whether two lists name the same files with the same text.
@@ -773,14 +739,18 @@ fn same(one: &[ContextSource], other: &[ContextSource]) -> bool {
     one.len() == other.len() && one.iter().all(|source| other.contains(source))
 }
 
-/// Whether there is an `AGENTS.md` that the chat would use.
-async fn has_instructions(kit: &Kit) -> bool {
+/// Whether there is an `AGENTS.md` that the chat would use and that is none
+/// of those the model is `told`.
+async fn leaves_out(kit: &Kit, told: &Arc<[ContextSource]>) -> bool {
     if kit.instructions.is_none() {
         return false;
     }
-    let folder = kit.folder.clone();
+    let (folder, told) = (kit.folder.clone(), Arc::clone(told));
     beside(move || {
-        AgentInstructions::discover(&folder).is_ok_and(|found| !found.context_sources().is_empty())
+        AgentInstructions::discover(&folder).is_ok_and(|found| {
+            let sources = found.context_sources();
+            sources.iter().any(|source| !told.contains(source))
+        })
     })
     .await
     .unwrap_or_default()

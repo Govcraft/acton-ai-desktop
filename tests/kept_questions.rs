@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use acton_ai::agreements::Answer;
 use acton_ai::config::ActonAIConfig;
+use acton_ai::eval::TrialOutcome;
 use acton_ai::record::ContextSent;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::engine::{
     self, Background, Carried, Engine, Launch, Model, Opened, ToolSetup,
 };
-use acton_ai_desktop::evals::came::{Counts, Stands, counts, standing};
+use acton_ai_desktop::evals::came::{Stands, standing};
 use acton_ai_desktop::evals::desk::{EvalsBridge, Intent};
 use acton_ai_desktop::evals::state::{
     AskedAs, Choice, Ending, EvalsView, Found, Over, Plan, Sent, Stage,
@@ -243,10 +244,7 @@ async fn the_questions_are_asked_once_the_person_said_yes() -> Outcome {
     assert_eq!(standing(&view.questions, Stands::Failed), 1);
     assert_eq!(standing(&view.questions, Stands::Passed), 1);
     let failed = &view.questions[0];
-    assert_eq!(
-        (&*failed.case, failed.how_many(Counts::Right)),
-        ("count", 1)
-    );
+    assert_eq!((&*failed.case, failed.answers().right), ("count", 1));
     // What the answers cost is on the results, and those are kept.
     let results = over.results.as_ref().ok_or("it says what came of it")?;
     assert!(results.summary.cost_usd.is_some_and(|cost| cost > 0.0));
@@ -293,7 +291,8 @@ async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     let plan = asking.plan(times(1)).await?;
     let last = plan.last.clone().ok_or("there is a last one")?;
     assert_eq!(last.file, file);
-    assert_eq!(last.of_case("count"), Some((1, 1)));
+    let then = last.of_case("count").ok_or("it was asked")?;
+    assert_eq!((then.right, then.judged), (1, 1));
     // Looking at it without the comparison makes a plan of its own.
     let alone = Choice {
         compares: false,
@@ -329,7 +328,7 @@ async fn an_answer_that_never_came_is_no_wrong_one() -> Outcome {
     assert_eq!(standing(&view.questions, Stands::Failed), 0);
     assert_eq!(standing(&view.questions, Stands::Untold), 1);
     let result = view.questions[0].trials[0].result.clone();
-    assert_eq!(counts(&*result.ok_or("it is in")?), Counts::Untold);
+    assert_eq!(result.ok_or("it is in")?.outcome(), TrialOutcome::NotJudged);
     asking.close().await?;
     rig.close().await
 }

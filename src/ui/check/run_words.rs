@@ -13,7 +13,6 @@ use acton_ai::providers::ProviderLocation;
 
 use super::beside_words;
 use super::words::many;
-use crate::checks::compared::Compared as Beside;
 use crate::checks::draft::Judged;
 use crate::models::Place;
 use crate::trust::shown::one_line;
@@ -379,6 +378,7 @@ pub fn not_planned(why: &NotPlanned, home: Option<&Path>) -> String {
             );
         }
         NotPlanned::Because(why) => why.to_string(),
+        NotPlanned::NotSaid(why) => why.to_string(),
         NotPlanned::Unheard(why) => why.to_string(),
         _ => "the app does not know why".to_owned(),
     };
@@ -410,10 +410,9 @@ pub fn headline(batch: &Batch) -> (String, bool) {
         }
     };
     let tally = over.tally();
-    if let Some(compared) = Beside::in_batch(batch)
-        && tally.answered > 0
-    {
-        return beside_words::headline(&compared, batch.plan.expect.is_some());
+    let has_checks = batch.plan.expect.is_some();
+    if batch.plan.compared.is_some() && tally.answered > 0 {
+        return beside_words::headline(over.rate, over.rate_now, over.change, has_checks);
     }
     if let Some(rate) = over.rate {
         let said = format!("{} of {} passed.", rate.passed, runs(rate.of));
@@ -423,6 +422,8 @@ pub fn headline(batch: &Batch) -> (String, bool) {
         // The person did that, so it is no news to them.
         0 if tally.broke == 0 => ("The runs were stopped.".to_owned(), false),
         0 => ("No run answered.".to_owned(), true),
+        // Every answer was cut off, or there would be a rate.
+        _ if has_checks => ("No run gave a whole answer.".to_owned(), true),
         1 => ("1 run answered.".to_owned(), false),
         answered => (
             format!(
@@ -478,20 +479,18 @@ pub fn left_aside(tally: &Tally) -> Option<String> {
     (!said.is_empty()).then(|| said.join(" "))
 }
 
-/// The answers that had no room to end. `counted` says whether the rate has
-/// them all the same, and is `None` where there is no rate.
-pub fn cut_off(tally: &Tally, counted: Option<bool>) -> Option<String> {
+/// The answers that had no room to end. Where there were checks, none of
+/// them is in the rate.
+pub fn cut_off(tally: &Tally, has_checks: bool) -> Option<String> {
     let (were, they) = match tally.cut_off {
         0 => return None,
         1 => ("1 answer was".to_owned(), "it"),
         more => (format!("{more} answers were"), "they"),
     };
-    let so = match counted {
-        Some(true) => format!(", so {they} can miss a check for want of room"),
-        Some(false) => {
-            format!(" and did not count, because {they} can miss a check for want of room")
-        }
-        None => String::new(),
+    let so = if has_checks {
+        format!(" and did not count, because {they} can miss a check for want of room")
+    } else {
+        String::new()
     };
     Some(format!(
         "{were} cut off at the token limit (max_tokens){so}."
@@ -743,17 +742,17 @@ mod tests {
     #[test]
     fn an_answer_that_was_cut_off_is_named_with_what_that_means() {
         let mut tally = Tally::default();
-        assert_eq!(cut_off(&tally, Some(true)), None);
+        assert_eq!(cut_off(&tally, true), None);
         tally.cut_off = 1;
-        let says = |tally: &Tally, counted| cut_off(tally, counted).unwrap_or_default();
+        let says = |tally: &Tally, has_checks| cut_off(tally, has_checks).unwrap_or_default();
         assert_eq!(
-            says(&tally, Some(true)),
-            "1 answer was cut off at the token limit (max_tokens), so it can miss a check for \
-             want of room."
+            says(&tally, true),
+            "1 answer was cut off at the token limit (max_tokens) and did not count, because it \
+             can miss a check for want of room."
         );
-        assert!(says(&tally, None).ends_with("(max_tokens)."));
+        assert!(says(&tally, false).ends_with("(max_tokens)."));
         tally.cut_off = 2;
-        assert!(says(&tally, Some(false)).contains("and did not count, because they can miss"));
+        assert!(says(&tally, true).contains("and did not count, because they can miss"));
     }
 
     #[test]

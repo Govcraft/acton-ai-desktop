@@ -12,7 +12,7 @@ mod words;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use acton_ai::eval::DatasetFile;
+use acton_ai::eval::{DatasetFile, TrialOutcome, TrialResult};
 use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -24,7 +24,7 @@ use gpui_kit::{
 use super::calls::{block, label};
 use super::check::{said, two_lines};
 use super::{chrome, format, sent};
-use crate::evals::came::{self, Counts, Question, Stands, Trial};
+use crate::evals::came::{Question, Stands, Trial};
 use crate::evals::desk::{EvalsBridge, Intent, Intents};
 use crate::evals::state::{
     AskedAs, Choice, EvalsView, Found, Opened, Over, Plan, Sent, Stage, TIMES_MAX,
@@ -458,11 +458,11 @@ impl KeptPage {
         let number = trial.number;
         let place = (Arc::clone(case), number);
         let is_open = self.open.as_ref() == Some(&place);
-        let counts = trial.result.as_deref().map(came::counts);
-        let color = match counts {
-            Some(Counts::Right) => palette.ok,
-            Some(Counts::Wrong) => palette.bad,
-            Some(Counts::Untold) => palette.warn,
+        let outcome = trial.result.as_deref().map(TrialResult::outcome);
+        let color = match outcome {
+            Some(TrialOutcome::Right) => palette.ok,
+            Some(TrialOutcome::Wrong) => palette.bad,
+            Some(_) => palette.warn,
             None => palette.mute,
         };
         let show = trial.result.is_some().then(|| {
@@ -495,7 +495,7 @@ impl KeptPage {
             .gap(space::S3)
             .child(two_lines(
                 &format!("Answer {number}"),
-                (words::ended(counts, asks), color),
+                (words::ended(outcome, asks), color),
                 result.map(words::figures),
                 show,
                 beneath,

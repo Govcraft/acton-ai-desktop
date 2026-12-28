@@ -13,10 +13,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use acton_ai::eval::{Baseline, EvalResults, TrialResult};
+use acton_ai::eval::{Answers, Baseline, EvalResults, TrialResult};
 use mti::prelude::*;
 
-use super::came;
 use crate::library::owner;
 
 /// The file the engine writes the results into.
@@ -59,12 +58,12 @@ impl Earlier {
         self.results.provider.get("model")?.as_str()
     }
 
-    /// How many of a question's answers passed then, and how many could be
-    /// judged. `None` for a question it did not have, or had no answer to.
+    /// How many of a question's answers were right then. `None` for a
+    /// question it did not have, or had no answer to that could be judged.
     #[must_use]
-    pub fn of_case(&self, case: &str) -> Option<(usize, usize)> {
+    pub fn of_case(&self, case: &str) -> Option<Answers> {
         let found = self.results.cases.iter().find(|then| then.id == case)?;
-        Some(came::passed(&found.trials)).filter(|(_, judged)| *judged > 0)
+        Some(found.answers()).filter(|answers| answers.judged > 0)
     }
 }
 
@@ -208,7 +207,8 @@ pub(crate) mod tests {
         let earlier = shelf.last("chat", &["b"]).expect("an earlier one");
 
         assert_eq!(earlier.file, last.join(RESULTS));
-        assert_eq!(earlier.of_case("b"), Some((1, 1)));
+        let then = earlier.of_case("b").expect("it was asked");
+        assert_eq!((then.right, then.judged), (1, 1));
         assert_eq!(earlier.of_case("c"), None);
         assert_eq!(earlier.answers().count(), 2);
         assert_eq!(earlier.model(), Some("model-a"));

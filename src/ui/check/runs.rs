@@ -19,7 +19,6 @@ use super::{CheckPage, beside, beside_words, run_words as words, said};
 use crate::bridge::Intents;
 use crate::chat::{Checking, Intent, Which};
 use crate::checks::Turn;
-use crate::checks::compared::{Compared, in_order};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// A run of a batch.
@@ -322,18 +321,18 @@ impl CheckPage {
             Stage::Over(over) => Some(over),
             _ => None,
         };
-        let compared = Compared::in_batch(batch);
-        let beside = compared
-            .as_ref()
-            .map(|compared| beside::sums(batch, compared, palette));
+        let compares = batch.plan.compared.is_some();
+        let beside = over
+            .filter(|_| compares)
+            .map(|over| beside::sums(batch, over, palette));
         // Beside each other, each way has its own.
-        let alone = over.filter(|_| compared.is_none()).into_iter();
+        let alone = over.filter(|_| !compares).into_iter();
         let sums = alone.flat_map(|over| {
             let has_checks = batch.plan.expect.is_some();
             let tally = over.tally();
             [
                 over.rate.as_ref().map(words::doubt),
-                words::cut_off(&tally, has_checks.then_some(true)),
+                words::cut_off(&tally, has_checks),
                 words::left_aside(&tally),
                 words::took(&tally, &batch.plan, None),
             ]
@@ -346,13 +345,13 @@ impl CheckPage {
         let ends = batch
             .is_out()
             .then(|| quiet("You can go on with the chat. Leaving it stops the runs.".into()));
-        let rows = in_order(batch);
+        let rows = batch.in_order();
         // Each way has its runs under its name.
         let mut under = None;
         let rows = rows.into_iter().map(|run| {
             let open = self.asked.is_open(batch, run);
             let is_first = under.replace(run.set) != Some(run.set);
-            let way = (is_first && batch.plan.compared.is_some())
+            let way = (is_first && compares)
                 .then(|| label(beside_words::way(run.set), palette).pt(space::S3));
             v_flex()
                 .gap(space::S3)

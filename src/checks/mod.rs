@@ -10,10 +10,8 @@
 //! ([`crate::records`]), so a chat whose turns leave none has nothing to
 //! check. What is here starts that for a chat's engine and asks it for one
 //! turn at a time. The checks as a person writes them are [`draft`], and
-//! asking a turn's question again is [`runs`], with [`compared`] for the runs
-//! that are asked in two ways.
+//! asking a turn's question again is [`runs`].
 
-pub mod compared;
 pub mod draft;
 pub mod runs;
 
@@ -33,7 +31,7 @@ use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 
 use acton_ai::again::follow::NotPlanned;
-use runs::{CasesFile, LaunchedWith, Planned, Runner, Shelf};
+use runs::{LaunchedWith, Planned, Runner, Shelf};
 
 /// The dataset in the project's folder, as the `acton-ai` command names it.
 pub const DATASET: &str = "cases.jsonl";
@@ -242,7 +240,7 @@ impl Checker {
     ) -> Result<Planned, NotPlanned> {
         let of = self.conversation.clone();
         let plan = self.desk.runner.plan(of, turn, times, expect, now).await?;
-        let cases = CasesFile::of(self.dataset(), &plan.workspace).await;
+        let cases = plan.cases_file(self.dataset()).await;
         Ok(Planned { plan, cases })
     }
 
