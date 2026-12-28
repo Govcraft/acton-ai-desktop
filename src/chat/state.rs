@@ -513,6 +513,10 @@ pub struct ChatView {
     pub not_held: usize,
     /// The tools the person answered "always" for.
     pub always: Arc<BTreeSet<Arc<str>>>,
+    /// What the person typed in this chat before it was opened here, the
+    /// oldest first, also what is not part of the chat any more. Nothing
+    /// for a chat that is saved nowhere, or where that is not known.
+    pub typed_before: Arc<[Arc<str>]>,
     /// What the person typed in the other chats they look for a message in.
     /// `None` until that is read, and while they look for none.
     pub typed_elsewhere: Option<Elsewhere>,

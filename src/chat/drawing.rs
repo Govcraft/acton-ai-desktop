@@ -107,6 +107,8 @@ pub struct Known {
     /// The questions that were answered for the person, by an "always" they
     /// gave before, and that the engine still has as open.
     pub answered: Arc<[AskedCall]>,
+    /// See [`ChatView::typed_before`].
+    pub typed_before: Arc<[Arc<str>]>,
     /// See [`ChatView::typed_elsewhere`].
     pub typed_elsewhere: Option<Elsewhere>,
     /// See [`ChatView::check`].
@@ -313,6 +315,7 @@ impl Drawing {
             plan_in_answer: view.plan_in_answer(),
             not_held: known.not_held,
             always: Arc::clone(&known.always),
+            typed_before: Arc::clone(&known.typed_before),
             typed_elsewhere: known.typed_elsewhere.clone(),
             check: known.check.clone(),
         }

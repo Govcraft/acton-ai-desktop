@@ -661,6 +661,7 @@ The parts, all in `library`:
 - *What was typed in other chats is read when a search begins.* `Intent::ReadTyped` names the conversations. The front asks the engine's actor with its own address to answer to, so its mailbox goes on, and the answer goes into the view (`ChatView::typed_elsewhere`). The same intent with no names lets go of it, so it does not stay in memory after the search.
 - *Which chats those are is the engine's to say*, with `acton_ai::input::chats_searched`, a pure function over the library's list. The `acton-ai` command asks the same one.
 - *A file with nothing in it begins with what the chat has.* As an engine takes a chat, `Typing::of` says in `OpenTyped` what that is, and the engine's actor writes it down once. After the chat went back, the new conversation begins with what was typed in the one it went on from. A chat from before the app kept any begins with the questions and commands of its rows.
+- *What was typed before the chat was opened* is the answer to that `OpenTyped`. The view has it as `ChatView::typed_before`, and the window's `Up` goes through it before what is sent from then on. A window that had the chat already goes by its own list, which has the drafts that were put aside too.
 - *Deleting is the library's runtime's*, as with the records.
 
 `tests/typed_messages.rs` checks these on real files.

@@ -23,9 +23,9 @@ You can type the next message while the model works. `Enter` puts it in line abo
 - **Take back** puts a message that waits in the message box again, to change it or drop it. `Up` in the empty box takes back the last one. One that is on its way to the model can no longer be taken back.
 - After an answer that failed, the messages stay where they are, since the next one would likely fail too. **Send**, or `Enter` in the empty box, sends the first, and the rest follow once it is answered.
 - If you pick another model meanwhile, they go to that model, after it has taken over.
-- Messages that wait are not saved. Open another chat, and their text is in the message box there. Close the app, and they are gone.
+- Messages that wait are not saved. Open another chat, and their text is in the message box there. Close the app, and they no longer wait, but `Up` in that chat brings each of them back.
 
-`Up` in the first line of the box brings back what you sent earlier in this chat, one message at a time, and `Down` goes the other way, back to what you were writing.
+`Up` in the first line of the box brings back what you sent earlier in this chat, one message at a time, and `Down` goes the other way, back to what you were writing. It works for a chat you open again too, also for messages that are not part of it any more because you went back to an earlier one.
 
 `Ctrl+R` finds a message by some letters of it. A field opens over the message box, and the newest message that has the letters is shown above it. `Up`, or `Ctrl+R` again, goes to an older one, and `Down` to a newer one. `Enter` puts it in the message box, where you can change it before you send it, and `Esc` goes back to what you were writing. When you take a message while the box holds one you had not sent, `Up` brings that one back.
 

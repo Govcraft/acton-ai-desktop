@@ -383,6 +383,7 @@ pub fn configure(
         back: before.back.and_then(Back::without_its_answer),
         came: before.came,
         opening: open.nth,
+        typed_before: open.typing.before(),
         again,
         not_held: before.not_held,
         always: before.always,
@@ -1018,6 +1019,7 @@ fn turn_over(actor: &mut Running) {
         model.gauge = Gauge::of(None, model.known.answers.clone());
         model.drawing = Drawing::default();
         model.known.opening = open.nth;
+        model.known.typed_before = open.typing.before();
         model.known.saved = open.session.name().is_some();
         model.known.rows = Arc::default();
         model.known.records = None;
@@ -1806,7 +1808,8 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
 }
 
 /// Whether `turn` is the one that runs in the chat, or the last that did.
-/// What the engine says of a turn can arrive after its end.
+/// What the engine says of a turn can arrive after its end. It never comes
+/// ahead of the view: the session publishes a turn before it asks the model.
 fn is_own(view: &View, turn: &TurnId) -> bool {
     let running = view.turn.as_ref().map(|running| &running.turn);
     let last = view.last_turn.as_ref().map(|last| &last.turn);

@@ -45,6 +45,8 @@ pub async fn start(ai: &ActonAI, chat: Option<&OpenChat>) -> Option<ActorHandle>
 #[derive(Clone, Debug, Default)]
 pub struct Typing {
     keeping: Option<Keeping>,
+    /// See [`Self::before`].
+    before: Arc<[Arc<str>]>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,20 +70,28 @@ impl Typing {
         if let Some(from) = went_on_from {
             open = open.went_on_from(from.clone());
         }
-        let why = match typed.ask_with_timeout(open, WAIT).await {
-            Ok(opened) => opened.result.err().map(|why| why.to_string()),
-            Err(error) => Some(error.to_string()),
+        let before = match typed.ask_with_timeout(open, WAIT).await {
+            Ok(opened) => opened.result.map_err(|why| why.to_string()),
+            Err(error) => Err(error.to_string()),
         };
-        if let Some(why) = why {
+        let before = before.unwrap_or_else(|why| {
             // Each message is tried on its own, and the engine logs it.
             tracing::warn!(%why, "it is not known what was typed in the chat");
-        }
+            Vec::new()
+        });
         Self {
+            before: before.into_iter().map(Arc::from).collect(),
             keeping: Some(Keeping {
                 typed: typed.clone(),
                 conversation: conversation.clone(),
             }),
         }
+    }
+
+    /// What was typed in the chat before it was opened, the oldest first.
+    /// Nothing where that is not known.
+    pub(crate) fn before(&self) -> Arc<[Arc<str>]> {
+        Arc::clone(&self.before)
     }
 
     /// The message that has `text` kept, and whom to send it to. `None`

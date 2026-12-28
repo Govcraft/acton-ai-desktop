@@ -789,7 +789,13 @@ impl ChatWindow {
             typed,
             at,
         } = brought;
-        // Without a list from before, the turns say all there is.
+        // What this window had of the chat knows more than what is kept: the
+        // drafts too. Without either, the turns say all there is.
+        let typed = if typed.is_empty() {
+            view.typed_before.to_vec()
+        } else {
+            typed
+        };
         let before = if typed.is_empty() { 0 } else { first.len() };
 
         let scroller = cx.new(|cx| MessageScrollerState::new(first.len(), cx));

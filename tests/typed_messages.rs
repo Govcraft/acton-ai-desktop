@@ -3,6 +3,7 @@
 //! library, with no window. The model is a script.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::types::ConversationId;
@@ -121,6 +122,11 @@ fn with(chat: &OpenChat) -> Carried {
         saved: Some(chat.clone()),
         ..Carried::default()
     }
+}
+
+/// The texts of a list, to compare them.
+fn all(texts: &[Arc<str>]) -> Vec<&str> {
+    texts.iter().map(AsRef::as_ref).collect()
 }
 
 /// The chat of `view` whose first question begins with `opening`.
@@ -297,6 +303,23 @@ async fn a_chat_that_goes_back_keeps_all_that_was_typed_in_it() -> Outcome {
     let there = typed(&mut bridge, &[&after, &before]).await?;
     assert_eq!(there[0].1, ["Sort the notes", "By name", "By date"]);
     assert_eq!(there[1].1, ["Sort the notes", "By name"]);
+    // That is what the chat had before it went back.
+    let before = bridge.feed.latest().typed_before;
+    assert_eq!(all(&before), ["Sort the notes", "By name"]);
+    engine.shutdown().await?;
+    chat.leave().await;
+
+    // Opened another day, the chat has only what it went on with. The Up
+    // key still brings the rest back.
+    let view = listed(&library, |view| view.chats.len() == 2).await?;
+    let again = view.chats.iter().find(|one| one.id == *chat.id());
+    let reopened = library.shelf.open(again.ok_or("the chat is gone")?).await;
+    let carried = Carried::from(reopened.map_err(|why| format!("{why:?}"))?);
+    let (engine, mut bridge) = open(&model, home.path(), folder.path(), carried).await?;
+    let view = bridge.feed.latest();
+    let typed = all(&view.typed_before);
+    assert_eq!(typed, ["Sort the notes", "By name", "By date"]);
+    assert_eq!(view.settled.len(), 4);
 
     engine.shutdown().await?;
     drop(chat);
@@ -314,6 +337,7 @@ async fn a_chat_that_is_not_saved_keeps_nothing_that_was_typed() -> Outcome {
     let (engine, mut bridge) = open(&model, home.path(), folder.path(), carried).await?;
     say(&mut bridge, "Sort the notes", 2).await?;
     assert_eq!(typed(&mut bridge, &[&ConversationId::new()]).await?, []);
+    assert!(bridge.feed.latest().typed_before.is_empty());
     assert!(!home.path().join("typed").exists());
     engine.shutdown().await?;
     Ok(())
