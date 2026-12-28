@@ -603,6 +603,37 @@ async fn an_answer_that_never_came_is_no_wrong_one() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_outage_is_no_change_since_the_time_before() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let down = || Round::refused(401, "no such key");
+    let model = MockServer::start(vec![
+        Round::text("There are three."),
+        Round::text("The oak."),
+        down(),
+        Round::text("The oak."),
+        Round::text("There are three."),
+        down(),
+    ])
+    .await;
+    let mut asking = rig.open(&model, "").await?;
+    let first = asking.plan(times(1)).await?;
+    asking.ask(&first).await?;
+
+    // One question has an answer both times, then none has.
+    for judged_both_times in [1, 0] {
+        let plan = asking.plan(times(1)).await?;
+        let (_, over) = asking.ask(&plan).await?;
+        let results = over.of_one().ok_or("it says what came of it")?;
+        let comparison = results.comparison.as_ref().ok_or("it is compared")?;
+        assert_eq!(comparison.shared_cases, 2);
+        assert_eq!(comparison.compared_cases(), judged_both_times);
+        assert!(comparison.regressed.is_empty() && comparison.improved.is_empty());
+    }
+    asking.close().await?;
+    rig.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_needs_a_yes_is_refused_and_named() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
     let write = json!({"path": rig.project.path().join("made.txt"), "content": "hello"});

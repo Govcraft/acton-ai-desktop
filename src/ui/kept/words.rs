@@ -505,7 +505,7 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     [
         passed,
         rest(view, plan, over),
-        last.and_then(|last| compared(model, last, over, untold, now)),
+        last.and_then(|last| compared(model, last, over, now)),
         spent(view, plan),
         kept,
     ]
@@ -567,21 +567,22 @@ fn rest(view: &EvalsView, plan: &Plan, over: &Over) -> Option<String> {
 }
 
 /// How it stands to the time before.
-fn compared(model: &Asks, last: &Earlier, over: &Over, untold: usize, now: u64) -> Option<String> {
+fn compared(model: &Asks, last: &Earlier, over: &Over, now: u64) -> Option<String> {
     if over.ending != Ending::Finished {
         return None;
     }
     let results = over.of_one()?;
     let comparison = results.comparison.as_ref()?;
-    let untold_then = last.results().answers().not_judged > 0;
+    // The engine has a change of 0 then, which is no change that was seen.
+    if comparison.compared_cases() == 0 {
+        return Some(
+            "Nothing is compared with the time before, because no question could be judged both \
+             times."
+                .to_owned(),
+        );
+    }
     let when = when(last, now);
-    let shares = if untold > 0 || untold_then {
-        format!(
-            "Its share is not set beside that of {when}, because some answers could not be judged."
-        )
-    } else {
-        shares(comparison, &when, results.cases.len())
-    };
+    let shares = shares(comparison, &when, results.cases.len());
     let model = last
         .model()
         .filter(|then| Some(*then) != model.model.as_deref())
@@ -596,18 +597,27 @@ fn compared(model: &Asks, last: &Earlier, over: &Over, untold: usize, now: u64) 
     Some(said.join(" "))
 }
 
-/// Both shares, over the questions that both times have.
+/// Both shares, over the questions that could be judged both times.
 fn shares(comparison: &Comparison, when: &str, all: usize) -> String {
     let then = percent(comparison.baseline_pass_rate);
-    match comparison.shared_cases {
-        1 if all == 1 => format!("It was {then} {when}, for the same question."),
-        shared if shared == all => format!("It was {then} {when}, over the same {all} questions."),
-        shared => format!(
-            "Over the {} that both times have, it was {then} {when} and is {} now.",
-            questions(shared),
-            percent(comparison.pass_rate)
-        ),
+    let over = comparison.compared_cases();
+    if over == all {
+        return if all == 1 {
+            format!("It was {then} {when}, for the same question.")
+        } else {
+            format!("It was {then} {when}, over the same {all} questions.")
+        };
     }
+    let which = if over < comparison.shared_cases {
+        "could be judged both times"
+    } else {
+        "both times have"
+    };
+    format!(
+        "Over the {} that {which}, it was {then} {when} and is {} now.",
+        questions(over),
+        percent(comparison.pass_rate)
+    )
 }
 
 /// Whether the change is more than chance, as the engine works it out.
@@ -1062,7 +1072,7 @@ mod tests {
     }
 
     /// What is said of a comparison with this in it.
-    fn against(change: impl FnOnce(&mut Value), judged: bool) -> String {
+    fn against(change: impl FnOnce(&mut Value)) -> String {
         let plan = plan(&["a", "b"], |_| {});
         let mut now = results("chat", &["a", "b"]);
         now["comparison"] = json!({
@@ -1076,34 +1086,50 @@ mod tests {
             results: of_one(now),
             ..over(Ending::Finished)
         };
-        let untold = usize::from(!judged);
-        compared(&plan.models()[0], &last(), &over, untold, NOW).expect("a comparison")
+        compared(&plan.models()[0], &last(), &over, NOW).expect("a comparison")
     }
 
     #[test]
     fn a_change_is_only_called_one_when_the_engine_shows_it() {
-        let unshown = against(|_| {}, true);
+        let unshown = against(|_| {});
         assert!(unshown.starts_with("It was 100% "), "{unshown}");
         assert!(unshown.ends_with(
             "over the same 2 questions. That does not show whether anything really changed."
         ));
 
-        let shown = against(
-            |comparison| comparison["change_by_chance"] = json!(0.01),
-            true,
-        );
+        let shown = against(|comparison| comparison["change_by_chance"] = json!(0.01));
         assert!(shown.ends_with("That is worse, by more than chance explains."));
 
-        let first = against(|comparison| comparison["trials_compared"] = json!(1), true);
+        let first = against(|comparison| comparison["trials_compared"] = json!(1));
         assert!(
             first
                 .ends_with("That goes by the first answer to each question, as one time had more.")
         );
+    }
 
-        let outage = against(|_| {}, false);
+    #[test]
+    fn the_shares_are_over_what_could_be_judged_both_times() {
+        let some = against(|comparison| comparison["judged_cases"] = json!(1));
         assert!(
-            outage.starts_with("Its share is not set beside that of "),
-            "{outage}"
+            some.starts_with("Over the 1 question that could be judged both times, it was 100% "),
+            "{some}"
+        );
+        assert!(some.contains(" and is 50% now. "), "{some}");
+
+        let fewer = against(|comparison| comparison["shared_cases"] = json!(1));
+        assert!(
+            fewer.starts_with("Over the 1 question that both times have, it was 100% "),
+            "{fewer}"
+        );
+
+        let none = against(|comparison| {
+            comparison["judged_cases"] = json!(0);
+            comparison["dataset_changed"] = json!(true);
+        });
+        assert_eq!(
+            none,
+            "Nothing is compared with the time before, because no question could be judged both \
+             times."
         );
     }
 
