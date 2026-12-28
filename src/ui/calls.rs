@@ -129,7 +129,7 @@ pub enum Standing {
     Succeeded,
     /// It ran and failed, or the engine refused it.
     Failed,
-    /// The person said no, or never answered.
+    /// The person said no, wanted a plan first, or never answered.
     DidNotRun,
     /// The turn ended before anything was heard of it.
     Unknown,
@@ -139,9 +139,13 @@ pub enum Standing {
 #[must_use]
 pub const fn standing(tool: &ToolCall) -> Standing {
     match (&tool.consent, &tool.progress) {
-        (Consent::Declined { .. } | Consent::DeclinedAlready | Consent::Unanswered, _) => {
-            Standing::DidNotRun
-        }
+        (
+            Consent::Declined { .. }
+            | Consent::DeclinedAlready
+            | Consent::WaitsForPlan
+            | Consent::Unanswered,
+            _,
+        ) => Standing::DidNotRun,
         (Consent::Asking { .. }, Progress::Running) => Standing::Asking,
         (_, Progress::Running) => Standing::Running,
         (_, Progress::Finished { success: true, .. }) => Standing::Succeeded,
@@ -186,6 +190,7 @@ pub fn note(tool: &ToolCall) -> String {
         }
         Consent::Declined { words: None } => return "declined by you · did not run".to_owned(),
         Consent::DeclinedAlready => return "already declined by you · did not run".to_owned(),
+        Consent::WaitsForPlan => return "waits for the plan · did not run".to_owned(),
         Consent::Unanswered if tool.progress == Progress::CutOff => {
             return "not answered yet · most likely did not run".to_owned();
         }
@@ -1173,6 +1178,9 @@ mod tests {
             line(Consent::DeclinedAlready, finished(false, "refused")),
             "already declined by you · did not run"
         );
+        let waits = tool(0, Consent::WaitsForPlan, finished(false, "refused"));
+        assert_eq!(note(&waits), "waits for the plan · did not run");
+        assert_eq!(marked(&waits), Standing::DidNotRun);
         assert_eq!(
             line(Consent::Unanswered, Progress::Unfinished),
             "not answered · did not run"

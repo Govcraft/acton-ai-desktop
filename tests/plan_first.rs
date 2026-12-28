@@ -253,6 +253,10 @@ async fn what_the_person_wants_changed_goes_to_the_model_and_nothing_is_agreed_t
             .iter()
             .any(|told| told.contains("Leave the list alone."))
     );
+    let calls = &view.settled[1].tools;
+    let write = calls.iter().find(|call| &*call.name == "write_file");
+    let write = write.ok_or("the write was not tried")?;
+    assert_eq!(write.consent, Consent::WaitsForPlan);
     chat.stop().await
 }
 

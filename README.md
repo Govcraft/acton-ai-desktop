@@ -377,7 +377,7 @@ Your setup can change this in two ways, and the header says so when it does:
 
 Press **Plan first** under the message box, or type `/plan`, and the model shows you a plan before it changes anything. The button says "Plan first is on" for as long as that holds, and pressing it again ends it. `/plan` with a message behind it turns it on and sends the message.
 
-Until you agree, the model can look around: it reads files as before. It can write none, save nothing to the project's memory and propose no setting. You are asked about every command it wants to run and every tool of an MCP server. An "Always allow this tool" from before does not count while this is on.
+Until you agree, the model can look around: it reads files as before. It can write none, save nothing to the project's memory and propose no setting. You are asked about every command it wants to run and every tool of an MCP server. An "Always allow this tool" from before does not count while this is on. A model that tries to change something before you agree is told to show a plan first. The line of that call says "waits for the plan · did not run".
 
 A model shows its plan in one of two ways:
 
