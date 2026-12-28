@@ -70,6 +70,7 @@ use crate::checks::runs::NotPlanned;
 use crate::checks::{self, Asking, Checker};
 use crate::library::OpenChat;
 use crate::mention::{Attached, Files, Unseen};
+use crate::number::Finite;
 use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
 use crate::plan_first::{self, Guard};
@@ -1221,6 +1222,12 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             actor.model.outbox.post_errand(errand);
             None
         }
+        Intent::Vary { temperature } => {
+            let temperature = temperature.map(Finite::get);
+            let errand = Errand::Choose(ConversationChoice::Temperature(temperature));
+            actor.model.outbox.post_errand(errand);
+            None
+        }
         Intent::Guard { guard } => post(actor, Parcel::Guard(*guard)),
         Intent::GoAhead { asks } => {
             go_ahead(actor, *asks);
@@ -1546,12 +1553,11 @@ async fn asked_of<R: Request>(
     answer.map_err(NoAnswer::Asked)
 }
 
-/// Has the session take `choice` for this chat, and says what came of it.
+/// Has the session take `choice` for this chat, which keeps it, and says what
+/// came of it.
 /// `None` when it did not say.
 async fn choose(session: Option<Session>, choice: ConversationChoice) -> Option<ChoiceMade> {
-    // The app keeps the person's pick for every chat, so this one has none
-    // of its own to keep.
-    let choose = ChooseForConversation::as_configured(choice);
+    let choose = ChooseForConversation::new(choice);
     let made = asked_of(session, choose, CHOICE_WAIT).await;
     match &made {
         Ok(ChoiceMade::UntilClosed { why: Some(why) }) => {
@@ -1923,6 +1929,7 @@ fn answers(settings: &ChatSettings, default: &str, models: &roster::Known) -> An
         provider: Arc::from(provider),
         model: Arc::from(models.models.get(provider).map_or("", String::as_str)),
         effort: effort_of(settings),
+        temperature: settings.own.sampling().temperature.and_then(Finite::new),
     }
 }
 

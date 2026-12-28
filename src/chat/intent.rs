@@ -15,6 +15,7 @@ use super::state::ChatView;
 use super::state::EntryId;
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
+use crate::number::Finite;
 use crate::plan_first::Guard;
 
 /// Something the person did in the window.
@@ -81,6 +82,13 @@ pub enum Intent {
     Reason {
         /// How much. `None` leaves it to the model.
         effort: Effort,
+    },
+    /// Have the model vary its wording this much in this chat, from the next
+    /// message on.
+    Vary {
+        /// The chat's own temperature. `None` leaves it to the setup and to
+        /// the model.
+        temperature: Option<Finite>,
     },
     /// Hold the chat to this from the next call on: a plan first, a question
     /// before each change, or neither. What was sent before it goes first.

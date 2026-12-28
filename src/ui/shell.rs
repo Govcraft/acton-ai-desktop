@@ -20,7 +20,7 @@ use super::window::{
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
-use crate::engine::{self, Carried, Opened, Opening, Shutdown, Source, Starting};
+use crate::engine::{self, Carried, Next, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
 use crate::setup::Problem;
 use crate::spent::Keeper;
@@ -164,7 +164,8 @@ impl Shell {
         self.remember(choice);
         // The messages that wait go with the chat.
         self.brought = Self::the_same_chat(chat.read(cx), cx);
-        let carried = shutdown.carried();
+        // What the chat was on until now counts no more.
+        let carried = shutdown.carried().for_another_model();
         self.carried = (!carried.is_empty()).then(|| carried.clone());
         // The chat goes on with the effort it has. That is not always the
         // one that is remembered for new chats: the person may have said
@@ -284,6 +285,7 @@ impl Shell {
         self.picking = true;
         let shelf = self.start.library.shelf.clone();
         let picked = listed.clone();
+        let source = self.start.source.clone();
         let here = self.start.folder.clone().ok();
         let taking = self.start.workers.spawn(async move {
             let reopened = shelf.open(&picked).await?;
@@ -296,7 +298,8 @@ impl Shell {
             let started = looking
                 .await
                 .unwrap_or_else(|error| StartedIn::unseen(kept, error.to_string()));
-            Ok((reopened, started))
+            let next = Next::of(source, reopened.own().clone()).await;
+            Ok((reopened, started, next))
         });
         let chat = chat.downgrade();
         cx.spawn_in(window, async move |this, cx| {
@@ -307,7 +310,7 @@ impl Shell {
                 this.picking = false;
                 // The window that asked has gone: the chat is let go.
                 let Some(chat) = chat.upgrade() else {
-                    if let Ok((reopened, _)) = taken {
+                    if let Ok((reopened, ..)) = taken {
                         this.let_go(&reopened);
                     }
                     return;
@@ -316,9 +319,10 @@ impl Shell {
                     // The window says whether the chat may go on at once.
                     // If the person has to be asked first, the window
                     // keeps the chat and says so with `ChatAllowed`.
-                    Ok((reopened, started)) => {
-                        let allowed =
-                            chat.update(cx, |chat, cx| chat.read(listed, reopened, started, cx));
+                    Ok((reopened, started, next)) => {
+                        let allowed = chat.update(cx, |chat, cx| {
+                            chat.read(listed, reopened, started, next, cx)
+                        });
                         if let Some(allowed) = allowed {
                             this.go_on_with(&chat, allowed, window, cx);
                         }
@@ -379,6 +383,8 @@ impl Shell {
             return;
         }
         self.remember(choice);
+        // The pick is for the chat that waits here, whatever it was on.
+        self.carried = self.carried.take().map(Carried::for_another_model);
         let opening = engine::begin_carrying(
             self.start.source.clone(),
             self.start.folder.clone(),
@@ -444,6 +450,7 @@ impl Shell {
                         tools,
                         running,
                         joins_again,
+                        gone,
                         ..
                     }) => {
                         // The chat that was between two engines is in
@@ -471,6 +478,7 @@ impl Shell {
                             running,
                             tools,
                             joins_again,
+                            gone,
                         };
                         let account = this.start.account.clone();
                         let brought = std::mem::take(&mut this.brought);

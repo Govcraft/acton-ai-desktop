@@ -29,6 +29,7 @@ use crate::account::Effort;
 use crate::caps::Caps;
 use crate::memory::{Beside, Checked};
 use crate::mention::{Attached, Unseen};
+use crate::number::Finite;
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::plan_first::Guard;
@@ -339,6 +340,9 @@ pub struct Answers {
     /// The reasoning effort asked for. `None` leaves it to the model and
     /// to what the setup says for its provider.
     pub effort: Effort,
+    /// The temperature this chat has for itself. `None` leaves it to what
+    /// the setup says for the provider, and to the model.
+    pub temperature: Option<Finite>,
 }
 
 /// How the last question of a conversation can be put to the model again.

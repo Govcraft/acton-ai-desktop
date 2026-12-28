@@ -57,9 +57,7 @@ impl Proposal {
     pub fn of(asked: &ProposeSetting) -> Option<Self> {
         let about = match asked.setting {
             Proposable::Effort => About::Effort(asked.value.clone().try_into().ok()?),
-            // The chat never holds a temperature of its own. If it ever
-            // did, the engine would refuse to change it.
-            Proposable::Temperature if !asked.conversations_own => About::Temperature,
+            Proposable::Temperature => About::Temperature,
             _ => return None,
         };
         Some(Self {
@@ -69,8 +67,10 @@ impl Proposal {
             now: Arc::from(asked.shown_now.as_str()),
             to: Arc::from(asked.shown.as_str()),
             reason: Arc::from(asked.reason.as_str()),
-            // An effort is picked for a chat, and never saved from one.
-            can_save: asked.can_save && about == About::Temperature,
+            // An effort is picked for a chat, and never saved from one. A
+            // temperature the chat has for itself comes before a saved one,
+            // so the engine saves none over it.
+            can_save: asked.can_save && !asked.conversations_own && about == About::Temperature,
             open: false,
         })
     }

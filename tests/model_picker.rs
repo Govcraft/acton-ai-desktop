@@ -392,7 +392,7 @@ async fn a_chat_goes_on_behind_a_new_engine_as_it_was_drawn() -> Outcome {
         &provider("b").into(),
         None,
         Err(NoFolder::Home),
-        Some(carried),
+        Some(carried.for_another_model()),
     )
     .await
     .map_err(|problem| format!("{problem:?}"))?;

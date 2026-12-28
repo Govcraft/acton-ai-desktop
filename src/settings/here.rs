@@ -54,12 +54,14 @@ pub fn here(entry: &Entry, answers: &Answers, tools: &Tools) -> Option<String> {
         "cli.record_chat_max_mb" => Some(OF_THE_RECORDS.to_owned()),
         "cli.keep_changes" | "cli.keep_changes_max_mb" => Some(OF_THE_COPIES.to_owned()),
         key if key.starts_with("cli.") => Some(OF_THE_COMMAND.to_owned()),
-        _ => {
-            let effort = answers.effort?;
-            let of_the_pick = entry.provider.as_deref() == Some(picked)
-                && entry.key.ends_with(".reasoning_effort");
-            of_the_pick.then(|| format!("This chat asks for {effort}, whatever the settings say."))
-        }
+        _ if entry.provider.as_deref() != Some(picked) => None,
+        key if key.ends_with(".reasoning_effort") => answers
+            .effort
+            .map(|effort| format!("This chat asks for {effort}, whatever the settings say.")),
+        key if key.ends_with(".temperature") => answers.temperature.map(|temperature| {
+            format!("This chat has a temperature of {temperature}, whatever the settings say.")
+        }),
+        _ => None,
     }
 }
 
@@ -84,6 +86,8 @@ pub enum Picked {
     Model,
     /// How much it reasons.
     Effort,
+    /// The temperature the chat has for itself. It is taken away there.
+    Temperature,
 }
 
 /// The engine's key for what happens to a call that can change
@@ -164,6 +168,10 @@ pub fn offer(entry: &Entry, answers: &Answers, tools: &Tools) -> Offer {
         [key] if key == "default_provider" => Offer::Pick(Picked::Model),
         [table, rest @ ..] if table == "providers" => match field_of(rest) {
             Some("reasoning_effort") if own => Offer::Pick(Picked::Effort),
+            // A change would not be seen in this chat, which goes by its own.
+            Some("temperature") if own && answers.temperature.is_some() => {
+                Offer::Pick(Picked::Temperature)
+            }
             Some("temperature") if entry.at_once && matches!(entry.takes, Takes::Number { .. }) => {
                 Offer::Change
             }
@@ -357,6 +365,7 @@ mod tests {
             provider: Arc::from(provider),
             model: Arc::from("a-model"),
             effort,
+            temperature: None,
         }
     }
 
@@ -880,6 +889,29 @@ mod tests {
         // The pick is about the effort and nothing else of the provider.
         let temperature = of_provider("local", "providers.local.temperature");
         assert_eq!(here(&temperature, &picked, &no_tools()), None);
+    }
+
+    #[test]
+    fn a_chats_own_temperature_is_named_and_a_change_leads_to_where_it_is_taken_away() {
+        let answers = Answers {
+            temperature: Finite::new(0.25),
+            ..answered_by("local", None)
+        };
+        let of = |provider: &str| {
+            let mut entry = temperature(provider);
+            entry.key = Arc::from(format!("providers.{provider}.temperature"));
+            entry
+        };
+
+        let said = here(&of("local"), &answers, &no_tools()).expect("a sentence");
+        assert!(said.contains("temperature of 0.25"), "{said}");
+        assert_eq!(
+            offered(&of("local"), &answers),
+            Offer::Pick(Picked::Temperature)
+        );
+        // Another provider's is changed as before.
+        assert_eq!(here(&of("other"), &answers, &no_tools()), None);
+        assert_eq!(offered(&of("other"), &answers), Offer::Change);
     }
 
     #[test]

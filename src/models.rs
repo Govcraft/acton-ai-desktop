@@ -18,13 +18,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use acton_ai::config::ActonAIConfig;
-use acton_ai::llm::{ProviderConfig, ReasoningEffort};
+use acton_ai::llm::{ProviderConfig, ReasoningEffort, SamplingParams};
 use acton_ai::memory::ContextWindowSource;
 use acton_ai::providers::{self, ProviderInfo, ProviderLocation};
 use acton_ai::session::note::{AnsweredBy, Dollars, NewPlace, Sent, TokenCap, new_place};
 
 use crate::account::{AccountView, Choice, Effort, Further, Models, Phase, PlanModel};
 use crate::caps::Caps;
+use crate::number::Finite;
 use crate::scripted;
 use crate::setup::further_models;
 
@@ -41,6 +42,15 @@ const PLAN_PREFIX: &str = "chatgpt plan: ";
 #[must_use]
 pub fn plan_provider(model: &str) -> String {
     format!("{PLAN_PREFIX}{model}")
+}
+
+/// The model of the plan that goes by `provider` among the engine's
+/// providers. `None` for a provider that is no model of the plan.
+#[must_use]
+pub fn plan_model(provider: &str) -> Option<&str> {
+    provider
+        .strip_prefix(PLAN_PREFIX)
+        .filter(|model| !model.is_empty())
 }
 
 /// Where a model's requests go.
@@ -178,6 +188,18 @@ impl Offer {
                 providers::check_effort(&self.model, &self.efforts, level).is_err()
             })
     }
+
+    /// Whether a message sent with `temperature` is refused, by the engine's
+    /// own check. It refuses one on a ChatGPT plan. What another service
+    /// says to it, only the service knows.
+    #[must_use]
+    pub fn refuses(&self, temperature: Finite) -> bool {
+        self.signed
+            && ProviderConfig::chatgpt_plan(&self.model)
+                .setting_rules()
+                .check(&SamplingParams::new().with_temperature(temperature.get()))
+                .is_err()
+    }
 }
 
 /// The efforts to offer for the model that answers, least first, after the
@@ -274,18 +296,24 @@ pub fn of_setup(config: &ActonAIConfig) -> Vec<Offer> {
 pub fn of_plan(models: &[PlanModel]) -> Vec<Offer> {
     models
         .iter()
-        .map(|model| Offer {
-            provider: plan_provider(&model.slug),
-            service: None,
-            model: model.slug.to_string(),
-            name: model.name.to_string(),
-            origin: Origin::Plan,
-            place: Place::Away(PLAN_PLACE.to_owned()),
-            efforts: ProviderConfig::chatgpt_plan(&*model.slug).reasoning_efforts(),
-            own_effort: None,
-            signed: true,
-        })
+        .map(|model| on_plan(&model.slug, &model.name))
         .collect()
+}
+
+/// One model of the person's plan, shown under `name`.
+#[must_use]
+pub fn on_plan(model: &str, name: &str) -> Offer {
+    Offer {
+        provider: plan_provider(model),
+        service: None,
+        model: model.to_owned(),
+        name: name.to_owned(),
+        origin: Origin::Plan,
+        place: Place::Away(PLAN_PLACE.to_owned()),
+        efforts: ProviderConfig::chatgpt_plan(model).reasoning_efforts(),
+        own_effort: None,
+        signed: true,
+    }
 }
 
 /// The same models, as the engine that runs lists the ones it has, with the
@@ -881,23 +909,6 @@ pub fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Leav
     })
 }
 
-/// The place a saved chat would be sent to, when a model was picked a
-/// moment ago and the engine has not yet said that it answers.
-///
-/// Until the engine says so, either model may be the one that gets the
-/// next message. So the chat is let through without a question only when
-/// both are on this machine, and the one that was picked is named first.
-#[must_use]
-pub fn opens_away_between(
-    answering: Option<&Offer>,
-    picked: Option<&Offer>,
-    last: Option<&Sent>,
-) -> Option<Leaves> {
-    picked
-        .and_then(|picked| opens_away(Some(picked), last))
-        .or_else(|| opens_away(answering, last))
-}
-
 /// What a yes to "send the chat there" is worth once it is given: `None`
 /// when the chat may be opened, or what to ask about instead.
 ///
@@ -971,14 +982,6 @@ mod tests {
 
     fn opens_away(answering: Option<&Offer>, last: Option<&Sent>) -> Option<Named> {
         named(super::opens_away(answering, last))
-    }
-
-    fn opens_away_between(
-        answering: Option<&Offer>,
-        picked: Option<&Offer>,
-        last: Option<&Sent>,
-    ) -> Option<Named> {
-        named(super::opens_away_between(answering, picked, last))
     }
 
     #[test]
@@ -1192,52 +1195,6 @@ mod tests {
 
     fn host_sent(name: &str) -> Sent {
         Sent::Host(name.to_owned())
-    }
-
-    #[test]
-    fn a_model_picked_a_moment_ago_counts_before_the_engine_says_so() {
-        let here = offered("gemma", Place::Here);
-        let away = offered("far", Place::Away("api.example.com".to_owned()));
-        let plan = offered("gpt", Place::Away(PLAN_PLACE.to_owned()));
-        // Nothing was picked: what answers decides.
-        assert_eq!(opens_away_between(Some(&here), None, None), None);
-        assert_eq!(
-            opens_away_between(Some(&away), None, None),
-            leaves("far", &away.place)
-        );
-        // Picked a model somewhere else while one on this machine still
-        // answers: the next message may be the picked one's.
-        assert_eq!(
-            opens_away_between(Some(&here), Some(&away), None),
-            leaves("far", &away.place)
-        );
-        // Picked one on this machine while one somewhere else still
-        // answers: the pick may not have arrived yet.
-        assert_eq!(
-            opens_away_between(Some(&away), Some(&here), None),
-            leaves("far", &away.place)
-        );
-        // Both somewhere else: the one that was picked is named.
-        assert_eq!(
-            opens_away_between(Some(&plan), Some(&away), None),
-            leaves("far", &away.place)
-        );
-        assert_eq!(opens_away_between(Some(&here), Some(&here), None), None);
-        // The chat's latest question went where the picked model is, and
-        // the pick may not have arrived: the other one still counts.
-        let last = sent(&away);
-        assert_eq!(
-            opens_away_between(Some(&plan), Some(&away), Some(&last)),
-            leaves("gpt", &plan.place)
-        );
-        assert_eq!(
-            opens_away_between(Some(&away), Some(&away), Some(&last)),
-            None
-        );
-        assert_eq!(
-            opens_away_between(Some(&here), Some(&away), Some(&last)),
-            None
-        );
     }
 
     #[test]

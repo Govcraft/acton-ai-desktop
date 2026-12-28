@@ -24,6 +24,7 @@ use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{
     Blocked, ContextWindow, Line, Missed, Offer, Origin, Place, PlanNote, Running,
 };
+use crate::number::Finite;
 use crate::plan_first::Guard;
 use crate::records::{MadeWith, News};
 use crate::servers::{Server, Whereabouts};
@@ -1204,6 +1205,30 @@ pub fn effort_next(asked: Effort, answering: Option<&Offer>) -> String {
     }
 }
 
+/// What the status row says of the temperature a chat has for itself.
+pub fn temperature_next(temperature: Finite, answering: Option<&Offer>) -> String {
+    if answering.is_some_and(|offer| offer.refuses(temperature)) {
+        return format!("temperature {temperature}, which it refuses");
+    }
+    format!("temperature {temperature}")
+}
+
+/// What the list of models says of the temperature a chat has for itself.
+pub fn own_temperature(temperature: Finite, answering: Option<&Offer>) -> String {
+    if let Some(offer) = answering.filter(|offer| offer.refuses(temperature)) {
+        return format!(
+            "This chat has a temperature of {temperature}, and {} is on your ChatGPT plan, which \
+             takes none. The next message fails until you go by the settings again or pick \
+             another model.",
+            offer.name
+        );
+    }
+    format!(
+        "This chat has a temperature of {temperature}, whatever the settings say. It goes to \
+         whichever model answers here, and is kept with the chat."
+    )
+}
+
 /// Where a model's requests go, after the word "to" or on its own.
 pub fn whereabouts(place: &Place) -> String {
     match place {
@@ -1425,15 +1450,20 @@ pub fn effort_note(answering: Option<&Offer>, picked: Effort) -> String {
 /// What the window asks before a chat is sent somewhere it has not been
 /// sent by the model that answers now.
 pub fn leave_question(name: &str, place: &Place, turns: usize) -> String {
-    let all = match turns {
+    format!(
+        "{name} answers from {}. This chat has not been sent there: {} would go with your next \
+         message.",
+        whereabouts(place),
+        its_turns(turns)
+    )
+}
+
+/// The turns of a chat that go along when it is sent somewhere.
+fn its_turns(turns: usize) -> String {
+    match turns {
         1 => "its one turn".to_owned(),
         turns => format!("all {turns} of its turns"),
-    };
-    format!(
-        "{name} answers from {}. This chat has not been sent there: {all} would go with your \
-         next message.",
-        whereabouts(place)
-    )
+    }
 }
 
 /// What the window asks before it goes on with a saved chat that the
@@ -1594,6 +1624,9 @@ pub fn not_joined(model: &str, why: &str) -> String {
     format!("{model} can't be used. {why}")
 }
 
+/// Why a chat's own model is not there.
+pub const NOT_IN_THE_SETUP: &str = "This chat was on it, and your setup does not have it any more.";
+
 /// What the chat says while the model that was picked last is not there yet
 /// in this engine.
 pub fn joins_again(model: &str) -> String {
@@ -1603,6 +1636,20 @@ pub fn joins_again(model: &str) -> String {
 /// What the chat says when that model is not there and `instead` answers.
 pub fn fell_back(model: &str, why: &str, instead: &str) -> String {
     format!("{} {instead} answers instead.", not_joined(model, why))
+}
+
+/// What the window asks when a chat's own model is gone and what answers
+/// instead does not run on this machine.
+///
+/// The chat may well have been there before, with the model it had, so
+/// nothing is said of that. They are asked because they picked another one.
+pub fn gone_question(model: &str, why: &str, instead: &str, place: &Place, turns: usize) -> String {
+    format!(
+        "{} {instead} answers from {}: {} would go there with your next message.",
+        not_joined(model, why),
+        whereabouts(place),
+        its_turns(turns)
+    )
 }
 
 /// What the window asks when that model is not there and the one that
@@ -3179,6 +3226,42 @@ mod tests {
         );
         assert!(asks.contains("api.example.com"), "{asks}");
         assert!(asks.contains("all 3 of its turns"), "{asks}");
+    }
+
+    #[test]
+    fn a_temperature_the_plan_takes_none_of_is_said_before_a_message_fails() {
+        let warm = Finite::new(0.4).unwrap();
+        let plan = crate::models::on_plan("gpt-x", "GPT X");
+        let keyed = Offer {
+            signed: false,
+            ..plan.clone()
+        };
+        assert_eq!(temperature_next(warm, None), "temperature 0.4");
+        assert_eq!(temperature_next(warm, Some(&keyed)), "temperature 0.4");
+        assert_eq!(
+            temperature_next(warm, Some(&plan)),
+            "temperature 0.4, which it refuses"
+        );
+        assert!(own_temperature(warm, Some(&keyed)).contains("whichever model answers"));
+        let said = own_temperature(warm, Some(&plan));
+        assert!(said.contains("GPT X is on your ChatGPT plan"), "{said}");
+        assert!(said.contains("go by the settings again"), "{said}");
+    }
+
+    #[test]
+    fn a_chat_whose_model_is_gone_is_not_said_to_be_new_to_a_place() {
+        let there = Place::Away("api.example.com".to_owned());
+        let asks = gone_question("old", NOT_IN_THE_SETUP, "main", &there, 1);
+        assert!(asks.starts_with("old can't be used."), "{asks}");
+        assert!(
+            asks.ends_with(
+                "main answers from api.example.com: its one turn would go there with your next \
+                 message."
+            ),
+            "{asks}"
+        );
+        // It may have been there with the model it had.
+        assert!(!asks.contains("has not been sent"), "{asks}");
     }
 
     #[test]

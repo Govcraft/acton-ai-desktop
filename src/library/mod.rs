@@ -41,6 +41,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::memory::{
     InitMemoryStore, LoadConversation, LoadConversationHistory, LoadTurnNotes, MemoryStore,
     SessionClaim, SessionInfo,
@@ -440,6 +441,12 @@ impl Reopened {
     #[must_use]
     pub fn last_sent(&self) -> Option<Sent> {
         last_sent(&self.rows)
+    }
+
+    /// The model, the effort and the temperature the chat keeps.
+    #[must_use]
+    pub fn own(&self) -> &ConversationSettings {
+        &self.taken.opened.settings
     }
 }
 
