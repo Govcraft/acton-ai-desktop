@@ -1,6 +1,6 @@
 //! What the page with the kept questions says.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use acton_ai::approval::make_safe;
@@ -239,16 +239,71 @@ pub fn left(plan: &Plan) -> Option<String> {
 
 /// Where the tools of one model work and what they may do there.
 pub fn tools(plan: &Plan, home: Option<&Path>) -> String {
-    plan.works_in.as_ref().map_or_else(
-        || "The model has no tools for this.".to_owned(),
-        |folder| {
-            format!(
-                "Tools work in {} itself, not in a copy. What would need your yes is refused, \
-                 because nobody is asked.",
-                make_safe(&format::folder(folder, home))
-            )
-        },
+    let notices = match &plan.whom {
+        Whom::One { notices, .. } => notices.as_slice(),
+        Whom::Several { .. } => &[],
+    };
+    let copies = notices.iter().find_map(|notice| match notice {
+        EvalNotice::WorksInCopies { each, shared } => Some((*each, *shared)),
+        _ => None,
+    });
+    match (&plan.works_in, copies) {
+        (None, _) => "The model has no tools for this.".to_owned(),
+        (Some(folder), Some((each, shared))) => in_copies(folder, each, shared, home),
+        (Some(folder), None) => format!(
+            "Tools work in {} itself, not in a copy. What would need your yes is refused, \
+             because nobody is asked.",
+            make_safe(&format::folder(folder, home))
+        ),
+    }
+}
+
+/// That every answer gets a copy of `folder`, which takes `each` bytes, and
+/// all of them together `shared` bytes for git's history.
+pub(super) fn in_copies(folder: &Path, each: u64, shared: u64, home: Option<&Path>) -> String {
+    format!(
+        "The tools can change files, so every answer gets a fresh copy of {}, which is removed \
+         after it. Files that git ignores are not in it. A copy takes {}, and git's history {} \
+         once for all of them. What would need your yes is refused, because nobody is asked.",
+        make_safe(&format::folder(folder, home)),
+        format::megabytes(each),
+        format::megabytes(shared),
     )
+}
+
+/// What the tools reach that is not in the copies.
+pub(super) fn not_copied(servers: &[String], folders: &[PathBuf]) -> Option<String> {
+    let servers = servers.iter().map(|name| make_safe(name));
+    let folders = folders
+        .iter()
+        .map(|path| make_safe(&path.to_string_lossy()));
+    let all: Vec<String> = servers.chain(folders).collect();
+    (!all.is_empty()).then(|| {
+        format!(
+            "What the tools reach through {} is not copied, so there a model can find what was \
+             done for an earlier answer.",
+            listed(&all)
+        )
+    })
+}
+
+/// `a`, `a and b`, `a, b and c`.
+pub(super) fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => {
+            // A name with a comma in it would run into the next one.
+            let is_plain = first.iter().all(|name| !name.contains(','));
+            let and = match first {
+                _ if is_plain => " and ",
+                [_] => ", and ",
+                _ => "; and ",
+            };
+            let first = first.join(if is_plain { ", " } else { "; " });
+            format!("{first}{and}{last}")
+        }
+    }
 }
 
 /// What else the person ought to know before one model is asked.
@@ -296,6 +351,7 @@ pub(super) fn notice(notice: &EvalNotice) -> Option<String> {
             "The tools can change files, and an answer can find what was done for an earlier one."
                 .to_owned(),
         ),
+        EvalNotice::NotCopied { servers, folders } => not_copied(servers, folders),
         _ => None,
     }
 }
@@ -1105,5 +1161,43 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("An AGENTS.md is left out"));
         assert!(tools(&plan, None).starts_with("The model has no tools"));
+    }
+
+    #[test]
+    fn one_model_says_where_its_tools_work() {
+        let with = |said: Vec<EvalNotice>| {
+            plan(&["a"], |plan| {
+                plan.works_in = Some(PathBuf::from("/work/garden"));
+                if let Whom::One { notices, .. } = &mut plan.whom {
+                    *notices = said;
+                }
+            })
+        };
+
+        let reads = with(Vec::new());
+        assert_eq!(reads.in_copies(), None);
+        assert!(tools(&reads, None).starts_with("Tools work in /work/garden itself"));
+
+        let in_place = with(vec![EvalNotice::WorksInPlace]);
+        assert_eq!(in_place.in_copies(), Some(false));
+        assert!(notes(&in_place)[0].starts_with("The tools can change files"));
+
+        let copied = with(vec![
+            EvalNotice::WorksInCopies {
+                each: 3 * 1024 * 1024,
+                shared: 200 * 1024 * 1024,
+            },
+            EvalNotice::NotCopied {
+                servers: vec!["notes".to_owned()],
+                folders: vec![PathBuf::from("/work/shared")],
+            },
+        ]);
+        assert_eq!(copied.in_copies(), Some(true));
+        let said = tools(&copied, None);
+        assert!(said.contains("every answer gets a fresh copy of /work/garden"));
+        assert!(said.contains("A copy takes 3 MB, and git's history 200 MB once"));
+        let notes = notes(&copied);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("What the tools reach through notes and /work/shared"));
     }
 }

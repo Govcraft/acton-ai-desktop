@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use acton_ai::agreements::Answer;
 use acton_ai::config::ActonAIConfig;
-use acton_ai::eval::{LineupNotice, TrialOutcome, WhyNotFinished};
+use acton_ai::eval::{EvalNotice, LineupNotice, TrialOutcome, WhyNotFinished};
 use acton_ai::record::ContextSent;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::engine::{
@@ -380,6 +380,62 @@ async fn models_that_can_change_files_do_so_in_copies() -> Outcome {
     };
     assert!(wrote(&model) && wrote(&other));
     assert!(!rig.project.path().join("made.txt").exists());
+    asking.close().await?;
+    rig.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_model_can_change_files_in_copies() -> Outcome {
+    let writes = json!({"path": "made.txt", "content": "one"});
+    let model = MockServer::start(vec![
+        Round::tool_call("c1", "write_file", writes.clone()),
+        Round::text("The three oaks."),
+        Round::tool_call("c2", "write_file", writes),
+        Round::text("The three oaks."),
+    ])
+    .await;
+    let more = "[jobs.scribe]\nsystem_prompt = \"Write it down.\"\ntools = [\"write_file\"]\n";
+    let in_place = Choice {
+        asked_as: AskedAs::Job(Arc::from("scribe")),
+        ..times(1)
+    };
+    let in_copies = Choice {
+        in_copies: true,
+        ..in_place.clone()
+    };
+    let question = r#"{"id":"count","input":"How many?","expect":{"contains":["three"]}}"#;
+
+    // Without git there is nothing to make copies with.
+    let rig = Rig::new(Some(question))?;
+    let mut asking = rig.open(&model, more).await?;
+    let why = asking.plan(in_copies.clone()).await.err();
+    let why = why.ok_or("it can't be planned")?.to_string();
+    assert!(why.contains("git"), "{why}");
+    asking.close().await?;
+
+    let rig = rig.in_git()?;
+    let made = rig.project.path().join("made.txt");
+    let mut asking = rig.open(&model, more).await?;
+    // The chat's own tools need a yes, so they change nothing here.
+    assert_eq!(asking.plan(times(1)).await?.in_copies(), None);
+    let plan = asking.plan(in_copies).await?;
+    assert_eq!(plan.in_copies(), Some(true));
+    let Whom::One { notices, .. } = &plan.whom else {
+        return Err("one model answers".into());
+    };
+    let is_there = |notice: &EvalNotice| matches!(notice, EvalNotice::WorksInCopies { .. });
+    assert!(notices.iter().any(is_there), "{notices:?}");
+    let (view, _) = asking.ask(&plan).await?;
+    assert_eq!(standing(view.questions(), Stands::Passed), 1);
+    assert_eq!(model.request_count(), 2);
+    assert!(!made.exists(), "it wrote in the copy");
+
+    // Unless told to, it works in the project itself.
+    asking.evals.intents.send(Intent::Back);
+    let plan = asking.plan(in_place).await?;
+    assert_eq!(plan.in_copies(), Some(false));
+    asking.ask(&plan).await?;
+    assert!(made.exists(), "it wrote in the project");
     asking.close().await?;
     rig.close().await
 }
