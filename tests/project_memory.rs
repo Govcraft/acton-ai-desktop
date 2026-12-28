@@ -704,6 +704,15 @@ async fn a_key_in_a_fact_is_left_out_and_the_person_is_told() -> Outcome {
     };
     assert_eq!(fact.content, "The staging key is [redacted].");
 
+    // The same words again find the fact that is there, and the key was in
+    // what was typed all the same.
+    let again = page.change(addition(with_a_key, &[])).await?;
+    let there = facts::Outcome::AlreadySaved {
+        fact: fact.clone(),
+        lost_a_secret: true,
+    };
+    assert_eq!(again, there);
+
     // The mark that stands there now is no key of its own.
     let corrected = page
         .change(correction(&fact, &fact.content.replace("staging", "test")))
@@ -848,7 +857,10 @@ async fn what_cannot_be_saved_or_found_says_why() -> Outcome {
     // Its tags stay as they are too, which the page says.
     assert_eq!(
         page.change(addition(FACT, &["release"])).await?,
-        facts::Outcome::AlreadySaved(fact.clone())
+        facts::Outcome::AlreadySaved {
+            fact: fact.clone(),
+            lost_a_secret: false,
+        }
     );
 
     let forget = Change::Forget {

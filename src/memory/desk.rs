@@ -498,13 +498,18 @@ async fn make(store: &ActorHandle, project: &str, change: Change) -> Result<Outc
                 refuse_nearly_the_same: false,
             };
             let saved = ask(store, request).await?.result?;
-            Ok(if saved.created {
+            let (created, fact) = (saved.created, saved.fact);
+            let lost_a_secret = fact.lost_a_secret_of(&content);
+            Ok(if created {
                 Outcome::Saved {
-                    lost_a_secret: saved.fact.lost_a_secret_of(&content),
-                    fact: saved.fact,
+                    fact,
+                    lost_a_secret,
                 }
             } else {
-                Outcome::AlreadySaved(saved.fact)
+                Outcome::AlreadySaved {
+                    fact,
+                    lost_a_secret,
+                }
             })
         }
         Change::Correct {

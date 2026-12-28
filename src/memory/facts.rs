@@ -58,7 +58,12 @@ pub enum Outcome {
         lost_a_secret: bool,
     },
     /// It was there already, word for word.
-    AlreadySaved(Fact),
+    AlreadySaved {
+        /// The fact.
+        fact: Fact,
+        /// Whether a key or token was taken out of what the person typed.
+        lost_a_secret: bool,
+    },
     /// The fact is as the person wants it now.
     Corrected {
         /// The fact.
@@ -365,7 +370,9 @@ fn after(facts: &Arc<[Fact]>, outcome: &Outcome) -> Arc<[Fact]> {
             .filter(|fact| &fact.id != gone)
             .cloned()
             .collect(),
-        Outcome::AlreadySaved(_) | Outcome::Erased(_) | Outcome::NotDone(_) => Arc::clone(facts),
+        Outcome::AlreadySaved { .. } | Outcome::Erased(_) | Outcome::NotDone(_) => {
+            Arc::clone(facts)
+        }
     }
 }
 

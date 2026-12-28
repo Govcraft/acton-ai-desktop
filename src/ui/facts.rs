@@ -231,10 +231,10 @@ fn and_the_secret(done: &str, lost_a_secret: bool) -> String {
 fn came_of_it(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Saved { lost_a_secret, .. } => and_the_secret("Saved.", *lost_a_secret),
-        Outcome::AlreadySaved(_) => {
-            "That is remembered already, word for word. Nothing was changed, its tags included."
-                .to_owned()
-        }
+        Outcome::AlreadySaved { lost_a_secret, .. } => and_the_secret(
+            "That is remembered already, word for word. Nothing was changed, its tags included.",
+            *lost_a_secret,
+        ),
         Outcome::Corrected { lost_a_secret, .. } => and_the_secret("Corrected.", *lost_a_secret),
         Outcome::Forgotten { history, .. } => match history {
             History::Kept => "Forgotten. What it said is still in its history.".to_owned(),
