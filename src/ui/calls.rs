@@ -38,7 +38,7 @@ use super::came::{self, Seen};
 use super::format::{self, EachTime};
 use super::pictures::Albums;
 use super::plan;
-use super::reason::{self, About, Reasons};
+use super::reason::{self, About, Asked, Reasons};
 use super::remedy::Fix;
 use super::remembered;
 use super::transcript::mark;
@@ -734,16 +734,17 @@ fn answers(
                 )
                 .child("to run this?"),
         );
-    if let Some(written) = tooling.reasons.get(approval) {
+    let asked = Asked::Call(approval.clone());
+    if let Some(written) = tooling.reasons.get(&asked) {
         return card.child(reason::field(
-            approval,
+            &asked,
             &About::Call(name.to_string()),
             written,
             &tooling.window,
             palette,
         ));
     }
-    let say = (tooling.window.clone(), approval.clone());
+    let say = (tooling.window.clone(), asked);
     let about = About::Call(name.to_string());
     card.child(
         h_flex()
@@ -766,9 +767,9 @@ fn answers(
                     .small()
                     .disabled(!open)
                     .on_click(move |_, view, cx| {
-                        let (window, approval) = &say;
+                        let (window, asked) = &say;
                         let _ = window.update(cx, |this, cx| {
-                            this.write_no(approval.clone(), &about, turn, view, cx);
+                            this.write_no(asked.clone(), &about, turn, view, cx);
                         });
                     }),
             ),

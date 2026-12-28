@@ -1,5 +1,5 @@
-//! Saying no to a call in words of one's own: why not, or what to do
-//! instead.
+//! Saying no in words of one's own: why not, or what to do instead. It goes
+//! with a no to a call, to a plan and to a setting the model proposes.
 //!
 //! The field stands on the card of the question it answers, in place of
 //! the three buttons. It is a box of its own and opens only by a press of
@@ -7,6 +7,9 @@
 //! question.
 
 use std::collections::HashMap;
+use std::fmt;
+
+use acton_ai::types::ProposalId;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -19,6 +22,24 @@ use super::format;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId};
 use crate::theme::{Palette, Type, Typeset as _, space};
+
+/// The question a no with words answers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Asked {
+    /// Whether a call may run, or a plan be carried out.
+    Call(ApprovalId),
+    /// Whether a setting changes.
+    Setting(ProposalId),
+}
+
+impl fmt::Display for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call(approval) => approval.fmt(f),
+            Self::Setting(proposal) => proposal.fmt(f),
+        }
+    }
+}
 
 /// The words the person is writing to go with a no.
 pub(super) struct Reason {
@@ -39,7 +60,7 @@ pub struct Written {
 }
 
 /// The fields that are open, by the question each one answers.
-pub type Reasons = HashMap<ApprovalId, Written>;
+pub type Reasons = HashMap<Asked, Written>;
 
 /// What a no with words is said to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,13 +69,15 @@ pub(super) enum About {
     Call(String),
     /// The plan the model shows before it changes anything.
     Plan,
+    /// The change of a setting of its own that the model proposes.
+    Setting,
 }
 
 impl About {
     /// What the field says before anything is typed.
     pub(super) const fn placeholder(&self) -> &'static str {
         match self {
-            Self::Call(_) => "Why not, or what to do instead",
+            Self::Call(_) | Self::Setting => "Why not, or what to do instead",
             Self::Plan => "What should be different",
         }
     }
@@ -64,6 +87,7 @@ impl About {
         match self {
             Self::Call(tool) => format!("What to say with a no to {tool}"),
             Self::Plan => "What should be different in the plan".to_owned(),
+            Self::Setting => "What to say with a no to the change".to_owned(),
         }
     }
 
@@ -78,6 +102,10 @@ impl About {
                 "Send",
                 "Send what should be different in the plan".to_owned(),
             ),
+            Self::Setting => (
+                "Leave it and send",
+                "Leave the setting as it is and send what you wrote".to_owned(),
+            ),
         }
     }
 
@@ -91,6 +119,10 @@ impl About {
             Self::Plan => {
                 "Nothing is changed. The model reads your words and shows you the plan again. \
                  Enter sends them. Esc goes back."
+            }
+            Self::Setting => {
+                "The setting stays as it is. The model gets your words as your next message and \
+                 goes on from them. Enter sends them. Esc goes back."
             }
         }
     }
@@ -113,14 +145,14 @@ fn field_note(about: &About, too_many: usize) -> String {
 
 /// The field with its two buttons.
 pub(super) fn field(
-    approval: &ApprovalId,
+    asked: &Asked,
     about: &About,
     written: &Written,
     window: &WeakEntity<ChatWindow>,
     palette: Palette,
 ) -> Div {
-    let send = (window.clone(), approval.clone());
-    let back = (window.clone(), approval.clone());
+    let send = (window.clone(), asked.clone());
+    let back = (window.clone(), asked.clone());
     let (sends, does) = about.sends();
     v_flex()
         .gap(space::S3)
@@ -129,26 +161,26 @@ pub(super) fn field(
             h_flex()
                 .gap(space::S3)
                 .child(
-                    Button::new(SharedString::from(format!("{approval}-say")))
+                    Button::new(SharedString::from(format!("{asked}-say")))
                         .label(sends)
                         .accessibility_label(does)
                         .outline()
                         .small()
                         .disabled(written.too_many > 0)
                         .on_click(move |_, view, cx| {
-                            let (window, approval) = &send;
-                            let _ = window.update(cx, |this, cx| this.send_no(approval, view, cx));
+                            let (window, asked) = &send;
+                            let _ = window.update(cx, |this, cx| this.send_no(asked, view, cx));
                         }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("{approval}-back")))
+                    Button::new(SharedString::from(format!("{asked}-back")))
                         .label("Back")
                         .accessibility_label("Back to the answers")
                         .ghost()
                         .small()
                         .on_click(move |_, view, cx| {
-                            let (window, approval) = &back;
-                            let _ = window.update(cx, |this, cx| this.leave_no(approval, view, cx));
+                            let (window, asked) = &back;
+                            let _ = window.update(cx, |this, cx| this.leave_no(asked, view, cx));
                         }),
                 ),
         )
@@ -206,5 +238,12 @@ mod tests {
         assert!(!About::Plan.sends().1.contains("Deny"));
         assert_ne!(call.placeholder(), About::Plan.placeholder());
         assert!(field_note(&About::Plan, 0).starts_with("Nothing is changed"));
+    }
+
+    #[test]
+    fn words_about_a_setting_say_that_it_stays_as_it_is() {
+        assert!(About::Setting.sends().1.starts_with("Leave the setting"));
+        assert!(field_note(&About::Setting, 0).starts_with("The setting stays"));
+        assert!(field_note(&About::Setting, 3).contains("3 characters too long"));
     }
 }

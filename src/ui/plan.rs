@@ -12,7 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
 
 use super::calls::{CallKey, Tooling, label};
-use super::reason::{self, About};
+use super::reason::{self, About, Asked};
 use super::transcript;
 use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, ToolCall};
@@ -118,9 +118,10 @@ pub(super) fn answers(
             .typeset(Type::UI_STRONG)
             .child("Go ahead with this plan?"),
     );
-    if let Some(written) = tooling.reasons.get(approval) {
+    let asked = Asked::Call(approval.clone());
+    if let Some(written) = tooling.reasons.get(&asked) {
         return card.child(reason::field(
-            approval,
+            &asked,
             &About::Plan,
             written,
             &tooling.window,
@@ -142,7 +143,7 @@ pub(super) fn answers(
                 });
             })
     };
-    let say = (tooling.window.clone(), approval.clone());
+    let say = (tooling.window.clone(), asked);
     card.child(
         h_flex()
             .flex_wrap()
@@ -157,10 +158,10 @@ pub(super) fn answers(
                     .small()
                     .disabled(!open)
                     .on_click(move |_, view, cx| {
-                        let (window, approval) = &say;
+                        let (window, asked) = &say;
                         // Fails only when the window has closed.
                         let _ = window.update(cx, |this, cx| {
-                            this.write_no(approval.clone(), &About::Plan, turn, view, cx);
+                            this.write_no(asked.clone(), &About::Plan, turn, view, cx);
                         });
                     }),
             ),

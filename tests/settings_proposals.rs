@@ -282,7 +282,7 @@ async fn a_temperature_is_for_now_or_saved_as_the_person_says() -> Outcome {
         assert_eq!(asked.about, About::Temperature);
         assert!(asked.can_save);
         assert_eq!(asked.provider.as_deref(), Some("local"));
-        page.judge(&asked, verdict);
+        page.judge(&asked, verdict.clone());
         page.settled().await?;
         assert_eq!(rig.last_result()?["changed"], true);
         assert_eq!(
@@ -344,6 +344,42 @@ async fn a_no_changes_nothing_and_is_not_asked_again_until_the_person_speaks() -
     page.settled().await?;
     page.engine.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn words_with_a_no_are_the_persons_next_message_in_the_same_turn() -> Outcome {
+    let rig = Rig::start(proposes("temperature", "0.25")).await?;
+    let mut page = rig.open(Origin::Own, "").await?;
+    let before = rig.written()?;
+
+    page.submit("be steady");
+    let asked = page.proposal().await?;
+    page.judge(&asked, Verdict::no_saying(" say it shorter instead "));
+    let view = page.settled().await?;
+
+    // One turn: the words went into it, and are shown once, as theirs.
+    let request = rig.last_request()?;
+    let sent = request["messages"].as_array().ok_or("no messages")?;
+    let last = sent.last().ok_or("nothing was sent")?;
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"], "say it shorter instead");
+    let told = rig.last_told()?;
+    assert!(told.starts_with("The person said no"), "{told}");
+    let answer = view.settled.last().ok_or("nothing was answered")?;
+    let said: Vec<&str> = answer.said.iter().map(|said| &*said.text).collect();
+    assert_eq!(said, ["say it shorter instead"]);
+    assert!(view.queue.waiting().is_empty(), "nothing is left to send");
+
+    assert_eq!(rig.written()?, before);
+    assert_ne!(request["temperature"], 0.25);
+    page.engine.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn a_no_with_nothing_written_is_a_plain_no() {
+    assert_eq!(Verdict::no_saying(" \n "), Verdict::No);
+    assert_eq!(Verdict::no_saying(" why "), Verdict::NoSaying("why".into()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
