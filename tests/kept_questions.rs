@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use acton_ai::agreements::Answer;
 use acton_ai::config::ActonAIConfig;
-use acton_ai::eval::TrialOutcome;
+use acton_ai::eval::{LineupNotice, TrialOutcome, WhyNotFinished};
 use acton_ai::record::ContextSent;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::engine::{
@@ -15,9 +15,8 @@ use acton_ai_desktop::engine::{
 };
 use acton_ai_desktop::evals::came::{Stands, standing};
 use acton_ai_desktop::evals::desk::{EvalsBridge, Intent};
-use acton_ai_desktop::evals::state::{
-    AskedAs, Choice, Ending, EvalsView, Found, Over, Plan, Sent, Stage,
-};
+use acton_ai_desktop::evals::plan::{AskedAs, Asks, Choice, Picked, Plan, Whom};
+use acton_ai_desktop::evals::state::{Ending, EvalsView, Found, Over, Sent, Stage, Turn, Whole};
 use acton_ai_desktop::instructions::{self, Places, Wanted};
 use acton_ai_desktop::library::{self, Closing, LibraryBridge, OpenChat, Place};
 use acton_ai_desktop::setup::{self, Candidate, Origin};
@@ -69,6 +68,28 @@ impl Rig {
             closing,
             chat,
         })
+    }
+
+    /// Makes the project a real repository, with its questions in it.
+    fn in_git(self) -> Fallible<Self> {
+        let git = |args: &[&str]| -> Outcome {
+            let who = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+            let done = std::process::Command::new("git")
+                .args(who)
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(self.project.path())
+                .output()?;
+            if done.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&done.stderr).into())
+            }
+        };
+        git(&["init", "--quiet"])?;
+        git(&["add", "."])?;
+        git(&["commit", "--quiet", "--message", "questions"])?;
+        Ok(self)
     }
 
     async fn open(&self, model: &MockServer, more: &str) -> Fallible<Asking> {
@@ -208,6 +229,194 @@ fn times(times: usize) -> Choice {
     }
 }
 
+/// The model that answers alone, and whether it is held against the last
+/// time.
+fn alone(plan: &Plan) -> Fallible<(&Asks, bool)> {
+    match &plan.whom {
+        Whom::One {
+            model, compares, ..
+        } => Ok((model, *compares)),
+        other @ Whom::Several { .. } => Err(format!("{other:?}").into()),
+    }
+}
+
+/// These providers side by side, each at its own effort.
+fn beside(providers: &[&str]) -> Choice {
+    let models = providers.iter().map(|provider| Picked {
+        provider: Arc::from(*provider),
+        effort: None,
+    });
+    Choice {
+        several: true,
+        models: models.collect(),
+        ..times(1)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_models_answer_the_same_questions_side_by_side() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let model = MockServer::start(vec![
+        Round::text("There are three.").with_usage(100, 10),
+        Round::text("The oak.").with_usage(100, 10),
+    ])
+    .await;
+    let other = MockServer::start(vec![
+        Round::text("There are four."),
+        Round::refused(401, "no such key"),
+    ])
+    .await;
+    let more = format!("{PRICED}\n{}", other.provider_toml("other", "model-b"));
+    let mut asking = rig.open(&model, &more).await?;
+
+    let plan = asking.plan(beside(&["local", "other"])).await?;
+    let models: Vec<_> = plan.models().iter().map(|asks| &*asks.provider).collect();
+    assert_eq!((models, plan.trials), (vec!["local", "other"], 4));
+    let Whom::Several { notices, .. } = &plan.whom else {
+        return Err("two were picked".into());
+    };
+    let is_said = |wanted: fn(&LineupNotice) -> bool| notices.iter().any(wanted);
+    assert!(is_said(|notice| matches!(
+        notice,
+        LineupNotice::TooFewCases { cases: 2, .. }
+    )));
+    assert!(is_said(|notice| matches!(
+        notice,
+        LineupNotice::InTurn { .. }
+    )));
+    // What changes something needs a yes, and nobody is there to give it.
+    assert!(!is_said(|notice| matches!(
+        notice,
+        LineupNotice::WorkInCopies
+    )));
+    // Both are on this machine, so nobody has to be asked about a place.
+    assert!(plan.models().iter().all(|asks| asks.new.is_none()));
+    assert_eq!((model.request_count(), other.request_count()), (0, 0));
+
+    let (view, over) = asking.ask(&plan).await?;
+    assert_eq!((model.request_count(), other.request_count()), (2, 2));
+    assert_eq!((&over.ending, view.answered()), (&Ending::Finished, 4));
+    let results = over.of_several().ok_or("it says what came of it")?;
+    let finished: Vec<_> = results.finished.iter().map(|one| &one.name).collect();
+    let names: Vec<_> = plan.models().iter().map(|asks| &*asks.name).collect();
+    assert_eq!(finished, names);
+    // An answer that never came is no wrong one.
+    let answers = results.finished[1].summary.answers();
+    assert_eq!((answers.judged, answers.not_judged), (1, 1));
+    assert_eq!(standing(&view.asked[0].questions, Stands::Passed), 2);
+    assert_eq!(standing(&view.asked[1].questions, Stands::Untold), 1);
+    assert!(view.asked.iter().all(|asked| asked.turn == Turn::Over));
+    let file = over.file.clone().ok_or("it is kept")?;
+    assert!(file.exists() && over.not_written.is_none());
+
+    // A trial says what the model was sent, here as well.
+    let run = view.asked[1].questions[0].trials[0].run.clone();
+    let run = run.ok_or("it ran")?;
+    asking.evals.intents.send(Intent::Open(run.clone()));
+    let is_read = |view: &EvalsView| {
+        let opened = view.opened.as_ref();
+        opened.is_some_and(|opened| opened.run == run && opened.sent != Sent::Reading)
+    };
+    let opened = asking.until(is_read).await?.opened.ok_or("it was there")?;
+    assert!(matches!(opened.sent, Sent::There(_)), "{:?}", opened.sent);
+    asking.close().await?;
+
+    // The next time each model has its own answers to go by.
+    let mut asking = rig.open(&model, &more).await?;
+    let plan = asking.plan(beside(&["other", "local"])).await?;
+    let right = plan.models().iter().map(|asks| {
+        let then = asks.last.as_ref()?.of_case("count")?;
+        Some((&*asks.provider, then.right, then.judged))
+    });
+    let right: Vec<_> = right.collect();
+    assert_eq!(right, [Some(("other", 0, 1)), Some(("local", 1, 1))]);
+    asking.close().await?;
+    rig.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_that_can_change_files_do_so_in_copies() -> Outcome {
+    let writes = |text: &str| {
+        let write = json!({"path": "made.txt", "content": text});
+        Round::tool_call("c1", "write_file", write)
+    };
+    let model = MockServer::start(vec![writes("one"), Round::text("The three oaks.")]).await;
+    let other = MockServer::start(vec![writes("two"), Round::text("The three oaks.")]).await;
+    let more = format!(
+        "{}\n[jobs.scribe]\nsystem_prompt = \"Write it down.\"\ntools = [\"write_file\"]\n",
+        other.provider_toml("other", "model-b")
+    );
+    let choice = Choice {
+        asked_as: AskedAs::Job(Arc::from("scribe")),
+        ..beside(&["local", "other"])
+    };
+    let question = r#"{"id":"count","input":"How many?","expect":{"contains":["three"]}}"#;
+
+    // Without git there is nothing to make copies with.
+    let rig = Rig::new(Some(question))?;
+    let mut asking = rig.open(&model, &more).await?;
+    let why = asking.plan(choice.clone()).await.err();
+    let why = why.ok_or("it can't be planned")?.to_string();
+    assert!(why.contains("git"), "{why}");
+    asking.close().await?;
+
+    let rig = rig.in_git()?;
+    let mut asking = rig.open(&model, &more).await?;
+    let plan = asking.plan(choice).await?;
+    let Whom::Several { notices, .. } = &plan.whom else {
+        return Err("two were picked".into());
+    };
+    assert!(notices.contains(&LineupNotice::WorkInCopies), "{notices:?}");
+    let (view, _) = asking.ask(&plan).await?;
+    let passed = view.asked.iter().map(|asked| &asked.questions);
+    let passed = passed.map(|questions| standing(questions, Stands::Passed));
+    assert_eq!(passed.sum::<usize>(), 2);
+    // Both wrote, and the project has nothing of it.
+    let wrote = |model: &MockServer| {
+        let sent = model.requests().pop().unwrap_or_default();
+        sent["messages"].to_string().contains("made.txt")
+    };
+    assert!(wrote(&model) && wrote(&other));
+    assert!(!rig.project.path().join("made.txt").exists());
+    asking.close().await?;
+    rig.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_that_is_stopped_keeps_the_models_that_are_through() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let model = MockServer::start(vec![
+        Round::text("There are three."),
+        Round::text("The oak."),
+    ])
+    .await;
+    let slowly = Round::text_by_word("There are very many of them").paced(Duration::from_secs(600));
+    let other = MockServer::start(vec![slowly]).await;
+    let more = other.provider_toml("other", "model-b");
+    let mut asking = rig.open(&model, &more).await?;
+    let plan = asking.plan(beside(&["local", "other"])).await?;
+    asking.agree(&plan);
+
+    let view = asking
+        .until(|view| view.asked.len() == 2 && view.asked[1].turn == Turn::Answers)
+        .await?;
+    assert_eq!(view.at_stake(), Some(Whole { models: 1, of: 2 }));
+    asking.evals.intents.send(Intent::Stop);
+    let (view, over) = asking.over().await?;
+
+    assert_eq!(over.ending, Ending::Stopped);
+    assert_eq!(view.at_stake(), None);
+    let results = over.of_several().ok_or("one is through")?;
+    assert_eq!(results.finished.len(), 1);
+    assert!(matches!(
+        results.not_finished[0].why,
+        WhyNotFinished::Stopped
+    ));
+    assert_eq!(results.not_finished[0].done, 0);
+    asking.close().await?;
+    rig.close().await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_questions_are_asked_once_the_person_said_yes() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
@@ -226,14 +435,15 @@ async fn the_questions_are_asked_once_the_person_said_yes() -> Outcome {
     assert_eq!(view.stage, Stage::Choosing);
 
     let plan = asking.plan(times(2)).await?;
-    assert_eq!((plan.trials, plan.times, plan.at_once), (4, 2, 1));
+    let (asks, _) = alone(&plan)?;
+    assert_eq!((plan.trials, plan.times, asks.at_once), (4, 2, 1));
     assert_eq!(
-        (&*plan.provider, plan.model.as_deref()),
+        (&*asks.provider, asks.model.as_deref()),
         ("local", Some("model-a"))
     );
     assert_eq!(plan.works_in, Some(rig.project.path().canonicalize()?));
-    assert!(plan.priced && plan.keeps_results);
-    assert!(plan.last.is_none() && !plan.leaves_out_instructions);
+    assert!(asks.priced && plan.keeps_results);
+    assert!(asks.last.is_none() && !plan.leaves_out_instructions);
     assert_eq!(model.request_count(), 0);
 
     let (view, over) = asking.ask(&plan).await?;
@@ -241,12 +451,12 @@ async fn the_questions_are_asked_once_the_person_said_yes() -> Outcome {
     assert_eq!(model.request_count(), 4);
     assert_eq!(view.answered(), 4);
     // One of its two answers was wrong, so the question failed.
-    assert_eq!(standing(&view.questions, Stands::Failed), 1);
-    assert_eq!(standing(&view.questions, Stands::Passed), 1);
-    let failed = &view.questions[0];
+    assert_eq!(standing(view.questions(), Stands::Failed), 1);
+    assert_eq!(standing(view.questions(), Stands::Passed), 1);
+    let failed = &view.questions()[0];
     assert_eq!((&*failed.case, failed.answers().right), ("count", 1));
     // What the answers cost is on the results, and those are kept.
-    let results = over.results.as_ref().ok_or("it says what came of it")?;
+    let results = over.of_one().ok_or("it says what came of it")?;
     assert!(results.summary.cost_usd.is_some_and(|cost| cost > 0.0));
     assert_eq!(over.not_written, None);
     assert_eq!(over.file.as_ref(), rig.results().first());
@@ -281,7 +491,7 @@ async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     let mut asking = rig.open(&model, "").await?;
     let first = asking.plan(times(1)).await?;
     let (_, over) = asking.ask(&first).await?;
-    let results = over.results.as_ref().ok_or("it says what came of it")?;
+    let results = over.of_one().ok_or("it says what came of it")?;
     assert!(results.comparison.is_none());
     let file = over.file.clone().ok_or("it is kept")?;
     asking.close().await?;
@@ -289,22 +499,23 @@ async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     // Another engine finds them, as after the app was closed.
     let mut asking = rig.open(&model, "").await?;
     let plan = asking.plan(times(1)).await?;
-    let last = plan.last.clone().ok_or("there is a last one")?;
+    let last = alone(&plan)?.0.last.clone().ok_or("there is a last one")?;
     assert_eq!(last.file, file);
     let then = last.of_case("count").ok_or("it was asked")?;
     assert_eq!((then.right, then.judged), (1, 1));
     // Looking at it without the comparison makes a plan of its own.
-    let alone = Choice {
+    let not_compared = Choice {
         compares: false,
         ..times(1)
     };
-    let other = asking.plan(alone).await?;
+    let other = asking.plan(not_compared).await?;
     assert_ne!(other.id, plan.id);
-    assert!(other.last.is_some() && !other.compares);
+    let (asks, compares) = alone(&other)?;
+    assert!(asks.last.is_some() && !compares);
     let plan = asking.plan(times(1)).await?;
     // Plans that nothing came of leave nothing behind.
     let (_, over) = asking.ask(&plan).await?;
-    let results = over.results.as_ref().ok_or("it says what came of it")?;
+    let results = over.of_one().ok_or("it says what came of it")?;
     let comparison = results.comparison.as_ref().ok_or("it is compared")?;
     assert_eq!(comparison.regressed.len(), 1);
     assert!(!comparison.is_shown(), "one question is too few to say");
@@ -325,9 +536,9 @@ async fn an_answer_that_never_came_is_no_wrong_one() -> Outcome {
     let plan = asking.plan(times(1)).await?;
     let (view, _) = asking.ask(&plan).await?;
 
-    assert_eq!(standing(&view.questions, Stands::Failed), 0);
-    assert_eq!(standing(&view.questions, Stands::Untold), 1);
-    let result = view.questions[0].trials[0].result.clone();
+    assert_eq!(standing(view.questions(), Stands::Failed), 0);
+    assert_eq!(standing(view.questions(), Stands::Untold), 1);
+    let result = view.questions()[0].trials[0].result.clone();
     assert_eq!(result.ok_or("it is in")?.outcome(), TrialOutcome::NotJudged);
     asking.close().await?;
     rig.close().await
@@ -346,10 +557,10 @@ async fn a_call_that_needs_a_yes_is_refused_and_named() -> Outcome {
     let mut asking = rig.open(&model, "").await?;
     let plan = asking.plan(times(1)).await?;
     asking.ask(&plan).await?;
-    let named = |view: &EvalsView| !view.questions[0].trials[0].refused.is_empty();
+    let named = |view: &EvalsView| !view.questions()[0].trials[0].refused.is_empty();
     let view = asking.until(named).await?;
 
-    assert_eq!(&*view.questions[0].trials[0].refused[0], "write_file");
+    assert_eq!(&*view.questions()[0].trials[0].refused[0], "write_file");
     assert!(!rig.project.path().join("made.txt").exists());
     asking.close().await?;
     rig.close().await
@@ -364,15 +575,15 @@ async fn it_can_be_stopped_and_is_no_measure_then() -> Outcome {
     let plan = asking.plan(times(1)).await?;
     asking.agree(&plan);
     asking
-        .until(|view| view.answered() == 1 && !view.questions[1].trials.is_empty())
+        .until(|view| view.answered() == 1 && !view.questions()[1].trials.is_empty())
         .await?;
     asking.evals.intents.send(Intent::Stop);
     let (view, over) = asking.over().await?;
 
     assert_eq!(over.ending, Ending::Stopped);
-    assert_eq!(standing(&view.questions, Stands::Unasked), 1);
+    assert_eq!(standing(view.questions(), Stands::Unasked), 1);
     let again = asking.plan(times(1)).await?;
-    assert_eq!(again.last, None);
+    assert_eq!(alone(&again)?.0.last, None);
     asking.close().await?;
     rig.close().await
 }
@@ -386,7 +597,7 @@ async fn leaving_the_chat_ends_what_is_still_asked() -> Outcome {
     let plan = asking.plan(times(3)).await?;
     asking.agree(&plan);
     asking
-        .until(|view| view.questions.iter().any(|one| !one.trials.is_empty()))
+        .until(|view| view.questions().iter().any(|one| !one.trials.is_empty()))
         .await?;
     // The window hears of a question before the model does.
     let asked = async {
@@ -419,8 +630,8 @@ async fn the_spend_cap_ends_it_and_what_was_never_asked_did_not_fail() -> Outcom
         "{:?}",
         over.ending
     );
-    assert_eq!(standing(&view.questions, Stands::Failed), 0);
-    assert_eq!(standing(&view.questions, Stands::Unasked), 1);
+    assert_eq!(standing(view.questions(), Stands::Failed), 0);
+    assert_eq!(standing(view.questions(), Stands::Unasked), 1);
     assert_eq!(model.request_count(), 1);
     asking.close().await?;
     rig.close().await
@@ -447,7 +658,7 @@ async fn a_job_of_the_setup_asks_in_its_own_way() -> Outcome {
 
     let plan = asking.plan(times(1)).await?;
     // The answers to a job are no measure for the chat's.
-    assert_eq!(plan.last, None);
+    assert_eq!(alone(&plan)?.0.last, None);
     asking.ask(&plan).await?;
     let sent = model.requests().pop().ok_or("it was asked")?;
     let told = sent["messages"].to_string();

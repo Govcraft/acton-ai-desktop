@@ -100,7 +100,7 @@ pub fn whom(model: &str, provider: &str, location: &ProviderLocation) -> String 
     )
 }
 
-fn place(place: &Place) -> String {
+pub fn place(place: &Place) -> String {
     match place {
         Place::Here => "on this machine".to_owned(),
         _ => format!("sent to {}", make_safe(&format::whereabouts(place))),

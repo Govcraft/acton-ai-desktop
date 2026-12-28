@@ -48,7 +48,7 @@ use super::drops::{self, Pasted};
 use super::facts::FactsPanel;
 use super::found::{self, Finding, Found};
 use super::kept::{self, KeptPage};
-use super::leaving::{Going, Stakes};
+use super::leaving::{self, Going, Stakes};
 use super::more::More;
 use super::named::{self, Taken};
 use super::picker::{self, Shown};
@@ -80,6 +80,7 @@ use crate::chat::{
 };
 use crate::engine::{self, Next, Shutdown};
 use crate::evals::desk::EvalsBridge;
+use crate::evals::state::Whole;
 use crate::instructions::{
     Feed as FilesFeed, Intent as FilesIntent, Intents as FilesIntents, Off as FilesOff,
 };
@@ -1256,7 +1257,7 @@ impl ChatWindow {
         let last = reopened.last_sent();
         let leaves = self.opens_away(&next.comes, last.as_ref());
         let lost = matches!(started, StartedIn::Lost(_));
-        if leaves.is_none() && !self.stakes().asks() && !lost {
+        if leaves.is_none() && !self.stakes(cx).asks() && !lost {
             self.opens_at = next.comes.lets_to(last.as_ref());
             return Some(ChatAllowed {
                 reopened,
@@ -1308,7 +1309,7 @@ impl ChatWindow {
         // The disk may be a slow one, so the window looks beside its own
         // work, and the chat is on its way here until then.
         self.fetching = true;
-        let agreed = self.stakes().asks();
+        let agreed = self.stakes(cx).asks();
         let before = asked.started.clone();
         let next = asked.next.clone();
         let looking = cx.background_spawn(async move { (before.again(), next.again()) });
@@ -1340,7 +1341,7 @@ impl ChatWindow {
             return;
         }
         // The question shows what stops as it is now.
-        if !agreed && self.stakes().asks() {
+        if !agreed && self.stakes(cx).asks() {
             self.opening = Some(asked);
             return;
         }
@@ -1393,7 +1394,7 @@ impl ChatWindow {
         }
         // A saved chat that was being asked about is let go.
         self.opening = None;
-        if self.stakes().asks() {
+        if self.stakes(cx).asks() {
             // One question at a time.
             self.asking = None;
             self.going = Some(to);
@@ -1424,7 +1425,7 @@ impl ChatWindow {
                 cx.notify();
                 if this.is_moving() || this.shutdown.is_none() {
                     this.joined(window, cx);
-                } else if !agreed && this.stakes().asks() {
+                } else if !agreed && this.stakes(cx).asks() {
                     // Something was started meanwhile.
                     this.asking = None;
                     this.going = Some(Going::Folder(folder));
@@ -1451,12 +1452,19 @@ impl ChatWindow {
     }
 
     /// What is at stake when this chat is left now.
-    fn stakes(&self) -> Stakes<'_> {
+    fn stakes(&self, cx: &App) -> Stakes<'_> {
         Stakes {
             leaving: self.cut_short.as_ref(),
             saved: self.goes_back.chat,
             next: self.queued.as_ref().map(|waited| waited.name.as_str()),
+            compared: self.compared(cx),
         }
+    }
+
+    /// How many models have a whole result, while several are compared
+    /// behind the engine that runs. That goes with the engine.
+    fn compared(&self, cx: &App) -> Option<Whole> {
+        self.kept.as_ref()?.read(cx).at_stake()
     }
 
     /// Whether the chat goes back or to another engine just now. It can't
@@ -1947,16 +1955,19 @@ impl ChatWindow {
                 self.runs = self.runs.take().filter(|batch| batch.is_out());
                 self.intents.send(Intent::Check { which: Which::Last });
             }
-            Front::Kept => self.look_at_the_kept(cx),
+            Front::Kept => self.come_to_the_kept(cx),
         }
         self.focus_front(window, cx);
         cx.notify();
     }
 
-    /// Has the project's kept questions read again.
-    fn look_at_the_kept(&self, cx: &Context<Self>) {
+    /// Has the project's kept questions read again, and says to their page
+    /// which model answers here.
+    fn come_to_the_kept(&self, cx: &mut Context<Self>) {
         if let Some(kept) = &self.kept {
-            kept.read(cx).look_again();
+            let menu = self.menu();
+            let answering = menu.answering().map(|line| line.offer.provider.as_str());
+            kept.update(cx, |kept, _| kept.come_to(answering));
         }
     }
 
@@ -2324,7 +2335,7 @@ impl ChatWindow {
             });
             cx.notify();
         } else {
-            self.hand_to(line, Own::default(), cx);
+            self.hand_to(line, Own::default(), false, cx);
         }
     }
 
@@ -2346,14 +2357,32 @@ impl ChatWindow {
         }
         // What picking it does may have changed while the question stood.
         if let Some(line) = self.menu().line(&offer.provider) {
-            self.hand_to(line, means.refused, cx);
+            self.hand_to(line, means.refused, true, cx);
         }
     }
 
     /// Hands the chat to a model, the way its line says. What the model
     /// does not take, and the person agreed to do without, goes first: the
     /// chat does not go to a model that lacks its effort.
-    fn hand_to(&mut self, line: &Line, gives_up: Own, cx: &mut Context<Self>) {
+    ///
+    /// A model that takes another engine ends a comparison that runs. The
+    /// person is asked about that first, unless they `agreed` to it.
+    fn hand_to(&mut self, line: &Line, gives_up: Own, agreed: bool, cx: &mut Context<Self>) {
+        if !agreed && line.standing == Standing::Restart && self.compared(cx).is_some() {
+            self.asking = Some(NextModel {
+                offer: line.offer.clone(),
+                means: Move {
+                    refused: gives_up,
+                    ..Move::default()
+                },
+            });
+            // What waited for the model waits for the answer to this.
+            if std::mem::take(&mut self.pausing) {
+                self.intents.send(Intent::Hold);
+            }
+            cx.notify();
+            return;
+        }
         let told = || {
             // The notice about the plan stands above its models, so
             // somebody who picks one has been shown it.
@@ -2478,7 +2507,7 @@ impl ChatWindow {
             return;
         };
         match self.menu().after_waiting(&waited.provider) {
-            Ok(line) => self.hand_to(line, waited.gives_up, cx),
+            Ok(line) => self.hand_to(line, waited.gives_up, false, cx),
             // What waits was for that model, so the person says whether
             // it goes to the one that answers.
             Err(why) => {
@@ -2987,7 +3016,7 @@ impl ChatWindow {
             // A saved chat that was picked, before it is opened: what stops
             // here, where its tools would work, where it would be sent, or
             // all of it.
-            let stakes = self.stakes();
+            let stakes = self.stakes(cx);
             let leaves = asked.leaves.as_ref();
             let (here, home) = (self.tools_folder(), chrome::home());
             let home = home.as_deref();
@@ -3053,10 +3082,16 @@ impl ChatWindow {
                 .outline()
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.settle_going(false, window, cx)));
-            return Some(Self::question(self.stakes().said(), leave, stay, palette));
+            return Some(Self::question(self.stakes(cx).said(), leave, stay, palette));
         }
         let NextModel { offer, means } = self.asking.as_ref()?;
-        let said = format::move_question(offer, *means, self.turns.len());
+        let menu = self.menu();
+        let line = menu.line(&offer.provider);
+        let restarts = line.is_some_and(|line| line.standing == Standing::Restart);
+        let stops = restarts.then(|| self.compared(cx)).flatten();
+        let said = format::move_question(offer, *means, self.turns.len())
+            .into_iter()
+            .chain(stops.map(leaving::comparison));
         let yes = if means.elsewhere {
             "Send the chat there".to_owned()
         } else {
@@ -3214,7 +3249,7 @@ impl ChatWindow {
             page.take(view.check.as_ref(), number, window, cx)
         });
         if has_kept_one {
-            self.look_at_the_kept(cx);
+            self.come_to_the_kept(cx);
         }
         self.records.clone_from(&view.records);
         if let (Some(searching), Some(typed)) = (&mut self.searching, &view.typed_elsewhere) {
@@ -4407,7 +4442,7 @@ impl ChatWindow {
             turns: self.turns.len(),
             standing: self.calls.standing,
             moving: self.is_moving(),
-            asks: self.stakes().asks(),
+            asks: self.stakes(cx).asks(),
             confirming: self.confirming.as_ref(),
             renaming: self
                 .renaming

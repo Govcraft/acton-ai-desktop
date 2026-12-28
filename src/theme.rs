@@ -385,6 +385,15 @@ pub mod size {
     /// The most width a page of figures takes, so that a figure stays near
     /// what it is the figure of.
     pub const FIGURES: Pixels = px(640.0);
+    /// A column of short figures, such as what something cost.
+    pub const COLUMN: Pixels = px(76.0);
+    /// A column of longer ones: a share with the doubt about it.
+    pub const COLUMN_WIDE: Pixels = px(92.0);
+    /// The place at the end of a row for the button that unfolds it.
+    pub const COLUMN_FOLD: Pixels = px(44.0);
+    /// The narrowest window that shows figures in columns. In a narrower one
+    /// they stand under the name of what they are the figures of.
+    pub const COLUMNS_FROM: Pixels = px(900.0);
     /// The most of an answer that is shown at once where it is checked.
     pub const ANSWER: Pixels = px(260.0);
     /// The least of it that a low window leaves.

@@ -8,6 +8,7 @@ use acton_ai::session::view::Leaving;
 use acton_ai::shell::MARK;
 
 use super::format;
+use crate::evals::state::Whole;
 use crate::trust::{Folder, shown};
 
 /// Where the person goes from the chat that is open, when that is no saved
@@ -39,15 +40,19 @@ pub(super) struct Stakes<'a> {
     pub(super) saved: bool,
     /// The model that was to take over after the answer.
     pub(super) next: Option<&'a str>,
+    /// How many models have a whole result, while several are compared.
+    /// The engine answers the questions, but it is no part of the chat.
+    pub(super) compared: Option<Whole>,
 }
 
 impl Stakes<'_> {
     /// Whether the person is asked before they leave. What only waits comes
     /// along in the message box, so nothing is lost with it.
     pub(super) fn asks(&self) -> bool {
-        self.leaving.is_some_and(|leaving| {
+        let is_cut_short = self.leaving.is_some_and(|leaving| {
             leaving.turn.is_some() || leaving.command.is_some() || leaving.questions > 0
-        })
+        });
+        is_cut_short || self.compared.is_some()
     }
 
     /// How the chat stands, and then what becomes of each thing in it. The
@@ -61,6 +66,8 @@ impl Stakes<'_> {
             "Your command still runs in this chat."
         } else if leaving.questions > 0 {
             "A question is still open in this chat."
+        } else if self.compared.is_some() {
+            "Models are still being compared in this chat."
         } else {
             "Nothing runs in this chat any more."
         };
@@ -82,11 +89,30 @@ impl Stakes<'_> {
         [Some(stands.to_owned()), answer]
             .into_iter()
             .chain([calls(leaving), command])
-            .chain([questions(leaving.questions)])
+            .chain([questions(leaving.questions), self.compared.map(comparison)])
             .chain([waiting(leaving.waiting.len()), next])
             .flatten()
             .collect()
     }
+}
+
+/// What becomes of a comparison of models when it is stopped now. What the
+/// person paid for so far counts for the models that are through.
+pub(super) fn comparison(Whole { models, of }: Whole) -> String {
+    let stands = match models {
+        0 => format!("None of the {of} models has a whole result yet, and they get none."),
+        all if all == of => format!("All {of} models have a whole result by now."),
+        some => {
+            let have = if some == 1 { "has" } else { "have" };
+            let rest = if of.saturating_sub(some) == 1 {
+                "The other one gets none."
+            } else {
+                "The others get none."
+            };
+            format!("{some} of {of} models {have} a whole result by now. {rest}")
+        }
+    };
+    format!("The comparison of models stops. {stands}")
 }
 
 fn stopped(what: &str) -> String {
@@ -149,6 +175,7 @@ mod tests {
             leaving: Some(leaving),
             saved: true,
             next: None,
+            compared: None,
         }
     }
 
@@ -168,8 +195,14 @@ mod tests {
             leaving: None,
             saved: true,
             next: None,
+            compared: None,
         };
         assert!(!nothing.asks());
+        let compares = Stakes {
+            compared: Some(Whole { models: 0, of: 2 }),
+            ..nothing
+        };
+        assert!(compares.asks());
         assert!(stakes(&running(&[])).asks());
 
         let mut waits = Leaving::default();
@@ -215,6 +248,38 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_says_how_many_models_are_through() {
+        let said = |models| {
+            let compares = Stakes {
+                leaving: None,
+                saved: true,
+                next: None,
+                compared: Some(Whole { models, of: 4 }),
+            };
+            compares.said()
+        };
+        assert_eq!(
+            said(1),
+            [
+                "Models are still being compared in this chat.",
+                "The comparison of models stops. 1 of 4 models has a whole result by now. The \
+                 others get none.",
+            ]
+        );
+        assert!(
+            said(0)[1].ends_with("None of the 4 models has a whole result yet, and they get none.")
+        );
+        assert!(
+            said(2)[1].ends_with("2 of 4 models have a whole result by now. The others get none.")
+        );
+        assert!(
+            said(3)[1]
+                .ends_with("3 of 4 models have a whole result by now. The other one gets none.")
+        );
+        assert!(said(4)[1].ends_with("All 4 models have a whole result by now."));
+    }
+
+    #[test]
     fn a_name_cannot_write_over_the_question() {
         let said = stakes(&running(&["fetch\nNothing\u{202e} runs"])).said();
         assert_eq!(
@@ -256,6 +321,7 @@ mod tests {
             leaving: None,
             saved: true,
             next: None,
+            compared: None,
         };
         assert_eq!(over.said(), ["Nothing runs in this chat any more."]);
     }

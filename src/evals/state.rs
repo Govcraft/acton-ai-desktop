@@ -7,20 +7,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acton_ai::eval::{DatasetFile, EvalNotice, EvalResults, TrialResult};
-use acton_ai::providers::ProviderLocation;
+use acton_ai::eval::{DatasetFile, EvalResults, LineupResults, TrialResult};
 use acton_ai::record::ContextAt;
+use acton_ai::session::note::NewPlace;
 use acton_ai::types::{EvalId, TurnId};
 
 use super::came::{Question, Trial};
-use super::shelf::Earlier;
-
-/// The most times each question can be asked.
-pub const TIMES_MAX: usize = 20;
-
-/// How often each is asked unless the person says otherwise. Once says
-/// little: a model that is right two times out of three looks right.
-const TIMES: usize = 3;
+use super::plan::{AskingId, Asks, Choice, Picked, Plan, TIMES_MAX, Whom};
+use crate::models::Offer;
 
 /// What was found of the project's kept questions.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,76 +30,6 @@ pub enum Found {
     Unreadable(Arc<str>),
 }
 
-/// How the questions are asked.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum AskedAs {
-    /// As this chat would ask them, with its model and its settings.
-    #[default]
-    Chat,
-    /// By this job of the setup.
-    Job(Arc<str>),
-}
-
-/// What the person chose.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Choice {
-    /// How they are asked.
-    pub asked_as: AskedAs,
-    /// How often each is.
-    pub times: usize,
-    /// Whether the answers are compared with the last ones.
-    pub compares: bool,
-}
-
-impl Default for Choice {
-    fn default() -> Self {
-        Self {
-            asked_as: AskedAs::default(),
-            times: TIMES,
-            compares: true,
-        }
-    }
-}
-
-/// What asking the questions would do.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Plan {
-    /// The engine's name for this asking.
-    pub id: EvalId,
-    /// The questions.
-    pub questions: Arc<DatasetFile>,
-    /// The engine's name for the provider that answers.
-    pub provider: Arc<str>,
-    /// The model it serves, where the engine knows.
-    pub model: Option<Arc<str>>,
-    /// The folder the tools work in. `None` when the model has no tools.
-    pub works_in: Option<PathBuf>,
-    /// What the person ought to know first.
-    pub notices: Vec<EvalNotice>,
-    /// How many answers there will be.
-    pub trials: usize,
-    /// How often each question is asked.
-    pub times: usize,
-    /// How many are asked at the same time.
-    pub at_once: usize,
-    /// Where the model runs.
-    pub location: ProviderLocation,
-    /// Whether the engine has a price for it.
-    pub priced: bool,
-    /// What is left of the spend cap, in millionths of a dollar. `None`
-    /// where there is none.
-    pub left: Option<u64>,
-    /// The last results of the same questions asked the same way.
-    pub last: Option<Arc<Earlier>>,
-    /// Whether the answers are compared with those.
-    pub compares: bool,
-    /// Whether the project has an `AGENTS.md` that is left out, because the
-    /// person has not said yes to it as it is.
-    pub leaves_out_instructions: bool,
-    /// Whether the results are kept in a file.
-    pub keeps_results: bool,
-}
-
 /// How an asking came to its end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -119,18 +43,106 @@ pub enum Ending {
     BrokeOff,
 }
 
+/// What the engine makes of the answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Results {
+    /// Of one model.
+    One(Box<EvalResults>),
+    /// Of several, side by side.
+    Several(Box<LineupResults>),
+}
+
 /// What came of an asking.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Over {
     /// How it ended.
     pub ending: Ending,
     /// What the engine makes of the answers, where it came to say so.
-    pub results: Option<EvalResults>,
+    pub results: Option<Results>,
     /// The file the results are in.
     pub file: Option<PathBuf>,
     /// Why they are not where they should be. With a [file](Self::file) they
     /// are in that one instead.
     pub not_written: Option<Arc<str>>,
+}
+
+impl Over {
+    /// What the engine makes of the answers of one model.
+    #[must_use]
+    pub fn of_one(&self) -> Option<&EvalResults> {
+        match self.results.as_ref()? {
+            Results::One(results) => Some(results),
+            Results::Several(_) => None,
+        }
+    }
+
+    /// What it makes of those of several.
+    #[must_use]
+    pub fn of_several(&self) -> Option<&LineupResults> {
+        match self.results.as_ref()? {
+            Results::Several(results) => Some(results),
+            Results::One(_) => None,
+        }
+    }
+}
+
+/// Whether a model has its turn. Some answer side by side, and others wait
+/// for one another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// It has not been asked anything.
+    Waits,
+    /// It answers.
+    Answers,
+    /// It is not asked any more.
+    Over,
+}
+
+/// A model that is asked, with what it answered so far.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    /// The engine's name for its answers.
+    pub id: EvalId,
+    /// Whether it has its turn.
+    pub turn: Turn,
+    /// The questions, in the order of the file.
+    pub questions: Vec<Question>,
+    /// The file its results are in.
+    pub file: Option<PathBuf>,
+    /// Why they are not where they should be. With a [file](Self::file) they
+    /// are in that one instead.
+    pub not_written: Option<Arc<str>>,
+}
+
+impl Asked {
+    /// How many of its answers are in.
+    #[must_use]
+    pub fn answered(&self) -> usize {
+        let trials = self.questions.iter().flat_map(|question| &question.trials);
+        trials.filter(|trial| trial.result.is_some()).count()
+    }
+
+    /// The records are where the results are, which need not be where they
+    /// were written while the questions were asked.
+    fn records_beside(&mut self, file: &Path) {
+        let trials = self.questions.iter_mut().flat_map(|one| &mut one.trials);
+        for trial in trials {
+            let result = trial.result.as_ref();
+            if let Some(record) = result.and_then(|result| result.record_beside(file)) {
+                trial.record = Some(record);
+            }
+        }
+    }
+}
+
+/// How many of the models that are asked side by side have all of their
+/// answers. Only those keep a result when it is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Whole {
+    /// This many.
+    pub models: usize,
+    /// Of these.
+    pub of: usize,
 }
 
 /// How far the person is.
@@ -204,12 +216,16 @@ pub struct EvalsView {
     pub found: Found,
     /// The jobs of the setup that can ask them, by name.
     pub jobs: Arc<[Arc<str>]>,
+    /// The models that can be compared.
+    pub offers: Arc<[Offer]>,
     /// What the person chose.
     pub choice: Choice,
     /// How far they are.
     pub stage: Stage,
-    /// The questions that are asked or were, in the order of the file.
-    pub questions: Arc<[Question]>,
+    /// The models that are asked or were, in the order of the plan.
+    pub asked: Arc<[Asked]>,
+    /// The places the person said these questions may go to.
+    pub settled: Arc<[NewPlace]>,
     /// The trial they look into.
     pub opened: Option<Opened>,
 }
@@ -224,11 +240,43 @@ impl EvalsView {
         }
     }
 
-    /// How many answers are in.
+    /// How many answers are in, of all models.
     #[must_use]
     pub fn answered(&self) -> usize {
-        let trials = self.questions.iter().flat_map(|question| &question.trials);
-        trials.filter(|trial| trial.result.is_some()).count()
+        self.asked.iter().map(Asked::answered).sum()
+    }
+
+    /// The questions that are asked or were, with what one model answered.
+    #[must_use]
+    pub fn questions(&self) -> &[Question] {
+        self.asked.first().map_or(&[], |asked| &asked.questions)
+    }
+
+    /// The places the plan in sight would have the questions go to, and
+    /// that the person has yet to say yes to.
+    #[must_use]
+    pub fn unsettled(&self) -> Vec<&NewPlace> {
+        match &self.stage {
+            Stage::Ready { plan, .. } => plan.unsettled(&self.settled),
+            _ => Vec::new(),
+        }
+    }
+
+    /// How many models have a whole result, while several are asked side by
+    /// side. What the others answered so far is lost when it is stopped.
+    #[must_use]
+    pub fn at_stake(&self) -> Option<Whole> {
+        let (Stage::Starting(plan) | Stage::Asking { plan, .. }) = &self.stage else {
+            return None;
+        };
+        let Whom::Several { models, .. } = &plan.whom else {
+            return None;
+        };
+        let is_whole = |(asks, asked): &(&Asks, &Asked)| asked.answered() >= asks.trials;
+        Some(Whole {
+            models: models.iter().zip(&*self.asked).filter(is_whole).count(),
+            of: models.len(),
+        })
     }
 }
 
@@ -245,17 +293,23 @@ pub enum Event {
     PlanWanted,
     /// The engine says what it would do, to the attempt with this number.
     Planned(u64, Result<Arc<Plan>, Arc<str>>),
+    /// The questions may go to this place.
+    MaySend(NewPlace),
+    /// They may not, so the models there are left out.
+    LeaveOut(NewPlace),
     /// The person said yes to the plan they see.
-    Agreed(EvalId),
+    Agreed(AskingId),
     /// What they said yes to was looked at: it still holds, or it does not.
-    Checked(EvalId, bool),
+    Checked(AskingId, bool),
     /// The engine began.
-    Begun(EvalId),
+    Begun(AskingId),
     /// The engine did not begin, and why.
-    NotBegun(EvalId, Arc<str>),
+    NotBegun(AskingId, Arc<str>),
+    /// One of several models has its turn.
+    ModelBegan(EvalId),
     /// A question goes to the model.
     TrialBegan {
-        /// The asking.
+        /// The model it goes to, by the engine's name for its answers.
         id: EvalId,
         /// The question.
         case: Arc<str>,
@@ -264,19 +318,28 @@ pub enum Event {
     },
     /// An answer is in.
     TrialEnded {
-        /// The asking.
+        /// The model it is from, by the engine's name for its answers.
         id: EvalId,
         /// The question.
         case: Arc<str>,
         /// What came of it.
         result: Arc<TrialResult>,
     },
+    /// One of several models is not asked any more.
+    ModelEnded {
+        /// The engine's name for its answers.
+        id: EvalId,
+        /// The file its results are in.
+        file: Option<PathBuf>,
+        /// Why they are not where they should be.
+        not_written: Option<Arc<str>>,
+    },
     /// The person wants it to stop.
     StopWanted,
     /// It is over.
-    Ended(EvalId, Arc<Over>),
+    Ended(AskingId, Arc<Over>),
     /// What asked them is gone, and nothing more comes from it.
-    WentQuiet(EvalId),
+    WentQuiet(AskingId),
     /// They go back to choosing.
     Back,
     /// They look into a trial.
@@ -296,9 +359,9 @@ pub enum Effect {
     /// Let go of what was prepared, and find out what this would do.
     Prepare(u64, Choice),
     /// Look whether what the person said yes to still holds.
-    Check(EvalId),
+    Check(AskingId),
     /// Have the questions asked.
-    Begin(EvalId),
+    Begin(AskingId),
     /// Have it stopped.
     Stop,
     /// Let go of what was prepared.
@@ -314,9 +377,11 @@ pub enum Effect {
 pub struct EvalsState {
     found: Found,
     jobs: Arc<[Arc<str>]>,
+    offers: Arc<[Offer]>,
     choice: Choice,
     stage: Stage,
-    questions: Vec<Question>,
+    asked: Vec<Asked>,
+    settled: Vec<NewPlace>,
     opened: Option<Opened>,
     /// Counts the plans asked for, to know an answer that comes too late.
     attempt: u64,
@@ -326,11 +391,13 @@ pub struct EvalsState {
 }
 
 impl EvalsState {
-    /// Nothing known yet but the jobs that could ask.
+    /// Nothing known yet but the jobs that could ask and the models that
+    /// could answer.
     #[must_use]
-    pub fn with_jobs(jobs: Arc<[Arc<str>]>) -> Self {
+    pub fn new(jobs: Arc<[Arc<str>]>, offers: Arc<[Offer]>) -> Self {
         Self {
             jobs,
+            offers,
             ..Self::default()
         }
     }
@@ -341,16 +408,18 @@ impl EvalsState {
         EvalsView {
             found: self.found.clone(),
             jobs: Arc::clone(&self.jobs),
+            offers: Arc::clone(&self.offers),
             choice: self.choice.clone(),
             stage: self.stage.clone(),
-            questions: Arc::from(self.questions.as_slice()),
+            asked: Arc::from(self.asked.as_slice()),
+            settled: Arc::from(self.settled.as_slice()),
             opened: self.opened.clone(),
         }
     }
 
     /// The plan that is agreed to, asked or over, if it is the one with
     /// this name.
-    fn plan(&self, id: &EvalId) -> Option<Arc<Plan>> {
+    fn plan(&self, id: &AskingId) -> Option<Arc<Plan>> {
         match &self.stage {
             Stage::Ready { plan, .. }
             | Stage::Starting(plan)
@@ -372,6 +441,11 @@ impl EvalsState {
             Event::Chose(choice) => self.chose(choice),
             Event::PlanWanted => self.prepare(false),
             Event::Planned(attempt, made) => self.planned(attempt, made),
+            Event::MaySend(place) => {
+                self.settled.push(place);
+                None
+            }
+            Event::LeaveOut(place) => self.leave_out(&place),
             Event::Agreed(id) => self.agreed(&id),
             Event::Checked(id, holds) => self.checked(&id, holds),
             // A stop that got there first found nothing to stop.
@@ -381,21 +455,35 @@ impl EvalsState {
             }
             Event::NotBegun(id, why) => {
                 self.plan(&id)?;
-                self.questions.clear();
+                self.asked.clear();
                 self.stage = Stage::NotPlanned(why);
                 Some(Effect::LetGo)
             }
+            Event::ModelBegan(id) => {
+                self.asked(&id)?.turn = Turn::Answers;
+                None
+            }
             Event::TrialBegan { id, case, trial } => {
-                self.plan(&id)?;
-                if let Some(question) = self.question(&case) {
+                if let Some(question) = self.question(&id, &case) {
                     question.trials.push(trial);
                     question.trials.sort_by_key(|trial| trial.number);
                 }
                 None
             }
-            Event::TrialEnded { id, case, result } => {
-                self.plan(&id)?;
-                self.trial_ended(&case, result)
+            Event::TrialEnded { id, case, result } => self.trial_ended(&id, &case, result),
+            Event::ModelEnded {
+                id,
+                file,
+                not_written,
+            } => {
+                let asked = self.asked(&id)?;
+                asked.turn = Turn::Over;
+                asked.not_written = not_written;
+                if let Some(file) = &file {
+                    asked.records_beside(file);
+                }
+                asked.file = file;
+                None
             }
             Event::StopWanted => match &mut self.stage {
                 Stage::Asking { stopping, .. } if !*stopping => {
@@ -406,9 +494,7 @@ impl EvalsState {
             },
             Event::Ended(id, over) => {
                 let plan = self.plan(&id)?;
-                if let Some(file) = &over.file {
-                    self.records_beside(file);
-                }
+                self.settle_records(&over);
                 self.stage = Stage::Over { plan, over };
                 Some(Effect::LetGo)
             }
@@ -429,16 +515,39 @@ impl EvalsState {
         }
     }
 
-    /// The records are where the results are, which need not be where they
-    /// were written while the questions were asked.
-    fn records_beside(&mut self, file: &Path) {
-        let trials = self.questions.iter_mut().flat_map(|one| &mut one.trials);
-        for trial in trials {
-            let result = trial.result.as_ref();
-            if let Some(record) = result.and_then(|result| result.record_beside(file)) {
-                trial.record = Some(record);
+    /// Finds the records again when it is over: the engine may have moved
+    /// them with the results.
+    fn settle_records(&mut self, over: &Over) {
+        let Some(file) = &over.file else {
+            return;
+        };
+        match &over.results {
+            Some(Results::Several(results)) => {
+                for candidate in &results.finished {
+                    let file = candidate.file_beside(file);
+                    let asked = candidate.id.as_ref().and_then(|id| self.asked(id));
+                    if let (Some(file), Some(asked)) = (file, asked) {
+                        asked.records_beside(&file);
+                    }
+                }
+            }
+            _ => {
+                for asked in &mut self.asked {
+                    asked.records_beside(file);
+                }
             }
         }
+    }
+
+    /// Takes in which questions there are. That some others may go to a
+    /// place says nothing about these.
+    fn found(&mut self, found: Found) {
+        if let (Found::There(before), Found::There(now)) = (&self.found, &found)
+            && before != now
+        {
+            self.settled.clear();
+        }
+        self.found = found;
     }
 
     /// A plan for other questions than there are now is not one the person
@@ -449,7 +558,7 @@ impl EvalsState {
             (Stage::Ready { .. }, _) => true,
             _ => false,
         };
-        self.found = found;
+        self.found(found);
         if stale { self.back() } else { None }
     }
 
@@ -473,16 +582,34 @@ impl EvalsState {
         self.back()
     }
 
+    /// The models at this place go from the plan in sight, and from what
+    /// the person picked.
+    fn leave_out(&mut self, place: &NewPlace) -> Option<Effect> {
+        let Stage::Ready { plan, .. } = &self.stage else {
+            return None;
+        };
+        let stay = |(pick, asks): (&Picked, &Asks)| (!asks.goes_to(place)).then(|| pick.clone());
+        let picks = self.choice.models.iter().zip(plan.models());
+        self.choice.models = picks.filter_map(stay).collect();
+        self.prepare(false).or_else(|| self.back())
+    }
+
     fn prepare(&mut self, renewing: bool) -> Option<Effect> {
-        if self.stage.asks() && !renewing {
+        if (self.stage.asks() && !renewing) || self.choice.lacks().is_some() {
             return None;
         }
         self.attempt += 1;
         self.renewing = renewing;
         self.stage = Stage::Preparing;
-        self.questions.clear();
+        self.asked.clear();
         self.opened = None;
         Some(Effect::Prepare(self.attempt, self.choice.clone()))
+    }
+
+    /// Whether several models are to answer.
+    #[must_use]
+    pub const fn compares_models(&self) -> bool {
+        self.choice.several
     }
 
     /// Whether the plan with this number is still waited for.
@@ -497,7 +624,7 @@ impl EvalsState {
         }
         self.stage = match made {
             Ok(plan) => {
-                self.found = Found::There(Arc::clone(&plan.questions));
+                self.found(Found::There(Arc::clone(&plan.questions)));
                 Stage::Ready {
                     plan,
                     renewed: self.renewing,
@@ -508,16 +635,17 @@ impl EvalsState {
         None
     }
 
-    fn agreed(&mut self, id: &EvalId) -> Option<Effect> {
+    fn agreed(&mut self, id: &AskingId) -> Option<Effect> {
         let plan = self.plan(id)?;
-        if !matches!(self.stage, Stage::Ready { .. }) {
+        let is_ready = matches!(self.stage, Stage::Ready { .. });
+        if !is_ready || !plan.unsettled(&self.settled).is_empty() {
             return None;
         }
         self.stage = Stage::Starting(plan);
         Some(Effect::Check(id.clone()))
     }
 
-    fn checked(&mut self, id: &EvalId, holds: bool) -> Option<Effect> {
+    fn checked(&mut self, id: &AskingId, holds: bool) -> Option<Effect> {
         let plan = self.plan(id)?;
         if !matches!(self.stage, Stage::Starting(_)) {
             return None;
@@ -525,12 +653,25 @@ impl EvalsState {
         if !holds {
             return self.prepare(true);
         }
-        let cases = &plan.questions.dataset.cases;
-        self.questions = cases
-            .iter()
+        let cases = plan.questions.dataset.cases.iter();
+        let questions: Vec<Question> = cases
             .map(|case| Question {
                 case: Arc::from(case.id.as_str()),
                 trials: Vec::new(),
+            })
+            .collect();
+        let turn = match &plan.whom {
+            Whom::One { .. } => Turn::Answers,
+            Whom::Several { .. } => Turn::Waits,
+        };
+        let models = plan.models().iter();
+        self.asked = models
+            .map(|asks| Asked {
+                id: asks.id.clone(),
+                turn,
+                questions: questions.clone(),
+                file: None,
+                not_written: None,
             })
             .collect();
         self.stage = Stage::Asking {
@@ -541,7 +682,7 @@ impl EvalsState {
     }
 
     /// What had come in stays, and the rest is not waited for.
-    fn went_quiet(&mut self, id: &EvalId) -> Option<Effect> {
+    fn went_quiet(&mut self, id: &AskingId) -> Option<Effect> {
         let plan = self.plan(id)?;
         if !self.stage.asks() {
             return None;
@@ -556,8 +697,8 @@ impl EvalsState {
         Some(Effect::LetGo)
     }
 
-    fn trial_ended(&mut self, case: &str, result: Arc<TrialResult>) -> Option<Effect> {
-        let question = self.question(case)?;
+    fn trial_ended(&mut self, id: &EvalId, case: &str, result: Arc<TrialResult>) -> Option<Effect> {
+        let question = self.question(id, case)?;
         let mut trials = question.trials.iter_mut();
         let trial = trials.find(|trial| trial.number == result.trial)?;
         // Which calls were refused stands in the record alone.
@@ -574,7 +715,7 @@ impl EvalsState {
         }
         let holds = matches!(self.stage, Stage::Ready { .. } | Stage::Preparing);
         self.stage = Stage::Choosing;
-        self.questions.clear();
+        self.asked.clear();
         self.opened = None;
         holds.then_some(Effect::LetGo)
     }
@@ -588,17 +729,19 @@ impl EvalsState {
         Some(Effect::ReadSent(run, record))
     }
 
-    fn question(&mut self, case: &str) -> Option<&mut Question> {
-        self.questions
-            .iter_mut()
-            .find(|question| &*question.case == case)
+    /// The model whose answers go by this name.
+    fn asked(&mut self, id: &EvalId) -> Option<&mut Asked> {
+        self.asked.iter_mut().find(|asked| asked.id == *id)
+    }
+
+    fn question(&mut self, id: &EvalId, case: &str) -> Option<&mut Question> {
+        let mut questions = self.asked(id)?.questions.iter_mut();
+        questions.find(|question| &*question.case == case)
     }
 
     fn trial(&mut self, run: &TurnId) -> Option<&mut Trial> {
-        let mut trials = self
-            .questions
-            .iter_mut()
-            .flat_map(|question| &mut question.trials);
+        let questions = self.asked.iter_mut().flat_map(|one| &mut one.questions);
+        let mut trials = questions.flat_map(|question| &mut question.trials);
         trials.find(|trial| trial.run.as_ref() == Some(run))
     }
 }
@@ -607,7 +750,11 @@ impl EvalsState {
 pub(crate) mod tests {
     use std::fs;
 
+    use acton_ai::types::LineupId;
+
     use super::super::came::Stands;
+    use super::super::plan::tests::{asks, away, pick};
+    use super::super::plan::{AskedAs, Lacks};
     use super::super::{came, shelf};
     use super::*;
 
@@ -626,33 +773,56 @@ pub(crate) mod tests {
 
     /// What asking these questions three times each would do.
     pub(crate) fn plan(cases: &[&str]) -> Arc<Plan> {
+        let model = asks("model-a", cases.len() * 3);
         Arc::new(Plan {
-            id: EvalId::new(),
+            id: model.id.clone().into(),
             questions: file(cases),
-            provider: Arc::from("local"),
-            model: Some(Arc::from("model-a")),
+            trials: model.trials,
+            whom: Whom::One {
+                model: Box::new(model),
+                notices: Vec::new(),
+                compares: true,
+            },
             works_in: None,
-            notices: Vec::new(),
-            trials: cases.len() * 3,
             times: 3,
-            at_once: 1,
-            location: ProviderLocation::ThisMachine,
-            priced: false,
             left: None,
-            last: None,
-            compares: true,
             leaves_out_instructions: false,
             keeps_results: true,
         })
+    }
+
+    /// What asking them of these models side by side would do.
+    pub(crate) fn beside(cases: &[&str], models: Vec<Asks>) -> Arc<Plan> {
+        Arc::new(Plan {
+            id: LineupId::new().into(),
+            trials: models.iter().map(|asks| asks.trials).sum(),
+            whom: Whom::Several {
+                models,
+                notices: Vec::new(),
+                temperature: None,
+            },
+            ..Plan::clone(&plan(cases))
+        })
+    }
+
+    /// The choice of the models that `plan` asks.
+    fn choice_of(plan: &Plan) -> Choice {
+        let several = matches!(plan.whom, Whom::Several { .. });
+        let picks = plan.models().iter().filter(|_| several);
+        Choice {
+            several,
+            models: picks.map(|asks| pick(&asks.name, None)).collect(),
+            ..Choice::default()
+        }
     }
 
     fn over() -> Arc<Over> {
         let results = shelf::tests::results("chat", &["a"]);
         Arc::new(Over {
             ending: Ending::Finished,
-            results: Some(
+            results: Some(Results::One(Box::new(
                 serde_json::from_value(results).expect("results as the engine writes them"),
-            ),
+            ))),
             file: None,
             not_written: None,
         })
@@ -670,6 +840,7 @@ pub(crate) mod tests {
     fn ready(plan: &Arc<Plan>) -> EvalsState {
         let mut state = EvalsState::default();
         state.apply(Event::Looked(Found::There(Arc::clone(&plan.questions))));
+        state.apply(Event::Chose(choice_of(plan)));
         let attempt = attempt(state.apply(Event::PlanWanted));
         state.apply(Event::Planned(attempt, Ok(Arc::clone(plan))));
         state
@@ -693,13 +864,13 @@ pub(crate) mod tests {
             ..Trial::default()
         };
         let case = Arc::from(case);
-        let id = plan.id.clone();
+        let id = plan.models()[0].id.clone();
         (run, Event::TrialBegan { id, case, trial })
     }
 
     fn ended(plan: &Plan, case: &str, result: TrialResult) -> Event {
         Event::TrialEnded {
-            id: plan.id.clone(),
+            id: plan.models()[0].id.clone(),
             case: Arc::from(case),
             result: Arc::new(result),
         }
@@ -714,7 +885,7 @@ pub(crate) mod tests {
         assert_eq!(state.apply(Event::Checked(plan.id.clone(), true)), None);
 
         let mut state = ready(&plan);
-        assert_eq!(state.apply(Event::Agreed(EvalId::new())), None);
+        assert_eq!(state.apply(Event::Agreed(EvalId::new().into())), None);
         // What they said yes to is looked at once more before it begins.
         let effect = state.apply(Event::Agreed(plan.id.clone()));
         assert_eq!(effect, Some(Effect::Check(plan.id.clone())));
@@ -807,8 +978,8 @@ pub(crate) mod tests {
         let mut result = came::tests::result(1, false, None);
         assert_eq!(state.apply(ended(&plan, "b", result.clone())), None);
         assert_eq!(state.view().answered(), 1);
-        assert_eq!(state.view().questions[0].stands(), Stands::Unasked);
-        assert_eq!(state.view().questions[1].stands(), Stands::Failed);
+        assert_eq!(state.view().questions()[0].stands(), Stands::Unasked);
+        assert_eq!(state.view().questions()[1].stands(), Stands::Failed);
 
         // One that called tools has its record read for refused calls.
         result.tool_calls = vec!["bash".to_owned()];
@@ -816,7 +987,7 @@ pub(crate) mod tests {
         let record = PathBuf::from("b-1.json");
         assert_eq!(effect, Some(Effect::ReadRefused(run.clone(), record)));
         state.apply(Event::RefusedRead(run, Arc::from([Arc::from("bash")])));
-        assert_eq!(state.view().questions[1].trials[0].refused.len(), 1);
+        assert_eq!(state.view().questions()[1].trials[0].refused.len(), 1);
     }
 
     #[test]
@@ -826,9 +997,9 @@ pub(crate) mod tests {
         let (_, stray) = began(&super::tests::plan(&["a"]), "a", 1);
 
         state.apply(stray);
-        state.apply(Event::Ended(EvalId::new(), over()));
+        state.apply(Event::Ended(EvalId::new().into(), over()));
 
-        assert!(state.view().questions[0].trials.is_empty());
+        assert!(state.view().questions()[0].trials.is_empty());
         assert!(state.view().stage.asks());
     }
 
@@ -853,7 +1024,7 @@ pub(crate) mod tests {
         assert!(matches!(state.view().stage, Stage::Over { .. }));
         // There is nothing left to let go of.
         assert_eq!(state.apply(Event::Back), None);
-        assert!(state.view().questions.is_empty());
+        assert!(state.view().asked.is_empty());
     }
 
     #[test]
@@ -865,7 +1036,7 @@ pub(crate) mod tests {
         state.apply(ended(&plan, "a", came::tests::result(1, true, None)));
 
         // That of an earlier asking says nothing about this one.
-        assert_eq!(state.apply(Event::WentQuiet(EvalId::new())), None);
+        assert_eq!(state.apply(Event::WentQuiet(EvalId::new().into())), None);
         assert!(state.view().stage.asks());
 
         let quiet = Event::WentQuiet(plan.id.clone());
@@ -942,5 +1113,130 @@ pub(crate) mod tests {
 
         assert_eq!(effect, Some(Effect::LetGo));
         assert_eq!(state.view().stage, Stage::NotPlanned(why));
+    }
+
+    /// Three models, two of them where the chat's own does not send anything.
+    fn three() -> Arc<Plan> {
+        let far = |name| away(name, 3, "api.example.com");
+        beside(&["a"], vec![asks("near", 3), far("far"), far("farther")])
+    }
+
+    /// The one place the plan in sight still asks about.
+    fn asked_about(state: &EvalsState) -> NewPlace {
+        let view = state.view();
+        let open = view.unsettled();
+        assert_eq!(open.len(), 1, "one question for each place");
+        open[0].clone()
+    }
+
+    #[test]
+    fn questions_go_to_a_new_place_only_after_a_yes_to_it() {
+        let plan = three();
+        let mut state = ready(&plan);
+        let place = asked_about(&state);
+
+        assert_eq!(state.apply(Event::Agreed(plan.id.clone())), None);
+        assert!(matches!(state.view().stage, Stage::Ready { .. }));
+
+        state.apply(Event::MaySend(place));
+        assert!(state.view().unsettled().is_empty());
+        let effect = state.apply(Event::Agreed(plan.id.clone()));
+        assert_eq!(effect, Some(Effect::Check(plan.id.clone())));
+    }
+
+    #[test]
+    fn a_yes_to_a_place_holds_for_these_questions_only() {
+        let plan = three();
+        let mut state = ready(&plan);
+        let place = asked_about(&state);
+        state.apply(Event::MaySend(place));
+
+        // The same questions as before need no second yes.
+        state.apply(Event::Looked(Found::There(file(&["a"]))));
+        assert_eq!(state.view().settled.len(), 1);
+        state.apply(Event::Looked(Found::There(file(&["a", "b"]))));
+        assert!(state.view().settled.is_empty());
+    }
+
+    #[test]
+    fn a_place_that_is_refused_takes_its_models_along() {
+        let near = |name| asks(name, 3);
+        let models = vec![near("one"), away("far", 3, "a.example.com"), near("two")];
+        let mut state = ready(&beside(&["a"], models));
+
+        let place = asked_about(&state);
+        let effect = state.apply(Event::LeaveOut(place));
+
+        // The rest is planned anew.
+        assert!(matches!(effect, Some(Effect::Prepare(..))));
+        let left = [pick("one", None), pick("two", None)];
+        assert_eq!(state.view().choice.models, left);
+
+        // With one model left there is nothing to compare.
+        let mut state = ready(&three());
+        let place = asked_about(&state);
+        assert_eq!(state.apply(Event::LeaveOut(place)), Some(Effect::LetGo));
+        let view = state.view();
+        assert_eq!(view.stage, Stage::Choosing);
+        assert_eq!(view.choice.lacks(), Some(Lacks::Another));
+    }
+
+    #[test]
+    fn nothing_is_planned_for_models_that_cannot_be_compared() {
+        let mut state = EvalsState::default();
+        let choice = Choice {
+            several: true,
+            models: vec![pick("local", None)],
+            asked_as: AskedAs::Chat,
+            ..Choice::default()
+        };
+        state.apply(Event::Chose(choice));
+
+        assert_eq!(state.apply(Event::PlanWanted), None);
+        assert_eq!(state.view().stage, Stage::Choosing);
+    }
+
+    #[test]
+    fn each_model_has_its_own_answers_and_its_turn() {
+        let plan = beside(&["a"], vec![asks("one", 1), asks("two", 1)]);
+        let mut state = asking(&plan);
+        let (one, two) = (&plan.models()[0], &plan.models()[1]);
+        let turns = |state: &EvalsState| -> Vec<Turn> {
+            state.view().asked.iter().map(|asked| asked.turn).collect()
+        };
+        assert_eq!(turns(&state), [Turn::Waits, Turn::Waits]);
+        let whole = |models| Some(Whole { models, of: 2 });
+        assert_eq!(state.view().at_stake(), whole(0));
+
+        state.apply(Event::ModelBegan(one.id.clone()));
+        let (run, event) = began(&plan, "a", 1);
+        state.apply(event);
+        let mut result = came::tests::result(1, true, None);
+        result.record = Some("records/a-1.json".to_owned());
+        state.apply(ended(&plan, "a", result));
+        assert_eq!(turns(&state), [Turn::Answers, Turn::Waits]);
+        assert_eq!(state.view().asked[1].answered(), 0);
+        assert_eq!(state.view().at_stake(), whole(1));
+
+        // Its records are beside its own results.
+        state.apply(Event::ModelEnded {
+            id: one.id.clone(),
+            file: Some(PathBuf::from("asking/one/results.json")),
+            not_written: None,
+        });
+        state.apply(Event::ModelBegan(two.id.clone()));
+        assert_eq!(turns(&state), [Turn::Over, Turn::Answers]);
+        let effect = state.apply(Event::Opened(run.clone()));
+        let record = PathBuf::from("asking/one/records/a-1.json");
+        assert_eq!(effect, Some(Effect::ReadSent(run, record)));
+    }
+
+    #[test]
+    fn nothing_is_at_stake_while_one_model_answers() {
+        let mut state = asking(&plan(&["a"]));
+        assert_eq!(state.view().at_stake(), None);
+        state.apply(Event::StopWanted);
+        assert_eq!(state.view().at_stake(), None);
+        assert_eq!(ready(&three()).view().at_stake(), None);
     }
 }
