@@ -399,14 +399,14 @@ pub fn last_failure(turns: &[Turn]) -> Option<&str> {
 }
 
 /// What the status row says when nothing is running. `files` is whether an
-/// `@` names one: not every model has the project's files.
+/// `@` names one: not every model has the project's files. It fits on one
+/// line in the narrowest window. The help says all of it.
 #[must_use]
 pub const fn idle_hint(files: bool) -> &'static str {
     if files {
-        "Enter sends · Shift Enter for a new line · Up for earlier messages · @ names a file · \
-         ! runs a command"
+        "Enter sends · Shift Enter new line · Up earlier messages · @ file · ! command"
     } else {
-        "Enter sends · Shift Enter for a new line · Up for earlier messages · ! runs a command"
+        "Enter sends · Shift Enter new line · Up earlier messages · ! command"
     }
 }
 
