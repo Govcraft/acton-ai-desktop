@@ -483,6 +483,7 @@ mod tests {
             spend: None,
             unpriced: Arc::default(),
             remedies: Arc::default(),
+            sent_nothing: false,
             changes: None,
             context: None,
             sent: None,

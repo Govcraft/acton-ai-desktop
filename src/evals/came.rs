@@ -48,7 +48,7 @@ pub enum Stands {
     Failed,
     /// No answer was wrong, and there is no telling about at least one.
     Untold,
-    /// Nothing was sent: the provider was down or out of reach each time.
+    /// Nothing was sent: those before told that nothing would come of it.
     Unsent,
     /// Every answer there is was right.
     Passed,
@@ -79,8 +79,8 @@ impl Question {
         Answers::of(self.results())
     }
 
-    /// How many of its trials were not made, because the provider still did
-    /// not answer or no connection to it could be made.
+    /// How many of its trials were not made, because those before them told
+    /// that the provider is down, out of reach or refuses the model.
     #[must_use]
     pub fn not_sent(&self) -> usize {
         self.results().filter(|result| result.not_sent).count()
@@ -103,6 +103,20 @@ impl Question {
             _ => Stands::Unasked,
         }
     }
+}
+
+/// Why those of these that were not sent were not: the failures that kept
+/// them back, in the engine's words, each said once.
+#[must_use]
+pub fn why_not_sent<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Vec<&'a str> {
+    let mut said = Vec::new();
+    let unsent = results.into_iter().filter(|result| result.not_sent);
+    for why in unsent.filter_map(|result| result.error.as_ref()) {
+        if !said.contains(&why.message.as_str()) {
+            said.push(why.message.as_str());
+        }
+    }
+    said
 }
 
 /// How many of the questions stand as `wanted`.
@@ -186,7 +200,7 @@ pub(crate) mod tests {
         result.not_sent = true;
         result.duration_ms = 0;
         if let Some(error) = &mut result.error {
-            error.message = "not sent: the provider still did not answer after 3 waits".to_owned();
+            error.message = "it is down (after 3 waits it still did not answer)".to_owned();
         }
         result
     }
@@ -294,5 +308,22 @@ pub(crate) mod tests {
 
         let names: Vec<_> = refused(&record).iter().map(ToString::to_string).collect();
         assert_eq!(names, ["bash", "edit_file"]);
+    }
+
+    #[test]
+    fn why_answers_were_not_sent_is_said_once() {
+        let mut other = not_sent(4);
+        if let Some(error) = &mut other.error {
+            error.message = "it is gone".to_owned();
+        }
+        let down = result(1, false, Some("provider"));
+        assert_eq!(why_not_sent([&down]), Vec::<&str>::new());
+        assert_eq!(
+            why_not_sent([&down, &not_sent(2), &not_sent(3), &other]),
+            [
+                "it is down (after 3 waits it still did not answer)",
+                "it is gone"
+            ]
+        );
     }
 }

@@ -416,9 +416,25 @@ pub(super) fn are_in(view: &EvalsView, plan: &Plan) -> String {
     }
 }
 
-/// Why there is nothing to see of an answer that was never asked for.
-const NOT_SENT: &str =
-    "Nothing was sent, because the provider still did not answer or could not be reached.";
+/// The most of a reason that is said once for many answers. It names the
+/// provider and what to look at, so it has more room than one in a list.
+const REASON_MAX: usize = 320;
+
+/// What a failure said that was about more than one answer.
+pub(super) fn reason(why: &str) -> String {
+    sentence(&one_line(why, REASON_MAX))
+}
+
+/// Why those of these that were not sent were not, each reason once.
+pub(super) fn why_not_sent<'a>(
+    results: impl IntoIterator<Item = &'a TrialResult>,
+) -> Option<String> {
+    let reasons: Vec<_> = came::why_not_sent(results)
+        .into_iter()
+        .map(reason)
+        .collect();
+    (!reasons.is_empty()).then(|| reasons.join(" "))
+}
 
 /// `3 were not sent`
 pub(super) fn were_not_sent(number: usize) -> String {
@@ -586,7 +602,7 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
         .map(|why| not_written(why, over.file.is_some()));
     [
         passed,
-        not_sent(view, plan, model),
+        not_sent(view, plan),
         rest(view, plan, over),
         last.and_then(|last| compared(model, last, over, now)),
         spent(view, plan),
@@ -598,15 +614,20 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
 }
 
 /// How many answers nothing was sent for, and why.
-fn not_sent(view: &EvalsView, plan: &Plan, model: &Asks) -> Option<String> {
+fn not_sent(view: &EvalsView, plan: &Plan) -> Option<String> {
     let unsent = view.not_sent();
     (unsent > 0).then(|| {
-        format!(
-            "Nothing was sent for {unsent} of {}, because {} still did not answer or could not be \
-             reached. That counts neither as passed nor as failed.",
-            answers(plan.trials),
-            make_safe(&model.provider)
-        )
+        let said = format!(
+            "Nothing was sent for {unsent} of {}, which counts neither as passed nor as failed.",
+            answers(plan.trials)
+        );
+        let results = view.questions().iter().flat_map(Question::results);
+        let why = why_not_sent(results);
+        [Some(said), why]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
     })
 }
 
@@ -808,13 +829,16 @@ pub fn figures(result: &TrialResult) -> Option<String> {
     Some(said.join(" · "))
 }
 
-/// What was wrong with an answer, a line for each.
+/// What was wrong with an answer, a line for each. Of one that was not sent
+/// there is nothing to say: why is said once for all of them.
 pub fn misses(result: &TrialResult) -> Vec<String> {
+    if result.not_sent {
+        return Vec::new();
+    }
     let error = result.error.as_ref().map(|error| {
         let why = sentence(&one_line(&error.message, LINE_MAX));
         match result.outcome() {
             TrialOutcome::Right | TrialOutcome::Wrong => why,
-            _ if result.not_sent => NOT_SENT.to_owned(),
             _ => format!("{why} This says nothing about the answer."),
         }
     });
@@ -1049,8 +1073,8 @@ mod tests {
         );
         assert_eq!(
             sums(&view, &plan, &over, NOW)[1],
-            "Nothing was sent for 5 of 6 answers, because local still did not answer or could \
-             not be reached. That counts neither as passed nor as failed."
+            "Nothing was sent for 5 of 6 answers, which counts neither as passed nor as failed. \
+             It is down (after 3 waits it still did not answer)."
         );
         let [one, other] = view.questions() else {
             panic!("two questions");
@@ -1061,7 +1085,8 @@ mod tests {
         let unsent = not_sent(1);
         assert_eq!(ended(Some(&unsent), false), "Not sent");
         assert_eq!(figures(&unsent), None);
-        assert_eq!(misses(&unsent), [NOT_SENT]);
+        // Why is said above, once for all of them.
+        assert_eq!(beneath(&unsent), None);
     }
 
     #[test]
