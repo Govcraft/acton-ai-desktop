@@ -143,13 +143,14 @@ pub fn standing(questions: &[Question], wanted: Stands) -> usize {
 /// What answers cost, as far as the engine knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Paid {
-    /// In millionths of a dollar.
+    /// What is known of it, in millionths of a dollar.
     pub microusd: u64,
-    /// How many answers have no known cost.
+    /// How many answers may have cost more than is known of them.
     pub unknown: usize,
 }
 
-/// What these answers cost together. One that was not sent cost nothing.
+/// What these answers cost together. One that was not sent cost nothing. Of
+/// one with a request that broke off, only the rest is known.
 #[must_use]
 pub fn paid<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Paid {
     results
@@ -161,8 +162,10 @@ pub fn paid<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Paid {
                 ..paid
             },
             None => Paid {
+                microusd: paid
+                    .microusd
+                    .saturating_add(result.at_least_microusd.unwrap_or_default()),
                 unknown: paid.unknown + 1,
-                ..paid
             },
         })
 }
@@ -268,6 +271,12 @@ pub(crate) mod tests {
         let paid = paid([&priced, &free, &priced, &not_sent(3)]);
 
         assert_eq!((paid.microusd, paid.unknown), (1400, 1));
+
+        // A request of it broke off, and the others are known.
+        let mut partly = result(4, true, None);
+        (partly.at_least_microusd, partly.unreported) = (Some(300), 1);
+        let paid = super::paid([&priced, &partly]);
+        assert_eq!((paid.microusd, paid.unknown), (1000, 1));
         assert_eq!(super::paid([]), Paid::default());
     }
 

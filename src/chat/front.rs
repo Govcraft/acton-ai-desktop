@@ -1885,6 +1885,7 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
                 recorded.earlier_setup.as_ref(),
                 &recorded.receipt,
                 had_stand_in,
+                &last.news_of_stand_ins,
             );
             of_row.made_with = made_with.map(Arc::new);
             Some(Arc::new(ContextAt::of(&last.turn, &recorded.record)))
