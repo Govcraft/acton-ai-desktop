@@ -35,6 +35,8 @@ pub enum Stands {
     Failed,
     /// No answer was wrong, and there is no telling about at least one.
     Untold,
+    /// Nothing was sent: the provider was down each time.
+    Unsent,
     /// Every answer there is was right.
     Passed,
     /// There is no answer yet, or none any more.
@@ -64,11 +66,23 @@ impl Question {
         Answers::of(self.results())
     }
 
+    /// How many of its trials were not made, because the provider still did
+    /// not answer after the last wait for it.
+    #[must_use]
+    pub fn not_sent(&self) -> usize {
+        self.results().filter(|result| result.not_sent).count()
+    }
+
     /// How it stands.
     #[must_use]
     pub fn stands(&self) -> Stands {
         match self.answers() {
             Answers { right, judged, .. } if judged > right => Stands::Failed,
+            Answers {
+                judged: 0,
+                not_judged: untold @ 1..,
+                ..
+            } if untold == self.not_sent() => Stands::Unsent,
             Answers {
                 not_judged: 1.., ..
             } => Stands::Untold,
@@ -96,11 +110,12 @@ pub struct Paid {
     pub unknown: usize,
 }
 
-/// What these answers cost together.
+/// What these answers cost together. One that was not sent cost nothing.
 #[must_use]
 pub fn paid<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Paid {
     results
         .into_iter()
+        .filter(|result| !result.not_sent)
         .fold(Paid::default(), |paid, result| match result.cost_microusd {
             Some(cost) => Paid {
                 microusd: paid.microusd.saturating_add(cost),
@@ -152,19 +167,32 @@ pub(crate) mod tests {
         .expect("a result as the engine writes it")
     }
 
-    fn question(results: &[(bool, Option<&str>)]) -> Question {
-        let trials = results
-            .iter()
-            .zip(1..)
-            .map(|((passed, error), number)| Trial {
-                number,
-                result: Some(Arc::new(result(number, *passed, *error))),
-                ..Trial::default()
-            });
+    /// One that was not made, as the engine says it.
+    pub(crate) fn not_sent(number: usize) -> TrialResult {
+        let mut result = result(number, false, Some("provider"));
+        result.not_sent = true;
+        result.duration_ms = 0;
+        if let Some(error) = &mut result.error {
+            error.message = "not sent: the provider still did not answer after 3 waits".to_owned();
+        }
+        result
+    }
+
+    fn of(results: impl IntoIterator<Item = TrialResult>) -> Question {
+        let trials = results.into_iter().map(|result| Trial {
+            number: result.trial,
+            result: Some(Arc::new(result)),
+            ..Trial::default()
+        });
         Question {
             case: Arc::from("a"),
             trials: trials.collect(),
         }
+    }
+
+    fn question(results: &[(bool, Option<&str>)]) -> Question {
+        let results = results.iter().zip(1..);
+        of(results.map(|((passed, error), number)| result(number, *passed, *error)))
     }
 
     #[test]
@@ -181,12 +209,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_question_that_was_never_sent_stands_apart_from_one_nobody_could_judge() {
+        let (right, wrong) = (result(1, true, None), result(1, false, None));
+        let down = result(1, false, Some("provider"));
+
+        assert_eq!(of([not_sent(1), not_sent(2)]).stands(), Stands::Unsent);
+        assert_eq!(of([down, not_sent(2)]).stands(), Stands::Untold);
+        assert_eq!(of([right, not_sent(2)]).stands(), Stands::Untold);
+        assert_eq!(of([wrong, not_sent(2)]).stands(), Stands::Failed);
+    }
+
+    #[test]
     fn what_answers_cost_says_how_many_have_no_known_cost() {
         let mut priced = result(1, true, None);
         priced.cost_microusd = Some(700);
         let free = result(2, true, None);
 
-        let paid = paid([&priced, &free, &priced]);
+        let paid = paid([&priced, &free, &priced, &not_sent(3)]);
 
         assert_eq!((paid.microusd, paid.unknown), (1400, 1));
         assert_eq!(super::paid([]), Paid::default());

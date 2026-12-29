@@ -96,7 +96,7 @@ flowchart TD
     W -- "evals Intent (queue)" --> EV
     EV -- "EvalsView (latest value)" --> W
     EV -- "StartEvaluation, StopEvaluation" --> EA
-    EA -- "TrialStarted, TrialFinished, EvaluationOver" --> EV
+    EA -- "TrialStarted, TrialFinished, TrialPutBack, EvaluationWaits, EvaluationOver" --> EV
     EV -- "PaidBeside" --> B
     CT -. "tracked tasks ask ListProviderModels and AddModel, with a deadline" .-> PR
     CT -. "a tracked task asks ChangeSettings, with a deadline" .-> CK
@@ -733,6 +733,7 @@ The parts, all in `library`:
 - *The desk decides by a pure state.* `evals::state::EvalsState` takes what happens (`Event`) and says what to do (`Effect`). What a front end reads is `EvalsView`, by a `watch`, and what it says is an `Intent`, by a queue.
 - *A plan comes first, and it asks no model.* `Evaluation::prepare_beside` has the engine work out what asking would do. The person's yes names that plan (`Intent::Agree`). The model is told the `AGENTS.md` files that are in force in the chat and no others (`JobSetup::instructed_by`). Right before the start the desk looks whether they are still the ones agreed to, and prepares again when they are not.
 - *No handler waits.* The engine's actor reports `TrialStarted`, `TrialFinished` and `EvaluationOver` to the desk as messages. The task that prepared the evaluation holds it and shuts it down when the desk lets go, which is before the engine stops. Another task watches the engine's actor, so an asking whose actor goes down without an `EvaluationOver` ends with what had come in (`Event::WentQuiet`). A desk that is cut off cancels its tasks as its state is dropped, so no model is asked for nobody.
+- *A wait is part of what a front end reads.* The engine decides when to wait for a provider that fails, for how long and how often. It tells the desk with `EvaluationWaits`, and takes a trial back that it had begun with `TrialPutBack`. The state keeps the wait until something else happens to that model (`evals::state::Wait`), so a page that opens in the middle of it has it too. It holds the moment the wait ends, and the page counts down by a clock of its own, which runs only while something waits. What was never sent comes as a result with `not_sent`, and `came::Stands::Unsent` keeps a question of which nothing was sent apart from one that nobody could judge.
 - *Only a wrong answer is a failed one.* The engine tells it from one the provider never gave (`TrialResult::outcome`), and says of each call in a trial's record whether it was refused because nobody is asked. `evals::came` puts the trials of a question together.
 - *What was paid is told to everyone.* The desk broadcasts `PaidBeside` after each answer, and the front counts again, so the line with the chat's spending is never behind.
 - *The results are the app's own.* `evals::shelf` keeps a folder for each project and asking. Which of them the next one is compared with is the engine's to find (`EvalFolder`): the last whole one of the same job, or of the same model asked with the same settings. Whether a change is more than chance is the engine's to say (`Comparison::is_shown`), and so is which questions it goes by: those that could be judged both times (`compared_cases`). With none of them the page says that nothing is compared.
@@ -740,7 +741,7 @@ The parts, all in `library`:
 - *Several models are the engine's line-up.* `acton_ai::eval::Lineup` asks them all, decides which take turns, and says which pairs differ by more than chance, which may once every answer is judged, and which have no question in common (`Pair`). The desk holds it the way it holds one evaluation: `LineupStarted`, `CandidateStarted`, `CandidateOver` and `LineupOver` come as messages, and `StopLineup` ends it. `evals::plan` has what a person chooses (`Choice`) and what that would do (`Plan`), for one model and for several.
 - *The copies are the engine's.* `Choice::in_copies` has one model work in a fresh copy of the project for each answer (`EvalSetup::in_a_copy`). A line-up makes copies without being told. Whether the tools can change files at all is the engine's to say, by a notice in the plan, and `Plan::in_copies` reads it from there. So a front end offers the choice only where it does something.
 - *A new place needs a yes of its own.* The engine says whether a model would send the questions somewhere the chat does not (`session::note::new_place`). The desk starts nothing until each such place is settled, whatever a front end draws.
-- *A share is the engine's.* `Summary::rate_of_judged` leaves out the answers that nobody could judge, and `Summary::interval` says how far to trust it. The app computes neither.
+- *A share is the engine's.* `Summary::rate_of_judged` leaves out the answers that nobody could judge, `Summary::interval` says how far to trust it, and `Summary::time_of_judged` how long an answer took. The app computes none of them.
 - *Files are named by the engine.* Where a result went is read from `LineupOver` and `EvaluationOver`, and earlier ones from `EvalFolder`. The app knows none of the names.
 
 `tests/kept_questions.rs` checks these against models of its own.

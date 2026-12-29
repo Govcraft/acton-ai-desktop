@@ -9,15 +9,15 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use acton_ai::audit::ContextSource;
 use acton_ai::config::{ActonAIConfig, CliFileConfig};
 use acton_ai::eval::{
     Candidate, CandidateFacts, CandidateOver, CandidateStarted, DatasetFile, EvalSetup, Evaluation,
-    EvaluationEnding, EvaluationOver, EvaluationStarted, Lineup, LineupOver, LineupSetup,
-    LineupStarted, StartEvaluation, StartLineup, StopEvaluation, StopLineup, TrialFinished,
-    TrialStarted,
+    EvaluationEnding, EvaluationOver, EvaluationStarted, EvaluationWaits, Lineup, LineupOver,
+    LineupSetup, LineupStarted, StartEvaluation, StartLineup, StopEvaluation, StopLineup,
+    TrialFinished, TrialPutBack, TrialStarted,
 };
 use acton_ai::instructions::{AgentInstructions, InForce, InForceNow};
 use acton_ai::job::{JobFacts, JobOverrides, JobSetup};
@@ -36,7 +36,9 @@ use anyhow::Context as _;
 use super::came::{self, Trial};
 use super::plan::{self, AskedAs, AskingId, Asks, Choice, Picked, Plan, Whom};
 use super::shelf::{self, Earlier, Shelf};
-use super::state::{Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Results, Sent};
+use super::state::{
+    Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Results, Sent, Wait,
+};
 use crate::caps::{self, PaidBeside};
 use crate::chat::state::{Answers, ChatView};
 use crate::checks::DATASET;
@@ -397,6 +399,24 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
         };
         let case = Arc::from(case);
         advance(actor, Event::TrialBegan { id, case, trial });
+        Reply::ready()
+    })
+    .mutate_on::<TrialPutBack>(|actor, ctx| {
+        let TrialPutBack { id, case, run, .. } = ctx.message().clone();
+        let case = Arc::from(case);
+        advance(actor, Event::TrialPutBack { id, case, run });
+        Reply::ready()
+    })
+    .mutate_on::<EvaluationWaits>(|actor, ctx| {
+        let told = ctx.message();
+        let wait = Wait {
+            provider: Arc::from(told.provider.as_str()),
+            // The engine counts from its message on.
+            until: Instant::now() + told.time,
+            number: told.wait,
+            of: told.of,
+        };
+        advance(actor, Event::Waits(told.id.clone(), wait));
         Reply::ready()
     })
     .mutate_on::<TrialFinished>(|actor, ctx| {

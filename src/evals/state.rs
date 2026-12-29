@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use acton_ai::eval::{DatasetFile, EvalResults, LineupResults, TrialResult};
 use acton_ai::record::ContextAt;
@@ -98,6 +99,28 @@ pub enum Turn {
     Over,
 }
 
+/// A wait for a provider that failed several times in a row. No question
+/// goes to the model meanwhile, and then a single one does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    /// The provider, by its name in the setup.
+    pub provider: Arc<str>,
+    /// When it is asked again.
+    pub until: Instant,
+    /// Which wait in a row this is, counted from 1.
+    pub number: usize,
+    /// After how many the rest is not sent.
+    pub of: usize,
+}
+
+impl Wait {
+    /// How much of it is left.
+    #[must_use]
+    pub fn left(&self, now: Instant) -> Duration {
+        self.until.saturating_duration_since(now)
+    }
+}
+
 /// A model that is asked, with what it answered so far.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asked {
@@ -105,6 +128,8 @@ pub struct Asked {
     pub id: EvalId,
     /// Whether it has its turn.
     pub turn: Turn,
+    /// What it waits for before anything else is asked.
+    pub wait: Option<Wait>,
     /// The questions, in the order of the file.
     pub questions: Vec<Question>,
     /// The file its results are in.
@@ -115,11 +140,23 @@ pub struct Asked {
 }
 
 impl Asked {
+    /// How many of its trials are done with, sent or not.
+    #[must_use]
+    pub fn done(&self) -> usize {
+        self.questions.iter().flat_map(Question::results).count()
+    }
+
+    /// How many were not sent, because the provider still did not answer
+    /// after the last wait for it.
+    #[must_use]
+    pub fn not_sent(&self) -> usize {
+        self.questions.iter().map(Question::not_sent).sum()
+    }
+
     /// How many of its answers are in.
     #[must_use]
     pub fn answered(&self) -> usize {
-        let trials = self.questions.iter().flat_map(|question| &question.trials);
-        trials.filter(|trial| trial.result.is_some()).count()
+        self.done() - self.not_sent()
     }
 
     /// The records are where the results are, which need not be where they
@@ -246,6 +283,24 @@ impl EvalsView {
         self.asked.iter().map(Asked::answered).sum()
     }
 
+    /// How many trials are done with, of all models, sent or not.
+    #[must_use]
+    pub fn done(&self) -> usize {
+        self.asked.iter().map(Asked::done).sum()
+    }
+
+    /// How many were not sent, of all models.
+    #[must_use]
+    pub fn not_sent(&self) -> usize {
+        self.asked.iter().map(Asked::not_sent).sum()
+    }
+
+    /// Whether a model waits for its provider.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.asked.iter().any(|asked| asked.wait.is_some())
+    }
+
     /// The questions that are asked or were, with what one model answered.
     #[must_use]
     pub fn questions(&self) -> &[Question] {
@@ -272,7 +327,7 @@ impl EvalsView {
         let Whom::Several { models, .. } = &plan.whom else {
             return None;
         };
-        let is_whole = |(asks, asked): &(&Asks, &Asked)| asked.answered() >= asks.trials;
+        let is_whole = |(asks, asked): &(&Asks, &Asked)| asked.done() >= asks.trials;
         Some(Whole {
             models: models.iter().zip(&*self.asked).filter(is_whole).count(),
             of: models.len(),
@@ -316,7 +371,19 @@ pub enum Event {
         /// The trial as it begins.
         trial: Trial,
     },
-    /// An answer is in.
+    /// A question did not go to the model after all, because its provider
+    /// is down. It does later.
+    TrialPutBack {
+        /// The model it was to go to, by the engine's name for its answers.
+        id: EvalId,
+        /// The question.
+        case: Arc<str>,
+        /// The run it began as.
+        run: TurnId,
+    },
+    /// A model waits for its provider.
+    Waits(EvalId, Wait),
+    /// An answer is in, or it is certain that none comes.
     TrialEnded {
         /// The model it is from, by the engine's name for its answers.
         id: EvalId,
@@ -464,10 +531,19 @@ impl EvalsState {
                 None
             }
             Event::TrialBegan { id, case, trial } => {
-                if let Some(question) = self.question(&id, &case) {
-                    question.trials.push(trial);
-                    question.trials.sort_by_key(|trial| trial.number);
-                }
+                self.asked(&id)?.wait = None;
+                let trials = &mut self.question(&id, &case)?.trials;
+                trials.push(trial);
+                trials.sort_by_key(|trial| trial.number);
+                None
+            }
+            Event::TrialPutBack { id, case, run } => {
+                let trials = &mut self.question(&id, &case)?.trials;
+                trials.retain(|trial| trial.run.as_ref() != Some(&run));
+                None
+            }
+            Event::Waits(id, wait) => {
+                self.asked(&id)?.wait = Some(wait);
                 None
             }
             Event::TrialEnded { id, case, result } => self.trial_ended(&id, &case, result),
@@ -478,6 +554,7 @@ impl EvalsState {
             } => {
                 let asked = self.asked(&id)?;
                 asked.turn = Turn::Over;
+                asked.wait = None;
                 asked.not_written = not_written;
                 if let Some(file) = &file {
                     asked.records_beside(file);
@@ -494,6 +571,7 @@ impl EvalsState {
             },
             Event::Ended(id, over) => {
                 let plan = self.plan(&id)?;
+                self.wait_no_more();
                 self.settle_records(&over);
                 self.stage = Stage::Over { plan, over };
                 Some(Effect::LetGo)
@@ -512,6 +590,13 @@ impl EvalsState {
                 }
                 None
             }
+        }
+    }
+
+    /// Nothing more is asked, so nobody waits to.
+    fn wait_no_more(&mut self) {
+        for asked in &mut self.asked {
+            asked.wait = None;
         }
     }
 
@@ -671,6 +756,7 @@ impl EvalsState {
             .map(|asks| Asked {
                 id: asks.id.clone(),
                 turn,
+                wait: None,
                 questions: questions.clone(),
                 file: None,
                 not_written: None,
@@ -689,6 +775,7 @@ impl EvalsState {
         if !self.stage.asks() {
             return None;
         }
+        self.wait_no_more();
         let over = Arc::new(Over {
             ending: Ending::BrokeOff,
             results: None,
@@ -700,9 +787,17 @@ impl EvalsState {
     }
 
     fn trial_ended(&mut self, id: &EvalId, case: &str, result: Arc<TrialResult>) -> Option<Effect> {
-        let question = self.question(id, case)?;
-        let mut trials = question.trials.iter_mut();
-        let trial = trials.find(|trial| trial.number == result.trial)?;
+        let trials = &mut self.question(id, case)?.trials;
+        let number = result.trial;
+        // One that is not sent need not have begun.
+        if result.not_sent && trials.iter().all(|trial| trial.number != number) {
+            trials.push(Trial {
+                number,
+                ..Trial::default()
+            });
+            trials.sort_by_key(|trial| trial.number);
+        }
+        let trial = trials.iter_mut().find(|trial| trial.number == number)?;
         // Which calls were refused stands in the record alone.
         let reads = !result.tool_calls.is_empty();
         trial.result = Some(result);
@@ -1252,6 +1347,97 @@ pub(crate) mod tests {
         let effect = state.apply(Event::Opened(run.clone()));
         let record = PathBuf::from("asking/one/records/a-1.json");
         assert_eq!(effect, Some(Effect::ReadSent(run, record)));
+    }
+
+    fn waits(plan: &Plan, model: usize, number: usize) -> Event {
+        let wait = Wait {
+            provider: Arc::from("local"),
+            until: Instant::now() + Duration::from_secs(30),
+            number,
+            of: 3,
+        };
+        Event::Waits(plan.models()[model].id.clone(), wait)
+    }
+
+    #[test]
+    fn a_question_that_was_put_back_does_not_run_and_is_asked_after_the_wait() {
+        let plan = plan(&["a"]);
+        let mut state = asking(&plan);
+        let (run, event) = began(&plan, "a", 1);
+        state.apply(event);
+        let (_, other) = began(&plan, "a", 2);
+        state.apply(other);
+
+        state.apply(Event::TrialPutBack {
+            id: plan.models()[0].id.clone(),
+            case: Arc::from("a"),
+            run,
+        });
+        state.apply(waits(&plan, 0, 1));
+
+        let view = state.view();
+        let numbers = view.questions()[0].trials.iter().map(|trial| trial.number);
+        assert_eq!(numbers.collect::<Vec<_>>(), [2]);
+        let wait = view.asked[0].wait.clone().expect("it waits");
+        assert_eq!((&*wait.provider, wait.number, wait.of), ("local", 1, 3));
+        assert!(wait.left(Instant::now()) <= Duration::from_secs(30));
+        assert_eq!(wait.left(wait.until), Duration::ZERO);
+
+        // One that was out before says nothing about the wait.
+        state.apply(ended(&plan, "a", came::tests::result(2, true, None)));
+        assert!(state.view().waits());
+        let (_, again) = began(&plan, "a", 1);
+        state.apply(again);
+        assert!(!state.view().waits());
+        assert_eq!(state.view().questions()[0].trials.len(), 2);
+    }
+
+    #[test]
+    fn what_was_never_sent_is_no_answer_and_still_done_with() {
+        let plan = plan(&["a"]);
+        let mut state = asking(&plan);
+        let (_, event) = began(&plan, "a", 2);
+        state.apply(event);
+        state.apply(ended(&plan, "a", came::tests::result(2, true, None)));
+        // These two never began, and come in whatever order.
+        state.apply(ended(&plan, "a", came::tests::not_sent(3)));
+        state.apply(ended(&plan, "a", came::tests::not_sent(1)));
+
+        let view = state.view();
+        assert_eq!((view.answered(), view.not_sent(), view.done()), (1, 2, 3));
+        let numbers = view.questions()[0].trials.iter().map(|trial| trial.number);
+        assert_eq!(numbers.collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn nobody_waits_once_it_is_over() {
+        let one = plan(&["a"]);
+        for end in [
+            Event::Ended(one.id.clone(), over()),
+            Event::WentQuiet(one.id.clone()),
+        ] {
+            let mut state = asking(&one);
+            state.apply(waits(&one, 0, 1));
+            // It can be stopped meanwhile.
+            assert_eq!(state.apply(Event::StopWanted), Some(Effect::Stop));
+            state.apply(end);
+            assert!(!state.view().waits());
+        }
+
+        // Each of several models waits for its own provider.
+        let plan = beside(&["a"], vec![asks("one", 1), asks("two", 1)]);
+        let mut state = asking(&plan);
+        state.apply(waits(&plan, 0, 1));
+        state.apply(waits(&plan, 1, 2));
+        state.apply(Event::ModelEnded {
+            id: plan.models()[0].id.clone(),
+            file: None,
+            not_written: None,
+        });
+        let view = state.view();
+        let numbers = view.asked.iter().map(|asked| asked.wait.as_ref());
+        let numbers = numbers.map(|wait| wait.map(|wait| wait.number));
+        assert_eq!(numbers.collect::<Vec<_>>(), [None, Some(2)]);
     }
 
     #[test]

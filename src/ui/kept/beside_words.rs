@@ -18,7 +18,7 @@ use acton_ai::session::note::NewPlace;
 
 use super::words::{
     answers, are_in, dollars, ended_early, how_often, in_copies, left_out, likely, listed,
-    not_copied, not_written, notice, questions, spent, stops, tools, when,
+    not_copied, not_written, notice, questions, spent, stops, tools, were_not_sent, when,
 };
 use crate::account::choice::Effort;
 use crate::evals::came::{self, Question};
@@ -461,7 +461,7 @@ pub struct Figures {
     pub passed: String,
     /// What its answers cost.
     pub cost: String,
-    /// How long the middle one took.
+    /// How long the middle one took, of those that could be judged.
     pub took: String,
 }
 
@@ -476,7 +476,11 @@ impl Figures {
                 None if asks.priced && paid.unknown > 0 => "not known".to_owned(),
                 None => "no price".to_owned(),
             },
-            took: format::took(Duration::from_millis(summary.duration_ms.p50)),
+            // One that failed at once would make the model look fast.
+            took: summary.time_of_judged().map_or_else(
+                || "not known".to_owned(),
+                |time| format::took(Duration::from_millis(time.p50)),
+            ),
         }
     }
 
@@ -501,8 +505,32 @@ fn share(summary: &Summary) -> String {
     }
 }
 
-/// That some answers of a model could not be judged, so that a provider
-/// that was down doesn't read as a worse model.
+/// How many answers could not be judged and how many were not sent. The
+/// first number is said as `counted` says it.
+fn lacking(untold: usize, unsent: usize, counted: impl Fn(usize) -> String) -> String {
+    match (untold, unsent) {
+        (untold, 0) => format!("{} could not be judged", counted(untold)),
+        (0, unsent) => {
+            let were = if unsent == 1 { "was" } else { "were" };
+            format!("{} {were} not sent", counted(unsent))
+        }
+        (untold, unsent) => format!(
+            "{} could not be judged and {}",
+            counted(untold),
+            were_not_sent(unsent)
+        ),
+    }
+}
+
+/// How many answers of a model there is no telling about though they were
+/// sent, and how many were not.
+fn untold(summary: &Summary) -> (usize, usize) {
+    let unsent = summary.not_sent;
+    (summary.answers().not_judged.saturating_sub(unsent), unsent)
+}
+
+/// That some answers of a model could not be judged or were not sent, so
+/// that a provider that was down doesn't read as a worse model.
 pub fn not_judged(results: &CandidateResults) -> Option<String> {
     let Answers {
         right,
@@ -510,10 +538,12 @@ pub fn not_judged(results: &CandidateResults) -> Option<String> {
         not_judged,
         ..
     } = results.summary.answers();
+    let (untold, unsent) = untold(&results.summary);
     (not_judged > 0).then(|| {
         format!(
-            "{right} of {judged} judged {} passed, {not_judged} could not be judged.",
-            if judged == 1 { "answer" } else { "answers" }
+            "{right} of {judged} judged {} passed, {}.",
+            if judged == 1 { "answer" } else { "answers" },
+            lacking(untold, unsent, |number| number.to_string())
         )
     })
 }
@@ -537,8 +567,11 @@ pub fn figures_note(results: &LineupResults, plan: &Plan) -> String {
         format!("In brackets is where the share would most likely be {more}. ")
     });
     let each = plan.models().first().map_or(0, |asks| asks.trials);
+    let some_missing = results.finished.iter().any(|one| not_judged(one).is_some());
     let took = if each == 1 {
         String::new()
+    } else if some_missing {
+        "\"Per answer\" is the middle one of those that could be judged.".to_owned()
     } else {
         format!("\"Per answer\" is the middle one of the {each}.")
     };
@@ -646,26 +679,26 @@ fn not_compared(pairs: &[&Pair]) -> Option<String> {
 
 /// The pairs that may show a difference once every answer is judged.
 fn not_settled(pairs: &[&Pair], results: &LineupResults) -> Option<String> {
-    let not_judged = |name: &str| {
+    let of = |name: &str| {
         let mut finished = results.finished.iter();
         let one = finished.find(|one| one.name == name);
-        one.map_or(0, |one| one.summary.answers().not_judged)
+        one.map_or((0, 0), |one| untold(&one.summary))
     };
     let said = match pairs {
         [] => return None,
         few if few.len() <= PAIRS_NAMED => {
             let few = few.iter().map(|pair| {
-                let untold = not_judged(&pair.one) + not_judged(&pair.other);
+                let (one, other) = (of(&pair.one), of(&pair.other));
                 format!(
-                    "{} can't be told apart, because {} could not be judged.",
+                    "{} can't be told apart, because {}.",
                     both(pair),
-                    answers(untold)
+                    lacking(one.0 + other.0, one.1 + other.1, answers)
                 )
             });
             few.collect::<Vec<_>>().join(" ")
         }
         more => format!(
-            "{} pairs can't be told apart, because some answers could not be judged.",
+            "{} pairs can't be told apart, because some answers were not judged.",
             more.len()
         ),
     };
@@ -736,7 +769,19 @@ pub fn unfinished(asks: &Asks, asked: &Asked, over: &Over) -> Option<String> {
     Some(match why {
         Some(WhyNotFinished::NothingJudged { why }) => {
             let why = sentence(&one_line(why, LINE_MAX));
-            format!("None of its {} could be judged. {why}", answers(of))
+            let of = answers(of);
+            match asked.not_sent() {
+                0 => format!("None of its {of} could be judged. {why}"),
+                // The engine's words are about what was not sent then.
+                unsent if unsent == asked.done() => format!(
+                    "Nothing was sent to it, because {} still did not answer.",
+                    make_safe(&asks.provider)
+                ),
+                unsent => format!(
+                    "None of its {of} could be judged, and {}. {why}",
+                    were_not_sent(unsent)
+                ),
+            }
         }
         Some(WhyNotFinished::Capped { .. }) if done == 0 => {
             "Your spend cap was reached before its first answer.".to_owned()
@@ -775,11 +820,13 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use acton_ai::eval::{EvalNotice, EvalResults, LineupEntry};
+    use acton_ai::eval::{EvalNotice, EvalResults, LineupEntry, TrialResult};
     use acton_ai::llm::ReasoningEffort;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::evals::came::Trial;
+    use crate::evals::came::tests::{not_sent, result};
     use crate::evals::plan::tests::{asks, away};
     use crate::evals::shelf::tests::{earlier, results};
     use crate::evals::state::Results;
@@ -864,6 +911,7 @@ mod tests {
         Asked {
             id: asks.id.clone(),
             turn,
+            wait: None,
             questions: Vec::new(),
             file: None,
             not_written: None,
@@ -1131,6 +1179,63 @@ mod tests {
         );
     }
 
+    /// Results in which nothing was sent for the last `unsent` questions, and
+    /// the one before them failed at once.
+    fn given_up_on(cases: &[&str], unsent: usize) -> CandidateResults {
+        let sent = cases.len() - unsent;
+        let down: Vec<usize> = (sent - 1..cases.len()).collect();
+        let results = with_an_outage(cases, |_| true, &down);
+        let mut all = serde_json::to_value(results).expect("results");
+        for (at, case) in all["cases"]
+            .as_array_mut()
+            .expect("cases")
+            .iter_mut()
+            .enumerate()
+        {
+            let (is_judged, is_sent) = (at < sent - 1, at < sent);
+            case["trials"][0]["duration_ms"] = json!(if is_judged { 4_000 } else { 0 });
+            case["trials"][0]["not_sent"] = json!(!is_sent);
+        }
+        all["summary"]["not_sent"] = json!(unsent);
+        let results = LineupResults::of([LineupEntry::new("down", read(all))]);
+        let results = results.expect("one model");
+        results.finished.into_iter().next().expect("it is there")
+    }
+
+    #[test]
+    fn answers_that_were_not_sent_are_named_apart_and_make_no_model_fast() {
+        let results = given_up_on(&EIGHT, 5);
+        assert_eq!(
+            not_judged(&results).as_deref(),
+            Some("2 of 2 judged answers passed, 1 could not be judged and 5 were not sent.")
+        );
+        let asks = asks("down", 8);
+        let figures = Figures::of(&results, &asks, &asked(&asks, Turn::Over));
+        assert_eq!(figures.took, "4.0s");
+
+        let plan = beside(&EIGHT, vec![asks]);
+        let results = LineupResults::of([LineupEntry::new(
+            "down",
+            with_an_outage(&EIGHT, |_| true, &[7]),
+        )]);
+        assert!(
+            figures_note(&results.expect("one model"), &plan)
+                .ends_with("is the middle one of those that could be judged.")
+        );
+    }
+
+    #[test]
+    fn what_is_lacking_is_counted_for_each_reason() {
+        let said = |untold, unsent| lacking(untold, unsent, answers);
+        assert_eq!(said(2, 0), "2 answers could not be judged");
+        assert_eq!(said(0, 1), "1 answer was not sent");
+        assert_eq!(said(0, 3), "3 answers were not sent");
+        assert_eq!(
+            said(1, 3),
+            "1 answer could not be judged and 3 were not sent"
+        );
+    }
+
     #[test]
     fn a_model_without_a_whole_result_is_apart_and_says_why() {
         let models = vec![asks("good", 2), asks("cut", 2)];
@@ -1158,6 +1263,34 @@ mod tests {
         assert_eq!(
             said(&judged, 1).as_deref(),
             Some("None of its 2 answers could be judged. It is down.")
+        );
+        let came = |results: [TrialResult; 2]| {
+            let cut = &plan.models()[1];
+            let trials = results.into_iter().map(|result| Trial {
+                number: result.trial,
+                result: Some(Arc::new(result)),
+                ..Trial::default()
+            });
+            let question = Question {
+                case: Arc::from("a"),
+                trials: trials.collect(),
+            };
+            let asked = Asked {
+                questions: vec![question],
+                ..asked(cut, Turn::Over)
+            };
+            unfinished(cut, &asked, &judged).expect("it is not finished")
+        };
+        assert_eq!(
+            came([not_sent(1), not_sent(2)]),
+            format!(
+                "Nothing was sent to it, because {} still did not answer.",
+                plan.models()[1].provider
+            )
+        );
+        assert_eq!(
+            came([result(1, false, Some("provider")), not_sent(2)]),
+            "None of its 2 answers could be judged, and 1 was not sent. It is down."
         );
         assert_eq!(
             headline(&EvalsView::default(), &plan, &judged),
