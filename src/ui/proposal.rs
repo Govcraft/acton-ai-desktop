@@ -140,7 +140,8 @@ fn buttons(
             .disabled(!proposal.open);
         let button = match verdict {
             Verdict::No | Verdict::NoSaying(_) => button.ghost(),
-            Verdict::ForNow | Verdict::Save => button.outline(),
+            Verdict::ForNow => tooling.reached_by_key(button.outline(), asked),
+            Verdict::Save => button.outline(),
         };
         button.on_click(move |_, view, cx| {
             let _ = window.update(cx, |this, cx| {

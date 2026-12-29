@@ -31,7 +31,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Div, SharedString, WeakEntity, div};
+use gpui_kit::{AnyElement, Div, FocusHandle, SharedString, WeakEntity, div};
 use serde_json::Value;
 
 use super::back::Returns;
@@ -106,6 +106,9 @@ pub struct Tooling {
     pub each_command: bool,
     /// What the person is writing to go with a no.
     pub reasons: Rc<Reasons>,
+    /// The question the keyboard is taken to, and what takes it there: the
+    /// first of its answers.
+    pub first_asked: Option<(Asked, FocusHandle)>,
     /// Whether there is anything to show of what the last turn sent.
     pub sent: bool,
     /// Whether the answers in this chat can be checked.
@@ -122,6 +125,17 @@ pub struct Tooling {
     pub returns: Option<Returns>,
     /// The window.
     pub window: WeakEntity<ChatWindow>,
+}
+
+impl Tooling {
+    /// Has `button`, the first answer to `asked`, take the keyboard when the
+    /// person goes to the question by key.
+    pub(super) fn reached_by_key(&self, button: Button, asked: &Asked) -> Button {
+        match &self.first_asked {
+            Some((first, focus)) if first == asked => button.track_focus(focus),
+            _ => button,
+        }
+    }
 }
 
 /// How a call stands.
@@ -271,6 +285,30 @@ pub fn headline(tool: &ToolCall) -> String {
             Some(format!("{} to {value}", shown::name(setting)))
         });
     proposed.unwrap_or_else(|| came::headline(&tool.arguments))
+}
+
+/// How many lines a call may have before its first one can be out of sight
+/// when its answers are not.
+const SHORT_CALL: usize = 8;
+
+/// About how many characters of a call fit on one line of a narrow window.
+const LINE_OF_A_CALL: usize = 60;
+
+/// Whether what a call was given takes so many lines that the question
+/// under it has to say again what it is about.
+fn is_long(arguments: &Value) -> bool {
+    fn lines(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text
+                .lines()
+                .map(|line| line.chars().count().div_ceil(LINE_OF_A_CALL).max(1))
+                .sum(),
+            Value::Array(values) => values.iter().map(lines).sum(),
+            Value::Object(fields) => fields.values().map(lines).sum(),
+            Value::Null | Value::Bool(_) | Value::Number(_) => 1,
+        }
+    }
+    lines(arguments) > SHORT_CALL
 }
 
 /// One part of an answer, in the order it is drawn.
@@ -752,7 +790,23 @@ fn answers(
                         .child(name.clone()),
                 )
                 .child("to run this?"),
-        );
+        )
+        // What a long call is about once more, since its first line is far
+        // above the answers. The model wrote it, so it stands in a box.
+        .children(is_long(&tool.arguments).then(|| {
+            div().flex().child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .px(space::S3)
+                    .py(space::S1)
+                    .rounded(size::RADIUS)
+                    .border_1()
+                    .border_color(palette.line)
+                    .typeset(Type::META)
+                    .child(headline(tool)),
+            )
+        }));
     let asked = Asked::Call(approval.clone());
     if let Some(written) = tooling.reasons.get(&asked) {
         return card.child(reason::field(
@@ -763,13 +817,21 @@ fn answers(
             palette,
         ));
     }
+    let yes = button("yes", "Allow once".to_owned(), Answer::Yes).outline();
+    let no = button("no", "Deny".to_owned(), Answer::No).ghost();
+    // A call that cannot be allowed has a no for its first answer.
+    let (yes, no) = if readable {
+        (tooling.reached_by_key(yes, &asked), no)
+    } else {
+        (yes, tooling.reached_by_key(no, &asked))
+    };
     let say = (tooling.window.clone(), asked);
     let about = About::Call(name.to_string());
     card.child(
         h_flex()
             .flex_wrap()
             .gap(space::S3)
-            .child(button("yes", "Allow once".to_owned(), Answer::Yes).outline())
+            .child(yes)
             .children((!each_time).then(|| {
                 button(
                     "always",
@@ -778,7 +840,7 @@ fn answers(
                 )
                 .outline()
             }))
-            .child(button("no", "Deny".to_owned(), Answer::No).ghost())
+            .child(no)
             .child(
                 Button::new(SharedString::from(format!("{approval}-why")))
                     .label("Deny and say why")
@@ -1048,6 +1110,22 @@ mod tests {
             ..tool(0, Consent::NotAsked, Progress::Running)
         };
         assert_ne!(headline(&other), "a to b");
+    }
+
+    #[test]
+    fn only_a_long_call_is_named_again_beside_its_answers() {
+        assert!(!is_long(&json!({ "command": "make release" })));
+        assert!(!is_long(
+            &json!({ "path": "a.txt", "content": "one\ntwo\n" })
+        ));
+        assert!(is_long(
+            &json!({ "path": "a.txt", "content": "line\n".repeat(60) })
+        ));
+        assert!(is_long(&json!({ "edits": [
+            { "old": "a\nb\nc\nd", "new": "a\nb\nc\nd\ne" }
+        ] })));
+        // One line that is drawn on many.
+        assert!(is_long(&json!({ "command": "echo word ".repeat(60) })));
     }
 
     #[test]
