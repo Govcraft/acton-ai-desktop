@@ -241,35 +241,37 @@ impl Turn {
         }
     }
 
-    /// What decides how tall the turn is drawn: how its answer stands, how
-    /// much text it has, how each of its tool calls stands, which proposal
+    /// What decides how tall the turn is drawn: how its answer stands, what
+    /// text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
     /// it offers another or speaks of the project's memory, of the skills
     /// that changed, of pictures or
     /// of what the question went without.
-    /// Of a command, how much it printed.
+    /// Of a command, how much it printed. The text counts and not only its
+    /// length: an answer that starts over has another one in its place.
     fn shape(&self) -> Shape<'_> {
         let calls = |tools: &[ToolCall], agents: &[ToolCall]| {
             let calls = tools.iter().chain(agents);
             calls.map(super::calls::shape).collect()
         };
-        let (stands, text, calls, proposal) = match &self.answer {
-            Answer::Missing => (0, 0, Vec::new(), None),
+        let (stands, text, printed, calls, proposal) = match &self.answer {
+            Answer::Missing => (0, "", 0, Vec::new(), None),
             Answer::Live(live) => (
                 1,
-                live.text.len(),
+                &*live.text,
+                0,
                 calls(&live.tools, &live.for_agents),
                 live.proposal.as_ref().map(|proposal| &proposal.id),
             ),
             Answer::Settled(row) => {
                 let calls = calls(&row.tools, &row.for_agents);
-                (2, row.text.len(), calls, None)
+                (2, &*row.text, 0, calls, None)
             }
             Answer::Running(running) => {
                 let printed = running.output.dropped + running.output.lines.len();
-                (3, printed, Vec::new(), None)
+                (3, "", printed, Vec::new(), None)
             }
-            Answer::Ran(_) => (4, 0, Vec::new(), None),
+            Answer::Ran(_) => (4, "", 0, Vec::new(), None),
         };
         let partial = match &self.answer {
             Answer::Running(running) => running.partial.as_ref().map(|line| line.text.len()),
@@ -278,6 +280,7 @@ impl Turn {
         Shape {
             stands,
             text,
+            printed,
             partial,
             calls,
             proposal,
@@ -306,7 +309,8 @@ impl Turn {
 #[derive(PartialEq, Eq)]
 struct Shape<'a> {
     stands: u8,
-    text: usize,
+    text: &'a str,
+    printed: usize,
     partial: Option<usize>,
     calls: Vec<u8>,
     proposal: Option<&'a ProposalId>,
@@ -603,6 +607,22 @@ mod tests {
             named(&[(Role::Command, "ls"), (Role::User, "one")]).as_deref(),
             Some("one")
         );
+    }
+
+    #[test]
+    fn an_answer_that_starts_over_is_measured_again() {
+        let asked = |text| turns(&view(&[(Role::User, "who?")], Some(text)));
+        let resized = Change::Grew {
+            added: 0,
+            resized: Some(0),
+        };
+        let shown = asked("Salt\n\nand sand");
+        assert_eq!(Change::between(&shown, &asked("")), resized);
+        // As long as what stood there, and not as tall.
+        let anew = asked("Elias was a man");
+        assert_eq!(Change::between(&shown, &anew), resized);
+        let same = asked("Elias was a man");
+        assert_ne!(Change::between(&anew, &same), resized);
     }
 
     #[test]
