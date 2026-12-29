@@ -27,6 +27,7 @@ use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, SharedString,
 use super::facts::FactsPanel;
 use super::format;
 use super::guidance;
+use super::page::{self, Behind, Page};
 use super::remembered;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
@@ -44,6 +45,9 @@ use crate::setup::{Candidate, Origin};
 use crate::skills::SkillsView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Tools, shown};
+
+/// The page's name.
+pub const NAME: &str = "Settings";
 
 /// Everything the pane shows.
 pub(super) struct Shown<'a> {
@@ -92,14 +96,6 @@ pub(super) struct Shown<'a> {
     pub(super) unpriced: &'a [String],
     /// What the engine was started with.
     pub(super) running: &'a Running,
-}
-
-/// The chat behind the pane, while an answer arrives there.
-pub(super) struct Behind {
-    /// What it is doing and for how long.
-    pub(super) doing: String,
-    /// Whether it waits for the person's yes or no to a tool call.
-    pub(super) asks: bool,
 }
 
 /// The setup file the engine was started from, as the head names it.
@@ -558,26 +554,11 @@ fn note(text: impl Into<SharedString>, palette: Palette) -> Div {
         .child(text.into())
 }
 
-/// The head: the pane's name and the way back, then the file.
-fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+/// The top of the page: the file, whose it is, and how far it has come.
+fn head(shown: &Shown<'_>, palette: Palette) -> Div {
     let view = shown.view;
     v_flex()
         .gap(space::S2)
-        .child(
-            h_flex()
-                .justify_between()
-                .child(div().typeset(Type::HEADING).child("Settings"))
-                .child(
-                    Button::new("settings-done")
-                        .label("Done")
-                        .accessibility_label("Back to the chat")
-                        .ghost()
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_settings(window, cx);
-                        })),
-                ),
-        )
         .child(
             div()
                 .typeset(Type::META)
@@ -590,13 +571,6 @@ fn head(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
                 .text_color(palette.mute)
                 .child(revision_line(view.listing, view.revision)),
         )
-        // The chat goes on behind the pane. A question that waits for
-        // the person stands above the pane instead, where it is seen.
-        .children(shown.chat.as_ref().filter(|chat| !chat.asks).map(|chat| {
-            div()
-                .typeset(Type::META)
-                .child(SharedString::from(format!("In the chat: {}", chat.doing)))
-        }))
 }
 
 /// When something in the file counts that no running engine takes.
@@ -684,58 +658,6 @@ pub fn value_note(entry: &Entry, lasts: bool) -> Option<&'static str> {
         Takes::Price => Some(PRICE_NOTE),
         Takes::Number { .. } | Takes::Whole { .. } | Takes::OneOf(_) | Takes::Other => None,
     }
-}
-
-/// What the pane says while something in the chat waits for the person's
-/// yes or no.
-pub const WAITS: &str =
-    "There is a question for you in the chat. What it is about waits until you answer.";
-
-/// The chat's question, above the pane wherever the pane is scrolled to.
-/// All of it leads back to the chat, where the question is answered.
-pub(super) fn waiting(chat: &Behind, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
-    h_flex()
-        .id("settings-chat-waits")
-        .flex_none()
-        .mx(space::S7)
-        .mt(space::S5)
-        .px(space::S4)
-        .py(space::S3)
-        .gap(space::S4)
-        .justify_between()
-        .rounded(size::RADIUS)
-        .bg(palette.surf)
-        .border_1()
-        .border_color(palette.warn)
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.back_to_the_chat(window, cx);
-        }))
-        .child(
-            v_flex()
-                .min_w_0()
-                .gap(space::S1)
-                .child(
-                    div()
-                        .typeset(Type::LABEL)
-                        .text_color(palette.warn)
-                        .child("THE CHAT WAITS ON YOU"),
-                )
-                .child(div().typeset(Type::UI).child(WAITS))
-                .child(note(chat.doing.clone(), palette)),
-        )
-        .child(
-            div().flex_none().child(
-                Button::new("settings-answer")
-                    .label("Answer in the chat")
-                    .outline()
-                    .small()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.back_to_the_chat(window, cx);
-                    })),
-            ),
-        )
-        .into_any_element()
 }
 
 /// The field and the buttons for a setting's new value.
@@ -1290,75 +1212,64 @@ fn record(shown: &Shown<'_>, palette: Palette) -> Div {
 
 /// The pane, as it stands in the place of the chat while it is open.
 pub(super) fn pane(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
-    let asked = shown.chat.as_ref().filter(|chat| chat.asks);
-    v_flex()
-        .track_focus(shown.focus)
-        .flex_1()
-        .min_h_0()
-        .children(asked.map(|chat| waiting(chat, palette, cx)))
-        .child(list(shown, palette, cx))
-        .into_any_element()
+    let page = Page {
+        id: "settings-pane",
+        name: NAME,
+        scroll: shown.reveal.scrolled(),
+        chat: shown.chat.as_ref(),
+        focus: shown.focus,
+    };
+    page::frame(&page, list(shown, palette, cx), palette, cx)
 }
 
 /// Everything in the pane that scrolls.
-fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
-    div()
-        .id("settings-pane")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(shown.reveal.scrolled())
-        .px(space::S7)
-        .py(space::S6)
-        .child(
+fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    v_flex()
+        .gap(space::S6)
+        .child(head(shown, palette))
+        .children(shown.view.file_news.as_ref().map(|news| {
+            let lines = file_news(news, &shown.view.entries, shown.now);
             v_flex()
-                .gap(space::S6)
-                .child(head(shown, palette, cx))
-                .children(shown.view.file_news.as_ref().map(|news| {
-                    let lines = file_news(news, &shown.view.entries, shown.now);
-                    v_flex()
-                        .gap(space::S2)
-                        .px(space::S4)
-                        .py(space::S3)
-                        .rounded(size::RADIUS)
-                        .bg(palette.surf)
-                        .border_1()
-                        .border_color(palette.warn)
-                        .children(lines.into_iter().map(|line| {
-                            div()
-                                .min_w_0()
-                                .typeset(Type::SMALL)
-                                .child(SharedString::from(line))
-                        }))
-                }))
-                .child(
+                .gap(space::S2)
+                .px(space::S4)
+                .py(space::S3)
+                .rounded(size::RADIUS)
+                .bg(palette.surf)
+                .border_1()
+                .border_color(palette.warn)
+                .children(lines.into_iter().map(|line| {
                     div()
-                        .px(space::S4)
-                        .py(space::S3)
-                        .rounded(size::RADIUS)
-                        .bg(palette.surf)
-                        .border_1()
-                        .border_color(palette.line)
-                        .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
-                )
-                .child(held(shown, palette, cx))
-                .child(servers(shown.tools, palette))
-                .child(skills(shown, palette, cx))
-                .children(guidance::own(shown.own_instructions, palette))
-                .child(guidance::list(
-                    shown.files,
-                    shown.files_off,
-                    shown.home,
-                    palette,
-                    cx,
-                ))
-                .child(
-                    remembered::section(shown.memory, shown.tools, shown.home, palette)
-                        .children(shown.facts.cloned()),
-                )
-                .child(record(shown, palette)),
+                        .min_w_0()
+                        .typeset(Type::SMALL)
+                        .child(SharedString::from(line))
+                }))
+        }))
+        .child(
+            div()
+                .px(space::S4)
+                .py(space::S3)
+                .rounded(size::RADIUS)
+                .bg(palette.surf)
+                .border_1()
+                .border_color(palette.line)
+                .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
         )
-        .into_any_element()
+        .child(held(shown, palette, cx))
+        .child(servers(shown.tools, palette))
+        .child(skills(shown, palette, cx))
+        .children(guidance::own(shown.own_instructions, palette))
+        .child(guidance::list(
+            shown.files,
+            shown.files_off,
+            shown.home,
+            palette,
+            cx,
+        ))
+        .child(
+            remembered::section(shown.memory, shown.tools, shown.home, palette)
+                .children(shown.facts.cloned()),
+        )
+        .child(record(shown, palette))
 }
 
 #[cfg(test)]

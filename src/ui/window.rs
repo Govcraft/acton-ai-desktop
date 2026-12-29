@@ -34,7 +34,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle,
     Focusable as _, KeyBinding, PathPromptOptions, Pixels, PlatformInput, ScrollHandle,
-    SharedString, StyleRefinement, Subscription, Task, Window, actions, div, px,
+    SharedString, StyleRefinement, Subscription, Task, Window, actions, div, point, px,
 };
 
 use super::account::{AccountPanel, Lists};
@@ -64,8 +64,8 @@ use super::skills::{Skills, Then};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{
-    alone, chrome, format, guidance, help, mentions, moved, own_command, sent, settings, sidebar,
-    transcript,
+    alone, chrome, format, guidance, help, mentions, moved, own_command, page, sent, settings,
+    sidebar, transcript,
 };
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::between::Agreed;
@@ -402,6 +402,8 @@ pub struct ChatWindow {
     account_intents: Option<AccountIntents>,
     /// Whether the list of models is open.
     listing: bool,
+    /// Where the list of models is scrolled to. It opens at its top.
+    models_scroll: ScrollHandle,
     /// The models the setup's providers have besides the ones in it.
     more: More,
     /// What the engine holds, as the settings actor last published it.
@@ -450,6 +452,9 @@ pub struct ChatWindow {
     reveal: Reveal,
     /// What stands beside the sidebar: the chat, or a page in its place.
     front: Front,
+    /// Where the page in front is scrolled to, for the pages other than the
+    /// settings. One of them is in front at a time, and it opens at its top.
+    page_scroll: ScrollHandle,
     /// What has the keyboard while the help is open.
     help_focus: FocusHandle,
     /// What has the keyboard while the page of figures is open.
@@ -985,6 +990,7 @@ impl ChatWindow {
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
+            models_scroll: ScrollHandle::new(),
             more,
             settings: settings_now,
             changes,
@@ -1005,6 +1011,7 @@ impl ChatWindow {
             wording: None,
             reveal: Reveal::default(),
             front: Front::Chat,
+            page_scroll: ScrollHandle::new(),
             help_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
             check,
@@ -1661,6 +1668,7 @@ impl ChatWindow {
     /// which others they have.
     fn list_models(&mut self) {
         self.listing = true;
+        self.models_scroll.set_offset(point(px(0.0), px(0.0)));
         self.more.look();
     }
 
@@ -1939,6 +1947,7 @@ impl ChatWindow {
             self.look_at(None);
         }
         self.front = front;
+        self.page_scroll.set_offset(point(px(0.0), px(0.0)));
         self.leave_the_search(cx);
         match front {
             Front::Chat | Front::Help | Front::Sent => {}
@@ -3180,6 +3189,7 @@ impl ChatWindow {
             spend: self.spend,
             more: &self.more,
             answers: &self.answers.provider,
+            scrolled: &self.models_scroll,
         };
         Some(picker::panel(&shown, palette, cx))
     }
@@ -4546,26 +4556,44 @@ impl ChatWindow {
 
     /// The chat behind a page, while a turn is in flight or a question
     /// waits that belongs to none.
-    fn behind(&self) -> Option<settings::Behind> {
+    fn behind(&self) -> Option<page::Behind> {
         let last = self.turns.last();
         let doing = last.and_then(Turn::progress);
         let asks = !self.alone.is_empty();
         let doing = doing.or_else(|| asks.then(|| Step::Asking.label().to_owned()))?;
-        Some(settings::Behind {
+        Some(page::Behind {
             doing,
             asks: asks || last.is_some_and(Turn::asks),
         })
     }
 
+    /// A page in the place of the chat, other than the settings, with what
+    /// it shows under its name.
+    fn page(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        focus: &FocusHandle,
+        body: impl IntoElement,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let behind = self.behind();
+        let page = page::Page {
+            id,
+            name,
+            scroll: &self.page_scroll,
+            chat: behind.as_ref(),
+            focus,
+        };
+        page::frame(&page, body, palette, cx)
+    }
+
     /// What a person can do, in the place of the chat.
     fn help_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
-        help::pane(
-            &help::sections(&self.tools, &self.memory, self.goes_back),
-            self.behind().as_ref(),
-            &self.help_focus,
-            palette,
-            cx,
-        )
+        let sections = help::sections(&self.tools, &self.memory, self.goes_back);
+        let body = help::body(&sections, palette);
+        self.page("help-pane", help::NAME, &self.help_focus, body, palette, cx)
     }
 
     /// What the model was sent, in the place of the chat.
@@ -4574,24 +4602,20 @@ impl ChatWindow {
             .sent
             .as_ref()
             .and_then(|sent| turns::number_of(&self.turns, &sent.at.turn.to_string()));
-        sent::pane(
-            self.sent.as_ref(),
-            number,
-            self.behind().as_ref(),
-            chrome::home().as_deref(),
-            &self.sent_focus,
-            palette,
-            cx,
-        )
+        let home = chrome::home();
+        let body = sent::body(self.sent.as_ref(), number, home.as_deref(), palette, cx);
+        self.page("sent-pane", sent::NAME, &self.sent_focus, body, palette, cx)
     }
 
     /// The answer that is checked, in the place of the chat.
     fn check_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
-        check::pane(
+        // Figures and sentences, at a width that reads well.
+        let body = div().max_w(size::FIGURES).child(self.check.clone());
+        self.page(
             check::NAME,
-            &self.check,
-            self.behind().as_ref(),
+            check::NAME,
             &self.check_focus,
+            body,
             palette,
             cx,
         )
@@ -4599,15 +4623,8 @@ impl ChatWindow {
 
     /// The project's kept questions, in the place of the chat.
     fn kept_pane(&self, palette: Palette, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let page = self.kept.as_ref()?;
-        Some(check::pane(
-            kept::NAME,
-            page,
-            self.behind().as_ref(),
-            &self.kept_focus,
-            palette,
-            cx,
-        ))
+        let body = div().max_w(size::FIGURES).child(self.kept.clone()?);
+        Some(self.page(kept::NAME, kept::NAME, &self.kept_focus, body, palette, cx))
     }
 
     /// The way to that page, under the project's folder, where the project

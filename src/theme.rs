@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use acton_ai::code;
 use acton_ai::shell::Color;
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{
     App, FontWeight, HighlightStyle, Hsla, Pixels, SharedString, Styled, WindowAppearance, px, rgb,
@@ -478,6 +479,8 @@ pub fn install(cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.dark_theme = dark;
         theme.light_theme = light;
+        // A long page shows how long it is and where in it the person is.
+        theme.scrollbar_mode = ScrollbarMode::Always;
     });
     let mode = match cx.window_appearance() {
         WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,

@@ -17,10 +17,9 @@ use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClipboardItem, Context, Div, FocusHandle, SharedString, div};
+use gpui_kit::{AnyElement, ClipboardItem, Context, Div, SharedString, div};
 
 use super::format;
-use super::settings::{self, Behind};
 use super::window::ChatWindow;
 use crate::chat::WasSent;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -352,79 +351,31 @@ pub(super) fn gauge(
         .into_any_element()
 }
 
-/// The page, in the place of the chat. A chat that waits for the person
-/// says so above it, as it does above the settings.
-pub(super) fn pane(
+/// What the page shows under its name: the turn, and what it sent.
+pub(super) fn body(
     sent: Option<&WasSent>,
     number: Option<usize>,
-    chat: Option<&Behind>,
     home: Option<&Path>,
-    focus: &FocusHandle,
     palette: Palette,
     cx: &Context<ChatWindow>,
-) -> AnyElement {
-    v_flex()
-        .track_focus(focus)
-        .flex_1()
-        .min_h_0()
-        .children(
-            chat.filter(|chat| chat.asks)
-                .map(|chat| settings::waiting(chat, palette, cx)),
-        )
-        .child(
-            div()
-                .id("sent-pane")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(space::S7)
-                .py(space::S6)
-                .child(
-                    v_flex()
-                        .max_w(size::FIGURES)
-                        .gap(space::S6)
-                        .child(head(NAME, cx))
-                        .map(|page| match sent {
-                            Some(sent) => page
-                                .child(place(&sent.at, number, cx))
-                                .children(
-                                    wrote(sent.at.message.as_deref())
-                                        .map(|line| quiet(line, palette)),
-                                )
-                                .children(
-                                    sent.not_there
-                                        .as_deref()
-                                        .map(|why| quiet(not_there(why), palette)),
-                                )
-                                .children(of_the_turn(&sent.at.sent, palette))
-                                .children(
-                                    sent.file.as_ref().map(|file| record(file, home, palette)),
-                                ),
-                            None => page.child(quiet(
-                                "What the last turn sent the model was not written down.",
-                                palette,
-                            )),
-                        }),
-                ),
-        )
-        .into_any_element()
-}
-
-/// The page's name and the way back.
-pub(super) fn head(name: &'static str, cx: &Context<ChatWindow>) -> Div {
-    h_flex()
-        .justify_between()
-        .child(div().typeset(Type::HEADING).child(name))
-        .child(
-            Button::new("page-done")
-                .label("Done")
-                .accessibility_label("Back to the chat")
-                .ghost()
-                .xsmall()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.back_to_the_chat(window, cx);
-                })),
-        )
+) -> Div {
+    let page = v_flex().max_w(size::FIGURES).gap(space::S6);
+    match sent {
+        Some(sent) => page
+            .child(place(&sent.at, number, cx))
+            .children(wrote(sent.at.message.as_deref()).map(|line| quiet(line, palette)))
+            .children(
+                sent.not_there
+                    .as_deref()
+                    .map(|why| quiet(not_there(why), palette)),
+            )
+            .children(of_the_turn(&sent.at.sent, palette))
+            .children(sent.file.as_ref().map(|file| record(file, home, palette))),
+        None => page.child(quiet(
+            "What the last turn sent the model was not written down.",
+            palette,
+        )),
+    }
 }
 
 /// The turn, and the way to the ones beside it. A chat with one turn to
