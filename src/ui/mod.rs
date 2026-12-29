@@ -35,6 +35,7 @@ mod picker;
 mod pictures;
 mod plan;
 mod proposal;
+mod put_by;
 mod queued;
 mod reason;
 mod remedy;

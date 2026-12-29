@@ -152,9 +152,9 @@ fn questions(open: usize) -> Option<String> {
 fn waiting(messages: usize) -> Option<String> {
     match messages {
         0 => None,
-        1 => Some("1 message that waits comes along in the message box.".to_owned()),
+        1 => Some("1 message that waits stays with this chat, in its message box.".to_owned()),
         messages => Some(format!(
-            "{messages} messages that wait come along in the message box."
+            "{messages} messages that wait stay with this chat, in its message box."
         )),
     }
 }
@@ -235,7 +235,7 @@ mod tests {
                 "The answer stops. What is there by then is saved.",
                 "bash is stopped. What it has done by then stays done.",
                 "2 questions get no answer. What they ask about is not done.",
-                "1 message that waits comes along in the message box.",
+                "1 message that waits stays with this chat, in its message box.",
                 "big does not take over. Pick it again in the other chat.",
             ]
         );
