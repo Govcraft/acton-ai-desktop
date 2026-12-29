@@ -137,6 +137,82 @@ impl std::fmt::Display for Query {
     }
 }
 
+/// What of the settings page is on the screen: the open section, or what a
+/// search found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InView {
+    /// One section, and nothing of the others.
+    Section(Section),
+    /// The settings a search found. The app's own sections are named there
+    /// and not shown.
+    Found(Query),
+}
+
+impl InView {
+    /// What is shown with this section open and this looked for. A search
+    /// stands in the place of the section.
+    #[must_use]
+    pub fn new(open: Section, query: Option<Query>) -> Self {
+        query.map_or(Self::Section(open), Self::Found)
+    }
+
+    /// Whether `entry` is shown, with whatever is open under it.
+    #[must_use]
+    pub fn has(&self, entry: &Entry) -> bool {
+        match self {
+            Self::Section(open) => *open == Section::of(entry),
+            Self::Found(query) => query.matches(entry),
+        }
+    }
+
+    /// Whether the project's memory is shown, with its facts.
+    #[must_use]
+    pub fn has_memory(&self) -> bool {
+        *self == Self::Section(Section::Memory)
+    }
+}
+
+/// Something begun on the settings page that `Esc` closes before the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begun {
+    /// The field for the word of a change the engine holds.
+    Word,
+    /// The field for a setting's new value, or its choices.
+    Value,
+    /// The field or the question about a remembered fact.
+    Fact,
+}
+
+/// What is begun on the settings page, wherever on it that is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Open<'a> {
+    /// The setting whose change waits for the person's word.
+    pub word: Option<&'a Entry>,
+    /// The setting with an open field or open choices.
+    pub value: Option<&'a Entry>,
+    /// Whether a fact has a field or a question open.
+    pub fact: bool,
+}
+
+impl Open<'_> {
+    /// What `Esc` closes first of what is on the screen. What was begun
+    /// where the person does not see it is left alone: a key press does not
+    /// throw away what they typed in another section.
+    #[must_use]
+    pub fn topmost(&self, shown: &InView) -> Option<Begun> {
+        let sees = |entry: Option<&Entry>| entry.is_some_and(|entry| shown.has(entry));
+        if sees(self.word) {
+            Some(Begun::Word)
+        } else if sees(self.value) {
+            Some(Begun::Value)
+        } else if self.fact && shown.has_memory() {
+            Some(Begun::Fact)
+        } else {
+            None
+        }
+    }
+}
+
 /// Settings that are said together: one setting on its own, or the same
 /// setting of several providers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +373,77 @@ mod tests {
         assert!(!finds("mcp", &Section::Memory));
         // An engine heading is found through its settings, not its name.
         assert!(!finds("safety", &Section::Engine(Arc::from("Safety"))));
+    }
+
+    #[test]
+    fn escape_closes_only_what_is_on_the_screen() {
+        let cap = setting("spend cap", "Safety", None);
+        let effort = setting("effort", "Model", Some("demo"));
+        let safety = InView::new(Section::of(&cap), None);
+        let model = InView::new(Section::of(&effort), None);
+        let memory = InView::new(Section::Memory, None);
+
+        // A value typed in one section stays while another is in front.
+        let typed = Open {
+            value: Some(&cap),
+            ..Open::default()
+        };
+        assert_eq!(typed.topmost(&safety), Some(Begun::Value));
+        assert_eq!(typed.topmost(&model), None);
+        assert_eq!(typed.topmost(&memory), None);
+
+        // So does a change that waits for a word.
+        let held = Open {
+            word: Some(&cap),
+            ..Open::default()
+        };
+        assert_eq!(held.topmost(&safety), Some(Begun::Word));
+        assert_eq!(held.topmost(&memory), None);
+
+        // And a fact's field.
+        let fact = Open {
+            fact: true,
+            ..Open::default()
+        };
+        assert_eq!(fact.topmost(&memory), Some(Begun::Fact));
+        assert_eq!(fact.topmost(&safety), None);
+        assert_eq!(Open::default().topmost(&safety), None);
+    }
+
+    #[test]
+    fn escape_takes_what_is_seen_before_what_is_not() {
+        let cap = setting("spend cap", "Safety", None);
+        let effort = setting("effort", "Model", Some("demo"));
+        let all = Open {
+            word: Some(&cap),
+            value: Some(&effort),
+            fact: true,
+        };
+        let shows = |section: Section| InView::new(section, None);
+        assert_eq!(all.topmost(&shows(Section::of(&cap))), Some(Begun::Word));
+        assert_eq!(
+            all.topmost(&shows(Section::of(&effort))),
+            Some(Begun::Value)
+        );
+        assert_eq!(all.topmost(&shows(Section::Memory)), Some(Begun::Fact));
+        assert_eq!(all.topmost(&shows(Section::File)), None);
+    }
+
+    #[test]
+    fn a_search_shows_what_it_found_and_not_the_section_behind_it() {
+        let cap = setting("spend cap", "Safety", None);
+        let open = Open {
+            value: Some(&cap),
+            fact: true,
+            ..Open::default()
+        };
+        let found = |typed: &str| InView::new(Section::Memory, Query::new(typed));
+        assert_eq!(open.topmost(&found("cap")), Some(Begun::Value));
+        assert_eq!(open.topmost(&found("temperature")), None);
+        // The memory is named by a search and not shown.
+        assert_eq!(open.topmost(&found("memory")), None);
+        // With nothing looked for, the section is there again.
+        assert_eq!(open.topmost(&found("  ")), Some(Begun::Fact));
     }
 
     #[test]

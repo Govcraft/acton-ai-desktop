@@ -177,10 +177,12 @@ The model can propose nothing else. For any other setting it is told where in th
 
 **Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. In a field `Esc` closes the field first. A value you typed and did not use is still in its field when you come back, and until then **Settings** has a dot. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
 
-- The head names the setup file and whose it is. The file of the `acton-ai` command is read only where the app has none of its own, and never written to.
-- The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the app's own file, the `acton-ai` command's file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
+- The page shows one section at a time. Their names stay under the page's name while the page scrolls, and so does **Find a setting**, which looks through the settings of every section by name, provider, sentence or value. `Esc` clears what you looked for first.
+- A dot at a section's name means that something you typed there is not used yet, or that a change there waits for you. `Esc` closes only what is on the screen, so it is still there when you come back.
+- **Setup file** names the file and whose it is. The file of the `acton-ai` command is read only where the app has none of its own, and never written to.
+- The settings come first, under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. After them come **Tools**, **Instructions**, **Memory** and **Setup file**. Each setting has its name, its value, a sentence on what it does and where the value came from: the app's own file, the `acton-ai` command's file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set. A setting that each provider has is explained once, with a line for each provider and model.
 - A few lines have a sentence of the app's own, where the window does not go by the setting. The provider and the effort picked under the message box are named when they differ, and both lines have a button that goes to that pick. The approval line says what the window does now: it asks before each change, or refuses every change. A setting that says `auto` is not followed, whatever set it. The sandbox line says what the tools really have in this chat. The line for `AGENTS.md` says that you are asked first. The other settings of the `acton-ai` command are listed and said not to be used.
-- **Changes in this run** lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
+- **Changes in this run**, in the same section as the setup file, lists each change the engine makes to a setting while it runs: the key, what it held and holds now, whether the change was saved to the file or lasts for this run, who asked for it, and when.
 
 A setting that can be changed on the page has **Change** on its line, which opens a field or a few choices. Some count from your next message:
 
@@ -193,8 +195,8 @@ The others are read when a chat is opened: the longest answer a model may give (
 
 How long a change lasts is yours to pick:
 
-- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. The list of models says so while a cap on your ChatGPT sign-in is set this way. `Enter` in the field does the same, and saves where saving is the only way.
-- **Save to the app's file** writes it to the app's own setup file as well. The button is there only when the engine was started from that file. The file of the `acton-ai` command is never written to.
+- **Save to the app's file** writes it to the app's own setup file as well, so that it stays. `Enter` in the field does the same. The button is there only when the engine was started from that file. Where it is missing, `Enter` uses the value for now. The file of the `acton-ai` command is never written to.
+- **Use for now** keeps it until you open another chat, new or saved, or close the app, and writes nothing. A model the engine was not started with needs another start of the engine, which ends it too. The list of models says so while a cap on your ChatGPT sign-in is set this way.
 - **Back to what it was** ends a change you used for now. If the file was edited meanwhile, the setting gets what the file says now, unless that is looser. **Back to the default** takes a value out of the app's own file, so that the default counts again.
 - A value that is not a number, or is outside the range the engine lists for the setting, is not sent. The line says why, and the field stays so that you can put it right.
 - If the engine does not answer a change within five seconds, the line says that it is not known whether the change was made. The value on the line above is what the engine holds.
@@ -219,7 +221,7 @@ A **price** is two amounts, in dollars for a million tokens: one for input and o
 - Prices for cached input that your setup file gives stay as they are when you change the price.
 - **Take the price away** takes the whole price out of the app's own file, with what it says of cached input. Where a cap in dollars needs the price, the engine refuses and says why.
 
-**approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Use for now** and **Save to the app's file**:
+**approval**, under **Safety**, is what happens when the model asks for a tool that can change something. **Change** on its line opens two choices, each with **Save to the app's file** and **Use for now**:
 
 - `deny` refuses every such call without asking you. It counts at once, from the next call. A question that is already on screen stays yours to answer, and your yes to it still counts. The header then says "refuses changes".
 - `ask` shows you each change and waits. Going from `deny` back to `ask` loosens what holds the model back, so the engine holds it until you have typed what it asks for, as it does for a higher cap.

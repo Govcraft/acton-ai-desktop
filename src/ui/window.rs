@@ -62,7 +62,7 @@ use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
 use super::searching::{self, Searching};
-use super::sections::{self, Query, Section};
+use super::sections::{self, Begun, InView, Query, Section};
 use super::skills::{Skills, Then};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
@@ -2060,18 +2060,63 @@ impl ChatWindow {
             Front::Chat => self
                 .composer
                 .update(cx, |composer, cx| composer.focus(window, cx)),
-            Front::Settings => match &self.editing {
-                Some(editing) => editing
-                    .fields
-                    .first
-                    .update(cx, |input, cx| input.focus(window, cx)),
-                None => window.focus(&self.settings_focus, cx),
-            },
+            Front::Settings => self.focus_the_settings(window, cx),
             Front::Help => window.focus(&self.help_focus, cx),
             Front::Sent => window.focus(&self.sent_focus, cx),
             Front::Check => window.focus(&self.check_focus, cx),
             Front::Kept => window.focus(&self.kept_focus, cx),
         }
+    }
+
+    /// Gives the keyboard to the settings page: to the field for a word or
+    /// for a value where that is on the screen, and else to the page.
+    fn focus_the_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match self.begun_in_view(cx) {
+            Some(Begun::Word) => self.wording.as_ref().map(|wording| &wording.input),
+            Some(Begun::Value) => self.editing.as_ref().map(|editing| &editing.fields.first),
+            Some(Begun::Fact) | None => None,
+        };
+        match input {
+            Some(input) => input.update(cx, |input, cx| input.focus(window, cx)),
+            None => window.focus(&self.settings_focus, cx),
+        }
+    }
+
+    /// The setting under `key`, while the engine lists it.
+    fn setting(&self, key: &str) -> Option<&Entry> {
+        let mut entries = self.settings.entries.iter();
+        entries.find(|entry| &*entry.key == key)
+    }
+
+    /// What of the settings page is on the screen while it is in front.
+    fn settings_in_view(&self, cx: &App) -> InView {
+        let all = sections::sections(&self.settings.entries);
+        let open = sections::chosen(self.settings_find.section.as_ref(), &all);
+        InView::new(open, self.settings_find.query(cx))
+    }
+
+    /// The sections with something typed in them that is not used yet, or
+    /// with a change that waits for the person's word.
+    fn unused_sections(&self, cx: &App) -> Vec<Section> {
+        let value = self
+            .editing
+            .as_ref()
+            .filter(|_| self.has_typed_a_setting(cx))
+            .and_then(|editing| self.setting(&editing.key));
+        let facts = self.facts.as_ref();
+        let typed_a_fact = facts.is_some_and(|facts| facts.read(cx).has_typed(cx));
+        [value, self.held_setting()]
+            .into_iter()
+            .flatten()
+            .map(Section::of)
+            .chain(typed_a_fact.then_some(Section::Memory))
+            .collect()
+    }
+
+    /// The setting whose change waits for the person's word.
+    fn held_setting(&self) -> Option<&Entry> {
+        self.wording.as_ref()?;
+        self.setting(&self.settings.asked.as_ref()?.key)
     }
 
     /// Lets go of what was begun on the settings page. A value that was
@@ -2241,6 +2286,9 @@ impl ChatWindow {
         }
         self.settings_find.section = Some(section);
         self.reveal.rewind();
+        // Not the field of the section that was left: nobody types where
+        // they do not see it.
+        self.focus_the_settings(window, cx);
         cx.notify();
     }
 
@@ -2463,13 +2511,7 @@ impl ChatWindow {
             // The keyboard goes back to where the person was: the field
             // for the value if it is still open, or the page.
             if self.wording.take().is_some() && self.front == Front::Settings {
-                match &self.editing {
-                    Some(editing) => editing
-                        .fields
-                        .first
-                        .update(cx, |input, cx| input.focus(window, cx)),
-                    None => window.focus(&self.settings_focus, cx),
-                }
+                self.focus_the_settings(window, cx);
             }
             return;
         }
@@ -2482,7 +2524,14 @@ impl ChatWindow {
                 this.confirm_setting(cx);
             }
         });
-        if self.front == Front::Settings {
+        // Only where the person sees it. In another section its tab is
+        // marked.
+        let shown = self.settings_in_view(cx);
+        let asked = self.settings.asked.as_ref();
+        let sees = asked
+            .and_then(|asked| self.setting(&asked.key))
+            .is_some_and(|entry| shown.has(entry));
+        if self.front == Front::Settings && sees {
             input.update(cx, |input, cx| input.focus(window, cx));
         }
         self.wording = Some(Wording {
@@ -4724,9 +4773,11 @@ impl ChatWindow {
                 self.front == Front::Settings
                     && (self.settings_find.is_focused(window, cx)
                         || (self.settings_find.query(cx).is_some()
-                            && !self.has_begun_a_setting(cx)))
+                            && self.begun_in_view(cx).is_none()))
             }
-            Layer::SettingBegun => self.front == Front::Settings && self.has_begun_a_setting(cx),
+            Layer::SettingBegun => {
+                self.front == Front::Settings && self.begun_in_view(cx).is_some()
+            }
             Layer::Page => self.front != Front::Chat,
             Layer::Reason => self.writing_no(window, cx).is_some(),
             Layer::Typed => {
@@ -4746,26 +4797,32 @@ impl ChatWindow {
         }
     }
 
-    /// Whether something on the settings page is open that `Esc` closes
-    /// before the page.
-    fn has_begun_a_setting(&self, cx: &App) -> bool {
-        self.editing.is_some()
-            || self.choosing.is_some()
-            || self.wording.is_some()
-            || self
-                .facts
-                .as_ref()
-                .is_some_and(|facts| facts.read(cx).has_begun())
+    /// What `Esc` closes on the settings page before the page: only what is
+    /// on the screen.
+    fn begun_in_view(&self, cx: &App) -> Option<Begun> {
+        let editing = self.editing.as_ref().map(|editing| &editing.key);
+        let value = editing.or(self.choosing.as_ref());
+        let facts = self.facts.as_ref();
+        let open = sections::Open {
+            word: self.held_setting(),
+            value: value.and_then(|key| self.setting(key)),
+            fact: facts.is_some_and(|facts| facts.read(cx).has_begun()),
+        };
+        open.topmost(&self.settings_in_view(cx))
     }
 
-    /// Closes what was begun on the settings page, which stays open.
+    /// Closes what was begun on the settings page and is on the screen. The
+    /// page stays open.
     fn leave_what_was_begun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.wording.is_some() {
-            self.leave_held(window, cx);
-        } else if self.editing.is_some() || self.choosing.is_some() {
-            self.keep_setting(window, cx);
-        } else if let Some(facts) = &self.facts {
-            facts.update(cx, |facts, cx| facts.leave_what_was_begun(window, cx));
+        match self.begun_in_view(cx) {
+            Some(Begun::Word) => self.leave_held(window, cx),
+            Some(Begun::Value) => self.keep_setting(window, cx),
+            Some(Begun::Fact) => {
+                if let Some(facts) = &self.facts {
+                    facts.update(cx, |facts, cx| facts.leave_what_was_begun(window, cx));
+                }
+            }
+            None => {}
         }
     }
 
@@ -5060,6 +5117,7 @@ impl ChatWindow {
             find: &self.settings_find.input,
             section: self.settings_find.section.as_ref(),
             query: self.settings_find.query(cx),
+            unused: self.unused_sections(cx),
         };
         settings::pane(&shown, palette, cx)
     }

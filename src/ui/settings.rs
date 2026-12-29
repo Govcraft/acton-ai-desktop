@@ -105,6 +105,9 @@ pub(super) struct Shown<'a> {
     pub(super) section: Option<&'a Section>,
     /// What they look for, while they look for something.
     pub(super) query: Option<Query>,
+    /// The sections with something in them that is typed and not used, or
+    /// that waits for the person.
+    pub(super) unused: Vec<Section>,
 }
 
 /// The setup file the engine was started from, as the head names it.
@@ -1346,15 +1349,8 @@ pub(super) fn pane(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>
 /// What the field a setting is found by says while it is empty.
 pub const FIND: &str = "Find a setting";
 
-/// The section that has a value typed in it that is not used yet.
-fn typed_in(shown: &Shown<'_>) -> Option<Section> {
-    let (key, _) = shown.editing?;
-    let entry = shown.view.entries.iter().find(|entry| &*entry.key == key)?;
-    Some(Section::of(entry))
-}
-
 /// What a section's tab says: its title, and a mark where something typed
-/// in it is not used yet.
+/// in it is not used yet or a change waits for the person's word.
 #[must_use]
 pub fn tab_label(section: &Section, typed: bool) -> String {
     if typed {
@@ -1367,7 +1363,6 @@ pub fn tab_label(section: &Section, typed: bool) -> String {
 /// The sections, one tab each, and the field a setting is found by. They
 /// stay under the page's name while the page scrolls.
 fn bar(shown: &Shown<'_>, all: &[Section], open: &Section, cx: &Context<ChatWindow>) -> Div {
-    let typed = typed_in(shown);
     let looking = shown.query.is_some();
     h_flex()
         .flex_wrap()
@@ -1376,7 +1371,7 @@ fn bar(shown: &Shown<'_>, all: &[Section], open: &Section, cx: &Context<ChatWind
         .children(all.iter().enumerate().map(|(place, section)| {
             let to = section.clone();
             Button::new(SharedString::from(format!("settings-section-{place}")))
-                .label(tab_label(section, typed.as_ref() == Some(section)))
+                .label(tab_label(section, shown.unused.contains(section)))
                 .accessibility_label(format!("The section {}", section.title()))
                 .ghost()
                 .small()
