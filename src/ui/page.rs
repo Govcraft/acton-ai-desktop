@@ -59,6 +59,18 @@ pub(super) fn frame(
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> AnyElement {
+    frame_with(page, None, body, palette, cx)
+}
+
+/// The same, with `bar` under the head, where it stays as well: what a
+/// long page is gone through by, such as its sections and a search.
+pub(super) fn frame_with(
+    page: &Page<'_>,
+    bar: Option<AnyElement>,
+    body: impl IntoElement,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> AnyElement {
     v_flex()
         .track_focus(page.focus)
         .flex_1()
@@ -69,6 +81,15 @@ pub(super) fn frame(
                 .map(|chat| waiting(chat, palette, cx)),
         )
         .child(head(page, palette, cx))
+        .children(bar.map(|bar| {
+            div()
+                .flex_none()
+                .px(space::S7)
+                .py(space::S3)
+                .border_b_1()
+                .border_color(palette.line)
+                .child(bar)
+        }))
         // The bar that shows how long the page is stands beside what
         // scrolls, not in it.
         .child(

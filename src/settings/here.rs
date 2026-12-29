@@ -303,7 +303,7 @@ const NO_TOOLS_RUN: &str = "The model has no tools in this chat, so nothing runs
 /// The engine is not told what the file says about this: the app reads the
 /// files itself, after asking.
 const OF_THE_FILES: &str = "In this window you are asked before a project's file is used. The files \
-    and where each stands are listed further down.";
+    and where each stands are listed under Instructions.";
 
 /// The engine is told what the file says, and the app goes by it. How the
 /// chat stands is shown either way: that calls nobody.
