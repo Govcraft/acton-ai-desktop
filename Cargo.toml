@@ -32,6 +32,7 @@ driver = ["gpui-kit/driver"]
 [dev-dependencies]
 acton-ai-testkit = { git = "https://github.com/Govcraft/acton-ai", rev = "8528c5f2eded192312ec4caa98b654fdc32087a3", features = ["chatgpt"] }
 tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["net"] }
 
 # The sandbox starts the running program again, so this test has a `main` of
 # its own that can be that copy.

@@ -25,6 +25,7 @@ use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::{Changes, Sandbox};
 use acton_ai_testkit::{MockServer, Round};
 use serde_json::json;
+use tokio::net::TcpSocket;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;
@@ -754,10 +755,12 @@ async fn what_a_provider_never_got_is_said_to_be_not_sent() -> Outcome {
     rig.close().await
 }
 
-/// An address nothing listens at any more.
-fn nobody() -> Fallible<String> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(format!("http://{}/v1", listener.local_addr()?))
+/// An address nothing listens at. It is kept as long as the socket is, or
+/// the system could give it to the server of another test.
+fn nobody() -> Fallible<(String, TcpSocket)> {
+    let kept = TcpSocket::new_v4()?;
+    kept.bind(([127, 0, 0, 1], 0).into())?;
+    Ok((format!("http://{}/v1", kept.local_addr()?), kept))
 }
 
 /// The address of one that answers a single question. Nothing listens there
@@ -860,7 +863,8 @@ async fn what_found_no_connection_is_asked_again_and_not_said_to_have_failed() -
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_that_was_never_there_is_not_waited_for() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
-    let mut asking = rig.open_with(at(&nobody()?)?).await?;
+    let (address, _kept) = nobody()?;
+    let mut asking = rig.open_with(at(&address)?).await?;
     let plan = asking.plan(times(5)).await?;
     asking.agree(&plan);
 
