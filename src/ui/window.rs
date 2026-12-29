@@ -118,7 +118,10 @@ actions!(
         /// Go to the field that finds a saved chat.
         FindChat,
         /// Find a message that was sent earlier, or the one before it.
-        FindMessage
+        FindMessage,
+        /// Go to the question that waits for the person, or back to the
+        /// message box.
+        GoToQuestion
     ]
 );
 
@@ -143,6 +146,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),
         KeyBinding::new("f3", FindChat, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-r", FindMessage, Some(KEY_CONTEXT)),
+        KeyBinding::new("f6", GoToQuestion, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -458,6 +462,8 @@ pub struct ChatWindow {
     page_scroll: ScrollHandle,
     /// What has the keyboard while the help is open.
     help_focus: FocusHandle,
+    /// The first answer of the question the chat waits on.
+    answer_focus: FocusHandle,
     /// What has the keyboard while the page of figures is open.
     sent_focus: FocusHandle,
     /// What a turn sent the model: the last one, or the one the person
@@ -1016,6 +1022,7 @@ impl ChatWindow {
             front: Front::Chat,
             page_scroll: ScrollHandle::new(),
             help_focus: cx.focus_handle(),
+            answer_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
             check,
             check_focus: cx.focus_handle(),
@@ -3272,6 +3279,7 @@ impl ChatWindow {
     /// Draws what the session published.
     fn show(&mut self, view: &ChatView, window: &mut Window, cx: &mut Context<Self>) {
         let was_working = self.is_working();
+        let asked_before = self.first_asked();
         let turns: Rc<[Turn]> = turns::turns(view).into();
         let change = if self.reopened == view.opening {
             turns::Change::between(&self.turns, &turns)
@@ -3285,6 +3293,11 @@ impl ChatWindow {
         };
         self.turns = turns;
         self.alone = Arc::clone(&view.alone);
+        // The key that would answer the question before must not answer the
+        // one that came in its place.
+        if self.answer_focus.is_focused(window) && self.first_asked() != asked_before {
+            self.focus_the_box(window, cx);
+        }
         self.cut_short.clone_from(&view.leaving);
         self.answers = view.answers.clone();
         self.caps = Arc::clone(&view.caps);
@@ -3430,6 +3443,9 @@ impl ChatWindow {
         };
         // The list would cover what comes of the message.
         self.listing = false;
+        if !self.is_working() {
+            self.show_the_end(cx);
+        }
         self.intents.send(if pictures.is_empty() {
             Intent::Submit { text }
         } else {
@@ -3439,12 +3455,54 @@ impl ChatWindow {
             .update(cx, |composer, cx| composer.set_value("", window, cx));
     }
 
+    /// Shows the end of the chat and follows it: what was sent, and what
+    /// comes of it, arrives there.
+    fn show_the_end(&self, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    /// The first question that waits for the person's answer: one of the
+    /// turn that runs, or else one that belongs to no turn.
+    fn first_asked(&self) -> Option<Asked> {
+        let of_the_turn = self.turns.last().and_then(turns::Turn::first_asked);
+        of_the_turn.or_else(|| {
+            let mut alone = self.alone.iter();
+            alone.find_map(|call| call.asking().cloned().map(Asked::Call))
+        })
+    }
+
+    /// Takes the keyboard to the first answer of the question that waits,
+    /// wherever the person is, and back to the message box from there. It
+    /// answers nothing: that takes another key.
+    fn go_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.back_to_the_chat(window, cx);
+        self.leave_the_search(cx);
+        let was_there =
+            self.answer_focus.is_focused(window) || self.writing_no(window, cx).is_some();
+        let Some(asked) = self.first_asked().filter(|_| !was_there) else {
+            self.focus_the_box(window, cx);
+            return;
+        };
+        self.listing = false;
+        if self.turns.last().is_some_and(turns::Turn::asks) {
+            self.show_the_end(cx);
+        }
+        // The field for what goes with a no stands in place of the answers.
+        match self.reasons.get(&asked) {
+            Some(reason) => window.focus(&reason.input.focus_handle(cx), cx),
+            None => window.focus(&self.answer_focus, cx),
+        }
+        cx.notify();
+    }
+
     /// Sends the next message that is held.
     pub(super) fn send_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_working() || self.leaving.is_some() || !self.queue.is_held() {
             return;
         }
         self.has_read_about_models();
+        self.show_the_end(cx);
         self.intents.send(Intent::SendNext);
         // The button goes away with the press.
         self.composer
@@ -4946,6 +5004,9 @@ impl ChatWindow {
             guard: self.guard,
             each_command: self.tools.shell_each_time(),
             reasons: Rc::new(self.written(cx)),
+            first_asked: self
+                .first_asked()
+                .map(|asked| (asked, self.answer_focus.clone())),
             sent: self.sent.is_some(),
             checks: self.checks,
             records: self
@@ -4986,6 +5047,8 @@ impl ChatWindow {
         }
         let turns = Rc::clone(&self.turns);
         let tooling = self.tooling(cx);
+        let asks = self.turns.last().is_some_and(turns::Turn::asks);
+        let warn = palette.warn;
         body.child(
             MessageScroller::new(
                 "transcript",
@@ -4999,7 +5062,15 @@ impl ChatWindow {
                 },
             )
             .with_list_style(StyleRefinement::default().px(space::S7).py(space::S6))
-            .with_row_style(StyleRefinement::default().pb(space::S6)),
+            .with_row_style(StyleRefinement::default().pb(space::S6))
+            // The way down says so when a question waits there.
+            .with_jump_button_renderer(move |button| {
+                if asks {
+                    button.label("The chat waits on you").border_color(warn)
+                } else {
+                    button
+                }
+            }),
         )
     }
 
@@ -5349,6 +5420,9 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleHelp, window, cx| this.toggle_help(window, cx)))
             .on_action(cx.listener(|this, _: &FindChat, window, cx| this.find_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &GoToQuestion, window, cx| {
+                this.go_to_question(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FindMessage, window, cx| {
                 this.find_message(window, cx);
             }))

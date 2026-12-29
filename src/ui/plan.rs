@@ -144,12 +144,13 @@ pub(super) fn answers(
                 });
             })
     };
+    let yes = tooling.reached_by_key(button("yes", GO_AHEAD, Answer::Yes).outline(), &asked);
     let say = (tooling.window.clone(), asked);
     card.child(
         h_flex()
             .flex_wrap()
             .gap(space::S3)
-            .child(button("yes", GO_AHEAD, Answer::Yes).outline())
+            .child(yes)
             .child(button("asking", GO_AHEAD_ASKING, Answer::YesAskingEach).outline())
             .child(button("no", "No", Answer::No).ghost())
             .child(

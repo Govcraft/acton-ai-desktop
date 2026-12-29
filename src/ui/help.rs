@@ -61,7 +61,13 @@ pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<
                 ),
                 entry(
                     "Esc",
-                    "Closes what is open: a list, a question, a field or a page. With nothing open it stops the answer, or your command. Stop does that at once.",
+                    "Closes what is open: a list, a question, a field or a page. With nothing open \
+                     it stops the answer, or your command. Stop does that at once.",
+                ),
+                entry(
+                    "F6",
+                    "Goes to the question the model waits on, from anywhere. Tab goes through its \
+                     answers and Enter gives one. F6 again goes back to the message box.",
                 ),
             ],
         }),

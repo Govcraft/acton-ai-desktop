@@ -10,6 +10,7 @@ use acton_ai::shell::MARK;
 use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
 
+use super::reason::Asked;
 use crate::chat::{
     ApprovalId, ChatView, Ending, EntryId, LiveView, Retry, Role, Row, RunningView, Said, Step,
     ToolCall, WentWithout,
@@ -192,6 +193,9 @@ impl Turn {
                     None => progress,
                 }
             }
+            Answer::Live(live) if live.step == Step::Asking => {
+                format!("{progress} · F6 to answer · Esc stops")
+            }
             _ => format!("{progress} · Esc stops"),
         })
     }
@@ -202,6 +206,20 @@ impl Turn {
     #[must_use]
     pub fn asks(&self) -> bool {
         matches!(&self.answer, Answer::Live(live) if live.step == Step::Asking)
+    }
+
+    /// The first question of this turn that waits for the person.
+    #[must_use]
+    pub fn first_asked(&self) -> Option<Asked> {
+        let Answer::Live(live) = &self.answer else {
+            return None;
+        };
+        let mut calls = live.tools.iter().chain(&*live.for_agents);
+        let call = calls.find_map(|tool| tool.asking().cloned().map(Asked::Call));
+        call.or_else(|| {
+            let proposal = live.proposal.as_ref()?;
+            Some(Asked::Setting(proposal.id.clone()))
+        })
     }
 
     /// Whether the question `approval` is up in this turn.
@@ -661,6 +679,56 @@ mod tests {
         turn.question.as_ref().map(|row| row.text.as_ref())
     }
 
+    fn asking_call(open: &ApprovalId) -> ToolCall {
+        ToolCall {
+            call: Arc::from("call_1"),
+            name: Arc::from("bash"),
+            arguments: Arc::new(serde_json::json!({ "command": "ls" })),
+            at: 0,
+            consent: crate::chat::Consent::Asking {
+                approval: open.clone(),
+                waited: Duration::ZERO,
+                open: true,
+                each_time: false,
+            },
+            progress: crate::chat::Progress::Running,
+            shortened: crate::chat::Shortened::default(),
+            fact: None,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn the_first_question_of_a_turn_is_the_first_call_that_asks() {
+        let rows = [(Role::User, "write notes.txt")];
+        let mut running = view(&rows, Some(""));
+        let first = |view: &ChatView| turns(view).last().and_then(Turn::first_asked);
+        assert_eq!(first(&running), None);
+
+        let (own, agents) = (ApprovalId::new(), ApprovalId::new());
+        if let Some(live) = running.live.as_mut() {
+            live.for_agents = vec![asking_call(&agents)].into();
+        }
+        assert_eq!(first(&running), Some(Asked::Call(agents.clone())));
+
+        // The chat's own calls stand before those of its agents, and one
+        // that was answered asks no more.
+        let answered = ToolCall {
+            consent: crate::chat::Consent::Allowed,
+            ..asking_call(&ApprovalId::new())
+        };
+        if let Some(live) = running.live.as_mut() {
+            live.tools = vec![answered, asking_call(&own)].into();
+        }
+        assert_eq!(first(&running), Some(Asked::Call(own)));
+
+        if let Some(live) = running.live.as_mut() {
+            live.tools = Arc::default();
+            live.for_agents = Arc::default();
+        }
+        assert_eq!(first(&running), None);
+    }
+
     #[test]
     fn a_turn_says_when_it_waits_for_the_persons_answer() {
         let rows = [(Role::User, "write notes.txt")];
@@ -684,6 +752,10 @@ mod tests {
         let last = asking.last().expect("a turn");
         assert!(last.asks());
         assert_eq!(last.progress().as_deref(), Some("Waiting on you · 0:01"));
+        assert_eq!(
+            last.status().as_deref(),
+            Some("Waiting on you · 0:01 · F6 to answer · Esc stops")
+        );
 
         // A turn that has ended is doing nothing and asks nothing.
         let ended = turns(&view(
