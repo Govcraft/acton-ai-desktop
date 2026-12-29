@@ -249,6 +249,43 @@ async fn a_setup_the_engine_refuses_is_a_problem_to_show() -> anyhow::Result<()>
     Ok(())
 }
 
+/// A cap the engine could not keep is said in terms of the file, and the file
+/// starts an engine once what is missing has been added to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_without_prices_names_the_tables_that_put_it_right() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("config.toml");
+    let capped = format!("{LOCAL}\n[budget]\ntotal_usd = 5.0\n");
+    std::fs::write(&file, &capped)?;
+    let read = || {
+        setup::read(&[candidate(Origin::Own, &file)])
+            .map_err(|problem| anyhow::anyhow!("{problem:?}"))
+    };
+
+    let problem = engine::open(read()?, no_tools())
+        .await
+        .map(|opened| opened.using);
+    let Err(Problem::NoPrice {
+        file: named,
+        tables,
+    }) = problem
+    else {
+        anyhow::bail!("got {problem:?}");
+    };
+    assert_eq!(named, file);
+    assert_eq!(tables, ["[providers.local.pricing]"]);
+
+    let priced = format!(
+        "{capped}\n{}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n",
+        tables[0]
+    );
+    std::fs::write(&file, priced)?;
+    let opened = engine::open(read()?, no_tools())
+        .await
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    opened.engine.shutdown().await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_no_setup_nothing_is_started() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;

@@ -565,6 +565,64 @@ pub fn plan_kept_out(config: &ActonAIConfig) -> bool {
     })
 }
 
+/// The tables the setup lacks where it caps dollars: one for the price of
+/// each model that has none, as the file names it.
+///
+/// The engine does not start with such a cap, because it could not count
+/// what those models cost. A provider that is capped in tokens is held by
+/// that, and a setup can say that requests without a price are all right.
+/// A model on a ChatGPT plan has no price to give: see [`plan_kept_out`].
+#[must_use]
+pub fn price_tables_missing(config: &ActonAIConfig) -> Vec<String> {
+    let Some(budget) = &config.budget else {
+        return Vec::new();
+    };
+    let counts_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
+    if !counts_dollars || budget.allow_unpriced == Some(true) {
+        return Vec::new();
+    }
+    let mut tables: Vec<String> = config
+        .providers
+        .iter()
+        .filter(|(name, provider)| {
+            provider.provider_type != SIGNED_TYPE && !budget.provider_tokens.contains_key(*name)
+        })
+        .flat_map(|(name, provider)| {
+            let own = provider
+                .pricing
+                .is_none()
+                .then(|| format!("[providers.{}.pricing]", toml_key(name)));
+            let further = provider
+                .models
+                .iter()
+                .filter(|(_, model)| model.pricing.is_none())
+                .map(|(model, _)| {
+                    format!(
+                        "[providers.{}.models.{}.pricing]",
+                        toml_key(name),
+                        toml_key(model)
+                    )
+                });
+            own.into_iter().chain(further).collect::<Vec<_>>()
+        })
+        .collect();
+    tables.sort_unstable();
+    tables
+}
+
+/// `name` as a key in a TOML file: in quotes where it has to be.
+fn toml_key(name: &str) -> String {
+    let bare = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if bare {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
 /// The ledger file a setup keeps its spending in, if it has a cap that
 /// lasts across restarts.
 #[must_use]
@@ -630,6 +688,13 @@ pub enum Problem {
         /// What is wrong with it, in the engine's words.
         reason: String,
     },
+    /// The file caps dollars, and models in it have no price.
+    NoPrice {
+        /// The file.
+        file: PathBuf,
+        /// The tables it lacks, as [`price_tables_missing`] names them.
+        tables: Vec<String>,
+    },
     /// The `acton-ai` command's file sets a spend cap that is kept in a
     /// ledger, and the app may not write to the command's ledger.
     CapNeedsLedger {
@@ -671,10 +736,23 @@ impl Problem {
         match self {
             Self::NoFile { .. } => "No model is set up yet",
             Self::Unusable { .. } => "The model setup could not be used",
+            Self::NoPrice { .. } => "The spend cap needs a price for every model",
             Self::CapNeedsLedger { .. } => "The spend cap cannot be kept from here",
             Self::Engine { .. } => "The engine did not start",
             Self::SignIn { .. } => "Sign in with ChatGPT to go on",
             Self::Plan { .. } => "The model on your ChatGPT plan did not start",
+        }
+    }
+
+    /// The file to change, where one stands in the way.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Self::Unusable { file, .. }
+            | Self::NoPrice { file, .. }
+            | Self::CapNeedsLedger { file, .. } => Some(file),
+            Self::Plan { capped_in, .. } => capped_in.as_deref(),
+            Self::NoFile { .. } | Self::Engine { .. } | Self::SignIn { .. } => None,
         }
     }
 }
@@ -1451,6 +1529,56 @@ model = "gpt-from-the-file"
             "[budget.provider_tokens]\nplan = 2000000",
         ] {
             assert!(!kept_out(budget)?, "{budget}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cap_in_dollars_names_the_prices_the_file_lacks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const PROVIDERS: &str = r#"
+[providers.near]
+type = "ollama"
+model = "small"
+
+[providers.far]
+type = "openai"
+model = "large"
+[providers.far.pricing]
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+[providers.far.models."v1.5"]
+
+[providers."a b"]
+type = "openai"
+model = "other"
+
+[providers.plan]
+type = "chatgpt"
+model = "gpt-stand-in"
+"#;
+        let missing = |budget: &str| {
+            acton_ai::config::from_str(&format!("{PROVIDERS}\n{budget}"))
+                .map(|config| price_tables_missing(&config))
+        };
+        let all = [
+            "[providers.\"a b\".pricing]",
+            "[providers.far.models.\"v1.5\".pricing]",
+            "[providers.near.pricing]",
+        ];
+        assert_eq!(missing("[budget]\ntotal_usd = 5.0")?, all);
+        assert_eq!(missing("[budget.providers]\nfar = 5.0")?, all);
+        // A cap in tokens holds a provider, with every model of it.
+        assert_eq!(
+            missing("[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nfar = 10\nnear = 10")?,
+            all[..1]
+        );
+        for none in [
+            "",
+            "[budget]\ntotal_usd = 5.0\nallow_unpriced = true",
+            "[budget.provider_tokens]\nfar = 10",
+        ] {
+            assert!(missing(none)?.is_empty(), "{none}");
         }
         Ok(())
     }

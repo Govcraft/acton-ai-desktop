@@ -36,6 +36,9 @@ pub struct Between {
     chat: Carried,
     agreed: Option<Agreed>,
     without: Own,
+    /// What the last engine was started with, where a model was picked for
+    /// the chat.
+    given: Option<Goes>,
 }
 
 impl Between {
@@ -46,6 +49,7 @@ impl Between {
             chat,
             agreed,
             without: Own::default(),
+            given: None,
         }
     }
 
@@ -67,10 +71,23 @@ impl Between {
             .map_or_else(Own::default, |agreed| agreed.gives_up);
         let mut chat = self.chat.clone().for_another_model();
         chat.own = self.without.left_out_of(chat.own);
-        Goes {
+        let goes = Goes {
             chat,
             effort: effort.filter(|_| self.without.effort.is_none()),
-        }
+        };
+        self.given = Some(goes.clone());
+        goes
+    }
+
+    /// What an engine is started with to try the last start once more. A
+    /// chat that was opened with a model of its own still has it. `effort`
+    /// is what new chats are asked with.
+    #[must_use]
+    pub fn goes_again(&self, effort: Effort) -> Goes {
+        self.given.clone().unwrap_or_else(|| Goes {
+            chat: self.chat.clone(),
+            effort,
+        })
     }
 
     /// What the chat went without to the engine it was given to last. It
@@ -125,6 +142,20 @@ mod tests {
             assert_eq!(goes.chat.own.sampling().temperature, None);
             assert_eq!(between.went_without().effort, Some(High));
         }
+    }
+
+    #[test]
+    fn a_start_that_is_tried_again_is_the_same_start() {
+        let mut between = between("small");
+        // Opened with a model of its own, nothing was picked for it yet.
+        let first = between.goes_again(Some(High));
+        assert_eq!(first.chat.own.provider(), Some("here"));
+        assert_eq!(first.effort, Some(High));
+
+        let picked = between.goes_to(&plan("small"), Some(High));
+        let again = between.goes_again(Some(High));
+        assert_eq!(again.effort, picked.effort);
+        assert_eq!(again.chat.own, picked.chat.own);
     }
 
     #[test]

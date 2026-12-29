@@ -15,6 +15,7 @@ use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window
 use super::account::Picked;
 use super::named::taken;
 use super::put_by::{PutBy, Unsaid, WrittenIn};
+use super::setup::{Before, TryAgain};
 use super::window::{
     Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen,
     NewChat, Reasoning,
@@ -93,6 +94,9 @@ pub struct Shell {
     /// Whether a saved chat the person picked is being taken and read.
     /// Another pick waits for that one.
     picking: bool,
+    /// Whether the start on its way, or the one that failed last, was one
+    /// more try of the start before it.
+    tried_again: bool,
     screen: Screen,
 }
 
@@ -112,7 +116,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| this.close(cx));
         })
         .detach();
-        let screen = Self::opening(opening, &start, false, window, cx);
+        let screen = Self::opening(opening, &start, Before::default(), window, cx);
         Self {
             folder: chrome::folder_named(start.folder.as_deref().ok()),
             start,
@@ -121,6 +125,7 @@ impl Shell {
             put_by: PutBy::default(),
             naming: None,
             picking: false,
+            tried_again: false,
             screen,
         }
     }
@@ -128,7 +133,7 @@ impl Shell {
     fn opening(
         opening: Opening,
         start: &Start,
-        keeps_chat: bool,
+        before: Before,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
@@ -136,7 +141,7 @@ impl Shell {
         let folder = chrome::folder_named(start.folder.as_deref().ok());
         window.set_window_title(&calling::title(Standing::Quiet, &folder));
         match opening {
-            Opening::Refused(problem) => Self::setup(&problem, start, keeps_chat, window, cx),
+            Opening::Refused(problem) => Self::setup(&problem, start, before, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
         }
     }
@@ -151,13 +156,18 @@ impl Shell {
     }
 
     fn show(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Self::opening(opening, &self.start, self.keeps_chat(), window, cx);
+        self.screen = Self::opening(opening, &self.start, self.before(), window, cx);
         cx.notify();
     }
 
-    /// Whether a chat waits for an engine that starts.
-    fn keeps_chat(&self) -> bool {
-        self.between.as_ref().is_some_and(Between::has_a_chat)
+    /// What the window that explains a failed start says of what came
+    /// before it: whether a chat waits for an engine, and whether this was
+    /// one more try.
+    fn before(&self) -> Before {
+        Before {
+            keeps_chat: self.between.as_ref().is_some_and(Between::has_a_chat),
+            tried_again: self.tried_again,
+        }
     }
 
     /// Remembers what the person picked to answer with: for the next
@@ -430,6 +440,7 @@ impl Shell {
         if !matches!(self.screen, Screen::Setup(_)) {
             return;
         }
+        self.tried_again = false;
         self.remember(choice.clone());
         // The pick is for the chat that waits here, whatever it was on.
         let last = self.start.source.effort();
@@ -449,28 +460,49 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
+    /// Starts once more what did not start, for a person who has changed
+    /// the setup file meanwhile. Nothing is picked anew: the model, the
+    /// chat and its effort are the ones of the last start.
+    fn try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.screen, Screen::Setup(_)) {
+            return;
+        }
+        let last = self.start.source.effort();
+        let goes = self
+            .between
+            .as_ref()
+            .map(|between| between.goes_again(last));
+        let effort = goes.as_ref().map_or(last, |goes| goes.effort);
+        let opening = engine::begin_carrying(
+            self.start.source.clone().reasoning(effort),
+            self.start.folder.clone(),
+            &self.start.workers,
+            goes.map(|goes| goes.chat),
+            Some(&self.start.library.shelf),
+            Some(&self.start.spent),
+        );
+        self.tried_again = true;
+        self.show(opening, window, cx);
+    }
+
     fn setup(
         problem: &Problem,
         start: &Start,
-        keeps_chat: bool,
+        before: Before,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Screen {
         let setup = cx.new(|cx| {
             let folder = chrome::folder_named(start.folder.as_deref().ok());
             let account = start.account.as_ref();
-            SetupNeeded::new(
-                folder,
-                problem,
-                &start.workers,
-                account,
-                keeps_chat,
-                window,
-                cx,
-            )
+            SetupNeeded::new(folder, problem, &start.workers, account, before, window, cx)
         });
         cx.subscribe_in(&setup, window, |this, _, Picked(choice), window, cx| {
             this.answer_with(choice.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&setup, window, |this, _, TryAgain, window, cx| {
+            this.try_again(window, cx);
         })
         .detach();
         Screen::Setup(setup)
@@ -506,6 +538,7 @@ impl Shell {
                         gone,
                         ..
                     }) => {
+                        this.tried_again = false;
                         // The chat that was between two engines is in
                         // this one now, and has given up what it went
                         // without.
@@ -595,9 +628,7 @@ impl Shell {
                         .detach();
                         Screen::Chat(chat)
                     }
-                    Err(problem) => {
-                        Self::setup(&problem, &this.start, this.keeps_chat(), window, cx)
-                    }
+                    Err(problem) => Self::setup(&problem, &this.start, this.before(), window, cx),
                 };
                 cx.notify();
             });
