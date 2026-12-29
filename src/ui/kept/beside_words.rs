@@ -100,16 +100,16 @@ pub fn picked_note(offer: &Offer, answering: Option<&str>) -> String {
 /// What to do before anything can be planned.
 pub fn lacks(lacks: Lacks, choice: &Choice, offers: &[Offer]) -> String {
     match lacks {
-        Lacks::Another => {
-            "Pick at least two. One model can stand here twice, with two efforts.".to_owned()
-        }
+        Lacks::Another => "Add a second model, or the same one with another effort.".to_owned(),
         Lacks::Difference(at) => {
             let provider = choice.models.get(at).map(|pick| &*pick.provider);
             let offer = offers
                 .iter()
                 .find(|offer| Some(offer.provider.as_str()) == provider);
             let name = offer.map_or_else(|| "A model".to_owned(), |offer| make_safe(&offer.name));
-            format!("{name} is here twice with the same effort. Pick another for one of them.")
+            format!(
+                "{name} is on the list twice with the same effort. Pick another for one of them."
+            )
         }
     }
 }
@@ -360,7 +360,7 @@ pub fn not_yet(open: &[&NewPlace]) -> Option<String> {
     let places: Vec<String> = open.iter().map(there).collect();
     (!places.is_empty()).then(|| {
         format!(
-            "This can be pressed once you have said whether the questions may go to {}.",
+            "You can start once you have said in the box above whether the questions may go to {}.",
             listed(&places)
         )
     })
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(
             not_yet(&one.unsettled(&[])).as_deref(),
             Some(
-                "This can be pressed once you have said whether the questions may go to \
+                "You can start once you have said in the box above whether the questions may go to \
                  api.example.com."
             )
         );

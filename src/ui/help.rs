@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Div, SharedString, div};
 
 use super::back::GoesBack;
-use super::check;
+use super::{check, kept};
 use crate::memory::MemoryView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Changes, Tools};
@@ -38,9 +38,15 @@ const fn entry(with: &'static str, does: &'static str) -> Entry {
 }
 
 /// The page for a chat with these tools and this memory, in which this can
-/// go back to an earlier message.
+/// go back to an earlier message. `asks_kept` says whether it can ask the
+/// project's kept questions.
 #[must_use]
-pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<Section> {
+pub fn sections(
+    tools: &Tools,
+    memory: &MemoryView,
+    goes_back: GoesBack,
+    asks_kept: bool,
+) -> Vec<Section> {
     let asking = asking(tools, memory);
     [
         Some(Section {
@@ -81,29 +87,42 @@ pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<
         }),
         Some(Section {
             name: "AROUND THE CHAT",
-            entries: vec![
-                entry(
-                    "The model's name",
-                    "Under the message box: another model, or how much it reasons.",
-                ),
-                entry(
-                    "The side column",
-                    "Starts a new chat and opens, renames or deletes an earlier one. The earlier \
-                     versions of a chat are under it.",
-                ),
-                entry(
-                    "Settings",
-                    "What the setup decides: when you are asked, the servers, the skills, the \
-                     instructions and what is remembered.",
-                ),
-                entry(
-                    "F3",
-                    "Goes to the field over the saved chats, which finds one by its title or by \
-                     its first or last question.",
-                ),
-                entry("F1", "Opens this page, and closes it."),
-            ],
+            entries: around_the_chat(asks_kept),
         }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What there is beside the chat.
+fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
+    [
+        Some(entry(
+            "The model's name",
+            "Under the message box: another model, or how much it reasons.",
+        )),
+        Some(entry(
+            "The side column",
+            "Starts a new chat and opens, renames or deletes an earlier one. The earlier versions \
+             of a chat are under it.",
+        )),
+        asks_kept.then_some(entry(
+            kept::NAME,
+            "In the side column: asks the questions you kept again, to see whether the answers \
+             are still right after a change. Compare models has several models answer them.",
+        )),
+        Some(entry(
+            "Settings",
+            "What the setup decides: when you are asked, the servers, the skills, the \
+             instructions and what is remembered.",
+        )),
+        Some(entry(
+            "F3",
+            "Goes to the field over the saved chats, which finds one by its title or by its first \
+             or last question.",
+        )),
+        Some(entry("F1", "Opens this page, and closes it.")),
     ]
     .into_iter()
     .flatten()
@@ -338,7 +357,7 @@ mod tests {
 
     /// What the page suggests to ask for.
     fn suggested(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
-        sections(tools, memory, ALL)
+        sections(tools, memory, ALL, true)
             .into_iter()
             .find(|section| section.name == "THINGS TO ASK FOR")
             .map(|section| section.entries)
@@ -350,15 +369,15 @@ mod tests {
         assert!(suggested(&Tools::Off(NoFolder::Home), &remembering()).is_empty());
         // The keys and the buttons are there all the same.
         assert_eq!(
-            sections(&Tools::Off(NoFolder::Home), &remembering(), ALL).len(),
-            sections(&on(Changes::Ask), &remembering(), ALL).len() - 1
+            sections(&Tools::Off(NoFolder::Home), &remembering(), ALL, true).len(),
+            sections(&on(Changes::Ask), &remembering(), ALL, true).len() - 1
         );
     }
 
     #[test]
     fn naming_a_file_is_offered_only_where_there_are_files() {
         let named = |tools| {
-            sections(&tools, &remembering(), ALL)
+            sections(&tools, &remembering(), ALL, true)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "@")
@@ -371,7 +390,7 @@ mod tests {
     #[test]
     fn a_no_with_words_is_named_only_where_the_person_is_asked() {
         let named = |changes| {
-            sections(&on(changes), &remembering(), ALL)
+            sections(&on(changes), &remembering(), ALL, true)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "Deny and say why")
@@ -385,11 +404,16 @@ mod tests {
     #[test]
     fn going_back_is_said_to_reach_only_what_it_does() {
         let says = |chat, files| {
-            sections(&on(Changes::Ask), &remembering(), GoesBack { chat, files })
-                .into_iter()
-                .flat_map(|section| section.entries)
-                .find(|entry| entry.with == "Go back")
-                .map(|entry| entry.does)
+            sections(
+                &on(Changes::Ask),
+                &remembering(),
+                GoesBack { chat, files },
+                true,
+            )
+            .into_iter()
+            .flat_map(|section| section.entries)
+            .find(|entry| entry.with == "Go back")
+            .map(|entry| entry.does)
         };
 
         assert_eq!(says(false, false), None);

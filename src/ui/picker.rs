@@ -16,6 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Pixels, ScrollHandle, SharedString, div, px};
 
 use super::account::plan_notice;
+use super::choice::one_of;
 use super::format;
 use super::more::More;
 use super::window::ChatWindow;
@@ -214,7 +215,13 @@ fn plan(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Option
     )
 }
 
-fn level(effort: Effort, chosen: Effort, own: Effort, cx: &Context<ChatWindow>) -> Button {
+fn level(
+    effort: Effort,
+    chosen: Effort,
+    own: Effort,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Button {
     // No pick leaves the effort to the setup file, if it sets one.
     let named = effort.map_or_else(|| format::own_effort(own), |_| format::effort(effort));
     let id = effort.map_or_else(|| "own".to_owned(), |effort| effort.to_string());
@@ -223,11 +230,7 @@ fn level(effort: Effort, chosen: Effort, own: Effort, cx: &Context<ChatWindow>) 
         .accessibility_label(format!("Effort: {named}"))
         .xsmall()
         .on_click(cx.listener(move |this, _, _, cx| this.reason(effort, cx)));
-    if effort == chosen {
-        button.primary()
-    } else {
-        button.outline()
-    }
+    one_of(button, effort == chosen, palette)
 }
 
 fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
@@ -242,7 +245,7 @@ fn efforts(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div
             h_flex().flex_wrap().gap(space::S3).children(
                 levels(answering, shown.effort)
                     .into_iter()
-                    .map(|effort| level(effort, shown.effort, own, cx)),
+                    .map(|effort| level(effort, shown.effort, own, palette, cx)),
             ),
         )
         .child(if refused {

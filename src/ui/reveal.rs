@@ -47,8 +47,8 @@ impl Reveal {
 
     /// The part under `key` has something new to show. It is brought into
     /// view when it is next drawn.
-    pub(super) fn show(&self, key: &Arc<str>) {
-        self.due.replace(Some(Arc::clone(key)));
+    pub(super) fn show(&self, key: &str) {
+        self.due.replace(Some(Arc::from(key)));
     }
 
     /// The page starts at its top, with nothing to bring into view.
@@ -59,8 +59,8 @@ impl Reveal {
 
     /// `content` as the part under `key`. The first time it is drawn after
     /// [`Reveal::show`] named it, the page scrolls to show it.
-    pub(super) fn part(&self, key: &Arc<str>, content: Div) -> Div {
-        if self.due.borrow().as_ref() != Some(key) {
+    pub(super) fn part(&self, key: &str, content: Div) -> Div {
+        if self.due.borrow().as_deref() != Some(key) {
             return content;
         }
         let scrolled = self.scrolled.clone();

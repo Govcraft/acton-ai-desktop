@@ -32,9 +32,27 @@ pub const NAME: &str = "Kept questions";
 pub const AS_CHAT: &str = "Each question goes to the model as this chat is set now, with its \
      prompt and its tools. The facts of the project memory and the date are not told.";
 
-/// What there is to say where the project keeps no question.
-pub const NONE: &str = "This project keeps no questions yet. Check an answer in a chat and keep \
-     it there, or use /case in the acton-ai command. Its question can then be asked again here.";
+/// What the way to the page says when the pointer rests on it.
+pub const WAY_IN_TIP: &str = "Ask the questions you kept again, or compare models on them";
+
+/// What the page is for, where the project keeps no question.
+pub const NONE: &str = "This project keeps no questions yet. A question you keep can be asked again \
+     here after a change to a prompt or a model, to see whether the answer is still right. Several \
+     models can answer the same questions, so you can compare them.";
+
+/// How the first question gets here.
+pub const FIRST_ONE: &str = "To keep one, check an answer in this chat: say what a right one must \
+     have, then press Keep. /case in the acton-ai command does the same.";
+
+/// The same in a chat that has no answer to check.
+pub const NONE_TO_CHECK: &str = "To keep one, ask something in the chat. When the answer is there, \
+     press Check this answer under it and say what a right one must have.";
+
+/// What seeing what it would do does not do.
+pub const STARTS_NOTHING: &str = "This starts nothing yet.";
+
+/// What goes on while one model answers.
+pub const RUNNING: &str = "You can go on with the chat. Leaving it stops the rest.";
 
 /// `4 questions`.
 pub(super) fn questions(number: usize) -> String {
@@ -74,23 +92,20 @@ fn share(summary: &Summary) -> Option<String> {
     ))
 }
 
-/// The name of the way to the page, where the project has something to ask.
-pub fn way_in(view: &EvalsView) -> Option<String> {
+/// The name of the way to the page: the page's own, with how many questions
+/// there are, or how far they are while they are asked. It is there before
+/// the first question is kept, because the page says how to keep one.
+pub fn way_in(view: &EvalsView) -> String {
     match (&view.stage, &view.found) {
         // There is not much room, so a wait takes the place of a word.
-        (Stage::Asking { plan, .. }, _) if view.waits() => Some(format!(
-            "Kept questions: waiting, {} of {}",
-            view.answered(),
-            plan.trials
-        )),
-        (Stage::Asking { plan, .. }, _) => Some(format!(
-            "Kept questions: {} of {}",
-            view.answered(),
-            answers(plan.trials)
-        )),
-        (_, Found::There(_)) => Some(many(view.kept(), "kept question", "kept questions")),
-        (_, Found::Unreadable(_)) => Some("Kept questions".to_owned()),
-        (_, Found::NotYet | Found::Nothing) => None,
+        (Stage::Asking { plan, .. }, _) if view.waits() => {
+            format!("{NAME}: waiting, {} of {}", view.answered(), plan.trials)
+        }
+        (Stage::Asking { plan, .. }, _) => {
+            format!("{NAME}: {} of {}", view.answered(), answers(plan.trials))
+        }
+        (_, Found::There(_)) => format!("{NAME}: {}", view.kept()),
+        (_, Found::Unreadable(_) | Found::NotYet | Found::Nothing) => NAME.to_owned(),
     }
 }
 
@@ -1067,22 +1082,19 @@ mod tests {
     }
 
     #[test]
-    fn the_way_in_is_there_when_there_is_something_to_ask() {
+    fn the_way_in_has_the_name_of_the_page_and_says_how_many_there_are() {
         let plan = Arc::new(plan(&["a", "b"], |_| {}));
         let mut view = view(&[("a", &[result(1, true, None)])]);
-        assert_eq!(way_in(&view), None);
+        assert_eq!(way_in(&view), "Kept questions");
 
         view.found = Found::There(Arc::clone(&plan.questions));
-        assert_eq!(way_in(&view).as_deref(), Some("2 kept questions"));
+        assert_eq!(way_in(&view), "Kept questions: 2");
 
         view.stage = Stage::Asking {
             plan,
             stopping: false,
         };
-        assert_eq!(
-            way_in(&view).as_deref(),
-            Some("Kept questions: 1 of 6 answers")
-        );
+        assert_eq!(way_in(&view), "Kept questions: 1 of 6 answers");
     }
 
     fn wait(number: usize) -> Wait {
@@ -1144,10 +1156,7 @@ mod tests {
             plan: Arc::new(plan(&["a", "b"], |_| {})),
             stopping: false,
         };
-        assert_eq!(
-            way_in(&view).as_deref(),
-            Some("Kept questions: waiting, 1 of 6")
-        );
+        assert_eq!(way_in(&view), "Kept questions: waiting, 1 of 6");
     }
 
     #[test]

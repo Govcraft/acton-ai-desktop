@@ -12,7 +12,7 @@ use gpui_kit::{Context, Div, Pixels, SharedString, div};
 
 use super::beside_words::{self as words, Figures, Shows};
 use super::words::left;
-use super::{KeptPage, Rows, bar, headline, picked, slow, waiting};
+use super::{KeptPage, Rows, bar, headline, slow, waiting};
 use crate::evals::came::Stands;
 use crate::evals::desk::Intent;
 use crate::evals::plan::{Asks, Choice, Picked, Plan};
@@ -20,6 +20,7 @@ use crate::evals::state::{Asked, Over, Turn};
 use crate::models::{Offer, levels};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::ui::check::said;
+use crate::ui::choice::one_of;
 use crate::ui::{chrome, format, sent};
 
 /// The order in which the questions of a model stand: what was wrong first.
@@ -88,9 +89,6 @@ impl KeptPage {
                 this.levels = None;
                 cx.notify();
             }));
-        let lacks = choice
-            .lacks()
-            .map(|lacks| words::lacks(lacks, choice, &self.view.offers));
         let offers = self.adds.then(|| {
             let offers = self.view.offers.iter();
             let offers = offers.map(|offer| self.to_add(offer, is_preparing, palette, cx));
@@ -108,8 +106,7 @@ impl KeptPage {
                         .child(sent::quiet(words::FROM_THE_LIST, palette)),
                 ),
             )
-            .children(offers)
-            .children(lacks.map(|lacks| said(lacks, palette.warn)));
+            .children(offers);
         sent::section("MODELS TO COMPARE", body, palette)
     }
 
@@ -168,13 +165,15 @@ impl KeptPage {
                     .accessibility_label(format!("Ask {called} with effort {label}"))
                     .xsmall()
                     .disabled(is_preparing);
-                picked(button, effort == pick.effort).on_click(cx.listener(move |this, _, _, _| {
-                    this.choose(|choice| {
-                        if let Some(pick) = choice.models.get_mut(at) {
-                            pick.effort = effort;
-                        }
-                    });
-                }))
+                one_of(button, effort == pick.effort, palette).on_click(cx.listener(
+                    move |this, _, _, _| {
+                        this.choose(|choice| {
+                            if let Some(pick) = choice.models.get_mut(at) {
+                                pick.effort = effort;
+                            }
+                        });
+                    },
+                ))
             });
             v_flex()
                 .gap(space::S3)
@@ -428,14 +427,8 @@ impl KeptPage {
         });
         v_flex()
             .gap(space::S4)
-            .child(
-                h_flex()
-                    .gap(space::S4)
-                    .child(headline(progress, false, palette))
-                    .child(Self::stop(stopping, cx)),
-            )
+            .child(headline(progress, false, palette))
             .child(bar(self.view.done(), plan.trials, palette))
-            .child(sent::quiet(words::RUNNING, palette))
             .children(models)
             .child(sent::quiet(words::NO_RATES, palette))
     }

@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 
 use super::calls::block;
+use super::reveal::Reveal;
 use super::window::ChatWindow;
 use super::{chrome, sent};
 use crate::bridge::Intents;
@@ -74,6 +75,9 @@ pub(super) struct CheckPage {
     written: HashMap<TurnId, Vec<Line>>,
     /// How often the turn is to be run again, and the run that is open.
     asked: runs::Asked,
+    /// Where the page is scrolled to. What its buttons bring is brought
+    /// into view.
+    pub(super) reveal: Reveal,
 }
 
 impl CheckPage {
@@ -90,6 +94,7 @@ impl CheckPage {
             taken_in: None,
             written: HashMap::new(),
             asked: runs::Asked::default(),
+            reveal: Reveal::default(),
         }
     }
 
@@ -106,6 +111,11 @@ impl CheckPage {
             return false;
         }
         let has_kept_one = keeps_another(self.checking.as_ref(), checking);
+        let before = self.checking.as_ref().map(|before| &before.running);
+        let now = checking.map(|now| &now.running);
+        if let Some(part) = runs::brought(before, now) {
+            self.reveal.show(part);
+        }
         self.checking = checking.cloned();
         let turn = checking.and_then(|checking| checking.turn.clone());
         self.number = turn.as_ref().and_then(|turn| number(&turn.id));

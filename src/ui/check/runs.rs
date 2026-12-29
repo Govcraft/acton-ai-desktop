@@ -4,7 +4,7 @@
 //! Finding out what the runs would do and starting them are two buttons,
 //! because the second one can spend money.
 
-use acton_ai::again::follow::{Batch, Planning, Stage, fits};
+use acton_ai::again::follow::{Batch, Followed, Planning, Stage, fits};
 use acton_ai::again::{MOST_RUNS, Run, RunEnding, RunPlan, RunSet, USUAL_RUNS};
 use acton_ai::case::{CheckFailure, Observed};
 use acton_ai::types::BatchId;
@@ -14,6 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, ClipboardItem, Context, Div, Hsla, SharedString, div};
 
 use super::super::calls::{block, label};
+use super::super::choice::one_of;
 use super::super::{chrome, sent};
 use super::{CheckPage, beside, beside_words, run_words as words, said};
 use crate::bridge::Intents;
@@ -95,6 +96,27 @@ fn stepped(times: usize, more: bool, most: usize) -> usize {
     times.clamp(1, most)
 }
 
+/// What the runs would do, as a part of the page that is brought into view.
+const PLAN: &str = "plan";
+
+/// What comes of the runs, likewise.
+const RUNS: &str = "runs";
+
+/// The part of the page that has something new because the person pressed a
+/// button: what the runs would do, or the runs that just began. What was
+/// there when the page first heard of it moves nothing.
+pub(super) fn brought(before: Option<&Followed>, now: Option<&Followed>) -> Option<&'static str> {
+    let (before, now) = (before?, now?);
+    let planned = matches!(now.planning, Planning::There(_) | Planning::None(_));
+    if now.out().is_some() && before.out().is_none() {
+        Some(RUNS)
+    } else if planned && before.planning != now.planning {
+        Some(PLAN)
+    } else {
+        None
+    }
+}
+
 impl CheckPage {
     /// How often, held to what, and what that would do.
     pub(super) fn run_it_again(
@@ -125,15 +147,12 @@ impl CheckPage {
         let compare = self.asked.compare;
         let way = |id: &'static str, label: &'static str, beside: bool| {
             let button = Button::new(id).label(label).xsmall();
-            let button = if compare == beside {
-                button.primary()
-            } else {
-                button.outline()
-            };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.asked.go_beside(beside);
-                cx.notify();
-            }))
+            one_of(button, compare == beside, palette).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.asked.go_beside(beside);
+                    cx.notify();
+                },
+            ))
         };
         let ways = h_flex()
             .flex_wrap()
@@ -218,7 +237,7 @@ impl CheckPage {
                 .child(row)
                 .child(held_to)
                 .children(elsewhere)
-                .children(planned),
+                .children(planned.map(|planned| self.reveal.part(PLAN, planned))),
             palette,
         )
     }
@@ -359,7 +378,7 @@ impl CheckPage {
                 .child(self.row(batch, run, open, palette, cx))
                 .children(open.then(|| self.opened(run, turn, palette, cx)))
         });
-        sent::section(
+        let went = sent::section(
             "HOW THE RUNS WENT",
             v_flex()
                 .gap(space::S4)
@@ -383,7 +402,8 @@ impl CheckPage {
                 .child(the_turn(batch, turn, palette))
                 .children(rows),
             palette,
-        )
+        );
+        self.reveal.part(RUNS, went)
     }
 
     /// A run: its number, how it went, and how its answer begins.
@@ -444,15 +464,12 @@ impl CheckPage {
         let shows_the_turn = self.asked.shows_the_turn;
         let side = |id: &'static str, label: String, is_turn: bool| {
             let button = Button::new(id).label(SharedString::from(label)).xsmall();
-            let button = if shows_the_turn == is_turn {
-                button.primary()
-            } else {
-                button.outline()
-            };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.asked.shows_the_turn = is_turn;
-                cx.notify();
-            }))
+            one_of(button, shows_the_turn == is_turn, palette).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.asked.shows_the_turn = is_turn;
+                    cx.notify();
+                },
+            ))
         };
         let answer = if shows_the_turn {
             Observed::of(&turn.record).answer
@@ -619,7 +636,29 @@ pub(in crate::ui) fn stop_here(batch: &Batch, intents: &Intents) -> Option<Butto
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::again::AgainErrorKind;
+    use acton_ai::again::follow::NotPlanned;
+
     use super::*;
+
+    #[test]
+    fn what_a_button_brought_comes_into_view_once() {
+        let stands = |planning| {
+            let mut followed = Followed::default();
+            followed.planning = planning;
+            followed
+        };
+        let nothing = stands(Planning::No);
+        let looks = stands(Planning::Asked);
+        let refused = stands(Planning::None(NotPlanned::Because(
+            AgainErrorKind::NothingDiffers,
+        )));
+        assert_eq!(brought(Some(&nothing), Some(&looks)), None);
+        assert_eq!(brought(Some(&looks), Some(&refused)), Some(PLAN));
+        assert_eq!(brought(Some(&refused), Some(&refused)), None);
+        // It was there before the page was.
+        assert_eq!(brought(None, Some(&refused)), None);
+    }
 
     #[test]
     fn the_number_of_runs_stays_within_what_the_engine_makes() {
