@@ -7,10 +7,21 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use acton_ai::eval::{Answers, TrialResult};
 use acton_ai::record::RunRecord;
 use acton_ai::types::TurnId;
+
+/// That nothing of an answer had come a good while after the model was asked.
+/// It can still be thinking, and its answer can come at any time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slow {
+    /// How long nothing had come then.
+    pub after: Duration,
+    /// How long a request to the model may take. Then it is given up.
+    pub limit: Duration,
+}
 
 /// One asking of a question.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -24,6 +35,8 @@ pub struct Trial {
     /// What came of it. `None` while the model answers, and for good when
     /// the evaluation ended first.
     pub result: Option<Arc<TrialResult>>,
+    /// That the model takes long, while it answers.
+    pub slow: Option<Slow>,
     /// The tools it called that were refused because nobody is asked.
     pub refused: Arc<[Arc<str>]>,
 }
@@ -35,7 +48,7 @@ pub enum Stands {
     Failed,
     /// No answer was wrong, and there is no telling about at least one.
     Untold,
-    /// Nothing was sent: the provider was down each time.
+    /// Nothing was sent: the provider was down or out of reach each time.
     Unsent,
     /// Every answer there is was right.
     Passed,
@@ -67,7 +80,7 @@ impl Question {
     }
 
     /// How many of its trials were not made, because the provider still did
-    /// not answer after the last wait for it.
+    /// not answer or no connection to it could be made.
     #[must_use]
     pub fn not_sent(&self) -> usize {
         self.results().filter(|result| result.not_sent).count()

@@ -11,10 +11,10 @@ use acton_ai::eval::{
 use acton_ai::types::TurnId;
 
 use crate::checks::draft::{self, Kind, Line};
-use crate::evals::came::{self, Paid, Question, Stands};
+use crate::evals::came::{self, Paid, Question, Slow, Stands, Trial};
 use crate::evals::plan::{Asks, Plan, Whom};
 use crate::evals::shelf::Earlier;
-use crate::evals::state::{Ending, EvalsView, Found, Over, Stage, Wait};
+use crate::evals::state::{Asked, Ending, EvalsView, Found, Over, Stage, Wait};
 use crate::models::Place;
 use crate::trust::shown::one_line;
 use crate::ui::check::run_words::{LINE_MAX, begins, missed, money, sentence, times, whom};
@@ -417,7 +417,8 @@ pub(super) fn are_in(view: &EvalsView, plan: &Plan) -> String {
 }
 
 /// Why there is nothing to see of an answer that was never asked for.
-const NOT_SENT: &str = "Nothing was sent, because the provider still did not answer.";
+const NOT_SENT: &str =
+    "Nothing was sent, because the provider still did not answer or could not be reached.";
 
 /// `3 were not sent`
 pub(super) fn were_not_sent(number: usize) -> String {
@@ -452,6 +453,28 @@ pub(super) fn waits(wait: &Wait, left: Duration) -> String {
         wait.number,
         wait.of
     )
+}
+
+/// What there is to say of each answer that takes long.
+pub(super) fn slow(plan: &Plan, asked: &Asked) -> Vec<String> {
+    let of_a_question = |(case, trial, slow): (&str, &Trial, Slow)| {
+        let mut cases = plan.questions.dataset.cases.iter();
+        let name = cases
+            .find(|one| one.id == case)
+            .map_or_else(|| named(case), |one| named(&titled(one).0));
+        let which = if plan.times == 1 {
+            "the answer".to_owned()
+        } else {
+            format!("answer {}", trial.number)
+        };
+        format!(
+            "The model takes long over {which} to \"{name}\": nothing came for {}. It can still be \
+             thinking. Each request to it is given up after {}.",
+            format::took(slow.after),
+            format::took(slow.limit)
+        )
+    };
+    asked.slow().map(of_a_question).collect()
 }
 
 /// That the person had it stopped, while it still goes on.
@@ -489,9 +512,7 @@ pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
         (0, 0, 0) if all == 1 => return ("The question passed.".to_owned(), false),
         (0, 0, 0) => return (format!("All {all} questions passed."), false),
         (_, untold, _) if untold == all => {
-            {
-                return (format!("No question could be judged{in_full}."), true);
-            };
+            return (format!("No question could be judged{in_full}."), true);
         }
         (_, _, unsent) if unsent == all => return ("No question was sent.".to_owned(), true),
         (0, ..) => "No question failed.".to_owned(),
@@ -581,8 +602,8 @@ fn not_sent(view: &EvalsView, plan: &Plan, model: &Asks) -> Option<String> {
     let unsent = view.not_sent();
     (unsent > 0).then(|| {
         format!(
-            "Nothing was sent for {unsent} of {}, because {} still did not answer after the last \
-             wait. That counts neither as passed nor as failed.",
+            "Nothing was sent for {unsent} of {}, because {} still did not answer or could not be \
+             reached. That counts neither as passed nor as failed.",
             answers(plan.trials),
             make_safe(&model.provider)
         )
@@ -965,6 +986,33 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_takes_long_is_named_with_when_it_is_given_up() {
+        let once = Plan {
+            times: 1,
+            ..plan(&["a", "b"], |_| {})
+        };
+        let mut asked = view(&[("a", &[]), ("b", &[])]).asked[0].clone();
+        assert!(slow(&once, &asked).is_empty());
+        asked.questions[1].trials.push(Trial {
+            number: 1,
+            slow: Some(Slow {
+                after: Duration::from_secs(60),
+                limit: Duration::from_secs(300),
+            }),
+            ..Trial::default()
+        });
+        assert_eq!(
+            slow(&once, &asked),
+            [
+                "The model takes long over the answer to \"b\": nothing came for 1m 00s. It can \
+                 still be thinking. Each request to it is given up after 5m 00s."
+            ]
+        );
+        let thrice = slow(&plan(&["a", "b"], |_| {}), &asked);
+        assert!(thrice[0].contains(" over answer 1 to \"b\":"));
+    }
+
+    #[test]
     fn the_way_in_says_that_it_waits() {
         let mut view = view(&[("a", &[result(1, true, None)])]);
         let mut asked = view.asked.to_vec();
@@ -1001,8 +1049,8 @@ mod tests {
         );
         assert_eq!(
             sums(&view, &plan, &over, NOW)[1],
-            "Nothing was sent for 5 of 6 answers, because local still did not answer after the \
-             last wait. That counts neither as passed nor as failed."
+            "Nothing was sent for 5 of 6 answers, because local still did not answer or could \
+             not be reached. That counts neither as passed nor as failed."
         );
         let [one, other] = view.questions() else {
             panic!("two questions");

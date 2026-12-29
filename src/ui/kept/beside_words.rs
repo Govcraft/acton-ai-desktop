@@ -774,7 +774,8 @@ pub fn unfinished(asks: &Asks, asked: &Asked, over: &Over) -> Option<String> {
                 0 => format!("None of its {of} could be judged. {why}"),
                 // The engine's words are about what was not sent then.
                 unsent if unsent == asked.done() => format!(
-                    "Nothing was sent to it, because {} still did not answer.",
+                    "Nothing was sent to it, because {} still did not answer or could not be \
+                     reached.",
                     make_safe(&asks.provider)
                 ),
                 unsent => format!(
@@ -1284,7 +1285,7 @@ mod tests {
         assert_eq!(
             came([not_sent(1), not_sent(2)]),
             format!(
-                "Nothing was sent to it, because {} still did not answer.",
+                "Nothing was sent to it, because {} still did not answer or could not be reached.",
                 plan.models()[1].provider
             )
         );

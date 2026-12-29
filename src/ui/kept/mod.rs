@@ -470,6 +470,12 @@ impl KeptPage {
                     .first()
                     .and_then(|asked| waiting(asked, stopping, palette)),
             )
+            .children(
+                self.view
+                    .asked
+                    .first()
+                    .and_then(|asked| slow(plan, asked, stopping, palette)),
+            )
             .child(sent::quiet(
                 "You can go on with the chat. Leaving it stops the rest.",
                 palette,
@@ -756,6 +762,15 @@ fn waiting(asked: &Asked, stopping: bool, palette: Palette) -> Option<Div> {
     let wait = asked.wait.as_ref().filter(|_| !stopping)?;
     let said_so = words::waits(wait, wait.left(Instant::now()));
     Some(said(said_so, palette.warn))
+}
+
+/// The answers that take long, while they are not being stopped.
+fn slow(plan: &Plan, asked: &Asked, stopping: bool, palette: Palette) -> Option<Div> {
+    let slow = words::slow(plan, asked);
+    (!stopping && !slow.is_empty()).then(|| {
+        let lines = slow.into_iter().map(|line| sent::quiet(line, palette));
+        v_flex().gap(space::S2).children(lines)
+    })
 }
 
 /// How much of it is done.
