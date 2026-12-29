@@ -12,7 +12,7 @@ use gpui_kit::{Context, Div, Pixels, SharedString, div};
 
 use super::beside_words::{self as words, Figures, Shows};
 use super::words::left;
-use super::{KeptPage, Rows, bar, headline, picked, waiting};
+use super::{KeptPage, Rows, bar, headline, picked, slow, waiting};
 use crate::evals::came::Stands;
 use crate::evals::desk::Intent;
 use crate::evals::plan::{Asks, Choice, Picked, Plan};
@@ -423,6 +423,7 @@ impl KeptPage {
                 .children(after.map(|after| sent::quiet(after, palette)))
                 .children((!waits).then(|| bar(asked.done(), asks.trials, palette)))
                 .children(waiting(asked, stopping, palette))
+                .children(slow(plan, asked, stopping, palette))
                 .children(self.answers_of(asked, rows, cx))
         });
         v_flex()

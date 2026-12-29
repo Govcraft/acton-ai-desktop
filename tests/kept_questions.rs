@@ -1,6 +1,8 @@
 //! Asking a project's kept questions again, through the real engine and the
 //! real files, with no window.
 
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,7 +95,10 @@ impl Rig {
     }
 
     async fn open(&self, model: &MockServer, more: &str) -> Fallible<Asking> {
-        let config = config(model, more)?;
+        self.open_with(config(model, more)?).await
+    }
+
+    async fn open_with(&self, config: ActonAIConfig) -> Fallible<Asking> {
         let tools = ToolSetup::In {
             folder: self.project.path().canonicalize()?,
             changes: Changes::Ask,
@@ -725,6 +730,126 @@ async fn what_a_provider_never_got_is_said_to_be_not_sent() -> Outcome {
     assert_eq!(standing(view.questions(), Stands::Untold), 2);
     let results = over.of_one().ok_or("it says what came of it")?;
     assert_eq!(results.summary.not_sent, 5);
+    asking.close().await?;
+    rig.close().await
+}
+
+/// An address nothing listens at any more.
+fn nobody() -> Fallible<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(format!("http://{}/v1", listener.local_addr()?))
+}
+
+/// The address of one that answers a single question. Nothing listens there
+/// any more by the time the answer is in.
+fn answers_once() -> Fallible<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = format!("http://{}/v1", listener.local_addr()?);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        loop {
+            let (mut stream, _) = listener.accept()?;
+            if asks_something(&stream)? {
+                drop(listener);
+                return answer(&stream);
+            }
+            // It is only looked at first, such as for its models.
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )?;
+        }
+    });
+    Ok(address)
+}
+
+/// Reads one request, and whether it has a question for the model.
+fn asks_something(stream: &TcpStream) -> std::io::Result<bool> {
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+        let line = line.to_ascii_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    reader.read_exact(&mut vec![0; length])?;
+    Ok(first.starts_with("POST"))
+}
+
+/// Gives the right answer.
+fn answer(mut stream: &TcpStream) -> std::io::Result<()> {
+    let chunk = json!({
+        "id": "a",
+        "object": "chat.completion.chunk",
+        "model": "model-a",
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": "There are three, and the oak."},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
+    });
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Has the questions asked of a provider at that address.
+fn at(address: &str) -> Fallible<ActonAIConfig> {
+    let text = format!(
+        "default_provider = \"gone\"\n\n[providers.gone]\ntype = \"openai\"\n\
+         model = \"model-a\"\nbase_url = \"{address}\"\n{}",
+        gives_up_soon("gone")
+    );
+    Ok(acton_ai::config::from_str(&text)?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_found_no_connection_is_asked_again_and_not_said_to_have_failed() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let mut asking = rig.open_with(at(&answers_once()?)?).await?;
+    let plan = asking.plan(times(3)).await?;
+    asking.agree(&plan);
+
+    // It answered before, so what it can't be reached for is put back.
+    let view = asking.until(EvalsView::waits).await?;
+    assert_eq!((view.answered(), view.not_sent()), (1, 0));
+    let mut trials = view.questions().iter().flat_map(|one| &one.trials);
+    assert!(trials.all(|trial| trial.result.is_some()));
+
+    let (view, over) = asking.over().await?;
+    assert_eq!(over.ending, Ending::Finished);
+    assert_eq!((view.answered(), view.not_sent(), view.done()), (1, 5, 6));
+    let trials = view.questions().iter().flat_map(|one| &one.trials);
+    let with_record = trials.filter(|trial| trial.record.is_some());
+    assert_eq!(with_record.count(), 1);
+    asking.close().await?;
+    rig.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_was_never_there_is_waited_for_too() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let mut asking = rig.open_with(at(&nobody()?)?).await?;
+    let plan = asking.plan(times(5)).await?;
+    asking.agree(&plan);
+
+    // Its address can be wrong, so the first ones say what happened.
+    let view = asking.until(EvalsView::waits).await?;
+    assert_eq!((view.answered(), view.not_sent()), (2, 0));
+    let (view, over) = asking.over().await?;
+    assert_eq!(over.ending, Ending::Finished);
+    assert_eq!((view.answered(), view.not_sent(), view.done()), (5, 5, 10));
     asking.close().await?;
     rig.close().await
 }

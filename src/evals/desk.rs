@@ -17,7 +17,7 @@ use acton_ai::eval::{
     Candidate, CandidateFacts, CandidateOver, CandidateStarted, DatasetFile, EvalSetup, Evaluation,
     EvaluationEnding, EvaluationOver, EvaluationStarted, EvaluationWaits, Lineup, LineupOver,
     LineupSetup, LineupStarted, StartEvaluation, StartLineup, StopEvaluation, StopLineup,
-    TrialFinished, TrialPutBack, TrialStarted,
+    TrialFinished, TrialPutBack, TrialStarted, TrialUnanswered,
 };
 use acton_ai::instructions::{AgentInstructions, InForce, InForceNow};
 use acton_ai::job::{JobFacts, JobOverrides, JobSetup};
@@ -33,7 +33,7 @@ use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
-use super::came::{self, Trial};
+use super::came::{self, Slow, Trial};
 use super::plan::{self, AskedAs, AskingId, Asks, Choice, Picked, Plan, Whom};
 use super::shelf::{self, Earlier, Shelf};
 use super::state::{
@@ -417,6 +417,15 @@ fn configure(desk: &mut ManagedActor<Idle, Desk>, start: &Start) {
             of: told.of,
         };
         advance(actor, Event::Waits(told.id.clone(), wait));
+        Reply::ready()
+    })
+    .mutate_on::<TrialUnanswered>(|actor, ctx| {
+        let told = ctx.message();
+        let slow = Slow {
+            after: told.after,
+            limit: told.limit,
+        };
+        advance(actor, Event::TakesLong(told.run.clone(), slow));
         Reply::ready()
     })
     .mutate_on::<TrialFinished>(|actor, ctx| {

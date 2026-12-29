@@ -13,7 +13,7 @@ use acton_ai::record::ContextAt;
 use acton_ai::session::note::NewPlace;
 use acton_ai::types::{EvalId, TurnId};
 
-use super::came::{Question, Trial};
+use super::came::{Question, Slow, Trial};
 use super::plan::{AskingId, Asks, Choice, Picked, Plan, TIMES_MAX, Whom};
 use crate::models::Offer;
 
@@ -146,8 +146,8 @@ impl Asked {
         self.questions.iter().flat_map(Question::results).count()
     }
 
-    /// How many were not sent, because the provider still did not answer
-    /// after the last wait for it.
+    /// How many were not sent, because the provider still did not answer or
+    /// no connection to it could be made.
     #[must_use]
     pub fn not_sent(&self) -> usize {
         self.questions.iter().map(Question::not_sent).sum()
@@ -157,6 +157,22 @@ impl Asked {
     #[must_use]
     pub fn answered(&self) -> usize {
         self.done() - self.not_sent()
+    }
+
+    /// The answers that take long, each with the question it is to.
+    pub fn slow(&self) -> impl Iterator<Item = (&str, &Trial, Slow)> {
+        self.questions.iter().flat_map(|question| {
+            let trials = question.trials.iter();
+            trials.filter_map(|trial| Some((&*question.case, trial, trial.slow?)))
+        })
+    }
+
+    /// Nothing more is asked of it, so nobody waits for anything.
+    fn wait_no_more(&mut self) {
+        self.wait = None;
+        for trial in self.questions.iter_mut().flat_map(|one| &mut one.trials) {
+            trial.slow = None;
+        }
     }
 
     /// The records are where the results are, which need not be where they
@@ -372,7 +388,7 @@ pub enum Event {
         trial: Trial,
     },
     /// A question did not go to the model after all, because its provider
-    /// is down. It does later.
+    /// is down or out of reach. It does later, or at once.
     TrialPutBack {
         /// The model it was to go to, by the engine's name for its answers.
         id: EvalId,
@@ -383,6 +399,8 @@ pub enum Event {
     },
     /// A model waits for its provider.
     Waits(EvalId, Wait),
+    /// The answer that began as this run takes long.
+    TakesLong(TurnId, Slow),
     /// An answer is in, or it is certain that none comes.
     TrialEnded {
         /// The model it is from, by the engine's name for its answers.
@@ -546,6 +564,11 @@ impl EvalsState {
                 self.asked(&id)?.wait = Some(wait);
                 None
             }
+            Event::TakesLong(run, slow) => {
+                let trial = self.trial(&run).filter(|trial| trial.result.is_none())?;
+                trial.slow = Some(slow);
+                None
+            }
             Event::TrialEnded { id, case, result } => self.trial_ended(&id, &case, result),
             Event::ModelEnded {
                 id,
@@ -554,7 +577,7 @@ impl EvalsState {
             } => {
                 let asked = self.asked(&id)?;
                 asked.turn = Turn::Over;
-                asked.wait = None;
+                asked.wait_no_more();
                 asked.not_written = not_written;
                 if let Some(file) = &file {
                     asked.records_beside(file);
@@ -571,7 +594,7 @@ impl EvalsState {
             },
             Event::Ended(id, over) => {
                 let plan = self.plan(&id)?;
-                self.wait_no_more();
+                self.asked.iter_mut().for_each(Asked::wait_no_more);
                 self.settle_records(&over);
                 self.stage = Stage::Over { plan, over };
                 Some(Effect::LetGo)
@@ -590,13 +613,6 @@ impl EvalsState {
                 }
                 None
             }
-        }
-    }
-
-    /// Nothing more is asked, so nobody waits to.
-    fn wait_no_more(&mut self) {
-        for asked in &mut self.asked {
-            asked.wait = None;
         }
     }
 
@@ -775,7 +791,7 @@ impl EvalsState {
         if !self.stage.asks() {
             return None;
         }
-        self.wait_no_more();
+        self.asked.iter_mut().for_each(Asked::wait_no_more);
         let over = Arc::new(Over {
             ending: Ending::BrokeOff,
             results: None,
@@ -800,6 +816,11 @@ impl EvalsState {
         let trial = trials.iter_mut().find(|trial| trial.number == number)?;
         // Which calls were refused stands in the record alone.
         let reads = !result.tool_calls.is_empty();
+        trial.slow = None;
+        if result.not_sent {
+            // The engine removed the one it had begun.
+            trial.record = None;
+        }
         trial.result = Some(result);
         let run = trial.run.clone()?;
         let record = trial.record.clone().filter(|_| reads)?;
@@ -1407,6 +1428,66 @@ pub(crate) mod tests {
         assert_eq!((view.answered(), view.not_sent(), view.done()), (1, 2, 3));
         let numbers = view.questions()[0].trials.iter().map(|trial| trial.number);
         assert_eq!(numbers.collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_question_that_began_and_was_never_sent_has_no_record() {
+        let plan = plan(&["a"]);
+        let mut state = asking(&plan);
+        let (run, event) = began(&plan, "a", 1);
+        state.apply(event);
+        state.apply(ended(&plan, "a", came::tests::not_sent(1)));
+
+        assert_eq!(state.view().questions()[0].trials[0].record, None);
+        assert_eq!(state.apply(Event::Opened(run)), None);
+    }
+
+    /// The answers of the first model that take long, by their number.
+    fn slow(state: &EvalsState) -> Vec<usize> {
+        let view = state.view();
+        view.asked[0]
+            .slow()
+            .map(|(_, trial, _)| trial.number)
+            .collect()
+    }
+
+    #[test]
+    fn an_answer_takes_long_until_it_is_in_or_nobody_waits_for_it() {
+        let plan = plan(&["a"]);
+        let takes_long = |run: &TurnId| {
+            let slow = Slow {
+                after: Duration::from_secs(60),
+                limit: Duration::from_secs(300),
+            };
+            Event::TakesLong(run.clone(), slow)
+        };
+        let mut state = asking(&plan);
+        let runs = [1, 2, 3].map(|number| {
+            let (run, event) = began(&plan, "a", number);
+            state.apply(event);
+            run
+        });
+        assert!(slow(&state).is_empty());
+        for run in &runs {
+            state.apply(takes_long(run));
+        }
+        assert_eq!(slow(&state), [1, 2, 3]);
+
+        state.apply(ended(&plan, "a", came::tests::result(1, true, None)));
+        // This one crossed with the answer.
+        state.apply(takes_long(&runs[0]));
+        assert_eq!(slow(&state), [2, 3]);
+        state.apply(Event::TrialPutBack {
+            id: plan.models()[0].id.clone(),
+            case: Arc::from("a"),
+            run: runs[1].clone(),
+        });
+        assert_eq!(slow(&state), [3]);
+        // It begins anew.
+        state.apply(began(&plan, "a", 2).1);
+        assert_eq!(slow(&state), [3]);
+        state.apply(Event::Ended(plan.id.clone(), over()));
+        assert!(slow(&state).is_empty());
     }
 
     #[test]
