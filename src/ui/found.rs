@@ -8,8 +8,9 @@
 use std::ops::Range;
 
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, Entity, Focusable as _, ScrollHandle, SharedString, Subscription, Window};
+use gpui_kit::{App, Entity, Focusable as _, SharedString, Subscription, Window};
 
+use super::reveal::Reveal;
 use super::window::Way;
 use crate::library::{ChatId, Listed};
 use crate::trust::shown;
@@ -35,8 +36,9 @@ pub(super) struct Finding {
     pub(super) input: Entity<InputState>,
     /// The chat the keys are at. `None` for the first one.
     pub(super) marked: Option<ChatId>,
-    /// Where the list is scrolled to.
-    pub(super) scrolled: ScrollHandle,
+    /// Where the list is scrolled to. What opens on one of its chats is
+    /// brought into view.
+    pub(super) reveal: Reveal,
     pub(super) _events: Subscription,
 }
 
@@ -55,7 +57,7 @@ impl Finding {
     /// Goes back to the first chat of the list.
     pub(super) fn rewind(&mut self) {
         self.marked = None;
-        self.scrolled.scroll_to_item(0);
+        self.reveal.rewind();
     }
 }
 

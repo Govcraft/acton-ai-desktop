@@ -390,6 +390,9 @@ pub mod size {
     pub const FIGURES: Pixels = px(640.0);
     /// A column of short figures, such as what something cost.
     pub const COLUMN: Pixels = px(76.0);
+    /// The buttons behind the values in the settings, wide enough for the
+    /// longest of them, "Set a price", so that all values end at one edge.
+    pub const ACTION: Pixels = px(88.0);
     /// A column of longer ones: a share and where it most likely is.
     pub const COLUMN_WIDE: Pixels = px(148.0);
     /// The least width a question's name gets beside what came of it. With
@@ -409,6 +412,9 @@ pub mod size {
 fn css(hex: u32) -> SharedString {
     format!("#{hex:06X}").into()
 }
+
+/// No color at all, as the component library reads it.
+const CLEAR: &str = "#00000000";
 
 /// The component library's theme for one appearance, filled from the roles.
 fn config(mode: ThemeMode, swatch: Swatch) -> ThemeConfig {
@@ -458,6 +464,9 @@ fn config(mode: ThemeMode, swatch: Swatch) -> ThemeConfig {
     colors.sidebar_foreground = Some(css(swatch.text));
     colors.table_head = Some(css(swatch.inset));
     colors.table_head_foreground = Some(css(swatch.mute));
+    // Only the bar itself shows. A track would be a strip of the page's color
+    // on whatever else scrolls, such as the side column.
+    colors.scrollbar = Some(CLEAR.into());
     colors.scrollbar_thumb = Some(css(swatch.bar));
     colors.scrollbar_thumb_hover = Some(css(swatch.mute));
     colors.success = Some(css(swatch.ok));

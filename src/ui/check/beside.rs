@@ -14,7 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
 
 use super::super::calls::{change_box, change_heading, change_row, label};
-use super::super::sent;
+use super::super::{scrolls, sent};
 use super::{CheckPage, beside_words as words, run_words, said};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -156,13 +156,11 @@ fn lines(change: &Change, palette: Palette) -> Div {
     v_flex()
         .gap(space::S1)
         .child(change_heading(change, palette))
-        .child(
-            div()
-                .id("runs-change")
-                .max_h(size::ANSWER)
-                .overflow_y_scroll()
-                .child(change_box(rows, palette)),
-        )
+        .child(scrolls::short(
+            "runs-change",
+            size::ANSWER,
+            change_box(rows, palette),
+        ))
 }
 
 /// What each way came to, and how far that is apart.

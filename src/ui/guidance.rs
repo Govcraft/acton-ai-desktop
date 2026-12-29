@@ -21,8 +21,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
 
 use super::calls::{block, label};
-use super::format;
-use super::window::ChatWindow;
+use super::window::{ChatWindow, FileAsked};
+use super::{format, scrolls};
+use crate::chat::state::OPENS_AFTER;
 use crate::instructions::Off;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
@@ -246,31 +247,37 @@ pub fn in_use(files: impl Iterator<Item = Standing>) -> Option<String> {
     }
 }
 
-/// The card about the first file that waits for an answer. `open` says
-/// whether it has been there long enough to be answered.
+/// The card about the first file that waits for an answer. It can be answered
+/// once it has been there for a moment.
 pub(super) fn card(
     view: &InstructionsView,
-    open: bool,
+    asked: &FileAsked,
     home: Option<&Path>,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let file = view.next()?;
-    let ready = open && !view.keeping;
+    let ready = asked.since.elapsed() >= OPENS_AFTER && !view.keeping;
     let answers = [
-        ("agents-use", "Use in this folder", Answer::Use),
-        ("agents-leave", "Leave out", Answer::LeaveOut),
+        (
+            "agents-use",
+            "Use in this folder",
+            Answer::Use,
+            Some(&asked.focus),
+        ),
+        ("agents-leave", "Leave out", Answer::LeaveOut, None),
     ];
     let later = file.shown.clone();
-    let buttons = answers.map(|(id, text, answer)| {
+    let buttons = answers.map(|(id, text, answer, focus)| {
         let shown = file.shown.clone();
         Button::new(id)
             .label(text)
             .outline()
             .small()
             .disabled(!ready)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.answer_about(shown.clone(), answer, cx);
+            .when_some(focus, |button, focus| button.track_focus(focus))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.answer_about(shown.clone(), answer, window, cx);
             }))
     });
     Some(
@@ -298,19 +305,14 @@ pub(super) fn card(
                     .child(SharedString::from(place(&file.shown, home))),
             )
             .child(label(length(&file.text), palette).flex_none())
-            .child(
-                div()
-                    .id("agents-text")
-                    .min_h(size::READING_LEAST)
-                    .max_h(size::READING)
-                    .overflow_y_scroll()
-                    // A changed file is another text, not the old one
-                    // scrolled to where that was.
-                    .child(block(
-                        format!("agents-{}", file.shown.content_hash),
-                        &make_safe(&file.text),
-                    )),
-            )
+            .child(scrolls::within(
+                div().min_h(size::READING_LEAST).max_h(size::READING),
+                &asked.read,
+                div().id("agents-text").child(block(
+                    format!("agents-{}", file.shown.content_hash),
+                    &make_safe(&file.text),
+                )),
+            ))
             .child(
                 h_flex()
                     .flex_none()
@@ -323,8 +325,8 @@ pub(super) fn card(
                             .ghost()
                             .small()
                             .disabled(!ready)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.put_off(later.clone(), cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.put_off(later.clone(), window, cx);
                             })),
                     ),
             )
@@ -364,13 +366,11 @@ pub(super) fn own(said: Option<&str>, palette: Palette) -> Option<Div> {
         v_flex()
             .gap(space::S4)
             .child(label("YOUR OWN INSTRUCTIONS", palette))
-            .child(
-                div()
-                    .id("own-instructions")
-                    .max_h(size::READING)
-                    .overflow_y_scroll()
-                    .child(block("own-instructions-text", &make_safe(said))),
-            )
+            .child(scrolls::short(
+                "own-instructions",
+                size::READING,
+                block("own-instructions-text", &make_safe(said)),
+            ))
             .child(
                 div()
                     .typeset(Type::SMALL)
@@ -401,8 +401,8 @@ pub(super) fn list(
             Standing::Answered(Answer::Use) => Some(
                 Button::new(("agents-stop", row))
                     .label("Leave out")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.answer_about(shown.clone(), Answer::LeaveOut, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.answer_about(shown.clone(), Answer::LeaveOut, window, cx);
                     })),
             ),
             standing if file.put_off || standing == Standing::Answered(Answer::LeaveOut) => Some(

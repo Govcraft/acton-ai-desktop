@@ -565,6 +565,16 @@ pub const fn change_label(entry: &Entry) -> &'static str {
     }
 }
 
+/// What that button is called aloud, where `name` is what the setting is
+/// called.
+#[must_use]
+pub fn change_spoken(entry: &Entry, name: &str) -> String {
+    match change_label(entry) {
+        "Change" => format!("Change {name}"),
+        first => format!("{first}: {name}"),
+    }
+}
+
 /// The button that opens the list a model, its effort and this chat's own
 /// temperature are picked in.
 #[must_use]
@@ -988,7 +998,7 @@ fn action(entry: &Entry, shown: &Shown<'_>, cx: &Context<ChatWindow>) -> Option<
         Offer::Change | Offer::Choose => (!is_begun(entry, shown)).then(|| {
             Button::new(SharedString::from(format!("setting-change-{key}")))
                 .label(change_label(entry))
-                .accessibility_label(format!("{} {name}", change_label(entry)))
+                .accessibility_label(change_spoken(entry, &name))
                 .outline()
                 .small()
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1132,7 +1142,8 @@ fn line(
         .child(
             h_flex()
                 .flex_none()
-                .w(size::COLUMN)
+                // A longer word on the button takes the room it needs.
+                .min_w(size::ACTION)
                 .justify_end()
                 .children(action(entry, shown, cx)),
         )
@@ -1965,6 +1976,9 @@ mod tests {
         }
         assert_eq!(change_label(&first), "Set a price");
         assert_eq!(change_label(&there), "Change");
+        let name = called(&first);
+        assert_eq!(change_spoken(&first, &name), format!("Set a price: {name}"));
+        assert_eq!(change_spoken(&there, &name), format!("Change {name}"));
     }
 
     #[test]

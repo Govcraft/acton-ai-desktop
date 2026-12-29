@@ -16,7 +16,7 @@ use gpui_kit::{AnyElement, Context, Div, Hsla, SharedString, div};
 use super::super::calls::{block, label};
 use super::super::choice::one_of;
 use super::super::copy::CopyButton;
-use super::super::{chrome, sent};
+use super::super::{chrome, scrolls, sent};
 use super::{CheckPage, beside, beside_words, run_words as words, said};
 use crate::bridge::Intents;
 use crate::chat::{Checking, Intent, Which};
@@ -485,12 +485,8 @@ impl CheckPage {
         let body: AnyElement = if answer.trim().is_empty() {
             sent::quiet("There is no answer.", palette).into_any_element()
         } else {
-            div()
-                .id(("runs-answer", which))
-                .max_h(size::ANSWER)
-                .overflow_y_scroll()
-                .child(block(format!("runs-answer-{which}"), answer.trim()))
-                .into_any_element()
+            let text = block(format!("runs-answer-{which}"), answer.trim());
+            scrolls::short(("runs-answer", which), size::ANSWER, text).into_any_element()
         };
         let called = (!shows_the_turn).then(|| words::called(run)).flatten();
         let misses = match &run.ending {
