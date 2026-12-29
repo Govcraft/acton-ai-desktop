@@ -62,6 +62,7 @@ use super::remedy::{self, Fix};
 use super::remembered;
 use super::reveal::Reveal;
 use super::searching::{self, Searching};
+use super::sections::{self, Query, Section};
 use super::skills::{Skills, Then};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
@@ -460,6 +461,9 @@ pub struct ChatWindow {
     /// Where the settings page is scrolled to. What opens on it is brought
     /// into view.
     reveal: Reveal,
+    /// The section of the settings page that is open, and the field a
+    /// setting is found by.
+    settings_find: SettingsFind,
     /// What stands beside the sidebar: the chat, or a page in its place.
     front: Front,
     /// Where the page in front is scrolled to, for the pages other than the
@@ -681,6 +685,27 @@ pub(super) struct TypedSetting {
     first: String,
     /// The second amount.
     second: Option<String>,
+}
+
+/// Which section of the settings page is open, and what is typed to find a
+/// setting. Both stay while the page is closed, until the window closes.
+struct SettingsFind {
+    input: Entity<InputState>,
+    /// The section the person picked. `None` for the first.
+    section: Option<Section>,
+    _events: Subscription,
+}
+
+impl SettingsFind {
+    /// What is looked for, while something is typed.
+    fn query(&self, cx: &App) -> Option<Query> {
+        Query::new(&self.input.read(cx).value())
+    }
+
+    /// Whether what the person types goes into the field.
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window)
+    }
 }
 
 /// The field for the word of a change the engine holds. It starts empty
@@ -1087,6 +1112,7 @@ impl ChatWindow {
             given_back: 0,
             unfolded: HashSet::new(),
             finding: Self::finding(window, cx),
+            settings_find: Self::settings_find(window, cx),
             place: format::place(&tools, chrome::home().as_deref()).into(),
             tools,
             opened: HashSet::new(),
@@ -1999,10 +2025,12 @@ impl ChatWindow {
                     .as_ref()
                     .filter(|_| self.wording.is_some())
                 {
-                    self.reveal.show(&asked.key);
+                    let key = Arc::clone(&asked.key);
+                    self.show_setting(&key, window, cx);
                 } else if let Some(editing) = &self.editing {
                     // What was typed here before is shown again.
-                    self.reveal.show(&editing.key);
+                    let key = Arc::clone(&editing.key);
+                    self.show_setting(&key, window, cx);
                 }
             }
             Front::Check => {
@@ -2126,8 +2154,8 @@ impl ChatWindow {
     }
 
     /// Opens a field for a new value of the setting under `key`, holding
-    /// the value it has. Enter in the field uses the value in this chat,
-    /// which is the way that writes nothing.
+    /// the value it has. Enter in the field saves the value where the app
+    /// has a file of its own ([`sections::keeps_on_enter`]).
     pub(super) fn edit_setting(
         &mut self,
         key: &Arc<str>,
@@ -2141,7 +2169,7 @@ impl ChatWindow {
         if matches!(entry.takes, SettingTakes::OneOf(_)) {
             self.editing = None;
             self.choosing = Some(Arc::clone(key));
-            self.reveal.show(key);
+            self.show_setting(key, window, cx);
             cx.notify();
             return;
         }
@@ -2154,8 +2182,79 @@ impl ChatWindow {
             input.select_all(window, cx);
         });
         self.editing = Some(editing);
-        self.reveal.show(key);
+        self.show_setting(key, window, cx);
         cx.notify();
+    }
+
+    /// Brings the setting under `key` into view: its section is opened, and
+    /// a search that leaves it out is let go of.
+    fn show_setting(&mut self, key: &Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.settings.entries.iter().find(|entry| entry.key == *key) else {
+            return;
+        };
+        let section = Section::of(entry);
+        let hidden = self
+            .settings_find
+            .query(cx)
+            .is_some_and(|query| !query.matches(entry));
+        if hidden {
+            self.settings_find
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.settings_find.section.as_ref() != Some(&section) {
+            self.settings_find.section = Some(section);
+            self.reveal.rewind();
+        }
+        self.reveal.show(key);
+    }
+
+    /// The field a setting is found by. The page goes back to its top as
+    /// what is typed changes.
+    fn settings_find(window: &mut Window, cx: &mut Context<Self>) -> SettingsFind {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(settings::FIND));
+        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.reveal.rewind();
+                cx.notify();
+            }
+        });
+        SettingsFind {
+            input,
+            section: None,
+            _events: events,
+        }
+    }
+
+    /// Opens `section` of the settings page, at its top. A search is let go
+    /// of: the person went to the section instead.
+    pub(super) fn open_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_find.query(cx).is_some() {
+            self.settings_find
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.settings_find.section = Some(section);
+        self.reveal.rewind();
+        cx.notify();
+    }
+
+    /// Lets go of the search for a setting, or gives the keyboard back to
+    /// the page when nothing is typed.
+    fn leave_settings_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_find.query(cx).is_some() {
+            self.settings_find
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.reveal.rewind();
+        } else {
+            self.focus_front(window, cx);
+        }
     }
 
     /// Opens the field with what was typed in the window before this one,
@@ -2267,19 +2366,16 @@ impl ChatWindow {
         }
     }
 
-    /// How Enter keeps what is typed for the setting that is open: for now,
-    /// which writes nothing, and in the file only where there is no other
-    /// way.
+    /// How Enter keeps what is typed for the setting that is open: saved to
+    /// the app's own file where there is one, and for now where there is
+    /// none.
     fn keeps_on_enter(&self) -> Keep {
         let open = self.editing.as_ref().and_then(|editing| {
             let mut entries = self.settings.entries.iter();
             entries.find(|entry| entry.key == editing.key)
         });
-        if open.is_some_and(|entry| !entry.at_once) {
-            Keep::Saved
-        } else {
-            Keep::ThisRun
-        }
+        let saves = self.settings.saves_to.is_some();
+        open.map_or(Keep::Saved, |entry| sections::keeps_on_enter(entry, saves))
     }
 
     /// Asks the engine for the way back from the value of the setting under
@@ -4588,6 +4684,7 @@ impl ChatWindow {
                 self.keep(cx);
                 self.focus_front(window, cx);
             }
+            Layer::SettingsFind => self.leave_settings_find(window, cx),
             Layer::SettingBegun => self.leave_what_was_begun(window, cx),
             Layer::Page => self.back_to_the_chat(window, cx),
             Layer::Reason => {
@@ -4621,6 +4718,14 @@ impl ChatWindow {
             Layer::Search => self.searching.is_some(),
             Layer::Rename => self.renaming.is_some(),
             Layer::Delete => self.confirming.is_some(),
+            // The field has the keyboard, or something is typed in it and
+            // nothing else on the page was begun.
+            Layer::SettingsFind => {
+                self.front == Front::Settings
+                    && (self.settings_find.is_focused(window, cx)
+                        || (self.settings_find.query(cx).is_some()
+                            && !self.has_begun_a_setting(cx)))
+            }
             Layer::SettingBegun => self.front == Front::Settings && self.has_begun_a_setting(cx),
             Layer::Page => self.front != Front::Chat,
             Layer::Reason => self.writing_no(window, cx).is_some(),
@@ -4952,6 +5057,9 @@ impl ChatWindow {
             spend: self.spend,
             unpriced: &self.unpriced,
             running: &self.running,
+            find: &self.settings_find.input,
+            section: self.settings_find.section.as_ref(),
+            query: self.settings_find.query(cx),
         };
         settings::pane(&shown, palette, cx)
     }

@@ -42,6 +42,7 @@ mod remedy;
 mod remembered;
 mod reveal;
 mod searching;
+mod sections;
 mod sent;
 mod settings;
 mod setup;

@@ -1,11 +1,13 @@
 //! What the engine runs on, in the chat window.
 //!
 //! The pane takes the place of the chat while it is open. It draws what
-//! the settings actor last published: the file the engine was started
-//! from and whose it is, the engine's settings under the engine's own
-//! headings, and the changes made since it started. Nothing is changed
-//! here in this version, so the pane has no field and keeps no state of
-//! its own.
+//! the settings actor last published: the engine's settings, a section for
+//! each of the engine's own headings, then the app's sections: tools,
+//! instructions, memory, and the file the engine was started from with the
+//! changes made since it started. One section is shown at a time, and a
+//! search looks through all the settings at once ([`super::sections`]).
+//! The window holds which section is open and what is typed; the pane
+//! keeps no state of its own.
 //!
 //! Every word about a setting is the engine's. The app adds one line of
 //! its own to a setting the window does not go by: the model picked under
@@ -20,7 +22,7 @@ use acton_ai::instructions::InstructionsView;
 use acton_ai::session::note::Dollars;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, SharedString, div, px};
 
@@ -30,6 +32,7 @@ use super::guidance;
 use super::page::{self, Behind, Page};
 use super::remembered;
 use super::reveal::Reveal;
+use super::sections::{self, Family, Query, Section, families};
 use super::window::ChatWindow;
 use crate::caps::Caps;
 use crate::chat::state::Answers;
@@ -37,9 +40,9 @@ use crate::instructions::Off as FilesOff;
 use crate::memory::MemoryView;
 use crate::models::{self, Running};
 use crate::settings::{
-    APPROVAL, Asked, Back, By, Came, Change, Choice, Entry, FileNews, Found, Group, Held, Keep,
-    Kept, Listing, NOT_KNOWN, Offer, Picked, Price, SIGN_IN_CAP, SettingsView, Standing, Takes,
-    Was, back, grouped, here, offer,
+    APPROVAL, Asked, Back, By, Came, Change, Choice, Entry, FileNews, Found, Held, Keep, Kept,
+    Listing, NOT_KNOWN, Offer, Picked, Price, SIGN_IN_CAP, SettingsView, Standing, Takes, Was,
+    back, grouped, here, offer,
 };
 use crate::setup::{Candidate, Origin};
 use crate::skills::SkillsView;
@@ -96,6 +99,12 @@ pub(super) struct Shown<'a> {
     pub(super) unpriced: &'a [String],
     /// What the engine was started with.
     pub(super) running: &'a Running,
+    /// The field a setting is found by.
+    pub(super) find: &'a Entity<InputState>,
+    /// The section the person picked, where they picked one.
+    pub(super) section: Option<&'a Section>,
+    /// What they look for, while they look for something.
+    pub(super) query: Option<Query>,
 }
 
 /// The setup file the engine was started from, as the head names it.
@@ -297,6 +306,15 @@ pub fn takes_line(takes: &Takes) -> String {
 /// the engine.
 pub const FOR_NOW: &str = "Use for now";
 
+/// What it says when the pointer rests on it, where it is what Enter does.
+pub const FOR_NOW_TIP: &str = "Until you open another chat or close the app (Enter)";
+
+/// The button for a change that is written to the app's own file.
+pub const SAVE: &str = "Save to the app's file";
+
+/// What it says when the pointer rests on it.
+pub const SAVE_TIP: &str = "Kept from now on (Enter)";
+
 /// How long each way of keeping a change lasts, under the field.
 ///
 /// A change for now is the engine's "for this run". The app starts another
@@ -305,9 +323,9 @@ pub const FOR_NOW: &str = "Use for now";
 #[must_use]
 pub const fn keeps_note(saves: bool) -> &'static str {
     if saves {
-        "Either way it counts from your next message. For now, it lasts until you open another \
-         chat or close the app, a change of model can end it sooner, and the file stays as it \
-         is. Saved, it is written to the app's own file as well."
+        "Either way it counts from your next message. Saved, which is what Enter does, it is \
+         written to the app's own file and stays. For now, it lasts until you open another chat \
+         or close the app, a change of model can end it sooner, and the file stays as it is."
     } else {
         "It counts from your next message and lasts until you open another chat or close the \
          app. A change of model can end it sooner. It cannot be saved: the app writes only to \
@@ -699,27 +717,34 @@ fn editor(
                                 .child(Input::new(input).xsmall().aria_label(says)),
                         )
                 }))
-                .children(entry.at_once.then(|| {
-                    Button::new(SharedString::from(format!("setting-use-{key}")))
-                        .label(FOR_NOW)
-                        .accessibility_label(format!("Use this {name} for now"))
-                        .primary()
-                        .xsmall()
-                        .disabled(asking)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_setting(Keep::ThisRun, cx);
-                        }))
-                }))
+                // A setting is expected to stay, so saving comes first and
+                // is what Enter does.
                 .children(saves.then(|| {
                     Button::new(SharedString::from(format!("setting-save-{key}")))
-                        .label("Save to the app's file")
+                        .label(SAVE)
                         .accessibility_label(format!("Save this {name} to the app's own file"))
-                        .outline()
+                        .tooltip(SAVE_TIP)
+                        .primary()
                         .xsmall()
                         .disabled(asking)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.change_setting(Keep::Saved, cx);
                         }))
+                }))
+                .children(entry.at_once.then(|| {
+                    let button = Button::new(SharedString::from(format!("setting-use-{key}")))
+                        .label(FOR_NOW)
+                        .accessibility_label(format!("Use this {name} for now"))
+                        .xsmall()
+                        .disabled(asking)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.change_setting(Keep::ThisRun, cx);
+                        }));
+                    if saves {
+                        button.outline()
+                    } else {
+                        button.tooltip(FOR_NOW_TIP).primary()
+                    }
                 }))
                 .child(
                     Button::new(SharedString::from(format!("setting-keep-{key}")))
@@ -767,29 +792,34 @@ fn chooser(
                         .typeset(Type::SMALL)
                         .child(SharedString::from(choice_line(choice))),
                 )
-                .children(entry.at_once.then(|| {
-                    Button::new(SharedString::from(format!("setting-use-{key}-{word}")))
-                        .label(FOR_NOW)
-                        .accessibility_label(format!("Use {word} for {name} for now"))
-                        .primary()
-                        .xsmall()
-                        .disabled(asking)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_setting(&for_now, Keep::ThisRun, cx);
-                        }))
-                }))
                 .children(saves.then(|| {
                     Button::new(SharedString::from(format!("setting-save-{key}-{word}")))
-                        .label("Save to the app's file")
+                        .label(SAVE)
                         .accessibility_label(format!(
                             "Save {word} for {name} to the app's own file"
                         ))
-                        .outline()
+                        .primary()
                         .xsmall()
                         .disabled(asking)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_setting(&to_save, Keep::Saved, cx);
                         }))
+                }))
+                .children(entry.at_once.then(|| {
+                    let button =
+                        Button::new(SharedString::from(format!("setting-use-{key}-{word}")))
+                            .label(FOR_NOW)
+                            .accessibility_label(format!("Use {word} for {name} for now"))
+                            .xsmall()
+                            .disabled(asking)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_setting(&for_now, Keep::ThisRun, cx);
+                            }));
+                    if saves {
+                        button.outline()
+                    } else {
+                        button.primary()
+                    }
                 }))
         }))
         .child(
@@ -984,47 +1014,120 @@ fn offered(
     }
 }
 
-/// One setting: what it is called and its value, what it does, where
-/// the value came from, what the window does when that is something
-/// else, and what the page offers to do about it.
+/// What a setting is called, or the provider of its row with where its
+/// value came from `aside`, and the value.
+fn top(title: String, aside: Option<String>, value: &str, palette: Palette) -> Div {
+    let row = aside.is_some();
+    h_flex()
+        .min_w_0()
+        .gap(space::S4)
+        .items_start()
+        .justify_between()
+        .child(
+            h_flex()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x(space::S3)
+                .items_baseline()
+                .child(
+                    div()
+                        .typeset(if row { Type::UI } else { Type::UI_STRONG })
+                        .child(SharedString::from(title)),
+                )
+                .children(aside.map(|aside| {
+                    div()
+                        .typeset(Type::META)
+                        .text_color(palette.mute)
+                        .child(SharedString::from(aside))
+                })),
+        )
+        // A long value, such as a model's name, wraps in a narrow window
+        // and does not push past its edge.
+        .child(
+            div()
+                .min_w_0()
+                .typeset(Type::META)
+                .child(SharedString::from(value.to_owned())),
+        )
+}
+
+/// One setting: what it is called and its value, what it does, and the
+/// rest of what [`details`] says.
 fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    v_flex()
+        .min_w_0()
+        .gap(space::S1)
+        .child(top(called(entry), None, &entry.shown, palette))
+        .child(note(entry.about.to_string(), palette))
+        .child(source(entry, shown, palette))
+        .child(details(entry, shown, palette, cx))
+}
+
+/// The same setting of several providers: its name and what it does,
+/// said once, and a row for each provider with its value.
+fn family(
+    family: &Family<'_>,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
+    if !family.of_providers {
+        return v_flex().children(
+            family
+                .members
+                .iter()
+                .map(|entry| setting(entry, shown, palette, cx)),
+        );
+    }
+    v_flex()
+        .min_w_0()
+        .gap(space::S1)
+        .child(
+            div()
+                .typeset(Type::UI_STRONG)
+                .child(SharedString::from(family.name.to_owned())),
+        )
+        .child(note(family.about.to_owned(), palette))
+        .child(
+            v_flex()
+                .min_w_0()
+                .mt(space::S1)
+                .gap(space::S3)
+                .pl(space::S4)
+                .border_l_1()
+                .border_color(palette.line)
+                .children(family.members.iter().map(|entry| {
+                    let provider = entry.provider.as_deref().unwrap_or_default();
+                    let came = came_from(entry, shown.view.source.as_ref().map(|s| s.origin));
+                    v_flex()
+                        .min_w_0()
+                        .gap(space::S1)
+                        .child(top(provider.to_owned(), Some(came), &entry.shown, palette))
+                        .child(details(entry, shown, palette, cx))
+                })),
+        )
+}
+
+/// Where a setting's value came from, on a line of its own.
+fn source(entry: &Entry, shown: &Shown<'_>, palette: Palette) -> Div {
+    div()
+        .typeset(Type::META)
+        .text_color(palette.mute)
+        .child(SharedString::from(came_from(
+            entry,
+            shown.view.source.as_ref().map(|source| source.origin),
+        )))
+}
+
+/// What the window does when a setting's value is something else, what it
+/// counts, and what the page offers to do about it.
+fn details(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A sentence about what is picked under the message box leads there.
     let leads = matches!(offer(entry, shown.answers, shown.tools), Offer::Pick(_));
     let key = &entry.key;
     v_flex()
         .min_w_0()
         .gap(space::S1)
-        .child(
-            h_flex()
-                .min_w_0()
-                .gap(space::S4)
-                .items_start()
-                .justify_between()
-                .child(
-                    div()
-                        .min_w_0()
-                        .typeset(Type::UI_STRONG)
-                        .child(SharedString::from(called(entry))),
-                )
-                // A long value, such as a model's name, wraps in a
-                // narrow window and does not push past its edge.
-                .child(
-                    div()
-                        .min_w_0()
-                        .typeset(Type::META)
-                        .child(SharedString::from(entry.shown.to_string())),
-                ),
-        )
-        .child(note(entry.about.to_string(), palette))
-        .child(
-            div()
-                .typeset(Type::META)
-                .text_color(palette.mute)
-                .child(SharedString::from(came_from(
-                    entry,
-                    shown.view.source.as_ref().map(|source| source.origin),
-                ))),
-        )
         .children(here(entry, shown.answers, shown.tools).map(|here| {
             let said = div()
                 .id(SharedString::from(format!("setting-here-{key}")))
@@ -1073,42 +1176,52 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
         .children(offered(entry, shown, palette, cx))
 }
 
-/// The settings under one of the engine's headings.
-fn group(group: &Group<'_>, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+/// `entries` as families, under their heading where it is given: in what a
+/// search found. A section's tab already names its own.
+fn heading(
+    title: Option<&str>,
+    entries: &[&Entry],
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
     v_flex()
-        .gap(space::S4)
-        .child(label(group.heading.to_uppercase(), palette))
+        .gap(space::S5)
+        .children(title.map(|title| label(title.to_uppercase(), palette)))
         .children(
-            group
-                .entries
+            families(entries)
                 .iter()
-                .map(|each| setting(each, shown, palette, cx)),
+                .map(|each| family(each, shown, palette, cx)),
         )
 }
 
-/// The engine's settings, under its headings.
-fn held(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
-    let view = shown.view;
-    let listed = view.listing == Listing::Listed;
+/// What the page says under the engine's settings.
+const ENGINES_LIST: &str = "The settings, their names and their values are the engine's own \
+    list. A key or token is never shown. The models of a ChatGPT plan are not listed: the app \
+    adds them when it starts the engine.";
+
+/// The settings under one of the engine's headings.
+fn held(title: &str, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let entries: Vec<&Entry> = shown
+        .view
+        .entries
+        .iter()
+        .filter(|entry| &*entry.group == title)
+        .collect();
     v_flex()
         .gap(space::S6)
-        .children(
-            grouped(&view.entries)
-                .iter()
-                .map(|each| group(each, shown, palette, cx)),
+        .child(
+            div()
+                .px(space::S4)
+                .py(space::S3)
+                .rounded(size::RADIUS)
+                .bg(palette.surf)
+                .border_1()
+                .border_color(palette.line)
+                .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
         )
-        .children(
-            (listed && view.entries.is_empty())
-                .then(|| note("The engine lists no settings.", palette)),
-        )
-        .children(listed.then(|| {
-            note(
-                "The settings, their names and their values are the engine's own list. A key \
-                 or token is never shown. The models of a ChatGPT plan are not listed: the \
-                 app adds them when it starts the engine.",
-                palette,
-            )
-        }))
+        .child(heading(None, &entries, shown, palette, cx))
+        .child(note(ENGINES_LIST, palette))
 }
 
 fn change(change: &Change, now_seconds: u64, palette: Palette) -> Div {
@@ -1219,16 +1332,135 @@ pub(super) fn pane(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>
         chat: shown.chat.as_ref(),
         focus: shown.focus,
     };
-    page::frame(&page, list(shown, palette, cx), palette, cx)
+    let all = sections::sections(&shown.view.entries);
+    let open = sections::chosen(shown.section, &all);
+    page::frame_with(
+        &page,
+        Some(bar(shown, &all, &open, cx).into_any_element()),
+        list(shown, &open, palette, cx),
+        palette,
+        cx,
+    )
 }
 
-/// Everything in the pane that scrolls.
-fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+/// What the field a setting is found by says while it is empty.
+pub const FIND: &str = "Find a setting";
+
+/// The section that has a value typed in it that is not used yet.
+fn typed_in(shown: &Shown<'_>) -> Option<Section> {
+    let (key, _) = shown.editing?;
+    let entry = shown.view.entries.iter().find(|entry| &*entry.key == key)?;
+    Some(Section::of(entry))
+}
+
+/// What a section's tab says: its title, and a mark where something typed
+/// in it is not used yet.
+#[must_use]
+pub fn tab_label(section: &Section, typed: bool) -> String {
+    if typed {
+        format!("{} •", section.title())
+    } else {
+        section.title().to_owned()
+    }
+}
+
+/// The sections, one tab each, and the field a setting is found by. They
+/// stay under the page's name while the page scrolls.
+fn bar(shown: &Shown<'_>, all: &[Section], open: &Section, cx: &Context<ChatWindow>) -> Div {
+    let typed = typed_in(shown);
+    let looking = shown.query.is_some();
+    h_flex()
+        .flex_wrap()
+        .gap(space::S2)
+        .items_center()
+        .children(all.iter().enumerate().map(|(place, section)| {
+            let to = section.clone();
+            Button::new(SharedString::from(format!("settings-section-{place}")))
+                .label(tab_label(section, typed.as_ref() == Some(section)))
+                .accessibility_label(format!("The section {}", section.title()))
+                .ghost()
+                .small()
+                .selected(!looking && section == open)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_section(to.clone(), window, cx);
+                }))
+        }))
+        .child(div().flex_1())
+        .child(
+            div().w(px(200.0)).flex_none().child(
+                Input::new(shown.find)
+                    .small()
+                    .cleanable(true)
+                    .aria_label(FIND),
+            ),
+        )
+}
+
+/// How many settings a search found, in words.
+#[must_use]
+pub fn found_line(query: &Query, settings: usize) -> String {
+    match settings {
+        0 => format!("No setting has “{query}” in it."),
+        1 => format!("One setting has “{query}” in it."),
+        many => format!("{many} settings have “{query}” in them."),
+    }
+}
+
+/// The settings of every heading that a search found, and the app's
+/// sections it names.
+fn results(query: &Query, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let found: Vec<(&str, Vec<&Entry>)> = grouped(&shown.view.entries)
+        .into_iter()
+        .map(|group| {
+            let entries = group
+                .entries
+                .into_iter()
+                .filter(|entry| query.matches(entry));
+            (group.heading, entries.collect::<Vec<_>>())
+        })
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect();
+    let count = found.iter().map(|(_, entries)| entries.len()).sum();
+    let named: Vec<Section> = Section::OWN
+        .into_iter()
+        .filter(|section| query.finds(section))
+        .collect();
     v_flex()
         .gap(space::S6)
-        .child(head(shown, palette))
-        .children(shown.view.file_news.as_ref().map(|news| {
-            let lines = file_news(news, &shown.view.entries, shown.now);
+        .child(note(found_line(query, count), palette))
+        .children((!named.is_empty()).then(|| {
+            h_flex()
+                .flex_wrap()
+                .gap(space::S2)
+                .items_center()
+                .child(note("Also a section of its own:", palette))
+                .children(named.into_iter().enumerate().map(|(place, section)| {
+                    let title = section.title().to_owned();
+                    Button::new(SharedString::from(format!("settings-found-{place}")))
+                        .label(title.clone())
+                        .accessibility_label(format!("Open the section {title}"))
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_section(section.clone(), window, cx);
+                        }))
+                }))
+        }))
+        .children(
+            found
+                .iter()
+                .map(|(title, entries)| heading(Some(title), entries, shown, palette, cx)),
+        )
+}
+
+/// The open section, or what a search found: everything in the pane that
+/// scrolls.
+fn list(shown: &Shown<'_>, open: &Section, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let view = shown.view;
+    v_flex()
+        .gap(space::S6)
+        .children(view.file_news.as_ref().map(|news| {
+            let lines = file_news(news, &view.entries, shown.now);
             v_flex()
                 .gap(space::S2)
                 .px(space::S4)
@@ -1244,34 +1476,41 @@ fn list(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
                         .child(SharedString::from(line))
                 }))
         }))
-        .child(
-            div()
-                .px(space::S4)
-                .py(space::S3)
-                .rounded(size::RADIUS)
-                .bg(palette.surf)
-                .border_1()
-                .border_color(palette.line)
-                .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
+        .children(
+            (view.listing == Listing::Waiting)
+                .then(|| note(revision_line(view.listing, view.revision), palette)),
         )
-        .child(held(shown, palette, cx))
-        .child(servers(shown.tools, palette))
-        .child(skills(shown, palette, cx))
-        .children(guidance::own(shown.own_instructions, palette))
-        .child(guidance::list(
-            shown.files,
-            shown.files_off,
-            shown.home,
-            palette,
-            cx,
-        ))
-        .child(
-            remembered::section(shown.memory, shown.tools, shown.home, palette)
-                .children(shown.facts.cloned()),
-        )
-        .child(record(shown, palette))
+        .child(match (&shown.query, open) {
+            (Some(query), _) => results(query, shown, palette, cx),
+            (None, Section::Engine(title)) => held(title, shown, palette, cx),
+            (None, Section::Tools) => v_flex()
+                .gap(space::S6)
+                .child(servers(shown.tools, palette))
+                .child(skills(shown, palette, cx)),
+            (None, Section::Instructions) => v_flex()
+                .gap(space::S6)
+                .children(guidance::own(shown.own_instructions, palette))
+                .child(guidance::list(
+                    shown.files,
+                    shown.files_off,
+                    shown.home,
+                    palette,
+                    cx,
+                )),
+            (None, Section::Memory) => {
+                remembered::section(shown.memory, shown.tools, shown.home, palette)
+                    .children(shown.facts.cloned())
+            }
+            (None, Section::File) => v_flex()
+                .gap(space::S6)
+                .child(head(shown, palette))
+                .children(
+                    (view.listing == Listing::Listed && view.entries.is_empty())
+                        .then(|| note("The engine lists no settings.", palette)),
+                )
+                .child(record(shown, palette)),
+        })
 }
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1864,6 +2103,32 @@ mod tests {
             pick_label(Picked::Effort),
             "Pick the effort under the message box"
         );
+    }
+
+    #[test]
+    fn a_tab_is_marked_where_something_typed_in_it_is_not_used_yet() {
+        let section = Section::Engine(Arc::from("Safety"));
+        assert_eq!(tab_label(&section, false), "Safety");
+        assert_eq!(tab_label(&section, true), "Safety •");
+        assert_eq!(tab_label(&Section::File, false), "Setup file");
+    }
+
+    #[test]
+    fn a_search_says_how_many_settings_it_found() {
+        let query = Query::new("token  CAP").expect("words");
+        assert_eq!(found_line(&query, 0), "No setting has “token cap” in it.");
+        assert_eq!(found_line(&query, 1), "One setting has “token cap” in it.");
+        assert_eq!(
+            found_line(&query, 3),
+            "3 settings have “token cap” in them."
+        );
+    }
+
+    #[test]
+    fn enter_and_the_first_button_save_where_there_is_a_file() {
+        assert!(keeps_note(true).contains("Saved, which is what Enter does"));
+        assert!(SAVE_TIP.contains("Enter"));
+        assert!(FOR_NOW_TIP.contains("Enter"));
     }
 
     #[test]

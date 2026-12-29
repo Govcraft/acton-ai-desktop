@@ -15,6 +15,9 @@ pub(super) enum Layer {
     Rename,
     /// The question whether a chat is to be deleted.
     Delete,
+    /// The field a setting is found by, while it has the keyboard or holds
+    /// what was typed in it.
+    SettingsFind,
     /// What was begun on the settings page: a field, choices, or a question.
     SettingBegun,
     /// A page in the place of the chat.
@@ -37,11 +40,12 @@ pub(super) enum Layer {
 
 impl Layer {
     /// Every layer, the topmost first.
-    const FROM_THE_TOP: [Self; 13] = [
+    const FROM_THE_TOP: [Self; 14] = [
         Self::Finding,
         Self::Search,
         Self::Rename,
         Self::Delete,
+        Self::SettingsFind,
         Self::SettingBegun,
         Self::Page,
         Self::Reason,
@@ -84,6 +88,20 @@ mod tests {
         assert_eq!(
             closes(&[Layer::Page, Layer::SettingBegun, Layer::Answer]),
             Some(Layer::SettingBegun)
+        );
+    }
+
+    #[test]
+    fn a_search_for_a_setting_goes_before_the_setting_and_its_page() {
+        // The window counts the search as open over a setting that was
+        // begun only while the search has the keyboard.
+        assert_eq!(
+            closes(&[Layer::Page, Layer::SettingBegun, Layer::SettingsFind]),
+            Some(Layer::SettingsFind)
+        );
+        assert_eq!(
+            closes(&[Layer::Page, Layer::SettingsFind, Layer::Answer]),
+            Some(Layer::SettingsFind)
         );
     }
 
