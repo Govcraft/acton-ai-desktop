@@ -45,6 +45,7 @@ use super::check::{self, CheckPage};
 use super::code;
 use super::copied::{self, Beside, Looked, Unsent};
 use super::drops::{self, Pasted};
+use super::escape::Layer;
 use super::facts::FactsPanel;
 use super::found::{self, Finding, Found};
 use super::kept::{self, KeptPage};
@@ -650,6 +651,8 @@ struct Editing {
     /// The setting, by the key the page shows it under.
     key: Arc<str>,
     fields: settings::Fields,
+    /// What the fields held when they opened.
+    had: String,
     _events: Vec<Subscription>,
 }
 
@@ -1963,6 +1966,9 @@ impl ChatWindow {
                     .filter(|_| self.wording.is_some())
                 {
                     self.reveal.show(&asked.key);
+                } else if let Some(editing) = &self.editing {
+                    // What was typed here before is shown again.
+                    self.reveal.show(&editing.key);
                 }
             }
             Front::Check => {
@@ -1992,7 +1998,13 @@ impl ChatWindow {
             Front::Chat => self
                 .composer
                 .update(cx, |composer, cx| composer.focus(window, cx)),
-            Front::Settings => window.focus(&self.settings_focus, cx),
+            Front::Settings => match &self.editing {
+                Some(editing) => editing
+                    .fields
+                    .first
+                    .update(cx, |input, cx| input.focus(window, cx)),
+                None => window.focus(&self.settings_focus, cx),
+            },
             Front::Help => window.focus(&self.help_focus, cx),
             Front::Sent => window.focus(&self.sent_focus, cx),
             Front::Check => window.focus(&self.check_focus, cx),
@@ -2001,17 +2013,35 @@ impl ChatWindow {
     }
 
     /// Lets go of what was begun on the settings page. A value that was
-    /// typed and not sent goes with the page, and a change that waits for
-    /// the person's word is given back: nobody types a word for a change
-    /// they no longer see.
+    /// typed and not sent stays in its field until the page is open again,
+    /// and a change that waits for the person's word is given back: nobody
+    /// types a word for a change they no longer see.
     fn let_go_of_the_settings(&mut self, cx: &mut Context<Self>) {
-        self.editing = None;
+        if !self.has_typed_a_setting(cx) {
+            self.editing = None;
+        }
         self.choosing = None;
         self.wording = None;
         self.changes.send(SettingsIntent::Leave);
         if let Some(facts) = &self.facts {
             facts.update(cx, FactsPanel::leave);
         }
+    }
+
+    /// Whether a value was typed in a setting's field and is not used yet.
+    fn has_typed_a_setting(&self, cx: &App) -> bool {
+        self.editing.as_ref().is_some_and(|editing| {
+            // One that is no longer in the list has no field to come back to.
+            let mut entries = self.settings.entries.iter();
+            entries.any(|entry| entry.key == editing.key)
+                && editing.fields.written(cx) != editing.had
+        })
+    }
+
+    /// Whether anything typed on the settings page is not used yet.
+    fn has_unused_settings(&self, cx: &App) -> bool {
+        let facts = self.facts.as_ref();
+        self.has_typed_a_setting(cx) || facts.is_some_and(|facts| facts.read(cx).has_typed(cx))
     }
 
     /// Goes to what is picked under the message box: back to the chat,
@@ -2120,6 +2150,7 @@ impl ChatWindow {
         });
         self.editing = Some(Editing {
             key: Arc::clone(key),
+            had: fields.written(cx),
             fields,
             _events: events,
         });
@@ -3162,7 +3193,12 @@ impl ChatWindow {
     }
 
     /// The list of models and the effort levels, while it is open.
-    fn models(&self, palette: Palette, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+    fn models(
+        &self,
+        window: Pixels,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
         if !self.listing {
             return None;
         }
@@ -3190,6 +3226,7 @@ impl ChatWindow {
             more: &self.more,
             answers: &self.answers.provider,
             scrolled: &self.models_scroll,
+            window,
         };
         Some(picker::panel(&shown, palette, cx))
     }
@@ -3391,6 +3428,8 @@ impl ChatWindow {
         } else {
             text.to_string()
         };
+        // The list would cover what comes of the message.
+        self.listing = false;
         self.intents.send(if pictures.is_empty() {
             Intent::Submit { text }
         } else {
@@ -4383,30 +4422,115 @@ impl ChatWindow {
         self.intents.send(Intent::Stop);
     }
 
-    /// Escape was pressed. It leaves what is in front first, then a field
-    /// that is being written in, and only then stops the answer.
+    /// Escape was pressed. It closes the topmost thing that is open, and
+    /// stops the answer only when nothing lies over it.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.finding.is_focused(window, cx) {
-            self.leave_finding(window, cx);
-        } else if self.searching.is_some() {
-            self.leave_the_search(cx);
-            self.composer
-                .update(cx, |composer, cx| composer.focus(window, cx));
-        } else if self.front != Front::Chat {
-            self.back_to_the_chat(window, cx);
-        } else if let Some(asked) = self.writing_no(window, cx) {
-            self.leave_no(&asked, window, cx);
-        } else if self.skills.close() || self.picks.as_mut().is_some_and(mentions::Files::close) {
-            cx.notify();
-        } else if self.skills.asks() {
-            self.put_off_skill(window, cx);
-        } else if self.is_working() {
-            self.stop_answer();
-        } else if self.back.is_some() {
-            self.stay(window, cx);
-        } else {
+        let topmost = Layer::topmost(|layer| self.is_open(layer, window, cx));
+        let Some(layer) = topmost else {
             cx.propagate();
+            return;
+        };
+        match layer {
+            Layer::Finding => self.leave_finding(window, cx),
+            Layer::Search => {
+                self.leave_the_search(cx);
+                self.focus_the_box(window, cx);
+            }
+            Layer::Rename => {
+                self.renaming = None;
+                self.focus_front(window, cx);
+            }
+            Layer::Delete => {
+                self.keep(cx);
+                self.focus_front(window, cx);
+            }
+            Layer::SettingBegun => self.leave_what_was_begun(window, cx),
+            Layer::Page => self.back_to_the_chat(window, cx),
+            Layer::Reason => {
+                if let Some(asked) = self.writing_no(window, cx) {
+                    self.leave_no(&asked, window, cx);
+                }
+            }
+            Layer::Typed => {
+                if !self.skills.close()
+                    && let Some(files) = &mut self.picks
+                {
+                    files.close();
+                }
+            }
+            Layer::Skill => self.put_off_skill(window, cx),
+            Layer::Models => {
+                self.toggle_models(window, cx);
+                self.focus_the_box(window, cx);
+            }
+            Layer::Leaving => self.stay_in_the_chat(window, cx),
+            Layer::Back => self.stay(window, cx),
+            Layer::Answer => self.stop_answer(),
         }
+        cx.notify();
+    }
+
+    /// Whether there is something in this layer to close.
+    fn is_open(&self, layer: Layer, window: &Window, cx: &App) -> bool {
+        match layer {
+            Layer::Finding => self.finding.is_focused(window, cx),
+            Layer::Search => self.searching.is_some(),
+            Layer::Rename => self.renaming.is_some(),
+            Layer::Delete => self.confirming.is_some(),
+            Layer::SettingBegun => self.front == Front::Settings && self.has_begun_a_setting(cx),
+            Layer::Page => self.front != Front::Chat,
+            Layer::Reason => self.writing_no(window, cx).is_some(),
+            Layer::Typed => {
+                self.skills.lists()
+                    || self
+                        .picks
+                        .as_ref()
+                        .is_some_and(|files| files.list().is_some())
+            }
+            Layer::Skill => self.skills.asks(),
+            Layer::Models => self.listing,
+            Layer::Leaving => {
+                self.opening.is_some() || self.going.is_some() || self.asking.is_some()
+            }
+            Layer::Back => self.back.is_some(),
+            Layer::Answer => self.is_working(),
+        }
+    }
+
+    /// Whether something on the settings page is open that `Esc` closes
+    /// before the page.
+    fn has_begun_a_setting(&self, cx: &App) -> bool {
+        self.editing.is_some()
+            || self.choosing.is_some()
+            || self.wording.is_some()
+            || self
+                .facts
+                .as_ref()
+                .is_some_and(|facts| facts.read(cx).has_begun())
+    }
+
+    /// Closes what was begun on the settings page, which stays open.
+    fn leave_what_was_begun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wording.is_some() {
+            self.leave_held(window, cx);
+        } else if self.editing.is_some() || self.choosing.is_some() {
+            self.keep_setting(window, cx);
+        } else if let Some(facts) = &self.facts {
+            facts.update(cx, |facts, cx| facts.leave_what_was_begun(window, cx));
+        }
+    }
+
+    /// Says no to the question that stands over the message box: the chat
+    /// is not left and not sent anywhere.
+    fn stay_in_the_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening.is_some() {
+            self.settle_opening(false, window, cx);
+        } else if self.going.is_some() {
+            self.settle_going(false, window, cx);
+        } else {
+            self.settle(false, window, cx);
+        }
+        self.focus_the_box(window, cx);
     }
 
     /// Stops everything behind the window, then quits. Asking twice does
@@ -4473,6 +4597,7 @@ impl ChatWindow {
             found: self.found(cx),
             now: format::now(),
         };
+        let unused = self.has_unused_settings(cx);
         v_flex()
             .w(size::SIDEBAR)
             .h_full()
@@ -4525,9 +4650,13 @@ impl ChatWindow {
                     .gap(space::S2)
                     .child(
                         Button::new("settings")
-                            .label("Settings")
+                            .label(if unused { "Settings •" } else { "Settings" })
+                            .accessibility_label("Settings")
+                            .selected(self.front == Front::Settings)
                             .tooltip(if self.front == Front::Settings {
                                 "Back to the chat"
+                            } else if unused {
+                                "What you typed there is not used yet"
                             } else {
                                 "What the engine runs on, and what has changed since it started"
                             })
@@ -4540,6 +4669,7 @@ impl ChatWindow {
                     .child(
                         Button::new("help")
                             .label("Help")
+                            .selected(self.front == Front::Help)
                             .tooltip(if self.front == Front::Help {
                                 "Back to the chat"
                             } else {
@@ -5272,7 +5402,7 @@ impl Render for ChatWindow {
                             .child(self.header(palette, cx))
                             .children(self.chat_notes(palette))
                             .child(self.transcript(palette, cx))
-                            .children(self.models(palette, cx))
+                            .children(self.models(height, palette, cx))
                             .children(self.questions_alone(height, palette, cx))
                             // One question about a file at a time, and the
                             // one the person's message waits for first.

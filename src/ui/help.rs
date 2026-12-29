@@ -59,7 +59,10 @@ pub fn sections(tools: &Tools, memory: &MemoryView, goes_back: GoesBack) -> Vec<
                     "Up in the empty box",
                     "Takes back the last message that waits.",
                 ),
-                entry("Esc, or Stop", "Stops the answer, or your command."),
+                entry(
+                    "Esc",
+                    "Closes what is open: a list, a question, a field or a page. With nothing open it stops the answer, or your command. Stop does that at once.",
+                ),
             ],
         }),
         (!asking.is_empty()).then_some(Section {
