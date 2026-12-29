@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::config::conversation::NotChosen;
+use acton_ai::llm::StoodIn;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::{ContextAt, HistoryRoom};
-use acton_ai::session::note::{Agents, Bill, Dollars, TokenCap, TurnSources};
+use acton_ai::session::note::{Agents, AnsweredBy, Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
 use acton_ai::types::TurnId;
@@ -74,6 +75,8 @@ impl Row {
             unseen: None,
             made_with: None,
             asked_of: Arc::default(),
+            stand_in: None,
+            news_of_stand_ins: Arc::default(),
             elapsed: None,
             truncated: false,
             said: Arc::default(),
@@ -141,8 +144,6 @@ pub struct Receipt {
     pub output_tokens: u64,
     /// The engine's own name for the turn, for finding its record later.
     pub turn: Arc<str>,
-    /// The model that answered. One chat can have several.
-    pub model: Arc<str>,
     /// Where the tokens of the provider that answered stood against the
     /// setup's cap on them when the turn had ended. `None` for a provider
     /// with no cap in tokens.
@@ -216,6 +217,13 @@ pub struct Row {
     /// The model an answer was asked of, however it ended. Empty where it
     /// is not known.
     pub asked_of: Arc<str>,
+    /// Who gave the answer in the place of that model, when its provider
+    /// could not and the next one of its failover chain did.
+    pub stand_in: Option<Arc<AnsweredBy>>,
+    /// The providers that did not serve the turn of an answer and who
+    /// answered instead, as far as the person has not been told before. It
+    /// is not saved with the chat.
+    pub news_of_stand_ins: Arc<[StoodIn]>,
     /// How long the turn of an answer took, however it ended. `None` where
     /// it is not known, as for a chat that was saved without it.
     pub elapsed: Option<Duration>,
@@ -481,6 +489,10 @@ pub struct ChatView {
     /// Whether the last turn failed before anything was sent to a provider,
     /// so that it cost nothing. `false` once something else was started.
     pub sent_nothing: bool,
+    /// Who answers for now in the place of what the person chose, while its
+    /// provider can't. `None` once that one has answered again, and once
+    /// another was chosen.
+    pub stand_in: Option<Arc<AnsweredBy>>,
     /// What happens now to a call that can change something. `None`
     /// where the engine asks the window about no call, and before a
     /// front has said.

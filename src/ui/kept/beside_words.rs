@@ -18,8 +18,8 @@ use acton_ai::session::note::NewPlace;
 
 use super::words::{
     answers, are_in, dollars, ended_early, how_often, in_copies, left_out, likely, listed,
-    not_copied, not_written, notice, questions, reason, spent, stops, tools, were_not_sent, when,
-    why_not_sent,
+    not_copied, not_written, notice, questions, reason, spent, stand_ins, stops, tools,
+    were_not_sent, when, why_not_sent,
 };
 use crate::account::choice::Effort;
 use crate::evals::came::{self, Question};
@@ -552,6 +552,13 @@ pub fn not_judged(results: &CandidateResults, asked: &Asked) -> Option<String> {
     })
 }
 
+/// That others answered in the place of a model, so that its share is not
+/// read as being about that model alone. The engine lets no other answer for
+/// a model that is compared, and the page trusts the results over that.
+pub fn others(results: &CandidateResults, asks: &Asks) -> Option<String> {
+    stand_ins(&results.stand_ins(), asks)
+}
+
 /// That the results of one model are not where they should be.
 pub fn not_kept(view: &EvalsView, asked: &Asked, over: &Over) -> Option<String> {
     let is_said = over.not_written.is_some() && !kept_apart(view, over);
@@ -945,6 +952,25 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_of_another_is_not_counted_silently_for_a_compared_model() {
+        let said = |by: Value| {
+            let mut all = results("chat", &["a", "b"]);
+            all["summary"]["answered_by"] = by;
+            let results = LineupResults::of([LineupEntry::new("near", read(all))]);
+            others(&results.expect("one entry").finished[0], &asks("near", 2))
+        };
+        assert_eq!(said(json!([])), None);
+        let by = json!({
+            "model": "small", "provider": "backup", "trials": 1, "in_part": 0, "of": 2,
+        });
+        let said = said(json!([by])).expect("another answered");
+        assert!(
+            said.starts_with("small through backup gave 1 of 2 answers"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn everything_the_engine_notices_is_said_in_words() {
         let plan = beside(
             &["a"],
@@ -1230,7 +1256,7 @@ mod tests {
             not_judged(&results, &asked).as_deref(),
             Some(
                 "2 of 2 judged answers passed, 1 could not be judged and 5 were not sent. It is \
-                 down (after 3 waits it still did not answer)."
+                 down. It still did not answer after 3 waits."
             )
         );
         let figures = Figures::of(&results, &asks, &asked);

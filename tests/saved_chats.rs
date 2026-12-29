@@ -802,10 +802,13 @@ fn showing(row: &Row) -> impl PartialEq + std::fmt::Debug + '_ {
             receipt.cached_tokens,
             receipt.output_tokens,
             &*receipt.turn,
-            &*receipt.model,
         )
     });
-    (row.role, &*row.text, &*row.tools, &row.ending, receipt)
+    (
+        (row.role, &*row.text, &*row.tools, &row.ending),
+        (&*row.asked_of, &row.stand_in),
+        receipt,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -500,6 +500,7 @@ impl KeptPage {
                         figure(size::COLUMN, figures.took),
                     ]
                 });
+                let others = words::others(finished, asks);
                 let not_judged = words::not_judged(finished, asked);
                 let not_kept = words::not_kept(&self.view, asked, over);
                 Some(
@@ -518,6 +519,7 @@ impl KeptPage {
                                 ),
                         )
                         .children(beneath)
+                        .children(others.map(|words| said(words, palette.warn)))
                         .children(not_judged.map(|words| said(words, palette.warn)))
                         .children(not_kept.map(|words| sent::quiet(words, palette)))
                         .children(self.answers_of(asked, rows, cx)),

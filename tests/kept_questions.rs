@@ -15,7 +15,7 @@ use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::engine::{
     self, Background, Carried, Engine, Launch, Model, Opened, ToolSetup,
 };
-use acton_ai_desktop::evals::came::{self, Question, Stands, standing};
+use acton_ai_desktop::evals::came::{self, KeptBack, Question, Stands, standing};
 use acton_ai_desktop::evals::desk::{EvalsBridge, Intent};
 use acton_ai_desktop::evals::plan::{AskedAs, Asks, Choice, Picked, Plan, Whom};
 use acton_ai_desktop::evals::state::{Ending, EvalsView, Found, Over, Sent, Stage, Turn, Whole};
@@ -676,7 +676,7 @@ async fn goes_down() -> MockServer {
 }
 
 /// Why nothing was sent, each reason once.
-fn why_not_sent(view: &EvalsView) -> Vec<&str> {
+fn why_not_sent(view: &EvalsView) -> Vec<KeptBack<'_>> {
     came::why_not_sent(view.questions().iter().flat_map(Question::results))
 }
 
@@ -744,8 +744,8 @@ async fn what_a_provider_never_got_is_said_to_be_not_sent() -> Outcome {
     // The reason is what the provider last said, and the same for each.
     let why = why_not_sent(&view);
     assert_eq!(why.len(), 1, "{why:?}");
-    assert!(why[0].contains("500"), "{why:?}");
-    assert!(why[0].contains("after 3 waits"), "{why:?}");
+    assert!(why[0].why.contains("500"), "{why:?}");
+    assert_eq!(why[0].waits, 3);
     // The questions take turns, so each was asked before that.
     assert_eq!(standing(view.questions(), Stands::Untold), 2);
     let results = over.of_one().ok_or("it says what came of it")?;
@@ -873,7 +873,7 @@ async fn a_provider_that_was_never_there_is_not_waited_for() -> Outcome {
     assert_eq!((view.answered(), view.not_sent(), view.done()), (2, 8, 10));
     let why = why_not_sent(&view);
     assert_eq!(why.len(), 1, "{why:?}");
-    assert!(!why[0].contains("wait"), "{why:?}");
+    assert_eq!(why[0].waits, 0);
     asking.close().await?;
     rig.close().await
 }
@@ -892,7 +892,7 @@ async fn a_model_the_provider_refuses_is_not_asked_all_of_it() -> Outcome {
     assert_eq!(model.request_count(), 2);
     let why = why_not_sent(&view);
     assert_eq!(why.len(), 1, "{why:?}");
-    assert!(why[0].contains("not found"), "{why:?}");
+    assert!(why[0].why.contains("not found"), "{why:?}");
     asking.close().await?;
     rig.close().await
 }

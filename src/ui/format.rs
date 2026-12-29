@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::approval::make_safe;
 use acton_ai::config::conversation::NotChosen;
-use acton_ai::prelude::ListedModel;
-use acton_ai::record::{ChangedPart, Setup, SetupChange, SetupPart};
-use acton_ai::session::note::{Agents, Cost, Dollars, TokenCap, TurnSources};
+use acton_ai::error::ProviderFault;
+use acton_ai::llm::StoodIn;
+use acton_ai::prelude::{ListedModel, Remedy};
+use acton_ai::record::{self, ChangedPart, Setup, SetupChange, SetupPart};
+use acton_ai::session::note::{Agents, AnsweredBy, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::skills::LoadedSkill;
 use acton_ai::tools::builtins::SetupHint;
 use acton_ai::tools::{HowRead, Source};
@@ -929,6 +931,83 @@ pub fn records_news(news: &News) -> String {
     }
 }
 
+/// A model by its name and the provider it answers through:
+/// `model-a through local`. Two providers can have a model of one name.
+#[must_use]
+pub fn through(model: &str, provider: &str) -> String {
+    format!(
+        "{} through {}",
+        shown::one_line(model, SETUP_VALUE_MAX),
+        shown::one_line(provider, SETUP_VALUE_MAX)
+    )
+}
+
+/// The model that gave an answer, and the one that was `asked` where that is
+/// another. `None` where neither is known.
+#[must_use]
+pub fn who_answered(asked: &str, stand_in: Option<&AnsweredBy>) -> Option<String> {
+    match stand_in {
+        None => (!asked.is_empty()).then(|| asked.to_owned()),
+        // The name alone would not say that it was another one.
+        Some(by) if asked.is_empty() || by.model == asked => Some(through(&by.model, &by.provider)),
+        Some(by) => Some(format!(
+            "{} instead of {asked}",
+            shown::one_line(&by.model, SETUP_VALUE_MAX)
+        )),
+    }
+}
+
+/// Who answers for now in the place of what the person chose, in the row
+/// under the message box. It says where that is too, unless that is the
+/// `place` which stands there already: the next question may still be tried
+/// at the chosen one first.
+#[must_use]
+pub fn answers_for_now(by: &AnsweredBy, place: Option<&str>) -> String {
+    let place = crate::models::place_of(&by.place)
+        .map(|of_stand_in| whereabouts(&of_stand_in))
+        .filter(|of_stand_in| Some(of_stand_in.as_str()) != place)
+        .map_or_else(String::new, |place| format!(" · {place}"));
+    let who = through(&by.model, &by.provider);
+    format!("{who} answers for now{place}")
+}
+
+/// That a provider did not serve a turn, why, and who answered instead.
+#[must_use]
+pub fn stood_in(news: &StoodIn) -> String {
+    instead_of(
+        &news.instead_of,
+        &news.reason,
+        news.fault.as_ref(),
+        news.remedy.as_ref(),
+        &news.by,
+    )
+}
+
+fn instead_of(
+    first: &str,
+    reason: &str,
+    fault: Option<&ProviderFault>,
+    remedy: Option<&Remedy>,
+    by: &record::AnsweredBy,
+) -> String {
+    let first = shown::one_line(first, SETUP_VALUE_MAX);
+    let why = match (fault, remedy) {
+        (_, Some(Remedy::AddKey { .. })) => format!("{first} did not accept the API key"),
+        // For how long changes with every request.
+        (Some(ProviderFault::LeftAlone(_)), _) => {
+            format!("{first} failed several times in a row and is left alone for a while")
+        }
+        // After the reason the engine says what to do about it, which is
+        // nothing for a turn that was answered.
+        _ => match shown::one_line(reason.split("; ").next().unwrap_or(reason), REASON_MAX) {
+            reason if reason.is_empty() => format!("{first} did not answer"),
+            reason => format!("{first} did not answer: {reason}"),
+        },
+    };
+    let who = through(&by.model, &by.provider);
+    format!("{why}. {who} answered instead.")
+}
+
 /// What there is to say of how a turn was asked, a sentence or two a line.
 ///
 /// The codes are the ones the `acton-ai` command shows for the same setups.
@@ -1833,7 +1912,7 @@ pub fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::session::note::{Bill, Share};
+    use acton_ai::session::note::{Bill, Sent, Share};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1958,6 +2037,72 @@ mod tests {
         let both = said(&[("local", "model-b"), ("backup", "model-c")]);
         assert_eq!(both.len(), 2);
         assert!(both[1].starts_with("backup answered part of this turn. Its setup is …"));
+    }
+
+    #[test]
+    fn an_answer_names_who_gave_it_and_who_was_asked() {
+        let by = |provider: &str, model: &str| AnsweredBy::new(provider, model, Sent::Here);
+        assert_eq!(who_answered("", None), None);
+        assert_eq!(who_answered("large", None).as_deref(), Some("large"));
+        let said = |asked, by: AnsweredBy| who_answered(asked, Some(&by));
+        assert_eq!(
+            said("large", by("backup", "small")).as_deref(),
+            Some("small instead of large")
+        );
+        // The same model at another provider.
+        assert_eq!(
+            said("large", by("backup", "large")).as_deref(),
+            Some("large through backup")
+        );
+        assert_eq!(
+            answers_for_now(&by("backup", "small"), Some("api.openai.com")),
+            "small through backup answers for now · this machine"
+        );
+        assert_eq!(
+            answers_for_now(&by("backup", "small"), Some("this machine")),
+            "small through backup answers for now"
+        );
+        assert_eq!(
+            answers_for_now(&AnsweredBy::new("backup", "small", Sent::Unknown), None),
+            "small through backup answers for now"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_did_not_answer_is_named_with_why_and_who_did() {
+        let by = serde_json::from_value(serde_json::json!({
+            "model": "small", "provider": "backup",
+        }))
+        .expect("a model and its provider");
+        let said = |reason, fault: Option<ProviderFault>, remedy: Option<Remedy>| {
+            instead_of("first", reason, fault.as_ref(), remedy.as_ref(), &by)
+        };
+        assert_eq!(
+            said(
+                "the provider failed on its side (HTTP 500); sending again may work",
+                None,
+                None
+            ),
+            "first did not answer: the provider failed on its side (HTTP 500). small through \
+             backup answered instead."
+        );
+        assert_eq!(
+            said("", None, None),
+            "first did not answer. small through backup answered instead."
+        );
+        let left_alone = ProviderFault::LeftAlone(Duration::from_secs(29));
+        assert_eq!(
+            said("circuit open for another 29s", Some(left_alone), None),
+            "first failed several times in a row and is left alone for a while. small through \
+             backup answered instead."
+        );
+        let key = Remedy::AddKey {
+            provider: "first".to_owned(),
+        };
+        assert_eq!(
+            said("the key was refused", None, Some(key)),
+            "first did not accept the API key. small through backup answered instead."
+        );
     }
 
     #[test]
@@ -2139,7 +2284,6 @@ mod tests {
             cached_tokens: 0,
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-            model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
             agents: Agents::default(),
@@ -2181,7 +2325,6 @@ mod tests {
             cached_tokens: 0,
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-            model: Arc::from("far-model"),
             cap: None,
             bill,
             agents: Agents::NoneWorked,
@@ -2197,7 +2340,6 @@ mod tests {
                 cached_tokens: 0,
                 output_tokens: 0,
                 turn: Arc::default(),
-                model: Arc::default(),
                 cap: None,
                 bill: Bill::of(cost, None).at_least(at_least),
                 agents: Agents::default(),
@@ -2364,7 +2506,6 @@ mod tests {
             cached_tokens: 21_172,
             output_tokens: 602,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-            model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
             agents: Agents::default(),
@@ -3087,7 +3228,6 @@ mod tests {
             cached_tokens: 0,
             output_tokens: 1_932,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-            model: Arc::from("gpt-5.2"),
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
             bill: Bill::default(),
             agents: Agents::default(),

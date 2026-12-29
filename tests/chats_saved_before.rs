@@ -208,7 +208,7 @@ fn check(rows: &[Row]) {
         (302, 12, 23)
     );
     assert_eq!(&*receipt.turn, "turn_01mavnmwy9e4zryyvddn6k9jr5");
-    assert_eq!(&*receipt.model, "scripted-demo");
+    assert_eq!(&*rows[3].asked_of, "scripted-demo");
     assert_eq!(receipt.cap, Some(TokenCap::exact(412_300, 2_000_000)));
     assert_eq!(receipt.bill.cost, Cost::Micros(42_100));
     let spend = receipt.bill.spend.as_ref().expect("a standing");

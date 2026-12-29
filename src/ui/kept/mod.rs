@@ -622,10 +622,10 @@ impl KeptPage {
         cx: &Context<Self>,
     ) -> Div {
         let Rows {
+            plan,
             model,
             asks,
             palette,
-            ..
         } = rows;
         let number = trial.number;
         let place = (model, Arc::clone(case), number);
@@ -669,7 +669,7 @@ impl KeptPage {
             .child(two_lines(
                 &format!("Answer {number}"),
                 (words::ended(result, asks), color),
-                result.and_then(words::figures),
+                result.and_then(|result| words::figures(result, plan.models().get(model))),
                 show,
                 beneath,
                 palette,

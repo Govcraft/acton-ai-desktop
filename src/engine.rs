@@ -1323,6 +1323,7 @@ impl Engine {
             unpriced,
             remedies: Arc::default(),
             sent_nothing: false,
+            stand_in: None,
             changes: start.changes,
             sent: context.clone().map(WasSent::last),
             room: None,
