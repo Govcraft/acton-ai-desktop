@@ -184,10 +184,20 @@ fn name_line(name: &str, face: Type) -> Div {
         .child(SharedString::from(name.to_owned()))
 }
 
-/// The question a deletion asks before anything is gone.
+/// The question a deletion asks, which says what goes for good.
+const fn delete_question(has_unsent: bool) -> &'static str {
+    if has_unsent {
+        "Delete this chat? It cannot be brought back. The message you have not sent goes with it."
+    } else {
+        "Delete this chat? It cannot be brought back."
+    }
+}
+
+/// Asks before anything is gone.
 fn confirm(
     chat: &Listed,
     name: &str,
+    has_unsent: bool,
     stays: Option<String>,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -199,7 +209,7 @@ fn confirm(
             div()
                 .typeset(Type::SMALL)
                 .text_color(palette.warn)
-                .child("Delete this chat? It cannot be brought back."),
+                .child(delete_question(has_unsent)),
         )
         .children(stays.map(|stays| {
             div()
@@ -270,10 +280,12 @@ fn row(
         ),
         None => row.child(name_line(&name, Type::UI)),
     };
+    let has_unsent = shown.waits_in.contains(&Some(chat.id.clone()));
     if shown.confirming == Some(&chat.id) {
         return row.bg(palette.wash(palette.warn)).child(confirm(
             chat,
             &name,
+            has_unsent,
             stays(shown, chat),
             palette,
             cx,
@@ -306,7 +318,7 @@ fn row(
                 .text_color(palette.mute)
                 .child(format::entry_meta(chat, shown.now)),
         )
-        .when(shown.waits_in.contains(&Some(chat.id.clone())), |row| {
+        .when(has_unsent, |row| {
             row.child(
                 div()
                     .typeset(Type::META)
