@@ -75,7 +75,7 @@ use crate::number::Finite;
 use crate::opening::{Again, Open, OpenAgain, Standing};
 use crate::own_command::{Line, Output};
 use crate::plan_first::Guard;
-use crate::records::{MadeWith, News, OnRecord, Recording, Written};
+use crate::records::{self, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills;
 use crate::trust::Changes;
@@ -1881,7 +1881,7 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
     let sent = match &last.record {
         Some(Ok(recorded)) => {
             let had_stand_in = had_stand_in(&actor.model.view.rows, &last.row);
-            let made_with = MadeWith::of(
+            let made_with = records::news_of_setup(
                 recorded.earlier_setup.as_ref(),
                 &recorded.receipt,
                 had_stand_in,

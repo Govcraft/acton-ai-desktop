@@ -24,7 +24,7 @@ use acton_ai::clock::EventTime;
 use acton_ai::config::tool::ProposeSetting;
 use acton_ai::llm::StoodIn;
 use acton_ai::prelude::ActonAIError;
-use acton_ai::record::ContextAt;
+use acton_ai::record::{ContextAt, SetupNews};
 use acton_ai::session::asked::AskedCall;
 use acton_ai::session::note::{self, AgentCall, Cost, Dollars, Tool};
 use acton_ai::session::row::{self, Added, Answer, Question, What};
@@ -48,7 +48,7 @@ use crate::memory::{Beside, Checked, InQuestion, lifted_fact};
 use crate::mention::{Attached, Unseen};
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
-use crate::records::{MadeWith, News};
+use crate::records::News;
 use crate::trust::Changes;
 use crate::typed::Elsewhere;
 
@@ -123,7 +123,7 @@ pub struct OfRow {
     pub unchanged: bool,
     /// Of an answer: how its turn was asked, where there is something to
     /// say about it.
-    pub made_with: Option<Arc<MadeWith>>,
+    pub made_with: Option<Arc<SetupNews>>,
     /// Of an answer: who answered instead of a provider that did not, as
     /// far as that is news.
     pub news_of_stand_ins: Arc<[StoodIn]>,

@@ -4,7 +4,7 @@ What a person can do in `acton-ai chat`, and whether this app can do it too. The
 
 A pull request that brings a feature over, or changes one, updates its line here.
 
-The list was read from acton-ai's main branch at `ebfca8af`, on the way to 0.45. The newest release is 0.44.1, and a line says so where the command can do it only after that one. An older `acton-ai` on your machine can lack more: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
+The list was read from acton-ai's main branch at `8528c5f2`, on the way to 0.45. The newest release is 0.44.1, and a line says so where the command can do it only after that one. An older `acton-ai` on your machine can lack more: `acton-ai --version` says which you have. What is remembered about a project is shared from 0.44 on. An older command keeps its facts elsewhere, or none, so the app does not know them.
 
 ## To try both on the same model
 
@@ -28,6 +28,7 @@ From a checkout of this repository the second is `cargo run -- --workspace /path
 | Ask, and read the answer as it arrives | Type and press Enter | The same |
 | More than one line | Alt+Enter or Ctrl+J | Shift+Enter |
 | Stop an answer | Esc or Ctrl+C | Esc, or **Stop** |
+| Have an answer start over when its connection is lost | After 0.44.1: what had arrived is taken away, and the request is sent again, or to the next provider with `failover`. When nobody answers, the turn has failed | The same. **Try again** stands under a turn that failed |
 | Go on after an answer that was stopped, that failed or that you left | Ask it to count slowly to fifty, press Esc, and ask "How far did you get?" The model is told what it had written and that it broke off, and goes on with it only when you ask | The same. The line under the answer says whether you stopped it, you left the chat or it failed |
 | Say something while the model works | Type and press Enter during an answer that uses tools. The model reads it at its next step, or after the answer when there is no other step. Up in the empty box takes the last one back | The same, and each message that waits has **Take back** beside it. After an answer that failed they wait until you press Enter in the empty box, or **Send** |
 | Earlier messages in the box | Up and Down go through what you typed in the chat that is open, also after a restart, and also what is not part of the chat any more: from before you went back, or never sent | The same |

@@ -13,7 +13,7 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::llm::StoodIn;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
-use acton_ai::record::{ContextAt, HistoryRoom};
+use acton_ai::record::{ContextAt, HistoryRoom, SetupNews};
 use acton_ai::session::note::{Agents, AnsweredBy, Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
@@ -33,7 +33,7 @@ use crate::number::Finite;
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::plan_first::Guard;
-use crate::records::{MadeWith, News};
+use crate::records::News;
 use crate::trust::Changes;
 use crate::typed::Elsewhere;
 
@@ -213,7 +213,7 @@ pub struct Row {
     /// What there is to say of how the turn of an answer was asked: what of
     /// the setup changed since the turn before, and who took over. It is
     /// not saved with the chat.
-    pub made_with: Option<Arc<MadeWith>>,
+    pub made_with: Option<Arc<SetupNews>>,
     /// The model an answer was asked of, however it ended. Empty where it
     /// is not known.
     pub asked_of: Arc<str>,

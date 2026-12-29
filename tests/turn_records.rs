@@ -10,7 +10,7 @@ use acton_ai::record::{ContextAt, ContextSent, SetupPart};
 use acton_ai::session::note::{Bill, Cost};
 use acton_ai::types::TurnId;
 use acton_ai_desktop::bridge::Bridge;
-use acton_ai_desktop::chat::{ChatView, Ending, Intent, Step};
+use acton_ai_desktop::chat::{ChatView, Ending, Intent, Retry, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model};
 use acton_ai_desktop::library::{
     self, LibraryBridge, LibraryFeed, LibraryIntent, LibraryView, OpenChat, Place,
@@ -19,7 +19,7 @@ use acton_ai_desktop::records::News;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_testkit::{MockServer, Round};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;
@@ -542,6 +542,92 @@ async fn who_answers_instead_is_said_once_and_the_answer_keeps_it() -> Outcome {
     let view = until(&mut bridge, |view| view.settled.len() == 4).await?;
     assert_eq!(gave(&view), Some(by));
     assert_eq!(view.stand_in, None);
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+/// What a request wrote before its connection was lost is no part of the
+/// answer, neither while the next provider answers nor after.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_starts_over_has_only_the_words_of_the_one_that_gave_it() -> Outcome {
+    let call = Round::text("Let me see. ").with_tool_call("call-1", "no_such_tool", json!({}));
+    let broken = || Round::breaks_off("The salt was gone");
+    let first = MockServer::start(vec![call, broken(), broken(), broken()]).await;
+    let slow = Round::text_by_word("Elias was a man.").paced(Duration::from_millis(50));
+    let other = MockServer::start(vec![slow]).await;
+    let data = tempfile::tempdir()?;
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let chat = library.shelf.new_chat(None);
+    let model = handing_over(&first, &other, "")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+
+    submit(&bridge, "Who is it about?");
+    let writes = |words: &'static str| {
+        move |view: &ChatView| {
+            let live = view.live.as_ref();
+            live.is_some_and(|live| live.text.contains(words))
+        }
+    };
+    let view = until(&mut bridge, writes("The salt")).await?;
+    let text = |view: &ChatView| view.live.as_ref().map(|live| live.text.to_string());
+    assert_eq!(
+        text(&view).as_deref(),
+        Some("Let me see. The salt was gone")
+    );
+    let view = until(&mut bridge, writes("Elias")).await?;
+    let anew = text(&view).ok_or("it is still answering")?;
+    assert!(anew.starts_with("Let me see. Elias"), "{anew}");
+
+    let view = until(&mut bridge, |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    let answer = &view.settled[1];
+    assert_eq!(&*answer.text, "Let me see. Elias was a man.");
+    let [news] = &*answer.news_of_stand_ins else {
+        return Err(format!("said once: {answer:?}").into());
+    };
+    assert_eq!((&*news.instead_of, &*news.by.provider), ("first", "other"));
+    assert!(news.reason.contains("connection"), "{}", news.reason);
+    engine.shutdown().await?;
+
+    let again = opened_again(&library).await?;
+    let model = handing_over(&first, &other, "")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, Some(again))).await?;
+    let view = until(&mut bridge, |view| view.settled.len() == 2).await?;
+    assert_eq!(&*view.settled[1].text, "Let me see. Elias was a man.");
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+/// An answer whose connection is lost each time has failed. It is not taken
+/// for one that is all there, and the person can have it tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_starts_over_in_vain_has_failed() -> Outcome {
+    let first = MockServer::start_looping(vec![Round::breaks_off("The salt was gone")]).await;
+    let config = acton_ai::config::from_str(&format!(
+        "default_provider = \"first\"\n\n{}",
+        first.provider_toml("first", "a-dear-model"),
+    ))?;
+    let data = tempfile::tempdir()?;
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let chat = library.shelf.new_chat(None);
+    let model = Model::Configured(Box::new(setup::chat_only(config)));
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+
+    let view = ask(&mut bridge, "Who is it about?", 1).await?;
+    let Ending::Failed(why) = &view.settled[1].ending else {
+        return Err(format!("it broke off: {:?}", view.settled[1]).into());
+    };
+    assert!(why.contains("connection"), "{why}");
+    assert!(first.request_count() > 1);
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
     engine.shutdown().await?;
     drop(chat);
     closing.close().await;

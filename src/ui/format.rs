@@ -11,7 +11,7 @@ use acton_ai::config::conversation::NotChosen;
 use acton_ai::error::ProviderFault;
 use acton_ai::llm::StoodIn;
 use acton_ai::prelude::{ListedModel, Remedy};
-use acton_ai::record::{self, ChangedPart, Setup, SetupChange, SetupPart};
+use acton_ai::record::{self, ChangedPart, Setup, SetupChange, SetupNews, SetupPart};
 use acton_ai::session::note::{Agents, AnsweredBy, Cost, Dollars, TokenCap, TurnSources};
 use acton_ai::skills::LoadedSkill;
 use acton_ai::tools::builtins::SetupHint;
@@ -29,7 +29,7 @@ use crate::models::{
 use crate::moving::Move;
 use crate::number::Finite;
 use crate::plan_first::Guard;
-use crate::records::{MadeWith, News};
+use crate::records::News;
 use crate::servers::{Server, Whereabouts};
 use crate::skills::{self, SkillsView};
 use crate::trust::{self, Changes, Tools, shown};
@@ -997,9 +997,7 @@ fn instead_of(
         (Some(ProviderFault::LeftAlone(_)), _) => {
             format!("{first} failed several times in a row and is left alone for a while")
         }
-        // After the reason the engine says what to do about it, which is
-        // nothing for a turn that was answered.
-        _ => match shown::one_line(reason.split("; ").next().unwrap_or(reason), REASON_MAX) {
+        _ => match shown::one_line(reason, REASON_MAX) {
             reason if reason.is_empty() => format!("{first} did not answer"),
             reason => format!("{first} did not answer: {reason}"),
         },
@@ -1012,7 +1010,7 @@ fn instead_of(
 ///
 /// The codes are the ones the `acton-ai` command shows for the same setups.
 #[must_use]
-pub fn made_with(made_with: &MadeWith) -> Vec<String> {
+pub fn made_with(made_with: &SetupNews) -> Vec<String> {
     let changed = made_with.change.as_ref().map(setup_change);
     let took_over = made_with.took_over.iter().map(took_over);
     changed.into_iter().chain(took_over).collect()
@@ -2078,11 +2076,7 @@ mod tests {
             instead_of("first", reason, fault.as_ref(), remedy.as_ref(), &by)
         };
         assert_eq!(
-            said(
-                "the provider failed on its side (HTTP 500); sending again may work",
-                None,
-                None
-            ),
+            said("the provider failed on its side (HTTP 500)", None, None),
             "first did not answer: the provider failed on its side (HTTP 500). small through \
              backup answered instead."
         );
