@@ -10,9 +10,10 @@ use std::path::Path;
 
 use acton_ai::session::note::Dollars;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, SharedString, div, px};
+use gpui_kit::{AnyElement, Context, Div, ScrollHandle, SharedString, div, px};
 
 use super::account::plan_notice;
 use super::format;
@@ -54,6 +55,8 @@ pub(super) struct Shown<'a> {
     pub(super) more: &'a More,
     /// The engine's name for the provider that answers.
     pub(super) answers: &'a str,
+    /// Where the list is scrolled to.
+    pub(super) scrolled: &'a ScrollHandle,
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -278,7 +281,8 @@ fn own_temperature(
         )
 }
 
-/// The list, as it stands above the message box while it is open.
+/// The list, as it stands above the message box while it is open. Its name
+/// and the way out stay at its top while the rest scrolls.
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> AnyElement {
     let own = shown
         .menu
@@ -286,39 +290,35 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .iter()
         .filter(|line| line.offer.origin != Origin::Plan);
     let counted = shown.menu.lines.iter().any(|line| line.cap.is_some());
-    v_flex()
-        .id("models")
-        // In a low window the list gives way and scrolls, so that the
-        // message box under it stays whole.
-        .min_h_0()
-        .max_h(px(TALLEST))
-        .overflow_y_scroll()
-        .mx(space::S7)
-        .mb(space::S3)
+    let head = h_flex()
+        .flex_none()
+        .justify_between()
         .px(space::S4)
-        .py(space::S4)
+        .pt(space::S3)
+        .pb(space::S2)
+        .child(label("ANSWER WITH", palette))
+        .child(
+            Button::new("models-done")
+                .label("Done")
+                .accessibility_label("Close the list of models")
+                .tooltip("Close the list")
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx))),
+        );
+    let list = v_flex()
+        .id("models")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(shown.scrolled)
+        .pl(space::S4)
+        // Room for the bar that shows how far the list is scrolled.
+        .pr(space::S5)
+        .pb(space::S4)
         .gap(space::S5)
-        .rounded(size::RADIUS)
-        .bg(palette.surf)
-        .border_1()
-        .border_color(palette.line)
         .child(
             v_flex()
                 .gap(space::S2)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(label("ANSWER WITH", palette))
-                        .child(
-                            Button::new("models-done")
-                                .label("Done")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_models(window, cx)
-                                })),
-                        ),
-                )
                 .children(own.map(|each| line(each, shown.queued, palette, cx)))
                 // Said once, under the models the count is shown on.
                 .children(
@@ -339,6 +339,26 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         }))
         .children(shown.more.section(shown.answers, palette, cx))
         .children(plan(shown, palette, cx))
-        .child(efforts(shown, palette, cx))
+        .child(efforts(shown, palette, cx));
+    v_flex()
+        .min_h_0()
+        .max_h(px(TALLEST))
+        .mx(space::S7)
+        .mb(space::S3)
+        .rounded(size::RADIUS)
+        .bg(palette.surf)
+        .border_1()
+        .border_color(palette.line)
+        .child(head)
+        // In a low window the list gives way and scrolls, so that the
+        // message box under it stays whole.
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .vertical_scrollbar(shown.scrolled),
+        )
         .into_any_element()
 }

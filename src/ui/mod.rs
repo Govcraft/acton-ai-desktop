@@ -29,6 +29,7 @@ mod more;
 mod moved;
 mod named;
 mod own_command;
+mod page;
 mod picker;
 mod pictures;
 mod plan;

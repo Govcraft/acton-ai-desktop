@@ -25,12 +25,10 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Div, Entity, FocusHandle, SharedString, Subscription,
-    WeakEntity, Window, div,
+    ClipboardItem, Context, Div, Entity, SharedString, Subscription, WeakEntity, Window, div,
 };
 
 use super::calls::block;
-use super::settings::{self, Behind};
 use super::window::ChatWindow;
 use super::{chrome, sent};
 use crate::bridge::Intents;
@@ -609,41 +607,4 @@ fn proposing(checking: &Checking, palette: Palette, cx: &Context<CheckPage>) -> 
 fn keeps_another(was: Option<&Checking>, is: Option<&Checking>) -> bool {
     let now = is.map(|checking| &checking.keeping);
     matches!(now, Some(Keeping::Done { .. })) && now != was.map(|checking| &checking.keeping)
-}
-
-/// A page with its name, in the place of the chat. A chat that waits for
-/// the person says so above it, as it does above the settings.
-pub(super) fn pane<P: Render>(
-    name: &'static str,
-    page: &Entity<P>,
-    chat: Option<&Behind>,
-    focus: &FocusHandle,
-    palette: Palette,
-    cx: &Context<ChatWindow>,
-) -> AnyElement {
-    v_flex()
-        .track_focus(focus)
-        .flex_1()
-        .min_h_0()
-        .children(
-            chat.filter(|chat| chat.asks)
-                .map(|chat| settings::waiting(chat, palette, cx)),
-        )
-        .child(
-            div()
-                .id(name)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(space::S7)
-                .py(space::S6)
-                .child(
-                    v_flex()
-                        .max_w(size::FIGURES)
-                        .gap(space::S6)
-                        .child(sent::head(name, cx))
-                        .child(page.clone()),
-                ),
-        )
-        .into_any_element()
 }

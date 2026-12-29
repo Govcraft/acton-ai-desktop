@@ -5,15 +5,12 @@
 //! suggested. What it says is plain data, so another front end's own list
 //! can be told from this one by reading it.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, FocusHandle, SharedString, div};
+use gpui_kit::{Div, SharedString, div};
 
 use super::back::GoesBack;
 use super::check;
-use super::settings::{self, Behind};
-use super::window::ChatWindow;
 use crate::memory::MemoryView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Changes, Tools};
@@ -255,56 +252,14 @@ fn asking(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
     .collect()
 }
 
-/// The page, in the place of the chat. A chat that waits for the person
-/// says so above it, as it does above the settings.
-pub(super) fn pane(
-    sections: &[Section],
-    chat: Option<&Behind>,
-    focus: &FocusHandle,
-    palette: Palette,
-    cx: &Context<ChatWindow>,
-) -> AnyElement {
-    v_flex()
-        .track_focus(focus)
-        .flex_1()
-        .min_h_0()
-        .children(
-            chat.filter(|chat| chat.asks)
-                .map(|chat| settings::waiting(chat, palette, cx)),
-        )
-        .child(
-            div()
-                .id("help-pane")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(space::S7)
-                .py(space::S6)
-                .child(
-                    v_flex()
-                        .gap(space::S6)
-                        .child(head(cx))
-                        .children(sections.iter().map(|section| drawn(section, palette))),
-                ),
-        )
-        .into_any_element()
-}
+/// The page's name.
+pub const NAME: &str = "What you can do here";
 
-/// The page's name and the way back.
-fn head(cx: &Context<ChatWindow>) -> Div {
-    h_flex()
-        .justify_between()
-        .child(div().typeset(Type::HEADING).child("What you can do here"))
-        .child(
-            Button::new("help-done")
-                .label("Done")
-                .accessibility_label("Back to the chat")
-                .ghost()
-                .xsmall()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.back_to_the_chat(window, cx);
-                })),
-        )
+/// What the page shows under its name.
+pub(super) fn body(sections: &[Section], palette: Palette) -> Div {
+    v_flex()
+        .gap(space::S6)
+        .children(sections.iter().map(|section| drawn(section, palette)))
 }
 
 /// One section: its name, and a row for each thing.
