@@ -542,6 +542,42 @@ async fn the_questions_are_asked_once_the_person_said_yes() -> Outcome {
     rig.close().await
 }
 
+/// The provider may charge for a request whose connection was lost, so what
+/// the others cost is the least it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_started_over_has_no_plain_cost() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let model = MockServer::start(vec![
+        Round::breaks_off("There are"),
+        Round::text("There are three.").with_usage(1_000, 100),
+        Round::text("The oak.").with_usage(1_000, 100),
+    ])
+    .await;
+    let mut asking = rig.open(&model, PRICED).await?;
+    let plan = asking.plan(times(1)).await?;
+    let (view, over) = asking.ask(&plan).await?;
+
+    assert_eq!(standing(view.questions(), Stands::Passed), 2);
+    let results: Vec<_> = view
+        .questions()
+        .iter()
+        .flat_map(Question::results)
+        .collect();
+    let [started_over, whole] = results[..] else {
+        return Err(format!("two answers: {results:?}").into());
+    };
+    assert_eq!(whole.cost_microusd, Some(4_500));
+    assert_eq!(started_over.cost_microusd, None);
+    assert_eq!(started_over.at_least_microusd, Some(4_500));
+    let paid = came::paid(results.iter().copied());
+    assert_eq!((paid.microusd, paid.unknown), (9_000, 1));
+    let summary = &over.of_one().ok_or("it says what came of it")?.summary;
+    assert_eq!((summary.cost_usd, summary.unreported), (None, 1));
+
+    asking.close().await?;
+    rig.close().await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_answers_are_compared_with_the_last() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;

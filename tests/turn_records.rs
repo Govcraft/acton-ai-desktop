@@ -592,6 +592,8 @@ async fn an_answer_that_starts_over_has_only_the_words_of_the_one_that_gave_it()
     };
     assert_eq!((&*news.instead_of, &*news.by.provider), ("first", "other"));
     assert!(news.reason.contains("connection"), "{}", news.reason);
+    // That it answered a part of the turn is not said a second time.
+    assert_eq!(answer.made_with, None);
     engine.shutdown().await?;
 
     let again = opened_again(&library).await?;
@@ -634,6 +636,40 @@ async fn an_answer_that_starts_over_in_vain_has_failed() -> Outcome {
     Ok(())
 }
 
+/// A model on `server` that is paid for by use.
+fn priced(server: &MockServer) -> Fallible<Model> {
+    let config = acton_ai::config::from_str(&format!(
+        "default_provider = \"local\"\n\n{}\n[providers.local.pricing]\n\
+         input_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
+        server.provider_toml("local", "model-a"),
+    ))?;
+    Ok(Model::Configured(Box::new(setup::chat_only(config))))
+}
+
+/// The provider may charge for the request whose connection was lost, so what
+/// the next one cost is not all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_starts_over_costs_at_least_what_is_known() -> Outcome {
+    let whole = Round::text("Elias was a man.").with_usage(30_000, 10_000);
+    let server = MockServer::start(vec![Round::breaks_off("The salt was"), whole]).await;
+    let data = tempfile::tempdir()?;
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = Engine::launch(of(priced(&server)?, &chat, None)).await?;
+
+    let view = ask(&mut bridge, "Who is it about?", 1).await?;
+    assert_eq!(server.request_count(), 2);
+    assert_eq!(view.settled[1].ending, Ending::Complete);
+    let partly = Bill::of(Cost::NotReported, None).at_least(Some(240_000));
+    assert_eq!(billed(&view), Some(partly));
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
 /// An answer that the token limit ended, after a request whose cost is known
 /// and in one whose tokens nobody reported.
 #[tokio::test(flavor = "multi_thread")]
@@ -644,20 +680,12 @@ async fn an_answer_opened_again_is_still_cut_off_and_costs_at_least_what_is_know
         Round::text("Half of").with_finish_reason("length"),
     ])
     .await;
-    let setup = || {
-        let config = acton_ai::config::from_str(&format!(
-            "default_provider = \"local\"\n\n{}\n[providers.local.pricing]\n\
-             input_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
-            server.provider_toml("local", "model-a"),
-        ))?;
-        Fallible::Ok(Model::Configured(Box::new(setup::chat_only(config))))
-    };
     let data = tempfile::tempdir()?;
     let place = Place::File(data.path().join("chats.db"));
     let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
 
     let chat = library.shelf.new_chat(None);
-    let (engine, mut bridge) = Engine::launch(of(setup()?, &chat, None)).await?;
+    let (engine, mut bridge) = Engine::launch(of(priced(&server)?, &chat, None)).await?;
     let view = ask(&mut bridge, "Hello?", 1).await?;
     let partly = Some(Bill::of(Cost::NotReported, None).at_least(Some(240_000)));
     assert_eq!(server.request_count(), 2);
@@ -667,7 +695,7 @@ async fn an_answer_opened_again_is_still_cut_off_and_costs_at_least_what_is_know
 
     // Another engine, which was told of no answer, reads both back.
     let again = opened_again(&library).await?;
-    let (engine, mut bridge) = Engine::launch(of(setup()?, &chat, Some(again))).await?;
+    let (engine, mut bridge) = Engine::launch(of(priced(&server)?, &chat, Some(again))).await?;
     let view = until(&mut bridge, |view| view.settled.len() == 2).await?;
     assert_eq!(&*view.settled[1].text, "Half of");
     assert_eq!(billed(&view), partly);

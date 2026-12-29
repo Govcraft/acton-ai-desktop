@@ -906,7 +906,12 @@ pub fn figures(result: &TrialResult, asked: Option<&Asks>) -> Option<String> {
         return None;
     }
     let took = format::took(Duration::from_millis(result.duration_ms));
-    let cost = result.cost_microusd.map(format::dollars);
+    let is_priced = asked.is_some_and(|asked| asked.priced);
+    let cost = result
+        .cost_microusd
+        .map(format::dollars)
+        .or_else(|| dollars(came::paid([result])))
+        .or_else(|| (is_priced && result.unreported > 0).then(|| "cost not known".to_owned()));
     let cut_off = result
         .cut_off
         .then(|| "cut off at the token limit".to_owned());
@@ -1449,6 +1454,31 @@ mod tests {
                 "small through backup gave the only answer in place of model-a through local, so \
                  this says nothing about that model."
             )
+        );
+    }
+
+    /// A request that broke off may be charged for.
+    #[test]
+    fn a_cost_that_is_not_known_whole_is_never_a_plain_figure() {
+        let mut priced = plan(&["a"], |_| {}).models()[0].clone();
+        let mut broke_off = result(1, true, None);
+        broke_off.unreported = 1;
+        assert_eq!(figures(&broke_off, Some(&priced)).as_deref(), Some("1.2s"));
+        priced.priced = true;
+        assert_eq!(
+            figures(&broke_off, Some(&priced)).as_deref(),
+            Some("1.2s · cost not known")
+        );
+        broke_off.at_least_microusd = Some(20_000);
+        assert_eq!(
+            figures(&broke_off, Some(&priced)).as_deref(),
+            Some("1.2s · at least $0.02")
+        );
+        let mut whole = result(2, true, None);
+        whole.cost_microusd = Some(10_000);
+        assert_eq!(
+            dollars(came::paid([&whole, &broke_off])).as_deref(),
+            Some("at least $0.03")
         );
     }
 
