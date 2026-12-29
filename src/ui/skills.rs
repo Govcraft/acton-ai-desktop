@@ -230,6 +230,11 @@ impl Skills {
         (!sends || fit.call != *self.heard).then(|| format!("{} ", fit.call))
     }
 
+    /// Whether the list is open.
+    pub(super) const fn lists(&self) -> bool {
+        self.list.is_some()
+    }
+
     /// The person closed the list. Whether it was open.
     pub(super) fn close(&mut self) -> bool {
         self.unlist().is_some()

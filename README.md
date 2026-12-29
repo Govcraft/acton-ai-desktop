@@ -14,7 +14,7 @@ The aim is that what works in `acton-ai chat` works here too. [The command and t
 cargo run
 ```
 
-Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` stops the turn in flight. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
+Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` closes what is open, such as the list of models, a question or a page, one with each press. With nothing open it stops the turn in flight. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed, when you left the chat while it ran, or when the app was killed or crashed under it. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
@@ -175,7 +175,7 @@ The model can propose nothing else. For any other setting it is told where in th
 
 ### See and change the settings
 
-**Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
+**Settings**, at the foot of the sidebar, shows what the engine runs on. The name of your setup file under the message box opens the same page, and **Done** or `Esc` goes back to the chat. In a field `Esc` closes the field first. A value you typed and did not use is still in its field when you come back, and until then **Settings** has a dot. An answer that is arriving keeps arriving meanwhile, and the page says what the chat is doing. When the model asks whether a tool may run, nothing goes on until you answer, so the page says so in a box at its top that stays there however far you scroll. A click on the box goes back to the chat, where the question is.
 
 - The head names the setup file and whose it is. The file of the `acton-ai` command is read only where the app has none of its own, and never written to.
 - The settings stand under the engine's own headings: **Model**, **Safety**, **Context** and **Chat**. Each has its name, its value, a sentence on what it does and where the value came from: the app's own file, the `acton-ai` command's file, the default, this run, or an environment variable. When the next start will have something else, the line says what. The list, the names and the wording are the engine's own, not a second reading of the file. A key or token is never shown: the engine says only whether one is set.
@@ -406,7 +406,7 @@ Before a tool writes a file, edits one or runs a command, the window shows what 
 - Characters that do not show, or that change the direction text reads in, are replaced by a visible mark.
 - "Deny and say why" opens a field on the question itself for why not, or what to do instead: "use spaces, not tabs". `Enter` there or "Deny and send" says no and sends your words, which the model reads at once and goes on from. `Esc` or "Back" goes back to the buttons. The call's line then says "declined by you:" and your words, and opening it shows all of them. A chat you open again says the same.
 - Nothing you type in the message box answers the question, and `Enter` there never allows a call. The buttons can be reached with `Tab` and pressed from the keyboard, and none of them has the focus when the question appears.
-- Outside that field `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
+- With no list, field or other question open, `Esc` stops the turn, and a stopped turn's question counts as a no, as does closing the window.
 - A model that is told no often asks for the very same call again at once. After a plain "Deny" you are not asked twice: until your next message the same call is refused for you, and its line says "already declined by you". After a no with words the model may do as you said and ask again, so you are asked again. A different call is asked about as usual.
 
 Your setup can change this in two ways, and the header says so when it does:

@@ -23,7 +23,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, FocusHandle, SharedString, Subscription, Task, Window, div,
+    AnyElement, App, Context, Div, Entity, FocusHandle, SharedString, Subscription, Task, Window,
+    div,
 };
 
 use super::{chrome, format};
@@ -384,6 +385,8 @@ struct Draft {
     purpose: Purpose,
     input: Entity<TextareaState>,
     tags: Entity<InputState>,
+    /// What the two fields held when they opened.
+    had: (SharedString, SharedString),
     _events: [Subscription; 2],
 }
 
@@ -536,9 +539,39 @@ impl FactsPanel {
         cx.notify();
     }
 
-    /// Shows them no more. What was typed and not saved goes with them.
+    /// Whether something is open here that `Esc` closes: a field, or the
+    /// question whether a fact goes.
+    pub(super) const fn has_begun(&self) -> bool {
+        self.showing
+            && (self.draft.is_some() || self.forgetting.is_some() || self.erasing.is_some())
+    }
+
+    /// Whether words were typed here that are not saved.
+    pub(super) fn has_typed(&self, cx: &App) -> bool {
+        self.draft.as_ref().is_some_and(|draft| {
+            draft.input.read(cx).value() != draft.had.0
+                || draft.tags.read(cx).value() != draft.had.1
+        })
+    }
+
+    /// Closes the question or the field that is open.
+    pub(super) fn leave_what_was_begun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.forgetting.take().is_none() && self.erasing.take().is_none() {
+            self.put_away(window, cx);
+        }
+        window.focus(&self.rest, cx);
+        cx.notify();
+    }
+
+    /// Shows them no more. With words that were typed and not saved they
+    /// stay as they are, until the person comes back to them.
     pub(super) fn leave(&mut self, cx: &mut Context<Self>) {
         if !self.showing {
+            return;
+        }
+        if self.has_typed(cx) {
+            self.forgetting = None;
+            self.erasing = None;
             return;
         }
         self.showing = false;
@@ -595,6 +628,7 @@ impl FactsPanel {
         input.update(cx, |input, cx| input.focus(window, cx));
         self.draft = Some(Draft {
             purpose,
+            had: (input.read(cx).value(), tags.read(cx).value()),
             input,
             tags,
             _events: events,

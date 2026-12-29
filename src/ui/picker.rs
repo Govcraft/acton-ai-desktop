@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, ScrollHandle, SharedString, div, px};
+use gpui_kit::{AnyElement, Context, Div, Pixels, ScrollHandle, SharedString, div, px};
 
 use super::account::plan_notice;
 use super::format;
@@ -26,6 +26,15 @@ use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// How tall the list gets before it scrolls.
 const TALLEST: f32 = 340.0;
+
+/// How much of the window's height the list takes at most, so that the end
+/// of the chat, where a question may wait, stays in sight above it.
+const SHARE: f32 = 0.4;
+
+/// How tall the list gets in a window of this height.
+fn tallest(window: Pixels) -> Pixels {
+    px(TALLEST).min(window * SHARE)
+}
 
 /// Everything the list shows.
 pub(super) struct Shown<'a> {
@@ -57,6 +66,8 @@ pub(super) struct Shown<'a> {
     pub(super) answers: &'a str,
     /// Where the list is scrolled to.
     pub(super) scrolled: &'a ScrollHandle,
+    /// How tall the window is.
+    pub(super) window: Pixels,
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -342,7 +353,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .child(efforts(shown, palette, cx));
     v_flex()
         .min_h_0()
-        .max_h(px(TALLEST))
+        .max_h(tallest(shown.window))
         .mx(space::S7)
         .mb(space::S3)
         .rounded(size::RADIUS)
@@ -361,4 +372,15 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .vertical_scrollbar(shown.scrolled),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_leaves_some_of_the_chat_in_a_low_window() {
+        assert_eq!(tallest(px(520.0)), px(208.0));
+        assert_eq!(tallest(px(1200.0)), px(TALLEST));
+    }
 }
