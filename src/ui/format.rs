@@ -839,6 +839,17 @@ pub fn chat_name(chat: &Listed) -> String {
     }
 }
 
+/// The name of a saved chat over the chat itself, where there is more room
+/// than in the list: all of the title it was given, on one line.
+#[must_use]
+pub fn chat_heading(chat: &Listed) -> String {
+    let title = chat.title.as_deref().map(str::trim).unwrap_or_default();
+    title
+        .lines()
+        .next()
+        .map_or_else(|| chat_name(chat), ToOwned::to_owned)
+}
+
 /// The seconds since 1970 of a time as the store writes it: `2026-12-25
 /// 10:05:00`, in UTC. `None` for anything else.
 #[must_use]
@@ -2185,6 +2196,9 @@ mod tests {
         assert_eq!(chat_name(&listed(None, None)), "Untitled chat");
         let long = "word ".repeat(30);
         assert!(chat_name(&listed(None, Some(&long))).ends_with('…'));
+        // Over the chat a title has room for all of its words.
+        assert_eq!(chat_heading(&listed(Some(&long), None)), long.trim());
+        assert_eq!(chat_heading(&listed(Some(" "), Some("hello"))), "hello");
     }
 
     #[test]

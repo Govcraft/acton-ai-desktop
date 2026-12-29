@@ -55,6 +55,7 @@ use super::named::{self, Taken};
 use super::picker::{self, Shown};
 use super::pictures::Hanging;
 use super::plan;
+use super::put_by::{Unsaid, WrittenIn};
 use super::queued::{self, Waits, WaitsFor};
 use super::reason::{self, About, Asked, Reason, Written};
 use super::remedy::{self, Fix};
@@ -99,9 +100,9 @@ use crate::own_model::Comes;
 use crate::plan_first::{self, Guard};
 use crate::records::News;
 use crate::settings::{
-    Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents, Keep,
-    Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding, Takes as SettingTakes,
-    offer,
+    Entry, Feed as SettingsFeed, ForEyes, Intent as SettingsIntent, Intents as SettingsIntents,
+    Keep, Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding,
+    Takes as SettingTakes, offer,
 };
 use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
@@ -315,6 +316,10 @@ pub struct Brought {
     /// Where the chat may be sent without a question, if anything was said
     /// in it.
     pub at: Option<Place>,
+    /// The other chats in which something waits that was not sent.
+    pub(super) waits_in: HashSet<WrittenIn>,
+    /// What was typed for a setting and not used.
+    pub(super) setting: Option<TypedSetting>,
 }
 
 impl Brought {
@@ -607,6 +612,11 @@ pub struct ChatWindow {
     /// What came along in the message box that names files of the folder
     /// before this one.
     names: Vec<String>,
+    /// The other chats in which something waits that was not sent.
+    waits_in: HashSet<WrittenIn>,
+    /// What was typed for a setting in the window before this one, until
+    /// its field is open again.
+    setting_before: Option<TypedSetting>,
     /// Whether a saved chat is being read to go on with.
     fetching: bool,
     /// The model the person picked a moment ago, until the engine says
@@ -660,6 +670,17 @@ struct Editing {
     /// What the fields held when they opened.
     had: String,
     _events: Vec<Subscription>,
+}
+
+/// What is typed for a setting and not used yet, for the window after this
+/// one.
+#[derive(Clone, Debug)]
+pub(super) struct TypedSetting {
+    key: Arc<str>,
+    /// The value, or the first of the two amounts.
+    first: String,
+    /// The second amount.
+    second: Option<String>,
 }
 
 /// The field for the word of a change the engine holds. It starts empty
@@ -776,6 +797,7 @@ impl ChatWindow {
                         this.reveal.show(&asked.key);
                     }
                     this.settings = view;
+                    this.bring_back_a_setting(window, cx);
                     this.close_a_change_that_was_made();
                     this.field_for_a_held_change(window, cx);
                     cx.notify();
@@ -851,6 +873,8 @@ impl ChatWindow {
             from,
             typed,
             at,
+            waits_in,
+            setting,
         } = brought;
         // What this window had of the chat knows more than what is kept: the
         // drafts too. Without either, the turns say all there is.
@@ -1081,6 +1105,8 @@ impl ChatWindow {
             opens_at: None,
             from,
             names,
+            waits_in,
+            setting_before: setting,
             fetching: false,
             handed: None,
             turns: first,
@@ -1108,6 +1134,7 @@ impl ChatWindow {
             this.ask_about(at, paste, window, cx);
         }
         this.put_pictures(pictures, false, window, cx);
+        this.bring_back_a_setting(window, cx);
         cx.on_release(|this, cx| {
             this.take_pictures(cx);
             this.hung.clear(cx);
@@ -2119,6 +2146,63 @@ impl ChatWindow {
             return;
         }
         self.choosing = None;
+        let entry = entry.clone();
+        let editing = Self::editing(&entry, None, window, cx);
+        // The value it has is selected, so typing takes its place.
+        editing.fields.first.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.editing = Some(editing);
+        self.reveal.show(key);
+        cx.notify();
+    }
+
+    /// Opens the field with what was typed in the window before this one,
+    /// once the settings are there. The page stays as it is, and so does
+    /// the keyboard.
+    fn bring_back_a_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut entries = self.settings.entries.iter();
+        let Some(entry) = self
+            .setting_before
+            .as_ref()
+            .and_then(|typed| entries.find(|entry| entry.key == typed.key))
+            .cloned()
+        else {
+            return;
+        };
+        let typed = self.setting_before.take();
+        if self.editing.is_none() {
+            self.editing = Some(Self::editing(&entry, typed, window, cx));
+        }
+    }
+
+    /// What is typed for a setting and not used yet, for the window after
+    /// this one.
+    pub(super) fn typed_setting(&self, cx: &App) -> Option<TypedSetting> {
+        let editing = self.editing.as_ref();
+        let typed = editing
+            .filter(|_| self.has_typed_a_setting(cx))
+            .map(|editing| TypedSetting {
+                key: Arc::clone(&editing.key),
+                first: editing.fields.first.read(cx).value().to_string(),
+                second: editing
+                    .fields
+                    .second
+                    .as_ref()
+                    .map(|second| second.read(cx).value().to_string()),
+            });
+        typed.or_else(|| self.setting_before.clone())
+    }
+
+    /// The fields for a new value of `entry`, with the value it has in them
+    /// or with what was `typed` before.
+    fn editing(
+        entry: &Entry,
+        typed: Option<TypedSetting>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Editing {
         let has = entry.value.as_deref().unwrap_or_default();
         let (first, second) = match entry.takes {
             SettingTakes::Price => {
@@ -2126,6 +2210,13 @@ impl ChatWindow {
                 (input.to_owned(), Some(output.to_owned()))
             }
             _ => (has.to_owned(), None),
+        };
+        let had = second
+            .as_deref()
+            .map_or_else(|| first.clone(), |second| Price::typed(&first, second));
+        let (first, second) = match typed {
+            Some(typed) => (typed.first, second.map(|has| typed.second.unwrap_or(has))),
+            None => (first, second),
         };
         let takes = SharedString::from(settings::takes_line(&entry.takes));
         let mut events = Vec::new();
@@ -2150,19 +2241,12 @@ impl ChatWindow {
             first: field(first),
             second: second.map(field),
         };
-        // The value it has is selected, so typing takes its place.
-        fields.first.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-        self.editing = Some(Editing {
-            key: Arc::clone(key),
-            had: fields.written(cx),
+        Editing {
+            key: Arc::clone(&entry.key),
+            had,
             fields,
             _events: events,
-        });
-        self.reveal.show(key);
-        cx.notify();
+        }
     }
 
     /// Enter in a field of the setting that is open: on to the second
@@ -3686,13 +3770,6 @@ impl ChatWindow {
         self.beside.unsent().collect()
     }
 
-    /// The pictures of everything that was not sent: of the messages that
-    /// wait, and the ones beside the message box.
-    pub(super) fn unsent_pictures(&self) -> Vec<Unsent> {
-        let waiting = queued::pictures(self.queue.waiting()).map(Unsent::Ready);
-        waiting.chain(self.beside.unsent()).collect()
-    }
-
     /// Puts `text` in the message box, with the cursor behind it.
     fn write(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = SharedString::from(text.to_owned());
@@ -3990,13 +4067,28 @@ impl ChatWindow {
         named.into_iter().map(|paste| (None, paste)).collect()
     }
 
-    /// `text` on its way to another folder than the one the tools work in.
-    /// The answer reads the disk, so it is not for the window's own thread.
-    pub(super) fn taking_from_here(&self, text: String) -> impl FnOnce() -> Taken + Send + use<> {
+    /// The chat that is open, as what is written in it is kept. One that
+    /// is not in the list and won't be can't be gone back to, so its words
+    /// go on to the next new chat.
+    pub(super) fn written_in(&self) -> WrittenIn {
+        let open = self.open_chat.clone();
+        open.filter(|_| self.listed().is_some() || self.cut_short.is_some())
+    }
+
+    /// Everything the person wrote in this chat that was not sent: the
+    /// messages that wait, and what stands in the message box.
+    pub(super) fn unsaid(&self, cx: &App) -> Unsaid {
+        let text = queued::unsent(self.queue.waiting(), self.draft(cx));
         let files = self.picks.as_ref();
-        let pictures = files.map_or_else(Vec::new, |files| files.drops.mentions());
-        let folder = self.tools_folder().map(Path::to_path_buf);
-        move || named::taken(&text, &pictures, folder.as_deref())
+        let waiting = queued::pictures(self.queue.waiting()).map(Unsent::Ready);
+        Unsaid {
+            dropped: self.dropped_in(&text),
+            text,
+            mentions: files.map_or_else(Vec::new, |files| files.drops.mentions()),
+            pictures: waiting.chain(self.beside.unsent()).collect(),
+            names: self.names_from_before(),
+            folder: self.tools_folder().map(Path::to_path_buf),
+        }
     }
 
     /// What the draft names of the folder the window was in before.
@@ -4013,12 +4105,6 @@ impl ChatWindow {
     /// What is typed and not sent.
     pub(super) fn draft(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
-    }
-
-    /// Everything the person wrote that was not sent: the messages that
-    /// wait, and what is typed.
-    pub(super) fn unsent(&self, cx: &App) -> String {
-        queued::unsent(self.queue.waiting(), self.draft(cx))
     }
 
     /// Up or Down was pressed in the message box, before the box has seen
@@ -4613,8 +4699,18 @@ impl ChatWindow {
         Some(name.into())
     }
 
+    /// The open chat as the list has it, once its first turn is saved.
+    fn listed(&self) -> Option<&Listed> {
+        let open = self.open_chat.as_ref()?;
+        self.saved.chats.iter().find(|chat| chat.id == *open)
+    }
+
+    /// The name of the open chat: the title it was given, or how it begins.
     fn title(&self) -> String {
-        format::chat_title(turns::opening(&self.turns).as_deref())
+        self.listed().map_or_else(
+            || format::chat_title(turns::opening(&self.turns).as_deref()),
+            format::chat_name,
+        )
     }
 
     fn title_bar(&self, palette: Palette, cx: &Context<Self>) -> TitleBar {
@@ -4625,15 +4721,12 @@ impl ChatWindow {
     }
 
     fn sidebar(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        // The open chat as the list has it, once its first turn is saved.
-        let listed = self
-            .open_chat
-            .as_ref()
-            .and_then(|open| self.saved.chats.iter().find(|chat| chat.id == *open));
+        let listed = self.listed();
         let shown = sidebar::Shown {
             saved: &self.saved,
             open: listed,
-            title: listed.map_or_else(|| self.title(), format::chat_name),
+            title: self.title(),
+            waits_in: &self.waits_in,
             folder_note: format::folder_note(
                 listed.and_then(|chat| chat.folder.as_deref()),
                 &self.tools,
@@ -4879,7 +4972,10 @@ impl ChatWindow {
                     .min_w(px(72.0))
                     .truncate()
                     .typeset(Type::HEADING)
-                    .child(self.title()),
+                    .child(
+                        self.listed()
+                            .map_or_else(|| self.title(), format::chat_heading),
+                    ),
             )
             .child(self.tools_note(palette, cx))
     }
@@ -4914,23 +5010,12 @@ impl ChatWindow {
     fn tools_note(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let note = h_flex().gap(space::S4).items_center().typeset(Type::META);
         match &self.tools {
-            // How the tools are held back is never cut short. The folder
-            // may be: the title bar and every question name it too.
+            // How the tools are held back is never cut short. In which
+            // folder they work stands in the title bar.
             Tools::On { .. } => note
-                .min_w_0()
+                .flex_none()
                 .text_color(palette.mute)
-                .child(
-                    div()
-                        .flex_none()
-                        .child(format!("tools: {}", self.tools.label())),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(320.0))
-                        .truncate()
-                        .child(format!("· in {}", self.folder)),
-                ),
+                .child(format!("tools: {}", self.tools.label())),
             Tools::Off(why) => note
                 .flex_none()
                 .child(div().text_color(palette.warn).child(why.label()))

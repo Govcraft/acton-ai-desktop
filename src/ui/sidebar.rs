@@ -15,6 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{ClipboardItem, Context, Div, Entity, SharedString, Stateful, div};
 
 use super::found::{self, Finding, Found};
+use super::put_by::WrittenIn;
 use super::window::{ChatWindow, Way};
 use super::{calling, format};
 use crate::library::{ChatId, LibraryView, Listed};
@@ -29,6 +30,8 @@ pub(super) struct Shown<'a> {
     pub(super) open: Option<&'a Listed>,
     /// The name of the chat that is open: its title, or how it begins.
     pub(super) title: String,
+    /// The other chats in which something waits that was not sent.
+    pub(super) waits_in: &'a HashSet<WrittenIn>,
     /// Where the open chat was started, when that is another folder than
     /// the one this window's tools work in.
     pub(super) folder_note: Option<String>,
@@ -300,6 +303,14 @@ fn row(
                 .text_color(palette.mute)
                 .child(format::entry_meta(chat, shown.now)),
         )
+        .when(shown.waits_in.contains(&Some(chat.id.clone())), |row| {
+            row.child(
+                div()
+                    .typeset(Type::META)
+                    .text_color(palette.brand)
+                    .child("a message not sent yet"),
+            )
+        })
         .child(
             h_flex()
                 .gap(space::S1)
@@ -571,6 +582,7 @@ fn all(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Vec<Div
 pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     // A chat in which nothing was said is a new chat already.
     let fresh = shown.turns == 0;
+    let waits = shown.waits_in.contains(&None);
     let list = v_flex()
         .id("saved-chats")
         .flex_1()
@@ -591,11 +603,16 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .gap(space::S3)
         .child(
             Button::new("new-chat")
-                .label("New chat")
+                .label(if waits { "New chat •" } else { "New chat" })
                 .tooltip(if shown.moving {
                     "In a moment. This chat is still being changed."
                 } else if fresh {
                     "This is a new chat already."
+                } else if waits && shown.asks {
+                    "Goes back to the new chat with the message you have not sent. Asks first, \
+                     because something still runs."
+                } else if waits {
+                    "Goes back to the new chat with the message you have not sent."
                 } else if shown.asks {
                     "Starts a chat with nothing in it. Asks first, because something still runs."
                 } else {

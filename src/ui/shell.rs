@@ -13,6 +13,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window, div, px};
 
 use super::account::Picked;
+use super::named::taken;
+use super::put_by::{PutBy, Unsaid, WrittenIn};
 use super::window::{
     Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen,
     NewChat, Reasoning,
@@ -80,9 +82,11 @@ pub struct Shell {
     /// It is kept until an engine has started, so a start that fails does
     /// not end the chat and costs it nothing it had.
     between: Option<Between>,
-    /// What the next chat window has from the last one: above all what the
-    /// person had written and not sent when that was replaced.
+    /// What the next chat window has from the ones before it: above all what
+    /// the person had written in its chat and not sent.
     brought: Brought,
+    /// What the person had written in the chats the window has left.
+    put_by: PutBy,
     /// Looks for what the draft names in the folder the window left, and
     /// puts it into `brought`. The next chat window waits for it.
     naming: Option<Task<()>>,
@@ -114,6 +118,7 @@ impl Shell {
             start,
             between: None,
             brought: Brought::default(),
+            put_by: PutBy::default(),
             naming: None,
             picking: false,
             screen,
@@ -207,29 +212,43 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
-    /// What a window brings along for another chat than the one it has.
-    fn another_chat(chat: &ChatWindow, cx: &App) -> Brought {
-        let draft = chat.unsent(cx);
-        Brought {
-            dropped: chat.dropped_in(&draft),
-            draft,
-            pictures: chat.unsent_pictures(),
-            names: chat.names_from_before(),
-            at: chat.opens_at(),
+    /// Leaves `chat` for the chat `to`, whose engine works in `folder`.
+    /// What the person had written in the one is put by, and what they had
+    /// written in the other is brought back. A new chat with nothing said
+    /// in it that goes to another folder is still that chat.
+    fn leave_for(
+        &mut self,
+        to: &WrittenIn,
+        folder: Folder,
+        chat: &Entity<ChatWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        let left = chat.read(cx);
+        self.put_by.put(left.written_in(), left.unsaid(cx));
+        let Unsaid {
+            text,
+            dropped,
+            mentions,
+            pictures,
+            names,
+            folder: before,
+        } = self.put_by.take(to);
+        self.brought = Brought {
+            draft: text,
+            dropped,
+            pictures,
+            names,
+            at: left.opens_at(),
+            setting: left.typed_setting(cx),
             ..Brought::default()
-        }
-    }
-
-    /// Goes to `folder` with the next engine, and brings along what the
-    /// person had written in `chat`.
-    fn move_to(&mut self, folder: Folder, chat: &Entity<ChatWindow>, cx: &mut Context<Self>) {
-        self.brought = Self::another_chat(chat.read(cx), cx);
-        if folder != self.start.folder {
+        };
+        if before.is_some() && before.as_ref() != folder.as_ref().ok() {
             // What the draft names behind an `@` was picked in the folder
-            // the window leaves. The disk may be a slow one, so the window
+            // it was written in. The disk may be a slow one, so the window
             // looks beside its own work, while the next engine starts.
-            let taking = chat.read(cx).taking_from_here(self.brought.draft.clone());
-            let looking = cx.background_spawn(async move { taking() });
+            let text = self.brought.draft.clone();
+            let looking =
+                cx.background_spawn(async move { taken(&text, &mentions, before.as_deref()) });
             self.naming = Some(cx.spawn(async move |this, cx| {
                 let taken = looking.await;
                 let _ = this.update(cx, |this, _| this.brought.takes(taken));
@@ -250,6 +269,8 @@ impl Shell {
             from: chat.came_from(),
             typed: chat.sent_here(),
             at: chat.stands_at(),
+            setting: chat.typed_setting(cx),
+            ..Brought::default()
         }
     }
 
@@ -268,7 +289,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.move_to(folder, chat, cx);
+        self.leave_for(&None, folder, chat, cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
@@ -285,7 +306,7 @@ impl Shell {
         let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
             return;
         };
-        self.brought = Self::another_chat(chat.read(cx), cx);
+        self.leave_for(&None, self.start.folder.clone(), chat, cx);
         let opening = engine::reopen(
             shutdown,
             self.start.source.clone(),
@@ -389,7 +410,7 @@ impl Shell {
         // It was looked at when the chat was read, and after a question.
         let to = folder.map_or_else(|| from.clone(), Ok);
         let moves = to != from;
-        self.move_to(to, chat, cx);
+        self.leave_for(&Some(reopened.chat.id().clone()), to, chat, cx);
         self.brought.from = moves.then_some(from);
         let carried = Carried::from(reopened);
         self.between = Some(Between::new(carried.clone(), None));
@@ -521,7 +542,10 @@ impl Shell {
                             gone,
                         };
                         let account = this.start.account.clone();
-                        let brought = std::mem::take(&mut this.brought);
+                        let brought = Brought {
+                            waits_in: this.put_by.chats(),
+                            ..std::mem::take(&mut this.brought)
+                        };
                         let chat = cx.new(|cx| {
                             ChatWindow::new(behind, account.as_ref(), chats, brought, window, cx)
                         });
