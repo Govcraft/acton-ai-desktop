@@ -26,13 +26,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Div, Hsla, SharedString, Task, WeakEntity, Window, div,
-    relative,
+    AnyElement, Context, Div, Hsla, SharedString, Task, WeakEntity, Window, div, relative,
 };
 
 use super::calls::{block, label};
 use super::check::{said, two_lines};
 use super::choice::one_of;
+use super::copy::CopyButton;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
 use super::{chrome, format, sent};
@@ -49,6 +49,9 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// What asking would do, as a part of the page that is brought into view.
 const PLAN: &str = "plan";
+
+/// The box that asks whether the questions may go to a new place, as another.
+const PLACE: &str = "place";
 
 /// The page, without its name and the way back.
 pub(super) struct KeptPage {
@@ -252,7 +255,7 @@ impl KeptPage {
         let is_preparing = matches!(self.view.stage, Stage::Preparing);
         let way = |id: SharedString, name: SharedString, asked_as: AskedAs| {
             let is_picked = choice.asked_as == asked_as;
-            one_of(Button::new(id).label(name).xsmall(), is_picked, palette)
+            one_of(Button::new(id).label(name).small(), is_picked, palette)
                 .disabled(is_preparing)
                 .on_click(cx.listener(move |this, _, _, _| {
                     let asked_as = asked_as.clone();
@@ -273,7 +276,7 @@ impl KeptPage {
         };
         let how_many = |id: &'static str, name: &'static str, several: bool| {
             one_of(
-                Button::new(id).label(name).xsmall(),
+                Button::new(id).label(name).small(),
                 choice.several == several,
                 palette,
             )
@@ -288,7 +291,7 @@ impl KeptPage {
                 .label(label)
                 .accessibility_label(says)
                 .outline()
-                .xsmall()
+                .small()
                 .disabled(is_preparing || to == times)
                 .on_click(cx.listener(move |this, _, _, _| {
                     this.choose(|choice| choice.times = to);
@@ -365,7 +368,7 @@ impl KeptPage {
     /// Whether the tools work in the project's folder or in copies of it.
     fn where_tools_work(&self, in_copies: bool, palette: Palette, cx: &Context<Self>) -> Div {
         let side = |id: &'static str, name: &'static str, sets: bool| {
-            let button = Button::new(id).label(name).xsmall();
+            let button = Button::new(id).label(name).small();
             one_of(button, in_copies == sets, palette).on_click(cx.listener(
                 move |this, _, _, _| {
                     this.choose(|choice| choice.in_copies = sets);
@@ -457,7 +460,20 @@ impl KeptPage {
             let not_yet = beside_words::not_yet(&open);
             return v_flex()
                 .gap(space::S3)
-                .children(not_yet.map(|not_yet| said(not_yet, palette.warn)))
+                .children(not_yet.map(|not_yet| {
+                    // The box that asks can be anywhere under a long plan.
+                    let show = self.reveal.shower(PLACE);
+                    let there = Button::new("kept-place")
+                        .label("Go to that question")
+                        .outline()
+                        .small()
+                        .on_click(move |_, window, _| show(window));
+                    h_flex()
+                        .flex_wrap()
+                        .gap(space::S3)
+                        .child(said(not_yet, palette.warn))
+                        .child(there)
+                }))
                 .child(foot_row().child(look.outline()).child(yes));
         }
         let note = match (lacks, &self.view.stage) {
@@ -519,7 +535,7 @@ impl KeptPage {
         let quiet = |said: String| sent::quiet(said, palette);
         let compare = model.last.as_ref().map(|last| {
             let side = |id: &'static str, name: SharedString, sets: bool| {
-                let button = Button::new(id).label(name).xsmall();
+                let button = Button::new(id).label(name).small();
                 one_of(button, compares == sets, palette).on_click(cx.listener(
                     move |this, _, _, _| {
                         this.choose(|choice| choice.compares = sets);
@@ -563,7 +579,7 @@ impl KeptPage {
         Button::new("kept-again")
             .label("Ask them again")
             .outline()
-            .xsmall()
+            .small()
             .on_click(cx.listener(|this, _, _, _| {
                 this.intents.send(Intent::Back);
                 this.look_again();
@@ -672,7 +688,7 @@ impl KeptPage {
                 .label(label)
                 .accessibility_label(says)
                 .ghost()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.turn(&place);
                     cx.notify();
@@ -766,7 +782,7 @@ impl KeptPage {
                 .label(label)
                 .accessibility_label(says)
                 .ghost()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.turn_trial(place.clone());
                     cx.notify();
@@ -824,20 +840,16 @@ impl KeptPage {
             Button::new("kept-sent")
                 .label("What the model was sent")
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(move |this, _, _, _| {
                     this.intents.send(Intent::Open(run.clone()));
                 }))
         });
         let record = trial.record.as_ref().map(|record| {
             let path = record.to_string_lossy().into_owned();
-            Button::new("kept-record")
-                .label("Copy the path of its record")
-                .outline()
-                .xsmall()
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                })
+            CopyButton::new("kept-record", "Copy the path of its record", move || {
+                path.clone()
+            })
         });
         v_flex()
             .gap(space::S3)

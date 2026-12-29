@@ -15,8 +15,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{ClipboardItem, Context, Div, EventEmitter, SharedString, Task, Window, div};
+use gpui_kit::{Context, Div, EventEmitter, SharedString, Task, Window, div};
 
+use super::copy::CopyButton;
 use super::format;
 use crate::account::service::NAME;
 use crate::account::{
@@ -130,6 +131,9 @@ pub struct AccountPanel {
     /// Whether the person opened or closed the panel, while what it says
     /// has not moved on. Counts only where it can be one line.
     by_hand: Option<bool>,
+    /// Whether something else in the window comes first, so that signing in
+    /// is not the button that stands out.
+    steps_back: bool,
     _feed: Task<()>,
     /// Draws the waiting time again every second, while there is one.
     clock: Option<Task<()>>,
@@ -153,11 +157,32 @@ impl AccountPanel {
             view: AccountView::default(),
             lists,
             by_hand: None,
+            steps_back: false,
             _feed: listening,
             clock: None,
         };
         panel.show(view, cx);
         panel
+    }
+
+    /// The panel in a window where something else comes first.
+    #[must_use]
+    pub const fn stepping_back(mut self) -> Self {
+        self.steps_back = true;
+        self
+    }
+
+    /// The button that signs in, as the one that stands out unless something
+    /// else does.
+    fn sign_in(&self, label: &'static str, cx: &Context<Self>) -> Button {
+        let button = Self::button("account-sign-in", label, cx, || AccountIntent::SignIn {
+            another: false,
+        });
+        if self.steps_back {
+            button.outline()
+        } else {
+            button.primary()
+        }
     }
 
     /// Draws what the account actor published.
@@ -266,12 +291,7 @@ impl AccountPanel {
                 h_flex()
                     .flex_wrap()
                     .gap(space::S3)
-                    .child(
-                        Self::button("account-sign-in", "Sign in again", cx, || {
-                            AccountIntent::SignIn { another: false }
-                        })
-                        .primary(),
-                    )
+                    .child(self.sign_in("Sign in again", cx))
                     .child(
                         Self::button("account-sign-in-another", "Use another account", cx, || {
                             AccountIntent::SignIn { another: true }
@@ -281,12 +301,7 @@ impl AccountPanel {
             ),
             None => (
                 None,
-                h_flex().child(
-                    Self::button("account-sign-in", "Sign in with ChatGPT", cx, || {
-                        AccountIntent::SignIn { another: false }
-                    })
-                    .primary(),
-                ),
+                h_flex().child(self.sign_in("Sign in with ChatGPT", cx)),
             ),
         };
         v_flex()
@@ -346,17 +361,11 @@ impl AccountPanel {
                     // signs in again while a sign-in is still saved it
                     // also carries their email address as a hint of who
                     // they are. It goes to the clipboard only when asked for.
-                    .child(
-                        Button::new("account-copy-address")
-                            .label("Copy the address")
-                            .outline()
-                            .small()
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    address.to_string(),
-                                ));
-                            }),
-                    )
+                    .child(CopyButton::new(
+                        "account-copy-address",
+                        "Copy the address",
+                        move || address.to_string(),
+                    ))
                     .child(
                         Self::button("account-cancel", "Cancel", cx, || AccountIntent::Cancel)
                             .ghost(),
@@ -401,7 +410,7 @@ impl AccountPanel {
                 .accessibility_label(format!("Use {}", model.name))
                 .tooltip("Starts a chat with this model")
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(move |this, _, _, cx| this.pick(&picked, cx))),
         );
         h_flex()
@@ -453,14 +462,7 @@ impl AccountPanel {
                     "This sign-in does not include permission to use your plan, so \
                              nothing is asked with it. Sign in again and allow plan usage.",
                 ))
-                .child(
-                    h_flex().child(
-                        Self::button("account-sign-in", "Sign in again", cx, || {
-                            AccountIntent::SignIn { another: false }
-                        })
-                        .primary(),
-                    ),
-                );
+                .child(h_flex().child(self.sign_in("Sign in again", cx)));
         }
         // OpenAI asks an app to say this before the first request on a
         // plan. It stays until the person has picked a model under it.

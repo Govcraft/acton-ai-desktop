@@ -814,7 +814,7 @@ impl FactsPanel {
                             .label("Save")
                             .accessibility_label(save)
                             .primary()
-                            .xsmall()
+                            .small()
                             .disabled(self.view.changing)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     )
@@ -823,7 +823,7 @@ impl FactsPanel {
                             .label("Cancel")
                             .accessibility_label("Save nothing")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.put_away(window, cx);
                             })),
@@ -838,7 +838,7 @@ impl FactsPanel {
             Button::new(SharedString::from(format!("{id}-{}", fact.as_ref())))
                 .label(label)
                 .outline()
-                .xsmall()
+                .small()
                 .disabled(self.view.changing)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.forget(fact.clone(), revision, erase, cx);
@@ -858,7 +858,7 @@ impl FactsPanel {
                             .label("Keep")
                             .accessibility_label("Keep this fact")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.forgetting = None;
                                 cx.notify();
@@ -882,7 +882,7 @@ impl FactsPanel {
                 .label(name)
                 .accessibility_label(does)
                 .outline()
-                .xsmall()
+                .small()
                 .selected(on)
                 .on_click(cx.listener(move |this, _, _, cx| this.turn(&pressed, cx)))
         });
@@ -904,7 +904,7 @@ impl FactsPanel {
                     Button::new("facts-all")
                         .label("Show all facts")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.only.clear();
                             this.asked = None;
@@ -936,7 +936,7 @@ impl FactsPanel {
                         .label("Correct")
                         .accessibility_label("Correct this fact")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.write(Some(&to_correct), window, cx);
                         })),
@@ -946,7 +946,7 @@ impl FactsPanel {
                         .label("Forget")
                         .accessibility_label("Forget this fact")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.forgetting = Some(to_forget.clone());
                             this.asked = None;
@@ -962,7 +962,7 @@ impl FactsPanel {
                             "Show the history of this fact"
                         })
                         .ghost()
-                        .xsmall()
+                        .small()
                         .selected(read)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.read((!read).then(|| this_one.clone()), cx);
@@ -1022,7 +1022,7 @@ impl FactsPanel {
                         .label("Try again")
                         .accessibility_label("Try to read the history again")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, _| {
                             this.intents.send(Intent::ShowPast(true));
                         })),
@@ -1051,7 +1051,7 @@ impl FactsPanel {
                 Button::new(SharedString::from(format!("past-erase-{id}")))
                     .label("Erase what it said")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.erasing = Some(to_erase.clone());
                         this.asked = None;
@@ -1070,7 +1070,7 @@ impl FactsPanel {
                             .label("Erase")
                             .accessibility_label("Erase what this fact said")
                             .outline()
-                            .xsmall()
+                            .small()
                             .disabled(self.view.changing)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.erase(to_erase.clone(), cx);
@@ -1081,7 +1081,7 @@ impl FactsPanel {
                             .label("Keep")
                             .accessibility_label("Keep what this fact said")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.erasing = None;
                                 cx.notify();
@@ -1096,7 +1096,7 @@ impl FactsPanel {
             Button::new("past-hide")
                 .label("Back to the facts")
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(|this, _, _, cx| this.read(None, cx))),
         );
         let page = v_flex().gap(space::S4).child(back);
@@ -1126,7 +1126,7 @@ impl FactsPanel {
                     Button::new("past-older")
                         .label("Show older changes")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.lines += LINES;
                             cx.notify();
@@ -1161,7 +1161,7 @@ impl FactsPanel {
                                     "Show the other projects"
                                 })
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.elsewhere = !this.elsewhere;
                                     cx.notify();
@@ -1199,7 +1199,7 @@ impl FactsPanel {
                         Button::new("fact-add")
                             .label("Add a fact")
                             .outline()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.write(None, window, cx);
                             })),
@@ -1208,7 +1208,7 @@ impl FactsPanel {
                         Button::new("past-show")
                             .label("Show what was changed")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.read(Some(Reading::All), cx);
                             })),
@@ -1218,7 +1218,7 @@ impl FactsPanel {
                             .label("Save to a file…")
                             .accessibility_label("Save the facts and their history to a file")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .disabled(self.view.to_file == Some(ToFile::Writing))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_to_a_file(window, cx);
@@ -1253,7 +1253,7 @@ impl FactsPanel {
                         .label("Try again")
                         .accessibility_label("Try to read what is remembered again")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| this.show(cx))),
                 ),
             )
@@ -1286,7 +1286,7 @@ impl Render for FactsPanel {
                     Button::new("facts-show")
                         .label("Show what is remembered")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| this.show(cx))),
                 ),
             );
@@ -1295,7 +1295,7 @@ impl Render for FactsPanel {
             Button::new("facts-hide")
                 .label("Hide what is remembered")
                 .ghost()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
         );
         let body = match (&self.view.unread, &self.view.facts) {

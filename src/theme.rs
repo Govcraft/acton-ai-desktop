@@ -363,6 +363,8 @@ pub mod size {
     pub const WORDMARK_SQUARE: Pixels = px(4.0);
     /// One square of the wordmark on the start screen.
     pub const WORDMARK_SQUARE_LARGE: Pixels = px(9.0);
+    /// The room over the code of a block, for its language and its button.
+    pub const CODE_HEAD: Pixels = px(36.0);
     /// How far an answer sits in from its question's mark.
     pub const INDENT: Pixels = px(22.0);
     /// The least width the words of a line over the message box get. With less

@@ -12,7 +12,7 @@ use gpui_kit::{Context, Div, Pixels, SharedString, div};
 
 use super::beside_words::{self as words, Figures, Shows};
 use super::words::left;
-use super::{KeptPage, Rows, bar, headline, slow, waiting};
+use super::{KeptPage, PLACE, Rows, bar, headline, slow, waiting};
 use crate::evals::came::Stands;
 use crate::evals::desk::Intent;
 use crate::evals::plan::{Asks, Choice, Picked, Plan};
@@ -82,7 +82,7 @@ impl KeptPage {
         let add = Button::new("kept-add")
             .label("Add a model")
             .outline()
-            .xsmall()
+            .small()
             .disabled(is_preparing)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.adds = !this.adds;
@@ -128,7 +128,7 @@ impl KeptPage {
             .label(format!("effort: {effort}"))
             .accessibility_label(format!("The effort of {called}: {effort}"))
             .outline()
-            .xsmall()
+            .small()
             .disabled(is_preparing)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.levels = (this.levels != Some(at)).then_some(at);
@@ -139,7 +139,7 @@ impl KeptPage {
             .label("Remove")
             .accessibility_label(format!("Do not compare {called}, effort {effort}"))
             .ghost()
-            .xsmall()
+            .small()
             .disabled(is_preparing)
             .on_click(cx.listener(move |this, _, _, _| {
                 this.levels = None;
@@ -163,7 +163,7 @@ impl KeptPage {
                 let button = Button::new(SharedString::from(format!("kept-level-{at}-{id}")))
                     .label(label.clone())
                     .accessibility_label(format!("Ask {called} with effort {label}"))
-                    .xsmall()
+                    .small()
                     .disabled(is_preparing);
                 one_of(button, effort == pick.effort, palette).on_click(cx.listener(
                     move |this, _, _, _| {
@@ -207,7 +207,7 @@ impl KeptPage {
             .label("Add")
             .accessibility_label(format!("Compare {} too", offer.name))
             .outline()
-            .xsmall()
+            .small()
             .disabled(is_preparing)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.add(&provider);
@@ -273,10 +273,15 @@ impl KeptPage {
         let how = words::how(plan, chrome::home().as_deref());
         let how = v_flex().gap(space::S3).children(how.into_iter().map(quiet));
         let open = self.view.unsettled();
-        let places = open
-            .iter()
-            .enumerate()
-            .map(|(at, place)| self.may_send(at, plan, place, palette, cx));
+        let places = open.iter().enumerate().map(|(at, place)| {
+            let asks = self.may_send(at, plan, place, palette, cx);
+            // The foot of the page leads to the first of them.
+            if at == 0 {
+                self.reveal.part(PLACE, asks)
+            } else {
+                asks
+            }
+        });
         v_flex()
             .gap(space::S4)
             .child(
@@ -305,14 +310,14 @@ impl KeptPage {
         let send = Button::new(SharedString::from(format!("kept-send-{at}")))
             .label("Send them there")
             .outline()
-            .xsmall()
+            .small()
             .on_click(cx.listener(move |this, _, _, _| {
                 this.intents.send(Intent::SendThere(there.clone()));
             }));
         let leave = Button::new(SharedString::from(format!("kept-leave-{at}")))
             .label(words::leave_out(plan, place))
             .outline()
-            .xsmall()
+            .small()
             .on_click(cx.listener(move |this, _, _, _| {
                 this.levels = None;
                 this.intents.send(Intent::LeaveOut(not_there.clone()));
@@ -346,7 +351,7 @@ impl KeptPage {
             .label(label)
             .accessibility_label(says)
             .ghost()
-            .xsmall()
+            .small()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.unfolded.remove(&at) {
                     this.unfolded.insert(at);

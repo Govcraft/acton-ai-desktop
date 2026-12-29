@@ -360,7 +360,7 @@ pub fn not_yet(open: &[&NewPlace]) -> Option<String> {
     let places: Vec<String> = open.iter().map(there).collect();
     (!places.is_empty()).then(|| {
         format!(
-            "You can start once you have said in the box above whether the questions may go to {}.",
+            "You can start once you have said whether the questions may go to {}.",
             listed(&places)
         )
     })
@@ -1077,8 +1077,7 @@ mod tests {
         assert_eq!(
             not_yet(&one.unsettled(&[])).as_deref(),
             Some(
-                "You can start once you have said in the box above whether the questions may go to \
-                 api.example.com."
+                "You can start once you have said whether the questions may go to api.example.com."
             )
         );
         assert_eq!(not_yet(&one.unsettled(std::slice::from_ref(&at))), None);

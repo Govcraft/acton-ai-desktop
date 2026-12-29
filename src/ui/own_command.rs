@@ -14,11 +14,12 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString,
-    StrikethroughStyle, StyledText, UnderlineStyle, div, px,
+    Div, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString, StrikethroughStyle, StyledText,
+    UnderlineStyle, div, px,
 };
 
 use super::calls::{CallKey, Tooling};
+use super::copy::CopyButton;
 use super::format;
 use super::transcript::mark;
 use crate::chat::{EntryId, Row, RunningView};
@@ -136,21 +137,15 @@ fn printed(id: &EntryId, output: &Output, turn: usize, tooling: &Tooling, palett
             .label(label)
             .accessibility_label(format!("{says}: turn {turn}"))
             .outline()
-            .xsmall()
+            .small()
             .on_click(move |_, _, cx| {
                 // Fails only when the window has closed.
                 let _ = window.update(cx, |this, cx| this.unfold(key.clone(), Some(turn), cx));
             })
     });
     let copied = output.clone();
-    let copy = Button::new(SharedString::from(format!("{key}-copy")))
-        .label("Copy")
-        .accessibility_label(format!("Copy the output: turn {turn}"))
-        .outline()
-        .xsmall()
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copied.text()));
-        });
+    let copy = CopyButton::new(format!("{key}-copy"), "Copy", move || copied.text())
+        .spoken(format!("Copy the output: turn {turn}"));
     v_flex()
         .pl(size::INDENT)
         .gap(space::S3)

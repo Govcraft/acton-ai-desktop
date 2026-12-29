@@ -131,7 +131,7 @@ fn read(change: &PromptChange, open: bool, cx: &Context<CheckPage>) -> Button {
     Button::new(id)
         .label(if open { "Hide" } else { "Show the change" })
         .ghost()
-        .xsmall()
+        .small()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.asked.reads = (!open).then(|| Reading::new(&change));
             cx.notify();

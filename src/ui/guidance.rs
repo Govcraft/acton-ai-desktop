@@ -201,7 +201,7 @@ pub(super) fn news(
                         .label("Got it")
                         .accessibility_label("Got it: an AGENTS.md is not used")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.has_read_about_files(told.clone(), cx);
                         })),
@@ -431,7 +431,7 @@ pub(super) fn list(
             .children(button.map(|button| {
                 div()
                     .flex_none()
-                    .child(button.outline().xsmall().disabled(view.keeping))
+                    .child(button.outline().small().disabled(view.keeping))
             }))
     });
     let unused = view.left_out.iter().map(|file| {

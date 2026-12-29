@@ -88,7 +88,7 @@ pub fn title(standing: Standing, folder: &str) -> String {
 fn standing_words(standing: Standing) -> Option<&'static str> {
     match standing {
         Standing::Working => Some("Working"),
-        Standing::NeedsAnswer => Some("Needs your answer"),
+        Standing::NeedsAnswer => Some("Waits on you"),
         Standing::Finished => Some("Finished"),
         Standing::Failed => Some("Failed"),
         _ => None,
@@ -195,9 +195,6 @@ mod tests {
     #[test]
     fn a_quiet_chat_has_no_mark() {
         assert_eq!(standing_words(Standing::Quiet), None);
-        assert_eq!(
-            standing_words(Standing::NeedsAnswer),
-            Some("Needs your answer")
-        );
+        assert_eq!(standing_words(Standing::NeedsAnswer), Some("Waits on you"));
     }
 }

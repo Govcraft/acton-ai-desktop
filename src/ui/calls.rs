@@ -410,10 +410,7 @@ pub fn shape(tool: &ToolCall) -> u8 {
 /// The mark at the start of a call's line.
 fn standing_mark(standing: Standing, palette: Palette) -> AnyElement {
     match standing {
-        Standing::Running => Spinner::new()
-            .xsmall()
-            .color(palette.ink)
-            .into_any_element(),
+        Standing::Running => Spinner::new().small().color(palette.ink).into_any_element(),
         Standing::Asking => mark(palette.warn, true).into_any_element(),
         Standing::Succeeded => mark(palette.ok, true).into_any_element(),
         Standing::Failed => mark(palette.bad, false).into_any_element(),
@@ -615,7 +612,7 @@ pub(super) fn extent_note(
             .label(text)
             .accessibility_label(format!("{verb} the {} {what}", shown::name(whose)))
             .outline()
-            .xsmall()
+            .small()
             .on_click(move |_, _, cx| {
                 let _ = window.update(cx, |this, cx| this.unfold(call.clone(), turn, cx));
             })
@@ -956,19 +953,15 @@ pub fn call(
         let toggled = key.clone();
         // The whole line opens the call for a pointer. The button does the
         // same for the keyboard and for a screen reader.
-        let (verb, pressed) = if opened {
-            ("Close", "close")
-        } else {
-            ("Open", "open")
-        };
+        let verb = if opened { "Close" } else { "Open" };
         let by_button = (window.clone(), toggled.clone());
         line.cursor_pointer()
             .child(
                 Button::new(SharedString::from(format!("{key}-toggle")))
-                    .label(pressed)
+                    .label(verb)
                     .accessibility_label(format!("{verb} {}", spoken(&tool.name)))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .on_click(move |_, _, cx| {
                         // The line under the button hears the same click,
                         // and would close what this opened.
