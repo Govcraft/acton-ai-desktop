@@ -500,7 +500,7 @@ impl KeptPage {
                         figure(size::COLUMN, figures.took),
                     ]
                 });
-                let not_judged = words::not_judged(finished);
+                let not_judged = words::not_judged(finished, asked);
                 let not_kept = words::not_kept(&self.view, asked, over);
                 Some(
                     row(palette)

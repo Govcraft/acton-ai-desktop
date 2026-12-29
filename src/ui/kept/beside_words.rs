@@ -18,15 +18,15 @@ use acton_ai::session::note::NewPlace;
 
 use super::words::{
     answers, are_in, dollars, ended_early, how_often, in_copies, left_out, likely, listed,
-    not_copied, not_written, notice, questions, spent, stops, tools, were_not_sent, when,
+    not_copied, not_written, notice, questions, reason, spent, stops, tools, were_not_sent, when,
+    why_not_sent,
 };
 use crate::account::choice::Effort;
 use crate::evals::came::{self, Question};
 use crate::evals::plan::{AskedAs, Asks, Choice, Lacks, Plan, Whom};
 use crate::evals::state::{Asked, Ending, EvalsView, Over, Turn};
 use crate::models::{self, Offer, Place};
-use crate::trust::shown::one_line;
-use crate::ui::check::run_words::{LINE_MAX, place, sentence};
+use crate::ui::check::run_words::{place, sentence};
 use crate::ui::format;
 
 /// The most pairs that are named one by one where little is to say of them.
@@ -405,7 +405,9 @@ pub fn headline(view: &EvalsView, plan: &Plan, over: &Over) -> (String, bool) {
     let all = plan.models().len();
     let finished = over.of_several().map_or(&[][..], |over| &over.finished);
     let whole = finished.len();
-    let some_missing = finished.iter().any(|one| not_judged(one).is_some());
+    let some_missing = finished
+        .iter()
+        .any(|one| one.summary.answers().not_judged > 0);
     match whole {
         0 => ("No model answered every question.".to_owned(), true),
         // What could not be judged was asked, and was not answered.
@@ -531,7 +533,7 @@ fn untold(summary: &Summary) -> (usize, usize) {
 
 /// That some answers of a model could not be judged or were not sent, so
 /// that a provider that was down doesn't read as a worse model.
-pub fn not_judged(results: &CandidateResults) -> Option<String> {
+pub fn not_judged(results: &CandidateResults, asked: &Asked) -> Option<String> {
     let Answers {
         right,
         judged,
@@ -539,9 +541,11 @@ pub fn not_judged(results: &CandidateResults) -> Option<String> {
         ..
     } = results.summary.answers();
     let (untold, unsent) = untold(&results.summary);
+    let trials = asked.questions.iter().flat_map(Question::results);
+    let why = why_not_sent(trials).map_or_else(String::new, |why| format!(" {why}"));
     (not_judged > 0).then(|| {
         format!(
-            "{right} of {judged} judged {} passed, {}.",
+            "{right} of {judged} judged {} passed, {}.{why}",
             if judged == 1 { "answer" } else { "answers" },
             lacking(untold, unsent, |number| number.to_string())
         )
@@ -567,7 +571,10 @@ pub fn figures_note(results: &LineupResults, plan: &Plan) -> String {
         format!("In brackets is where the share would most likely be {more}. ")
     });
     let each = plan.models().first().map_or(0, |asks| asks.trials);
-    let some_missing = results.finished.iter().any(|one| not_judged(one).is_some());
+    let some_missing = results
+        .finished
+        .iter()
+        .any(|one| one.summary.answers().not_judged > 0);
     let took = if each == 1 {
         String::new()
     } else if some_missing {
@@ -768,16 +775,11 @@ pub fn unfinished(asks: &Asks, asked: &Asked, over: &Over) -> Option<String> {
     };
     Some(match why {
         Some(WhyNotFinished::NothingJudged { why }) => {
-            let why = sentence(&one_line(why, LINE_MAX));
+            let why = reason(why);
             let of = answers(of);
             match asked.not_sent() {
                 0 => format!("None of its {of} could be judged. {why}"),
-                // The engine's words are about what was not sent then.
-                unsent if unsent == asked.done() => format!(
-                    "Nothing was sent to it, because {} still did not answer or could not be \
-                     reached.",
-                    make_safe(&asks.provider)
-                ),
+                unsent if unsent == asked.done() => format!("Nothing was sent to it. {why}"),
                 unsent => format!(
                     "None of its {of} could be judged, and {}. {why}",
                     were_not_sent(unsent)
@@ -1161,7 +1163,10 @@ mod tests {
             LineupEntry::new("down", down),
         ])
         .expect("they answered the same questions");
-        assert_eq!(not_judged(&results.finished[0]), None);
+        assert_eq!(
+            not_judged(&results.finished[0], &asked(&asks("good", 2), Turn::Over)),
+            None
+        );
         // An outage lowers no share. It widens where the share may be.
         assert_eq!(share(&results.finished[0].summary), "100.0% (34% to 100%)");
         assert_eq!(share(&results.finished[1].summary), "100.0% (21% to 100%)");
@@ -1175,9 +1180,18 @@ mod tests {
             ("Every model has a result.".to_owned(), true)
         );
         assert_eq!(
-            not_judged(&results.finished[1]).as_deref(),
+            not_judged(&results.finished[1], &asked(&asks("down", 2), Turn::Over)).as_deref(),
             Some("1 of 1 judged answer passed, 1 could not be judged.")
         );
+    }
+
+    /// A trial that ended with `result`.
+    fn of(result: TrialResult) -> Trial {
+        Trial {
+            number: result.trial,
+            result: Some(Arc::new(result)),
+            ..Trial::default()
+        }
     }
 
     /// Results in which nothing was sent for the last `unsent` questions, and
@@ -1206,12 +1220,20 @@ mod tests {
     #[test]
     fn answers_that_were_not_sent_are_named_apart_and_make_no_model_fast() {
         let results = given_up_on(&EIGHT, 5);
-        assert_eq!(
-            not_judged(&results).as_deref(),
-            Some("2 of 2 judged answers passed, 1 could not be judged and 5 were not sent.")
-        );
         let asks = asks("down", 8);
-        let figures = Figures::of(&results, &asks, &asked(&asks, Turn::Over));
+        let mut asked = asked(&asks, Turn::Over);
+        asked.questions = vec![Question {
+            case: Arc::from("a"),
+            trials: (1..=5).map(|number| of(not_sent(number))).collect(),
+        }];
+        assert_eq!(
+            not_judged(&results, &asked).as_deref(),
+            Some(
+                "2 of 2 judged answers passed, 1 could not be judged and 5 were not sent. It is \
+                 down (after 3 waits it still did not answer)."
+            )
+        );
+        let figures = Figures::of(&results, &asks, &asked);
         assert_eq!(figures.took, "4.0s");
 
         let plan = beside(&EIGHT, vec![asks]);
@@ -1267,11 +1289,7 @@ mod tests {
         );
         let came = |results: [TrialResult; 2]| {
             let cut = &plan.models()[1];
-            let trials = results.into_iter().map(|result| Trial {
-                number: result.trial,
-                result: Some(Arc::new(result)),
-                ..Trial::default()
-            });
+            let trials = results.into_iter().map(of);
             let question = Question {
                 case: Arc::from("a"),
                 trials: trials.collect(),
@@ -1284,10 +1302,7 @@ mod tests {
         };
         assert_eq!(
             came([not_sent(1), not_sent(2)]),
-            format!(
-                "Nothing was sent to it, because {} still did not answer or could not be reached.",
-                plan.models()[1].provider
-            )
+            "Nothing was sent to it. It is down."
         );
         assert_eq!(
             came([result(1, false, Some("provider")), not_sent(2)]),

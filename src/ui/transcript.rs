@@ -111,6 +111,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(settled.and_then(|row| truncated(row, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
                 .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
+                .children(sent_nothing(turn, tooling, palette))
                 .children(of_the_records(turn, tooling, palette))
                 .children(
                     turn.may_be_a_plan
@@ -143,6 +144,18 @@ fn without(without: &[WentWithout], palette: Palette) -> Option<Div> {
             .typeset(Type::SMALL)
             .text_color(palette.warn)
             .children(lines.map(|line| div().child(line)))
+    })
+}
+
+/// That the last turn failed before anything was sent, so that nobody
+/// wonders what the model did with it.
+fn sent_nothing(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
+    (tooling.sent_nothing && turn.retry.is_some()).then(|| {
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(SENT_NOTHING)
     })
 }
 
@@ -604,6 +617,9 @@ fn broke_off(row: &Row, how: &str) -> String {
         .collect::<Vec<_>>()
         .join(between)
 }
+
+/// What stands under a turn that failed before anything was sent.
+const SENT_NOTHING: &str = "Nothing was sent to the model, so this cost nothing.";
 
 /// What stands under an answer that the token limit ended.
 pub const TRUNCATED: &str = "This answer is not complete. It reached the limit on how much the \

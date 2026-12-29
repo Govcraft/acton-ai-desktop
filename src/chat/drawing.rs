@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use acton_ai::clock::EventTime;
 use acton_ai::config::tool::ProposeSetting;
-use acton_ai::prelude::Remedy;
+use acton_ai::prelude::ActonAIError;
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::AskedCall;
 use acton_ai::session::note::{self, AgentCall, Cost, Dollars, Tool};
@@ -290,7 +290,8 @@ impl Drawing {
             caps: Arc::clone(&known.caps),
             spend: known.spend,
             unpriced: Arc::clone(&known.unpriced),
-            remedies: remedies(view),
+            remedies: failure(view).map_or_else(Arc::default, |why| why.remedies().into()),
+            sent_nothing: failure(view).is_some_and(sent_nothing),
             changes: known.changes,
             context: known.context.clone(),
             sent: known.sent.clone(),
@@ -719,18 +720,21 @@ fn running(command: &RunningCommand, printed: Option<&Printed>, now: EventTime) 
     }
 }
 
-/// What the person can do about the last turn, where it failed. Nothing
-/// once something else was started.
-fn remedies(view: &View) -> Arc<[Remedy]> {
+/// Why the last turn failed, if it did. Nothing once something else was
+/// started.
+fn failure(view: &View) -> Option<&ActonAIError> {
     let busy = view.turn.is_some() || view.command.is_some();
     let ended = view.last_turn.as_deref().filter(|ended| {
         let last = view.rows.last();
         !busy && last.is_some_and(|last| last.id == ended.row)
     });
-    match ended.map(|ended| &ended.result) {
-        Some(Err(why)) => why.remedies().into(),
-        _ => Arc::default(),
-    }
+    ended?.result.as_ref().err()
+}
+
+/// Whether a turn that failed with `why` had sent nothing: there was no
+/// connection, or every provider is left alone for now.
+fn sent_nothing(why: &ActonAIError) -> bool {
+    why.had_no_connection() || why.left_alone_for().is_some()
 }
 
 /// Whether the last thing in the chat is something the model was told that

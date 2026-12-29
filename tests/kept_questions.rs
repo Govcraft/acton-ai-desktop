@@ -15,7 +15,7 @@ use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::engine::{
     self, Background, Carried, Engine, Launch, Model, Opened, ToolSetup,
 };
-use acton_ai_desktop::evals::came::{Stands, standing};
+use acton_ai_desktop::evals::came::{self, Question, Stands, standing};
 use acton_ai_desktop::evals::desk::{EvalsBridge, Intent};
 use acton_ai_desktop::evals::plan::{AskedAs, Asks, Choice, Picked, Plan, Whom};
 use acton_ai_desktop::evals::state::{Ending, EvalsView, Found, Over, Sent, Stage, Turn, Whole};
@@ -665,6 +665,21 @@ fn gives_up_soon(provider: &str) -> String {
     format!("[providers.{provider}.circuit_breaker]\nfailure_threshold = 2\ncooldown_secs = 1\n")
 }
 
+/// What passes both questions.
+fn right() -> Round {
+    Round::text("There are three, and the oak.")
+}
+
+/// A model that answers one question and is down from then on.
+async fn goes_down() -> MockServer {
+    MockServer::start(vec![right()]).await
+}
+
+/// Why nothing was sent, each reason once.
+fn why_not_sent(view: &EvalsView) -> Vec<&str> {
+    came::why_not_sent(view.questions().iter().flat_map(Question::results))
+}
+
 /// The view as a page has it that opens now.
 fn opened_now(asking: &Asking) -> Fallible<EvalsView> {
     let mut evals = asking.engine.evals().ok_or("the chat works in a folder")?;
@@ -674,11 +689,10 @@ fn opened_now(asking: &Asking) -> Fallible<EvalsView> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_that_is_down_for_a_moment_is_waited_for() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
-    let right = || Round::text("There are three, and the oak.");
     let model = MockServer::start(vec![
-        Round::server_error(),
-        Round::server_error(),
         right(),
+        Round::server_error(),
+        Round::server_error(),
         right(),
         right(),
         right(),
@@ -695,7 +709,7 @@ async fn a_provider_that_is_down_for_a_moment_is_waited_for() -> Outcome {
     // The one that was put back is not among those that run.
     let mut trials = view.questions().iter().flat_map(|one| &one.trials);
     assert!(trials.all(|trial| trial.result.is_some()));
-    assert_eq!((view.answered(), model.request_count()), (2, 2));
+    assert_eq!((view.answered(), model.request_count()), (3, 3));
 
     let (view, over) = asking.over().await?;
     assert_eq!(over.ending, Ending::Finished);
@@ -709,7 +723,7 @@ async fn a_provider_that_is_down_for_a_moment_is_waited_for() -> Outcome {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_provider_never_got_is_said_to_be_not_sent() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
-    let model = MockServer::start_looping(vec![Round::server_error()]).await;
+    let model = goes_down().await;
     let mut asking = rig.open(&model, &gives_up_soon("local")).await?;
     let plan = asking.plan(times(5)).await?;
     asking.agree(&plan);
@@ -723,13 +737,19 @@ async fn what_a_provider_never_got_is_said_to_be_not_sent() -> Outcome {
 
     assert_eq!(over.ending, Ending::Finished);
     assert!(!view.waits());
-    // Two before the first wait, and one after each of the three.
-    assert_eq!((view.answered(), view.not_sent(), view.done()), (5, 5, 10));
-    assert_eq!(model.request_count(), 5);
+    // The one that was answered, two before the first wait, and one after
+    // each of the three.
+    assert_eq!((view.answered(), view.not_sent(), view.done()), (6, 4, 10));
+    assert_eq!(model.request_count(), 6);
+    // The reason is what the provider last said, and the same for each.
+    let why = why_not_sent(&view);
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(why[0].contains("500"), "{why:?}");
+    assert!(why[0].contains("after 3 waits"), "{why:?}");
     // The questions take turns, so each was asked before that.
     assert_eq!(standing(view.questions(), Stands::Untold), 2);
     let results = over.of_one().ok_or("it says what came of it")?;
-    assert_eq!(results.summary.not_sent, 5);
+    assert_eq!(results.summary.not_sent, 4);
     asking.close().await?;
     rig.close().await
 }
@@ -838,18 +858,41 @@ async fn what_found_no_connection_is_asked_again_and_not_said_to_have_failed() -
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_provider_that_was_never_there_is_waited_for_too() -> Outcome {
+async fn a_provider_that_was_never_there_is_not_waited_for() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
     let mut asking = rig.open_with(at(&nobody()?)?).await?;
     let plan = asking.plan(times(5)).await?;
     asking.agree(&plan);
 
-    // Its address can be wrong, so the first ones say what happened.
-    let view = asking.until(EvalsView::waits).await?;
-    assert_eq!((view.answered(), view.not_sent()), (2, 0));
+    // Its address can be wrong, so the first ones say what happened, and it
+    // is over with them.
+    let ends_or_waits = |view: &EvalsView| view.waits() || matches!(view.stage, Stage::Over { .. });
+    assert!(!asking.until(ends_or_waits).await?.waits());
     let (view, over) = asking.over().await?;
     assert_eq!(over.ending, Ending::Finished);
-    assert_eq!((view.answered(), view.not_sent(), view.done()), (5, 5, 10));
+    assert_eq!((view.answered(), view.not_sent(), view.done()), (2, 8, 10));
+    let why = why_not_sent(&view);
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(!why[0].contains("wait"), "{why:?}");
+    asking.close().await?;
+    rig.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_the_provider_refuses_is_not_asked_all_of_it() -> Outcome {
+    let rig = Rig::new(Some(TWO_QUESTIONS))?;
+    let refused = Round::refused(404, "the model model-a does not exist");
+    let model = MockServer::start_looping(vec![refused]).await;
+    let mut asking = rig.open(&model, &gives_up_soon("local")).await?;
+    let plan = asking.plan(times(5)).await?;
+    let (view, over) = asking.ask(&plan).await?;
+
+    assert_eq!(over.ending, Ending::Finished);
+    assert_eq!((view.answered(), view.not_sent(), view.done()), (2, 8, 10));
+    assert_eq!(model.request_count(), 2);
+    let why = why_not_sent(&view);
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(why[0].contains("not found"), "{why:?}");
     asking.close().await?;
     rig.close().await
 }
@@ -857,7 +900,7 @@ async fn a_provider_that_was_never_there_is_waited_for_too() -> Outcome {
 #[tokio::test(flavor = "multi_thread")]
 async fn it_can_be_stopped_while_it_waits() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
-    let model = MockServer::start_looping(vec![Round::server_error()]).await;
+    let model = goes_down().await;
     // Nobody waits this long for a test.
     let more = gives_up_soon("local").replace("cooldown_secs = 1", "cooldown_secs = 600");
     let mut asking = rig.open(&model, &more).await?;
@@ -870,8 +913,8 @@ async fn it_can_be_stopped_while_it_waits() -> Outcome {
     let (view, over) = asking.over().await?;
     assert_eq!(over.ending, Ending::Stopped);
     assert!(!view.waits());
-    assert_eq!((view.answered(), view.not_sent()), (2, 0));
-    assert_eq!(model.request_count(), 2);
+    assert_eq!((view.answered(), view.not_sent()), (3, 0));
+    assert_eq!(model.request_count(), 3);
     asking.close().await?;
     rig.close().await
 }
@@ -879,9 +922,8 @@ async fn it_can_be_stopped_while_it_waits() -> Outcome {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_of_several_models_waits_for_its_own_provider() -> Outcome {
     let rig = Rig::new(Some(TWO_QUESTIONS))?;
-    let right = Round::text("There are three, and the oak.");
-    let model = MockServer::start_looping(vec![right]).await;
-    let other = MockServer::start_looping(vec![Round::server_error()]).await;
+    let model = MockServer::start_looping(vec![right()]).await;
+    let other = goes_down().await;
     let down = gives_up_soon("other").replace("cooldown_secs = 1", "cooldown_secs = 600");
     let more = format!("{}\n{down}", other.provider_toml("other", "model-b"));
     let mut asking = rig.open(&model, &more).await?;
@@ -896,7 +938,7 @@ async fn each_of_several_models_waits_for_its_own_provider() -> Outcome {
     assert_eq!(view.asked[0].wait, None);
     let wait = view.asked[1].wait.as_ref().ok_or("it waits")?;
     assert_eq!((&*wait.provider, wait.number), ("other", 1));
-    assert_eq!((view.asked[0].answered(), view.asked[1].answered()), (6, 2));
+    assert_eq!((view.asked[0].answered(), view.asked[1].answered()), (6, 3));
 
     asking.evals.intents.send(Intent::Stop);
     let (view, over) = asking.over().await?;

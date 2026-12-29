@@ -114,6 +114,8 @@ pub struct Tooling {
     pub records: Option<SharedString>,
     /// The pictures of the answers that name any.
     pub albums: Albums,
+    /// Whether the last turn failed before anything was sent.
+    pub sent_nothing: bool,
     /// What the window can do about the last turn, where it failed.
     pub fixes: Rc<[Fix]>,
     /// What going back shows. `None` in a chat whose files have no copies.

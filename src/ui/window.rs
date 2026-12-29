@@ -392,6 +392,8 @@ pub struct ChatWindow {
     unpriced: Arc<[String]>,
     /// What may put the last turn right, where it failed.
     remedies: Arc<[Remedy]>,
+    /// Whether the last turn failed before anything was sent.
+    sent_nothing: bool,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
@@ -976,6 +978,7 @@ impl ChatWindow {
             spend: view.spend,
             unpriced: view.unpriced,
             remedies: view.remedies,
+            sent_nothing: view.sent_nothing,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
@@ -3238,6 +3241,7 @@ impl ChatWindow {
         self.spend = view.spend;
         self.unpriced = Arc::clone(&view.unpriced);
         self.remedies = Arc::clone(&view.remedies);
+        self.sent_nothing = view.sent_nothing;
         self.sent.clone_from(&view.sent);
         self.room = view.room;
         self.checks = view.check.is_some();
@@ -4798,6 +4802,7 @@ impl ChatWindow {
                 .as_ref()
                 .map(|news| format::records_news(news).into()),
             albums: self.hung.albums(),
+            sent_nothing: self.sent_nothing,
             fixes: self.fixes().into(),
             returns: self.goes_back.any().then(|| Returns {
                 chat: self.goes_back.chat,

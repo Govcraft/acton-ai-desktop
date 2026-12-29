@@ -146,8 +146,8 @@ impl Asked {
         self.questions.iter().flat_map(Question::results).count()
     }
 
-    /// How many were not sent, because the provider still did not answer or
-    /// no connection to it could be made.
+    /// How many were not sent, because those before them told that the
+    /// provider is down, out of reach or refuses the model.
     #[must_use]
     pub fn not_sent(&self) -> usize {
         self.questions.iter().map(Question::not_sent).sum()

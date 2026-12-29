@@ -305,12 +305,26 @@ async fn what_can_be_done_about_a_failed_turn_is_offered_until_something_else_st
     let why = ended.result.as_ref().err().ok_or("it failed")?;
     assert!(!why.remedies().is_empty());
     assert_eq!(*drawn.remedies, *why.remedies());
+    assert!(drawn.sent_nothing);
 
     // The next question stands behind it.
     let mut later = view.clone();
     let next = Row::new(What::Question(Question::new("hello?")));
     later.rows = view.rows.iter().cloned().chain([next]).collect();
-    assert!(drawing.draw(&later, &known, at(10)).remedies.is_empty());
+    let drawn = drawing.draw(&later, &known, at(10));
+    assert!(drawn.remedies.is_empty());
+    assert!(!drawn.sent_nothing);
+    rig.stop().await
+}
+
+#[tokio::test]
+async fn a_turn_the_model_got_and_failed_at_is_not_said_to_have_sent_nothing() -> Outcome {
+    let rig = Rig::start(vec![Round::refused(404, "no such model")]).await?;
+    rig.say("hello").await?;
+    let view = rig.until(|view| view.rows.len() == 2).await?;
+    let drawn = Drawing::default().draw(&view, &Known::default(), at(0));
+    assert!(matches!(drawn.settled[1].ending, Ending::Failed(_)));
+    assert!(!drawn.sent_nothing);
     rig.stop().await
 }
 

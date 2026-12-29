@@ -1322,6 +1322,7 @@ impl Engine {
             spend,
             unpriced,
             remedies: Arc::default(),
+            sent_nothing: false,
             changes: start.changes,
             sent: context.clone().map(WasSent::last),
             room: None,

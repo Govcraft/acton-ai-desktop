@@ -478,6 +478,9 @@ pub struct ChatView {
     /// What the person can do about the last turn, where it failed and the
     /// engine can say. Empty once something else was started.
     pub remedies: Arc<[Remedy]>,
+    /// Whether the last turn failed before anything was sent to a provider,
+    /// so that it cost nothing. `false` once something else was started.
+    pub sent_nothing: bool,
     /// What happens now to a call that can change something. `None`
     /// where the engine asks the window about no call, and before a
     /// front has said.
