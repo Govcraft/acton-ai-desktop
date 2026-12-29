@@ -24,7 +24,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, Hsla, SharedString, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Div, Entity, FocusHandle, Hsla, SharedString, div, px, relative,
+};
 
 use super::facts::FactsPanel;
 use super::format;
@@ -1091,7 +1093,12 @@ fn line(
                 .flex_wrap()
                 .gap_x(space::S3)
                 .items_center()
-                .child(div().typeset(kind).child(SharedString::from(title)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .typeset(kind)
+                        .child(SharedString::from(title)),
+                )
                 .child(
                     div()
                         .typeset(Type::META)
@@ -1100,11 +1107,12 @@ fn line(
                 )
                 .children(way_back.map(|way| the_way_back(entry, way, shown, cx))),
         )
-        // A long value, such as a model's name, wraps in a narrow window
-        // and does not push past its edge.
+        // A long value, such as a model's name, wraps in a narrow window. It
+        // never takes the room of the name in front of it.
         .child(
             div()
                 .min_w_0()
+                .max_w(relative(0.5))
                 .typeset(Type::META)
                 .text_right()
                 .child(SharedString::from(entry.shown.to_string())),
