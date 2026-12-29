@@ -499,6 +499,55 @@ async fn an_answer_says_what_the_provider_that_took_over_charged() -> Outcome {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn who_answers_instead_is_said_once_and_the_answer_keeps_it() -> Outcome {
+    let first = MockServer::start_looping(vec![Round::server_error()]).await;
+    let other = MockServer::start_looping(vec![Round::text("Hi.")]).await;
+    let data = tempfile::tempdir()?;
+    let place = Place::File(data.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let chat = library.shelf.new_chat(None);
+    let model = handing_over(&first, &other, "")?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, None)).await?;
+
+    let view = ask(&mut bridge, "Hello?", 1).await?;
+    let [news] = &*view.settled[1].news_of_stand_ins else {
+        return Err(format!("said once: {:?}", view.settled[1]).into());
+    };
+    assert_eq!((&*news.instead_of, &*news.by.provider), ("first", "other"));
+    let now = view.stand_in.as_ref().ok_or("another one answers now")?;
+    assert_eq!((&*now.provider, &*now.model), ("other", "a-cheaper-model"));
+
+    // It is not said again of the next answer, nor that the setup changed.
+    let view = ask(&mut bridge, "And now?", 2).await?;
+    let answer = view.settled.last().ok_or("an answer")?;
+    assert!(answer.news_of_stand_ins.is_empty(), "{answer:?}");
+    assert_eq!(
+        (&view.settled[1].made_with, &answer.made_with),
+        (&None, &None)
+    );
+    let gave = |view: &ChatView| {
+        let answer = view.settled.last()?;
+        Some((answer.asked_of.to_string(), answer.stand_in.clone()?))
+    };
+    let by = gave(&view).ok_or("the answer says who gave it")?;
+    assert_eq!((&*by.0, &by.1), ("a-dear-model", now));
+    engine.shutdown().await?;
+
+    // The answer says it in a chat that was opened again, too. Who answers
+    // the next question is not known then.
+    let model = handing_over(&first, &other, "")?;
+    let again = opened_again(&library).await?;
+    let (engine, mut bridge) = Engine::launch(of(model, &chat, Some(again))).await?;
+    let view = until(&mut bridge, |view| view.settled.len() == 4).await?;
+    assert_eq!(gave(&view), Some(by));
+    assert_eq!(view.stand_in, None);
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
 /// An answer that the token limit ended, after a request whose cost is known
 /// and in one whose tokens nobody reported.
 #[tokio::test(flavor = "multi_thread")]

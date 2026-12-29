@@ -101,15 +101,14 @@ pub(super) fn agents_call(call: &note::AgentCall, text: &str) -> ToolCall {
     }
 }
 
-/// What a turn took, as the window shows it. `model` answered it.
-pub(super) fn receipt(took: note::Receipt, turn: Option<&TurnId>, model: &str) -> Receipt {
+/// What a turn took, as the window shows it.
+pub(super) fn receipt(took: note::Receipt, turn: Option<&TurnId>) -> Receipt {
     Receipt {
         elapsed: Duration::from_millis(took.elapsed_ms),
         input_tokens: took.input_tokens,
         cached_tokens: took.cached_tokens,
         output_tokens: took.output_tokens,
         turn: Arc::from(turn.map(ToString::to_string).unwrap_or_default()),
-        model: Arc::from(model),
         cap: took.cap,
         bill: took.bill,
         agents: took.agents,

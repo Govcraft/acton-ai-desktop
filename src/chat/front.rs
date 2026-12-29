@@ -45,7 +45,7 @@ use acton_ai::session::chat::{
 use acton_ai::session::choices::{ChatSettings, ChoiceMade, ChooseForConversation};
 use acton_ai::session::next::NextIsSentWith;
 use acton_ai::session::note::Dollars;
-use acton_ai::session::row::{Question, What};
+use acton_ai::session::row::{Question, Row, What};
 use acton_ai::session::rules::Refusal;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{EndedTurn, View, Without};
@@ -1877,10 +1877,15 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
         let left_out = response.images_left_out.as_ref();
         of_row.unseen = left_out.and_then(Unseen::of).map(Arc::new);
     }
+    of_row.news_of_stand_ins = last.news_of_stand_ins.clone().into();
     let sent = match &last.record {
         Some(Ok(recorded)) => {
-            let setups = &recorded.receipt.setups;
-            let made_with = MadeWith::of(recorded.earlier_setup.as_ref(), setups);
+            let had_stand_in = had_stand_in(&actor.model.view.rows, &last.row);
+            let made_with = MadeWith::of(
+                recorded.earlier_setup.as_ref(),
+                &recorded.receipt,
+                had_stand_in,
+            );
             of_row.made_with = made_with.map(Arc::new);
             Some(Arc::new(ContextAt::of(&last.turn, &recorded.record)))
         }
@@ -1904,6 +1909,19 @@ fn ended(actor: &mut Running, last: &EndedTurn) {
         actor.model.uncounted = Some(last.turn.clone());
         count(actor, Some(last.turn.clone()));
     }
+}
+
+/// Whether another provider answered in the place of the one that was asked,
+/// in the answer `row` or in the one before it.
+fn had_stand_in(rows: &[Row], row: &EntryId) -> bool {
+    let answers = rows.iter().rev().skip_while(|it| it.id != *row);
+    answers
+        .filter_map(|row| match &row.what {
+            What::Answer(answer) => Some(answer),
+            _ => None,
+        })
+        .take(2)
+        .any(|answer| answer.stand_in.is_some())
 }
 
 /// Why a turn has no record, where it should have one.

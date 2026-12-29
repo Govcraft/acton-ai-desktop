@@ -14,6 +14,7 @@
 //! them for the window ([`ContextAt`]) and says what the person should know
 //! about them ([`News`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use std::time::Duration;
 use acton_ai::prelude::ActonAI;
 use acton_ai::record::{
     ContextAt, KeepConversation, ListRecords, MemoryUse, ReadContext, RecordKept, Setup,
-    SetupChange, TurnRecords, WhenKept,
+    SetupChange, TurnReceipt, TurnRecords, WhenKept,
 };
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
@@ -90,21 +91,40 @@ pub struct Written {
 pub struct MadeWith {
     /// What is not as it was in the turn before.
     pub change: Option<SetupChange>,
-    /// The setups of the providers that took over during the turn.
+    /// The setups of the providers that answered a part of the turn after the
+    /// one it asked first.
     pub took_over: Vec<Setup>,
 }
 
 impl MadeWith {
-    /// Of a turn made with `setups`, the provider it asked first and then
-    /// any that took over. `earlier` is the setup of the turn before, where
-    /// one is known. `None` when there is nothing to say.
-    pub(crate) fn of(earlier: Option<&Setup>, setups: &[Setup]) -> Option<Self> {
-        let (first, others) = setups.split_first()?;
-        let change = earlier.and_then(|earlier| first.change_from(earlier));
-        (change.is_some() || !others.is_empty()).then(|| Self {
-            change,
-            took_over: others.to_vec(),
-        })
+    /// Of the turn with this `receipt`. `earlier` is the setup of the turn
+    /// before, where one is known. `None` when there is nothing to say.
+    ///
+    /// Where another provider answered for the one that was asked, in this
+    /// turn or the one before (`had_stand_in`), the person has been told
+    /// so. That the setups are of two providers is no change they made.
+    ///
+    /// A provider that was asked and gave no answer has no part in it.
+    pub(crate) fn of(
+        earlier: Option<&Setup>,
+        receipt: &TurnReceipt,
+        had_stand_in: bool,
+    ) -> Option<Self> {
+        let (first, others) = receipt.setups.split_first()?;
+        let change = earlier
+            .filter(|earlier| !had_stand_in || earlier.provider() == first.provider())
+            .and_then(|earlier| first.change_from(earlier));
+        let answered: BTreeSet<&str> = receipt
+            .answered_by
+            .iter()
+            .map(|by| by.provider.as_str())
+            .collect();
+        let took_over: Vec<_> = others
+            .iter()
+            .filter(|setup| answered.len() > 1 && answered.contains(setup.provider()))
+            .cloned()
+            .collect();
+        (change.is_some() || !took_over.is_empty()).then_some(Self { change, took_over })
     }
 }
 
@@ -313,8 +333,16 @@ pub(crate) mod tests {
     /// What there is to say of a turn that asked these providers for these
     /// models, after one that asked `local` for `model-a`.
     pub(crate) fn made_with(asked_for: &[(&str, &str)]) -> Option<MadeWith> {
+        after_model_a(&asked(asked_for), false)
+    }
+
+    fn after_model_a(record: &RunRecord, had_stand_in: bool) -> Option<MadeWith> {
         let before = Setup::of_record(&asked(&[("local", "model-a")]));
-        MadeWith::of(before.first(), &Setup::of_record(&asked(asked_for)))
+        MadeWith::of(before.first(), &receipt(record), had_stand_in)
+    }
+
+    fn receipt(record: &RunRecord) -> TurnReceipt {
+        TurnReceipt::of(&TurnId::new(), record)
     }
 
     /// The record of a turn that asked these providers for these models.
@@ -367,8 +395,8 @@ pub(crate) mod tests {
     fn only_a_turn_that_was_asked_another_way_has_something_to_say() {
         assert_eq!(made_with(&[("local", "model-a")]), None);
         assert_eq!(made_with(&[]), None);
-        let first = Setup::of_record(&asked(&[("local", "model-a")]));
-        assert_eq!(MadeWith::of(None, &first), None);
+        let first = receipt(&asked(&[("local", "model-a")]));
+        assert_eq!(MadeWith::of(None, &first, false), None);
 
         let other = made_with(&[("local", "model-b")]).expect("another model");
         assert!(other.change.is_some());
@@ -378,5 +406,26 @@ pub(crate) mod tests {
         let helped = helped.expect("another provider took over");
         assert_eq!(helped.change, None);
         assert_eq!(helped.took_over.len(), 1);
+    }
+
+    #[test]
+    fn a_provider_that_answered_for_another_is_no_changed_setup() {
+        // The one that was asked is left alone, so only the other is on
+        // record, and in the next turn it is the other way round.
+        let other = asked(&[("backup", "model-c")]);
+        assert_eq!(after_model_a(&other, true), None);
+        let changed = after_model_a(&other, false).expect("the person changed it");
+        assert!(changed.change.is_some());
+        // What did change in the setup of the same provider is still said.
+        let same = after_model_a(&asked(&[("local", "model-b")]), true);
+        assert!(same.is_some_and(|same| same.change.is_some()));
+    }
+
+    #[test]
+    fn a_provider_has_a_part_in_a_turn_only_by_answering() {
+        let mut record = asked(&[("local", "model-a"), ("backup", "model-c")]);
+        record.rounds[0].error = Some("it is down".to_owned());
+        assert_eq!(receipt(&record).setups.len(), 2);
+        assert_eq!(after_model_a(&record, true), None);
     }
 }

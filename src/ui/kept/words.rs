@@ -6,12 +6,13 @@ use std::time::Duration;
 use acton_ai::approval::make_safe;
 use acton_ai::case::Case;
 use acton_ai::eval::{
-    Answers, Comparison, DatasetFile, EvalNotice, Summary, TrialFailure, TrialOutcome, TrialResult,
+    AnsweredTrials, Answers, Comparison, DatasetFile, EvalNotice, EvalResults, Summary,
+    TrialFailure, TrialOutcome, TrialResult,
 };
 use acton_ai::types::TurnId;
 
 use crate::checks::draft::{self, Kind, Line};
-use crate::evals::came::{self, Paid, Question, Slow, Stands, Trial};
+use crate::evals::came::{self, KeptBack, Paid, Question, Slow, Stands, Trial};
 use crate::evals::plan::{Asks, Plan, Whom};
 use crate::evals::shelf::Earlier;
 use crate::evals::state::{Asked, Ending, EvalsView, Found, Over, Stage, Wait};
@@ -425,13 +426,23 @@ pub(super) fn reason(why: &str) -> String {
     sentence(&one_line(why, REASON_MAX))
 }
 
+/// That a provider was waited for in vain, how often it was.
+fn waited(waits: usize) -> Option<String> {
+    match waits {
+        0 => None,
+        1 => Some("It still did not answer after a wait.".to_owned()),
+        more => Some(format!("It still did not answer after {more} waits.")),
+    }
+}
+
 /// Why those of these that were not sent were not, each reason once.
 pub(super) fn why_not_sent<'a>(
     results: impl IntoIterator<Item = &'a TrialResult>,
 ) -> Option<String> {
     let reasons: Vec<_> = came::why_not_sent(results)
         .into_iter()
-        .map(reason)
+        .flat_map(|KeptBack { why, waits }| [Some(reason(why)), waited(waits)])
+        .flatten()
         .collect();
     (!reasons.is_empty()).then(|| reasons.join(" "))
 }
@@ -600,8 +611,10 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
         .not_written
         .as_ref()
         .map(|why| not_written(why, over.file.is_some()));
+    let others = over.of_one().map(EvalResults::stand_ins);
     [
         passed,
+        others.and_then(|others| stand_ins(&others, model)),
         not_sent(view, plan),
         rest(view, plan, over),
         last.and_then(|last| compared(model, last, over, now)),
@@ -611,6 +624,51 @@ pub fn sums(view: &EvalsView, plan: &Plan, over: &Over, now: u64) -> Vec<String>
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Which answers `others` gave, and whether that is all there are:
+/// `small through backup gave 2 of 4 answers (1 only in part)`.
+fn gave(others: &[AnsweredTrials]) -> Option<(String, bool)> {
+    let all = others.first()?.of;
+    let whole: usize = others
+        .iter()
+        .map(|other| other.trials.saturating_sub(other.in_part))
+        .sum();
+    let each: Vec<_> = others
+        .iter()
+        .enumerate()
+        .map(|(at, other)| {
+            let which = match (at, other.trials) {
+                (0, 1) if all == 1 => "the only answer".to_owned(),
+                (0, theirs) if theirs == all => format!("all {}", answers(all)),
+                (0, theirs) => format!("{theirs} of {}", answers(all)),
+                (_, theirs) => theirs.to_string(),
+            };
+            let in_part = match other.in_part {
+                0 => String::new(),
+                part => format!(" ({part} only in part)"),
+            };
+            let by = format::through(&other.by.model, &other.by.provider);
+            format!("{by} gave {which}{in_part}")
+        })
+        .collect();
+    Some((listed(&each), whole == all))
+}
+
+/// That others answered in the place of the model that was asked, so that
+/// what came of it is not read as being about that model alone.
+pub(super) fn stand_ins(others: &[AnsweredTrials], asked: &Asks) -> Option<String> {
+    let (gave, all) = gave(others)?;
+    let asked = asked.model.as_deref().map_or_else(
+        || one_line(&asked.provider, CHECK_MAX),
+        |model| format::through(model, &asked.provider),
+    );
+    let about = if all {
+        "so this says nothing about that model"
+    } else {
+        "so this is not about that model alone"
+    };
+    Some(format!("{gave} in place of {asked}, {about}."))
 }
 
 /// How many answers nothing was sent for, and why.
@@ -703,14 +761,22 @@ fn compared(model: &Asks, last: &Earlier, over: &Over, now: u64) -> Option<Strin
     let model = last
         .model()
         .filter(|then| Some(*then) != model.model.as_deref())
-        .map(|then| format!("{} answered then.", one_line(then, CHECK_MAX)));
+        .map(|then| format!("{} was asked then.", one_line(then, CHECK_MAX)));
+    let others = gave(&comparison.baseline_stand_ins)
+        .map(|(gave, _)| format!("That time, {gave} in place of the model that was asked."));
     let changed = comparison
         .dataset_changed
         .then(|| "The file changed since, so a question may ask something else now.".to_owned());
-    let said: Vec<_> = [Some(shares), Some(shown(comparison)), model, changed]
-        .into_iter()
-        .flatten()
-        .collect();
+    let said: Vec<_> = [
+        Some(shares),
+        Some(shown(comparison)),
+        model,
+        others,
+        changed,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     Some(said.join(" "))
 }
 
@@ -814,9 +880,28 @@ pub fn ended(result: Option<&TrialResult>, asks: bool) -> &'static str {
     }
 }
 
-/// How long a trial took and what it cost. One that was not sent has
-/// neither.
-pub fn figures(result: &TrialResult) -> Option<String> {
+/// Who had a part in an answer without being the model that was asked.
+fn answered_by_others(result: &TrialResult, asked: &Asks) -> Option<String> {
+    let others: Vec<_> = result
+        .answered_by
+        .iter()
+        .filter(|by| {
+            let model = asked.model.as_deref();
+            by.provider != *asked.provider || model.is_some_and(|model| by.model != model)
+        })
+        .map(|by| format::through(&by.model, &by.provider))
+        .collect();
+    let part = if others.len() < result.answered_by.len() {
+        "partly "
+    } else {
+        ""
+    };
+    (!others.is_empty()).then(|| format!("{part}answered by {}", listed(&others)))
+}
+
+/// How long a trial took, what it cost, and who answered when that was not
+/// the model that was `asked`. One that was not sent has none of it.
+pub fn figures(result: &TrialResult, asked: Option<&Asks>) -> Option<String> {
     if result.not_sent {
         return None;
     }
@@ -825,7 +910,11 @@ pub fn figures(result: &TrialResult) -> Option<String> {
     let cut_off = result
         .cut_off
         .then(|| "cut off at the token limit".to_owned());
-    let said: Vec<_> = [Some(took), cost, cut_off].into_iter().flatten().collect();
+    let by = asked.and_then(|asked| answered_by_others(result, asked));
+    let said: Vec<_> = [Some(took), cost, cut_off, by]
+        .into_iter()
+        .flatten()
+        .collect();
     Some(said.join(" · "))
 }
 
@@ -836,7 +925,11 @@ pub fn misses(result: &TrialResult) -> Vec<String> {
         return Vec::new();
     }
     let error = result.error.as_ref().map(|error| {
-        let why = sentence(&one_line(&error.message, LINE_MAX));
+        let why = [
+            Some(sentence(&one_line(&error.message, LINE_MAX))),
+            waited(error.waits),
+        ];
+        let why = why.into_iter().flatten().collect::<Vec<_>>().join(" ");
         match result.outcome() {
             TrialOutcome::Right | TrialOutcome::Wrong => why,
             _ => format!("{why} This says nothing about the answer."),
@@ -1074,7 +1167,7 @@ mod tests {
         assert_eq!(
             sums(&view, &plan, &over, NOW)[1],
             "Nothing was sent for 5 of 6 answers, which counts neither as passed nor as failed. \
-             It is down (after 3 waits it still did not answer)."
+             It is down. It still did not answer after 3 waits."
         );
         let [one, other] = view.questions() else {
             panic!("two questions");
@@ -1084,7 +1177,7 @@ mod tests {
 
         let unsent = not_sent(1);
         assert_eq!(ended(Some(&unsent), false), "Not sent");
-        assert_eq!(figures(&unsent), None);
+        assert_eq!(figures(&unsent, None), None);
         // Why is said above, once for all of them.
         assert_eq!(beneath(&unsent), None);
     }
@@ -1305,6 +1398,78 @@ mod tests {
         assert!(said(&["a"], false).contains("Asked many more times, it would most likely be"));
     }
 
+    /// Who really answered, as the engine writes it.
+    fn answered(model: &str, provider: &str, trials: usize, in_part: usize, of: usize) -> Value {
+        json!({
+            "model": model, "provider": provider, "trials": trials, "in_part": in_part, "of": of,
+        })
+    }
+
+    #[test]
+    fn a_share_that_others_answered_for_is_not_said_of_the_model_alone() {
+        let plan = plan(&["a", "b", "c", "d"], |_| {});
+        let said = |by: Value| {
+            let mut all = results("chat", &["a", "b", "c", "d"]);
+            all["summary"]["answered_by"] = by;
+            stand_ins(&read(all).stand_ins(), &plan.models()[0])
+        };
+        let asked = answered("model-a", "local", 2, 0, 4);
+
+        assert_eq!(said(json!([answered("model-a", "local", 4, 0, 4)])), None);
+        assert_eq!(
+            said(json!([asked, answered("small", "backup", 2, 0, 4)])).as_deref(),
+            Some(
+                "small through backup gave 2 of 4 answers in place of model-a through local, so \
+                 this is not about that model alone."
+            )
+        );
+        assert_eq!(
+            said(json!([answered("small", "backup", 4, 0, 4)])).as_deref(),
+            Some(
+                "small through backup gave all 4 answers in place of model-a through local, so \
+                 this says nothing about that model."
+            )
+        );
+        assert_eq!(
+            said(json!([
+                asked,
+                answered("small", "backup", 2, 1, 4),
+                answered("model-b", "local", 1, 0, 4),
+            ]))
+            .as_deref(),
+            Some(
+                "small through backup gave 2 of 4 answers (1 only in part) and model-b through \
+                 local gave 1 in place of model-a through local, so this is not about that model \
+                 alone."
+            )
+        );
+        assert_eq!(
+            said(json!([answered("small", "backup", 1, 0, 1)])).as_deref(),
+            Some(
+                "small through backup gave the only answer in place of model-a through local, so \
+                 this says nothing about that model."
+            )
+        );
+    }
+
+    #[test]
+    fn an_answer_of_another_model_names_it() {
+        let plan = plan(&["a"], |_| {});
+        let asked = plan.models().first();
+        let of = |by: Value| {
+            let mut result = result(1, true, None);
+            result.answered_by = serde_json::from_value(by).expect("who answered");
+            figures(&result, asked).expect("it was sent")
+        };
+        let (own, other) = (
+            json!({"model": "model-a", "provider": "local"}),
+            json!({"model": "small", "provider": "backup"}),
+        );
+        assert!(!of(json!([own])).contains("answered by"));
+        assert!(of(json!([other])).ends_with(" · answered by small through backup"));
+        assert!(of(json!([own, other])).ends_with(" · partly answered by small through backup"));
+    }
+
     /// What is said of a comparison with this in it.
     fn against(change: impl FnOnce(&mut Value)) -> String {
         let plan = plan(&["a", "b"], |_| {});
@@ -1333,6 +1498,17 @@ mod tests {
 
         let shown = against(|comparison| comparison["change_by_chance"] = json!(0.01));
         assert!(shown.ends_with("That is worse, by more than chance explains."));
+
+        let others = against(|comparison| {
+            comparison["baseline_stand_ins"] = json!([answered("small", "backup", 1, 0, 2)]);
+        });
+        assert!(
+            others.ends_with(
+                "That time, small through backup gave 1 of 2 answers in place of the model that \
+                 was asked."
+            ),
+            "{others}"
+        );
 
         let first = against(|comparison| comparison["trials_compared"] = json!(1));
         assert!(

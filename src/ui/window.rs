@@ -16,7 +16,7 @@ use acton_ai::messages::Image;
 use acton_ai::pictures::{Feed, Pictures};
 use acton_ai::prelude::Remedy;
 use acton_ai::record::HistoryRoom;
-use acton_ai::session::note::{Dollars, Sent};
+use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
 use acton_ai::session::row::Question;
 use acton_ai::session::view::Leaving;
 use acton_ai::shell;
@@ -394,6 +394,8 @@ pub struct ChatWindow {
     remedies: Arc<[Remedy]>,
     /// Whether the last turn failed before anything was sent.
     sent_nothing: bool,
+    /// Who answers for now in the place of the model that was picked.
+    stand_in: Option<Arc<AnsweredBy>>,
     /// The sign-in as it stands, for the plan's part of the list of models.
     signed: Option<AccountView>,
     /// For telling the sign-in that the person has read about their plan.
@@ -979,6 +981,7 @@ impl ChatWindow {
             unpriced: view.unpriced,
             remedies: view.remedies,
             sent_nothing: view.sent_nothing,
+            stand_in: view.stand_in,
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
@@ -3242,6 +3245,7 @@ impl ChatWindow {
         self.unpriced = Arc::clone(&view.unpriced);
         self.remedies = Arc::clone(&view.remedies);
         self.sent_nothing = view.sent_nothing;
+        self.stand_in.clone_from(&view.stand_in);
         self.sent.clone_from(&view.sent);
         self.room = view.room;
         self.checks = view.check.is_some();
@@ -5094,8 +5098,18 @@ impl ChatWindow {
                             ),
                     )
                     .children(
-                        place.map(|place| div().min_w_0().max_w_full().truncate().child(place)),
+                        place
+                            .clone()
+                            .map(|place| div().min_w_0().max_w_full().truncate().child(place)),
                     )
+                    .children(self.stand_in.as_deref().map(|by| {
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(palette.warn)
+                            .child(format::answers_for_now(by, place.as_deref()))
+                    }))
                     .children(self.takes_over_next().map(|name| {
                         div()
                             .flex_none()

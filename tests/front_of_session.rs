@@ -292,8 +292,8 @@ async fn what_the_person_picks_answers_the_next_message() -> Outcome {
     );
     assert_eq!(view.answers.effort, effort);
     assert_eq!(rig.model.models_requested(), ["large"]);
-    let receipt = view.settled[1].receipt.as_ref().ok_or("no receipt")?;
-    assert_eq!(&*receipt.model, "large");
+    assert!(view.settled[1].receipt.is_some());
+    assert_eq!(&*view.settled[1].asked_of, "large");
 
     // One the engine does not have is not shown as answering.
     let provider = "nobody".to_owned();

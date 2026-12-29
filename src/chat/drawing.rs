@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use acton_ai::clock::EventTime;
 use acton_ai::config::tool::ProposeSetting;
+use acton_ai::llm::StoodIn;
 use acton_ai::prelude::ActonAIError;
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::AskedCall;
@@ -123,6 +124,9 @@ pub struct OfRow {
     /// Of an answer: how its turn was asked, where there is something to
     /// say about it.
     pub made_with: Option<Arc<MadeWith>>,
+    /// Of an answer: who answered instead of a provider that did not, as
+    /// far as that is news.
+    pub news_of_stand_ins: Arc<[StoodIn]>,
     /// Of a command: what it printed, as it was shown. The engine's row has
     /// what the model reads of it, which can be less and has no looks.
     pub output: Option<Output>,
@@ -139,6 +143,7 @@ impl OfRow {
             unseen: row.unseen.clone(),
             unchanged: row.memory.unchanged,
             made_with: row.made_with.clone(),
+            news_of_stand_ins: Arc::clone(&row.news_of_stand_ins),
             output: row.ran.as_ref().map(|ran| ran.output.clone()),
         };
         (found != Self::default()).then_some(found)
@@ -291,7 +296,8 @@ impl Drawing {
             spend: known.spend,
             unpriced: Arc::clone(&known.unpriced),
             remedies: failure(view).map_or_else(Arc::default, |why| why.remedies().into()),
-            sent_nothing: failure(view).is_some_and(sent_nothing),
+            sent_nothing: failure(view).is_some_and(ActonAIError::sent_nothing),
+            stand_in: view.stand_in.clone(),
             changes: known.changes,
             context: known.context.clone(),
             sent: known.sent.clone(),
@@ -731,12 +737,6 @@ fn failure(view: &View) -> Option<&ActonAIError> {
     ended?.result.as_ref().err()
 }
 
-/// Whether a turn that failed with `why` had sent nothing: there was no
-/// connection, or every provider is left alone for now.
-fn sent_nothing(why: &ActonAIError) -> bool {
-    why.had_no_connection() || why.left_alone_for().is_some()
-}
-
 /// Whether the last thing in the chat is something the model was told that
 /// the person did not say.
 fn was_told(rows: &[row::Row]) -> bool {
@@ -848,7 +848,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         Some(_) => Arc::from(format!("{}{CUT_SHORT}", answer.text)),
         None => Arc::clone(&answer.text),
     };
-    let model = answer.answered_by.as_ref().map_or("", |by| &*by.model);
+    let asked = answer.answered_by.as_ref();
     Row {
         id: id.clone(),
         role: Role::Assistant,
@@ -868,7 +868,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         },
         receipt: answer
             .receipt
-            .map(|took| receipt(took, answer.turn.as_ref(), model)),
+            .map(|took| receipt(took, answer.turn.as_ref())),
         ran: None,
         memory: Beside {
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
@@ -882,7 +882,9 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         skill: None,
         unseen: of.unseen.clone(),
         made_with: of.made_with.clone(),
-        asked_of: Arc::from(model),
+        news_of_stand_ins: Arc::clone(&of.news_of_stand_ins),
+        asked_of: Arc::from(asked.map_or("", |by| &*by.model)),
+        stand_in: answer.stand_in.clone(),
         elapsed: answer.elapsed,
         truncated: answer.cut_at_limit,
         turn: answer.turn.clone(),
@@ -1013,6 +1015,20 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_of_a_stand_in_names_it_and_who_was_asked() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "hello", 0).expect("it goes");
+        let by = Arc::new(AnsweredBy::new("backup", "small", Sent::Here));
+        let mut outcome = unpriced("Hi.");
+        outcome.stand_in = Some(Arc::clone(&by));
+        ends(&mut rules, &turn, outcome, 1500);
+        let view = draw(&mut drawing, &rules, 1500);
+
+        let row = &view.settled[1];
+        assert_eq!((&*row.asked_of, &row.stand_in), ("model-a", &Some(by)));
+    }
+
+    #[test]
     fn a_running_answer_is_drawn_with_its_calls_and_its_time() {
         let (mut rules, mut drawing) = (chat(), Drawing::default());
         let turn = send(&mut rules, "read it", 0).expect("it goes");
@@ -1132,7 +1148,7 @@ mod tests {
         let receipt = |row: usize| view.settled[row].receipt.clone().expect("a receipt");
         assert_eq!(receipt(1).bill.cost, Cost::NoPrice);
         assert_eq!(receipt(3).bill.cost, Cost::NotShown);
-        assert_eq!(&*receipt(1).model, "model-a");
+        assert_eq!(&*view.settled[1].asked_of, "model-a");
         assert_eq!(receipt(1).elapsed, Duration::from_millis(1500));
         let turn = view.settled[1].turn.as_ref().expect("a turn");
         assert_eq!(*receipt(1).turn, *turn.to_string());

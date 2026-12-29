@@ -110,6 +110,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| truncated(row, palette)))
                 .children(settled.and_then(|row| receipt(row, palette)))
+                .children(settled.map_or_else(Vec::new, |row| answered_instead(row, palette)))
                 .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
                 .children(sent_nothing(turn, tooling, palette))
                 .children(of_the_records(turn, tooling, palette))
@@ -169,6 +170,21 @@ fn of_the_records(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Di
             .text_color(palette.mute)
             .child(said)
     })
+}
+
+/// Which providers did not serve a turn, and who answered instead. Each is
+/// said under the first answer it is true of.
+fn answered_instead(row: &Row, palette: Palette) -> Vec<Div> {
+    row.news_of_stand_ins
+        .iter()
+        .map(|news| {
+            div()
+                .pl(size::INDENT)
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(format::stood_in(news))
+        })
+        .collect()
 }
 
 /// What of the setup changed before a turn, and who took over in it.
@@ -559,7 +575,7 @@ fn receipt_line(row: &Row) -> Option<String> {
             format::tool_count(&row.tools)
                 .into_iter()
                 // A chat can move between models, so each turn names its own.
-                .chain((!receipt.model.is_empty()).then(|| receipt.model.to_string()))
+                .chain(format::who_answered(&row.asked_of, row.stand_in.as_deref()))
                 .chain([
                     format::receipt(receipt),
                     format!("turn `{}`", format::id_tail(&receipt.turn)),
@@ -598,7 +614,7 @@ fn broke_off(row: &Row, how: &str) -> String {
     let took: Vec<String> = after
         .into_iter()
         .chain(format::tool_count(&row.tools))
-        .chain((!row.asked_of.is_empty()).then(|| row.asked_of.to_string()))
+        .chain(format::who_answered(&row.asked_of, row.stand_in.as_deref()))
         .chain(
             row.receipt
                 .as_ref()
@@ -713,7 +729,7 @@ fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
 
 #[cfg(test)]
 mod tests {
-    use acton_ai::session::note::{Agents, Bill};
+    use acton_ai::session::note::{Agents, AnsweredBy, Bill, Sent};
     use acton_ai::types::TurnId;
     use std::sync::Arc;
     use std::time::Duration;
@@ -731,7 +747,7 @@ mod tests {
 
     #[test]
     fn a_finished_turn_shows_what_it_took_and_its_record() {
-        let row = answer(
+        let mut row = answer(
             Ending::Complete,
             Some(Receipt {
                 elapsed: Duration::from_secs(38),
@@ -739,12 +755,12 @@ mod tests {
                 cached_tokens: 0,
                 output_tokens: 1_932,
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-                model: Arc::from("qwen3:8b"),
                 cap: None,
                 bill: Bill::default(),
                 agents: Agents::default(),
             }),
         );
+        row.asked_of = Arc::from("qwen3:8b");
 
         assert_eq!(
             receipt_line(&row).as_deref(),
@@ -781,7 +797,6 @@ mod tests {
                     cached_tokens: 0,
                     output_tokens: 1_932,
                     turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
-                    model: Arc::default(),
                     cap: None,
                     bill: Bill::default(),
                     agents: Agents::default(),
@@ -858,7 +873,6 @@ mod tests {
             output_tokens: 34,
             cached_tokens: 0,
             turn: Arc::from(turn.to_string()),
-            model: Arc::from("qwen3:8b"),
             cap: None,
             bill: Bill::default(),
             agents: Agents::default(),
@@ -879,6 +893,35 @@ mod tests {
                  turn `{tail}`"
             ))
         );
+    }
+
+    #[test]
+    fn an_answer_of_a_stand_in_says_so_however_it_ended() {
+        let by = AnsweredBy::new("backup", "small", Sent::Here);
+        let row = |ending| Row {
+            asked_of: Arc::from("large"),
+            stand_in: Some(Arc::new(by.clone())),
+            ..answer(ending, None)
+        };
+        assert_eq!(
+            receipt_line(&row(Ending::Stopped)).as_deref(),
+            Some("stopped by you · what had arrived is kept · small instead of large")
+        );
+        let whole = Row {
+            receipt: Some(Receipt {
+                elapsed: Duration::from_secs(2),
+                input_tokens: 20,
+                output_tokens: 7,
+                cached_tokens: 0,
+                turn: Arc::default(),
+                cap: None,
+                bill: Bill::default(),
+                agents: Agents::default(),
+            }),
+            ..row(Ending::Complete)
+        };
+        let line = receipt_line(&whole).expect("it is whole");
+        assert!(line.starts_with("small instead of large · 2.0s"), "{line}");
     }
 
     #[test]

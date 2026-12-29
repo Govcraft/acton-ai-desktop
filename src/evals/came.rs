@@ -105,15 +105,27 @@ impl Question {
     }
 }
 
-/// Why those of these that were not sent were not: the failures that kept
-/// them back, in the engine's words, each said once.
+/// A failure that kept answers back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptBack<'a> {
+    /// What it was, in the engine's words.
+    pub why: &'a str,
+    /// How often the provider was waited for before it was given up.
+    pub waits: usize,
+}
+
+/// Why those of these that were not sent were not, each failure once. The
+/// ones before the last wait were waited for less often than the ones after
+/// it, so the most waits count.
 #[must_use]
-pub fn why_not_sent<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Vec<&'a str> {
-    let mut said = Vec::new();
+pub fn why_not_sent<'a>(results: impl IntoIterator<Item = &'a TrialResult>) -> Vec<KeptBack<'a>> {
+    let mut said: Vec<KeptBack<'a>> = Vec::new();
     let unsent = results.into_iter().filter(|result| result.not_sent);
-    for why in unsent.filter_map(|result| result.error.as_ref()) {
-        if !said.contains(&why.message.as_str()) {
-            said.push(why.message.as_str());
+    for error in unsent.filter_map(|result| result.error.as_ref()) {
+        let (why, waits) = (error.message.as_str(), error.waits);
+        match said.iter_mut().find(|known| known.why == why) {
+            Some(known) => known.waits = known.waits.max(waits),
+            None => said.push(KeptBack { why, waits }),
         }
     }
     said
@@ -200,7 +212,8 @@ pub(crate) mod tests {
         result.not_sent = true;
         result.duration_ms = 0;
         if let Some(error) = &mut result.error {
-            error.message = "it is down (after 3 waits it still did not answer)".to_owned();
+            error.message = "it is down".to_owned();
+            error.waits = 3;
         }
         result
     }
@@ -315,15 +328,18 @@ pub(crate) mod tests {
         let mut other = not_sent(4);
         if let Some(error) = &mut other.error {
             error.message = "it is gone".to_owned();
+            error.waits = 0;
+        }
+        let mut earlier = not_sent(2);
+        if let Some(error) = &mut earlier.error {
+            error.waits = 1;
         }
         let down = result(1, false, Some("provider"));
-        assert_eq!(why_not_sent([&down]), Vec::<&str>::new());
+        assert_eq!(why_not_sent([&down]), Vec::new());
+        let kept_back = |why, waits| KeptBack { why, waits };
         assert_eq!(
-            why_not_sent([&down, &not_sent(2), &not_sent(3), &other]),
-            [
-                "it is down (after 3 waits it still did not answer)",
-                "it is gone"
-            ]
+            why_not_sent([&down, &earlier, &not_sent(3), &other]),
+            [kept_back("it is down", 3), kept_back("it is gone", 0)]
         );
     }
 }
