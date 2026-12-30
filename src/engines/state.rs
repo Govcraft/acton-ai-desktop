@@ -102,6 +102,32 @@ impl<Folder: Clone + PartialEq, Engine: Clone, Wish> Folders<Folder, Engine, Wis
         }
     }
 
+    /// Somebody wants a chat in a new engine of the folder `here`, in the
+    /// place of the one that runs there, if that `may` stop. One that is
+    /// about to start is new enough. Gives the wish back when it may not.
+    pub(super) fn wanted_anew(
+        &mut self,
+        here: Folder,
+        wish: Wish,
+        may: impl Fn(&Engine) -> bool,
+    ) -> Result<Option<Effect<Folder, Engine, Wish>>, Wish> {
+        let is_over = self.is_over;
+        match self.stage(&here) {
+            Some(stage @ Stage::Runs { .. }) if !is_over => {
+                let Stage::Runs { engine, opening: 0 } = &*stage else {
+                    return Err(wish);
+                };
+                if !may(engine) {
+                    return Err(wish);
+                }
+                let engine = engine.clone();
+                *stage = Stage::Stopping(vec![wish]);
+                Ok(Some(Effect::Stop(here, engine)))
+            }
+            _ => Ok(self.wanted(here, wish)),
+        }
+    }
+
     /// The engine of `here` has started, or could not. Whoever it was started
     /// for is told by somebody else.
     pub(super) fn started(
@@ -322,6 +348,45 @@ mod tests {
         folders.stop_idle(idle);
         assert_eq!(folders.stopped(&"site"), []);
         assert!(!folders.has_ended(), "another can still be wanted");
+    }
+
+    #[test]
+    fn an_engine_makes_place_for_another_one_when_it_may() {
+        let mut folders = site_runs();
+        assert_eq!(folders.wanted_anew("site", 'b', idle), Err('b'));
+        assert_eq!(folders.running(), [("site", 1)]);
+
+        // Something is on its way into it, which nobody could ask.
+        folders.wanted("site", 'c');
+        assert_eq!(folders.wanted_anew("site", 'd', used), Err('d'));
+        folders.opened(&"site");
+
+        assert_eq!(
+            folders.wanted_anew("site", 'e', used),
+            Ok(Some(Effect::Stop("site", 1)))
+        );
+        assert_eq!(folders.running(), []);
+        assert_eq!(folders.wanted("site", 'f'), None);
+        assert_eq!(folders.wanted_anew("site", 'g', used), Ok(None));
+        assert_eq!(folders.stopped(&"site"), [Effect::Start("site", 'e')]);
+        assert_eq!(
+            folders.started(&"site", Some(2)),
+            [Effect::Open("site", 2, 'f'), Effect::Open("site", 2, 'g')]
+        );
+    }
+
+    #[test]
+    fn a_folder_without_an_engine_has_a_new_one_anyhow() {
+        let mut folders = site_runs();
+        assert_eq!(
+            folders.wanted_anew("app", 'b', idle),
+            Ok(Some(Effect::Start("app", 'b')))
+        );
+        folders.end();
+        assert_eq!(
+            folders.wanted_anew("docs", 'c', used),
+            Ok(Some(Effect::Refuse('c')))
+        );
     }
 
     #[test]

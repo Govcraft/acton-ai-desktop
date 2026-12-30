@@ -42,7 +42,7 @@ use crate::evals::plan::{AskedAs, Asks, Choice, Plan, TIMES_MAX, Whom};
 use crate::evals::state::{Asked, EvalsView, Found, Opened, Over, Sent, Stage, Whole};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
-pub use words::{NAME, WAY_IN_TIP};
+pub use words::{NAME, WAY_IN_TIP, way_there};
 
 /// How often what is left of a wait is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -574,10 +574,12 @@ impl KeptPage {
             .on_click(move |_, _, _| intents.send(Intent::Stop))
     }
 
-    /// The button that goes back to asking them.
-    fn again(cx: &Context<Self>) -> Button {
-        Button::new("kept-again")
-            .label("Ask them again")
+    /// The button that clears what came of asking them and goes back to the
+    /// questions.
+    fn clear(cx: &Context<Self>) -> Button {
+        Button::new("kept-clear")
+            .label("Clear the result")
+            .tooltip("Goes back to the questions. The result can't be shown again.")
             .outline()
             .small()
             .on_click(cx.listener(|this, _, _, _| {
@@ -653,7 +655,7 @@ impl KeptPage {
                     .gap(space::S3)
                     .child(headline(said, warns, palette))
                     .children(sums)
-                    .child(h_flex().child(Self::again(cx))),
+                    .child(h_flex().child(Self::clear(cx))),
             )
             .children(groups)
     }

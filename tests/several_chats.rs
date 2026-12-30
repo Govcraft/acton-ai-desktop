@@ -650,6 +650,8 @@ async fn what_waits_in_a_chat_that_was_left_is_there_after_the_app_was_closed() 
         let second = opened(&chats, &two).await?;
         assert!(chats.show(second.id()).await);
         chats.let_go(first.id(), Seen::default()).await;
+        let has_waiting = || chats.watch().borrow().has_waiting(one.id());
+        assert_eq!(has_waiting(), Some(true));
         if goes {
             let approval = asked(&waits).ok_or("nothing is asked")?;
             let answer = Answer::Yes;
@@ -659,6 +661,7 @@ async fn what_waits_in_a_chat_that_was_left_is_there_after_the_app_was_closed() 
                 now.saved(one.id()).is_none()
             })
             .await?;
+            assert_eq!(has_waiting(), Some(false), "it was sent meanwhile");
         }
         engine.shutdown().await?;
         let picked = listed(&mut library.feed.clone(), &one).await?;

@@ -129,17 +129,16 @@ pub fn taken_here(key: &str, takes: Takes) -> Takes {
 }
 
 /// The rule about changes the window will have at its next start, where
-/// that is another one than it has now. `now` and `next` are the
-/// engine's approval setting as it stands and as its file has it, each
-/// as a file writes it.
+/// that is another one than it has `now`. `next` is the engine's approval
+/// setting as its file has it, the way a file writes it.
 ///
 /// Both are read the way the window reads them at a start: a file that
 /// says `auto` asks, and one that `lists_tools` runs those where it does
 /// not refuse.
 #[must_use]
-pub fn next_rule(now: Option<&str>, next: Option<&str>, lists_tools: bool) -> Option<Changes> {
+pub fn next_rule(now: Changes, next: Option<&str>, lists_tools: bool) -> Option<Changes> {
     let next = Changes::ruled(next).with_list(lists_tools);
-    (next != Changes::ruled(now).with_list(lists_tools)).then_some(next)
+    (next != now.with_list(lists_tools)).then_some(next)
 }
 
 /// Where a rule comes from that is stricter than the one the folders share.
@@ -607,7 +606,7 @@ mod tests {
 
     #[test]
     fn the_next_start_is_read_the_way_the_window_reads_its_file() {
-        let next_rule = |now, next| super::next_rule(now, next, false);
+        let next_rule = |now, next| super::next_rule(Changes::ruled(now), next, false);
         // Refusing for this chat, over a file that asks or says nothing.
         assert_eq!(
             next_rule(Some("\"deny\""), Some("\"ask\"")),
@@ -627,11 +626,11 @@ mod tests {
         // A file that lists the tools that may run does not go back to
         // asking.
         assert_eq!(
-            super::next_rule(Some("\"deny\""), Some("\"ask\""), true),
+            super::next_rule(Changes::Refuse, Some("\"ask\""), true),
             Some(Changes::AsListed)
         );
         assert_eq!(
-            super::next_rule(None, Some("\"deny\""), true),
+            super::next_rule(Changes::Ask, Some("\"deny\""), true),
             Some(Changes::Refuse)
         );
     }

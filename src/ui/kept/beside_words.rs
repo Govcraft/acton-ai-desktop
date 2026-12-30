@@ -36,8 +36,8 @@ const PAIRS_NAMED: usize = 3;
 pub const FROM_THE_LIST: &str = "From the list a chat picks from.";
 
 /// What goes on while they answer.
-pub const RUNNING: &str = "You can go on with the chat. Leaving it stops the rest. A model that is \
-     stopped before its last answer gets no result.";
+pub const RUNNING: &str = "You can go on with this chat or another one. Closing the app stops the \
+     rest. A model that is stopped before its last answer gets no result.";
 
 /// Why no pass rate is there while they answer.
 pub const NO_RATES: &str = "How many passed is said when all of them are over, because a part of \

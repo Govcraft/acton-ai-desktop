@@ -2025,6 +2025,19 @@ impl Source {
         }
     }
 
+    /// What an engine for a chat that keeps `own` starts from, for saying so
+    /// while it starts. It reads the setup, as that start does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Problem`] to show when no engine can start from this.
+    pub fn starts_from(&self, own: &ConversationSettings) -> Result<StartsFrom, Problem> {
+        match self.clone().picks() {
+            Ok(picks) => Ok(picks.setup(own)?.1),
+            Err(_) => Ok(StartsFrom::Script),
+        }
+    }
+
     /// What there is to start from besides the model built into the app, or
     /// the pace of that one.
     fn picks(self) -> Result<Picks, Pace> {

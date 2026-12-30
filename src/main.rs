@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
 use acton_ai_desktop::engine::{self, Background, Source};
+use acton_ai_desktop::engines;
 use acton_ai_desktop::instructions;
 use acton_ai_desktop::library;
 use acton_ai_desktop::memory;
@@ -121,12 +122,11 @@ fn main() -> anyhow::Result<ExitCode> {
         spent,
         end: end.clone(),
     };
-    let opening = engine::begin(
-        start.source.clone(),
-        start.folder.clone(),
+    let opening = engines::begin(
+        start.first(),
+        None,
         workers.handle(),
-        Some(&start.library.shelf),
-        Some(&start.spent),
+        Some(start.spent.clone()),
     );
 
     let at_quit = workers.handle().clone();

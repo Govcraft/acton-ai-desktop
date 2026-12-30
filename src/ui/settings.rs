@@ -223,7 +223,7 @@ pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
         .any(|change| change.key == entry.key && change.kept == Kept::Saved);
     (!entry.at_once && saved).then_some(
         "The chats that are open go on with what they started with. This counts in the next chat \
-         you open while none is at work or has unseen runs, and from the app's next start.",
+         you open while nothing is at work and no results wait, and from the app's next start.",
     )
 }
 
@@ -334,28 +334,28 @@ pub const SAVE_TIP: &str = "Kept from now on (Enter)";
 
 /// How long each way of keeping a change lasts, under the field.
 ///
-/// A change for now is the engine's "for this run". The app starts another
-/// engine for a chat from another folder, for a model the one that runs was
-/// not started with, and for a chat that is opened once something was saved
-/// that only the next engine has. So that is how long it lasts here.
+/// A change for now is the engine's "for this run", which the engines of all
+/// folders share. It ends when the only one that runs is replaced: for a
+/// model it was not started with, and for a chat that is opened once
+/// something was saved that only the next engine has.
 #[must_use]
 pub const fn keeps_note(saves: bool) -> &'static str {
     if saves {
         "Either way it counts from your next message. Saved, which is what Enter does, it is \
          written to the app's own file and stays. For now, it lasts until you close the app, \
-         and the file stays as it is. Another folder, a change of model or another change here \
-         can end it sooner."
+         and the file stays as it is. A model that needs the engine to start again or another \
+         change here can end it sooner."
     } else {
-        "It counts from your next message and lasts until you close the app. Another folder, a \
-         change of model or another change here can end it sooner. It cannot be saved: the app \
-         writes only to a file of its own."
+        "It counts from your next message and lasts until you close the app. A model that needs \
+         the engine to start again or another change here can end it sooner. It cannot be saved: \
+         the app writes only to a file of its own."
     }
 }
 
 /// The same, for a setting that is read when a chat is opened, where the
 /// file is the app's own. There is one way to keep such a change.
-pub const READ_NOTE: &str = "It counts in the next chat you open while none is at work or has \
-    unseen runs, new or saved, and from the app's next start. The chats that are open go on as \
+pub const READ_NOTE: &str = "It counts in the next chat you open while nothing is at work and no \
+    results wait, new or saved, and from the app's next start. The chats that are open go on as \
     they are. It is written to the app's own file, so there is no way to use it for now only.";
 
 /// How long a change to `entry` lasts and from when it counts, under its
@@ -384,23 +384,27 @@ pub fn choice_line(choice: &Choice) -> String {
 
 /// What the choices for the rule about changes say underneath.
 ///
+/// The engines of all folders follow one keeper of the settings, so a choice
+/// counts in each of them, and in one that is started later.
+///
 /// What a saved choice does at the next start is what the app does: it
 /// reads its own file when it starts, where `deny` refuses and anything
 /// else asks.
 #[must_use]
 pub const fn rule_note(saves: bool) -> &'static str {
     if saves {
-        "It counts at once, from the next call that can change something. A question that is \
-         already on screen stays yours to answer. For now, it lasts until you close the app, \
-         and the file stays as it is. Another folder, a change of model or another change here \
-         can end it sooner. Saved, it is written to the app's own file, and the window starts with it from \
-         then on: saved as deny, every change is refused at each start until you change it \
-         back."
+        "It counts for every open folder and for those you open later, from the next call that \
+         can change something. A question that is already on screen stays yours to answer. For \
+         now, it lasts until you close the app, and the file stays as it is. A model that needs \
+         the engine to start again or another change here can end it sooner. Saved, it is \
+         written to the app's own file, and the window starts with it from then on: saved as \
+         deny, every change is refused at each start until you change it back."
     } else {
-        "It counts at once, from the next call that can change something. A question that is \
-         already on screen stays yours to answer. It lasts until you close the app. Another \
-         folder, a change of model or another change here can end it sooner. It cannot be \
-         saved: the app writes only to a file of its own."
+        "It counts for every open folder and for those you open later, from the next call that \
+         can change something. A question that is already on screen stays yours to answer. It \
+         lasts until you close the app. A model that needs the engine to start again or another \
+         change here can end it sooner. It cannot be saved: the app writes only to a file of its \
+         own."
     }
 }
 
@@ -414,11 +418,11 @@ pub const RULE_HELD: &str = "To go from deny back to ask, the engine has you typ
 /// `at_once` or which is read when a chat is opened.
 const fn counts_from(approval: bool, at_once: bool) -> &'static str {
     if approval {
-        "It counts from the next call that can change something."
+        "It counts for every open folder, from the next call that can change something."
     } else if at_once {
         "It counts from your next message."
     } else {
-        "It counts in the next chat you open while none is at work or has unseen runs."
+        "It counts in the next chat you open while nothing is at work and no results wait."
     }
 }
 
@@ -651,7 +655,7 @@ fn head(shown: &Shown<'_>, palette: Palette) -> Div {
 }
 
 /// When something in the file counts that no running engine takes.
-const LATER: &str = "when you open another chat while none is at work or has unseen runs, or \
+const LATER: &str = "when you open another chat while nothing is at work and no results wait, or \
     start the app again";
 
 /// What an edit to the setup file brought that does not count yet, a line
@@ -1670,12 +1674,12 @@ mod tests {
             ),
             [
                 "The file was edited 2 min ago.",
-                "Not taken in this chat, because it loosens something and the app can't tell \
-                 who made the edit: token cap · local. It counts when you open another chat \
-                 while none is at work or has unseen runs, or start the app again.",
+                "Not taken in this chat, because it loosens something and the app can't tell who \
+                 made the edit: token cap · local. It counts when you open another chat while \
+                 nothing is at work and no results wait, or start the app again.",
                 "The model can use more tokens.",
-                "Counts when you open another chat while none is at work or has unseen runs, or \
-                 start the app again: skills.paths.",
+                "Counts when you open another chat while nothing is at work and no results wait, \
+                 or start the app again: skills.paths.",
             ]
         );
     }
@@ -1689,11 +1693,13 @@ mod tests {
         };
         assert_eq!(
             standing_line(&rule(Keep::ThisRun), true),
-            "Changed for now. It counts from the next call that can change something."
+            "Changed for now. It counts for every open folder, from the next call that can change \
+             something."
         );
         assert_eq!(
             standing_line(&rule(Keep::Saved), true),
-            "Changed and saved. It counts from the next call that can change something."
+            "Changed and saved. It counts for every open folder, from the next call that can change \
+             something."
         );
     }
 
@@ -1703,6 +1709,9 @@ mod tests {
         assert!(saved.contains("the window starts with it from then on"));
         assert!(saved.contains("saved as deny, every change is refused at each start"));
         assert!(saved.contains("already on screen stays yours to answer"));
+        for note in [saved, rule_note(false)] {
+            assert!(note.contains("for every open folder and for those you open later"));
+        }
         // Where nothing can be saved, nothing is said about a next start.
         let for_now = rule_note(false);
         assert!(for_now.contains("It cannot be saved"));
@@ -1830,8 +1839,8 @@ mod tests {
         assert_eq!(lasts_note(&entry), READ_NOTE);
         assert_eq!(
             standing_line(&asked(Keep::Saved, Standing::Made { note: None }), false),
-            "Changed and saved. It counts in the next chat you open while none is at work or has \
-             unseen runs."
+            "Changed and saved. It counts in the next chat you open while nothing is at work and \
+             no results wait."
         );
         let at_once = Entry {
             at_once: true,

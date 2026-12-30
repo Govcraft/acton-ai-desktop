@@ -379,6 +379,9 @@ pub mod size {
     /// The most height the list of what is left of deleted chats takes from
     /// the saved ones. A longer one scrolls.
     pub const REMAINS: Pixels = px(160.0);
+    /// The most room a note in the sidebar takes, so that the list under it
+    /// stays in reach in a low window. What is longer scrolls.
+    pub const SIDE_NOTE: Pixels = px(114.0);
     /// The height of a picture beside the message box.
     pub const PICTURE: Pixels = px(56.0);
     /// The most width it takes there.

@@ -120,8 +120,9 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
                 );
         }
         Standing::Blocked(Blocked::Busy) => {
-            "Answers once nothing runs any more, here and in your other chats. The chat stays, \
-             and the engine starts again with this model."
+            "Answers once nothing runs any more, here and in the other chats of this folder, and \
+             you have looked at what their runs came to. The chat stays, and the folder's engine \
+             starts again with this model."
         }
         Standing::Blocked(why) => return said(format::blocked(why), palette.warn),
         Standing::Ready => "Answers from your next message. The chat stays.",

@@ -125,6 +125,12 @@ impl OpenOne {
         })
     }
 
+    /// Whether messages wait in it that were not sent.
+    fn has_waiting(&self) -> bool {
+        let shown = self.chat.bridge.feed.published().borrow();
+        !shown.queue.waiting().is_empty()
+    }
+
     /// What the person has not seen of a chat that has closed. `None` when
     /// it is nothing, and for one that nobody let go of.
     fn done(&self) -> Option<Done> {
@@ -257,6 +263,8 @@ pub struct OpenNow {
     last: BTreeMap<EngineId, Chat>,
     /// What the person has not seen of the chats that closed without them.
     pub done: Vec<Done>,
+    /// Whether messages waited in a chat as it closed.
+    waited: HashMap<ChatId, bool>,
 }
 
 impl OpenNow {
@@ -272,6 +280,15 @@ impl OpenNow {
     #[must_use]
     pub fn done(&self, id: &ChatId) -> Option<&Done> {
         self.done.iter().find(|done| done.id == *id)
+    }
+
+    /// Whether messages wait in the saved chat `id` that were not sent, or
+    /// did as it closed. `None` when it has not been open here, so that only
+    /// what is kept on the disk says so.
+    #[must_use]
+    pub fn has_waiting(&self, id: &ChatId) -> Option<bool> {
+        let open = self.saved(id).map(OpenOne::has_waiting);
+        open.or_else(|| self.waited.get(id).copied())
     }
 
     /// The chat that was opened as `id`, if it is in the list.
@@ -930,6 +947,10 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
             actor.model.closing.remove(id);
             // A chat that failed stays in the list for the person to see.
             change(actor, |now| {
+                let last = now
+                    .opened(id)
+                    .and_then(|one| Some((one.chat.saved_as()?.clone(), one.has_waiting())));
+                now.waited.extend(last);
                 if let Some(done) = now.opened(id).and_then(OpenOne::done) {
                     now.done.retain(|before| before.id != done.id);
                     now.done.push(done);

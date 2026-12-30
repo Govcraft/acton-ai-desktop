@@ -42,6 +42,7 @@ use super::state::{
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
+use crate::trust::Changes;
 use crate::trust::rule::{Rule, Ruled};
 
 /// What the person does on the settings page.
@@ -273,7 +274,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
         // The setup file was edited while the engine ran. What counts
         // of it at once came as a change before this.
         .mutate_on::<ConfigReloaded>(move |actor, ctx| {
-            let rule = actor.model.state.value(here::APPROVAL);
+            let rule = actor.model.state.rule();
             let event = Event::FileRead(FileNews {
                 at: seconds_now(),
                 found: waiting(ctx.message(), rule, lists_tools),
@@ -602,7 +603,7 @@ fn entries(listed: &Listed, lists_tools: bool) -> Vec<Entry> {
             }
             let next = setting.next.as_ref().and_then(|next| {
                 let rule = here::next_rule(
-                    setting.value.as_ref().map(ToString::to_string).as_deref(),
+                    Changes::ruled(setting.value.as_ref().map(ToString::to_string).as_deref()),
                     next.value.as_ref().map(ToString::to_string).as_deref(),
                     lists_tools,
                 )?;
@@ -720,13 +721,13 @@ pub fn by(caller: Caller) -> By {
 }
 
 /// What of an edited setup file does not count yet, as far as it makes a
-/// difference to the app. `rule` is what the engine holds for the rule
-/// about changes.
+/// difference to the app. `rule` is the rule about changes that this engine
+/// goes by, which can be stricter than the one the folders share.
 ///
 /// The window has its own reading of that rule: "auto" asks, like "ask".
 /// So an edit that comes to the same rule is not told, and what the engine
 /// says the edit would mean is left out.
-fn waiting(read: &ConfigReloaded, rule: Option<&str>, lists_tools: bool) -> Found {
+fn waiting(read: &ConfigReloaded, rule: Changes, lists_tools: bool) -> Found {
     let loosens = read.held.iter().filter_map(|held| {
         let key: Arc<str> = Arc::from(held.key.join("."));
         if &*key == here::APPROVAL {

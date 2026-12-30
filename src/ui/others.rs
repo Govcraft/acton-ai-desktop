@@ -4,9 +4,10 @@
 //! is answered only there, so a line over the message box leads to it. When
 //! the window is not in use, the system tells the person instead.
 //!
-//! They all work in one folder, and nothing keeps two of them from changing
-//! the same file. So a question says who else is at work there, and the chat
-//! says it once by itself, for calls that nobody is asked about.
+//! They can work in other folders, and a line that names one says so. Where
+//! several work in one folder, nothing keeps two of them from changing the
+//! same file. So a question says who else is at work there, and the chat says
+//! it once by itself, for calls that nobody is asked about.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,15 +21,24 @@ use crate::library::ChatId;
 pub(super) const FAILED: &str =
     "This chat can't go on, because what runs it failed too often. What was saved of it is there.";
 
-/// What is said while the chats named `asking` wait for an answer of the
+/// A chat by its name in the list, and the folder it works in when that is
+/// another one than the person is in.
+pub(super) fn named(name: &str, folder: Option<&str>) -> String {
+    folder.map_or_else(
+        || format!("\"{name}\""),
+        |folder| format!("\"{name}\" ({folder})"),
+    )
+}
+
+/// What is said while the chats [`named`] in `asking` wait for an answer of the
 /// person. `None` when none does.
 pub(super) fn ask(asking: &[&str]) -> Option<String> {
     match asking {
         [] => None,
-        [one] => Some(format!("\"{one}\" needs an answer.")),
-        [one, other] => Some(format!("\"{one}\" and \"{other}\" need an answer.")),
+        [one] => Some(format!("{one} needs an answer.")),
+        [one, other] => Some(format!("{one} and {other} need an answer.")),
         [one, rest @ ..] => Some(format!(
-            "\"{one}\" and {} other chats need an answer.",
+            "{one} and {} other chats need an answer.",
             rest.len()
         )),
     }
@@ -142,25 +152,25 @@ pub(super) const fn spoken(standing: Standing) -> &'static str {
     }
 }
 
-/// What to call the person for, when the other chats stood as in `before`
-/// and stand as in `now`. A question comes before anything that ended.
+/// What to call the person for, and which chat it is, when the other chats
+/// stood as in `before` and stand as in `now`. A question comes before
+/// anything that ended.
 pub(super) fn news(
     before: &HashMap<ChatId, Standing>,
     now: &HashMap<ChatId, Standing>,
-) -> Option<About> {
-    let is_new = |standing: Standing| {
+) -> Option<(About, ChatId)> {
+    let new = |standing: Standing| {
         let mut chats = now.iter().filter(|(_, stands)| **stands == standing);
-        chats.any(|(id, _)| before.get(id) != Some(&standing))
+        let chat = chats.find(|(id, _)| before.get(*id) != Some(&standing));
+        chat.map(|(id, _)| id.clone())
     };
-    if is_new(Standing::NeedsAnswer) {
-        Some(About::Question)
-    } else if is_new(Standing::Failed) {
-        Some(About::Failed)
-    } else if is_new(Standing::Finished) {
-        Some(About::Finished)
-    } else {
-        None
-    }
+    let calls = [
+        (Standing::NeedsAnswer, About::Question),
+        (Standing::Failed, About::Failed),
+        (Standing::Finished, About::Finished),
+    ];
+    let mut calls = calls.into_iter();
+    calls.find_map(|(standing, about)| Some((about, new(standing)?)))
 }
 
 /// What is said of a chat that failed before anything of it was saved.
@@ -177,7 +187,11 @@ mod tests {
     #[test]
     fn the_line_names_the_chats_that_ask() {
         assert_eq!(ask(&[]), None);
-        let said = |asking: &[&str]| ask(asking).expect("somebody asks");
+        let said = |asking: &[&str]| {
+            let asking: Vec<_> = asking.iter().map(|name| named(name, None)).collect();
+            let asking: Vec<_> = asking.iter().map(String::as_str).collect();
+            ask(&asking).expect("somebody asks")
+        };
         assert_eq!(
             said(&["Sort the notes"]),
             "\"Sort the notes\" needs an answer."
@@ -186,6 +200,11 @@ mod tests {
         assert_eq!(
             said(&["One", "Two", "Three"]),
             "\"One\" and 2 other chats need an answer."
+        );
+        let there = named("One", Some("~/site"));
+        assert_eq!(
+            ask(&[&there]).as_deref(),
+            Some("\"One\" (~/site) needs an answer.")
         );
     }
 
@@ -280,13 +299,13 @@ mod tests {
         assert_eq!(news(&HashMap::new(), &works), None);
 
         let asks = stand(&[(&one, Standing::NeedsAnswer), (&other, Standing::Finished)]);
-        assert_eq!(news(&works, &asks), Some(About::Question));
+        assert_eq!(news(&works, &asks), Some((About::Question, one.clone())));
         assert_eq!(news(&asks, &asks), None);
 
         let done = stand(&[(&one, Standing::Finished), (&other, Standing::Finished)]);
-        assert_eq!(news(&asks, &done), Some(About::Finished));
+        assert_eq!(news(&asks, &done), Some((About::Finished, one.clone())));
         let failed = stand(&[(&one, Standing::Failed), (&other, Standing::Finished)]);
-        assert_eq!(news(&done, &failed), Some(About::Failed));
+        assert_eq!(news(&done, &failed), Some((About::Failed, one.clone())));
         // It was opened, so it is not one of the others any more.
         assert_eq!(news(&failed, &stand(&[(&one, Standing::Failed)])), None);
     }

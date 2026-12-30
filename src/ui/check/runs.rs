@@ -362,9 +362,9 @@ impl CheckPage {
         let changed = changed.then(|| {
             quiet("The checks above changed since. These runs keep what they were held to.".into())
         });
-        let ends = batch
-            .is_out()
-            .then(|| quiet("You can go on with the chat. Leaving it stops the runs.".into()));
+        let ends = batch.is_out().then(|| {
+            quiet("You can go on with this chat or another one. The runs go on meanwhile.".into())
+        });
         let rows = batch.in_order();
         // Each way has its runs under its name.
         let mut under = None;
