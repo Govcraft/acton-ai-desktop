@@ -1041,8 +1041,12 @@ async fn stays_open(
     };
     let (session, has_runs) = tokio::select! {
         biased;
-        // It was not told anything yet.
-        () = returned.cancelled() => return true,
+        // It was not told anything yet. What they did last is in what the
+        // chat shows before they see it again.
+        () = returned.cancelled() => {
+            chat.has_heard().await;
+            return true;
+        }
         there = all_there => there,
     };
     if has_runs {
