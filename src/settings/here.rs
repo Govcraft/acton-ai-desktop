@@ -28,7 +28,9 @@
 //! so it is offered where it can be saved, and only to be saved: a change
 //! for now would count nowhere.
 
-use super::state::{Back, Entry, Takes, Value};
+use std::sync::Arc;
+
+use super::state::{Back, Came, Entry, Takes, Value};
 use crate::chat::state::Answers;
 use crate::trust::{self, Changes, Tools};
 
@@ -138,6 +140,30 @@ pub fn taken_here(key: &str, takes: Takes) -> Takes {
 pub fn next_rule(now: Option<&str>, next: Option<&str>, lists_tools: bool) -> Option<Changes> {
     let next = Changes::ruled(next).with_list(lists_tools);
     (next != Changes::ruled(now).with_list(lists_tools)).then_some(next)
+}
+
+/// Where a rule comes from that is stricter than the one the folders share.
+const FROM_THE_START: &str = "from when this folder was opened";
+
+/// `entry` as it is where the engine goes by `rule`.
+///
+/// Engines beside each other list the same settings. One that was launched
+/// with a stricter rule than those have now goes by its own until a person
+/// sets another, and then that is what the page shows.
+#[must_use]
+pub fn as_ruled(entry: Entry, rule: Changes) -> Entry {
+    if &*entry.key != APPROVAL || Changes::ruled(entry.value.as_deref()).mode() == rule.mode() {
+        return entry;
+    }
+    let word = rule.mode().as_str();
+    Entry {
+        value: Some(Arc::from(format!("\"{word}\""))),
+        shown: Arc::from(rule.label()),
+        source: Arc::from(FROM_THE_START),
+        came: Came::Elsewhere,
+        next: entry.next.filter(|next| *next.shown != *rule.label()),
+        ..entry
+    }
 }
 
 /// What the page offers to do about `entry` in a chat that `answers` and
@@ -361,6 +387,53 @@ mod tests {
             effort,
             temperature: None,
         }
+    }
+
+    /// The rule as the engines that share their settings list it.
+    fn shared_rule(word: &str, next: Option<Changes>) -> Entry {
+        Entry {
+            value: Some(Arc::from(format!("\"{word}\""))),
+            source: Arc::from("your change, for now"),
+            came: Came::ThisRun,
+            next: next.map(|rule| Next {
+                shown: Arc::from(rule.label()),
+                ..Next::default()
+            }),
+            ..entry(APPROVAL, "as listed")
+        }
+    }
+
+    #[test]
+    fn the_rule_is_listed_as_the_engine_goes_by_it() {
+        // The list has it right, and is shown as it is.
+        let asks = shared_rule("ask", Some(Changes::Refuse));
+        for rule in [Changes::Ask, Changes::AsListed] {
+            assert_eq!(as_ruled(asks.clone(), rule), asks);
+        }
+
+        // This engine is stricter than the list. No change made here led to
+        // that, so none is offered to be taken back, and the next start
+        // has nothing different.
+        let refuses = as_ruled(asks, Changes::Refuse);
+        assert_eq!(refuses.value.as_deref(), Some("\"deny\""));
+        assert_eq!(&*refuses.shown, Changes::Refuse.label());
+        assert_eq!(&*refuses.source, FROM_THE_START);
+        assert_eq!(refuses.back(), None);
+        assert_eq!(refuses.next, None);
+
+        // A next start that differs is still named.
+        let next = shared_rule("ask", Some(Changes::Ask)).next;
+        let refuses = as_ruled(shared_rule("ask", Some(Changes::Ask)), Changes::Refuse);
+        assert_eq!(refuses.next, next);
+    }
+
+    #[test]
+    fn no_other_setting_is_changed_by_the_rule() {
+        let other = Entry {
+            value: Some(Arc::from("\"ask\"")),
+            ..entry("cli.other", "ask")
+        };
+        assert_eq!(as_ruled(other.clone(), Changes::Refuse), other);
     }
 
     fn tools(changes: Changes, confinement: Confinement) -> Tools {
