@@ -133,7 +133,7 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
             .child(format::turn_count(shown.turns))
     });
     let card = v_flex()
-        .px(space::S4)
+        .px(space::S3)
         .py(space::S3)
         .gap(space::S1)
         .rounded(size::RADIUS)
@@ -246,7 +246,7 @@ fn row(
     let name = format::entry_name(chat);
     let row = v_flex()
         .id(SharedString::from(format!("chat-{}", chat.id)))
-        .px(space::S4)
+        .px(space::S3)
         .py(space::S3)
         .gap(space::S1)
         .rounded(size::RADIUS)
@@ -313,6 +313,8 @@ fn row(
         })
         .child(
             h_flex()
+                // The words of the first button stand under the name.
+                .ml(-space::S2)
                 .gap(space::S1)
                 .child(
                     Button::new(SharedString::from(format!("open-{}", chat.id)))
@@ -401,7 +403,6 @@ fn versions(
     let chat = of.clone();
     Some(
         v_flex()
-            .pl(space::S4)
             .gap(space::S1)
             .child(
                 h_flex().child(
@@ -409,7 +410,7 @@ fn versions(
                         .label(format::versions(earlier.len(), open))
                         .tooltip("What the chat held before you went back to an earlier message.")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.unfold_versions(&chat, cx);
                         })),
@@ -419,7 +420,12 @@ fn versions(
                 earlier
                     .into_iter()
                     .filter(|_| open)
-                    .map(|chat| row(chat, None, shown, palette, cx)),
+                    // Set in, because they belong to the chat above.
+                    .map(|chat| {
+                        div()
+                            .pl(space::S4)
+                            .child(row(chat, None, shown, palette, cx))
+                    }),
             ),
     )
 }
@@ -516,7 +522,6 @@ fn remains(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opt
 fn finder(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     let says = shown.found.as_ref().map(|(_, found)| found.says());
     v_flex()
-        .px(space::S3)
         .gap(space::S2)
         .child(
             div()
@@ -528,12 +533,13 @@ fn finder(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div 
                 }))
                 .child(
                     Input::new(&shown.finding.input)
-                        .xsmall()
+                        .small()
                         .aria_label(found::FIND),
                 ),
         )
         .children(says.map(|says| {
             div()
+                .px(space::S3)
                 .typeset(Type::SMALL)
                 .text_color(palette.mute)
                 .child(says)

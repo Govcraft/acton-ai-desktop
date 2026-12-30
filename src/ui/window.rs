@@ -4854,13 +4854,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The setup file's name, if the engine was started from one.
-    fn setup_file(&self) -> Option<SharedString> {
-        let file = self.running.file.as_deref()?;
-        let name = file.file_name()?.to_string_lossy().into_owned();
-        Some(name.into())
-    }
-
     /// The open chat as the list has it, once its first turn is saved.
     fn listed(&self) -> Option<&Listed> {
         let open = self.open_chat.as_ref()?;
@@ -4950,9 +4943,7 @@ impl ChatWindow {
             .children(self.account.clone().map(|panel| {
                 div()
                     .flex_none()
-                    .px(space::S3)
-                    .pt(space::S4)
-                    .pb(space::S3)
+                    .pt(space::S3)
                     .border_t_1()
                     .border_color(palette.line)
                     .child(panel)
@@ -5079,7 +5070,7 @@ impl ChatWindow {
                 Button::new("kept-questions")
                     .label(way_in)
                     .ghost()
-                    .xsmall()
+                    .small()
                     .selected(self.front == Front::Kept)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_kept(window, cx))),
             ),
@@ -5595,21 +5586,6 @@ impl ChatWindow {
                         div()
                             .flex_none()
                             .child(sent::gauge(room, looks, palette, cx))
-                    }))
-                    // The setup file by its name, which is the way to
-                    // everything else it sets.
-                    .children(self.setup_file().map(|name| {
-                        div().flex_none().child(
-                            Button::new("setup-file")
-                                .accessibility_label(format!("Settings, from {name}"))
-                                .label(name)
-                                .tooltip("What the engine runs on")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_settings(window, cx);
-                                })),
-                        )
                     })),
             )
             // In a narrow window that line itself goes over two.

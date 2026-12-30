@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use acton_ai::chatgpt::CHATGPT_USAGE_URL;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{ClipboardItem, Context, Div, EventEmitter, SharedString, Task, Window, div};
 
@@ -40,8 +40,43 @@ pub enum Lists {
     /// The models of the plan, to start a chat with: no chat is running.
     #[default]
     Models,
-    /// Nothing more: the chat window lists every model in one place.
+    /// Nothing more: the chat window lists every model in one place. There
+    /// the panel is one line until it is needed or opened.
     SignInOnly,
+}
+
+/// How the sign-in stands, on the one line the panel is beside a chat.
+pub fn in_short(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Reading => "ChatGPT plan",
+        Phase::Unavailable(_) => "ChatGPT plan: cannot be used",
+        Phase::SignedOut { .. } => "ChatGPT plan: not signed in",
+        Phase::Preparing { .. } | Phase::InBrowser { .. } => "ChatGPT plan: signing in",
+        Phase::SignedIn { who, .. } if !who.plan => "ChatGPT plan: not allowed",
+        Phase::SignedIn { .. } => "ChatGPT plan: signed in",
+        Phase::SigningOut { .. } => "ChatGPT plan: signing out",
+    }
+}
+
+/// Whether the panel has something the person has to see or do, and so
+/// opens by itself.
+pub fn needs_the_person(view: &AccountView) -> bool {
+    let phase = match &view.phase {
+        Phase::Preparing { .. } | Phase::InBrowser { .. } => true,
+        Phase::SignedIn { who, .. } => !who.plan || who.untold,
+        Phase::Reading
+        | Phase::Unavailable(_)
+        | Phase::SignedOut { .. }
+        | Phase::SigningOut { .. } => false,
+    };
+    phase || view.notice.is_some()
+}
+
+/// Whether what the person opened or closed was about something else than
+/// what is there now.
+fn moved_on(before: &AccountView, now: &AccountView) -> bool {
+    std::mem::discriminant(&before.phase) != std::mem::discriminant(&now.phase)
+        || before.notice != now.notice
 }
 
 /// What the panel says about how the sign-in got where it is.
@@ -92,6 +127,9 @@ pub struct AccountPanel {
     intents: AccountIntents,
     view: AccountView,
     lists: Lists,
+    /// Whether the person opened or closed the panel, while what it says
+    /// has not moved on. Counts only where it can be one line.
+    by_hand: Option<bool>,
     _feed: Task<()>,
     /// Draws the waiting time again every second, while there is one.
     clock: Option<Task<()>>,
@@ -114,6 +152,7 @@ impl AccountPanel {
             intents: account.intents.clone(),
             view: AccountView::default(),
             lists,
+            by_hand: None,
             _feed: listening,
             clock: None,
         };
@@ -124,6 +163,9 @@ impl AccountPanel {
     /// Draws what the account actor published.
     fn show(&mut self, view: AccountView, cx: &mut Context<Self>) {
         let waiting = matches!(view.phase, Phase::InBrowser { .. });
+        if moved_on(&self.view, &view) {
+            self.by_hand = None;
+        }
         self.view = view;
         if !waiting {
             self.clock = None;
@@ -138,6 +180,37 @@ impl AccountPanel {
             }));
         }
         cx.notify();
+    }
+
+    /// Whether all of the panel is shown.
+    fn is_open(&self) -> bool {
+        self.lists == Lists::Models || self.by_hand.unwrap_or_else(|| needs_the_person(&self.view))
+    }
+
+    /// The one line, which opens and closes the rest.
+    fn heading(&self, open: bool, palette: Palette, cx: &Context<Self>) -> Div {
+        if self.lists == Lists::Models {
+            return div()
+                .typeset(Type::LABEL)
+                .text_color(palette.mute)
+                .child("CHATGPT PLAN");
+        }
+        h_flex().child(
+            Button::new("account")
+                .label(in_short(&self.view.phase))
+                .tooltip(if open {
+                    "Close this"
+                } else {
+                    "Sign in and out, and see your usage"
+                })
+                .selected(open)
+                .ghost()
+                .small()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.by_hand = Some(!open);
+                    cx.notify();
+                })),
+        )
     }
 
     fn send(&self, intent: AccountIntent) {
@@ -457,21 +530,26 @@ impl AccountPanel {
 impl Render for AccountPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
+        let open = self.is_open();
+        let rest = open.then(|| {
+            v_flex()
+                .gap(space::S3)
+                // Beside a chat the text stands under the name of the line.
+                .when(self.lists == Lists::SignInOnly, |rest| {
+                    rest.px(space::S3).pb(space::S3)
+                })
+                .children(self.view.notice.as_ref().map(|said| {
+                    div()
+                        .typeset(Type::SMALL)
+                        .text_color(palette.warn)
+                        .child(notice(said))
+                }))
+                .child(self.body(palette, cx))
+        });
         v_flex()
             .gap(space::S3)
-            .child(
-                div()
-                    .typeset(Type::LABEL)
-                    .text_color(palette.mute)
-                    .child("CHATGPT PLAN"),
-            )
-            .children(self.view.notice.as_ref().map(|said| {
-                div()
-                    .typeset(Type::SMALL)
-                    .text_color(palette.warn)
-                    .child(notice(said))
-            }))
-            .child(self.body(palette, cx))
+            .child(self.heading(open, palette, cx))
+            .children(rest)
     }
 }
 
@@ -526,5 +604,69 @@ mod tests {
         let notice = plan_notice();
         assert!(notice.starts_with("Acton AI Desktop uses your ChatGPT plan."));
         assert!(notice.contains("limits"));
+    }
+
+    fn view(phase: Phase) -> AccountView {
+        AccountView {
+            phase,
+            ..AccountView::default()
+        }
+    }
+
+    fn signed_in(plan: bool, untold: bool) -> Phase {
+        Phase::SignedIn {
+            who: Who {
+                email: None,
+                plan,
+                untold,
+            },
+            models: Models::NotAsked,
+        }
+    }
+
+    #[test]
+    fn beside_a_chat_the_panel_opens_only_for_what_needs_the_person() {
+        let quiet = [Phase::SignedOut { last: None }, signed_in(true, false)];
+        for phase in quiet {
+            assert!(!needs_the_person(&view(phase.clone())), "{phase:?}");
+        }
+        // What OpenAI asks an app to say once, and a sign-in that is of no
+        // use as it is.
+        assert!(needs_the_person(&view(signed_in(true, true))));
+        assert!(needs_the_person(&view(signed_in(false, false))));
+        let ended = AccountView {
+            notice: Some(Notice::NotSignedIn(Ended::Declined)),
+            ..view(Phase::SignedOut { last: None })
+        };
+        assert!(needs_the_person(&ended));
+    }
+
+    #[test]
+    fn what_the_person_closed_opens_again_once_something_else_is_said() {
+        let out = view(Phase::SignedOut { last: None });
+        let ended = AccountView {
+            notice: Some(Notice::NotSignedIn(Ended::Declined)),
+            ..out.clone()
+        };
+        assert!(moved_on(&out, &ended));
+        assert!(moved_on(&out, &view(signed_in(true, false))));
+        assert!(!moved_on(&ended, &ended.clone()));
+        assert!(!moved_on(
+            &view(signed_in(true, true)),
+            &view(signed_in(true, false))
+        ));
+    }
+
+    #[test]
+    fn the_one_line_says_how_the_sign_in_stands() {
+        assert_eq!(
+            in_short(&Phase::SignedOut { last: None }),
+            "ChatGPT plan: not signed in"
+        );
+        assert_eq!(in_short(&signed_in(true, false)), "ChatGPT plan: signed in");
+        assert_eq!(
+            in_short(&signed_in(false, false)),
+            "ChatGPT plan: not allowed"
+        );
     }
 }
