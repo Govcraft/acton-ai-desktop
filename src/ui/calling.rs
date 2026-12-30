@@ -107,7 +107,7 @@ impl From<&OpenOne> for Shows {
 /// How a chat stands, in words. `None` where nothing is to be said.
 fn standing_words(shows: Shows) -> Option<&'static str> {
     match shows.standing {
-        Standing::Working if shows.for_room => Some("Waits for other requests"),
+        Standing::Working if shows.for_room => Some("Waits near a cap"),
         Standing::Working => Some("Working"),
         Standing::NeedsAnswer => Some("Waits on you"),
         Standing::Finished => Some("Finished"),
@@ -119,7 +119,9 @@ fn standing_words(shows: Shows) -> Option<&'static str> {
 /// How a chat stands, as a part of what a button that opens it is called.
 pub fn spoken(shows: Shows) -> &'static str {
     match shows.standing {
-        Standing::Working if shows.for_room => ", which waits for other requests to finish",
+        Standing::Working if shows.for_room => {
+            ", which waits near a cap for other requests to finish"
+        }
         Standing::Working => ", which is working",
         Standing::NeedsAnswer => ", which needs an answer",
         Standing::Finished => ", which has finished",
@@ -239,8 +241,11 @@ mod tests {
             for_room: true,
         };
         let waits = shows(Standing::Working);
-        assert_eq!(standing_words(waits), Some("Waits for other requests"));
-        assert_eq!(spoken(waits), ", which waits for other requests to finish");
+        assert_eq!(standing_words(waits), Some("Waits near a cap"));
+        assert_eq!(
+            spoken(waits),
+            ", which waits near a cap for other requests to finish"
+        );
         // A question of one of its agents comes first.
         let asks = shows(Standing::NeedsAnswer);
         assert_eq!(standing_words(asks), Some("Waits on you"));

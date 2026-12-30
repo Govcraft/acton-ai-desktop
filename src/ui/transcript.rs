@@ -331,7 +331,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
 
 /// The answer: what the model wrote as formatted text, with each tool call
 /// at the place it was made. While nothing has arrived it says what is
-/// known. A proposal the turn waits on stands at its end.
+/// known, and near a cap what it waits for. A proposal the turn waits on stands at its end.
 fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
     let live = match &turn.answer {
         Answer::Missing => return None,
@@ -359,16 +359,23 @@ fn answer(turn: &Turn, tooling: &Tooling, palette: Palette) -> Option<Div> {
         .proposal
         .as_ref()
         .map(|asked| proposal::card(asked, turn.number, tooling, palette));
-    if pieces.is_empty() && asked.is_none() {
-        return Some(
-            div()
-                .pl(size::INDENT)
-                .typeset(Type::BODY)
-                .text_color(palette.mute)
-                .child(format!("{}…", live.step.label())),
-        );
-    }
-    Some(v_flex().gap(space::S4).children(pieces).children(asked))
+    let nothing_yet = pieces.is_empty() && asked.is_none();
+    let known = format::waits_near_a_cap(live)
+        .or_else(|| nothing_yet.then(|| format!("{}…", live.step.label())));
+    let known = known.map(|known| {
+        div()
+            .pl(size::INDENT)
+            .typeset(Type::BODY)
+            .text_color(palette.mute)
+            .child(known)
+    });
+    Some(
+        v_flex()
+            .gap(space::S4)
+            .children(pieces)
+            .children(known)
+            .children(asked),
+    )
 }
 
 /// An answer that has ended, or what a try that was stopped or failed left
@@ -771,13 +778,18 @@ fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
         Step::Stopping => (palette.warn, format::stopping(live)),
         Step::Asking => (palette.warn, "Nothing goes on until you answer.".to_owned()),
         Step::Sending | Step::Thinking | Step::Answering | Step::WaitingForRoom | Step::Working => {
-            (palette.ink, format::going_on(live))
+            (palette.ink, "Esc stops the turn.".to_owned())
         }
+    };
+    // For what is said where the answer goes, in windows of any width.
+    let step = match live.step {
+        Step::WaitingForRoom => "Waiting",
+        step => step.label(),
     };
     [
         div().typeset(Type::LABEL).text_color(color).child(format!(
             "{} · {}",
-            live.step.label().to_uppercase(),
+            step.to_uppercase(),
             format::clock(live.elapsed)
         )),
         div().typeset(Type::SMALL).child(advice),

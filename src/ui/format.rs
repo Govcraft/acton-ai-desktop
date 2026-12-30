@@ -724,17 +724,19 @@ pub fn stopping(live: &LiveView) -> String {
     )
 }
 
-/// What somebody can do about a turn that goes on by itself, and why nothing
-/// moves where that is because of a cap. Whose the other requests are is not
-/// known: they can be of this chat's own agents.
+/// Why nothing moves in a turn, or in its agents, where that is because of a
+/// cap. Whose the other requests are is not known: they can be of this chat's
+/// own agents.
 #[must_use]
-pub fn going_on(live: &LiveView) -> String {
+pub fn waits_near_a_cap(live: &LiveView) -> Option<String> {
     let waits = match (live.step, live.agents_waiting) {
-        (Step::WaitingForRoom, _) => "Waits for other requests to finish".to_owned(),
-        (_, 0) => return "Esc stops the turn.".to_owned(),
-        (_, count) => format!("{} to finish", agents_waiting(count)),
+        (Step::WaitingForRoom, _) => "Waits for other requests".to_owned(),
+        (Step::Stopping, _) | (_, 0) => return None,
+        (_, count) => agents_waiting(count),
     };
-    format!("{waits}. Together they could cross the cap. Esc stops the turn.")
+    Some(format!(
+        "{waits} to finish. Together they could cross the cap."
+    ))
 }
 
 /// How many agents wait until other requests have ended.
@@ -3689,6 +3691,23 @@ mod tests {
             agents_waiting: 0,
             elapsed: Duration::ZERO,
         };
+        let near_a_cap = |step, agents_waiting| {
+            waits_near_a_cap(&LiveView {
+                step,
+                agents_waiting,
+                ..live(Vec::new())
+            })
+        };
+        assert_eq!(near_a_cap(Step::Working, 0), None);
+        assert_eq!(near_a_cap(Step::Stopping, 1), None);
+        assert_eq!(
+            near_a_cap(Step::WaitingForRoom, 0).as_deref(),
+            Some("Waits for other requests to finish. Together they could cross the cap.")
+        );
+        assert_eq!(
+            near_a_cap(Step::Working, 1).as_deref(),
+            Some("1 agent waits for other requests to finish. Together they could cross the cap.")
+        );
         let nothing = "Waiting for the engine to confirm.";
         assert_eq!(stopping(&live(Vec::new())), nothing);
         let asks = Consent::Asking {
