@@ -22,21 +22,25 @@ use super::named::taken;
 use super::put_by::{self, PutBy, Unsaid, WrittenIn};
 use super::setup::{Before, TryAgain};
 use super::window::{
-    Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen,
-    NewChat, Reasoning,
+    Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats as Saved, EngineNeeded,
+    FolderChosen, NewChat, Reasoning,
 };
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, calling, chrome, format};
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
 use crate::between::{Agreed, Between, Goes};
+use crate::calling::Bridge as Calls;
+use crate::catalog::Wanted;
 use crate::engine::{self, Carried, Next, Opened, Opening, Shutdown, Source, Starting};
-use crate::library::{LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
+use crate::library::{ChatId, LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
+use crate::models::Running;
+use crate::open_chats::Chat;
 use crate::program_end::ProgramEnd;
 use crate::setup::Problem;
 use crate::spent::Keeper;
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
-use crate::trust::Folder;
 use crate::trust::started::StartedIn;
+use crate::trust::{Folder, Tools};
 
 /// How often the running time of a start is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -76,6 +80,43 @@ pub struct Start {
     pub spent: Keeper,
     /// Says when the system ends the program.
     pub end: ProgramEnd,
+}
+
+/// What the window of `chat` is built on, in the engine that `shutdown`
+/// stops.
+fn behind(
+    chat: &Chat,
+    shutdown: Shutdown,
+    running: Running,
+    tools: Tools,
+    joins_again: Option<Wanted>,
+    gone: Option<String>,
+) -> Behind {
+    let engine = shutdown.engine();
+    Behind {
+        bridge: chat.bridge(),
+        settings: engine.settings(),
+        changes: engine.settings_intents(),
+        catalog: engine.catalog(),
+        files: chat.instructions(),
+        answers: chat.instruction_intents(),
+        skills: engine.skills(),
+        calls: Calls {
+            here: engine.chats().person(),
+            feed: chat.calls().feed,
+        },
+        memory: chat.memory(),
+        facts: engine.facts(),
+        evals: engine.evals(),
+        mentions: engine.mentions(),
+        pictures: chat.pictures(),
+        own_instructions: engine.own_instructions(),
+        running,
+        tools,
+        joins_again,
+        gone,
+        shutdown,
+    }
 }
 
 /// The root view of the app's window.
@@ -584,6 +625,73 @@ impl Shell {
         Screen::Setup(setup)
     }
 
+    /// Builds the window of a chat, which writes to the saved chat `open`,
+    /// with what was brought along for it, and listens to it.
+    fn chat_window(
+        &mut self,
+        behind: Behind,
+        open: Option<ChatId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Screen {
+        let chats = Saved {
+            library: self.start.library.clone(),
+            open,
+        };
+        let account = self.start.account.clone();
+        let brought = Brought {
+            waits_in: self.put_by.chats(),
+            ..std::mem::take(&mut self.brought)
+        };
+        let chat =
+            cx.new(|cx| ChatWindow::new(behind, account.as_ref(), chats, brought, window, cx));
+        cx.subscribe_in(
+            &chat,
+            window,
+            |this, chat, ChatPicked(listed), window, cx| {
+                this.open_saved(chat, listed.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &chat,
+            window,
+            |this, chat, allowed: &ChatAllowed, window, cx| {
+                this.go_on_with(chat, allowed.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(&chat, window, |this, chat, NewChat, window, cx| {
+            this.new_chat(chat, window, cx);
+        })
+        .detach();
+        cx.subscribe(&chat, |this, _, Answering(choice), _| {
+            this.remember(choice.clone());
+        })
+        .detach();
+        cx.subscribe(&chat, |this, _, Reasoning(effort), _| {
+            this.remember_effort(*effort);
+        })
+        .detach();
+        cx.subscribe_in(
+            &chat,
+            window,
+            |this, chat, EngineNeeded(agreed), window, cx| {
+                this.take_over(chat, agreed.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &chat,
+            window,
+            |this, chat, FolderChosen(folder), window, cx| {
+                this.start_in(chat, folder.clone(), window, cx);
+            },
+        )
+        .detach();
+        Screen::Chat(chat)
+    }
+
     fn starting(starting: Starting, window: &mut Window, cx: &mut Context<Self>) -> Screen {
         let Starting {
             source,
@@ -612,7 +720,6 @@ impl Shell {
                 this.screen = match opened {
                     Ok(Opened {
                         engine,
-                        bridge,
                         tools,
                         running,
                         joins_again,
@@ -630,84 +737,10 @@ impl Shell {
                         if went_without.is_some() {
                             this.remember_effort(None);
                         }
-                        let chats = Chats {
-                            library: this.start.library.clone(),
-                            open: engine.chat(),
-                        };
-                        let behind = Behind {
-                            bridge,
-                            settings: engine.settings(),
-                            changes: engine.settings_intents(),
-                            catalog: engine.catalog(),
-                            files: engine.instructions(),
-                            answers: engine.instruction_intents(),
-                            skills: engine.skills(),
-                            calls: engine.calls(),
-                            memory: engine.memory(),
-                            facts: engine.facts(),
-                            evals: engine.evals(),
-                            mentions: engine.mentions(),
-                            pictures: engine.pictures(),
-                            own_instructions: engine.own_instructions(),
-                            shutdown: Shutdown::new(engine, workers).guarded_by(&this.start.end),
-                            running,
-                            tools,
-                            joins_again,
-                            gone,
-                        };
-                        let account = this.start.account.clone();
-                        let brought = Brought {
-                            waits_in: this.put_by.chats(),
-                            ..std::mem::take(&mut this.brought)
-                        };
-                        let chat = cx.new(|cx| {
-                            ChatWindow::new(behind, account.as_ref(), chats, brought, window, cx)
-                        });
-                        cx.subscribe_in(
-                            &chat,
-                            window,
-                            |this, chat, ChatPicked(listed), window, cx| {
-                                this.open_saved(chat, listed.clone(), window, cx);
-                            },
-                        )
-                        .detach();
-                        cx.subscribe_in(
-                            &chat,
-                            window,
-                            |this, chat, allowed: &ChatAllowed, window, cx| {
-                                this.go_on_with(chat, allowed.clone(), window, cx);
-                            },
-                        )
-                        .detach();
-                        cx.subscribe_in(&chat, window, |this, chat, NewChat, window, cx| {
-                            this.new_chat(chat, window, cx);
-                        })
-                        .detach();
-                        cx.subscribe(&chat, |this, _, Answering(choice), _| {
-                            this.remember(choice.clone());
-                        })
-                        .detach();
-                        cx.subscribe(&chat, |this, _, Reasoning(effort), _| {
-                            this.remember_effort(*effort);
-                        })
-                        .detach();
-                        cx.subscribe_in(
-                            &chat,
-                            window,
-                            |this, chat, EngineNeeded(agreed), window, cx| {
-                                this.take_over(chat, agreed.clone(), window, cx);
-                            },
-                        )
-                        .detach();
-                        cx.subscribe_in(
-                            &chat,
-                            window,
-                            |this, chat, FolderChosen(folder), window, cx| {
-                                this.start_in(chat, folder.clone(), window, cx);
-                            },
-                        )
-                        .detach();
-                        Screen::Chat(chat)
+                        let chat = engine.chats().front();
+                        let shutdown = Shutdown::new(engine, workers).guarded_by(&this.start.end);
+                        let behind = behind(&chat, shutdown, running, tools, joins_again, gone);
+                        this.chat_window(behind, chat.saved_as().cloned(), window, cx)
                     }
                     Err(problem) => Self::setup(&problem, &this.start, this.before(), window, cx),
                 };
