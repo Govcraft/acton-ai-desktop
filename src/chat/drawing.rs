@@ -327,6 +327,7 @@ impl Drawing {
             check: known.check.clone(),
             on_its_way: known.on_its_way,
             takes_over: known.takes_over.clone(),
+            others_at_work: Arc::clone(&view.others_at_work),
         }
     }
 

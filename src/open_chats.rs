@@ -484,6 +484,7 @@ impl Ground {
             check: None,
             on_its_way: false,
             takes_over: None,
+            others_at_work: Arc::default(),
         });
         let front = actors
             .supervise_with::<Front, _>(runtime, child("front", &actors, runtime)?, move |front| {

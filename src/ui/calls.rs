@@ -96,6 +96,8 @@ pub struct Tooling {
     /// Where a call to a built-in tool runs, in the window's words: the
     /// folder, and what the sandbox keeps in.
     pub place: SharedString,
+    /// Which other chats work there now, in the window's words, if any do.
+    pub others: Option<SharedString>,
     /// The MCP servers whose tools the model has. Neither the folder nor
     /// the sandbox holds a call to one of those.
     pub servers: Arc<[Server]>,
@@ -742,10 +744,15 @@ fn answers(
         each_time,
     } = question;
     let name = shown::name(&tool.name);
-    let place = servers::behind(&tooling.servers, &tool.name).map_or_else(
-        || remembered::place(&tool.name).map_or_else(|| tooling.place.clone(), Into::into),
-        |server| format::given_to(server).into(),
-    );
+    // A call that does not run in the folder is no concern of the others in
+    // it.
+    let (place, others) = servers::behind(&tooling.servers, &tool.name)
+        .map(|server| format::given_to(server).into())
+        .or_else(|| remembered::place(&tool.name).map(Into::into))
+        .map_or_else(
+            || (tooling.place.clone(), tooling.others.clone()),
+            |elsewhere| (elsewhere, None),
+        );
     let button = |id: &str, text: String, answer: Answer| {
         let window = tooling.window.clone();
         let approval = approval.clone();
@@ -775,6 +782,12 @@ fn answers(
                 .text_color(palette.mute)
                 .child(place),
         )
+        .children(others.map(|others| {
+            div()
+                .typeset(Type::SMALL)
+                .text_color(palette.warn)
+                .child(others)
+        }))
         .child(
             h_flex()
                 .gap(space::S2)
