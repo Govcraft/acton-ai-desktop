@@ -315,6 +315,29 @@ pub fn opens_here(
     })
 }
 
+/// What a window has to know of a chat that is open already and keeps `own`,
+/// where another model only [stands in](AnsweredBy::stands_in) for its own.
+///
+/// It is what [`opens_here`] says of one that is opened. Where only another
+/// engine has the model, that is as good as gone: nothing of the chat may go
+/// to the one that stands in before the person says so.
+#[must_use]
+pub fn misses(
+    own: &ConversationSettings,
+    comes: &Comes,
+    effort: Effort,
+    listed: &[ProviderInfo],
+) -> OpensHere {
+    opens_here(own, comes, effort, listed).unwrap_or_else(|| {
+        let own = kept(own);
+        OpensHere {
+            gone: own.provider().map(str::to_owned),
+            own,
+            joins_again: None,
+        }
+    })
+}
+
 /// The same chat without its model, for one the person just picked another
 /// for. It keeps its effort and its temperature.
 #[must_use]
@@ -718,5 +741,42 @@ mod tests {
         let kept = own(&json!({ "provider": "old" }));
         let opens = opens_here(&kept, &gone, None, &listed).expect("the person is asked");
         assert_eq!((opens.own, opens.gone.as_deref()), (kept, Some("old")));
+    }
+
+    #[test]
+    fn a_window_hears_of_each_model_that_is_missing_in_a_chat_that_is_open() {
+        let listed = has(&["here"]);
+        let kept = own(&json!({ "provider": "old" }));
+        let gone = Comes {
+            gone: Some("old".to_owned()),
+            ..comes("here")
+        };
+        let hears = misses(&kept, &gone, None, &listed);
+        assert_eq!(
+            (hears.joins_again, hears.gone.as_deref()),
+            (None, Some("old"))
+        );
+
+        let joins = Comes {
+            joins_again: Some(Wanted::from(&Further {
+                provider: "here".to_owned(),
+                model: "new".to_owned(),
+            })),
+            ..comes("here/new")
+        };
+        let joins = Comes {
+            offer: comes("far").offer,
+            ..joins
+        };
+        let further = own(&json!({ "provider": "here/new" }));
+        let hears = misses(&further, &joins, None, &listed);
+        assert_eq!((hears.joins_again, hears.gone), (joins.joins_again, None));
+
+        // Only another engine has it, or nobody can say what answers.
+        let kept = own(&json!({ "provider": "far" }));
+        for comes in [comes("far"), Comes::default()] {
+            let hears = misses(&kept, &comes, None, &listed);
+            assert_eq!(hears.gone.as_deref(), Some("far"));
+        }
     }
 }

@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::follow::Batch;
 use acton_ai::attention::{Presence, Standing, WorkEnd};
 use acton_ai::session::row::RowId;
 use acton_ai::session::sessions::Session;
@@ -34,7 +35,7 @@ use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
-use super::{Chat, Ground, OpenId};
+use super::{Chat, Ground, OpenId, cuts_something_short};
 use crate::calling::{Here, ended_since};
 use crate::chat::{ChatView, NotTaken, Returned};
 use crate::engine::Carried;
@@ -109,14 +110,13 @@ impl OpenOne {
         }
     }
 
-    /// What stopping it now would cut short. `None` when that is nothing.
+    /// What would go if it stopped now. `None` when that is nothing.
     #[must_use]
-    pub fn at_work(&self) -> Option<AtWork> {
+    pub fn at_stake(&self) -> Option<AtStake> {
         let leaving = self.chat.at_work();
-        let runs = self.runs == Some(Runs::Out);
-        (runs || leaving.is_some()).then(|| AtWork {
+        (self.runs.is_some() || leaving.is_some()).then(|| AtStake {
             leaving: leaving.unwrap_or_default(),
-            runs,
+            runs: self.runs,
         })
     }
 
@@ -141,13 +141,34 @@ pub enum Runs {
     Over,
 }
 
-/// What a chat is at that would end before its time if it stopped.
+impl Runs {
+    /// How the runs in `batch` stand while nobody has looked.
+    #[must_use]
+    pub const fn of(batch: &Batch) -> Self {
+        if batch.is_out() {
+            Self::Out
+        } else {
+            Self::Over
+        }
+    }
+}
+
+/// What would go if a chat stopped: what it is at would end before its time,
+/// and the runs of a turn are kept nowhere.
 #[derive(Clone, Debug, Default)]
-pub struct AtWork {
+pub struct AtStake {
     /// What its session is at.
     pub leaving: Leaving,
-    /// Whether a turn of it is being run again.
-    pub runs: bool,
+    /// How the turns stand that are run again beside it.
+    pub runs: Option<Runs>,
+}
+
+impl AtStake {
+    /// Whether something still goes on in the chat.
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        self.runs == Some(Runs::Out) || cuts_something_short(&self.leaving)
+    }
 }
 
 /// How a chat shows whose session stands as `standing`, with what is run
@@ -279,14 +300,14 @@ impl OpenNow {
         done.chain(open).collect()
     }
 
-    /// The chats besides `front` that something would stop in if the engine
+    /// The chats besides `front` that would lose something if the engine
     /// stopped now, each with what that is.
     #[must_use]
-    pub fn at_work_beside(&self, front: &OpenId) -> Vec<(&OpenOne, AtWork)> {
+    pub fn at_stake_beside(&self, front: &OpenId) -> Vec<(&OpenOne, AtStake)> {
         let others = self.chats.iter().filter(|one| one.chat.id() != front);
         others
             .filter(|one| one.stands != Stands::Failed)
-            .filter_map(|one| Some((one, one.at_work()?)))
+            .filter_map(|one| Some((one, one.at_stake()?)))
             .collect()
     }
 

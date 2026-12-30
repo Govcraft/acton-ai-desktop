@@ -12,15 +12,16 @@ use std::time::Duration;
 use acton_ai::approval::SETTINGS_TOOL;
 use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::llm::ReasoningEffort;
+use acton_ai::prelude::ActorHandleInterface;
 use acton_ai_desktop::account::{Choice, Effort, Further, Remembered};
 use acton_ai_desktop::between::{Agreed, Between, Goes};
 use acton_ai_desktop::bridge::{Feed, Intents};
 use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Intent, TakesOver, Verdict};
-use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
+use acton_ai_desktop::engine::{self, Carried, Engine, Next, Opened, Source};
 use acton_ai_desktop::library::{self, ChatId, Closing, LibraryBridge, LibraryIntent, Place};
 use acton_ai_desktop::moving::Own;
 use acton_ai_desktop::number::Finite;
-use acton_ai_desktop::open_chats::{Chat, Seen};
+use acton_ai_desktop::open_chats::{Chat, Seen, Stands};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Setup};
 use acton_ai_testkit::{MockServer, Round};
 use serde_json::{Value, json};
@@ -630,6 +631,78 @@ async fn a_model_picked_in_a_chat_takes_over_there_after_the_person_has_left() -
     let waits = view.takes_over.ok_or("the pick is lost")?;
     assert_eq!(&*waits.provider, "elsewhere");
     assert_eq!(rig.b.request_count(), 2);
+
+    page.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+/// Ends the session of a chat each time it is started again, until nobody
+/// does.
+async fn fails_for_good(chat: &Chat) -> Outcome {
+    let session = chat.session();
+    let failing = async {
+        while let Some(running) = session.running().await {
+            running.stop().await?;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(PATIENCE, failing).await?
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_failed_still_says_that_its_own_model_is_gone() -> Outcome {
+    let rig = Rig::start().await?;
+    let (window, closing) = rig.library();
+    let first = new_chat(&window);
+    let id = first.saved.as_ref().ok_or("it is saved")?.id().clone();
+    let last = Remembered::default();
+    let mut page = rig.open(&["b"], &last, first).await?;
+    page.asks("one").await?;
+    page.engine.shutdown().await?;
+
+    // B is taken out of the setup, and the chat is opened beside another.
+    let page = rig.open(&["a"], &last, new_chat(&window)).await?;
+    let chats = page.engine.chats();
+    assert!(chats.front().stood_in_for().is_none());
+    let source = Source::Files(vec![Candidate {
+        origin: Origin::Own,
+        file: rig.home.path().join("own.toml"),
+    }]);
+    let missing = async |chat: &Chat| {
+        let listed = page.engine.listed();
+        let misses = Next::misses(chat, source.clone(), &listed).await;
+        misses.and_then(|misses| misses.gone)
+    };
+    assert_eq!(missing(&chats.front()).await, None);
+    let carried = saved(&window, &id).await?;
+    let chat = chats.open(carried).await;
+    let chat = chat.map_err(|why| format!("{why:?}"))?;
+    assert_eq!(missing(&chat).await.as_deref(), Some("b"));
+
+    // Nobody answers in it any more, so it is opened anew. A only stands in
+    // there too, and whoever shows the chat hears of that again.
+    let mut now = chats.watch();
+    fails_for_good(&chat).await?;
+    let failed = now.wait_for(|now| {
+        now.opened(chat.id())
+            .is_some_and(|one| one.stands == Stands::Failed)
+    });
+    drop(tokio::time::timeout(PATIENCE, failed).await??);
+    let mut feed = window.feed.clone();
+    let listed = feed
+        .latest()
+        .chats
+        .iter()
+        .find(|chat| chat.id == id)
+        .cloned();
+    let listed = listed.ok_or("the chat is not in the list")?;
+    let again = chats.open_saved(&window.shelf, &listed).await;
+    let again = again.map_err(|why| format!("{why:?}"))?;
+    assert_ne!(again.id(), chat.id());
+    assert_eq!(&*again.bridge().feed.latest().answers.provider, "a");
+    assert_eq!(missing(&again).await.as_deref(), Some("b"));
+    assert_eq!(rig.a.request_count(), 0);
 
     page.engine.shutdown().await?;
     closing.close().await;

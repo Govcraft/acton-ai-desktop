@@ -664,11 +664,14 @@ async fn runs_that_end_with_nobody_there_are_shown_when_the_person_returns() -> 
     let ended = tokio::time::timeout(PATIENCE, ended).await??.clone();
     let one = ended.opened(&id).ok_or("it stays")?;
     assert_eq!(one.shows(), Standing::Finished);
-    assert!(one.at_work().is_none());
+    // Nothing works any more, but the result would go with the engine.
+    let at = one.at_stake().ok_or("the result is at stake")?;
+    assert_eq!((at.runs, at.is_at_work()), (Some(Runs::Over), false));
 
     assert!(chats.show(&id).await);
     let returned = now.borrow().opened(&id).cloned().ok_or("it is open")?;
     assert_eq!((returned.runs, returned.shows()), (None, Standing::Quiet));
+    assert!(returned.at_stake().is_none());
     assert_eq!(returned.seen.runs.as_ref(), Some(&planned.turn));
     let batch = runs(&mut bridge, &planned, |batch| !batch.is_out()).await?;
     assert_eq!(over(&batch)?.runs.len(), 1);
@@ -685,7 +688,7 @@ async fn runs_that_end_with_nobody_there_are_shown_when_the_person_returns() -> 
         .await??
         .clone();
     let one = at_work.opened(&id).ok_or("it stays")?;
-    assert!(one.at_work().is_some_and(|at| at.runs));
+    assert!(one.at_stake().is_some_and(|at| at.is_at_work()));
 
     engine.shutdown().await?;
     drop(chat);

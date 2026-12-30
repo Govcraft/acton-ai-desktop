@@ -52,7 +52,7 @@ use crate::models::{self, Running};
 use crate::open_chats::actor::{self as open_actor, OpenChats};
 use crate::open_chats::{self, Answering, Chat, Chats, Ground, Keeps, OpenNow, Steering, child};
 use crate::opening::{self, Standing};
-use crate::own_model::{self, Comes, Starts};
+use crate::own_model::{self, Comes, OpensHere, Starts};
 use crate::plan_first::Guard;
 use crate::program_end::{self, ProgramEnd};
 use crate::roster::Roster;
@@ -1930,6 +1930,18 @@ impl Next {
     #[must_use]
     pub const fn own(&self) -> &ConversationSettings {
         &self.own
+    }
+
+    /// What a window has to know of `chat`, which is open in an engine with
+    /// the `listed` models that was started from `source`. `None` when the
+    /// chat's own model answers in it.
+    ///
+    /// A chat that is opened anew in the place of one that failed, or of one
+    /// that was closing, says this for itself: no window has seen it yet.
+    pub async fn misses(chat: &Chat, source: Source, listed: &[ProviderInfo]) -> Option<OpensHere> {
+        let next = Self::of(source, chat.stood_in_for()?.clone()).await;
+        let effort = next.effort();
+        Some(own_model::misses(&next.own, &next.comes, effort, listed))
     }
 
     /// The effort that new chats ask for.

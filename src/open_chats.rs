@@ -60,7 +60,7 @@ use crate::roster::Roster;
 use crate::trust::Changes;
 use crate::typed;
 
-pub use actor::{AtWork, Chats, Done, OpenNow, OpenOne, Runs, Seen, Stands, Unopened};
+pub use actor::{AtStake, Chats, Done, OpenNow, OpenOne, Runs, Seen, Stands, Unopened};
 pub use id::OpenId;
 
 /// How long a chat gets to save what is not saved and to let go of what it
@@ -207,6 +207,9 @@ pub struct Chat {
     /// Which of the saved chats this is. The store has it claimed for this
     /// engine until its session closes.
     saved: Option<OpenChat>,
+    /// What the chat keeps, where the engine did not have its model as it was
+    /// opened.
+    stood_in_for: Option<Arc<ConversationSettings>>,
     /// The supervisor of the chat's actors.
     actors: SupervisedChild<Supervising>,
 }
@@ -350,6 +353,7 @@ impl Ground {
             .context("the engine does not know the model that answers")?;
         let settings =
             own_model::opened_with(&own, &info, effort, for_now || stands_in || scripted);
+        let stood_in_for = stands_in.then(|| Arc::new(own_model::kept(&own)));
 
         // What earlier chats, here and in the terminal, found worth
         // keeping about the project. It is read anew by each chat and never
@@ -527,6 +531,7 @@ impl Ground {
             hung,
             memory,
             saved,
+            stood_in_for,
             actors: begun.actors.clone(),
         })
     }
@@ -757,6 +762,14 @@ impl Chat {
         saved.filter(|_| self.is_saved()).map(OpenChat::id)
     }
 
+    /// What the chat keeps, where the engine did not have its model as it was
+    /// opened. Another one only stands in then, and whoever shows the chat
+    /// sends nothing of it there before the person says so.
+    #[must_use]
+    pub fn stood_in_for(&self) -> Option<&ConversationSettings> {
+        self.stood_in_for.as_deref()
+    }
+
     /// Where the answers to its project's kept questions are saved.
     pub(crate) fn evals(&self) -> Option<PathBuf> {
         self.saved.as_ref().and_then(OpenChat::evals)
@@ -932,11 +945,7 @@ impl Chat {
     fn runs_of(&self, turn: &TurnId) -> Option<Runs> {
         let view = self.bridge.feed.published().borrow();
         let batch = view.check.as_ref()?.running.of(turn)?;
-        Some(if batch.is_out() {
-            Runs::Out
-        } else {
-            Runs::Over
-        })
+        Some(Runs::of(batch))
     }
 
     /// Waits until the front has published what was sent to it before this.

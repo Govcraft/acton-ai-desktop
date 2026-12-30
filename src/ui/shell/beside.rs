@@ -50,6 +50,16 @@ pub(in crate::ui) struct Awaits {
     pub(in crate::ui) at: Option<Place>,
 }
 
+impl From<OpensHere> for Awaits {
+    fn from(opens: OpensHere) -> Self {
+        Self {
+            joins_again: opens.joins_again,
+            gone: opens.gone,
+            at: None,
+        }
+    }
+}
+
 /// A chat that is open now, and what its window has to know of it.
 struct Came {
     chat: Chat,
@@ -59,6 +69,8 @@ struct Came {
 /// A chat that is open, and what was written in it.
 struct Shows {
     came: Came,
+    /// Where it was let through for, if it was read and asked about.
+    opens_at: Option<Place>,
     written_in: WrittenIn,
     brought: Brought,
 }
@@ -89,10 +101,6 @@ struct Way {
 
 impl Way {
     async fn to(self, to: To) -> Result<Came, Stays> {
-        let here = |chat| Came {
-            chat,
-            awaits: Awaits::default(),
-        };
         match to {
             To::New => {
                 let next = Next::of(self.source, ConversationSettings::default()).await;
@@ -105,34 +113,37 @@ impl Way {
                 open(&self.chats, carried, opens).await
             }
             To::Read(reopened, opens) => open(&self.chats, Carried::from(*reopened), opens).await,
-            To::Known(listed) => Ok(here(self.chats.open_saved(&self.shelf, &listed).await?)),
+            To::Known(listed) => {
+                let chat = self.chats.open_saved(&self.shelf, &listed).await?;
+                Ok(self.came(chat).await)
+            }
             To::Open(id) => {
                 let is_there = self.chats.show(&id).await;
                 let now = self.chats.watch().borrow().clone();
                 let chat = now.opened(&id).filter(|_| is_there);
                 let chat = chat.map(|one| one.chat.clone());
-                Ok(here(chat.ok_or(Unopened::Store(NotOpened::Gone))?))
+                let chat = chat.ok_or(Unopened::Store(NotOpened::Gone))?;
+                Ok(self.came(chat).await)
             }
         }
+    }
+
+    /// A chat that the engine has. One that failed, or that was just closing,
+    /// has been opened anew, and no window knows that its model is missing.
+    /// Where one does, what it [knows](Shell::awaited) counts.
+    async fn came(self, chat: Chat) -> Came {
+        let misses = Next::misses(&chat, self.source, &self.listed).await;
+        let awaits = misses.map(Awaits::from).unwrap_or_default();
+        Came { chat, awaits }
     }
 }
 
 /// Opens a chat that nobody has open.
 async fn open(chats: &Chats, carried: Carried, opens: OpensHere) -> Result<Came, Stays> {
-    let OpensHere {
-        own,
-        joins_again,
-        gone,
-    } = opens;
+    let own = opens.own.clone();
     let chat = chats.open(Carried { own, ..carried }).await?;
-    Ok(Came {
-        chat,
-        awaits: Awaits {
-            joins_again,
-            gone,
-            at: None,
-        },
-    })
+    let awaits = opens.into();
+    Ok(Came { chat, awaits })
 }
 
 /// What was written in a chat, for the window that shows it next.
@@ -211,6 +222,9 @@ impl Shell {
             one.is_some_and(|one| one.stands == Stands::Failed)
         };
         let is_new = matches!(to, To::New);
+        // No other chat was looked at, and what the window says here can be
+        // about one that did not open.
+        let opens_at = read.as_ref().and_then(|_| chat.read(cx).opens_at());
         let shelf = self.start.library.shelf.clone();
         let way = Way {
             chats: chats.clone(),
@@ -248,6 +262,7 @@ impl Shell {
             let brought = Self::words_of(&this, &to, kept, is_over, cx).await;
             let shows = Shows {
                 came,
+                opens_at,
                 written_in: to,
                 brought,
             };
@@ -319,6 +334,7 @@ impl Shell {
         self.picking = false;
         let Shows {
             came: Came { chat: next, awaits },
+            opens_at,
             written_in: to,
             brought,
         } = shows;
@@ -328,8 +344,6 @@ impl Shell {
             .opened(&id)
             .map(|one| one.seen.clone())
             .unwrap_or_default();
-        // A saved chat that was read has been let through for a place.
-        let opens_at = chat.read_with(cx, |chat, _| chat.opens_at()).ok().flatten();
         let turned = chat.update(cx, |chat, cx| {
             if *chat.id() == id {
                 chat.is_there_already(cx);

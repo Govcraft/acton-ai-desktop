@@ -101,7 +101,7 @@ use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
 use crate::moving::{self, Move, Moves, Own};
-use crate::open_chats::{Chat, OpenId, OpenNow, Seen, Stands};
+use crate::open_chats::{Chat, OpenId, OpenNow, Runs, Seen, Stands};
 use crate::opening;
 use crate::own_model::{self, Comes, OpensHere};
 use crate::plan_first::{self, Guard};
@@ -1484,9 +1484,9 @@ impl ChatWindow {
         one.is_some_and(|one| one.stands == Stands::Failed)
     }
 
-    /// The other chats that something would stop in with the engine.
-    fn others_at_work(&self) -> Vec<Other> {
-        let others = self.open_now.at_work_beside(&self.id).into_iter();
+    /// The other chats that would lose something with the engine.
+    fn others_at_stake(&self) -> Vec<Other> {
+        let others = self.open_now.at_stake_beside(&self.id).into_iter();
         others
             .map(|(one, at)| Other {
                 name: self.name_of(&one.chat),
@@ -1526,7 +1526,8 @@ impl ChatWindow {
 
     /// Whether something would stop in another chat with the engine.
     fn others_work(&self) -> bool {
-        !self.open_now.at_work_beside(&self.id).is_empty()
+        let others = self.open_now.at_stake_beside(&self.id);
+        others.iter().any(|(_, at)| at.is_at_work())
     }
 
     /// What the list calls a chat of the engine.
@@ -1964,8 +1965,8 @@ impl ChatWindow {
             saved: self.goes_back.chat,
             next: self.queued.as_ref().map(|waited| waited.name.as_str()),
             compared: self.compared(cx),
-            runs: self.runs.as_ref().is_some_and(|batch| batch.is_out()),
-            others: self.others_at_work(),
+            runs: self.runs.as_deref().map(Runs::of),
+            others: self.others_at_stake(),
         }
     }
 
