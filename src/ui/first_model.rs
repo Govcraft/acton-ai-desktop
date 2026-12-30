@@ -7,6 +7,7 @@
 //! starts the chat.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use acton_ai::first_model::{
     AddressProblem, Asked, CreateError, ListedModel, Machine, Provider, Server, ServerAnswer,
@@ -24,6 +25,7 @@ use gpui_kit::{
 
 use super::account::Picked;
 use super::format;
+use super::reveal::Reveal;
 use crate::account::Choice;
 use crate::first_model::{Bridge, Intents, View};
 use crate::theme::{self, Palette, Type, Typeset as _, space};
@@ -143,6 +145,8 @@ pub struct FirstModelPanel {
     all_local: bool,
     /// Whether every model of the person's own server is listed.
     all_served: bool,
+    /// Brings what the person's own server answered into view.
+    reveal: Rc<Reveal>,
     address: Entity<InputState>,
     openai: Entity<InputState>,
     served: Entity<InputState>,
@@ -154,8 +158,14 @@ impl EventEmitter<Picked> for FirstModelPanel {}
 
 impl FirstModelPanel {
     /// Builds the panel on a front end's ends of the choosing. The choice
-    /// is written to `file`.
-    pub fn new(bridge: Bridge, file: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// is written to `file`. The panel stands in what scrolls by `reveal`.
+    pub(super) fn new(
+        bridge: Bridge,
+        file: &Path,
+        reveal: Rc<Reveal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let Bridge { intents, mut feed } = bridge;
         let view = feed.latest();
         let listening = cx.spawn(async move |this, cx| {
@@ -183,6 +193,7 @@ impl FirstModelPanel {
             file: format::folder(file, super::chrome::home().as_deref()).into(),
             all_local: false,
             all_served: false,
+            reveal,
             address,
             openai,
             served,
@@ -210,6 +221,11 @@ impl FirstModelPanel {
     fn show(&mut self, view: View, cx: &mut Context<Self>) {
         let done = |view: &View| matches!(view.choosing.writing, Writing::Done(_));
         let written = done(&view) && !done(&self.view);
+        let (said, says) = (&self.view.choosing.server, &view.choosing.server);
+        let answered = matches!(says, Asked::Answered { .. } | Asked::Refused(_));
+        if answered && said != says {
+            self.reveal.show(OWN_SERVER);
+        }
         self.view = view;
         if written {
             Self::start(cx);
@@ -470,7 +486,7 @@ impl FirstModelPanel {
             }
             _ => None,
         };
-        v_flex()
+        let part = v_flex()
             .gap(space::S3)
             .child(Self::line(
                 "Any server that speaks OpenAI's API, by its address with the path of the API. \
@@ -485,7 +501,8 @@ impl FirstModelPanel {
                 Self::ask,
                 cx,
             ))
-            .children(said)
+            .children(said);
+        self.reveal.part(OWN_SERVER, part)
     }
 
     /// How the writing of the file went, while there is something to say.
@@ -529,6 +546,9 @@ impl FirstModelPanel {
             .into_any_element()
     }
 }
+
+/// The part of the page about the person's own server.
+const OWN_SERVER: &str = "own-server";
 
 /// Tells the lines of this machine's Ollama server from the others.
 const LOCAL: &str = "local";

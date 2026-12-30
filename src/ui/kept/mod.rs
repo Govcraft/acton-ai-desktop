@@ -35,7 +35,7 @@ use super::choice::one_of;
 use super::copy::CopyButton;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
-use super::{chrome, format, sent};
+use super::{chrome, format, scrolls, sent};
 use crate::evals::came::{Question, Stands, Trial};
 use crate::evals::desk::{EvalsBridge, Intent, Intents};
 use crate::evals::plan::{AskedAs, Asks, Choice, Plan, TIMES_MAX, Whom};
@@ -821,12 +821,8 @@ impl KeptPage {
         let body: AnyElement = if answer.is_empty() {
             sent::quiet("There is no answer.", palette).into_any_element()
         } else {
-            div()
-                .id("kept-answer")
-                .max_h(size::ANSWER)
-                .overflow_y_scroll()
-                .child(block("kept-answer-text", answer))
-                .into_any_element()
+            let text = block("kept-answer-text", answer);
+            scrolls::short("kept-answer", size::ANSWER, text).into_any_element()
         };
         let misses = result.map(words::misses).unwrap_or_default();
         let misses = misses.into_iter().map(|missed| said(missed, palette.warn));

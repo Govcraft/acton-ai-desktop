@@ -4,6 +4,7 @@
 //! put there, so the person can fix it without reading a manual.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -13,9 +14,9 @@ use gpui_kit::{Context, Div, Entity, EventEmitter, SharedString, Window, div, px
 use super::account::{AccountPanel, Lists, Picked};
 use super::chrome;
 use super::first_model::FirstModelPanel;
-use super::format;
-use super::transcript;
+use super::reveal::Reveal;
 use super::wordmark::wordmark;
+use super::{format, scrolls, transcript};
 use crate::account::{AccountBridge, Choice};
 use crate::first_model;
 use crate::setup::{self, Problem};
@@ -187,6 +188,8 @@ pub struct SetupNeeded {
     /// Where the person chooses a first model, when nothing is set up and
     /// the app has a place for a file of its own.
     first: Option<Entity<FirstModelPanel>>,
+    /// Where the page is scrolled to.
+    reveal: Rc<Reveal>,
     /// Where the person signs in with ChatGPT and picks a model, which is
     /// a way out of every problem this window shows.
     account: Option<Entity<AccountPanel>>,
@@ -243,10 +246,12 @@ impl SetupNeeded {
                 .detach();
             panel
         });
+        let reveal = Rc::new(Reveal::default());
         let first = match problem {
             Problem::NoFile { own: Some(own), .. } => {
                 let bridge = first_model::begin(own.clone(), workers);
-                let panel = cx.new(|cx| FirstModelPanel::new(bridge, own, window, cx));
+                let scrolls = Rc::clone(&reveal);
+                let panel = cx.new(|cx| FirstModelPanel::new(bridge, own, scrolls, window, cx));
                 cx.subscribe(&panel, |_, _, picked: &Picked, cx| cx.emit(picked.clone()))
                     .detach();
                 Some(panel)
@@ -258,6 +263,7 @@ impl SetupNeeded {
             headline: problem.headline(),
             explanation: explanation(problem, chrome::home().as_deref()).into(),
             first,
+            reveal,
             account,
             before,
             file: problem.file().map(Path::to_path_buf),
@@ -379,12 +385,10 @@ impl SetupNeeded {
                 choices.map(IntoElement::into_any_element),
             )
         };
-        div()
-            .id("setup-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(
+        scrolls::within(
+            div().flex_1().min_h_0(),
+            self.reveal.scrolled(),
+            div().id("setup-body").child(
                 v_flex()
                     .px(space::S7)
                     .py(space::S7)
@@ -404,7 +408,8 @@ impl SetupNeeded {
                     }))
                     .children(first)
                     .children(second),
-            )
+            ),
+        )
     }
 }
 

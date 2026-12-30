@@ -6,11 +6,11 @@
 //! behind the page waits for the person.
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FocusHandle, ScrollHandle, SharedString, div};
 
+use super::scrolls;
 use super::window::ChatWindow;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -101,24 +101,16 @@ pub(super) fn frame_with(
         }))
         // The bar that shows how long the page is stands beside what
         // scrolls, not in it.
-        .child(
+        .child(scrolls::within(
+            div().flex_1().min_h_0(),
+            page.scroll,
             div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    div()
-                        .id(page.id)
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(page.scroll)
-                        .px(space::S7)
-                        .pt(space::S5)
-                        .pb(space::S6)
-                        .child(body),
-                )
-                .vertical_scrollbar(page.scroll),
-        )
+                .id(page.id)
+                .px(space::S7)
+                .pt(space::S5)
+                .pb(space::S6)
+                .child(body),
+        ))
         .children(foot.map(|foot| {
             div()
                 .flex_none()

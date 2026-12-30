@@ -72,7 +72,7 @@ pub fn sections(
                 ),
                 entry(
                     "F6",
-                    "Goes to the question the model waits on, from anywhere. Tab goes through its \
+                    "Goes to the question that waits for you, from anywhere. Tab goes through its \
                      answers and Enter gives one. F6 again goes back to the message box.",
                 ),
             ],
@@ -123,6 +123,10 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
             "Starts a new chat. The one that is open stays saved.",
         )),
         Some(entry("Ctrl ,", "Opens Settings, and closes them.")),
+        Some(entry(
+            "Page Up, Page Down",
+            "Go through what is open: a page, the list of models, or the file a question is about.",
+        )),
         Some(entry(
             "F3",
             "Goes to the field over the saved chats, which finds one by its title or by its first \

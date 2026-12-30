@@ -30,7 +30,7 @@ use super::calls::block;
 use super::copy::CopyButton;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
-use super::{chrome, sent};
+use super::{chrome, scrolls, sent};
 use crate::bridge::Intents;
 use crate::chat::{Checking, Intent, Keeping, Proposing, Which};
 use crate::checks::Turn;
@@ -541,12 +541,8 @@ fn answer(turn: &Turn, palette: Palette) -> Div {
     let body = if text.is_empty() {
         sent::quiet("The turn ended without an answer.", palette).into_any_element()
     } else {
-        div()
-            .id("check-answer")
-            .max_h(size::ANSWER)
-            .overflow_y_scroll()
-            .child(block(format!("check-answer-{}", turn.id), text))
-            .into_any_element()
+        let text = block(format!("check-answer-{}", turn.id), text);
+        scrolls::short("check-answer", size::ANSWER, text).into_any_element()
     };
     sent::section(
         "THE ANSWER",

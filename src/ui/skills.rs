@@ -21,12 +21,15 @@ use acton_ai::skills::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Role, SharedString, deferred, div, relative};
+use gpui_kit::{
+    AnyElement, Context, Div, FocusHandle, Role, ScrollHandle, SharedString, deferred, div,
+    relative,
+};
 
 use super::calls::{CallKey, Tooling, block, label};
-use super::format;
 use super::guidance::{length, place};
 use super::window::{ChatWindow, Way};
+use super::{format, scrolls};
 use crate::chat::state::OPENS_AFTER;
 use crate::plan_first::Command;
 use crate::skills::{Answers, Became, SkillsView, is_command};
@@ -116,6 +119,8 @@ struct Asked {
     name: Arc<str>,
     shown: FileShown,
     since: Instant,
+    /// How far the skill's text was read.
+    read: ScrollHandle,
     /// Whether the message in the box goes once the skill may be used.
     sends: bool,
     /// What the person said, until that is kept.
@@ -273,6 +278,7 @@ impl Skills {
                     name: Arc::from(theirs.skill.name()),
                     shown: theirs.shown.clone(),
                     since: Instant::now(),
+                    read: ScrollHandle::new(),
                     sends,
                     said: None,
                 });
@@ -301,6 +307,16 @@ impl Skills {
     /// Whether the card is there.
     pub(super) const fn asks(&self) -> bool {
         self.asked.is_some()
+    }
+
+    /// The file the card shows, while it is there.
+    pub(super) fn asks_about(&self) -> Option<&FileShown> {
+        self.asked.as_ref().map(|asked| &asked.shown)
+    }
+
+    /// How far the text on the card was read, while it is there.
+    pub(super) fn read_to(&self) -> Option<&ScrollHandle> {
+        self.asked.as_ref().map(|asked| &asked.read)
     }
 
     /// The skills changed. Gives what that means for the message in the box,
@@ -395,9 +411,11 @@ impl Skills {
         Some(deferred(list).into_any_element())
     }
 
-    /// The card about the skill the window asks about.
+    /// The card about the skill the window asks about. The keyboard reaches
+    /// its first answer by `focus`.
     pub(super) fn card(
         &self,
+        focus: &FocusHandle,
         home: Option<&Path>,
         palette: Palette,
         cx: &Context<ChatWindow>,
@@ -407,16 +425,19 @@ impl Skills {
         let ready =
             asked.since.elapsed() >= OPENS_AFTER && asked.said.is_none() && !self.view.keeping;
         let answers = [
-            ("skill-use", "Use in this project", Answer::Use),
-            ("skill-leave", "Leave out", Answer::LeaveOut),
+            ("skill-use", "Use in this project", Answer::Use, Some(focus)),
+            ("skill-leave", "Leave out", Answer::LeaveOut, None),
         ];
-        let buttons = answers.map(|(id, text, answer)| {
+        let buttons = answers.map(|(id, text, answer, focus)| {
             Button::new(id)
                 .label(text)
                 .outline()
                 .small()
                 .disabled(!ready)
-                .on_click(cx.listener(move |this, _, _, cx| this.answer_about_skill(answer, cx)))
+                .when_some(focus, |button, focus| button.track_focus(focus))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.answer_about_skill(answer, window, cx);
+                }))
         });
         let commands = theirs.skill.has_commands().then_some(HAS_COMMANDS);
         Some(
@@ -445,17 +466,14 @@ impl Skills {
                         .child(SharedString::from(place(&theirs.shown, home))),
                 )
                 .child(label(length(&theirs.text), palette).flex_none())
-                .child(
-                    div()
-                        .id("skill-text")
-                        .min_h(size::READING_LEAST)
-                        .max_h(size::READING)
-                        .overflow_y_scroll()
-                        .child(block(
-                            format!("skill-{}", theirs.shown.content_hash),
-                            &make_safe(&theirs.text),
-                        )),
-                )
+                .child(scrolls::within(
+                    div().min_h(size::READING_LEAST).max_h(size::READING),
+                    &asked.read,
+                    div().id("skill-text").child(block(
+                        format!("skill-{}", theirs.shown.content_hash),
+                        &make_safe(&theirs.text),
+                    )),
+                ))
                 .children(commands.map(|says| small(says, palette).flex_none()))
                 .child(
                     h_flex()
@@ -615,11 +633,11 @@ pub(super) fn beside(
             let _ = window.update(cx, |this, cx| this.toggle(pressed.clone(), Some(turn), cx));
         });
     let text = open.then(|| {
-        div()
-            .id(SharedString::from(format!("{key}-box")))
-            .max_h(size::READING)
-            .overflow_y_scroll()
-            .child(block(key, &make_safe(&skill.text)))
+        scrolls::short(
+            SharedString::from(format!("{key}-box")),
+            size::READING,
+            block(key, &make_safe(&skill.text)),
+        )
     });
     Some(
         v_flex()

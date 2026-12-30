@@ -24,7 +24,8 @@ use acton_ai::tools::present_plan;
 use acton_ai::types::{ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Enter, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
+    Enter, IndentInline, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp, Paste,
+    Textarea, TextareaState,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{
@@ -64,11 +65,12 @@ use super::reveal::Reveal;
 use super::searching::{self, Searching};
 use super::sections::{self, Begun, InView, Query, Section};
 use super::skills::{Skills, Then};
+use super::to_answer::{OnScreen, ToAnswer};
 use super::turns::{self, Turn};
 use super::wordmark::wordmark;
 use super::{
-    alone, chrome, format, guidance, help, mentions, moved, own_command, page, sent, settings,
-    sidebar, transcript,
+    alone, chrome, format, guidance, help, mentions, moved, own_command, page, scrolls, sent,
+    settings, sidebar, transcript,
 };
 use crate::account::{AccountBridge, AccountIntent, AccountIntents, AccountView, Choice, Effort};
 use crate::between::Agreed;
@@ -129,7 +131,11 @@ actions!(
         /// Open the settings, or go back to the chat.
         ToggleSettings,
         /// Open the list of models, or close it.
-        ToggleModels
+        ToggleModels,
+        /// Go a page up in what there is to read.
+        PageUp,
+        /// Go a page down in it.
+        PageDown
     ]
 );
 
@@ -158,7 +164,22 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-n", StartChat, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-,", ToggleSettings, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-m", ToggleModels, Some(KEY_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(KEY_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(KEY_CONTEXT)),
     ]);
+}
+
+/// The question about a project's `AGENTS.md`. A question about another file,
+/// or about a changed one, is made anew.
+pub(super) struct FileAsked {
+    pub(super) shown: FileShown,
+    /// Since when it stands. One that has only just appeared takes no answer
+    /// yet.
+    pub(super) since: Instant,
+    /// Its first answer.
+    pub(super) focus: FocusHandle,
+    /// How far its text was read.
+    pub(super) read: ScrollHandle,
 }
 
 /// What the window shows beside the sidebar.
@@ -453,9 +474,8 @@ pub struct ChatWindow {
     skills: Skills,
     /// The person's own instructions, as the model has them.
     own_instructions: Option<Arc<str>>,
-    /// The file the window asks about, and since when. A question that has
-    /// only just appeared takes no answer yet.
-    file_asked: Option<(FileShown, Instant)>,
+    /// The question about a project's `AGENTS.md`, while there is one.
+    file_asked: Option<FileAsked>,
     /// What the person is writing to go with a no, by the question it
     /// answers.
     reasons: HashMap<Asked, Reason>,
@@ -482,6 +502,14 @@ pub struct ChatWindow {
     help_focus: FocusHandle,
     /// The first answer of the question the chat waits on.
     answer_focus: FocusHandle,
+    /// The first answer of the question whether the chat may be left. Each
+    /// such question has its own, so that a key meant for one never answers
+    /// the next.
+    leave_focus: FocusHandle,
+    /// The first answer of the question about a skill.
+    skill_focus: FocusHandle,
+    /// The answer that keeps a chat somebody thinks of deleting.
+    keep_focus: FocusHandle,
     /// Has the keyboard when the list of models was opened by a key.
     models_focus: FocusHandle,
     /// What has the keyboard while the page of figures is open.
@@ -1084,6 +1112,9 @@ impl ChatWindow {
             page_scroll: ScrollHandle::new(),
             help_focus: cx.focus_handle(),
             answer_focus: cx.focus_handle(),
+            leave_focus: cx.focus_handle(),
+            skill_focus: cx.focus_handle(),
+            keep_focus: cx.focus_handle(),
             models_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
             check,
@@ -1180,12 +1211,10 @@ impl ChatWindow {
         })
         .detach();
         cx.on_focus_lost(window, |this, window, cx| {
-            // A button or a field on a page went away as it was used, and
-            // the keyboard with it. The page has it back, so that Escape
-            // still leaves it.
-            if this.front != Front::Chat {
-                this.focus_front(window, cx);
-            }
+            // A button or a field went away as it was used, and the keyboard
+            // with it. What is in front has it back: with nothing in reach
+            // of it, no shortcut would work either.
+            this.focus_front(window, cx);
         })
         .detach();
         this
@@ -1195,10 +1224,15 @@ impl ChatWindow {
     /// now, and draws once more when the question can be answered.
     fn ask_about_the_next_file(&mut self, cx: &mut Context<Self>) {
         let next = self.files.next().map(|file| file.shown.clone());
-        if next.as_ref() == self.file_asked.as_ref().map(|(file, _)| file) {
+        if next.as_ref() == self.file_asked.as_ref().map(|asked| &asked.shown) {
             return;
         }
-        self.file_asked = next.map(|file| (file, Instant::now()));
+        self.file_asked = next.map(|shown| FileAsked {
+            shown,
+            since: Instant::now(),
+            focus: cx.focus_handle(),
+            read: ScrollHandle::new(),
+        });
         if self.file_asked.is_none() {
             return;
         }
@@ -1215,10 +1249,13 @@ impl ChatWindow {
         &mut self,
         shown: FileShown,
         answer: FileAnswer,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.file_answers
             .send(FilesIntent::Answer { shown, answer });
+        // The button goes away with the press.
+        self.focus_front(window, cx);
         cx.notify();
     }
 
@@ -1235,8 +1272,14 @@ impl ChatWindow {
     }
 
     /// The person decides about a project's `AGENTS.md` later.
-    pub(super) fn put_off(&mut self, shown: FileShown, cx: &mut Context<Self>) {
+    pub(super) fn put_off(
+        &mut self,
+        shown: FileShown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.file_answers.send(FilesIntent::Later { shown });
+        self.focus_front(window, cx);
         cx.notify();
     }
 
@@ -1249,11 +1292,8 @@ impl ChatWindow {
     /// The question about a project's `AGENTS.md`, while one waits for an
     /// answer.
     fn file_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
-        let open = self
-            .file_asked
-            .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() >= OPENS_AFTER);
-        guidance::card(&self.files, open, chrome::home().as_deref(), palette, cx)
+        let asked = self.file_asked.as_ref()?;
+        guidance::card(&self.files, asked, chrome::home().as_deref(), palette, cx)
     }
 
     /// Draws once more when the model that joins again has taken long
@@ -1356,6 +1396,7 @@ impl ChatWindow {
         // One question at a time.
         self.asking = None;
         self.going = None;
+        self.leave_focus = cx.focus_handle();
         self.opening = Some(Opening {
             listed,
             reopened: Held::new(reopened, self.library.clone()),
@@ -1389,6 +1430,7 @@ impl ChatWindow {
         let Some(asked) = self.opening.take() else {
             return;
         };
+        self.focus_the_box(window, cx);
         cx.notify();
         if !send || self.is_moving() || self.shutdown.is_none() {
             self.joined(window, cx);
@@ -1431,10 +1473,12 @@ impl ChatWindow {
         }
         // The question shows what stops as it is now.
         if !agreed && self.stakes(cx).asks() {
+            self.leave_focus = cx.focus_handle();
             self.opening = Some(asked);
             return;
         }
         if started != asked.started {
+            self.leave_focus = cx.focus_handle();
             self.opening = Some(Opening {
                 was_lost: asked.was_lost || matches!(started, StartedIn::Lost(_)),
                 started,
@@ -1451,6 +1495,7 @@ impl ChatWindow {
         };
         match new {
             Some(leaves) => {
+                self.leave_focus = cx.focus_handle();
                 self.opening = Some(Opening {
                     leaves: Some(leaves),
                     ..asked
@@ -1486,6 +1531,7 @@ impl ChatWindow {
         if self.stakes(cx).asks() {
             // One question at a time.
             self.asking = None;
+            self.leave_focus = cx.focus_handle();
             self.going = Some(to);
             cx.notify();
         } else {
@@ -1517,6 +1563,7 @@ impl ChatWindow {
                 } else if !agreed && this.stakes(cx).asks() {
                     // Something was started meanwhile.
                     this.asking = None;
+                    this.leave_focus = cx.focus_handle();
                     this.going = Some(Going::Folder(folder));
                 } else {
                     cx.emit(FolderChosen(folder));
@@ -1532,6 +1579,7 @@ impl ChatWindow {
         let Some(to) = self.going.take() else {
             return;
         };
+        self.focus_the_box(window, cx);
         cx.notify();
         if leave && !self.is_moving() && self.shutdown.is_some() {
             self.gone(to, true, window, cx);
@@ -1563,7 +1611,14 @@ impl ChatWindow {
     }
 
     /// Asks before a chat is deleted.
-    pub(super) fn ask_delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+    /// The keyboard goes to the answer that keeps it, so that a key pressed
+    /// once too often deletes nothing.
+    pub(super) fn ask_delete(
+        &mut self,
+        chat: &ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A chat this window holds for a question cannot be deleted, so
         // the question goes and the chat is let go.
         if self
@@ -1577,22 +1632,26 @@ impl ChatWindow {
         self.library
             .send(LibraryIntent::ThinkOfDeleting(chat.clone()));
         self.confirming = Some(chat.clone());
+        self.finding.reveal.show(&chat.to_string());
+        window.focus(&self.keep_focus, cx);
         cx.notify();
     }
 
     /// The person said yes: the library deletes the chat, unless a window
     /// has it open.
-    pub(super) fn delete(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+    pub(super) fn delete(&mut self, chat: &ChatId, window: &mut Window, cx: &mut Context<Self>) {
         self.confirming = None;
         // An earlier note would stand in front of what the library says.
         self.chat_note = None;
         self.library.send(LibraryIntent::Delete(chat.clone()));
+        self.focus_front(window, cx);
         cx.notify();
     }
 
     /// The person said no.
-    pub(super) fn keep(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirming = None;
+        self.focus_front(window, cx);
         cx.notify();
     }
 
@@ -1621,6 +1680,7 @@ impl ChatWindow {
             input.select_all(window, cx);
         });
         self.confirming = None;
+        self.finding.reveal.show(&chat.id.to_string());
         self.renaming = Some(Renaming {
             chat: chat.id.clone(),
             input,
@@ -2652,6 +2712,7 @@ impl ChatWindow {
         };
         let means = moving::moving(&chat, &line.offer, &self.running);
         if means.asks() {
+            self.leave_focus = cx.focus_handle();
             self.asking = Some(NextModel {
                 offer: line.offer.clone(),
                 means,
@@ -2668,6 +2729,7 @@ impl ChatWindow {
         let Some(NextModel { offer, means }) = self.asking.take() else {
             return;
         };
+        self.focus_the_box(window, cx);
         cx.notify();
         if !send {
             if self.is_kept_for(&offer) {
@@ -2692,6 +2754,7 @@ impl ChatWindow {
     /// person is asked about that first, unless they `agreed` to it.
     fn hand_to(&mut self, line: &Line, gives_up: Own, agreed: bool, cx: &mut Context<Self>) {
         if !agreed && line.standing == Standing::Restart && self.compared(cx).is_some() {
+            self.leave_focus = cx.focus_handle();
             self.asking = Some(NextModel {
                 offer: line.offer.clone(),
                 means: Move {
@@ -3234,7 +3297,7 @@ impl ChatWindow {
         Finding {
             input,
             marked: None,
-            scrolled: ScrollHandle::new(),
+            reveal: Reveal::default(),
             _events: events,
         }
     }
@@ -3283,6 +3346,21 @@ impl ChatWindow {
         }
     }
 
+    /// Escape was pressed in the field that finds a chat, or on one of those
+    /// it found. What was typed goes first, before anything the key closes
+    /// elsewhere: with the keyboard on a chat that was found, it must not stop
+    /// an answer.
+    pub(super) fn leave_the_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let finds = self.finding.words(cx).is_some();
+        if !finds || self.renaming.is_some() || self.confirming.is_some() {
+            cx.propagate();
+            return;
+        }
+        self.leave_finding(window, cx);
+        let input = self.finding.input.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// Goes to the next chat of those that were found.
     pub(super) fn step_found(&mut self, way: Way, cx: &mut Context<Self>) {
         let Some((_, found)) = self.found(cx) else {
@@ -3291,7 +3369,7 @@ impl ChatWindow {
         let place = found.step(self.finding.marked.as_ref(), way);
         let marked = found.chats.get(place).map(|chat| chat.id.clone());
         self.finding.marked = marked;
-        self.finding.scrolled.scroll_to_item(place);
+        self.finding.reveal.scrolled().scroll_to_item(place);
         cx.stop_propagation();
         cx.notify();
     }
@@ -3379,6 +3457,7 @@ impl ChatWindow {
                 (false, None) => "Open the chat".to_owned(),
             };
             let send = Button::new("open-send")
+                .track_focus(&self.leave_focus)
                 .label(yes)
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.settle_opening(true, window, cx)));
@@ -3397,6 +3476,7 @@ impl ChatWindow {
         }
         if let Some(to) = &self.going {
             let leave = Button::new("going-leave")
+                .track_focus(&self.leave_focus)
                 .label(to.yes())
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.settle_going(true, window, cx)));
@@ -3421,6 +3501,7 @@ impl ChatWindow {
             format!("Go on with {}", offer.name)
         };
         let send = Button::new("leave-send")
+            .track_focus(&self.leave_focus)
             .label(yes)
             .small()
             .on_click(cx.listener(|this, _, window, cx| this.settle(true, window, cx)));
@@ -3743,27 +3824,88 @@ impl ChatWindow {
         })
     }
 
+    /// The question `F6` leads to, of all that are on the screen.
+    fn first_question(&self) -> Option<ToAnswer> {
+        let leaving = self.opening.is_some() || self.going.is_some() || self.asking.is_some();
+        let waiting = OnScreen {
+            asked: self.first_asked(),
+            leaving,
+            skill: self.skills.asks(),
+            file: self.file_asked.is_some(),
+        };
+        waiting.first()
+    }
+
+    /// Whether the keyboard is at the first answer of a question.
+    fn is_at_an_answer(&self, window: &Window) -> bool {
+        let file = self.file_asked.as_ref().map(|asked| &asked.focus);
+        [&self.answer_focus, &self.leave_focus, &self.skill_focus]
+            .into_iter()
+            .chain(file)
+            .any(|focus| focus.is_focused(window))
+    }
+
     /// Takes the keyboard to the first answer of the question that waits,
     /// wherever the person is, and back to the message box from there. It
     /// answers nothing: that takes another key.
     fn go_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.back_to_the_chat(window, cx);
         self.leave_the_search(cx);
-        let was_there =
-            self.answer_focus.is_focused(window) || self.writing_no(window, cx).is_some();
-        let Some(asked) = self.first_asked().filter(|_| !was_there) else {
+        let was_there = self.is_at_an_answer(window) || self.writing_no(window, cx).is_some();
+        let Some(question) = self.first_question().filter(|_| !was_there) else {
             self.focus_the_box(window, cx);
             return;
         };
         self.listing = false;
-        if self.turns.last().is_some_and(turns::Turn::asks) {
+        let focus = match &question {
+            // The field for what goes with a no stands in place of the
+            // answers.
+            ToAnswer::Answers(asked) => self.reasons.get(asked).map_or_else(
+                || self.answer_focus.clone(),
+                |reason| reason.input.focus_handle(cx),
+            ),
+            ToAnswer::Leaving => self.leave_focus.clone(),
+            ToAnswer::Skill => self.skill_focus.clone(),
+            ToAnswer::File => match &self.file_asked {
+                Some(asked) => asked.focus.clone(),
+                None => return,
+            },
+        };
+        if matches!(question, ToAnswer::Answers(_))
+            && self.turns.last().is_some_and(turns::Turn::asks)
+        {
             self.show_the_end(cx);
         }
-        // The field for what goes with a no stands in place of the answers.
-        match self.reasons.get(&asked) {
-            Some(reason) => window.focus(&reason.input.focus_handle(cx), cx),
-            None => window.focus(&self.answer_focus, cx),
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// What there is to read in front of the person: a page, the list of
+    /// models, or the file a question is about.
+    fn in_front_to_read(&self, cx: &App) -> Option<ScrollHandle> {
+        match self.front {
+            Front::Settings => Some(self.reveal.scrolled().clone()),
+            Front::Help | Front::Sent => Some(self.page_scroll.clone()),
+            Front::Check => Some(self.check.read(cx).reveal.scrolled().clone()),
+            Front::Kept => {
+                let kept = self.kept.as_ref()?;
+                Some(kept.read(cx).reveal().scrolled().clone())
+            }
+            Front::Chat if self.listing => Some(self.models_scroll.clone()),
+            Front::Chat if self.skills.asks() => self.skills.read_to().cloned(),
+            Front::Chat => self.file_asked.as_ref().map(|asked| asked.read.clone()),
         }
+    }
+
+    /// Goes a page `way` in what is in front, from wherever the keyboard is.
+    /// With nothing there to read, the key is left to others.
+    fn read_on(&self, way: Way, cx: &mut Context<Self>) {
+        let Some(scrolled) = self.in_front_to_read(cx) else {
+            cx.propagate();
+            return;
+        };
+        scrolls::page(&scrolled, way);
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -4029,7 +4171,13 @@ impl ChatWindow {
     /// answer of the person's was kept, or not. The message that waited for
     /// it goes.
     fn show_skills(&mut self, view: SkillsView, window: &mut Window, cx: &mut Context<Self>) {
-        match self.skills.show(view) {
+        let asked_before = self.skills.asks_about().cloned();
+        let then = self.skills.show(view);
+        if self.skill_focus.is_focused(window) && self.skills.asks_about() != asked_before.as_ref()
+        {
+            self.focus_the_box(window, cx);
+        }
+        match then {
             Some(Then::Send(name)) => {
                 let typed = self.composer.read(cx).value();
                 let message = plan_first::message_in(&typed);
@@ -4057,8 +4205,15 @@ impl ChatWindow {
     }
 
     /// The person answered about the project's skill they are shown.
-    pub(super) fn answer_about_skill(&mut self, answer: FileAnswer, cx: &mut Context<Self>) {
+    pub(super) fn answer_about_skill(
+        &mut self,
+        answer: FileAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.skills.answer(answer);
+        // The button goes away with the press.
+        self.focus_the_box(window, cx);
         cx.notify();
     }
 
@@ -4771,10 +4926,7 @@ impl ChatWindow {
                 self.renaming = None;
                 self.focus_front(window, cx);
             }
-            Layer::Delete => {
-                self.keep(cx);
-                self.focus_front(window, cx);
-            }
+            Layer::Delete => self.keep(window, cx),
             Layer::SettingsFind => self.leave_settings_find(window, cx),
             Layer::SettingBegun => self.leave_what_was_begun(window, cx),
             Layer::Page => self.back_to_the_chat(window, cx),
@@ -4878,7 +5030,6 @@ impl ChatWindow {
         } else {
             self.settle(false, window, cx);
         }
-        self.focus_the_box(window, cx);
     }
 
     /// Stops everything behind the window, then quits. Asking twice does
@@ -4942,6 +5093,7 @@ impl ChatWindow {
             unfolded: &self.unfolded,
             can_find: self.can_find(cx),
             finding: &self.finding,
+            keep: &self.keep_focus,
             found: self.found(cx),
             now: format::now(),
         };
@@ -5127,12 +5279,19 @@ impl ChatWindow {
     fn way_to_the_kept(&self, cx: &Context<Self>) -> Option<gpui_kit::Div> {
         let way_in = self.kept.as_ref()?.read(cx).way_in();
         Some(
-            h_flex().child(
+            h_flex().min_w_0().child(
                 Button::new("kept-questions")
-                    .label(way_in)
+                    .accessibility_label(way_in.clone())
                     .tooltip(kept::WAY_IN_TIP)
                     .ghost()
                     .small()
+                    .min_w_0()
+                    .max_w_full()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .child(div().min_w_0().truncate().child(way_in)),
+                    )
                     .selected(self.front == Front::Kept)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_kept(window, cx))),
             ),
@@ -5510,6 +5669,16 @@ impl ChatWindow {
                             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                                 this.step(Way::Down, window, cx);
                             }))
+                            // The file a question is about is read from the
+                            // message box too.
+                            .capture_action(
+                                cx.listener(|this, _: &MovePageUp, _, cx| {
+                                    this.read_on(Way::Up, cx)
+                                }),
+                            )
+                            .capture_action(cx.listener(|this, _: &MovePageDown, _, cx| {
+                                this.read_on(Way::Down, cx);
+                            }))
                             .items_end()
                             .gap(space::S3)
                             .px(space::S4)
@@ -5728,6 +5897,8 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &ToggleModels, window, cx| {
                 this.models_by_key(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.read_on(Way::Up, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.read_on(Way::Down, cx)))
             .bg(palette.bg)
             .text_color(palette.text)
             .typeset(Type::UI)
@@ -5783,7 +5954,12 @@ impl Render for ChatWindow {
                             // One question about a file at a time, and the
                             // one the person's message waits for first.
                             .children(if self.skills.asks() {
-                                self.skills.card(chrome::home().as_deref(), palette, cx)
+                                self.skills.card(
+                                    &self.skill_focus,
+                                    chrome::home().as_deref(),
+                                    palette,
+                                    cx,
+                                )
                             } else {
                                 self.file_question(palette, cx)
                             })

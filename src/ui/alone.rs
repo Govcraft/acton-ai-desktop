@@ -11,6 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Div, Pixels, div};
 
 use super::calls::{self, Tooling};
+use super::scrolls;
 use crate::chat::ToolCall;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -59,13 +60,12 @@ pub(super) fn card(
                     .child(heading(calls.len())),
             )
             .child(
-                v_flex()
-                    .id("questions-alone")
-                    .min_h_0()
-                    .max_h(window * size::QUESTIONS_SHARE)
-                    .gap(space::S4)
-                    .overflow_y_scroll()
-                    .children(calls),
+                scrolls::short(
+                    "questions-alone",
+                    window * size::QUESTIONS_SHARE,
+                    v_flex().gap(space::S4).children(calls),
+                )
+                .min_h_0(),
             )
     })
 }

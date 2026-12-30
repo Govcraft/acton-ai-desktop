@@ -12,7 +12,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div, px};
 
-use super::{ChatWindow, format};
+use super::{ChatWindow, format, scrolls};
 use crate::chat::{EntryId, Queue};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -217,13 +217,11 @@ pub(super) fn list(
             .rounded(size::RADIUS)
             .border_1()
             .border_color(palette.line)
-            .child(
-                div()
-                    .id("queued")
-                    .max_h(px(TALLEST))
-                    .overflow_y_scroll()
-                    .child(v_flex().gap(space::S2).children(rows)),
-            )
+            .child(scrolls::short(
+                "queued",
+                px(TALLEST),
+                v_flex().gap(space::S2).children(rows),
+            ))
             .child(
                 h_flex()
                     .gap(space::S4)

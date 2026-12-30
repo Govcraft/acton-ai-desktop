@@ -14,7 +14,7 @@ use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, ImageFormat, ObjectFit, ScrollHandle, SharedString, div, img, px};
 
-use super::ChatWindow;
+use super::{ChatWindow, scrolls};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown;
 
@@ -305,14 +305,15 @@ pub(super) fn row(
             )
     });
     (!beside.is_empty()).then(|| {
-        h_flex()
-            .id("pictures-beside")
-            .flex_wrap()
-            .gap(space::S3)
-            .max_h(px(TALLEST))
-            .overflow_y_scroll()
-            .track_scroll(&beside.place)
-            .children(pictures)
+        scrolls::within(
+            div().max_h(px(TALLEST)),
+            &beside.place,
+            h_flex()
+                .id("pictures-beside")
+                .flex_wrap()
+                .gap(space::S3)
+                .children(pictures),
+        )
     })
 }
 
