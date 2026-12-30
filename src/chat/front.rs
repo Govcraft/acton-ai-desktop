@@ -165,6 +165,19 @@ struct Moved;
 #[acton_message]
 struct Tick;
 
+/// Has the front publish the chat as it stands. The answer comes once it is
+/// published, with everything in it that was sent to the front before this.
+#[acton_message]
+pub(crate) struct Publish;
+
+/// The chat is published.
+#[acton_message]
+pub(crate) struct Published;
+
+impl Request for Publish {
+    type Response = Published;
+}
+
 /// The files that the message at the head of the outbox names are read.
 #[acton_message]
 struct Read {
@@ -502,6 +515,11 @@ fn of_the_person(front: &mut ManagedActor<Idle, Front>) {
             Arc::make_mut(&mut actor.model.known.rows).insert(submit.row().clone(), of_row);
             actor.model.outbox.read(Parcel::Submit(submit));
             Reply::pending(send_on(actor).go())
+        })
+        .mutate_on::<Publish>(|actor, ctx| {
+            publish(actor);
+            let asker = ctx.reply_envelope();
+            Reply::pending(async move { asker.send(Published).await })
         });
 }
 
@@ -2072,12 +2090,18 @@ fn keep_time(actor: &mut Running) {
 /// for its count.
 fn publish(actor: &mut Running) {
     let model = &mut actor.model;
-    if model.uncounted.is_some() {
-        return;
-    }
     let (Some(start), Some(feed)) = (&model.start, &model.feed) else {
         return;
     };
+    let all_there = model.outbox.is_empty() && model.unanswered.is_empty();
+    model.known.on_its_way = !all_there;
+    if model.uncounted.is_some() {
+        // Whoever waits for it has nothing to do with the count.
+        feed.send_if_modified(|shown| {
+            std::mem::replace(&mut shown.on_its_way, !all_there) == all_there
+        });
+        return;
+    }
     let default = start.ai.default_provider_name();
     model.known.answers = answers(&model.view.settings, default, &model.models);
     model.known.context = model.look.last().cloned();
@@ -2098,7 +2122,6 @@ fn publish(actor: &mut Running) {
     model.known.answered = answered.into();
     let mut drawn = model.drawing.draw(&view, &model.known, start.ai.now());
     // Everything the person sent before they left is in the queue now.
-    let all_there = model.outbox.is_empty() && model.unanswered.is_empty();
     if model.leaving && all_there && (drawn.queue.is_paused() || model.closed) {
         drawn.queue.hand_over();
     }

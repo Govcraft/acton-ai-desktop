@@ -39,7 +39,7 @@ use crate::bridge::Bridge;
 use crate::calling;
 use crate::caps::Books;
 use crate::catalog::{self, Catalog};
-use crate::chat::{Queue, Row};
+use crate::chat::{NotTaken, Queue, Returned, Row};
 use crate::checks::runs::LaunchedWith;
 use crate::evals::{self, desk::EvalsBridge, desk::Kit};
 use crate::instructions::{self, Wanted};
@@ -153,9 +153,11 @@ async fn chats_of(
     first: Chat,
 ) -> anyhow::Result<Chats> {
     let (now, feed) = watch::channel(OpenNow::with(first));
+    let person = calling::Here::default();
     let start = open_actor::Start {
         ground: Arc::new(ground),
         now,
+        person: person.clone(),
     };
     let chats = match child("open-chats", workspace, runtime) {
         Ok(config) => workspace
@@ -167,7 +169,7 @@ async fn chats_of(
         Err(error) => Err(error),
     };
     match chats {
-        Ok(chats) => Ok(Chats::new(chats, feed)),
+        Ok(chats) => Ok(Chats::new(chats, feed, person)),
         Err(error) => {
             // Nobody else would let go of the chat.
             open_actor::close_all(&feed, workspace).await;
@@ -422,6 +424,10 @@ pub struct Carried {
     pub conversation: Option<ConversationId>,
     /// The model, the effort and the temperature it keeps for itself.
     pub own: ConversationSettings,
+    /// The messages it did not take while nobody was there to be told.
+    pub returned: Arc<[Returned]>,
+    /// The same of a model or an effort the person had picked.
+    pub not_taken: Option<NotTaken>,
 }
 
 impl Carried {
@@ -1320,7 +1326,10 @@ impl Engine {
     /// the chat stands and what they are to be told.
     #[must_use]
     pub fn calls(&self) -> calling::Bridge {
-        self.chats.front().calls()
+        calling::Bridge {
+            here: self.chats.person(),
+            feed: self.chats.front().calls().feed,
+        }
     }
 
     /// The engine's session of the chat, which any front end can use beside

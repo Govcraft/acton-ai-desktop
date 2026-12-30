@@ -12,7 +12,7 @@
 //!   and no backlog builds up.
 
 use acton_reactive::prelude::runtime::mpsc;
-use acton_reactive::prelude::runtime::sync::watch;
+use acton_reactive::prelude::runtime::sync::{oneshot, watch};
 
 use crate::chat::{ChatView, Intent};
 
@@ -21,6 +21,9 @@ use crate::chat::{ChatView, Intent};
 pub enum Inbound {
     /// Something the person did.
     Intent(Intent),
+    /// Everything before this is carried. Whoever holds the other end is
+    /// told so.
+    Reached(oneshot::Sender<()>),
     /// The app is closing. Nothing after this is carried.
     Closed,
 }
@@ -33,6 +36,14 @@ impl Intents {
     /// Sends an intent. Returns at once.
     pub fn send(&self, intent: Intent) {
         self.deliver(Inbound::Intent(intent));
+    }
+
+    /// Waits until everything that was sent before this has been handed to
+    /// the chat. `false` when the queue has ended, and nothing is any more.
+    pub(crate) async fn carried(&self) -> bool {
+        let (reached, told) = oneshot::channel();
+        self.deliver(Inbound::Reached(reached));
+        told.await.is_some()
     }
 
     /// Ends the queue: nothing sent after this is carried to the chat.

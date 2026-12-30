@@ -559,6 +559,10 @@ pub struct ChatView {
     /// The turn the person holds to checks, and what came of that. `None`
     /// where no turn can be: its record is needed for it.
     pub check: Option<Checking>,
+    /// Whether something the person did is still on its way to the chat's
+    /// session, as a message whose pictures are being read. The session does
+    /// not know of it yet, and says nothing about it.
+    pub on_its_way: bool,
 }
 
 impl ChatView {
@@ -583,6 +587,18 @@ impl ChatView {
     #[must_use]
     pub fn can_go_ahead(&self) -> bool {
         self.plan_in_answer && self.retry().is_some()
+    }
+
+    /// Whether something goes on in the chat that its session does not know
+    /// of, so that nobody should let it close yet: what the person did is
+    /// still on its way to it, something goes back, or turns are run again
+    /// beside it for a check.
+    #[must_use]
+    pub fn has_more_to_do(&self) -> bool {
+        let checks = self.check.as_ref();
+        self.on_its_way
+            || self.is_putting_back()
+            || checks.is_some_and(|check| check.running.left_out().is_some())
     }
 
     /// Whether files or the chat are on their way back. Nothing else runs
