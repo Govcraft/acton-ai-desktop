@@ -187,8 +187,9 @@ How the window makes use of it:
 - **Leaving a chat asks nothing. Stopping the engine does, once.** `ui::leaving::Stakes` has what the chat in front would lose, the names of the others that would lose something, turns that are run again, and a comparison that runs. The runs of a turn are saved nowhere, so they count until the person has looked at what they came to (`AtStake`), also once they are over: a changed setting does not start another engine over them by itself. The card reads it as it stands, as it does for one chat.
 - **The list says how each chat stands**, from `OpenOne::shows` and the `Done`s: working, needs an answer, finished, failed. The last two stay until the chat is opened. A chat at work that is in no saved list yet has a row of its own, or nobody could go back to it.
 - **A chat behind another is never answered from outside.** A line over the message box names the chats that wait for an answer and leads to the first of them. `ui::others` has the words, and compares how the chats stood with how they stand now, so a desktop notification comes once, and only while the window is not in use.
+- **Two chats at work in one folder say so.** The session knows which others of its engine are at work, and the chat passes that on (`ChatView::others_at_work`). `OpenNow::holding` finds the chat for its name. `ui::others::WorkBeside` remembers of which ones the person was told, and `Seen::beside` keeps that while they are elsewhere, so it is said once of each. A question that waits says it itself. It is only said: nothing is locked or refused.
 
-`tests/several_chats.rs` has two chats at work and fails one of them in the middle of a turn, and closes three at once. The tests beside `open_chats::actor` end that actor itself.
+`tests/several_chats.rs` has two chats at work and fails one of them in the middle of a turn, and closes three at once. It also has each chat know that the other is at work. The tests beside `open_chats::actor` end that actor itself.
 
 ## The bridge
 
