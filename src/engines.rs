@@ -182,9 +182,21 @@ impl NotHere {
 pub struct EnginesNow {
     /// Each with the folder it is in, in the order they were started.
     pub engines: Vec<(Folder, Arc<Opened>)>,
+    /// How the kept questions stand in those that have something of them.
+    pub questions: Vec<(EngineId, Questions)>,
 }
 
 impl EnginesNow {
+    /// The folders besides the one of `engine` that have something of their
+    /// kept questions, and how these stand.
+    #[must_use]
+    pub fn questions_beside(&self, engine: &EngineId) -> Vec<(&Folder, Questions)> {
+        let others = self.questions.iter().filter(|(id, _)| id != engine);
+        others
+            .filter_map(|(id, stand)| Some((&self.with(id)?.0, *stand)))
+            .collect()
+    }
+
     /// The one with this name.
     #[must_use]
     pub fn of(&self, id: &EngineId) -> Option<&Arc<Opened>> {
@@ -293,12 +305,22 @@ impl Way {
     /// Says why the chat is not open. The folder has no engine then, unless
     /// it is because the one there [has something to do](NotHere::IsAtWork).
     pub async fn open_anew(&self, wish: Wish) -> Result<Came, NotHere> {
-        self.ask(Anew(Box::new(wish))).await
+        self.anew(wish, false).await
+    }
+
+    async fn anew(&self, wish: Wish, without_questions: bool) -> Result<Came, NotHere> {
+        let wish = Box::new(wish);
+        self.ask(Anew {
+            wish,
+            without_questions,
+        })
+        .await
     }
 
     /// Has the workers start another engine for a folder, and returns at once:
     /// what [`open_anew`](Self::open_anew) does, for a front end that shows
-    /// no chat until then.
+    /// no chat until then. The person has said by now that what came of the
+    /// folder's kept questions may go.
     #[must_use]
     pub fn begin(&self, wish: Wish, workers: &tokio::runtime::Handle) -> Opening {
         let way = self.clone();
@@ -306,7 +328,7 @@ impl Way {
             Ok(source) => Opening::Starting(Starting {
                 source,
                 engine: Pending(workers.spawn(async move {
-                    let came = way.open_anew(wish).await.map_err(NotHere::problem)?;
+                    let came = way.anew(wish, true).await.map_err(NotHere::problem)?;
                     let engines = None;
                     Ok(Began { engines, came })
                 })),

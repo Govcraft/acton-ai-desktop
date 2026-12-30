@@ -5,7 +5,7 @@
 //! goes on from there. The engines themselves are in what it publishes, so
 //! one that is started again goes on with them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +37,12 @@ impl Request for Ask {
 
 /// Open this chat in a new engine of its folder.
 #[acton_message]
-pub(super) struct Anew(pub(super) Box<Wish>);
+pub(super) struct Anew {
+    pub(super) wish: Box<Wish>,
+    /// Whether what came of the kept questions of the one that runs there may
+    /// go with it.
+    pub(super) without_questions: bool,
+}
 
 impl Request for Anew {
     type Response = Answer;
@@ -79,6 +84,13 @@ struct WasAnswered(Folder);
 #[acton_message]
 struct HasStopped(Folder);
 
+/// To itself: how the kept questions of an engine stand now.
+#[acton_message]
+struct AreAsked {
+    engine: EngineId,
+    stand: Option<Questions>,
+}
+
 /// To itself: an engine may have nothing in it any more.
 #[acton_message]
 struct Look;
@@ -112,6 +124,9 @@ pub(super) struct Owner {
     /// Always there: `configure` puts it in before the actor starts.
     start: Option<Start>,
     folders: Folders<Folder, Arc<Opened>, Wanted>,
+    /// How the kept questions of the engines stand, where there is anything
+    /// of them.
+    questions: BTreeMap<EngineId, Questions>,
     /// Who waits until all of them have stopped.
     ending: Vec<OutboundEnvelope>,
     /// Says to the tasks of this incarnation that it is stopping.
@@ -148,7 +163,10 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
             Reply::pending(carry_out(actor, todo))
         })
         .mutate_on::<Anew>(|actor, ctx| {
-            let Anew(wish) = ctx.message().clone();
+            let Anew {
+                wish,
+                without_questions,
+            } = ctx.message().clone();
             let asker = ctx.reply_envelope();
             let Some(start) = actor.model.start.clone() else {
                 return Reply::ready();
@@ -158,7 +176,7 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
             let todo = actor.model.folders.wanted_anew(folder, wanted, |opened| {
                 let chats = start.shared.chats().watch();
                 let loses = Loses::with(&opened.engine, &chats.borrow());
-                loses.is_nothing()
+                loses.chats.is_empty() && (without_questions || loses.questions.is_none())
             });
             match todo {
                 Ok(todo) => Reply::pending(carry_out(actor, todo)),
@@ -203,6 +221,14 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
         .mutate_on::<WasAnswered>(|actor, ctx| {
             let WasAnswered(folder) = ctx.message();
             actor.model.folders.opened(folder);
+            Reply::pending(looked(actor))
+        })
+        .mutate_on::<AreAsked>(|actor, ctx| {
+            let AreAsked { engine, stand } = ctx.message();
+            match stand {
+                Some(stand) => actor.model.questions.insert(engine.clone(), *stand),
+                None => actor.model.questions.remove(engine),
+            };
             Reply::pending(looked(actor))
         })
         .mutate_on::<Look>(|actor, _| Reply::pending(looked(actor)))
@@ -275,10 +301,16 @@ fn carry_out(
         }
     }
     let engines = actor.model.folders.running();
+    actor
+        .model
+        .questions
+        .retain(|asked, _| ids(&engines).any(|id| id == asked));
+    let questions = actor.model.questions.iter();
+    let questions: Vec<_> = questions.map(|(id, stand)| (id.clone(), *stand)).collect();
     if let Some(start) = &actor.model.start {
         start.now.send_if_modified(|now| {
-            let has_changed = !ids(&now.engines).eq(ids(&engines));
-            now.engines = engines;
+            let has_changed = !ids(&now.engines).eq(ids(&engines)) || now.questions != questions;
+            *now = EnginesNow { engines, questions };
             has_changed
         });
     }
@@ -455,19 +487,23 @@ fn look_as_chats_close(actor: &Running) {
     }));
 }
 
-/// Looks again when an engine has nothing to do with its kept questions any
-/// more.
+/// Follows how the kept questions of an engine stand. It may have nothing in
+/// it any more when they are over.
 fn look_as_it_is_asked(actor: &Running, opened: &Opened) {
     let Some(mut evals) = opened.engine.evals() else {
         return;
     };
+    let engine = opened.engine.id().clone();
     let stopping = actor.model.stopping.clone();
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
+        let mut told = None;
         loop {
-            let is_held = Questions::at(&evals.feed.latest().stage).is_some();
-            if !is_held {
-                me.send(Look).await;
+            let stand = Questions::at(&evals.feed.latest().stage);
+            if told != Some(stand) {
+                told = Some(stand);
+                let engine = engine.clone();
+                me.send(AreAsked { engine, stand }).await;
             }
             let more = tokio::select! {
                 biased;
