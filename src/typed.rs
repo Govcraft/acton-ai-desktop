@@ -213,8 +213,9 @@ impl Typing {
 
     /// Something was said in the chat for the first time. What it takes for
     /// the words in its message box, which are `unsent`, to be the
-    /// conversation's from then on.
-    pub(crate) fn has_begun(&self, unsent: Unsent) -> Vec<(ActorHandle, ToKeep)> {
+    /// conversation's from then on. `None` where nobody knows of any: what is
+    /// kept of the new chat then stays, for the next new one.
+    pub(crate) fn has_begun(&self, unsent: Option<Unsent>) -> Vec<(ActorHandle, ToKeep)> {
         let Some(keeping) = &self.keeping else {
             return Vec::new();
         };
@@ -222,13 +223,15 @@ impl Typing {
         match &keeping.begins {
             Begins::Said => return goes,
             Begins::New(id) => {
-                goes.extend(self.keeps_unsent(false, Unsent::default()));
+                if unsent.is_some() {
+                    goes.extend(self.keeps_unsent(false, Unsent::default()));
+                }
                 let leave = ToKeep::Leave(LeaveNewChat::new(id.clone()));
                 goes.push((keeping.typed.clone(), leave));
             }
             Begins::Nowhere => {}
         }
-        goes.extend(self.keeps_unsent(true, unsent));
+        goes.extend(unsent.and_then(|unsent| self.keeps_unsent(true, unsent)));
         goes
     }
 

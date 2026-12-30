@@ -326,7 +326,8 @@ pub struct Front {
     /// What is to be kept of what the person typed, sent or not, and who
     /// keeps it.
     to_keep: Vec<(ActorHandle, ToKeep)>,
-    /// What stands in the message box, as far as this front was told.
+    /// What stands in the message box, as far as this front knows: what came
+    /// back with the chat, until whoever shows it says otherwise.
     written: Option<Unsent>,
     /// Whether something was said in the chat that is open.
     has_begun: bool,
@@ -393,6 +394,8 @@ pub fn configure(
         before.unsent = open.typing.left_unsent().clone();
         before.unsent.here = None;
     }
+    let before_wrote = before.unsent.here.as_ref();
+    let before_wrote = before_wrote.map(|saved| saved.unsent.clone());
     // Runs that report to the last front have nobody to tell any more.
     let left_out = before.check.as_ref();
     let left_out = left_out.and_then(|check| check.running.left_out());
@@ -429,6 +432,7 @@ pub fn configure(
         },
         ..drawing::Known::default()
     };
+    model.written = before_wrote;
     model.has_begun = has_begun(&open.session.view());
     model.models = models;
     model.feed = Some(feed.clone());
@@ -1610,16 +1614,16 @@ fn begin(model: &mut Front) {
     }
     model.has_begun = true;
     if let Some(open) = &model.open {
-        let unsent = model.written.clone().unwrap_or_default();
+        let unsent = model.written.clone();
         model.to_keep.extend(open.typing.has_begun(unsent));
     }
 }
 
 /// The words in the message box go along with a chat that went back and is
 /// `open` as another conversation now. The one before is a chat of its own,
-/// in which nobody wrote them.
+/// in which nobody wrote them. Words this front does not know stay there.
 fn go_along(model: &mut Front, open: &Open) {
-    if let Some(last) = &model.open {
+    if let (Some(last), Some(_)) = (&model.open, &model.written) {
         let nothing = Unsent::default();
         let empty = last.typing.keeps_unsent(model.has_begun, nothing);
         model.to_keep.extend(empty);
