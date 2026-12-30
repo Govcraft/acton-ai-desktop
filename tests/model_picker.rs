@@ -248,29 +248,43 @@ async fn a_further_model_of_a_provider_is_picked_like_any_other() -> Outcome {
     Ok(())
 }
 
+/// Only a message that is sent before the engine refuses the model waits. One
+/// that comes later is sent by somebody who sees which model answers, and
+/// goes to that one. On a busy machine the refusal can be the faster of the
+/// two, so this tries until a message was in time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_for_a_model_the_engine_does_not_have_waits_for_the_person() -> Outcome {
+    const TRIES: usize = 50;
     let two = Two::start().await?;
     let opened = two.open(&Remembered::default()).await?;
     let Bridge { intents, mut feed } = opened.bridge;
 
-    intents.send(Intent::AnswerWith {
-        provider: "nobody".to_owned(),
-    });
-    ask(&intents, "first");
-    said(&mut feed, "the message that waits", |view| {
-        view.queue.is_held() && !view.queue.is_empty()
-    })
-    .await?;
-    assert_eq!(two.a.request_count(), 0);
+    let mut late = 0;
+    loop {
+        intents.send(Intent::AnswerWith {
+            provider: "nobody".to_owned(),
+        });
+        ask(&intents, "first");
+        let view = said(&mut feed, "what became of the message", |view| {
+            let waits = view.queue.is_held() && !view.queue.is_empty();
+            waits || (view.live.is_none() && view.settled.len() == (late + 1) * 2)
+        })
+        .await?;
+        if !view.queue.is_empty() {
+            break;
+        }
+        late += 1;
+        assert!(late < TRIES, "no message waited");
+    }
+    assert_eq!(two.a.request_count(), late);
 
     // It goes to the model that answers once they send it all the same.
     intents.send(Intent::SendNext);
-    let view = answered(&mut feed, 1).await?;
+    let view = answered(&mut feed, late + 1).await?;
 
     // Nothing is shown as answering that cannot answer.
     assert_eq!(&*view.answers.provider, "a");
-    assert_eq!(&*view.settled[1].text, "From A.");
+    assert_eq!(&*view.settled[late * 2 + 1].text, "From A.");
     assert_eq!(two.b.request_count(), 0);
 
     opened.engine.shutdown().await?;
