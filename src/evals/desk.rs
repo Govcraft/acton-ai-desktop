@@ -44,7 +44,7 @@ use crate::chat::state::Answers;
 use crate::checks::DATASET;
 use crate::checks::runs::LaunchedWith;
 use crate::models::{self, Offer};
-use crate::open_chats::OpenNow;
+use crate::open_chats::Chats;
 use crate::trust::Closed;
 
 /// The engine's name for the chat among the jobs.
@@ -153,10 +153,10 @@ pub(crate) struct Kit {
     pub(crate) closed: Closed,
     /// What the chat tells its model, for asking as the chat would.
     pub(crate) prompt: Arc<str>,
-    /// The chats that are open. The questions are asked as the one in front
+    /// The chats of the engine. The questions are asked as the one in front
     /// would be: by what answers in it, and with the `AGENTS.md` files the
     /// person said yes to there.
-    pub(crate) chats: watch::Receiver<OpenNow>,
+    pub(crate) chats: Chats,
     /// The folder for the results of all projects. `None` where nothing is
     /// kept.
     pub(crate) results: Option<PathBuf>,
@@ -165,12 +165,12 @@ pub(crate) struct Kit {
 impl Kit {
     /// What answers in the chat in front.
     fn answers(&self) -> Answers {
-        self.chats.borrow().front.answers()
+        self.chats.front().answers()
     }
 
     /// What has that chat's `AGENTS.md` files. `None` where it uses none.
     fn instructions(&self) -> Option<ActorHandle> {
-        self.chats.borrow().front.steered_by().cloned()
+        self.chats.front().steered_by().cloned()
     }
 }
 
@@ -1166,6 +1166,8 @@ mod tests {
     use super::*;
     use crate::engine::Carried;
     use crate::hard_end::cut_off;
+    use crate::open_chats::Chat;
+    use crate::open_chats::actor::OpenList;
     use crate::open_chats::tests::ground;
     use acton_ai::llm::ReasoningEffort;
 
@@ -1223,33 +1225,46 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_questions_are_asked_as_the_chat_in_front_would_be() -> anyhow::Result<()> {
-        let mut ground = ground().await?;
-        let mut open = Vec::new();
-        for effort in [ReasoningEffort::Low, ReasoningEffort::High] {
-            ground.answering.effort = Some(effort);
-            open.push(ground.open(Carried::default()).await?);
-        }
-        let (now, chats) = watch::channel(OpenNow::with(open[0].clone()));
+        // Chats that are told apart by how much is asked of the model. The
+        // first two count as one engine's, and all are in one list.
+        let (first, mut second, mut elsewhere) =
+            (ground().await?, ground().await?, ground().await?);
+        second.id = first.id.clone();
+        second.answering.effort = Some(ReasoningEffort::High);
+        elsewhere.answering.effort = Some(ReasoningEffort::Low);
+        let list = OpenList::start(first.ai.runtime(), &first.workspace).await?;
+        let engines = [&first, &second, &elsewhere].map(|ground| ground.ai.clone());
+        let with = first.keeps.runs_with.clone();
+        let chats = list
+            .begin(Arc::new(first), Carried::default(), false)
+            .await?;
         let kit = Kit {
-            ai: ground.ai.clone(),
-            with: ground.keeps.runs_with.clone(),
+            ai: engines[0].clone(),
+            with,
             folder: PathBuf::new(),
             closed: Closed::default(),
             prompt: Arc::default(),
-            chats,
+            chats: chats.clone(),
             results: None,
         };
-        let first = kit.answers().effort;
+        assert_eq!(kit.answers().effort, None);
 
-        now.send_modify(|now| now.front = open[1].clone());
+        list.begin(Arc::new(second), Carried::default(), false)
+            .await?;
+        assert_eq!(kit.answers().effort, Some(ReasoningEffort::High));
 
-        assert_eq!(first, open[0].answers().effort);
-        assert_eq!(kit.answers().effort, open[1].answers().effort);
-        assert_ne!(first, kit.answers().effort);
-        for chat in &open {
-            chat.close(&ground.workspace).await;
+        // A chat of another engine is no matter to this one's questions.
+        let others = list.begin(Arc::new(elsewhere), Carried::default(), false);
+        let others = others.await?;
+        let in_front = chats.watch().borrow().in_front().cloned();
+        assert_eq!(in_front.as_ref().map(Chat::id), Some(others.front().id()));
+        assert_eq!(kit.answers().effort, Some(ReasoningEffort::High));
+
+        others.leave_all().await;
+        chats.leave_all().await;
+        for engine in engines.into_iter().rev() {
+            engine.shutdown().await?;
         }
-        ground.ai.shutdown().await?;
         Ok(())
     }
 }

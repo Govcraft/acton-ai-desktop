@@ -12,12 +12,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::attention::Standing as WorkStanding;
 use acton_ai::messages::Usage;
 use acton_ai::session::note::TokenCap;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Ending, Intent as ChatIntent};
 use acton_ai_desktop::engine::{Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::home::{Home, Shared};
+use acton_ai_desktop::open_chats::{Chat, OpenNow, Seen, Stands};
 use acton_ai_desktop::settings::{
     self, APPROVAL, Came, Entry, ForEyes, Keep, Listing, SettingsView, Standing,
 };
@@ -388,6 +390,63 @@ async fn a_chat_without_a_setup_or_tools_is_at_home_too() -> anyhow::Result<()> 
     assert_eq!(one.config_keeper(), two.config_keeper());
     one.shutdown().await?;
     two.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+/// The chats of all folders are in one list. One that works goes on while
+/// the person is in another folder, and it is no matter to it when that one
+/// is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chats_of_all_folders_are_in_one_list() -> anyhow::Result<()> {
+    let model = || Model::Scripted(acton_ai_desktop::scripted::Pace::INSTANT);
+    let home = Home::launch(&Launch::new(model(), without_tools())).await?;
+    let (here, there) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let open = |folder: &tempfile::TempDir| {
+        let tools = ToolSetup::In {
+            folder: folder.path().canonicalize().expect("it is there"),
+            changes: Changes::Ask,
+            sandbox: Sandbox::Off,
+        };
+        Engine::launch(Launch {
+            home: Some(home.shared()),
+            ..Launch::new(model(), tools)
+        })
+    };
+    let (one, _) = open(&here).await?;
+    let asks = one.chats().front();
+    let mut now = one.chats().watch();
+    asks.bridge().intents.send(ChatIntent::Submit {
+        text: "write notes.txt".to_owned(),
+    });
+    let stands = |now: &OpenNow| now.opened(asks.id()).map(|one| (one.stands, one.standing));
+    let waits = Some((Stands::Open, WorkStanding::NeedsAnswer));
+    tokio::time::timeout(PATIENCE, now.wait_for(|now| stands(now) == waits)).await??;
+
+    one.chats().let_go(asks.id(), Seen::default()).await;
+    let (two, _) = open(&there).await?;
+    let other = two.chats().front();
+    assert_ne!(asks.engine(), other.engine());
+    {
+        let now = two.chats().watch().borrow().clone();
+        assert_eq!(now.chats.len(), 2);
+        assert_eq!(now.in_front().map(Chat::id), Some(other.id()));
+        assert_eq!(
+            stands(&now),
+            Some((Stands::Behind, WorkStanding::NeedsAnswer))
+        );
+    }
+    // Each engine still speaks of its own chat.
+    assert_eq!(one.chats().front().id(), asks.id());
+
+    two.shutdown().await?;
+    assert_eq!(now.borrow().chats.len(), 1);
+    assert!(one.chats().show(asks.id()).await, "it goes on");
+    assert_eq!(stands(&now.borrow()), waits);
+    assert_eq!(now.borrow().in_front().map(Chat::id), Some(asks.id()));
+
+    one.shutdown().await?;
+    assert!(now.borrow().chats.is_empty());
     home.shutdown().await?;
     Ok(())
 }

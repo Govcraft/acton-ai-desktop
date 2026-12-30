@@ -1,4 +1,4 @@
-//! The chats that are open in an engine.
+//! The chats that are open in the engines.
 //!
 //! An engine has one [`Ground`]: what every chat in it stands on, such as the
 //! models, the tools' folder, the facts of the project and the actors that
@@ -61,7 +61,7 @@ use crate::trust::rule::Rule;
 use crate::typed;
 
 pub use actor::{AtStake, Chats, Done, OpenNow, OpenOne, Runs, Seen, Stands, Unopened};
-pub use id::OpenId;
+pub use id::{EngineId, OpenId};
 
 /// How long a chat gets to save what is not saved and to let go of what it
 /// holds. The rest of an engine's stop still has its time.
@@ -77,6 +77,8 @@ const PUBLISHES_WITHIN: Duration = Duration::from_secs(10);
 /// chat that is opened is given it.
 #[derive(Debug)]
 pub(crate) struct Ground {
+    /// Which engine it is of.
+    pub(crate) id: EngineId,
     pub(crate) ai: ActonAI,
     /// Where the engine's sessions are opened.
     pub(crate) sessions: ActorHandle,
@@ -183,6 +185,8 @@ struct ChatActors;
 pub struct Chat {
     /// Which opening of a chat this is.
     id: OpenId,
+    /// The engine it is open in.
+    engine: EngineId,
     /// The chat as it is open now. Its session closes before its actors
     /// stop.
     standing: watch::Receiver<Standing>,
@@ -212,6 +216,8 @@ pub struct Chat {
     stood_in_for: Option<Arc<ConversationSettings>>,
     /// The supervisor of the chat's actors.
     actors: SupervisedChild<Supervising>,
+    /// What that one is under: the root of the engine's own actors.
+    workspace: ActorHandle,
 }
 
 /// What there is of a chat that is not open yet, for letting go of it when
@@ -241,28 +247,14 @@ impl Begun {
 impl Ground {
     /// Opens a chat: the one that is `carried` over, or a new one. A saved
     /// one is taken from the store for it, and goes on without being saved
-    /// where that cannot be.
+    /// where that cannot be. With `for_now` what answers only stands in for
+    /// the model it is to have, so it keeps none.
     ///
     /// # Errors
     ///
     /// Fails if the session or one of the chat's actors cannot start. Then
     /// nothing of the chat is left running, and nobody has it.
-    pub(crate) async fn open(&self, carried: Carried) -> anyhow::Result<Chat> {
-        self.open_with(carried, false).await
-    }
-
-    /// [`open`](Self::open), for a chat that keeps no model yet. With
-    /// `for_now` what answers only stands in for the one it is to have, so it
-    /// does not keep that either.
-    ///
-    /// # Errors
-    ///
-    /// As [`open`](Self::open).
-    pub(crate) async fn open_with(
-        &self,
-        mut carried: Carried,
-        for_now: bool,
-    ) -> anyhow::Result<Chat> {
+    pub(crate) async fn open(&self, mut carried: Carried, for_now: bool) -> anyhow::Result<Chat> {
         let taken = engine::taken(&mut carried).await;
         let runtime = self.ai.runtime();
         let id = OpenId::new();
@@ -521,6 +513,7 @@ impl Ground {
         drop(actors.tracker().spawn(carry_intents(inlet, front.clone())));
         Ok(Chat {
             id,
+            engine: self.id.clone(),
             standing,
             bridge,
             front,
@@ -533,6 +526,7 @@ impl Ground {
             saved,
             stood_in_for,
             actors: begun.actors.clone(),
+            workspace: (*self.workspace).clone(),
         })
     }
 
@@ -755,6 +749,12 @@ impl Chat {
         &self.id
     }
 
+    /// The engine the chat is open in.
+    #[must_use]
+    pub const fn engine(&self) -> &EngineId {
+        &self.engine
+    }
+
     /// The saved chat this is, if it is saved.
     #[must_use]
     pub fn saved_as(&self) -> Option<&ChatId> {
@@ -965,9 +965,8 @@ impl Chat {
         }
     }
 
-    /// Closes the chat: its session, then its actors, which are under
-    /// `workspace`. The engine goes on.
-    pub(crate) async fn close(&self, workspace: &ActorHandle) {
+    /// Closes the chat: its session, then its actors. The engine goes on.
+    pub(crate) async fn close(&self) {
         // A chat that is being opened again has nobody to let go of it
         // until it is open.
         let mut standing = self.standing();
@@ -1000,7 +999,7 @@ impl Chat {
         // ends it, so the supervisor that tracks it can stop.
         self.bridge.intents.close();
         self.files_answered.close();
-        stop_actors(workspace, &self.actors).await;
+        stop_actors(&self.workspace, &self.actors).await;
         // The chat may have been opened again since it was closed above.
         if self.standing.borrow().open.nth != closed {
             self.session().close(CLOSE_DEADLINE).await;
@@ -1078,6 +1077,7 @@ pub(crate) mod tests {
             .start()
             .await;
         Ok(Ground {
+            id: EngineId::new(),
             sessions: Sessions::start(&ai).await,
             workspace,
             prompt: String::new(),
@@ -1148,9 +1148,9 @@ pub(crate) mod tests {
         assert!(ground.workspace.children().is_empty());
 
         // So it opens as if nobody had ever tried.
-        let chat = ground.open(again).await?;
+        let chat = ground.open(again, false).await?;
         assert_eq!(chat.saved_as(), Some(saved.id()));
-        chat.close(&ground.workspace).await;
+        chat.close().await;
         ground.ai.shutdown().await?;
         closing.close().await;
         Ok(())
