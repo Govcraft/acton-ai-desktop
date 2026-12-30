@@ -22,9 +22,11 @@ use acton_ai::llm::ReasoningEffort;
 use acton_ai::types::SettingsTicket;
 
 use super::held::{ForEyes, Held};
+use super::here;
 use crate::account::Effort;
 use crate::number::Finite;
 use crate::setup::Candidate;
+use crate::trust::Changes;
 
 /// How many changes the record keeps. An engine that runs for days does
 /// not fill memory with them, and the window shows the newest.
@@ -689,6 +691,8 @@ pub enum Event {
     },
     /// It read the setup file again, because someone edited it.
     FileRead(FileNews),
+    /// This engine goes by this rule about changes now.
+    Ruled(Changes),
 }
 
 /// What the actor does about an event.
@@ -749,6 +753,9 @@ pub struct SettingsState {
     entries: Vec<Entry>,
     record: VecDeque<Change>,
     file_news: Option<FileNews>,
+    /// The rule about changes this engine goes by, where its model has
+    /// tools.
+    rule: Option<Changes>,
     asked: Option<Asked>,
     /// How many changes the keeper was asked for. The last one's number
     /// is the one an answer has to carry.
@@ -851,6 +858,10 @@ impl SettingsState {
                 // What the next start will have may be another value now,
                 // and no change is announced for that.
                 vec![Effect::Read]
+            }
+            Event::Ruled(rule) => {
+                self.rule = Some(rule);
+                Vec::new()
             }
         }
     }
@@ -1180,7 +1191,14 @@ impl SettingsState {
             revision: self.revision,
             source: self.source.clone(),
             saves_to: self.saves_to.clone(),
-            entries: self.entries.iter().cloned().collect(),
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| match self.rule {
+                    Some(rule) => here::as_ruled(entry.clone(), rule),
+                    None => entry.clone(),
+                })
+                .collect(),
             record: self.record.iter().cloned().collect(),
             file_news: self.file_news.clone(),
             asked: self.asked.clone(),

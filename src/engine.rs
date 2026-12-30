@@ -42,6 +42,7 @@ use crate::catalog::{self, Catalog};
 use crate::chat::{NotTaken, Queue, Returned, Row};
 use crate::checks::runs::LaunchedWith;
 use crate::evals::{self, desk::EvalsBridge, desk::Kit};
+use crate::home::Shared;
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
@@ -62,6 +63,7 @@ use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::skills;
 use crate::spent::{self, Keeper, Spent};
+use crate::trust::rule::Rule;
 use crate::trust::{self, Changes, Closed, Folder, NoFolder, Safeguards, Sandbox, Tools};
 
 /// What the model is told it is, where the person says nothing about it.
@@ -262,6 +264,27 @@ pub enum Model {
     /// The providers of a setup, with the ones that use the person's
     /// ChatGPT sign-in.
     Signed(Box<Signed>),
+}
+
+impl Model {
+    /// The setup its providers are of. `None` for the model built into the
+    /// app.
+    #[must_use]
+    pub fn config(&self) -> Option<&ActonAIConfig> {
+        match self {
+            Self::Scripted(_) => None,
+            Self::Configured(config) => Some(config),
+            Self::Signed(signed) => Some(&signed.config),
+        }
+    }
+
+    /// The empty folder for an engine that has no tools, where there is one.
+    pub(crate) fn apart(&self) -> Option<PathBuf> {
+        match self {
+            Self::Signed(signed) => signed.apart.clone(),
+            Self::Scripted(_) | Self::Configured(_) => None,
+        }
+    }
 }
 
 /// A setup together with the person's ChatGPT sign-in.
@@ -560,6 +583,11 @@ pub struct Launch {
     /// The person's own instructions, which the model is given with every
     /// message. `None` leaves it at the app's few words.
     pub own_instructions: Option<Arc<str>>,
+    /// What this engine shares with the ones of other folders: the settings,
+    /// the caps and what was spent, what the providers allow, and the
+    /// sign-in. `None` has an engine that keeps all of it to itself. With
+    /// one, `spent` is not looked at: it has the count.
+    pub home: Option<Shared>,
 }
 
 impl Launch {
@@ -583,6 +611,7 @@ impl Launch {
             memory: memory::Wanted::Off(memory::Off::ThisRun),
             skills: None,
             own_instructions: None,
+            home: None,
         }
     }
 }
@@ -596,14 +625,25 @@ impl Launch {
 /// well would have it leave the count out and say so in the log at every
 /// start.
 async fn starts_with(spent: Option<&Keeper>, model: &Model) -> Spent {
-    let ledger = match model {
-        Model::Scripted(_) => None,
-        Model::Configured(config) => setup::ledger(config),
-        Model::Signed(signed) => setup::ledger(&signed.config),
-    };
+    let ledger = model.config().and_then(setup::ledger);
     match (spent, ledger) {
         (Some(keeper), None) => keeper.so_far().await,
         (None, _) | (_, Some(_)) => Spent::new(),
+    }
+}
+
+/// Has the caps of an engine go on from where the engines before it left
+/// them. The engine prices what it is given at its own rates.
+pub(crate) async fn counting_from(
+    builder: ActonAIBuilder,
+    spent: Option<&Keeper>,
+    model: &Model,
+) -> ActonAIBuilder {
+    let before = starts_with(spent, model).await;
+    if before.is_empty() {
+        builder
+    } else {
+        builder.spend_carried(before)
     }
 }
 
@@ -622,7 +662,7 @@ fn written_by_the_keeper(source: Option<&Candidate>) -> Option<&Path> {
 /// which values are the file's and follows its edits. It writes a saved
 /// setting to the app's own file only: any other is given to it as somebody
 /// else's, which it reads and never writes.
-fn started_from(builder: ActonAIBuilder, source: Option<&Candidate>) -> ActonAIBuilder {
+pub(crate) fn started_from(builder: ActonAIBuilder, source: Option<&Candidate>) -> ActonAIBuilder {
     let Some(source) = source else {
         return builder;
     };
@@ -641,7 +681,7 @@ fn started_from(builder: ActonAIBuilder, source: Option<&Candidate>) -> ActonAIB
 /// folder is asked of the engine once it runs (`ActonAI::safeguards`).
 /// The rest is written to the log, as the engine writes it when nobody
 /// listens.
-fn hearing(
+pub(crate) fn hearing(
     builder: ActonAIBuilder,
     said: runtime::mpsc::UnboundedSender<LaunchEvent>,
 ) -> ActonAIBuilder {
@@ -682,15 +722,37 @@ impl From<Model> for Launch {
     }
 }
 
-/// Gives the builder its models, and says which answers first.
-fn with_model(
+/// Gives the builder its models and the rules of a setup, `as_given` makes
+/// of it what the engine is told, and says which model answers first.
+///
+/// The model has its tools, where it has any, by the engine's safe `start`
+/// for them: confined to their folder, and in the default sandbox where the
+/// setup has no `[sandbox]` section. For a model without tools the start
+/// leaves out the setup's sandbox, its rules for tools, its servers and its
+/// skills.
+pub(crate) fn with_model(
     builder: ActonAIBuilder,
     model: Model,
-    tools: &ToolSetup,
+    as_given: impl FnOnce(ActonAIConfig) -> ActonAIConfig,
     start: SafeStart,
     answer_with: Option<&str>,
 ) -> anyhow::Result<ActonAIBuilder> {
-    let builder = with_providers(builder, model, tools, start)?;
+    let beside = Beside::of(&model);
+    let (config, service) = match model {
+        // The built-in model reads no file. The engine is still told the
+        // window's rule about changes, so the settings page can change it.
+        Model::Scripted(_) => (ActonAIConfig::default(), None),
+        Model::Configured(config) => (*config, None),
+        Model::Signed(signed) => (signed.config, Some(signed.service)),
+    };
+    let builder = builder
+        .safe_start(as_given(config), start)
+        .context("the setup could not be applied")?;
+    let builder = match service {
+        Some(service) => builder.chatgpt_service(service),
+        None => builder,
+    };
+    let builder = beside.put_in(builder);
     Ok(match answer_with {
         Some(provider) => builder.default_provider(provider),
         None => builder,
@@ -754,52 +816,14 @@ fn runs_with(model: &Model, tools: &ToolSetup, source: Option<&Candidate>) -> La
     }
 }
 
-/// Gives the builder every provider it can answer with.
-fn with_providers(
-    builder: ActonAIBuilder,
-    model: Model,
-    tools: &ToolSetup,
-    start: SafeStart,
-) -> anyhow::Result<ActonAIBuilder> {
-    let beside = Beside::of(&model);
-    let builder = match model {
-        // The built-in model reads no file. The engine is still told the
-        // window's rule about changes, so the settings page can change it.
-        Model::Scripted(_) => configured(builder, ActonAIConfig::default(), tools, start),
-        Model::Configured(config) => configured(builder, *config, tools, start),
-        Model::Signed(signed) => {
-            let Signed {
-                config,
-                service,
-                apart,
-                ..
-            } = *signed;
-            let builder = configured(builder, config, tools, start)?.chatgpt_service(service);
-            Ok(match (tools, apart) {
-                (ToolSetup::Off(_), Some(apart)) => builder.workspace(apart),
-                _ => builder,
-            })
-        }
-    }?;
-    Ok(beside.put_in(builder))
-}
-
-/// Gives the builder the providers and the rules of a setup, and the
-/// model its tools where it has any, by the engine's safe `start` for them:
-/// confined to their folder, and in the default sandbox where the setup has
-/// no `[sandbox]` section.
-///
-/// For a model without tools the start leaves out the setup's sandbox, its
-/// rules for tools, its servers and its skills.
-fn configured(
-    builder: ActonAIBuilder,
-    config: ActonAIConfig,
-    tools: &ToolSetup,
-    start: SafeStart,
-) -> anyhow::Result<ActonAIBuilder> {
-    builder
-        .safe_start(for_tools(config, tools), start)
-        .context("the setup could not be applied")
+/// Has an engine whose model has no tools work in the empty folder kept
+/// for that, where there is one. It would be judged by the folder the app
+/// was started in otherwise.
+pub(crate) fn in_no_folder(builder: ActonAIBuilder, apart: Option<PathBuf>) -> ActonAIBuilder {
+    match apart {
+        Some(apart) => builder.workspace(apart),
+        None => builder,
+    }
 }
 
 /// A setup as an engine with these tools is given it.
@@ -866,6 +890,7 @@ impl Engine {
             memory: remembered,
             skills: places,
             own_instructions,
+            home,
         } = launch;
         let scripted = matches!(model, Model::Scripted(_));
         // Whether the setup lists the tools that may run.
@@ -964,16 +989,23 @@ impl Engine {
             .zip(folder.as_deref())
             .map(|(places, folder)| places.folders(folder));
         let by_custom = found_in.is_some();
-        // The caps go on from where the engines before this one left
-        // them. The engine prices what it is given at its own rates.
-        let before = starts_with(spent.as_ref(), &model).await;
-        let builder = if before.is_empty() {
-            builder
-        } else {
-            builder.spend_carried(before)
+        // The one that several share has the count, and says what all of
+        // them used when it stops itself.
+        let spent = spent.filter(|_| home.is_none());
+        let builder = match &home {
+            Some(home) => home.lend(builder),
+            None => counting_from(builder, spent.as_ref(), &model).await,
         };
         let runs_with = runs_with(&model, &tools, source.as_ref());
-        let builder = with_model(builder, model, &tools, start, answer_with.as_deref())?;
+        let apart = model.apart().filter(|_| folder.is_none());
+        let builder = with_model(
+            builder,
+            model,
+            |config| for_tools(config, &tools),
+            start,
+            answer_with.as_deref(),
+        )?;
+        let builder = in_no_folder(builder, apart);
         let builder = started_from(builder, source.as_ref());
         let builder = match found_in {
             Some(folders) => builder.skill_folders(folders),
@@ -987,6 +1019,14 @@ impl Engine {
             .context("the engine did not start")?;
         // The engine has started, so it has said all it will.
         let heard: Vec<LaunchEvent> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
+        let rule = match &approvals {
+            Some(approvals) => Some(
+                Rule::of(approvals)
+                    .await
+                    .context("the engine does not say which rule its tools go by")?,
+            ),
+            None => None,
+        };
         let safeguards = Safeguards::of(&ai.safeguards());
         let secrets = ai.secrets().await;
         let missing = Missing::told_by(&heard, |text| secrets.taken_out_of(text));
@@ -1030,7 +1070,7 @@ impl Engine {
             workspace: workspace.clone(),
             prompt: prompt.clone(),
             folder: folder.clone(),
-            changes: tools.changes(),
+            rule: rule.clone(),
             by_list: lists_tools,
             facts: project,
             steering: steering(&mut runtime, instructions).await,
@@ -1058,6 +1098,7 @@ impl Engine {
             answer_within: settings::ANSWER_DEADLINE,
             source,
             lists_tools,
+            rule,
             feed: settings.clone(),
         };
         let config = child("settings", &workspace, &runtime)?;
@@ -1398,33 +1439,36 @@ impl Engine {
         if let Some(facts) = &self.remembered {
             facts.close().await;
         }
-        let Some(keeper) = self.spent else {
-            return self
-                .ai
-                .shutdown()
-                .await
-                .context("the engine did not stop cleanly");
-        };
-        // The session has stopped: no turn runs any more, and no new
-        // request is sent. A request the person stopped is closed by its
-        // provider a moment after the turn is, and the provider says what
-        // it used as it closes it. The engine waits until none is open and
-        // reads its count then, so the count has every request in it, once.
-        // The count is read before the stop and stands however the stop
-        // itself goes.
-        let last = self.ai.shutdown_with_usage(SETTLE_DEADLINE).await;
-        if !last.settled {
-            tracing::warn!(
-                ?SETTLE_DEADLINE,
-                "a request was still open, so what it used may not be counted on"
-            );
-        }
-        match last.usage {
-            Some(usage) => keeper.used(spent::own(&usage)).await,
-            None => tracing::warn!("the engine did not say what it used, so it is not counted on"),
-        }
-        last.stopped.context("the engine did not stop cleanly")
+        stop(self.ai, self.spent.as_ref())
+            .await
+            .context("the engine did not stop cleanly")
     }
+}
+
+/// Stops an engine whose chats are closed: no turn runs any more, and no new
+/// request is sent.
+///
+/// A request the person stopped is closed by its provider a moment after the
+/// turn is, and the provider says what it used as it closes it. The engine
+/// waits until none is open, for its own books or for those it shares, and
+/// reads its count for `spent` only then. So the count has every request in
+/// it, once, and it stands however the stop itself goes.
+pub(crate) async fn stop(ai: ActonAI, spent: Option<&Keeper>) -> Result<(), ActonAIError> {
+    let last = ai.shutdown_with_usage(SETTLE_DEADLINE).await;
+    if !last.settled {
+        tracing::warn!(
+            ?SETTLE_DEADLINE,
+            "a request was still open, so what it used may not be counted on"
+        );
+    }
+    match (spent, last.usage) {
+        (Some(keeper), Some(usage)) => keeper.used(spent::own(&usage)).await,
+        (Some(_), None) => {
+            tracing::warn!("the engine did not say what it used, so it is not counted on");
+        }
+        (None, _) => {}
+    }
+    last.stopped
 }
 
 /// A running engine with its window's end of the bridge.
@@ -1668,7 +1712,7 @@ pub async fn open_counting(
                 config,
                 service: granted.service,
                 plan,
-                apart: apart_for(&tools, account).await,
+                apart: apart_for(account).await,
             }))
         }
     };
@@ -1686,6 +1730,7 @@ pub async fn open_counting(
         memory,
         skills: places,
         own_instructions,
+        home: None,
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
@@ -1742,7 +1787,7 @@ pub async fn open_counting(
 
 /// The folders on this machine that no engine's tools get into: every one
 /// a ChatGPT sign-in can be kept in, and those of the app's own files.
-fn closed_here() -> Closed {
+pub(crate) fn closed_here() -> Closed {
     Closed {
         sign_ins: acton_ai::safe_defaults::sign_in_folders(),
         own: crate::library::place::folders_here(),
@@ -1750,11 +1795,8 @@ fn closed_here() -> Closed {
 }
 
 /// The empty folder to name to an engine that has no tools, made if it is
-/// not there yet. `None` when the model has tools, which have a folder.
-async fn apart_for(tools: &ToolSetup, account: &Plan) -> Option<PathBuf> {
-    if !matches!(tools, ToolSetup::Off(_)) {
-        return None;
-    }
+/// not there yet.
+async fn apart_for(account: &Plan) -> Option<PathBuf> {
     let apart = account.apart()?.to_owned();
     let made = {
         let apart = apart.clone();

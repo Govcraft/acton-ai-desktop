@@ -57,7 +57,7 @@ use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
 use crate::own_model::{self, AnsweredBy};
 use crate::records;
 use crate::roster::Roster;
-use crate::trust::Changes;
+use crate::trust::rule::Rule;
 use crate::typed;
 
 pub use actor::{AtStake, Chats, Done, OpenNow, OpenOne, Runs, Seen, Stands, Unopened};
@@ -87,9 +87,9 @@ pub(crate) struct Ground {
     pub(crate) prompt: String,
     /// The folder the tools work in. `None` where the model has none.
     pub(crate) folder: Option<PathBuf>,
-    /// What happens to a call that can change something. `None` where the
-    /// model has no tools.
-    pub(crate) changes: Option<Changes>,
+    /// What happens to a call that can change something, as the engine rules
+    /// at any time. `None` where the model has no tools.
+    pub(crate) rule: Option<Rule>,
     /// Whether the setup lists the tools that may run.
     pub(crate) by_list: bool,
     /// What is remembered about the project, or why no chat is told of it.
@@ -384,7 +384,7 @@ impl Ground {
             chat: kept.clone(),
             prompt: self.prompt.clone(),
             commands: self.commands(),
-            tools: self.changes.is_some(),
+            tools: self.rule.is_some(),
             memory: remembering.cloned(),
             instructions: steered.by.clone(),
             copies: keepers.copies,
@@ -434,8 +434,7 @@ impl Ground {
             books: self.books.clone(),
             caps: Arc::clone(&counted.caps),
             spend: counted.spend,
-            keeper: Some(self.ai.config_keeper().clone()),
-            changes: self.changes,
+            rule: self.rule.clone(),
             by_list: self.by_list,
             pictures: self.pictures.clone(),
             remembers: remembering.is_some(),
@@ -461,7 +460,7 @@ impl Ground {
             remedies: Arc::default(),
             sent_nothing: false,
             stand_in: None,
-            changes: start.changes,
+            changes: start.changes(),
             sent: context.clone().map(WasSent::last),
             room: None,
             context,
@@ -673,7 +672,7 @@ impl Ground {
                 .await,
                 // Only the tools change files, so chats without them have no
                 // use for copies.
-                copies: match self.changes {
+                copies: match self.rule {
                     Some(_) => copies::start(&self.ai, chat, copies_mb).await,
                     None => None,
                 },
@@ -1083,7 +1082,7 @@ pub(crate) mod tests {
             workspace,
             prompt: String::new(),
             folder: None,
-            changes: None,
+            rule: None,
             by_list: false,
             facts: Err(memory::Off::ThisRun),
             steering: Err(instructions::Off::ThisRun),

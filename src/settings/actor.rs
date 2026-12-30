@@ -42,6 +42,7 @@ use super::state::{
 };
 use crate::number::Finite;
 use crate::setup::{self, Candidate};
+use crate::trust::rule::{Rule, Ruled};
 
 /// What the person does on the settings page.
 #[acton_message]
@@ -182,6 +183,9 @@ pub struct Start {
     pub source: Option<Candidate>,
     /// Whether that file lists the tools that may run.
     pub lists_tools: bool,
+    /// The rule about changes this engine goes by, which can be stricter than
+    /// the one it shares. `None` where the model has no tools.
+    pub rule: Option<Rule>,
     /// Where the window reads the settings from.
     pub feed: watch::Sender<SettingsView>,
 }
@@ -220,6 +224,7 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
     settings.model.keeper = Some(start.keeper.clone());
     settings.model.answer_within = start.answer_within;
     let lists_tools = start.lists_tools;
+    let rule = start.rule.clone();
 
     settings
         .mutate_on::<Listed>(move |actor, ctx| {
@@ -261,6 +266,10 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
             };
             Reply::pending(deliver(advance(actor, event)))
         })
+        .mutate_on::<Ruled>(|actor, ctx| {
+            let event = Event::Ruled(ctx.message().0);
+            Reply::pending(deliver(advance(actor, event)))
+        })
         // The setup file was edited while the engine ran. What counts
         // of it at once came as a change before this.
         .mutate_on::<ConfigReloaded>(move |actor, ctx| {
@@ -286,9 +295,12 @@ pub fn configure(settings: &mut ManagedActor<Idle, Settings>, start: &Start) {
         actor.model.stopping.cancel();
         Reply::ready()
     });
-    settings.after_start(|actor| {
+    settings.after_start(move |actor| {
         actor.model.feed.send_replace(actor.model.state.view());
         let handle = actor.handle().clone();
+        if let Some(rule) = rule.clone() {
+            rule.tell(&handle, actor.model.stopping.clone());
+        }
         // A change the last incarnation left held is given back first.
         let given_back = actor.model.state.left_held().map(Effect::Withdraw);
         let asked = carry_out(

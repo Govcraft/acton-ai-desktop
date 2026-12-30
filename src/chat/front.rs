@@ -29,8 +29,8 @@ use acton_ai::again::follow::{Followed, NotPlanned, Planning};
 use acton_ai::again::{NeedsYes, RunFinished, RunsFinished, RunsStarted, SentWith};
 use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
+use acton_ai::config::ConfigChanged;
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
-use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
 use acton_ai::input::{ReadTyped, TypedRead, Unsent, UnsentErrorKind, UnsentKept};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
@@ -79,6 +79,7 @@ use crate::records::{self, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills;
 use crate::trust::Changes;
+use crate::trust::rule::{Rule, Ruled};
 use crate::typed::{self, ToKeep};
 
 /// How often the elapsed time of what runs is refreshed.
@@ -106,10 +107,6 @@ const BACK_WAIT: Duration = Duration::from_secs(300);
 
 /// The room a command lays its output out for, in columns and rows.
 const ROOM: (u16, u16) = (80, 24);
-
-/// The engine's own key for what happens to a call that can change
-/// something.
-const APPROVAL: &str = "cli.approval";
 
 /// What a front starts with.
 #[derive(Clone, Debug)]
@@ -140,13 +137,9 @@ pub struct Start {
     pub caps: Arc<Caps>,
     /// What was spent as the engine starts, where the engine can say.
     pub spend: Option<Dollars>,
-    /// The engine's configuration keeper. The front asks it what it holds
-    /// when it starts, so that one its supervisor starts again goes on by a
-    /// rule that was changed while the engine ran.
-    pub keeper: Option<ActorHandle>,
-    /// What happens to a call that can change something, as the engine
-    /// starts. `None` where the model has no tools.
-    pub changes: Option<Changes>,
+    /// What happens to a call that can change something, as the engine rules
+    /// at any time. `None` where the model has no tools.
+    pub rule: Option<Rule>,
     /// Whether the setup lists the tools that may run, which then need no
     /// yes unless changes are refused.
     pub by_list: bool,
@@ -159,6 +152,16 @@ pub struct Start {
     /// Whether copies are made of the files the turns change, so that they
     /// can go back.
     pub goes_back: bool,
+}
+
+impl Start {
+    /// What happens to a call that can change something, as it is now.
+    /// `None` where the model has no tools.
+    #[must_use]
+    pub fn changes(&self) -> Option<Changes> {
+        let rule = self.rule.as_ref()?;
+        Some(rule.now().with_list(self.by_list))
+    }
 }
 
 /// The engine's session has something new to show.
@@ -328,9 +331,6 @@ pub struct Front {
     look: Look,
     /// What the engine last said it has.
     models: roster::Known,
-    /// The keeper's revision with the latest change the front heard of. A
-    /// list older than that says less than the front knows.
-    heard: u64,
     /// The repeating tick, while something runs.
     clock: Option<ScheduledSend>,
     printing: Option<Printing>,
@@ -426,7 +426,7 @@ pub fn configure(
         },
         spend: before.spend.or(start.spend),
         unpriced: start.roster.unpriced(&models),
-        changes: before.changes.or(start.changes),
+        changes: before.changes.or_else(|| start.changes()),
         records: before.records,
         goes_back: start.goes_back,
         saved: open.session.name().is_some(),
@@ -463,9 +463,7 @@ pub fn configure(
     of_the_checks(front);
     of_the_runs(front);
 
-    // The window may already be open, so show the chat as it is. The
-    // changes are subscribed to before the keeper is asked what it holds,
-    // so none falls between the list and the changes after it.
+    // The window may already be open, so show the chat as it is.
     front.after_start(move |actor| {
         let handle = actor.handle().clone();
         follow(actor);
@@ -473,17 +471,14 @@ pub fn configure(
             stop_runs(actor, batch.clone());
         }
         read_the_records(actor, None);
-        let asked = start_of(actor)
-            .and_then(|start| start.keeper.as_ref())
-            .map(|keeper| handle.create_envelope(Some(keeper.reply_address())));
+        if let Some(rule) = start_of(actor).and_then(|start| start.rule.clone()) {
+            rule.tell(&handle, actor.model.stopping.clone());
+        }
         Reply::pending(async move {
             handle.subscribe::<ConfigChanged>().await;
             handle.subscribe::<LimitsChanged>().await;
             handle.subscribe::<PaidBeside>().await;
             handle.subscribe::<CallAnswered>().await;
-            if let Some(asked) = asked {
-                asked.send(ListSettings).await;
-            }
         })
     });
 
@@ -654,27 +649,11 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
 fn of_the_engine(front: &mut ManagedActor<Idle, Front>) {
     front
         .mutate_on_sync::<ConfigChanged>(|actor, ctx| {
-            let ConfigChanged {
-                changes, revision, ..
-            } = ctx.message();
-            actor.model.heard = actor.model.heard.max(*revision);
-            if recapped(changes) {
+            if recapped(&ctx.message().changes) {
                 count_again(actor);
             }
-            if let Some(ruled) = ruled_by(changes) {
-                rule(actor, ruled);
-            }
         })
-        // What the keeper held when the front started.
-        .mutate_on_sync::<SettingsList>(|actor, ctx| {
-            let listed = ctx.message();
-            if listed.revision < actor.model.heard {
-                return;
-            }
-            if let Some(ruled) = ruled_in(&listed.entries) {
-                rule(actor, ruled);
-            }
-        })
+        .mutate_on_sync::<Ruled>(|actor, ctx| rule(actor, ctx.message().0))
         // The engine has other prices. It counts what the run spent with
         // them, for what was used before as well.
         .mutate_on_sync::<LimitsChanged>(|actor, ctx| {
@@ -2227,32 +2206,6 @@ fn rule(actor: &mut Running, ruled: Changes) {
         known.always = Arc::default();
         publish(actor);
     }
-}
-
-/// What a change to the engine's settings does to the window's rule about
-/// calls that can change something. `None` when the change is to other
-/// settings. Whatever the new value is, the window asks, unless it is
-/// `deny`.
-#[must_use]
-pub fn ruled_by(changes: &[(String, Option<String>)]) -> Option<Changes> {
-    changes
-        .iter()
-        .rfind(|(key, _)| key == APPROVAL)
-        .map(|(_, written)| Changes::ruled(written.as_deref()))
-}
-
-/// The same from the keeper's list: what it holds for the rule, where it
-/// holds anything. A list that has nothing for it leaves the rule the
-/// engine was started with.
-#[must_use]
-pub fn ruled_in(entries: &[SettingEntry]) -> Option<Changes> {
-    let held = entries
-        .iter()
-        .find(|entry| entry.key.join(".") == APPROVAL)?
-        .value
-        .as_ref()?
-        .to_string();
-    Some(Changes::ruled(Some(&held)))
 }
 
 /// Whether a change to the engine's settings changed a cap. The engine

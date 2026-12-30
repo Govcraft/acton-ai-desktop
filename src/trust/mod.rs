@@ -20,6 +20,7 @@
 //! [`shown`]: the engine's layout always leaves out the middle of a long
 //! call, and the window can show all of it.
 
+pub mod rule;
 pub mod shown;
 pub mod started;
 
@@ -77,6 +78,16 @@ impl Changes {
         match word {
             Some("deny") => Self::Refuse,
             _ => Self::Ask,
+        }
+    }
+
+    /// The rule that an engine's approval desk goes by in `mode`. It is the
+    /// same reading: everything but a refusal asks.
+    #[must_use]
+    pub const fn under(mode: ApprovalMode) -> Self {
+        match mode {
+            ApprovalMode::Deny => Self::Refuse,
+            ApprovalMode::Ask | ApprovalMode::Auto => Self::Ask,
         }
     }
 
