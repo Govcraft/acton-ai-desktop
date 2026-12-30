@@ -638,7 +638,15 @@ impl Shell {
             }),
             None => GoTo::Open(other.id.clone(), source),
         };
-        let going = self.start.workers.spawn(async move { way.go_to(to).await });
+        // As when it sets out: a chat that is still being let go of would come
+        // to the front after the one that is gone to.
+        let settling = self.settling.take();
+        let going = self.start.workers.spawn(async move {
+            if let Some(settling) = settling {
+                let _ = settling.await;
+            }
+            way.go_to(to).await
+        });
         cx.spawn_in(window, async move |this, cx| {
             let came = going.await.unwrap_or(Err(NotHere::Stopping));
             let Ok(came) = came else {
