@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use acton_ai::again::NeedsYes;
 use acton_ai::case::{EarlierCalls, Expect};
+use acton_ai::input::Unsent;
 use acton_ai::messages::Image;
 use acton_ai::types::{BatchId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
@@ -192,6 +193,15 @@ pub enum Intent {
     ReadTyped {
         /// The conversations of those chats.
         of: Vec<ConversationId>,
+    },
+    /// Keep what the message box holds, so that it is there again when the
+    /// chat is opened after the app was closed. It takes the place of what
+    /// was kept before, and an empty one leaves nothing. Send it as the
+    /// person goes on writing, and once more before the chat is left. What
+    /// went wrong is in [`ChatView::unsent`].
+    Written {
+        /// All of it, and what waits to be sent.
+        unsent: Box<Unsent>,
     },
     /// Leave the files as they are, or put away what came of a going back.
     Stay,

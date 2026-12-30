@@ -139,11 +139,13 @@ fn chat_of(view: &LibraryView, opening: &str) -> Fallible<Listed> {
     Ok(chat.ok_or("the chat is not in the list")?.clone())
 }
 
-/// Everything in the files of `folder`.
+/// Everything in the files of `folder`, for each that holds something. The
+/// others say which new chat is open.
 fn all_in(folder: &Path) -> Fallible<Vec<String>> {
     let files = std::fs::read_dir(folder)?;
-    files
-        .map(|file| Ok(std::fs::read_to_string(file?.path())?))
+    let texts = files.map(|file| Ok(std::fs::read_to_string(file?.path())?));
+    texts
+        .filter(|text| !text.as_ref().is_ok_and(String::is_empty))
         .collect()
 }
 

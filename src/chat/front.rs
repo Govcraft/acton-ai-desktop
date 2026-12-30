@@ -31,7 +31,7 @@ use acton_ai::approval::desk::{self, CallAnswered, DecidedBy};
 use acton_ai::case::{EarlierCalls, Expect, Kept, Proposal as CheckProposal};
 use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::config::{ConfigChanged, ListSettings, SettingEntry, SettingsList};
-use acton_ai::input::{KeepTyped, ReadTyped, TypedRead};
+use acton_ai::input::{ReadTyped, TypedRead, Unsent, UnsentErrorKind, UnsentKept};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
 use acton_ai::record::ContextAt;
@@ -79,6 +79,7 @@ use crate::records::{self, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills;
 use crate::trust::Changes;
+use crate::typed::ToKeep;
 
 /// How often the elapsed time of what runs is refreshed.
 const TICK: Duration = Duration::from_millis(100);
@@ -322,9 +323,13 @@ pub struct Front {
     /// they were sent, with what the person gets back if it does not take
     /// them.
     unanswered: Vec<(EntryId, Question)>,
-    /// What the session has taken of that and is not kept yet, and who
+    /// What is to be kept of what the person typed, sent or not, and who
     /// keeps it.
-    typed: Vec<(ActorHandle, KeepTyped)>,
+    to_keep: Vec<(ActorHandle, ToKeep)>,
+    /// What stands in the message box, as far as this front was told.
+    written: Option<Unsent>,
+    /// Whether something was said in the chat that is open.
+    has_begun: bool,
     /// Whether the person looks for a message they typed.
     looks_for_typed: bool,
     /// Whether the chat is about to go on in another engine.
@@ -385,6 +390,8 @@ pub fn configure(
         before.records = None;
         before.back = None;
         before.check = None;
+        before.unsent = open.typing.left_unsent().clone();
+        before.unsent.here = None;
     }
     // Runs that report to the last front have nobody to tell any more.
     let left_out = before.check.as_ref();
@@ -415,12 +422,14 @@ pub fn configure(
         returned: before.returned,
         not_taken: before.not_taken,
         rows: Arc::new(drawing::known_of(&before.settled)),
+        unsent: before.unsent,
         check: match before.check {
             Some(check) => Some(check.without_answers()),
             None => open.recording.checker().map(Checking::with),
         },
         ..drawing::Known::default()
     };
+    model.has_begun = has_begun(&open.session.view());
     model.models = models;
     model.feed = Some(feed.clone());
     model.start = Some(start.clone());
@@ -677,6 +686,26 @@ fn of_the_records(front: &mut ManagedActor<Idle, Front>) {
             if actor.model.looks_for_typed {
                 let typed = ctx.message().typed.clone();
                 actor.model.known.typed_elsewhere = Some(typed.into());
+                publish(actor);
+            }
+        })
+        .mutate_on_sync::<UnsentKept>(|actor, ctx| {
+            let trouble = match &ctx.message().result {
+                Ok(_) => None,
+                // The chat, or the place it had, is not there any more.
+                Err(why)
+                    if matches!(
+                        why.kind,
+                        UnsentErrorKind::Deleted | UnsentErrorKind::NotTaken
+                    ) =>
+                {
+                    return;
+                }
+                Err(why) => Some(Arc::from(why.to_string())),
+            };
+            let unsent = &mut actor.model.known.unsent;
+            if unsent.trouble != trouble {
+                unsent.trouble = trouble;
                 publish(actor);
             }
         })
@@ -1124,6 +1153,7 @@ fn turn_over(actor: &mut Running) {
         let left_out = running.and_then(Followed::left_out);
         model.known.check = open.recording.checker().map(Checking::with);
         model.view = open.session.view();
+        go_along(model, &open);
         model.look = Look::of(None, open.recording.is_kept());
         model.drawing = Drawing::default();
         model.known.opening = open.nth;
@@ -1200,8 +1230,8 @@ struct Bundle {
     opening: usize,
     from: ActorHandle,
     parcels: Vec<Parcel>,
-    /// What the person typed, and who keeps it.
-    typed: Vec<(ActorHandle, KeepTyped)>,
+    /// What is to be kept of what the person typed, and who keeps it.
+    to_keep: Vec<(ActorHandle, ToKeep)>,
 }
 
 impl Bundle {
@@ -1210,8 +1240,8 @@ impl Bundle {
     /// The one thing a handler of the front waits for. It waits while the
     /// session is started again, which needs nothing from the front.
     async fn go(self) {
-        for (keeper, typed) in self.typed {
-            keeper.send(typed).await;
+        for (keeper, kept) in self.to_keep {
+            kept.go(&keeper, &self.from).await;
         }
         if self.parcels.is_empty() {
             return;
@@ -1268,7 +1298,7 @@ fn bundle(actor: &mut Running, parcels: Vec<Parcel>) -> Bundle {
         opening: actor.model.known.opening,
         from: actor.handle().clone(),
         parcels,
-        typed: std::mem::take(&mut actor.model.typed),
+        to_keep: std::mem::take(&mut actor.model.to_keep),
     }
 }
 
@@ -1393,6 +1423,11 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
         Intent::ReadTyped { of } => {
             read_typed(actor, of.clone());
             None
+        }
+        Intent::Written { unsent } => {
+            // It changes nothing that is shown.
+            keep_unsent(&mut actor.model, unsent);
+            return bundle(actor, Vec::new());
         }
         Intent::GoBack { .. }
         | Intent::PutBack { .. }
@@ -1548,7 +1583,53 @@ fn were_taken(model: &mut Front, is_there: impl Fn(&EntryId, &View) -> bool) {
     let taken: Vec<(EntryId, Question)> = taken;
     if let Some(open) = &model.open {
         let typed = taken.iter().map(|(_, said)| open.typing.keeps(&said.text));
-        model.typed.extend(typed.flatten());
+        model.to_keep.extend(typed.flatten());
+    }
+}
+
+/// Whether something was said in the chat `view` is of.
+fn has_begun(view: &View) -> bool {
+    !view.rows.is_empty() || view.turn.is_some() || view.command.is_some()
+}
+
+/// Has what stands in the message box kept for the chat.
+fn keep_unsent(model: &mut Front, unsent: &Unsent) {
+    // Whoever shows the chat has what was kept before, and it can be large.
+    model.known.unsent.here = None;
+    model.written = Some(unsent.clone());
+    let open = model.open.as_ref();
+    let keep = open.and_then(|open| open.typing.keeps_unsent(model.has_begun, unsent.clone()));
+    model.to_keep.extend(keep);
+}
+
+/// Once something was said in the chat, the words in its message box are its
+/// conversation's.
+fn begin(model: &mut Front) {
+    if model.has_begun || !has_begun(&model.view) {
+        return;
+    }
+    model.has_begun = true;
+    if let Some(open) = &model.open {
+        let unsent = model.written.clone().unwrap_or_default();
+        model.to_keep.extend(open.typing.has_begun(unsent));
+    }
+}
+
+/// The words in the message box go along with a chat that went back and is
+/// `open` as another conversation now. The one before is a chat of its own,
+/// in which nobody wrote them.
+fn go_along(model: &mut Front, open: &Open) {
+    if let Some(last) = &model.open {
+        let nothing = Unsent::default();
+        let empty = last.typing.keeps_unsent(model.has_begun, nothing);
+        model.to_keep.extend(empty);
+    }
+    model.has_begun = has_begun(&model.view);
+    model.known.unsent = open.typing.left_unsent().clone();
+    model.known.unsent.here = None;
+    if let Some(unsent) = &model.written {
+        let keep = open.typing.keeps_unsent(model.has_begun, unsent.clone());
+        model.to_keep.extend(keep);
     }
 }
 
@@ -1795,6 +1876,7 @@ fn take_in(actor: &mut Running) -> Bundle {
     // supervisor starts another. Seeing the message is as good.
     let model = &mut actor.model;
     were_taken(model, |row, view| has(view, row));
+    begin(model);
     let row = |view: &View| view.turn.as_ref().map(|turn| turn.row.clone());
     if row(&actor.model.view).is_some() && row(&actor.model.view) != row(&before) {
         // What was said of the last turn's record is not about this one.

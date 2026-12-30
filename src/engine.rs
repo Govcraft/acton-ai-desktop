@@ -1273,6 +1273,7 @@ impl Engine {
         };
         let open = opener.open(0, taken.as_ref(), before).await?;
         let is_saved = open.session.name().is_some();
+        let (typed_before, unsent) = (open.typing.before(), open.typing.left_unsent().clone());
         // The chat as the front sees it, whichever session it has by then.
         let (sees, seen) = watch::channel(open.session.view());
         let (stands, standing) = watch::channel(Standing::from(open));
@@ -1343,8 +1344,9 @@ impl Engine {
             plan_in_answer: false,
             not_held: 0,
             always: Arc::default(),
-            typed_before: Arc::default(),
+            typed_before,
             typed_elsewhere: None,
+            unsent,
             check: None,
         });
 

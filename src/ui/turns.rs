@@ -526,6 +526,7 @@ mod tests {
             always: Arc::default(),
             typed_before: Arc::default(),
             typed_elsewhere: None,
+            unsent: crate::typed::LeftUnsent::default(),
             check: None,
             settled: rows
                 .iter()

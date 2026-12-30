@@ -172,6 +172,15 @@ pub struct Taken {
     pub store: ActorHandle,
 }
 
+impl Taken {
+    /// Whether nothing was said in it. Such a chat is in no list, and is
+    /// gone once it is left.
+    #[must_use]
+    pub const fn says_nothing(&self) -> bool {
+        store::says_nothing(&self.opened.session)
+    }
+}
+
 impl OpenChat {
     /// Which chat.
     #[must_use]

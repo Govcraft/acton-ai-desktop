@@ -21,7 +21,7 @@ use acton_ai::session::row::Question;
 use acton_ai::session::view::Leaving;
 use acton_ai::shell;
 use acton_ai::tools::present_plan;
-use acton_ai::types::{ProposalId, TurnId};
+use acton_ai::types::{ConversationId, ProposalId, TurnId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp, Paste,
@@ -56,7 +56,7 @@ use super::named::{self, Taken};
 use super::picker::{self, Shown};
 use super::pictures::Hanging;
 use super::plan;
-use super::put_by::{Unsaid, WrittenIn};
+use super::put_by::{KeepWords, OfTheKept, Unsaid, WrittenIn};
 use super::queued::{self, Waits, WaitsFor};
 use super::reason::{self, About, Asked, Reason, Written};
 use super::remedy::{self, Fix};
@@ -351,9 +351,19 @@ pub struct Brought {
     pub(super) waits_in: HashSet<WrittenIn>,
     /// What was typed for a setting and not used.
     pub(super) setting: Option<TypedSetting>,
+    /// Whether the window had this very chat before, and knows better than
+    /// anybody what is written in it.
+    pub(super) stays: bool,
+    /// What to say of a draft that was written before the app was closed.
+    pub(super) back: Option<OfTheKept>,
 }
 
 impl Brought {
+    /// Whether the window knows nothing of what is written in the chat.
+    pub(super) fn is_nothing(&self) -> bool {
+        !self.stays && self.draft.trim().is_empty() && self.pictures.is_empty()
+    }
+
     /// The same with a draft that was taken out of the folder it was
     /// written in.
     pub(super) fn takes(&mut self, taken: Taken) {
@@ -608,6 +618,15 @@ pub struct ChatWindow {
     /// Why the message that was put back in the box did not go, or what was
     /// pasted can't.
     not_sent: Option<String>,
+    /// What there is to say about words that were kept, until the person has
+    /// read it.
+    of_the_kept: Option<OfTheKept>,
+    /// Why what is written here is not kept, as far as this window was told.
+    not_kept: Option<Arc<str>>,
+    /// Has what is written here kept.
+    keep: KeepWords,
+    /// The other chats of which the engine has kept something.
+    kept_of: Arc<[ConversationId]>,
     /// The pictures beside the message box.
     beside: Beside,
     /// How many of the messages the chat gave back are in the box, or were.
@@ -927,6 +946,7 @@ impl ChatWindow {
             })
         });
         let view = feed.latest();
+        let keep = KeepWords::new(!brought.is_nothing());
         let first: Rc<[Turn]> = turns::turns(&view).into();
         let (goes_back, going_back) = (goes_back(&view), view.is_putting_back());
         let Brought {
@@ -939,6 +959,8 @@ impl ChatWindow {
             at,
             waits_in,
             setting,
+            stays: _,
+            back,
         } = brought;
         // What this window had of the chat knows more than what is kept: the
         // drafts too. Without either, the turns say all there is.
@@ -974,6 +996,7 @@ impl ChatWindow {
                         if !named::names_any(&text, &this.names) {
                             this.names.clear();
                         }
+                        this.keep_soon(cx);
                         cx.notify();
                     }
                     // The person went on writing.
@@ -1152,6 +1175,10 @@ impl ChatWindow {
             searching: None,
             missed: None,
             not_sent: None,
+            of_the_kept: back,
+            not_kept: None,
+            keep,
+            kept_of: Arc::clone(&view.unsent.elsewhere),
             beside: Beside::default(),
             given_back: 0,
             unfolded: HashSet::new(),
@@ -1204,6 +1231,7 @@ impl ChatWindow {
             this.ask_about(at, paste, window, cx);
         }
         this.put_pictures(pictures, false, window, cx);
+        this.hear_of_the_kept(view.unsent.trouble.as_ref());
         this.bring_back_a_setting(window, cx);
         cx.on_release(|this, cx| {
             this.take_pictures(cx);
@@ -1338,6 +1366,7 @@ impl ChatWindow {
     /// Hands over the engine's stop, for whoever replaces this chat with
     /// another. The window says it is closing from then on.
     pub(super) fn take_shutdown(&mut self, cx: &mut Context<Self>) -> Option<Shutdown> {
+        self.keep_now(cx);
         cx.notify();
         self.shutdown.take()
     }
@@ -3682,7 +3711,16 @@ impl ChatWindow {
             self.tools.rule(changes);
         }
         self.has_taken_over(cx);
+        let ids = |queue: &Queue| -> Vec<EntryId> {
+            let waiting = queue.waiting().iter();
+            waiting.map(|message| message.id.clone()).collect()
+        };
+        // What waits was not sent either.
+        if ids(&self.queue) != ids(&view.queue) {
+            self.keep_soon(cx);
+        }
         self.queue = view.queue.clone();
+        self.hear_of_the_kept(view.unsent.trouble.as_ref());
         self.picking = view.choosing;
         self.not_made.clone_from(&view.not_made);
         self.hear_what_was_not_taken(view.not_taken.as_ref());
@@ -3784,6 +3822,9 @@ impl ChatWindow {
         };
         self.recall.forget();
         self.not_sent = None;
+        if self.not_kept.is_none() {
+            self.of_the_kept = None;
+        }
         self.has_read_about_models();
         self.from = None;
         let text = if about_a_plan.is_some() {
@@ -3803,6 +3844,7 @@ impl ChatWindow {
         } else {
             Intent::SubmitWith { text, pictures }
         });
+        self.keep_soon(cx);
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
     }
@@ -4016,6 +4058,7 @@ impl ChatWindow {
             })
             .detach();
         }
+        self.keep_soon(cx);
         cx.notify();
     }
 
@@ -4045,6 +4088,7 @@ impl ChatWindow {
         if goes {
             self.submit(window, cx);
         }
+        self.keep_soon(cx);
         cx.notify();
     }
 
@@ -4091,6 +4135,7 @@ impl ChatWindow {
         // The button goes away with the press.
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
+        self.keep_soon(cx);
         cx.notify();
     }
 
@@ -4112,6 +4157,7 @@ impl ChatWindow {
             files.put_there(&composer.value(), composer.cursor());
         }
         self.skills.put_there(&composer.value());
+        self.keep_soon(cx);
         cx.notify();
     }
 
@@ -4431,6 +4477,65 @@ impl ChatWindow {
             names: self.names_from_before(),
             folder: self.tools_folder().map(Path::to_path_buf),
         }
+    }
+
+    /// What is written here changed: the engine keeps it in a moment, so
+    /// that it is there again after the app was closed.
+    fn keep_soon(&mut self, cx: &Context<Self>) {
+        let pictures = !self.beside.is_empty();
+        let Some(wait) = self.keep.changed(pictures) else {
+            return;
+        };
+        self.keep.waits(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| this.keep_now(cx));
+        }));
+    }
+
+    /// Has the engine keep what changed since it did last, if anything.
+    fn keep_now(&mut self, cx: &App) {
+        if !self.keep.is_due() {
+            return;
+        }
+        let unsent = Box::new(self.unsaid(cx).into_kept());
+        if self.keep.tells(unsent.is_empty()) {
+            self.intents.send(Intent::Written { unsent });
+        }
+    }
+
+    /// Takes in why what is written is not kept, or that it is.
+    fn hear_of_the_kept(&mut self, trouble: Option<&Arc<str>>) {
+        if self.not_kept.as_ref() == trouble {
+            return;
+        }
+        self.not_kept = trouble.cloned();
+        self.of_the_kept = trouble.map(|why| OfTheKept {
+            says: check::sentence(why),
+            amiss: true,
+        });
+    }
+
+    /// What there is to say about words that were kept, with the way to put
+    /// the line away.
+    fn kept_words_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let ok = Button::new("kept-words-ok")
+            .accessibility_label("Put the note about what you had not sent away")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.of_the_kept = None;
+                cx.notify();
+            }));
+        let OfTheKept { says, amiss } = self.of_the_kept.clone()?;
+        let color = if amiss { palette.warn } else { palette.mute };
+        Some(line_above(says, color, [ok.label("OK").ghost()]))
+    }
+
+    /// The other chats in which something waits that was not sent: what the
+    /// window has put by, and what the engine kept.
+    fn waits_elsewhere(&self) -> HashSet<WrittenIn> {
+        let chats = self.saved.chats.iter();
+        let kept = chats.filter(|chat| self.kept_of.contains(&chat.conversation));
+        let kept = kept.map(|chat| Some(chat.id.clone()));
+        self.waits_in.iter().cloned().chain(kept).collect()
     }
 
     /// What the draft names of the folder the window was in before.
@@ -5035,6 +5140,7 @@ impl ChatWindow {
     /// Stops everything behind the window, then quits. Asking twice does
     /// nothing more.
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.keep_now(cx);
         let Some(shutdown) = self.shutdown.take() else {
             return;
         };
@@ -5070,11 +5176,12 @@ impl ChatWindow {
 
     fn sidebar(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let listed = self.listed();
+        let waits_in = self.waits_elsewhere();
         let shown = sidebar::Shown {
             saved: &self.saved,
             open: listed,
             title: self.title(),
-            waits_in: &self.waits_in,
+            waits_in: &waits_in,
             folder_note: format::folder_note(
                 listed.and_then(|chat| chat.folder.as_deref()),
                 &self.tools,
@@ -5977,6 +6084,7 @@ impl Render for ChatWindow {
                             .children(self.came_note(palette, cx))
                             .children(self.not_reopened_note(palette, cx))
                             .children(self.not_sent_note(palette, cx))
+                            .children(self.kept_words_note(palette, cx))
                             .child(self.composer(palette, cx)),
                     }),
             )

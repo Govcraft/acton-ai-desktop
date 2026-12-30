@@ -37,7 +37,7 @@ use crate::checks::Turn;
 use crate::checks::draft::{self, Judged, Kind, Line, Stands};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
-pub(super) use run_words::over_the_box;
+pub(super) use run_words::{over_the_box, sentence};
 pub(super) use runs::{stop_here, two_lines};
 
 /// The page's name, on the button that opens it and at its top.

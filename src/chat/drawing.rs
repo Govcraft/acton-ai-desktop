@@ -50,7 +50,7 @@ use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
 use crate::records::News;
 use crate::trust::Changes;
-use crate::typed::Elsewhere;
+use crate::typed::{Elsewhere, LeftUnsent};
 
 /// What the app knows of an open chat that the engine's view of it does not
 /// say.
@@ -105,6 +105,8 @@ pub struct Known {
     pub typed_before: Arc<[Arc<str>]>,
     /// See [`ChatView::typed_elsewhere`].
     pub typed_elsewhere: Option<Elsewhere>,
+    /// See [`ChatView::unsent`].
+    pub unsent: LeftUnsent,
     /// See [`ChatView::check`].
     pub check: Option<Checking>,
 }
@@ -317,6 +319,7 @@ impl Drawing {
             always: Arc::clone(&known.always),
             typed_before: Arc::clone(&known.typed_before),
             typed_elsewhere: known.typed_elsewhere.clone(),
+            unsent: known.unsent.clone(),
             check: known.check.clone(),
         }
     }
