@@ -21,6 +21,10 @@
 //! said is not saved, so its words have a place of their own
 //! ([`TakeNewChat`]), and the next new chat has them. They go over to the
 //! conversation with the first message ([`Typing::has_begun`]).
+//!
+//! Messages that wait for their turn were not sent either. The chat's front
+//! knows of them, also while nobody shows the chat, and has them kept in
+//! front of what stands in the box ([`with_waiting`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,13 +32,14 @@ use std::time::Duration;
 
 use acton_ai::input::{
     KeepTyped, KeepUnsent, LeaveNewChat, ListUnsent, OpenTyped, ReadUnsent, SavedUnsent,
-    TakeNewChat, TypedMessages, Unsent, UnsentError, sent_in,
+    TakeNewChat, TypedMessages, Unsent, UnsentError, Waiting, sent_in,
 };
 use acton_ai::prelude::ActonAI;
-use acton_ai::session::row::Row;
+use acton_ai::session::row::{Question, Row};
 use acton_ai::types::{ConversationId, NewChatId};
 use acton_reactive::prelude::*;
 
+use crate::chat::EntryId;
 use crate::library::OpenChat;
 
 /// How long the engine gets to say what is in a chat's file. Nothing else
@@ -199,6 +204,18 @@ impl Typing {
         &self.unsent
     }
 
+    /// The same for a chat that comes with the messages that are `waiting`
+    /// in it. What is kept of the chat has those too, so without this they
+    /// would be there twice.
+    pub(crate) fn beside(mut self, waiting: &[Waiting<EntryId>]) -> Self {
+        self.unsent.here = self.unsent.here.and_then(|saved| {
+            let written = without_waiting(waiting, &saved.unsent);
+            let left = !written.is_empty();
+            left.then(|| Arc::new(SavedUnsent::new(written, saved.lost.clone())))
+        });
+        self
+    }
+
     /// `unsent` kept for this chat, and who keeps it. An empty one takes
     /// away what was kept. `said` is whether something was said in the chat
     /// by now. `None` where nothing is kept.
@@ -255,6 +272,59 @@ impl Typing {
     pub(crate) fn keeper(&self) -> Option<&ActorHandle> {
         self.keeping.as_ref().map(|keeping| &keeping.typed)
     }
+}
+
+/// What stands between two messages in one message box.
+const BETWEEN: &str = "\n\n";
+
+/// The text of a box that gets a message back while something else is
+/// typed in it. Neither is lost.
+#[must_use]
+pub fn joined(back: &str, typed: &str) -> String {
+    match (back.trim().is_empty(), typed.trim().is_empty()) {
+        (_, true) => back.to_owned(),
+        (true, false) => typed.to_owned(),
+        (false, false) => format!("{back}{BETWEEN}{typed}"),
+    }
+}
+
+/// Everything that was not sent, as one message box would hold it: the
+/// messages that wait, with their pictures, and then what is `written` in the
+/// box. That is how it is there again after the chat has closed, and nothing
+/// of it is sent until the person sends it.
+#[must_use]
+pub fn with_waiting(waiting: &[Waiting<EntryId>], mut written: Unsent) -> Unsent {
+    written.text = waiting
+        .iter()
+        .rfold(written.text, |after, message| joined(&message.text, &after));
+    let said = waiting.iter().cloned().map(Question::from);
+    let mut pictures: Vec<_> = said.flat_map(|said| said.attached()).collect();
+    pictures.append(&mut written.pictures);
+    written.pictures = pictures;
+    written
+}
+
+/// What was `written` in the message box, where `kept` is that with the
+/// messages that wait in front of it. All of `kept` where they are not what
+/// it begins with: to have words twice is better than to lose some.
+#[must_use]
+pub fn without_waiting(waiting: &[Waiting<EntryId>], kept: &Unsent) -> Unsent {
+    let ahead = with_waiting(waiting, Unsent::default());
+    let behind = kept.text.strip_prefix(&ahead.text).and_then(|behind| {
+        if behind.is_empty() || ahead.text.is_empty() {
+            Some(behind)
+        } else {
+            behind.strip_prefix(BETWEEN)
+        }
+    });
+    let mut written = kept.clone();
+    if let Some(behind) = behind
+        && kept.pictures.starts_with(&ahead.pictures)
+    {
+        written.text = behind.to_owned();
+        written.pictures.drain(..ahead.pictures.len());
+    }
+    written
 }
 
 impl LeftUnsent {
@@ -315,4 +385,55 @@ async fn place(
         return Ok((None, None));
     }
     Ok((Some(new.id), new.found))
+}
+
+#[cfg(test)]
+mod tests {
+    use acton_ai::messages::Image;
+
+    use super::*;
+
+    #[test]
+    fn a_message_that_comes_back_goes_before_what_is_typed() {
+        assert_eq!(joined("back", ""), "back");
+        assert_eq!(joined("back", "typed"), "back\n\ntyped");
+        assert_eq!(joined("", "typed"), "typed");
+    }
+
+    #[test]
+    fn what_waits_is_kept_in_its_order_before_what_is_written() {
+        let picture = |data: &str| Image::from_base64("image/png", data);
+        let mut waiting = ["One.", "Two."].map(|text| Waiting::new(EntryId::new(), text));
+        waiting[1].images = Arc::from([picture("dHdv")]);
+        let written = Unsent::new("Three").with_pictures([picture("dGhyZWU=")]);
+
+        let kept = with_waiting(&waiting, written.clone());
+        assert_eq!(kept.text, "One.\n\nTwo.\n\nThree");
+        assert_eq!(kept.pictures, [picture("dHdv"), picture("dGhyZWU=")]);
+
+        let kept = with_waiting(&waiting, Unsent::default());
+        assert_eq!(kept.text, "One.\n\nTwo.");
+        assert_eq!(with_waiting(&[], written.clone()), written);
+    }
+
+    #[test]
+    fn what_was_written_is_found_again_behind_what_waits() {
+        let picture = |data: &str| Image::from_base64("image/png", data);
+        let mut waiting = ["One.", "Two."].map(|text| Waiting::new(EntryId::new(), text));
+        waiting[1].images = Arc::from([picture("dHdv")]);
+        let nothing = Unsent::default();
+        let words = Unsent::new("Three").with_pictures([picture("dGhyZWU=")]);
+        let only_a_picture = Unsent::default().with_pictures([picture("dGhyZWU=")]);
+
+        for written in [nothing, words, only_a_picture] {
+            let kept = with_waiting(&waiting, written.clone());
+            assert_eq!(without_waiting(&waiting, &kept), written);
+            assert_eq!(without_waiting(&[], &written), written);
+        }
+        // They are not what is kept, so none of it is taken for them.
+        let other = Unsent::new("One. Two. Three");
+        assert_eq!(without_waiting(&waiting, &other), other);
+        let longer = Unsent::new("One.\n\nTwo. And more");
+        assert_eq!(without_waiting(&waiting, &longer), longer);
+    }
 }

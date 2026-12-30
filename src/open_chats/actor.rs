@@ -361,8 +361,14 @@ impl Wanted {
         }
     }
 
-    /// Opens it on `ground`, with what the person has not seen of it.
-    async fn open_on(self, ground: &Ground, done: Option<Done>) -> Result<Chat, Unopened> {
+    /// Opens it on `ground`, with what the person has not seen of it, and
+    /// with the messages that wait in the one that `failed`.
+    async fn open_on(
+        self,
+        ground: &Ground,
+        done: Option<Done>,
+        failed: Option<Chat>,
+    ) -> Result<Chat, Unopened> {
         let mut carried = match self {
             Self::Carried(carried) => *carried,
             Self::Saved(shelf, listed) => {
@@ -373,6 +379,10 @@ impl Wanted {
         if let Some(done) = done {
             carried.returned = done.returned;
             carried.not_taken = done.not_taken;
+        }
+        if let Some(failed) = failed.filter(|_| carried.queue.is_empty()) {
+            // Nobody knows what became of the turn before them.
+            carried.queue = failed.carried().queue.held();
         }
         let chat = ground.open(carried).await;
         chat.map_err(|error| Unopened::Failed(Arc::from(format!("{error:#}"))))
@@ -900,7 +910,7 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
         answers.opened.push((asker, IsOpen { chat }));
         return;
     }
-    let is_on_its_way = there.is_some_and(|one| is_on_its_way(actor, &one));
+    let is_on_its_way = there.as_ref().is_some_and(|one| is_on_its_way(actor, one));
     if is_on_its_way || (id.is_some() && actor.model.opening.contains(&id)) {
         actor.model.waiting.push(Wants::Open(wanted.clone(), asker));
         return;
@@ -908,6 +918,8 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
     let done = id
         .as_ref()
         .and_then(|id| start.now.borrow().done(id).cloned());
+    let failed = there.filter(|one| one.stands == Stands::Failed);
+    let failed = failed.map(|one| one.chat);
     actor.model.opening.push(id.clone());
     let wanted = wanted.clone();
     let stopping = actor.model.stopping.clone();
@@ -915,7 +927,7 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
     drop(actor.handle().tracker().spawn(async move {
         // On the heap: it is more than a thread's stack should hold for each
         // chat.
-        let chat = Box::pin(wanted.open_on(&start.ground, done)).await;
+        let chat = Box::pin(wanted.open_on(&start.ground, done, failed)).await;
         if stopping.is_cancelled() {
             // Nobody hears of it any more.
             if let Ok(chat) = chat {

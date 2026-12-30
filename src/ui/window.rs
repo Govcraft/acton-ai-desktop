@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use acton_ai::again::follow::Batch;
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::config::conversation::NotChosen;
-use acton_ai::input::{PlanWords, Recall, chats_searched, sent_list};
+use acton_ai::input::{self, PlanWords, Recall, chats_searched, sent_list};
 use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
@@ -111,6 +111,7 @@ use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::started::StartedIn;
 use crate::trust::{Folder, Tools};
+use crate::typed;
 
 actions!(
     chat,
@@ -3715,7 +3716,7 @@ impl ChatWindow {
             let waiting = queue.waiting().iter();
             waiting.map(|message| message.id.clone()).collect()
         };
-        // What waits was not sent either.
+        // They may name pictures.
         if ids(&self.queue) != ids(&view.queue) {
             self.keep_soon(cx);
         }
@@ -3839,14 +3840,16 @@ impl ChatWindow {
         if !self.is_working() {
             self.show_the_end(cx);
         }
+        // The message is not in the box any more by the time it waits.
+        self.composer
+            .update(cx, |composer, cx| composer.set_value("", window, cx));
+        self.keep_soon(cx);
+        self.keep_now(cx);
         self.intents.send(if pictures.is_empty() {
             Intent::Submit { text }
         } else {
             Intent::SubmitWith { text, pictures }
         });
-        self.keep_soon(cx);
-        self.composer
-            .update(cx, |composer, cx| composer.set_value("", window, cx));
     }
 
     /// Shows the end of the chat and follows it: what was sent, and what
@@ -4000,7 +4003,7 @@ impl ChatWindow {
             self.awaited = None;
             self.recall.forget();
             let typed = self.composer.read(cx).value();
-            self.write(&queued::joined(&message.text, &typed), window, cx);
+            self.write(&typed::joined(&message.text, &typed), window, cx);
             self.put_beside(Question::from(message).attached(), window, cx);
         } else if self
             .queue
@@ -4026,7 +4029,7 @@ impl ChatWindow {
         self.recall.forget();
         let typed = self.composer.read(cx).value().to_string();
         let text = news.iter().rev().fold(typed, |behind, returned| {
-            queued::joined(&returned.text, &behind)
+            typed::joined(&returned.text, &behind)
         });
         self.write(&text, window, cx);
         let pictures = news.iter().flat_map(|returned| returned.pictures.clone());
@@ -4466,17 +4469,34 @@ impl ChatWindow {
     /// Everything the person wrote in this chat that was not sent: the
     /// messages that wait, and what stands in the message box.
     pub(super) fn unsaid(&self, cx: &App) -> Unsaid {
-        let text = queued::unsent(self.queue.waiting(), self.draft(cx));
-        let files = self.picks.as_ref();
-        let waiting = queued::pictures(self.queue.waiting()).map(Unsent::Ready);
+        let in_the_box = self.in_the_box(cx);
+        let waits = self.what_waits(String::new());
+        let waiting = waits.pictures.into_iter().map(Unsent::Ready);
         Unsaid {
-            dropped: self.dropped_in(&text),
+            text: typed::joined(&waits.text, &in_the_box.text),
+            pictures: waiting.chain(in_the_box.pictures).collect(),
+            ..in_the_box
+        }
+    }
+
+    /// What stands in the message box alone. The pictures that the messages
+    /// that wait name are with it: only the window knows which those are.
+    pub(super) fn in_the_box(&self, cx: &App) -> Unsaid {
+        let text = self.draft(cx);
+        let files = self.picks.as_ref();
+        Unsaid {
+            dropped: self.dropped_in(&self.what_waits(text.clone()).text),
             text,
             mentions: files.map_or_else(Vec::new, |files| files.drops.mentions()),
-            pictures: waiting.chain(self.beside.unsent()).collect(),
+            pictures: self.beside.unsent().collect(),
             names: self.names_from_before(),
             folder: self.tools_folder().map(Path::to_path_buf),
         }
+    }
+
+    /// The messages that wait, with `behind` after them.
+    fn what_waits(&self, behind: String) -> input::Unsent {
+        typed::with_waiting(self.queue.waiting(), input::Unsent::new(behind))
     }
 
     /// What is written here changed: the engine keeps it in a moment, so
@@ -4497,7 +4517,8 @@ impl ChatWindow {
         if !self.keep.is_due() {
             return;
         }
-        let unsent = Box::new(self.unsaid(cx).into_kept());
+        // The chat itself knows what waits, and keeps that before this.
+        let unsent = Box::new(self.in_the_box(cx).into_kept());
         if self.keep.tells(unsent.is_empty()) {
             self.intents.send(Intent::Written { unsent });
         }
@@ -4727,7 +4748,7 @@ impl ChatWindow {
         if let Some(came) = news.filter(|came| matches!(came.went, Went::Back(_))) {
             // The message is the person's to change and send again.
             let typed = self.composer.read(cx).value();
-            let text = queued::joined(&came.message, &typed);
+            let text = typed::joined(&came.message, &typed);
             self.recall.forget();
             self.write(&text, window, cx);
             self.put_beside(came.pictures.clone(), window, cx);

@@ -234,6 +234,7 @@ impl Opener {
             }
             _ => Typing::default(),
         };
+        let typing = typing.beside(before.queue.waiting());
 
         let mut opening = OpenSession::new(&self.ai, &conversation)
             .with_rows(before.rows)

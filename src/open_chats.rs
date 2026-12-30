@@ -397,6 +397,7 @@ impl Ground {
         begun.session = Some(open.session.clone());
         let is_saved = open.session.name().is_some();
         let (typed_before, unsent) = (open.typing.before(), open.typing.left_unsent().clone());
+        let written = unsent.here.as_ref().map(|saved| saved.unsent.clone());
         // The chat as the front sees it, whichever session it has by then.
         let (sees, seen) = watch::channel(open.session.view());
         let (stands, standing) = watch::channel(Standing::from(open));
@@ -419,6 +420,7 @@ impl Ground {
             ai: self.ai.clone(),
             standing: standing.clone(),
             sees,
+            written: watch::Sender::new(written),
             reopener: Some(opening),
             chat: kept,
             roster: self.roster.clone(),

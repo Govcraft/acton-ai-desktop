@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use acton_ai::attention::{Presence, Standing, WorkEnd};
+use acton_ai::input::Unsent;
 use acton_ai::session::note;
 use acton_ai_desktop::bridge::Feed;
 use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Ending, Intent};
@@ -286,6 +287,9 @@ async fn a_chat_whose_session_fails_for_good_is_listed_as_failed_wherever_it_is(
         // A chat is listed once something in it is saved.
         answers(chat, "one").await?;
         stands_at_a_question(chat).await?;
+        say(chat, "Then sort them");
+        write(chat, "By name");
+        shown(chat, "the message", |view| !view.queue.is_empty()).await?;
     }
     chats.let_go(behind.id(), Seen::default()).await;
 
@@ -301,7 +305,22 @@ async fn a_chat_whose_session_fails_for_good_is_listed_as_failed_wherever_it_is(
         let again = opened_again(&chats, &library, &listed).await?;
         assert_ne!(again.id(), chat.id());
         assert!(now.borrow().opened(chat.id()).is_none());
-        answers(&again, "and now?").await?;
+        // What waited does so until the person sends it, and is nowhere else.
+        let view = again.bridge().feed.latest();
+        let waits: Vec<&str> = view.queue.waiting().iter().map(|one| &*one.text).collect();
+        assert_eq!(waits, ["Then sort them"]);
+        assert!(view.queue.is_held());
+        let here = view.unsent.here.ok_or("what was in the box is gone")?;
+        assert_eq!(here.unsent.text, "By name");
+        // Whoever shows the chat says when its queue may go on.
+        again.bridge().intents.send(Intent::GoOn);
+        let view = shown(&again, "that it goes on", |view| !view.queue.is_paused()).await?;
+        assert!(view.live.is_none(), "it does not go by itself");
+        say(&again, "and now?");
+        shown(&again, "the answers", |view| {
+            view.live.is_none() && view.queue.is_empty()
+        })
+        .await?;
     }
 
     engine.shutdown().await?;
@@ -583,5 +602,65 @@ async fn a_chat_that_finishes_out_of_sight_is_marked_until_the_person_looks() ->
 
     engine.shutdown().await?;
     closing.close().await;
+    Ok(())
+}
+
+/// Says what the message box of `chat` holds.
+fn write(chat: &Chat, text: &str) {
+    let unsent = Box::new(Unsent::new(text));
+    chat.bridge().intents.send(Intent::Written { unsent });
+}
+
+/// What was not sent in a chat is on the disk also while nobody shows it: the
+/// messages that wait in it, and what the person left in the box. A message
+/// that has gone is not there any more, or it would be sent twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_in_a_chat_that_was_left_is_there_after_the_app_was_closed() -> Outcome {
+    for goes in [false, true] {
+        let (folder, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let place = Place::File(folder.path().join("chats.db"));
+        let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+        let (one, two) = (library.shelf.new_chat(None), library.shelf.new_chat(None));
+        let engine = engine_in(work.path(), &one).await?;
+        let chats = engine.chats();
+        let first = chats.front();
+        stands_at_a_question(&first).await?;
+        write(&first, "By name");
+        say(&first, "Then sort them");
+        let waits = shown(&first, "the message", |view| !view.queue.is_empty()).await?;
+
+        let second = opened(&chats, &two).await?;
+        assert!(chats.show(second.id()).await);
+        chats.let_go(first.id(), Seen::default()).await;
+        if goes {
+            let approval = asked(&waits).ok_or("nothing is asked")?;
+            let answer = Answer::Yes;
+            let intent = Intent::Answer { approval, answer };
+            first.bridge().intents.send(intent);
+            until(&mut chats.watch(), "the end of its work", |now| {
+                now.saved(one.id()).is_none()
+            })
+            .await?;
+        }
+        engine.shutdown().await?;
+        let picked = listed(&mut library.feed.clone(), &one).await?;
+        drop((one, two, first, second));
+
+        let next = library.shelf.new_chat(None);
+        let engine = engine_in(work.path(), &next).await?;
+        let again = opened_again(&engine.chats(), &library, &picked).await?;
+        let view = again.bridge().feed.latest();
+        let here = view.unsent.here.ok_or("the words are gone")?;
+        let expected = if goes {
+            "By name"
+        } else {
+            "Then sort them\n\nBy name"
+        };
+        assert_eq!(here.unsent.text, expected);
+        assert!(view.queue.is_empty());
+        engine.shutdown().await?;
+        drop((again, next));
+        closing.close().await;
+    }
     Ok(())
 }

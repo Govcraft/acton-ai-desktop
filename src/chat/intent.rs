@@ -204,9 +204,10 @@ pub enum Intent {
     },
     /// Keep what the message box holds, so that it is there again when the
     /// chat is opened after the app was closed. It takes the place of what
-    /// was kept before, and an empty one leaves nothing. Send it as the
-    /// person goes on writing, and once more before the chat is left. What
-    /// went wrong is in [`ChatView::unsent`].
+    /// the box held before, and an empty one leaves nothing. The messages
+    /// that wait are not in it: the chat keeps those itself, in front of
+    /// this. Send it as the person goes on writing, and once more before the
+    /// chat is left. What went wrong is in [`ChatView::unsent`].
     Written {
         /// All of it, and what waits to be sent.
         unsent: Box<Unsent>,

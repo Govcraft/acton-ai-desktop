@@ -110,6 +110,7 @@ impl Rig {
             ai: ai.clone(),
             standing: standing.subscribe(),
             sees: watch::Sender::new(session.view()),
+            written: watch::Sender::new(None),
             reopener: None,
             chat: None,
             roster: Roster::of(&ai, Vec::new()),
