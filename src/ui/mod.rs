@@ -18,6 +18,7 @@ mod code;
 mod copied;
 mod copy;
 mod drops;
+mod enter;
 mod escape;
 mod facts;
 mod first_model;
