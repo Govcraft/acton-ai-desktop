@@ -154,6 +154,11 @@ const ASK: &str = "Message the model";
 /// What the empty message box says while something runs.
 const ASK_NEXT: &str = "Type the next message. Enter queues it";
 
+/// What the empty message box says of a chat that `works` or does not.
+const fn asks_for(works: bool) -> &'static str {
+    if works { ASK_NEXT } else { ASK }
+}
+
 /// The key context of the chat window, for its shortcuts.
 const KEY_CONTEXT: &str = "Chat";
 
@@ -1025,6 +1030,8 @@ impl ChatWindow {
         let keep = KeepWords::new(!brought.is_nothing());
         let first: Rc<[Turn]> = turns::turns(&view).into();
         let (goes_back, going_back) = (goes_back(&view), view.is_putting_back());
+        // A chat they come back to may be at work.
+        let works = first.last().is_some_and(Turn::is_live) || going_back;
         let Brought {
             draft,
             dropped,
@@ -1053,7 +1060,7 @@ impl ChatWindow {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
-                .placeholder(ASK)
+                .placeholder(asks_for(works))
                 .submit_on_enter(true)
         });
         let composer_events = cx.subscribe_in(
@@ -4118,9 +4125,8 @@ impl ChatWindow {
         self.get_back(&view.returned, window, cx);
         self.drop_reasons(window, cx);
         if self.is_working() != was_working {
-            let says = if was_working { ASK } else { ASK_NEXT };
             self.composer.update(cx, |composer, cx| {
-                composer.set_placeholder(says, window, cx);
+                composer.set_placeholder(asks_for(!was_working), window, cx);
             });
         }
         // The answer has finished: the model picked meanwhile takes over.
