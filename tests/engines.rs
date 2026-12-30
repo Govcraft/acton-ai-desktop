@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use acton_ai::mention::{Coverage, Looking};
 use acton_ai::messages::Usage;
-use acton_ai_desktop::chat::{ChatView, Consent, Intent as ChatIntent};
+use acton_ai_desktop::chat::{ChatView, Consent, Intent as ChatIntent, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, Source, ToolSetup};
 use acton_ai_desktop::engines::{
     self, Came, Engines, EnginesNow, GoTo, Loses, NotHere, Opening, Questions, ToOpen, Way, Wish,
@@ -22,7 +22,7 @@ use acton_ai_desktop::evals::plan::Choice;
 use acton_ai_desktop::evals::state::{EvalsView, Stage};
 use acton_ai_desktop::home::Home;
 use acton_ai_desktop::library::{self, Closing, LibraryBridge, NotOpened, OpenChat, Place};
-use acton_ai_desktop::open_chats::{Chat, OpenNow, Seen, Stands, Unopened};
+use acton_ai_desktop::open_chats::{Chat, OpenNow, OpenOne, Seen, Stands, Unopened};
 use acton_ai_desktop::program_end::ProgramEnd;
 use acton_ai_desktop::settings::{self, APPROVAL, Keep};
 use acton_ai_desktop::setup::{Candidate, Origin, Problem};
@@ -880,5 +880,57 @@ async fn an_engine_that_cannot_begin_leaves_nothing_running() -> anyhow::Result<
     ask(&engine.chats().front()).await?;
     engine.shutdown().await?;
     home.shutdown().await?;
+    rig.close().await
+}
+
+/// Near a cap a chat waits for what is on its way, also in another folder
+/// and also when nobody looks at it. The list says so, and it goes on by
+/// itself once there is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_waits_near_a_cap_for_one_in_another_folder() -> anyhow::Result<()> {
+    // An answer of one word that then stays on its way.
+    let endless = Round::text_by_word("one two").paced(Duration::from_secs(600));
+    let rig = Rig::start(vec![endless, hello()], "").await?;
+    // There is room for the worst case of one request and not for two.
+    rig.write(&format!(
+        "default_provider = \"local\"\n\n{}max_tokens = 50000\n\
+         [providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\n\
+         [sandbox]\nenabled = false\n\n[budget]\ntotal_usd = 1.0\n",
+        rig.model.provider_toml("local", "a-local-model")
+    ))?;
+    let ((_a, here), (_b, there)) = (folder()?, folder()?);
+    let (engines, one) = rig.engines(&here).await?;
+    let way = engines.way();
+    say(&one.chat);
+    shown(&one.chat, "the first word", |view| {
+        let live = view.live.as_ref();
+        live.is_some_and(|live| live.step == Step::Answering)
+    })
+    .await?;
+
+    let two = rig.open(&way, &there).await?;
+    say(&two.chat);
+    shown(&two.chat, "that it waits", ChatView::waits_for_room).await?;
+    let chats = two.opened.engine.chats();
+    let waits = |now: &OpenNow, chat: &Chat| now.opened(chat.id()).map(OpenOne::waits_for_room);
+    let now = tokio::time::timeout(
+        PATIENCE,
+        chats
+            .watch()
+            .wait_for(|now| waits(now, &two.chat) == Some(true)),
+    )
+    .await??
+    .clone();
+    assert_eq!(waits(&now, &one.chat), Some(false));
+    chats.let_go(two.chat.id(), Seen::default()).await;
+    assert_eq!(waits(&chats.watch().borrow(), &two.chat), Some(true));
+    assert_eq!(rig.model.request_count(), 1);
+
+    one.chat.bridge().intents.send(ChatIntent::Stop);
+    let view = shown(&two.chat, "the answer", |view| view.settled.len() == 2).await?;
+    assert_eq!(&*view.settled[1].text, "Hi.");
+    assert_eq!(rig.model.request_count(), 2);
+
+    engines.shutdown().await;
     rig.close().await
 }

@@ -770,8 +770,8 @@ fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
     let (color, advice) = match live.step {
         Step::Stopping => (palette.warn, format::stopping(live)),
         Step::Asking => (palette.warn, "Nothing goes on until you answer.".to_owned()),
-        Step::Sending | Step::Thinking | Step::Answering | Step::Working => {
-            (palette.ink, "Esc stops the turn.".to_owned())
+        Step::Sending | Step::Thinking | Step::Answering | Step::WaitingForRoom | Step::Working => {
+            (palette.ink, format::going_on(live))
         }
     };
     [

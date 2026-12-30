@@ -589,6 +589,7 @@ mod tests {
             skills_changed: None,
             without: Arc::default(),
             step: Step::Asking,
+            agents_waiting: 0,
             elapsed: Duration::ZERO,
         }
     }

@@ -252,6 +252,9 @@ pub enum Step {
     Thinking,
     /// The answer is arriving.
     Answering,
+    /// The next request goes out by itself once others on their way have
+    /// ended, of this chat or of others. Together they could cross a cap.
+    WaitingForRoom,
     /// A tool the model called is running.
     Working,
     /// A call, or a proposal to change a setting, waits for the person's
@@ -269,6 +272,7 @@ impl Step {
             Self::Sending => "Sending",
             Self::Thinking => "Waiting for the model",
             Self::Answering => "Writing the answer",
+            Self::WaitingForRoom => "Waiting for other requests",
             Self::Working => "Running a tool",
             Self::Asking => "Waiting on you",
             Self::Stopping => "Stopping",
@@ -329,6 +333,9 @@ pub struct LiveView {
     pub without: Arc<[WentWithout]>,
     /// What the turn is doing.
     pub step: Step,
+    /// How many of the agents that work for the answer wait as
+    /// [`Step::WaitingForRoom`] says.
+    pub agents_waiting: usize,
     /// Since the question was sent.
     pub elapsed: Duration,
 }
@@ -610,6 +617,14 @@ impl ChatView {
     #[must_use]
     pub fn can_go_ahead(&self) -> bool {
         self.plan_in_answer && self.retry().is_some()
+    }
+
+    /// Whether the turn stands still until other requests have ended, as
+    /// [`Step::WaitingForRoom`] says.
+    #[must_use]
+    pub fn waits_for_room(&self) -> bool {
+        let live = self.live.as_ref();
+        live.is_some_and(|live| live.step == Step::WaitingForRoom)
     }
 
     /// Whether something goes on in the chat that its session does not know

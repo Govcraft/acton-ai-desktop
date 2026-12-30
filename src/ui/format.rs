@@ -21,7 +21,7 @@ use acton_ai::tools::{HowRead, Source};
 use crate::account::Effort;
 use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
-use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, ToolCall, WentWithout};
+use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, Step, ToolCall, WentWithout};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{
@@ -722,6 +722,28 @@ pub fn stopping(live: &LiveView) -> String {
         || "Waiting for the engine to confirm.".to_owned(),
         |name| format!("Waiting for {name} to end. What you send next goes after it."),
     )
+}
+
+/// What somebody can do about a turn that goes on by itself, and why nothing
+/// moves where that is because of a cap. Whose the other requests are is not
+/// known: they can be of this chat's own agents.
+#[must_use]
+pub fn going_on(live: &LiveView) -> String {
+    let waits = match (live.step, live.agents_waiting) {
+        (Step::WaitingForRoom, _) => "Waits for other requests to finish".to_owned(),
+        (_, 0) => return "Esc stops the turn.".to_owned(),
+        (_, count) => format!("{} to finish", agents_waiting(count)),
+    };
+    format!("{waits}. Together they could cross the cap. Esc stops the turn.")
+}
+
+/// How many agents wait until other requests have ended.
+#[must_use]
+pub fn agents_waiting(count: usize) -> String {
+    match count {
+        1 => "1 agent waits for other requests".to_owned(),
+        count => format!("{count} agents wait for other requests"),
+    }
 }
 
 /// The tool of the first call that runs, by its name.
@@ -3664,6 +3686,7 @@ mod tests {
             skills_changed: None,
             without: std::sync::Arc::default(),
             step: crate::chat::Step::Stopping,
+            agents_waiting: 0,
             elapsed: Duration::ZERO,
         };
         let nothing = "Waiting for the engine to confirm.";

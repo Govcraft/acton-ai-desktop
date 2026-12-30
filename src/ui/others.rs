@@ -141,17 +141,6 @@ impl WorkBeside {
     }
 }
 
-/// How a chat stands, as a part of what a button that opens it is called.
-pub(super) const fn spoken(standing: Standing) -> &'static str {
-    match standing {
-        Standing::Working => ", which is working",
-        Standing::NeedsAnswer => ", which needs an answer",
-        Standing::Finished => ", which has finished",
-        Standing::Failed => ", which has failed",
-        _ => "",
-    }
-}
-
 /// What to call the person for, and which chat it is, when the other chats
 /// stood as in `before` and stand as in `now`. A question comes before
 /// anything that ended.

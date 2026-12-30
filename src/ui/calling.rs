@@ -13,6 +13,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Div, SharedString, SystemNotification, Window, div};
 
+use crate::open_chats::OpenOne;
 use crate::theme::{Palette, Type, Typeset as _, space};
 
 /// What the system knows the app as, for its notifications.
@@ -84,9 +85,29 @@ pub fn title(standing: Standing, folder: &str) -> String {
     )
 }
 
+/// How a chat stands, for whoever sees it in the sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shows {
+    /// How its work shows.
+    pub standing: Standing,
+    /// Whether that waits until other requests have ended, because together
+    /// they could cross a cap.
+    pub for_room: bool,
+}
+
+impl From<&OpenOne> for Shows {
+    fn from(one: &OpenOne) -> Self {
+        Self {
+            standing: one.shows(),
+            for_room: one.waits_for_room(),
+        }
+    }
+}
+
 /// How a chat stands, in words. `None` where nothing is to be said.
-fn standing_words(standing: Standing) -> Option<&'static str> {
-    match standing {
+fn standing_words(shows: Shows) -> Option<&'static str> {
+    match shows.standing {
+        Standing::Working if shows.for_room => Some("Waits for other requests"),
         Standing::Working => Some("Working"),
         Standing::NeedsAnswer => Some("Waits on you"),
         Standing::Finished => Some("Finished"),
@@ -95,10 +116,22 @@ fn standing_words(standing: Standing) -> Option<&'static str> {
     }
 }
 
-/// How the open chat stands, for its card in the sidebar.
-pub fn mark(standing: Standing, palette: Palette) -> Option<Div> {
-    let words = standing_words(standing)?;
-    let color = match standing {
+/// How a chat stands, as a part of what a button that opens it is called.
+pub fn spoken(shows: Shows) -> &'static str {
+    match shows.standing {
+        Standing::Working if shows.for_room => ", which waits for other requests to finish",
+        Standing::Working => ", which is working",
+        Standing::NeedsAnswer => ", which needs an answer",
+        Standing::Finished => ", which has finished",
+        Standing::Failed => ", which has failed",
+        _ => "",
+    }
+}
+
+/// How a chat stands, for its card or its row in the sidebar.
+pub fn mark(shows: Shows, palette: Palette) -> Option<Div> {
+    let words = standing_words(shows)?;
+    let color = match shows.standing {
         Standing::NeedsAnswer => palette.warn,
         Standing::Finished => palette.ok,
         Standing::Failed => palette.bad,
@@ -194,7 +227,23 @@ mod tests {
 
     #[test]
     fn a_quiet_chat_has_no_mark() {
-        assert_eq!(standing_words(Standing::Quiet), None);
-        assert_eq!(standing_words(Standing::NeedsAnswer), Some("Waits on you"));
+        let words = |standing, for_room| standing_words(Shows { standing, for_room });
+        assert_eq!(words(Standing::Quiet, false), None);
+        assert_eq!(words(Standing::NeedsAnswer, false), Some("Waits on you"));
+    }
+
+    #[test]
+    fn a_chat_that_waits_for_room_says_so_only_while_it_works() {
+        let shows = |standing| Shows {
+            standing,
+            for_room: true,
+        };
+        let waits = shows(Standing::Working);
+        assert_eq!(standing_words(waits), Some("Waits for other requests"));
+        assert_eq!(spoken(waits), ", which waits for other requests to finish");
+        // A question of one of its agents comes first.
+        let asks = shows(Standing::NeedsAnswer);
+        assert_eq!(standing_words(asks), Some("Waits on you"));
+        assert_eq!(spoken(asks), ", which needs an answer");
     }
 }

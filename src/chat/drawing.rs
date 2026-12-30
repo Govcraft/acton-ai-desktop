@@ -555,6 +555,7 @@ impl Drawing {
                 .map(|noticed| Arc::clone(&noticed.without))
                 .unwrap_or_default(),
             step: step(turn.step, asks),
+            agents_waiting: turn.agents_waiting_for_room,
             elapsed: elapsed(turn.since, now),
         }
     }
@@ -696,6 +697,7 @@ const fn step(step: view::Step, asks: bool) -> Step {
         _ if asks => Step::Asking,
         view::Step::Sending => Step::Sending,
         view::Step::Answering => Step::Answering,
+        view::Step::WaitingForRoom => Step::WaitingForRoom,
         view::Step::Working => Step::Working,
         // And whatever else a later engine tells apart.
         _ => Step::Thinking,
@@ -1070,6 +1072,27 @@ mod tests {
         assert_eq!(view.settled[1].id, id);
         assert_eq!(view.settled[1].ending, Ending::Complete);
         assert_eq!(view.settled[1].turn, Some(turn));
+    }
+
+    #[test]
+    fn a_turn_that_waits_for_room_is_drawn_as_that_and_so_are_its_agents() {
+        let (mut rules, mut drawing) = (chat(), Drawing::default());
+        let turn = send(&mut rules, "one", 0).expect("it goes");
+        let waits = |rules: &mut Rules, by: &TurnId| {
+            let turn = turn.clone();
+            let by = by.clone();
+            rules.apply(Event::WaitsForRoom { turn, by });
+        };
+        waits(&mut rules, &turn);
+        let view = draw(&mut drawing, &rules, 10);
+        assert_eq!(live(&view).step, Step::WaitingForRoom);
+        assert!(view.waits_for_room());
+
+        rules.apply(Event::WaitForRoomOver { by: turn.clone() });
+        waits(&mut rules, &TurnId::new());
+        let view = draw(&mut drawing, &rules, 20);
+        assert_eq!(live(&view).agents_waiting, 1);
+        assert!(!view.waits_for_room(), "its other agents may be at work");
     }
 
     #[test]
