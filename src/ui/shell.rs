@@ -12,11 +12,12 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AsyncWindowContext, Context, Div, Entity, SharedString, Task, WeakEntity,
-    Window, div, px,
+    AnyElement, App, AsyncWindowContext, Context, Div, Entity, FocusHandle, SharedString,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
 
 use super::account::Picked;
+use super::enter::Enters;
 use super::named::taken;
 use super::put_by::{self, PutBy, Unsaid, WrittenIn};
 use super::setup::{Before, TryAgain};
@@ -102,6 +103,10 @@ pub struct Shell {
     /// more try of the start before it.
     tried_again: bool,
     screen: Screen,
+    /// Which press of `Enter` the next one belongs to.
+    enters: Enters<Option<FocusHandle>>,
+    /// Sees each key before anything in the window does.
+    _keys: Subscription,
 }
 
 impl Shell {
@@ -131,6 +136,8 @@ impl Shell {
             picking: false,
             tried_again: false,
             screen,
+            enters: Enters::default(),
+            _keys: Self::watch_the_keys(window, cx),
         }
     }
 
@@ -148,6 +155,31 @@ impl Shell {
             Opening::Refused(problem) => Self::setup(&problem, start, before, window, cx),
             Opening::Starting(starting) => Self::starting(starting, window, cx),
         }
+    }
+
+    /// Drops an `Enter` that belongs to the one before it, wherever that one
+    /// took the keyboard.
+    fn watch_the_keys(window: &Window, cx: &mut Context<Self>) -> Subscription {
+        let this = cx.weak_entity();
+        let here = window.window_handle();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != here {
+                return;
+            }
+            let key = &event.keystroke;
+            let enter = key.key == "enter" && !key.modifiers.modified();
+            let place = window.focused(cx);
+            let counts = this.update(cx, |this, _| {
+                if enter {
+                    return this.enters.counts(place, Instant::now());
+                }
+                this.enters.went_on();
+                true
+            });
+            if matches!(counts, Ok(false)) {
+                cx.stop_propagation();
+            }
+        })
     }
 
     /// Closes the window for a program that has to end, the way its close
