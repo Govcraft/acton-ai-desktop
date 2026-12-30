@@ -45,6 +45,7 @@ pub mod chat;
 pub mod checks;
 pub mod copies;
 pub mod engine;
+pub mod engines;
 pub mod evals;
 pub mod first_model;
 #[cfg(test)]
