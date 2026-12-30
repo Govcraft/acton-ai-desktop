@@ -322,8 +322,8 @@ impl OpenNow {
             .collect()
     }
 
-    /// Takes on what came of chats before this list was there, but for those that are
-    /// known here.
+    /// Takes on what came of chats before this list was there, but for those
+    /// that are known here.
     fn take_on(&mut self, done: Vec<Done>) {
         for done in done {
             if self.saved(&done.id).is_none() && self.done(&done.id).is_none() {
@@ -390,7 +390,8 @@ impl OpenList {
     ///
     /// # Errors
     ///
-    /// Fails if the chat does not open. Nothing of it is left running then.
+    /// Fails if the chat does not open, or is open in another engine already.
+    /// Nothing of it is left running here then.
     pub(crate) async fn begin(
         &self,
         ground: Arc<Ground>,
@@ -401,8 +402,19 @@ impl OpenList {
             carried: Box::new(carried),
             for_now,
         };
-        let first = self.want(&ground, what).await;
-        let first = first.map_err(|why| anyhow::anyhow!("{why}"))?;
+        let first = match self.want(&ground, what).await {
+            Ok(chat) if *chat.engine() == ground.id => Ok(chat),
+            Ok(_) => Err(anyhow::anyhow!("the chat is open in another engine")),
+            Err(why) => Err(anyhow::anyhow!("{why}")),
+        };
+        let first = match first {
+            Ok(first) => first,
+            Err(why) => {
+                // It may still open, when it only took too long.
+                self.leave_all(&ground.id).await;
+                return Err(why);
+            }
+        };
         // One that failed at once is not in front, and says so in the list.
         self.show(first.id()).await;
         Ok(Chats {
@@ -416,6 +428,18 @@ impl OpenList {
         let ground = Arc::clone(ground);
         let answer = self.ask(Wanted { ground, what }, OPENS_WITHIN).await;
         answer.map_err(Unopened::Failed)?.chat
+    }
+
+    /// Closes all chats of an engine, also when the actor that knows of them
+    /// does not run any more. None is opened in it from then on.
+    async fn leave_all(&self, engine: &EngineId) {
+        let all = Leave(Which::AllOf(engine.clone()));
+        if let Err(why) = self.ask(all, CLOSES_WITHIN).await {
+            tracing::warn!(%why, "the chats are closed without the actor that opened them");
+            let mut open = self.now.borrow().chats.clone();
+            open.retain(|one| one.chat.engine() == engine);
+            futures::future::join_all(open.iter().map(|one| one.chat.close())).await;
+        }
     }
 
     async fn show(&self, id: &OpenId) -> bool {
@@ -553,13 +577,7 @@ impl Chats {
     /// They are closed all the same where the actor that knows of them does
     /// not run any more.
     pub(crate) async fn leave_all(&self) {
-        let all = Leave(Which::AllOf(self.engine().clone()));
-        if let Err(why) = self.list.ask(all, CLOSES_WITHIN).await {
-            tracing::warn!(%why, "the chats are closed without the actor that opened them");
-            let mut open = self.list.now.borrow().chats.clone();
-            open.retain(|one| one.chat.engine() == self.engine());
-            futures::future::join_all(open.iter().map(|one| one.chat.close())).await;
-        }
+        self.list.leave_all(self.engine()).await;
     }
 }
 
@@ -672,7 +690,7 @@ impl Request for LetGo {
     type Response = IsLetGo;
 }
 
-/// Tell this of chats that closed in another engine.
+/// Tell this of chats that closed before it was there.
 #[acton_message]
 struct Remember(Vec<Done>);
 
@@ -1495,6 +1513,36 @@ mod tests {
         });
         tokio::time::timeout(PATIENCE, failed).await??;
 
+        engine.shutdown().await?;
+        closing.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_does_not_begin_with_a_chat_of_another() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let place = Place::File(folder.path().join("chats.db"));
+        let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+        let (engine, saved, chat) = engine(&library).await?;
+        let chats = engine.chats();
+        assert!(chats.show(chat.id()).await);
+
+        let other = Arc::new(crate::open_chats::tests::ground().await?);
+        let ai = other.ai.clone();
+        let begun = chats
+            .list
+            .begin(Arc::clone(&other), saved_as(&saved), false);
+        assert!(begun.await.is_err());
+        // Nor with any after that: it is not to go on.
+        let late = chats.list.begin(other, Carried::default(), false).await;
+        assert!(late.is_err());
+
+        // The chat goes on where it is, and the person is still in it.
+        let now = chats.watch().borrow().clone();
+        assert_eq!(now.chats.len(), 2);
+        assert_eq!(now.in_front().map(Chat::id), Some(chat.id()));
+
+        ai.shutdown().await?;
         engine.shutdown().await?;
         closing.close().await;
         Ok(())

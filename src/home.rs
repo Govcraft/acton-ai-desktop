@@ -111,13 +111,20 @@ impl Home {
             )
             .start()
             .await;
-        let chats = OpenList::start(&runtime, &common).await?;
-        Ok(Self {
-            ai,
-            chats,
-            common,
-            spent: spent.clone(),
-        })
+        match OpenList::start(&runtime, &common).await {
+            Ok(chats) => Ok(Self {
+                ai,
+                chats,
+                common,
+                spent: spent.clone(),
+            }),
+            Err(error) => {
+                if let Err(error) = ai.shutdown().await {
+                    tracing::warn!(%error, "what the folders share did not stop cleanly");
+                }
+                Err(error)
+            }
+        }
     }
 
     /// The way here, for [`Launch::home`].
