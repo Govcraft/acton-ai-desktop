@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::config::{
-    Caller, ChangeSettings, SettingChange, SettingsOutcome as Saved, WithdrawChange,
+    Caller, ChangeSettings, ListSettings, ReadSettings, SettingChange, SettingSource, Settings,
+    SettingsList, SettingsOutcome as Saved, WithdrawChange,
 };
 use acton_ai::prelude::{
     AddModel, LimitsChanged, ListProviderModels, ModelAdded, ModelList, ProviderModels,
@@ -373,8 +374,43 @@ pub fn written(wanted: &Wanted) -> ChangeSettings {
     ChangeSettings::saved([SettingChange::set(key, nothing)], Caller::Person)
 }
 
+/// Whether the setup file has an entry for `wanted` with settings of its
+/// own. `set` is what the configuration sets, which leaves out what a model
+/// has from its provider, and `list` knows what of that is in the file.
+fn is_written(set: &Settings, list: &SettingsList, wanted: &Wanted) -> bool {
+    let table = ["providers", &wanted.provider, "models", &wanted.model];
+    list.entries
+        .iter()
+        .filter(|entry| entry.key.len() > table.len())
+        .filter(|entry| entry.key.iter().zip(table).all(|(part, of)| part == of))
+        .filter(|entry| set.get(&entry.key.join(".")).is_some())
+        .any(|entry| {
+            let next = entry.next.as_ref().map(|next| &next.source);
+            matches!(next.unwrap_or(&entry.source), SettingSource::File)
+        })
+}
+
+/// Asks the keeper whether the setup file has `wanted` already.
+async fn has_it(keeper: &ActorHandle, wanted: &Wanted) -> bool {
+    let set = keeper.ask_with_timeout(ReadSettings, KEEP_WITHIN).await;
+    let list = keeper.ask_with_timeout(ListSettings, KEEP_WITHIN).await;
+    match (set, list) {
+        (Ok(set), Ok(list)) => is_written(&set, &list, wanted),
+        // The write that follows says what is wrong with the keeper.
+        _ => false,
+    }
+}
+
 /// Has the keeper write `wanted` to the app's own file.
+///
+/// The file can have the model already, by hand or because it joined in
+/// another folder. The keeper takes no empty table for one that holds
+/// settings, and there is nothing to write then.
 async fn keep(keeper: &ActorHandle, name: Arc<str>, wanted: &Wanted) -> Event {
+    if has_it(keeper, wanted).await {
+        let outcome = Ok(());
+        return Event::Kept { name, outcome };
+    }
     let outcome = match keeper.ask_with_timeout(written(wanted), KEEP_WITHIN).await {
         Ok(Saved::Changed { .. }) => Ok(()),
         Ok(Saved::Refused { why }) => Err(Arc::from(why)),

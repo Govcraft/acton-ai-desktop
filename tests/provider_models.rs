@@ -15,6 +15,7 @@ use acton_ai_desktop::catalog::{self, Catalog, Keeping, Typed, Wanted};
 use acton_ai_desktop::chat::{ChatView, Intent};
 use acton_ai_desktop::engine::{self, Opened};
 use acton_ai_desktop::models::Place;
+use acton_ai_desktop::settings::SettingsView;
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::trust::NoFolder;
 use acton_ai_testkit::{MockServer, Round};
@@ -108,6 +109,12 @@ fn wanted(model: &str) -> Wanted {
         provider: Arc::from("local"),
         model: Arc::from(model),
     }
+}
+
+/// Whether the settings page has `value` for `key`.
+fn has(view: &SettingsView, key: &str, value: &str) -> bool {
+    let mut entries = view.entries.iter().filter(|entry| &*entry.key == key);
+    entries.any(|entry| entry.value.as_deref() == Some(value))
 }
 
 /// The models of the only provider that the engine does not have.
@@ -371,6 +378,47 @@ async fn a_name_that_is_not_on_the_list_answers_all_the_same() -> Outcome {
     answered(&mut turns).await?;
     assert_eq!(lab.server.requests()[0]["model"], "vendor/hidden:1");
     opened.engine.shutdown().await?;
+    Ok(())
+}
+
+/// A model that joined in one folder can be in the file by the time another
+/// folder's engine has it answer, with settings a person gave it there.
+/// They stay, and nobody is told that the model was not saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_the_file_has_by_now_is_kept_as_the_file_has_it() -> Outcome {
+    let lab = Lab::start(Origin::Own, &[], &["main", "small"]).await?;
+    let opened = lab.open(&Remembered::default()).await?;
+    let catalog::Bridge { intents, mut feed } = opened.engine.catalog();
+    intents.send(catalog::Intent::Add {
+        ask: 1,
+        wanted: wanted("small"),
+    });
+    let name = joined(&mut feed, 1).await?.name;
+
+    let edited = format!(
+        "{}\n[providers.local.models.small]\ntemperature = 0.5\n",
+        read(&lab.file())?
+    );
+    std::fs::write(lab.file(), &edited)?;
+    let mut settings = opened.engine.settings();
+    tokio::time::timeout(PATIENCE, async {
+        let key = "providers.local.models.small.temperature";
+        while !has(&settings.latest(), key, "0.5") {
+            assert!(settings.changed().await, "the settings are shown");
+        }
+    })
+    .await?;
+
+    intents.send(catalog::Intent::Used {
+        name: Arc::clone(&name),
+    });
+    let view = shown(&mut feed, "whether it is saved", |view| {
+        !matches!(view.joined[&name].1, Keeping::NotYet | Keeping::Writing)
+    })
+    .await?;
+    assert_eq!(view.joined[&name].1, Keeping::Written);
+    opened.engine.shutdown().await?;
+    assert_eq!(read(&lab.file())?, edited);
     Ok(())
 }
 
