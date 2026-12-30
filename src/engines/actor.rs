@@ -16,7 +16,7 @@ use super::state::{Effect, Folders};
 use super::{Came, EnginesNow, Loses, NotHere, Questions, ToOpen, Wish};
 use crate::engine::{Carried, Next, Opened, Ready};
 use crate::home::Shared;
-use crate::open_chats::{Chat, EngineId, OpenNow, Unopened};
+use crate::open_chats::{Chat, EngineId, OpenId, OpenNow, Unopened};
 use crate::own_model::opens_here;
 use crate::trust::Folder;
 
@@ -39,6 +39,9 @@ impl Request for Ask {
 #[acton_message]
 pub(super) struct Anew {
     pub(super) wish: Box<Wish>,
+    /// The chat that is open in the one that runs there and goes on in the
+    /// new one, so it loses nothing.
+    pub(super) carried: Option<OpenId>,
     /// Whether what came of the kept questions of the one that runs there may
     /// go with it.
     pub(super) without_questions: bool,
@@ -165,6 +168,7 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
         .mutate_on::<Anew>(|actor, ctx| {
             let Anew {
                 wish,
+                carried,
                 without_questions,
             } = ctx.message().clone();
             let asker = ctx.reply_envelope();
@@ -176,7 +180,9 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
             let todo = actor.model.folders.wanted_anew(folder, wanted, |opened| {
                 let chats = start.shared.chats().watch();
                 let loses = Loses::with(&opened.engine, &chats.borrow());
-                loses.chats.is_empty() && (without_questions || loses.questions.is_none())
+                let mut chats = loses.chats.iter();
+                chats.all(|(chat, _)| Some(chat.id()) == carried.as_ref())
+                    && (without_questions || loses.questions.is_none())
             });
             match todo {
                 Ok(todo) => Reply::pending(carry_out(actor, todo)),

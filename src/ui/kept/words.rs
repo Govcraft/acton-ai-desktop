@@ -10,8 +10,10 @@ use acton_ai::eval::{
     TrialFailure, TrialOutcome, TrialResult,
 };
 use acton_ai::types::TurnId;
+use gpui_kit::SharedString;
 
 use crate::checks::draft::{self, Kind, Line};
+use crate::engines::Questions;
 use crate::evals::came::{self, KeptBack, Paid, Question, Slow, Stands, Trial};
 use crate::evals::plan::{Asks, Plan, Whom};
 use crate::evals::shelf::Earlier;
@@ -35,6 +37,9 @@ pub const AS_CHAT: &str = "Each question goes to the model as this chat is set n
 /// What the way to the page says when the pointer rests on it.
 pub const WAY_IN_TIP: &str = "Ask the questions you kept again, or compare models on them";
 
+/// The same of the way to the page of another folder.
+const WAY_THERE_TIP: &str = "Opens them. What runs here goes on.";
+
 /// What the page is for, where the project keeps no question.
 pub const NONE: &str = "This project keeps no questions yet. A question you keep can be asked again \
      here after a change to a prompt or a model, to see whether the answer is still right. Several \
@@ -52,7 +57,8 @@ pub const NONE_TO_CHECK: &str = "To keep one, ask something in the chat. When th
 pub const STARTS_NOTHING: &str = "This starts nothing yet.";
 
 /// What goes on while one model answers.
-pub const RUNNING: &str = "You can go on with the chat. Leaving it stops the rest.";
+pub const RUNNING: &str = "You can go on with this chat or another one. Closing the app stops \
+     the rest.";
 
 /// `4 questions`.
 pub(super) fn questions(number: usize) -> String {
@@ -107,6 +113,18 @@ pub fn way_in(view: &EvalsView) -> String {
         (_, Found::There(_)) => format!("{NAME}: {}", view.kept()),
         (_, Found::Unreadable(_) | Found::NotYet | Found::Nothing) => NAME.to_owned(),
     }
+}
+
+/// The way to the kept questions of another `folder`, which are being asked
+/// or have been: its name, which stands under the way to those of this
+/// folder and has little room, and all of it.
+pub fn way_there(folder: &str, stand: Questions) -> (SharedString, SharedString) {
+    let (name, stands) = match stand {
+        Questions::Asked => ("Asking", "being asked"),
+        Questions::Answered => ("Result", "a result waits"),
+    };
+    let all = format!("{NAME} in {folder}: {stands}. {WAY_THERE_TIP}");
+    (format!("{name} in {folder}").into(), all.into())
 }
 
 /// Where the questions are, and how many.

@@ -10,6 +10,7 @@
 
 use crate::account::{Choice, Effort};
 use crate::engine::Carried;
+use crate::library::{ChatId, OpenChat};
 use crate::moving::Own;
 
 /// A model the person picked, and what the chat goes there without.
@@ -57,6 +58,12 @@ impl Between {
     #[must_use]
     pub fn has_a_chat(&self) -> bool {
         !self.chat.is_empty()
+    }
+
+    /// Which saved chat it is.
+    #[must_use]
+    pub fn saved(&self) -> Option<&ChatId> {
+        self.chat.saved.as_ref().map(OpenChat::id)
     }
 
     /// What an engine is started with when `choice` is to answer the chat,

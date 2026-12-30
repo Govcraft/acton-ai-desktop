@@ -866,6 +866,14 @@ impl SettingsState {
         }
     }
 
+    /// The rule about changes that counts here: the one this engine goes by,
+    /// or as the setting has it where the engine has not said.
+    #[must_use]
+    pub fn rule(&self) -> Changes {
+        self.rule
+            .unwrap_or_else(|| Changes::ruled(self.value(here::APPROVAL)))
+    }
+
     /// What the setting under `key` holds, as a setup file writes it.
     #[must_use]
     pub fn value(&self, key: &str) -> Option<&str> {
@@ -2183,6 +2191,19 @@ mod tests {
             }],
         });
         state
+    }
+
+    #[test]
+    fn the_rule_that_counts_here_is_the_one_this_engine_goes_by() {
+        let mut state = with_the_rule();
+        assert_eq!(state.rule(), Changes::Ask);
+
+        // A folder that refuses since it was opened, while the folders share
+        // a setting that asks. A file that refuses changes nothing for it.
+        state.apply(Event::Ruled(Changes::Refuse));
+        assert_eq!(state.rule(), Changes::Refuse);
+        let deny = Some("\"deny\"");
+        assert_eq!(here::next_rule(state.rule(), deny, false), None);
     }
 
     #[test]

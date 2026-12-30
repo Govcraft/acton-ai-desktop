@@ -26,6 +26,7 @@ mod format;
 mod found;
 mod guidance;
 mod help;
+mod in_the_way;
 mod kept;
 mod leaving;
 mod mentions;

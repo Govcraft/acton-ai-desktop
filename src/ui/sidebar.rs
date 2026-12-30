@@ -53,9 +53,6 @@ pub(super) struct Shown<'a> {
     /// Whether the chat goes back or to another engine just now. It stays
     /// until that is done.
     pub(super) moving: bool,
-    /// Whether something runs in any chat, so that the person is asked
-    /// before the engine stops for a chat from another folder.
-    pub(super) asks: bool,
     /// The chat the person asked to delete, until they say yes or no.
     pub(super) confirming: Option<&'a ChatId>,
     /// The chat the person is giving a title, and the field they type in.
@@ -114,8 +111,8 @@ impl Shown<'_> {
         } else if chat.elsewhere {
             // It can still be tried: the other window may have closed since.
             "Another window has this chat open. Close it there first."
-        } else if self.asks && self.goes_elsewhere(chat) {
-            "Goes on with this chat in its own folder. Asks first, because something still runs."
+        } else if self.goes_elsewhere(chat) {
+            "Goes on with this chat in its own folder. What runs in the one that is open goes on."
         } else {
             "Goes on with this chat. What runs in the one that is open goes on."
         }
@@ -367,7 +364,9 @@ fn row(
     let tooltip = shown.opening(chat);
     let standing = shown.standing_of(&chat.id);
     let works = shown.is_open_here(&chat.id);
-    let meta = if works {
+    let meta = if standing != Standing::Quiet {
+        format::beside_standing(chat)
+    } else if works {
         format::chat_meta(chat, shown.now)
     } else {
         format::entry_meta(chat, shown.now)
@@ -538,12 +537,14 @@ fn notice(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opti
         v_flex()
             .px(space::S3)
             .gap(space::S2)
-            .child(
+            .child(scrolls::short(
+                "chats-notice",
+                size::SIDE_NOTE,
                 div()
                     .typeset(Type::SMALL)
                     .text_color(palette.warn)
                     .child(said),
-            )
+            ))
             .child(
                 h_flex().child(
                     Button::new("chats-notice-read")

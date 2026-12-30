@@ -19,6 +19,7 @@ use acton_ai::mention::ReadPaste;
 use gpui_kit::Task;
 
 use super::copied::Unsent;
+use super::window::Brought;
 use crate::library::ChatId;
 use crate::trust::shown;
 
@@ -54,6 +55,19 @@ pub(super) struct Unsaid {
 }
 
 impl Unsaid {
+    /// What was brought along for a chat that the window did not get to show,
+    /// in `folder`.
+    pub(super) fn left(brought: Brought, folder: Option<PathBuf>) -> Self {
+        Self {
+            text: brought.draft,
+            dropped: brought.dropped,
+            pictures: brought.pictures,
+            names: brought.names,
+            mentions: Vec::new(),
+            folder,
+        }
+    }
+
     pub(super) fn is_nothing(&self) -> bool {
         self.text.trim().is_empty() && self.pictures.is_empty()
     }

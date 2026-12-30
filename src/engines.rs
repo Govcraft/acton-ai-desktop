@@ -232,7 +232,7 @@ pub struct Loses {
 pub enum Questions {
     /// They are being asked.
     Asked,
-    /// They have been, and what came of it is kept nowhere else.
+    /// They have been, and what came of it can be shown nowhere else.
     Answered,
 }
 
@@ -305,13 +305,19 @@ impl Way {
     /// Says why the chat is not open. The folder has no engine then, unless
     /// it is because the one there [has something to do](NotHere::IsAtWork).
     pub async fn open_anew(&self, wish: Wish) -> Result<Came, NotHere> {
-        self.anew(wish, false).await
+        self.anew(wish, None, false).await
     }
 
-    async fn anew(&self, wish: Wish, without_questions: bool) -> Result<Came, NotHere> {
+    async fn anew(
+        &self,
+        wish: Wish,
+        carried: Option<OpenId>,
+        without_questions: bool,
+    ) -> Result<Came, NotHere> {
         let wish = Box::new(wish);
         self.ask(Anew {
             wish,
+            carried,
             without_questions,
         })
         .await
@@ -320,15 +326,24 @@ impl Way {
     /// Has the workers start another engine for a folder, and returns at once:
     /// what [`open_anew`](Self::open_anew) does, for a front end that shows
     /// no chat until then. The person has said by now that what came of the
-    /// folder's kept questions may go.
+    /// folder's kept questions may go. `carried` is the open chat that is
+    /// wished for, which loses nothing: it goes on in the new engine.
     #[must_use]
-    pub fn begin(&self, wish: Wish, workers: &tokio::runtime::Handle) -> Opening {
+    pub fn begin(
+        &self,
+        wish: Wish,
+        carried: Option<OpenId>,
+        workers: &tokio::runtime::Handle,
+    ) -> Opening {
         let way = self.clone();
         match wish.starts_from() {
             Ok(source) => Opening::Starting(Starting {
                 source,
                 engine: Pending(workers.spawn(async move {
-                    let came = way.anew(wish, true).await.map_err(NotHere::problem)?;
+                    let came = way
+                        .anew(wish, carried, true)
+                        .await
+                        .map_err(NotHere::problem)?;
                     let engines = None;
                     Ok(Began { engines, came })
                 })),

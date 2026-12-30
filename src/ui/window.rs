@@ -23,6 +23,7 @@ use acton_ai::session::view::Leaving;
 use acton_ai::shell;
 use acton_ai::tools::present_plan;
 use acton_ai::types::{ConversationId, ProposalId, TurnId};
+use acton_reactive::prelude::runtime::sync::watch;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp, Paste,
@@ -34,7 +35,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    App, Context, Div, DragMoveEvent, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle,
     Focusable as _, KeyBinding, PathPromptOptions, Pixels, PlatformInput, ScrollHandle,
     SharedString, StyleRefinement, Subscription, Task, Window, actions, div, point, px,
 };
@@ -50,8 +51,9 @@ use super::drops::{self, Pasted};
 use super::escape::Layer;
 use super::facts::FactsPanel;
 use super::found::{self, Finding, Found};
+use super::in_the_way;
 use super::kept::{self, KeptPage};
-use super::leaving::{self, Going, Other, Stakes};
+use super::leaving::{self, Other, Stakes};
 use super::more::More;
 use super::named::{self, Taken};
 use super::others;
@@ -86,7 +88,8 @@ use crate::chat::{
     Answer, ApprovalId, Back, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue, Returned,
     Stands as Checked, Step, TakesOver, ToolCall, Verdict, WasSent, Went, Which,
 };
-use crate::engine::{self, Engine, Next, Shutdown};
+use crate::engine::{self, Engine, Next, Opened};
+use crate::engines::{EnginesNow, Loses, Questions};
 use crate::evals::desk::EvalsBridge;
 use crate::evals::state::Whole;
 use crate::instructions::{
@@ -101,9 +104,9 @@ use crate::memory::desk::FactsBridge;
 use crate::mention;
 use crate::models::{self, Leaves, Line, Menu, Offer, Origin, Place, Running, Standing};
 use crate::moving::{self, Move, Moves, Own};
-use crate::open_chats::{Chat, OpenId, OpenNow, Runs, Seen, Stands};
+use crate::open_chats::{AtStake, Chat, OpenId, OpenNow, Runs, Seen, Stands};
 use crate::opening;
-use crate::own_model::{self, Comes, OpensHere};
+use crate::own_model::Comes;
 use crate::plan_first::{self, Guard};
 use crate::records::News;
 use crate::settings::{
@@ -111,6 +114,7 @@ use crate::settings::{
     Keep, Offer as SettingOffer, Price, SettingsView, Standing as ChangeStanding,
     Takes as SettingTakes, offer,
 };
+use crate::setup::Problem;
 use crate::skills::{self, SkillsView};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::started::StartedIn;
@@ -268,22 +272,69 @@ pub struct ChatAllowed {
     /// The other folder it goes on in, where it was started. `None` when
     /// the window stays in the folder it is in.
     pub folder: Option<PathBuf>,
-    /// How it is opened in the engine that runs, beside the chat that is
-    /// open. `None` when it takes another engine.
-    pub here: Option<OpensHere>,
 }
 
 impl EventEmitter<ChatAllowed> for ChatWindow {}
 
 /// The person asked for a chat with nothing in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NewChat {
-    /// Whether it may take another engine: the person has said yes to what
-    /// stops with the one that runs, or nothing does.
-    pub anew: bool,
-}
+pub struct NewChat;
 
 impl EventEmitter<NewChat> for ChatWindow {}
+
+/// The person wants to see the kept questions of another folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptPicked(pub Folder);
+
+impl EventEmitter<KeptPicked> for ChatWindow {}
+
+/// The person does not wait for the chat that is on its way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaysHere;
+
+impl EventEmitter<StaysHere> for ChatWindow {}
+
+/// The window closes, and everything behind it is to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closes;
+
+impl EventEmitter<Closes> for ChatWindow {}
+
+/// What the list calls a chat that is open, which it may not have yet.
+pub(super) fn name_of(chat: &Chat, listed: Option<&Listed>) -> String {
+    listed.map_or_else(
+        || {
+            let turns = turns::turns(&chat.bridge().feed.latest());
+            format::chat_title(turns::opening(&turns).as_deref())
+        },
+        format::chat_name,
+    )
+}
+
+/// The folder an engine is in, as a person writes it.
+fn folder_name(folder: &Folder) -> String {
+    in_the_way::folder(folder, chrome::home().as_deref())
+}
+
+/// A way to a page with kept questions.
+fn kept_button(
+    id: impl Into<ElementId>,
+    says: SharedString,
+    tip: impl Into<SharedString>,
+) -> Button {
+    Button::new(id)
+        .accessibility_label(says.clone())
+        .tooltip(tip)
+        .ghost()
+        .small()
+        .min_w_0()
+        .max_w_full()
+        .child(
+            h_flex()
+                .min_w_0()
+                .child(div().min_w_0().truncate().child(says)),
+        )
+}
 
 /// What can go back to an earlier message in the chat a view is of.
 const fn goes_back(view: &ChatView) -> GoesBack {
@@ -298,8 +349,10 @@ const fn goes_back(view: &ChatView) -> GoesBack {
 pub struct Behind {
     /// The window's connection to the session.
     pub bridge: Bridge,
-    /// The engine's stop.
-    pub shutdown: Shutdown,
+    /// The engine the chat is in.
+    pub opened: Arc<Opened>,
+    /// All engines that run, as they are published.
+    pub engines: watch::Receiver<EnginesNow>,
     /// What the engine can answer with.
     pub running: Running,
     /// The model that was picked and that this engine has to take in once
@@ -460,7 +513,7 @@ struct CardMoved {
 
 /// A chat the person turned away from, and the engine it is in.
 pub(super) struct TurnedFrom {
-    pub(super) shutdown: Shutdown,
+    pub(super) opened: Arc<Opened>,
     pub(super) id: OpenId,
     /// What they have seen of what it gave back to them.
     pub(super) seen: Seen,
@@ -491,7 +544,12 @@ pub struct ChatWindow {
     /// Follows them.
     _open_now: Task<()>,
     intents: Intents,
-    shutdown: Option<Shutdown>,
+    /// The engine the chat is in. `None` once it is to stop.
+    within: Option<Arc<Opened>>,
+    /// All engines that run, each with the folder it is in.
+    engines: EnginesNow,
+    /// Follows them.
+    _engines: Task<()>,
     folder: SharedString,
     /// What the engine can answer with, and what the setup offers.
     running: Running,
@@ -727,9 +785,10 @@ pub struct ChatWindow {
     /// window asks whether this one may be left for it, or whether it may
     /// be sent where the model that answers runs.
     opening: Option<Opening>,
-    /// Where else the person wants to go, while the window asks whether
-    /// this chat may be left.
-    going: Option<Going>,
+    /// Whether the window asks if the app may be closed.
+    closing: bool,
+    /// The folder an engine starts in for the chat that is on its way here.
+    starts_in: Option<Folder>,
     /// What leaving this chat now would cut short, as the engine says.
     cut_short: Option<Leaving>,
     /// Where the saved chat that is opened next may be sent without a
@@ -859,7 +918,8 @@ impl ChatWindow {
     ) -> Self {
         let Behind {
             bridge: Bridge { intents, mut feed },
-            shutdown,
+            opened,
+            engines: mut all,
             running,
             joins_again,
             gone,
@@ -888,13 +948,26 @@ impl ChatWindow {
             id,
             seen,
         } = behind;
-        let mut opened = shutdown.engine().chats().watch();
-        let open_now = opened.borrow_and_update().clone();
+        let engines = all.borrow_and_update().clone();
+        let following_the_engines = cx.spawn(async move |this, cx| {
+            while all.changed().await.is_ok() {
+                let now = all.borrow_and_update().clone();
+                let shown = this.update(cx, |this, cx| {
+                    this.engines = now;
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut chats_now = opened.engine.chats().watch();
+        let open_now = chats_now.borrow_and_update().clone();
         // The marks in the list follow the other chats, and what waits until
         // none of them works goes then.
         let following_the_others = cx.spawn_in(window, async move |this, cx| {
-            while opened.changed().await.is_ok() {
-                let now = opened.borrow_and_update().clone();
+            while chats_now.changed().await.is_ok() {
+                let now = chats_now.borrow_and_update().clone();
                 let shown = this.update_in(cx, |this, window, cx| {
                     this.follow_the_others(now, window, cx);
                 });
@@ -1196,7 +1269,9 @@ impl ChatWindow {
             open_now,
             _open_now: following_the_others,
             intents,
-            shutdown: Some(shutdown),
+            within: Some(opened),
+            engines,
+            _engines: following_the_engines,
             // The folder the window names is the one the tools work in.
             folder: chrome::folder_named(match &tools {
                 Tools::On { folder, .. } => Some(folder),
@@ -1300,7 +1375,8 @@ impl ChatWindow {
             chat_note: None,
             renaming: None,
             opening: None,
-            going: None,
+            closing: false,
+            starts_in: None,
             cut_short: view.leaving,
             opens_at: None,
             from,
@@ -1474,9 +1550,9 @@ impl ChatWindow {
         self.opens_at.clone()
     }
 
-    /// The engine that runs. `None` once the window is closing.
+    /// The engine the chat is in. `None` once that is to stop.
     pub(super) fn engine(&self) -> Option<&Engine> {
-        self.shutdown.as_ref().map(Shutdown::engine)
+        self.within.as_ref().map(|opened| &opened.engine)
     }
 
     /// Which opening of a chat this window shows.
@@ -1484,9 +1560,107 @@ impl ChatWindow {
         &self.id
     }
 
-    /// The person picked the chat they are in.
+    /// The person picked the chat they are in, or stays in it.
     pub(super) fn is_there_already(&mut self, cx: &mut Context<Self>) {
         self.fetching = false;
+        self.starts_in = None;
+        cx.notify();
+    }
+
+    /// Another chat is on its way here. `starts` is the folder an engine is
+    /// started in for it, which takes a while.
+    pub(super) fn is_leaving_for(&mut self, starts: Option<&Folder>, cx: &mut Context<Self>) {
+        self.fetching = true;
+        self.starts_in = starts.cloned();
+        cx.notify();
+    }
+
+    /// The engine for the chat the person picked did not start, in a folder
+    /// that had none.
+    pub(super) fn did_not_start(
+        &mut self,
+        why: &Problem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.does_not_leave(in_the_way::not_started(why), window, cx);
+    }
+
+    /// The chat the person picked needs another engine in its folder than
+    /// the one that runs there, and something in that one would be lost.
+    /// Where it is not known what, that went to work just then.
+    pub(super) fn is_in_the_way(
+        &mut self,
+        lost: Option<(&Folder, &Loses)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let says = lost.map_or_else(
+            || in_the_way::AT_WORK.to_owned(),
+            |(folder, loses)| {
+                let chats = loses.chats.iter();
+                let mut chats: Vec<_> = chats
+                    .map(|(chat, at)| (self.name_of(chat), at.clone()))
+                    .collect();
+                let is_here = self
+                    .engine()
+                    .and_then(|engine| self.engines.with(engine.id()))
+                    .is_some_and(|(here, _)| here == folder);
+                // This chat keeps its runs to itself while it is open.
+                let runs = self.runs.as_deref().filter(|_| is_here).map(Runs::of);
+                if let Some(runs) = runs {
+                    let id = &self.id;
+                    if !loses.chats.iter().any(|(chat, _)| chat.id() == id) {
+                        let at = AtStake {
+                            runs: Some(runs),
+                            ..AtStake::default()
+                        };
+                        chats.push((self.title(), at));
+                    }
+                }
+                in_the_way::said(&folder_name(folder), &chats, loses.questions)
+            },
+        );
+        self.does_not_leave(says, window, cx);
+    }
+
+    /// Whether turns of this chat are run again, or have been and were not
+    /// looked at.
+    pub(super) const fn has_runs(&self) -> bool {
+        self.runs.is_some()
+    }
+
+    /// No other chat comes after all, and why.
+    fn does_not_leave(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.fetching = false;
+        self.starts_in = None;
+        self.joined(window, cx);
+        self.chat_note = Some(why.into());
+        cx.notify();
+    }
+
+    /// Turns to the page with the project's kept questions.
+    pub(super) fn show_the_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(Front::Kept, window, cx);
+    }
+
+    /// Another chat of this folder went to work before the engine could be
+    /// replaced for the model the person picked. The model waits for that,
+    /// as it would have.
+    pub(super) fn waits_after_all(&mut self, agreed: Agreed, cx: &mut Context<Self>) {
+        let menu = self.menu();
+        let mut lines = menu.lines.iter();
+        let line = lines.find(|line| line.offer.choice() == agreed.choice);
+        self.queued = line.map(|line| Waiting {
+            provider: line.offer.provider.clone(),
+            name: line.offer.name.clone(),
+            gives_up: agreed.gives_up,
+        });
+        // What waits is kept for that model already.
+        self.pausing = self.queued.is_some();
+        if self.queued.is_none() {
+            self.intents.send(Intent::Hold);
+        }
         cx.notify();
     }
 
@@ -1497,12 +1671,12 @@ impl ChatWindow {
         one.is_some_and(|one| one.stands == Stands::Failed)
     }
 
-    /// The other chats that would lose something with the engine.
+    /// The other chats that would lose something if everything stopped.
     fn others_at_stake(&self) -> Vec<Other> {
         let others = self.open_now.at_stake_beside(&self.id).into_iter();
         others
             .map(|(one, at)| Other {
-                name: self.name_of(&one.chat),
+                name: self.named(&one.chat),
                 saved: one.chat.saved_as().is_some(),
                 at,
             })
@@ -1515,7 +1689,7 @@ impl ChatWindow {
         let others = self.open_now.chats.iter();
         others
             .filter(|one| *one.chat.id() != self.id && one.shows() == Stood::NeedsAnswer)
-            .map(|one| (one.chat.id().clone(), self.name_of(&one.chat)))
+            .map(|one| (one.chat.id().clone(), self.named(&one.chat)))
             .collect()
     }
 
@@ -1545,26 +1719,53 @@ impl ChatWindow {
             .collect()
     }
 
-    /// Whether something would stop in another chat with the engine.
-    fn others_work(&self) -> bool {
+    /// Whether another chat would lose something with this chat's engine:
+    /// what it is at, or the runs of a turn that nobody has looked at.
+    fn others_lose(&self) -> bool {
+        let here = self.engine().map(Engine::id);
         let others = self.open_now.at_stake_beside(&self.id);
-        others.iter().any(|(_, at)| at.is_at_work())
+        others
+            .iter()
+            .any(|(one, _)| Some(one.chat.engine()) == here)
     }
 
-    /// What the list calls a chat of the engine.
+    /// The folder another chat works in, where that is not the one of this
+    /// chat.
+    fn elsewhere(&self, chat: &Chat) -> Option<String> {
+        let here = self.engine().map(Engine::id);
+        let (folder, _) = self.engines.with(chat.engine())?;
+        (Some(chat.engine()) != here).then(|| folder_name(folder))
+    }
+
+    /// Another chat, by what the list calls it and where it works.
+    fn named(&self, chat: &Chat) -> String {
+        others::named(&self.name_of(chat), self.elsewhere(chat).as_deref())
+    }
+
+    /// What the list calls a chat that is open.
     fn name_of(&self, chat: &Chat) -> String {
         let listed = chat.saved_as().and_then(|id| self.as_listed(id));
-        listed.as_ref().map_or_else(
-            || {
-                format::chat_title(
-                    turns::opening(&turns::turns(&chat.bridge().feed.latest())).as_deref(),
-                )
-            },
-            format::chat_name,
-        )
+        name_of(chat, listed.as_ref())
     }
 
-    /// The other chats of the engine changed: one is done, or asks.
+    /// The folder a chat works in that is saved, for whoever is told of it.
+    fn folder_of(&self, id: &ChatId) -> SharedString {
+        let one = self.open_now.saved(id);
+        let here = one.and_then(|one| self.elsewhere(&one.chat));
+        // One that is done is closed, and only the list has it.
+        let done = || {
+            let listed = self.as_listed(id).filter(|_| one.is_none())?;
+            let folder = listed.folder?;
+            Some(format::folder(
+                Path::new(&*folder),
+                chrome::home().as_deref(),
+            ))
+        };
+        here.or_else(done)
+            .map_or_else(|| self.folder.clone(), SharedString::from)
+    }
+
+    /// The other chats changed: one is done, or asks.
     fn follow_the_others(&mut self, now: OpenNow, window: &Window, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.open_now, now);
         let news = others::news(
@@ -1572,8 +1773,8 @@ impl ChatWindow {
             &self.open_now.others_stand(&self.id),
         );
         // Who is at the window sees it in the list.
-        if let Some(about) = news.filter(|_| !window.is_window_active()) {
-            calling::call(about, &self.folder, cx);
+        if let Some((about, id)) = news.filter(|_| !window.is_window_active()) {
+            calling::call(about, &self.folder_of(&id), cx);
         }
         // One that failed with nothing saved is in no list.
         let mut others = self.open_now.chats.iter();
@@ -1597,7 +1798,7 @@ impl ChatWindow {
 
     /// Has the model that waits take over, once nothing it waits for runs.
     fn take_over_if_it_can(&mut self, cx: &mut Context<Self>) {
-        if self.queued.is_some() && !self.is_working() && !self.others_work() {
+        if self.queued.is_some() && !self.is_working() && !self.others_lose() {
             self.take_over(cx);
         }
     }
@@ -1605,45 +1806,15 @@ impl ChatWindow {
     /// Whether another chat is better opened in an engine that is started
     /// for it: something was changed that only the next one has, and nothing
     /// that runs would stop.
-    fn starts_over(&self, cx: &App) -> bool {
+    pub(super) fn starts_over(&self, cx: &App) -> bool {
         let waits = self.settings.waits_for_an_engine() || self.tools.missing().is_some();
         waits && !self.stakes(cx).asks()
     }
 
-    /// How a saved chat is opened in the engine that runs. `None` when it
-    /// takes another one, for its folder or for its model.
-    fn opens_beside(&self, next: &Next, started: &StartedIn, cx: &App) -> Option<OpensHere> {
-        let engine = self.engine()?;
-        if started.elsewhere().is_some() || self.starts_over(cx) {
-            return None;
-        }
-        own_model::opens_here(next.own(), &next.comes, next.effort(), &engine.listed())
-    }
-
-    /// What a new chat is opened beside. `None` when it is to have an engine
-    /// of its own.
-    pub(super) fn takes_a_new_chat(&self, cx: &App) -> Option<&Engine> {
-        self.engine().filter(|_| !self.starts_over(cx))
-    }
-
-    /// The engine that runs cannot take the new chat. Asks first when
-    /// something would stop with it.
-    pub(super) fn needs_an_engine(&mut self, cx: &mut Context<Self>) {
-        self.fetching = false;
-        cx.notify();
-        if self.stakes(cx).asks() {
-            self.asking = None;
-            self.leave_focus = cx.focus_handle();
-            self.going = Some(Going::New);
-        } else {
-            cx.emit(NewChat { anew: true });
-        }
-    }
-
     /// Turns away from the chat, which goes on without the person, for
-    /// another one in the same engine. `None` once the window is closing.
+    /// another one. `None` once the window is closing.
     pub(super) fn turn_away(&mut self, cx: &mut Context<Self>) -> Option<TurnedFrom> {
-        let shutdown = self.take_shutdown(cx)?;
+        let opened = self.take_engine(cx)?;
         if let Some(waited) = self.queued.take() {
             let next = Box::new(self.takes_over(waited));
             self.intents.send(Intent::TakeOver { next: Some(next) });
@@ -1661,7 +1832,7 @@ impl ChatWindow {
             setting: self.typed_setting(cx),
             written_in: self.written_in(),
             written: self.in_the_box(cx),
-            shutdown,
+            opened,
             id: self.id.clone(),
             seen: Seen {
                 returned: self.given_back,
@@ -1686,12 +1857,12 @@ impl ChatWindow {
         }
     }
 
-    /// Hands over the engine's stop, for whoever replaces this chat with
-    /// another. The window says it is closing from then on.
-    pub(super) fn take_shutdown(&mut self, cx: &mut Context<Self>) -> Option<Shutdown> {
+    /// Lets go of the engine, for whoever replaces this chat with another.
+    /// The window says it is closing from then on.
+    pub(super) fn take_engine(&mut self, cx: &mut Context<Self>) -> Option<Arc<Opened>> {
         self.keep_now(cx);
         cx.notify();
-        self.shutdown.take()
+        self.within.take()
     }
 
     /// Goes on with a saved chat. The shell takes it from here: it reads
@@ -1699,7 +1870,7 @@ impl ChatWindow {
     /// to [`read`](Self::read). What runs here goes on, also without the
     /// person.
     pub(super) fn open_saved(&mut self, chat: &Listed, cx: &mut Context<Self>) {
-        if self.is_moving() || self.fetching || self.shutdown.is_none() {
+        if self.is_moving() || self.fetching || self.within.is_none() {
             return;
         }
         self.confirming = None;
@@ -1707,22 +1878,22 @@ impl ChatWindow {
         self.chat_note = None;
         // A chat that was being asked about is let go.
         self.opening = None;
-        self.going = None;
+        self.closing = false;
         self.fetching = true;
         cx.notify();
         cx.emit(ChatPicked(chat.clone()));
     }
 
-    /// Goes to another chat of the engine, whether the list of saved ones
+    /// Goes to another chat that is open, whether the list of saved ones
     /// has it by now or not.
     pub(super) fn go_to(&mut self, id: &OpenId, cx: &mut Context<Self>) {
         let one = self.open_now.opened(id);
         let saved = one.and_then(|one| one.chat.saved_as());
         if let Some(listed) = saved.and_then(|id| self.as_listed(id)) {
             self.open_saved(&listed, cx);
-        } else if !self.is_moving() && !self.fetching && self.shutdown.is_some() {
+        } else if !self.is_moving() && !self.fetching && self.within.is_some() {
             self.opening = None;
-            self.going = None;
+            self.closing = false;
             self.chat_note = None;
             self.fetching = true;
             cx.notify();
@@ -1740,9 +1911,8 @@ impl ChatWindow {
     /// person is asked, as the picker asks, unless the chat's own record
     /// says that its latest question was answered from the same place.
     /// They are asked too when the chat can't go on in the folder it was
-    /// started in, and when it takes another engine while something still
-    /// runs in this one. Nothing is sent and no engine is started on the
-    /// chat until they say yes.
+    /// started in. Nothing is sent and no engine is started on the chat until
+    /// they say yes.
     pub(super) fn read(
         &mut self,
         listed: Listed,
@@ -1756,19 +1926,16 @@ impl ChatWindow {
         let last = reopened.last_sent();
         let leaves = self.opens_away(&next.comes, last.as_ref());
         let lost = matches!(started, StartedIn::Lost(_));
-        let here = self.opens_beside(&next, &started, cx);
-        let stops = here.is_none() && self.stakes(cx).asks();
-        if leaves.is_none() && !stops && !lost {
+        if leaves.is_none() && !lost {
             self.opens_at = next.comes.lets_to(last.as_ref());
             return Some(ChatAllowed {
                 reopened,
                 folder: started.elsewhere().map(Path::to_path_buf),
-                here,
             });
         }
         // One question at a time.
         self.asking = None;
-        self.going = None;
+        self.closing = false;
         self.leave_focus = cx.focus_handle();
         self.opening = Some(Opening {
             listed,
@@ -1797,7 +1964,7 @@ impl ChatWindow {
     }
 
     /// The person's answer to whether a saved chat may be gone on with,
-    /// although something here stops or the model that answers would be
+    /// although its folder can't be used or the model that answers would be
     /// sent all of it somewhere new. A no lets go of the chat.
     fn settle_opening(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(asked) = self.opening.take() else {
@@ -1805,7 +1972,7 @@ impl ChatWindow {
         };
         self.focus_the_box(window, cx);
         cx.notify();
-        if !send || self.is_moving() || self.shutdown.is_none() {
+        if !send || self.is_moving() || self.within.is_none() {
             self.joined(window, cx);
             return;
         }
@@ -1813,7 +1980,6 @@ impl ChatWindow {
         // The disk may be a slow one, so the window looks beside its own
         // work, and the chat is on its way here until then.
         self.fetching = true;
-        let agreed = self.stops_for(&asked, cx);
         let before = asked.started.clone();
         let next = asked.next.clone();
         let looking = cx.background_spawn(async move { (before.again(), next.again()) });
@@ -1821,7 +1987,7 @@ impl ChatWindow {
             let (started, next) = looking.await;
             let asked = Opening { next, ..asked };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.open_in(asked, started, agreed, window, cx);
+                this.open_in(asked, started, window, cx);
             });
         })
         .detach();
@@ -1829,25 +1995,18 @@ impl ChatWindow {
 
     /// Goes on with the chat the person said yes to, now that its folder
     /// was looked at. Asks again when something is not as the question
-    /// said. `agreed` says whether the question named something that stops.
+    /// said.
     fn open_in(
         &mut self,
         asked: Opening,
         started: StartedIn,
-        agreed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.fetching = false;
         cx.notify();
-        if self.is_moving() || self.shutdown.is_none() {
+        if self.is_moving() || self.within.is_none() {
             self.joined(window, cx);
-            return;
-        }
-        // The question shows what stops as it is now.
-        if !agreed && self.stops_for(&asked, cx) {
-            self.leave_focus = cx.focus_handle();
-            self.opening = Some(asked);
             return;
         }
         if started != asked.started {
@@ -1876,85 +2035,54 @@ impl ChatWindow {
             }
             None => {
                 self.opens_at = asked.next.comes.lets_to(asked.last.as_ref());
-                let here = self.opens_beside(&asked.next, &started, cx);
                 if let Some(reopened) = asked.reopened.go_on() {
                     cx.emit(ChatAllowed {
                         reopened,
                         folder: started.elsewhere().map(Path::to_path_buf),
-                        here,
                     });
                 }
             }
         }
     }
 
-    /// Whether something stops when the chat that is asked about is opened.
-    fn stops_for(&self, asked: &Opening, cx: &App) -> bool {
-        let here = self.opens_beside(&asked.next, &asked.started, cx);
-        here.is_none() && self.stakes(cx).asks()
-    }
-
     /// Starts a chat with nothing in it, unless this is one. What runs here
     /// goes on, so nothing is asked.
     pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
-        if self.turns.is_empty() || !self.can_open_another() || self.shutdown.is_none() {
+        if self.turns.is_empty() || !self.can_open_another() || self.within.is_none() {
             return;
         }
         // A saved chat that was being asked about is let go.
         self.opening = None;
-        self.going = None;
+        self.closing = false;
         self.chat_note = None;
         self.fetching = true;
         cx.notify();
-        cx.emit(NewChat { anew: false });
+        cx.emit(NewChat);
     }
 
-    /// Leaves this chat for another engine, after a question when that would
-    /// stop something.
-    fn go(&mut self, to: Going, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_moving() || self.fetching || self.shutdown.is_none() {
+    /// Starts a chat in another folder, or without tools. What runs here goes
+    /// on. The folder is looked at first. The disk may be a slow one, so that
+    /// is done beside the window's own work.
+    fn go_in(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_another() || self.within.is_none() {
             return;
         }
         // A saved chat that was being asked about is let go.
         self.opening = None;
-        if self.stakes(cx).asks() {
-            // One question at a time.
-            self.asking = None;
-            self.leave_focus = cx.focus_handle();
-            self.going = Some(to);
-            cx.notify();
-        } else {
-            self.gone(to, false, window, cx);
-        }
-    }
-
-    /// Tells whoever listens where the person goes. A folder is looked at
-    /// first. The disk may be a slow one, so that is done beside the
-    /// window's own work. `agreed` says whether the person said yes to what
-    /// stops here.
-    fn gone(&mut self, to: Going, agreed: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.going = None;
-        let folder = match to {
-            Going::New => return cx.emit(NewChat { anew: true }),
-            Going::Close => return self.close(cx),
-            Going::Folder(Err(none)) => return cx.emit(FolderChosen(Err(none))),
-            Going::Folder(Ok(folder)) => folder,
-        };
+        self.closing = false;
+        self.chat_note = None;
         self.fetching = true;
         cx.notify();
-        let looking = cx.background_spawn(async move { engine::folder_here(Some(&folder)) });
+        let looking = cx.background_spawn(async move {
+            folder.and_then(|folder| engine::folder_here(Some(&folder)))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let folder = looking.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.fetching = false;
-                cx.notify();
-                if this.is_moving() || this.shutdown.is_none() {
+                if this.is_moving() || this.within.is_none() {
+                    this.fetching = false;
+                    cx.notify();
                     this.joined(window, cx);
-                } else if !agreed && this.stakes(cx).asks() {
-                    // Something was started meanwhile.
-                    this.asking = None;
-                    this.leave_focus = cx.focus_handle();
-                    this.going = Some(Going::Folder(folder));
                 } else {
                     cx.emit(FolderChosen(folder));
                 }
@@ -1963,24 +2091,23 @@ impl ChatWindow {
         .detach();
     }
 
-    /// The person's answer to whether this chat may be left. The question
+    /// The person's answer to whether the app may be closed. The question
     /// named what runs as it stood, so a yes counts for all of it.
-    fn settle_going(&mut self, leave: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(to) = self.going.take() else {
+    fn settle_closing(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.closing) {
             return;
-        };
+        }
         self.focus_the_box(window, cx);
         cx.notify();
-        let can = !self.is_moving() || to == Going::Close;
-        if leave && can && self.shutdown.is_some() {
-            self.gone(to, true, window, cx);
+        if close && self.within.is_some() {
+            self.close(cx);
         } else {
             self.joined(window, cx);
         }
     }
 
-    /// What is at stake when the engine stops now, in this chat and in the
-    /// others.
+    /// What is at stake when everything stops now, in this chat, in the
+    /// others and with the kept questions of other folders.
     fn stakes(&self, cx: &App) -> Stakes<'_> {
         Stakes {
             leaving: self.cut_short.as_ref(),
@@ -1989,6 +2116,10 @@ impl ChatWindow {
             compared: self.compared(cx),
             runs: self.runs.as_deref().map(Runs::of),
             others: self.others_at_stake(),
+            kept: self
+                .kept_elsewhere()
+                .map(|(folder, stand)| (folder_name(folder), stand))
+                .collect(),
         }
     }
 
@@ -1996,6 +2127,22 @@ impl ChatWindow {
     /// behind the engine that runs. That goes with the engine.
     fn compared(&self, cx: &App) -> Option<Whole> {
         self.kept.as_ref()?.read(cx).at_stake()
+    }
+
+    /// The other folders that have something of their kept questions, and how
+    /// these stand.
+    fn kept_elsewhere(&self) -> impl Iterator<Item = (&Folder, Questions)> {
+        let here = self.engine().map(Engine::id);
+        let there = here.map(|here| self.engines.questions_beside(here));
+        there.into_iter().flatten()
+    }
+
+    /// What a new engine in this folder would cost of the kept questions.
+    fn kept_goes(&self, cx: &App) -> Option<String> {
+        self.compared(cx).map(leaving::comparison).or_else(|| {
+            let stand = Questions::of(self.engine()?)?;
+            Some(leaving::kept_here(stand).to_owned())
+        })
     }
 
     /// Whether the chat goes back or to another engine just now. It can't
@@ -2152,7 +2299,7 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.go(Going::Folder(Ok(folder)), window, cx);
+                this.go_in(Ok(folder), window, cx);
             });
         })
         .detach();
@@ -2167,7 +2314,7 @@ impl ChatWindow {
                 .with_the_sign_in(self.settings.keeps_the_sign_in()),
             self.signed.as_ref(),
             &self.answers.provider,
-            self.is_working() || self.others_work(),
+            self.is_working() || self.others_lose(),
         )
         .held_to(&self.caps)
         .reasoning(|provider| self.settings.effort_of(provider))
@@ -2247,7 +2394,7 @@ impl ChatWindow {
         let busy = self.fetching
             || self.leaving.is_some()
             || self.opening.is_some()
-            || self.going.is_some()
+            || self.closing
             || self.asking.is_some();
         if busy && self.kept_for().is_some() {
             return;
@@ -3075,7 +3222,7 @@ impl ChatWindow {
         // A question about a saved chat named the model that answers. It
         // is asked again for whatever answers when the chat is picked.
         self.opening = None;
-        self.going = None;
+        self.closing = false;
         cx.notify();
         self.has_read_about_models();
         if self.kept_for().is_none() {
@@ -3144,10 +3291,11 @@ impl ChatWindow {
     /// does not take, and the person agreed to do without, goes first: the
     /// chat does not go to a model that lacks its effort.
     ///
-    /// A model that takes another engine ends a comparison that runs. The
-    /// person is asked about that first, unless they `agreed` to it.
+    /// A model that takes another engine ends the asking of kept questions,
+    /// and what came of it goes too. The person is asked about that first,
+    /// unless they `agreed` to it.
     fn hand_to(&mut self, line: &Line, gives_up: Own, agreed: bool, cx: &mut Context<Self>) {
-        if !agreed && line.standing == Standing::Restart && self.compared(cx).is_some() {
+        if !agreed && line.standing == Standing::Restart && self.kept_goes(cx).is_some() {
             self.leave_focus = cx.focus_handle();
             self.asking = Some(NextModel {
                 offer: line.offer.clone(),
@@ -3543,12 +3691,12 @@ impl ChatWindow {
         let home = chrome::home();
         let home = home.as_deref();
         let says = moved::said(from, &self.tools, home)?;
-        let to = Going::Folder(from.clone());
+        let to = from.clone();
         let back = Button::new("moved-back")
             .label(moved::back(from, self.tools_folder(), home))
             .outline()
-            .disabled(self.is_moving() || self.fetching)
-            .on_click(cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)));
+            .disabled(!self.can_open_another())
+            .on_click(cx.listener(move |this, _, window, cx| this.go_in(to.clone(), window, cx)));
         let read = Button::new("moved-ok")
             .label("OK")
             .accessibility_label("Put the note about the folder away")
@@ -3580,10 +3728,23 @@ impl ChatWindow {
         Some(line_above(back::not_opened(why), palette.warn, [again]))
     }
 
+    /// That an engine starts for the chat that is on its way here. The person
+    /// can go on in this one until then, or stay.
+    fn leaving_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let folder = self.starts_in.as_ref()?;
+        let stay = Button::new("leaving-stay")
+            .label("Stay here")
+            .tooltip("The other chat is not shown when it is there.")
+            .outline()
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(StaysHere)));
+        let says = in_the_way::starts(folder, chrome::home().as_deref());
+        Some(line_above(says, palette.mute, [stay]))
+    }
+
     /// That another chat waits for an answer, with the way there.
     fn others_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let asking = self.others_that_ask();
-        let names: Vec<&str> = asking.iter().map(|(_, name)| name.as_str()).collect();
+        let names: Vec<&str> = asking.iter().map(|(_, name)| &**name).collect();
         let says = others::ask(&names)?;
         let (id, name) = asking.first().cloned()?;
         let there = Button::new("others-ask")
@@ -3644,7 +3805,7 @@ impl ChatWindow {
     fn again_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let (again, since) = self.again.as_ref()?;
         // One question at a time.
-        if self.asking.is_some() || self.opening.is_some() || self.going.is_some() {
+        if self.asking.is_some() || self.opening.is_some() || self.closing {
             return None;
         }
         let model = again.name();
@@ -3867,10 +4028,8 @@ impl ChatWindow {
     /// question about a tool call.
     fn leave_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         if let Some(asked) = &self.opening {
-            // A saved chat that was picked, before it is opened: what stops
-            // here, where its tools would work, where it would be sent, or
-            // all of it.
-            let stakes = self.stakes(cx);
+            // A saved chat that was picked, before it is opened: where its
+            // tools would work, where it would be sent, or both.
             let leaves = asked.leaves.as_ref();
             let (here, home) = (self.tools_folder(), chrome::home());
             let home = home.as_deref();
@@ -3878,8 +4037,6 @@ impl ChatWindow {
                 StartedIn::Lost(lost) => Some(lost),
                 StartedIn::Here | StartedIn::Elsewhere(_) => None,
             };
-            let restarts = self.opens_beside(&asked.next, &asked.started, cx).is_none();
-            let stops = restarts && (stakes.asks() || (leaves.is_none() && !asked.was_lost));
             let is_back = (asked.was_lost && lost.is_none()).then(|| moved::BACK.to_owned());
             let folder = lost.map(|lost| moved::lost(lost, here, home));
             let moves = asked
@@ -3895,20 +4052,16 @@ impl ChatWindow {
                     last.as_ref(),
                 )
             });
-            let said = stops
-                .then(|| stakes.said())
+            let said = folder
                 .into_iter()
                 .flatten()
-                .chain(folder.into_iter().flatten())
                 .chain(is_back)
                 .chain(moves)
                 .chain(sent);
-            let yes = match (stops, leaves) {
-                _ if lost.is_some() => moved::open_here(here, stops, leaves.is_some(), home),
-                (true, Some(_)) => "Leave and send the chat there".to_owned(),
-                (true, None) => "Leave and open the chat".to_owned(),
-                (false, Some(_)) => "Send the chat there".to_owned(),
-                (false, None) => "Open the chat".to_owned(),
+            let yes = match leaves {
+                _ if lost.is_some() => moved::open_here(here, leaves.is_some(), home),
+                Some(_) => "Send the chat there".to_owned(),
+                None => "Open the chat".to_owned(),
             };
             let send = Button::new("open-send")
                 .track_focus(&self.leave_focus)
@@ -3916,11 +4069,7 @@ impl ChatWindow {
                 .small()
                 .on_click(cx.listener(|this, _, window, cx| this.settle_opening(true, window, cx)));
             let stay = Button::new("open-stay")
-                .label(if stops {
-                    "Stay here"
-                } else {
-                    "Leave it closed"
-                })
+                .label("Leave it closed")
                 .outline()
                 .small()
                 .on_click(
@@ -3928,27 +4077,29 @@ impl ChatWindow {
                 );
             return Some(Self::question(said, send, stay, palette));
         }
-        if let Some(to) = &self.going {
-            let leave = Button::new("going-leave")
+        if self.closing {
+            let leave = Button::new("closing-close")
                 .track_focus(&self.leave_focus)
-                .label(to.yes())
+                .label("Close the app")
                 .small()
-                .on_click(cx.listener(|this, _, window, cx| this.settle_going(true, window, cx)));
-            let stay = Button::new("going-stay")
+                .on_click(cx.listener(|this, _, window, cx| this.settle_closing(true, window, cx)));
+            let stay = Button::new("closing-stay")
                 .label("Stay here")
                 .outline()
                 .small()
-                .on_click(cx.listener(|this, _, window, cx| this.settle_going(false, window, cx)));
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.settle_closing(false, window, cx)),
+                );
             return Some(Self::question(self.stakes(cx).said(), leave, stay, palette));
         }
         let NextModel { offer, means } = self.asking.as_ref()?;
         let menu = self.menu();
         let line = menu.line(&offer.provider);
         let restarts = line.is_some_and(|line| line.standing == Standing::Restart);
-        let stops = restarts.then(|| self.compared(cx)).flatten();
+        let stops = restarts.then(|| self.kept_goes(cx)).flatten();
         let said = format::move_question(offer, *means, self.turns.len())
             .into_iter()
-            .chain(stops.map(leaving::comparison));
+            .chain(stops);
         let yes = if means.elsewhere {
             "Send the chat there".to_owned()
         } else {
@@ -4314,7 +4465,7 @@ impl ChatWindow {
 
     /// The question `F6` leads to, of all that are on the screen.
     fn first_question(&self) -> Option<ToAnswer> {
-        let leaving = self.opening.is_some() || self.going.is_some() || self.asking.is_some();
+        let leaving = self.opening.is_some() || self.closing || self.asking.is_some();
         let waiting = OnScreen {
             asked: self.first_asked(),
             leaving,
@@ -4994,10 +5145,15 @@ impl ChatWindow {
     }
 
     /// The other chats in which something waits that was not sent: what the
-    /// window has put by, and what the engine kept.
+    /// window has put by, and what the engine kept. What it kept of the
+    /// chats that were open since is known better by now: what waited in one
+    /// may have been sent.
     fn waits_elsewhere(&self) -> HashSet<WrittenIn> {
         let chats = self.saved.chats.iter();
-        let kept = chats.filter(|chat| self.kept_of.contains(&chat.conversation));
+        let kept = chats.filter(|chat| {
+            let waits = self.open_now.has_waiting(&chat.id);
+            waits.unwrap_or_else(|| self.kept_of.contains(&chat.conversation))
+        });
         let kept = kept.map(|chat| Some(chat.id.clone()));
         self.waits_in.iter().cloned().chain(kept).collect()
     }
@@ -5552,9 +5708,7 @@ impl ChatWindow {
             }
             Layer::Skill => self.skills.asks(),
             Layer::Models => self.listing,
-            Layer::Leaving => {
-                self.opening.is_some() || self.going.is_some() || self.asking.is_some()
-            }
+            Layer::Leaving => self.opening.is_some() || self.closing || self.asking.is_some(),
             Layer::Back => self.back.is_some(),
             Layer::Answer => self.is_working(),
         }
@@ -5594,8 +5748,8 @@ impl ChatWindow {
     fn stay_in_the_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.opening.is_some() {
             self.settle_opening(false, window, cx);
-        } else if self.going.is_some() {
-            self.settle_going(false, window, cx);
+        } else if self.closing {
+            self.settle_closing(false, window, cx);
         } else {
             self.settle(false, window, cx);
         }
@@ -5604,7 +5758,7 @@ impl ChatWindow {
     /// The person closes the window. Asks first when that would stop
     /// something, here or in another chat.
     fn ask_to_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shutdown.is_none() || !self.stakes(cx).asks() {
+        if self.within.is_none() || !self.stakes(cx).asks() {
             self.close(cx);
             return;
         }
@@ -5614,24 +5768,16 @@ impl ChatWindow {
         self.asking = None;
         self.leave_focus = cx.focus_handle();
         self.leave_focus.focus(window, cx);
-        self.going = Some(Going::Close);
+        self.closing = true;
         cx.notify();
     }
 
-    /// Stops everything behind the window, then quits. Asking twice does
-    /// nothing more.
+    /// Has everything behind the window stop, and says so until the app
+    /// quits. Asking twice does nothing more.
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
-        self.keep_now(cx);
-        let Some(shutdown) = self.shutdown.take() else {
-            return;
-        };
-        let stopped = shutdown.begin();
-        cx.spawn(async move |_, cx| {
-            stopped.await;
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
-        cx.notify();
+        if self.take_engine(cx).is_some() {
+            cx.emit(Closes);
+        }
     }
 
     /// The open chat as the list has it, once its first turn is saved.
@@ -5682,7 +5828,6 @@ impl ChatWindow {
                 self.calls.standing
             },
             moving: self.is_moving(),
-            asks: self.stakes(cx).asks(),
             confirming: self.confirming.as_ref(),
             renaming: self
                 .renaming
@@ -5732,6 +5877,7 @@ impl ChatWindow {
                 }),
             )
             .children(self.way_to_the_kept(cx))
+            .children(self.ways_to_the_others(cx))
             .child(sidebar::panel(&shown, palette, cx))
             .children(self.account.clone().map(|panel| {
                 div()
@@ -5873,24 +6019,35 @@ impl ChatWindow {
         Some(page::frame_with(&page, edges, body, palette, cx))
     }
 
+    /// The ways to the kept questions of other folders that have something of
+    /// them. Nothing else leads there once the last chat of a folder is
+    /// closed.
+    fn ways_to_the_others(&self, cx: &Context<Self>) -> Vec<gpui_kit::Div> {
+        let others = self.kept_elsewhere().enumerate();
+        others
+            .map(|(nth, (folder, stand))| {
+                let (says, all) = kept::way_there(&folder_name(folder), stand);
+                let to = folder.clone();
+                h_flex().min_w_0().child(
+                    kept_button(("kept-elsewhere", nth), says, all)
+                        .disabled(!self.can_open_another())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.opening = None;
+                            this.closing = false;
+                            cx.emit(KeptPicked(to.clone()));
+                        })),
+                )
+            })
+            .collect()
+    }
+
     /// The way to that page, under the project's folder, where the chat has
     /// a project.
     fn way_to_the_kept(&self, cx: &Context<Self>) -> Option<gpui_kit::Div> {
         let way_in = self.kept.as_ref()?.read(cx).way_in();
         Some(
             h_flex().min_w_0().child(
-                Button::new("kept-questions")
-                    .accessibility_label(way_in.clone())
-                    .tooltip(kept::WAY_IN_TIP)
-                    .ghost()
-                    .small()
-                    .min_w_0()
-                    .max_w_full()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .child(div().min_w_0().truncate().child(way_in)),
-                    )
+                kept_button("kept-questions", way_in.into(), kept::WAY_IN_TIP)
                     .selected(self.front == Front::Kept)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_kept(window, cx))),
             ),
@@ -6344,7 +6501,7 @@ impl ChatWindow {
             effort = format!("{effort} · {temperature}");
         }
         let place = answering.map(|offer| format::whereabouts(&offer.place));
-        let now = if self.shutdown.is_none() {
+        let now = if self.within.is_none() {
             "Closing".to_owned()
         } else {
             self.turns
@@ -6570,6 +6727,7 @@ impl Render for ChatWindow {
                                 cx,
                             ))
                             .children(self.failed_note(palette, cx))
+                            .children(self.leaving_note(palette, cx))
                             .children(self.others_note(palette, cx))
                             .children(self.beside_note(palette, cx))
                             .children(self.leave_question(palette, cx))

@@ -1,9 +1,8 @@
-//! What the window says before the engine stops while something still runs.
+//! What the window says before the app is closed while something still runs.
 //!
-//! Going to another chat stops nothing. Closing the app does, and so does
-//! anything that needs another engine: another folder, or a model or a
-//! setting this one does not have. Then every chat is named in which
-//! something ends before its time, or is lost before the person saw it.
+//! Going to another chat stops nothing, in whatever folder that is. Closing
+//! the app does. Then every chat is named in which something ends before its
+//! time, or is lost before the person saw it.
 //!
 //! What stopping cuts short is the engine's to say ([`Leaving`]), as for the
 //! `acton-ai` command. Here is when that needs a question, and the words.
@@ -12,36 +11,15 @@ use acton_ai::session::view::Leaving;
 use acton_ai::shell::MARK;
 
 use super::format;
+use crate::engines::Questions;
 use crate::evals::state::Whole;
 use crate::open_chats::{AtStake, Runs, cuts_something_short};
-use crate::trust::{Folder, shown};
+use crate::trust::shown;
 
-/// Where the person goes when the engine stops, when that is no saved chat.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Going {
-    /// To a new chat in the same folder.
-    New,
-    /// To a new chat with the tools in this folder, or with none.
-    Folder(Folder),
-    /// Out of the app.
-    Close,
-}
-
-impl Going {
-    /// What the button says that goes there.
-    pub(super) const fn yes(&self) -> &'static str {
-        match self {
-            Self::New | Self::Folder(Err(_)) => "Leave and start a new chat",
-            Self::Folder(Ok(_)) => "Leave and use the folder",
-            Self::Close => "Close the app",
-        }
-    }
-}
-
-/// Another chat of the engine that would lose something.
+/// Another chat that would lose something.
 #[derive(Clone, Debug)]
 pub(super) struct Other {
-    /// What the list calls it.
+    /// What the list calls it, and [where it is](super::others::named).
     pub(super) name: String,
     /// Whether it is saved.
     pub(super) saved: bool,
@@ -71,11 +49,11 @@ impl Other {
             (true, false) => "",
             (false, _) => " That chat is not saved.",
         };
-        format!("In \"{}\" {}.{after}", self.name, stops.join(", and "))
+        format!("In {} {}.{after}", self.name, stops.join(", and "))
     }
 }
 
-/// What is at stake when the engine stops.
+/// What is at stake when everything stops.
 #[derive(Clone, Debug)]
 pub(super) struct Stakes<'a> {
     /// What the engine says leaving would cut short or leave undone.
@@ -92,13 +70,15 @@ pub(super) struct Stakes<'a> {
     pub(super) runs: Option<Runs>,
     /// The other chats that lose something.
     pub(super) others: Vec<Other>,
+    /// The other folders that have something of their kept questions.
+    pub(super) kept: Vec<(String, Questions)>,
 }
 
 impl Stakes<'_> {
     /// Whether the person is asked first. What only waits is kept with its
     /// chat, so nothing is lost with it.
     pub(super) fn asks(&self) -> bool {
-        self.stops_here() || !self.others.is_empty()
+        self.stops_here() || !self.others.is_empty() || !self.kept.is_empty()
     }
 
     /// Whether something stops in the chat that is open, or is lost there.
@@ -130,7 +110,8 @@ impl Stakes<'_> {
             "Nothing runs in this chat any more."
         };
         // The other chats speak for themselves.
-        let stands = (self.stops_here() || self.others.is_empty()).then(|| stands.to_owned());
+        let stands = (self.stops_here() || (self.others.is_empty() && self.kept.is_empty()))
+            .then(|| stands.to_owned());
         let answer = leaving.turn.as_ref().map(|_| {
             if self.saved {
                 "The answer stops. What is there by then is saved.".to_owned()
@@ -150,7 +131,32 @@ impl Stakes<'_> {
             .chain([waiting(leaving.waiting.len()), next])
             .flatten()
             .chain(self.others.iter().map(Other::said))
+            .chain(
+                self.kept
+                    .iter()
+                    .map(|(folder, stand)| kept_there(folder, *stand)),
+            )
             .collect()
+    }
+}
+
+/// What becomes of the kept questions of another folder.
+fn kept_there(folder: &str, stand: Questions) -> String {
+    match stand {
+        Questions::Asked => format!("The kept questions of {folder} are not asked any further."),
+        Questions::Answered => {
+            format!("The result of the kept questions of {folder} can't be shown again.")
+        }
+    }
+}
+
+/// The same for this folder, when its engine starts again.
+pub(super) const fn kept_here(stand: Questions) -> &'static str {
+    match stand {
+        Questions::Asked => "The kept questions are not asked any further.",
+        Questions::Answered => {
+            "The result of the kept questions goes with that. It can't be shown again."
+        }
     }
 }
 
@@ -243,6 +249,7 @@ mod tests {
 
     use super::*;
     use crate::chat::EntryId;
+    use crate::ui::others;
 
     fn stakes(leaving: &Leaving) -> Stakes<'_> {
         Stakes {
@@ -252,6 +259,7 @@ mod tests {
             compared: None,
             runs: None,
             others: Vec::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -274,6 +282,7 @@ mod tests {
             compared: None,
             runs: None,
             others: Vec::new(),
+            kept: Vec::new(),
         };
         assert!(!nothing.asks());
         let compares = Stakes {
@@ -335,6 +344,7 @@ mod tests {
                 compared: Some(Whole { models, of: 4 }),
                 runs: None,
                 others: Vec::new(),
+                kept: Vec::new(),
             };
             compares.said()
         };
@@ -438,14 +448,29 @@ mod tests {
             compared: None,
             runs: None,
             others: Vec::new(),
+            kept: Vec::new(),
         };
         assert_eq!(over.said(), ["Nothing runs in this chat any more."]);
     }
 
     #[test]
+    fn a_result_in_another_folder_is_asked_about() {
+        let leaving = Leaving::default();
+        let result = Stakes {
+            kept: vec![("~/site".to_owned(), Questions::Answered)],
+            ..stakes(&leaving)
+        };
+        assert!(result.asks());
+        assert_eq!(
+            result.said(),
+            ["The result of the kept questions of ~/site can't be shown again."]
+        );
+    }
+
+    #[test]
     fn each_other_chat_is_named_with_what_stops_in_it() {
-        let other = |name: &str, saved, leaving| Other {
-            name: name.to_owned(),
+        let other = |name: &str, saved: bool, leaving| Other {
+            name: others::named(name, (!saved).then_some("~/site")),
             saved,
             at: AtStake {
                 leaving,
@@ -474,6 +499,7 @@ mod tests {
             compared: None,
             runs: None,
             others,
+            kept: vec![("~/site".to_owned(), Questions::Asked)],
         };
         assert!(stops.asks());
         assert_eq!(
@@ -484,7 +510,8 @@ mod tests {
                 "In \"Wait a bit\" !sleep 60 is stopped.",
                 "In \"Run it again\" the runs of a turn stop.",
                 "In \"Ran it again\" the result of the runs of a turn is lost.",
-                "In \"New chat\" the answer stops. That chat is not saved.",
+                "In \"New chat\" (~/site) the answer stops. That chat is not saved.",
+                "The kept questions of ~/site are not asked any further.",
             ]
         );
         let here = running(&[]);
@@ -493,6 +520,6 @@ mod tests {
             ..stops
         };
         assert_eq!(both.said()[0], "An answer is still arriving in this chat.");
-        assert_eq!(both.said().len(), 7);
+        assert_eq!(both.said().len(), 8);
     }
 }

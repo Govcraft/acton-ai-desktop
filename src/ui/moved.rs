@@ -104,23 +104,16 @@ pub(super) fn lost(lost: &Lost, here: Option<&Path>, home: Option<&Path>) -> [St
 }
 
 /// What the button says that opens a chat whose own folder can't be used.
-/// `leaves` is whether something stops here for it, and `sends` whether all
-/// of the chat then goes somewhere new.
-pub(super) fn open_here(
-    here: Option<&Path>,
-    leaves: bool,
-    sends: bool,
-    home: Option<&Path>,
-) -> String {
+/// `sends` is whether all of the chat then goes somewhere new.
+pub(super) fn open_here(here: Option<&Path>, sends: bool, home: Option<&Path>) -> String {
     let open = here.map_or_else(
         || "open it without tools".to_owned(),
         |here| format!("open it in {}", name(here, home)),
     );
-    let said = match (leaves, sends) {
-        (false, false) => open,
-        (true, false) => format!("leave and {open}"),
-        (false, true) => format!("{open} and send it there"),
-        (true, true) => format!("leave, {open} and send it there"),
+    let said = if sends {
+        format!("{open} and send it there")
+    } else {
+        open
     };
     let mut letters = said.chars();
     letters.next().map_or_else(String::new, |first| {
@@ -242,17 +235,9 @@ mod tests {
     #[test]
     fn the_button_says_all_that_a_yes_does() {
         let here = at("acton-ai");
-        let says = |leaves, sends| open_here(Some(&here), leaves, sends, home());
-        assert_eq!(says(false, false), "Open it in acton-ai");
-        assert_eq!(says(true, false), "Leave and open it in acton-ai");
-        assert_eq!(says(false, true), "Open it in acton-ai and send it there");
-        assert_eq!(
-            says(true, true),
-            "Leave, open it in acton-ai and send it there"
-        );
-        assert_eq!(
-            open_here(None, false, false, home()),
-            "Open it without tools"
-        );
+        let says = |sends| open_here(Some(&here), sends, home());
+        assert_eq!(says(false), "Open it in acton-ai");
+        assert_eq!(says(true), "Open it in acton-ai and send it there");
+        assert_eq!(open_here(None, false, home()), "Open it without tools");
     }
 }

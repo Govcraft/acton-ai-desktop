@@ -457,7 +457,7 @@ impl KeptPage {
                     .gap(space::S3)
                     .child(headline(came, warns, palette))
                     .children(sums)
-                    .child(h_flex().child(Self::again(cx))),
+                    .child(h_flex().child(Self::clear(cx))),
             )
             .children(self.side_by_side(plan, over, has_columns, palette, cx))
             .children(Self::shows(plan, over, palette))

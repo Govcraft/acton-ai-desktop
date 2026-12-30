@@ -17,10 +17,14 @@ use super::first_model::FirstModelPanel;
 use super::reveal::Reveal;
 use super::wordmark::wordmark;
 use super::{format, scrolls, transcript};
+use super::{in_the_way, others};
 use crate::account::{AccountBridge, Choice};
 use crate::first_model;
+use crate::library::Listed;
+use crate::open_chats::OpenId;
 use crate::setup::{self, Problem};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
+use crate::trust::Folder;
 
 /// What the window says about a problem, as Markdown. The file names and the
 /// example are code, so they can be selected and copied exactly.
@@ -185,13 +189,36 @@ fn quoted(reason: &str) -> String {
 }
 
 /// What came before a start that failed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Before {
     /// A chat waits for a model: the one it was handed to did not start.
     pub keeps_chat: bool,
     /// The start was one more try of the one before it.
     pub tried_again: bool,
+    /// The chats that are open in other folders.
+    pub others: Vec<Elsewhere>,
 }
+
+/// A chat that is open in another folder.
+#[derive(Clone, Debug)]
+pub struct Elsewhere {
+    /// Which opening of it that is.
+    pub id: OpenId,
+    /// What the list calls it.
+    pub name: String,
+    /// It, as the list has it.
+    pub listed: Option<Listed>,
+    /// The folder it works in.
+    pub folder: Folder,
+}
+
+/// The person goes to a chat that is open in another folder.
+#[derive(Clone, Debug)]
+pub struct GoneTo(pub Elsewhere);
+
+/// The person closes the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed;
 
 /// The person has changed something and wants the same start once more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +247,8 @@ pub struct SetupNeeded {
     /// a way out of every problem this window shows.
     account: Option<Entity<AccountPanel>>,
     before: Before,
+    /// Whether the way to one of the open chats came to nothing.
+    did_not_go: bool,
     /// The file to change, where one stands in the way.
     file: Option<PathBuf>,
     /// Whether to offer one more try.
@@ -238,6 +267,8 @@ const KEEPS_CHAT: &str = "The chat you were in is kept while this window is open
 
 impl EventEmitter<Picked> for SetupNeeded {}
 impl EventEmitter<TryAgain> for SetupNeeded {}
+impl EventEmitter<GoneTo> for SetupNeeded {}
+impl EventEmitter<Closed> for SetupNeeded {}
 
 impl SetupNeeded {
     /// Builds the window for a problem. Its title names `folder`, as the
@@ -252,11 +283,6 @@ impl SetupNeeded {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // No engine runs behind this window, so closing it ends the app.
-        window.on_window_should_close(cx, |_, cx| {
-            cx.quit();
-            true
-        });
         let account = account.map(|account| {
             let panel = cx.new(|cx| {
                 let panel = AccountPanel::new(account, Lists::Models, cx);
@@ -292,11 +318,57 @@ impl SetupNeeded {
             reveal,
             account,
             before,
+            did_not_go: false,
             file: problem.file().map(Path::to_path_buf),
             tries_again: can_try_again(problem),
             choices_first: matches!(problem, Problem::NoFile { .. }),
             plan_was_picked: matches!(problem, Problem::SignIn { .. } | Problem::Plan { .. }),
         }
+    }
+
+    /// The chat the person went to is not open any more. `others` are.
+    pub(super) fn did_not_go(&mut self, others: Vec<Elsewhere>, cx: &mut Context<Self>) {
+        self.before.others = others;
+        self.did_not_go = true;
+        cx.notify();
+    }
+
+    /// The ways to the chats that are open in other folders.
+    fn others(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        if self.before.others.is_empty() && !self.did_not_go {
+            return None;
+        }
+        let home = chrome::home();
+        let others = self.before.others.iter().enumerate().map(|(nth, other)| {
+            let folder = in_the_way::folder(&other.folder, home.as_deref());
+            let to = other.clone();
+            Button::new(("setup-other", nth))
+                .label(format!(
+                    "Go to {}",
+                    others::named(&other.name, Some(&folder))
+                ))
+                .outline()
+                .small()
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(GoneTo(to.clone()))))
+        });
+        let says = if self.did_not_go {
+            "That chat could not be opened."
+        } else {
+            "Your chats in other folders go on."
+        };
+        Some(
+            v_flex()
+                .max_w(px(680.0))
+                .items_start()
+                .gap(space::S3)
+                .child(
+                    div()
+                        .typeset(Type::BODY)
+                        .text_color(palette.mute)
+                        .child(says),
+                )
+                .children(others),
+        )
     }
 
     /// A panel in a box of its own.
@@ -432,6 +504,7 @@ impl SetupNeeded {
                             .text_color(palette.ok)
                             .child(KEEPS_CHAT)
                     }))
+                    .children(self.others(palette, cx))
                     .children(first)
                     .children(second),
             ),
@@ -449,7 +522,7 @@ impl Render for SetupNeeded {
             .typeset(Type::UI)
             .child(
                 chrome::title_bar(self.folder.clone(), palette)
-                    .on_close_window(|_, _, cx| cx.quit()),
+                    .on_close_window(cx.listener(|_, _, _, cx| cx.emit(Closed))),
             )
             .child(self.body(palette, cx))
             .children(self.ways_on(palette, cx))

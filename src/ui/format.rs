@@ -3,6 +3,7 @@
 //! Pure functions, so every string the window shows can be tested without a
 //! window.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -523,12 +524,12 @@ pub fn servers_note(tools: &Tools) -> &'static str {
         Tools::On {
             servers, missing, ..
         } if servers.is_empty() && !missing.servers.is_empty() => {
-            "None is running. The app tries again with the next chat you open while none is at \
-             work or has unseen runs."
+            "None is running. The app tries again with the next chat you open while nothing is \
+             at work and no results wait."
         }
         Tools::On { servers, .. } if servers.is_empty() => {
             "The setup file names none. A [mcp_servers.NAME] section adds one, and the app \
-             starts it with the next chat you open while none is at work or has unseen runs."
+             starts it with the next chat you open while nothing is at work and no results wait."
         }
         Tools::On {
             changes: Changes::Ask,
@@ -571,8 +572,8 @@ pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
     match tools {
         Tools::Off(_) => "The model has no tools in this chat, so there are no skills either.",
         Tools::On { missing, .. } if none && !missing.skills.is_empty() => {
-            "No skill was read. The app looks again with the next chat you open while none is at \
-             work or has unseen runs."
+            "No skill was read. The app looks again with the next chat you open while nothing is \
+             at work and no results wait."
         }
         Tools::On { .. } if none && skills.by_custom => {
             "There is none. The app looks in ~/.agents/skills for your own, in .agents/skills of \
@@ -581,8 +582,8 @@ pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
         }
         Tools::On { .. } if read.is_none() => {
             "The setup file names no place for skills. A [skills] section with paths = [...] \
-             adds one, and the app reads it with the next chat you open while none is at work or \
-             has unseen runs."
+             adds one, and the app reads it with the next chat you open while nothing is at work \
+             and no results wait."
         }
         Tools::On { .. } if none => {
             "No skill was found where the setup file says to look. A skill is a file ending in \
@@ -659,8 +660,8 @@ pub fn missing_line(tools: &Tools) -> Option<String> {
     };
     let said: Vec<String> = servers.into_iter().chain(skills).collect();
     Some(format!(
-        "{} Settings says why. The app tries again with the next chat you open while none is at \
-         work or has unseen runs.",
+        "{} Settings says why. The app tries again with the next chat you open while nothing is \
+         at work and no results wait.",
         said.join(" ")
     ))
 }
@@ -1167,17 +1168,25 @@ pub fn typed_title(typed: &str) -> Option<&str> {
 #[must_use]
 pub fn chat_meta(chat: &Listed, now_seconds: u64) -> String {
     let when = ago(&chat.last_active, now_seconds);
-    let folder = chat
-        .folder
-        .as_deref()
-        .map(Path::new)
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy());
-    match (when.is_empty(), folder) {
+    match (when.is_empty(), own_name(chat)) {
         (_, None) => when,
         (true, Some(folder)) => folder.into_owned(),
         (false, Some(folder)) => format!("{when} · {folder}"),
     }
+}
+
+/// The folder a chat's tools worked in, by the folder's own name.
+fn own_name(chat: &Listed) -> Option<Cow<'_, str>> {
+    let folder = chat.folder.as_deref().map(Path::new)?;
+    folder.file_name().map(|name| name.to_string_lossy())
+}
+
+/// What stands beside how a saved chat stands: its folder. When it was last
+/// used is left out, as it is at work now or was just then, and both don't
+/// fit in the line.
+#[must_use]
+pub fn beside_standing(chat: &Listed) -> String {
+    own_name(chat).map_or_else(String::new, |folder| format!("· {folder}"))
 }
 
 /// The name of a chat in the list. An earlier version of another chat is
@@ -1425,7 +1434,7 @@ pub fn missed(name: &str, why: &Missed) -> String {
         Missed::Gone => "it is not in the list any more",
         Missed::Blocked(Blocked::SignIn) => "it needs the sign-in",
         Missed::Blocked(Blocked::Capped(_) | Blocked::CapSetHere) => "the spend cap keeps it out",
-        Missed::Blocked(Blocked::Busy) => "a chat is still at work",
+        Missed::Blocked(Blocked::Busy) => "a chat in this folder still has something to finish",
     };
     format!("{name} did not take over: {why}.")
 }
@@ -2951,12 +2960,14 @@ mod tests {
         // person's business and too long for the list.
         chat.folder = Some(Arc::from("/home/dana/projects/ledger"));
         assert_eq!(chat_meta(&chat, now), "12 min ago · ledger");
+        assert_eq!(beside_standing(&chat), "· ledger");
         // A time that cannot be read leaves the folder alone.
         chat.last_active = Arc::from("some day");
         assert_eq!(chat_meta(&chat, now), "ledger");
         // The top of the file system has no name of its own.
         chat.folder = Some(Arc::from("/"));
         assert_eq!(chat_meta(&chat, now), "");
+        assert_eq!(beside_standing(&chat), "");
     }
 
     #[test]
