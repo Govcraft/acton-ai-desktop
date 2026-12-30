@@ -17,51 +17,43 @@ use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
 use acton_ai::error::ActonAIErrorKind;
-use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::launch::LaunchEvent;
 use acton_ai::memory::FactStoreConfig;
-use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::messages::Message;
-use acton_ai::pictures::{self, ChatPictures, PicturesConfig};
+use acton_ai::pictures;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ActonAIError, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
-use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
+use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::session::row;
 use acton_ai::session::sessions::{Session, Sessions};
-use acton_ai::session::view::View;
-use acton_ai::shell::ShellOptions;
 use acton_ai::types::ConversationId;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
+use tokio::sync::OnceCell;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
-use crate::bridge::{self, Bridge, Inbound, Inlet, Intents};
-use crate::calling::{self, Caller};
-use crate::caps::{Books, Counted};
+use crate::bridge::Bridge;
+use crate::calling;
+use crate::caps::Books;
 use crate::catalog::{self, Catalog};
-use crate::chat::drawing::finished;
-use crate::chat::front::{self, Front};
-use crate::chat::state::Answers;
-use crate::chat::{ChatView, Queue, Row, WasSent};
+use crate::chat::{Queue, Row};
 use crate::checks::runs::LaunchedWith;
-use crate::copies;
 use crate::evals::{self, desk::EvalsBridge, desk::Kit};
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
-use crate::memory::{self, ForChat, MemoryView, Remembering};
+use crate::memory::{self, MemoryView, ProjectFacts};
 use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
-use crate::number::Finite;
-use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
+use crate::open_chats::{self, Answering, Chat, Ground, Keeps, Steering, child};
+use crate::opening::{self, Standing};
 use crate::own_model::{self, Comes, Starts};
 use crate::plan_first::Guard;
 use crate::program_end::{self, ProgramEnd};
-use crate::records;
 use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
@@ -70,7 +62,6 @@ use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::skills;
 use crate::spent::{self, Keeper, Spent};
 use crate::trust::{self, Changes, Closed, Folder, NoFolder, Safeguards, Sandbox, Tools};
-use crate::typed;
 
 /// What the model is told it is, where the person says nothing about it.
 const ROLE: &str = "You are a helpful assistant in a desktop app.";
@@ -104,127 +95,34 @@ fn system_prompt(own: Option<&str>, tools: &ToolSetup, of_skills: Option<&str>) 
     }
 }
 
-/// What an engine has of the `AGENTS.md` files.
-struct Steering {
-    /// The engine's actor that has them. `None` for an engine that uses
-    /// none.
-    by: Option<ActorHandle>,
-    /// Where a window reads them.
-    files: instructions::Feed,
-    /// Where a window answers about them.
-    answered: instructions::Intents,
-}
-
-/// Starts what finds the `AGENTS.md` files of a chat whose tools work in
-/// `folder`, and has the person asked about them.
-async fn steer(
+/// Where the `AGENTS.md` files of an engine's chats come from, or why they
+/// use none.
+async fn steering(
     runtime: &mut ActorRuntime,
-    workspace: &SupervisorHandle,
     wanted: Wanted,
-    folder: Option<PathBuf>,
-) -> anyhow::Result<Steering> {
-    let (answered, inlet) = instructions::intents();
-    let places = match wanted {
-        Wanted::On(places) => places,
-        Wanted::Off(why) => {
-            return Ok(Steering {
-                by: None,
-                files: instructions::Feed::none(why),
-                answered,
-            });
-        }
-    };
-    let (published, files) = watch::channel(InstructionsView::default());
-    let agreements = Agreements::spawn(runtime, places.answers).await;
-    let mut chat = InstructionFilesConfig::new(agreements).publishing_to(published);
-    if let Some(folder) = folder {
-        chat = chat.for_folder(folder);
+) -> Result<Steering, instructions::Off> {
+    match wanted {
+        Wanted::On(places) => Ok(Steering {
+            agreements: Agreements::spawn(runtime, places.answers).await,
+            own: places.own,
+        }),
+        Wanted::Off(why) => Err(why),
     }
-    if let Some(own) = places.own {
-        chat = chat.with_own_file(own);
-    }
-    let config = ActorConfig::for_supervised_child(
-        "instructions",
-        (**workspace).clone(),
-        Some(runtime.broker()),
-    )
-    .context("the instructions could not be named")?;
-    let by = workspace
-        .supervise_with::<InstructionFiles, _>(runtime, config, move |files| {
-            InstructionFiles::configure(files, &chat);
-        })
-        .await
-        .context("the instructions did not start")?;
-    // Tracked by the workspace, so it is part of its shutdown.
-    drop(
-        workspace
-            .tracker()
-            .spawn(instructions::carry(inlet, by.clone())),
-    );
-    Ok(Steering {
-        by: by.current(),
-        files: instructions::Feed::of(files),
-        answered,
-    })
-}
-
-/// Opens what is remembered about the project the tools of a chat work in,
-/// or says why the chat goes without. A chat never fails to open for want
-/// of its memory.
-async fn remember(
-    runtime: &mut ActorRuntime,
-    ai: &ActonAI,
-    wanted: memory::Wanted,
-    folder: Option<&Path>,
-    saved: Option<&OpenChat>,
-) -> Result<Remembering, memory::Off> {
-    let facts = match wanted {
-        memory::Wanted::On(facts) => facts,
-        memory::Wanted::Barred(_) => return Err(memory::Off::Setup),
-        memory::Wanted::Off(why) => return Err(why),
-    };
-    let folder = folder.ok_or(memory::Off::NoFolder)?;
-    let window = ai.context_window_for(ai.default_provider_name());
-    let tokens = window.as_ref().map(|window| window.config().max_tokens);
-    if let Some(tokens) = tokens.filter(|_| !window_holds_memory(tokens)) {
-        return Err(memory::Off::SmallWindow(tokens));
-    }
-    let chat = ForChat {
-        session: saved.map(|chat| chat.id().to_string()),
-        sessions: match saved {
-            Some(chat) => chat.store().await,
-            None => None,
-        },
-        window,
-    };
-    memory::open(
-        runtime,
-        &facts,
-        ai.secret_source(),
-        ai.time_source().clone(),
-        folder,
-        chat,
-    )
-    .await
-    .map_err(|why| {
-        tracing::warn!(%why, "the chat goes on without project memory");
-        memory::Off::Unopened(Arc::from(why))
-    })
 }
 
 /// Starts what the person goes through the project's facts with. `None`
-/// where there is no project or no place for facts. A chat that has no
-/// memory of its own can still show them.
+/// where there is no project or no place for facts. An engine whose chats are
+/// told of none can still show them.
 async fn facts_of(
     runtime: &ActorRuntime,
     workspace: &SupervisorHandle,
     ai: &ActonAI,
     kept: Option<FactStoreConfig>,
     folder: Option<&Path>,
-    remembering: Option<&Remembering>,
+    open: Option<&ProjectFacts>,
 ) -> Option<FactsBridge> {
-    let store = match remembering {
-        Some(memory) => desk::Store::Held(memory.store().clone()),
+    let store = match open {
+        Some(facts) => desk::Store::Held(facts.store().clone()),
         None => desk::Store::At(kept?, ai.secret_source(), ai.time_source().clone()),
     };
     desk::start(runtime, workspace, folder?, store)
@@ -262,36 +160,6 @@ async fn files_of(
         .ok()
 }
 
-/// Starts what has the pictures of the chat's answers ready. `from` is the
-/// folder they are files in, and what reads them there. Without it none can be
-/// shown, and the feed says so of each.
-async fn shown_pictures(
-    runtime: &ActorRuntime,
-    workspace: &SupervisorHandle,
-    chat: watch::Receiver<View>,
-    from: Option<(&Path, mention::Files)>,
-) -> anyhow::Result<pictures::Feed> {
-    let of_the_chat = PicturesConfig::of(chat);
-    let pictures = match from {
-        Some((folder, files)) => of_the_chat.in_folder(folder, files.actor()),
-        None => of_the_chat,
-    };
-    let feed = pictures.feed();
-    let config = ActorConfig::for_supervised_child(
-        "pictures",
-        (**workspace).clone(),
-        Some(runtime.broker()),
-    )
-    .context("the pictures of the chat could not be named")?;
-    workspace
-        .supervise_with::<ChatPictures, _>(runtime, config, move |actor| {
-            ChatPictures::configure(actor, &pictures);
-        })
-        .await
-        .context("the pictures of the chat did not start")?;
-    Ok(feed)
-}
-
 /// The root of the app's own actors. It starts each of them again if one
 /// ever ends by accident.
 #[acton_actor]
@@ -301,11 +169,8 @@ struct Workspace;
 #[derive(Debug)]
 pub struct Engine {
     ai: ActonAI,
-    /// The chat as it is open now. Its session closes before the engine
-    /// stops.
-    standing: watch::Receiver<Standing>,
-    /// Where the front publishes the chat as the window draws it.
-    published: watch::Sender<ChatView>,
+    /// The chat that is open, which closes before the engine stops.
+    open: Chat,
     /// Where the settings actor publishes what the engine holds.
     settings: watch::Sender<SettingsView>,
     /// Where the window says what the person does on the settings page.
@@ -314,17 +179,6 @@ pub struct Engine {
     catalog: watch::Sender<Catalog>,
     /// Where the window says what the person does with them.
     models_asked: catalog::Intents,
-    /// Where a window reads the `AGENTS.md` files.
-    files: instructions::Feed,
-    /// Where the window says what the person answers about them.
-    files_answered: instructions::Intents,
-    /// For telling the intent carrier that the app is closing.
-    intents: Intents,
-    /// The way to say whether the person is there, and to read what they
-    /// are to be told.
-    calls: calling::Bridge,
-    /// What stands between the window and the session, across its restarts.
-    front: SupervisedChild,
     /// The settings actor, across its restarts.
     listing: SupervisedChild,
     /// The root of the app's own actors, which stops before the engine.
@@ -345,8 +199,9 @@ pub struct Engine {
     skills: skills::Bridge,
     /// What the setup names and this engine started without.
     missing: Missing,
-    /// What is remembered about the project, or why this chat has none.
-    memory: Result<Remembering, memory::Off>,
+    /// What is remembered about the project. `None` where no chat is told
+    /// of it.
+    remembered: Option<ProjectFacts>,
     /// The way to the project's facts, for the person to go through.
     facts: Option<FactsBridge>,
     /// The way to the project's kept questions, for the person to have them
@@ -355,13 +210,8 @@ pub struct Engine {
     /// The way to the project's files, for the person to name one in a
     /// message.
     mentions: Option<mention::Bridge>,
-    /// Where the pictures that the answers show are read.
-    hung: pictures::Feed,
     /// What the person's setup has the model told with every message.
     own_instructions: Option<Arc<str>>,
-    /// Which of the saved chats this is. The store has it claimed for this
-    /// engine until its session closes.
-    saved: Option<OpenChat>,
     /// Where this run's count against the caps is kept between engines.
     /// It is told what this engine used when the engine stops.
     spent: Option<Keeper>,
@@ -1116,29 +966,6 @@ impl Engine {
         let servers = servers::connected(&ai, &named);
         let (skills, skills_answered) = skills::open(&ai, by_custom);
 
-        // Where the count stands as the engine starts: where the engines
-        // before it in this run left it. One that keeps its count in a
-        // file goes on from what the file says.
-        let (books, counted) = Books::open(&ai).await.unzip();
-        let Counted { caps, spend } = counted.unwrap_or_default();
-
-        let Carried {
-            messages,
-            added,
-            said,
-            rows,
-            queue,
-            context,
-            guard,
-            saved,
-            conversation: kept_before,
-            own,
-        } = carried.unwrap_or_default();
-        let rows = if rows.is_empty() {
-            finished(&said)
-        } else {
-            rows
-        };
         let prompt = system_prompt(
             own_instructions.as_deref(),
             &tools,
@@ -1152,216 +979,67 @@ impl Engine {
             )
             .start()
             .await;
-        // What earlier chats, here and in the terminal, found worth
-        // keeping about the project. It is read anew by each engine and
-        // never saved with the chat.
         let kept = remembered.kept().cloned();
-        let memory = remember(
-            &mut runtime,
-            &ai,
-            remembered,
-            folder.as_deref(),
-            saved.as_ref(),
-        )
-        .await;
-        let remembering = memory.as_ref().ok();
+        let project = open_chats::facts(&ai, remembered, folder.as_deref()).await;
         let facts = facts_of(
             &runtime,
             &workspace,
             &ai,
             kept,
             folder.as_deref(),
-            remembering,
+            project.as_ref().ok(),
         )
         .await;
-
         let (pictures, mentions) = files_of(&runtime, &workspace, &ai, folder.as_deref())
             .await
             .unzip();
-
-        // The files that steer the model, which every question asks for.
-        let steering = steer(&mut runtime, &workspace, instructions, folder.clone()).await?;
-
-        let (bridge, inlet, publish) = bridge::open();
-        let published = publish.clone();
-
-        let kit = folder.clone().map(|folder| Kit {
-            ai: ai.clone(),
-            with: runs_with.clone(),
-            folder,
-            closed,
-            prompt: Arc::from(prompt.as_str()),
-            instructions: steering.by.clone(),
-            chat: published.subscribe(),
-            results: saved.as_ref().and_then(OpenChat::evals),
-        });
-        let evals = evals_of(&runtime, &workspace, kit).await;
-
         let roster = Roster::of(&ai, offers);
-        let known = roster.known();
-        // Runs what the person sends with a `!` in front, in the folder the
-        // tools work in. Where the model has no tools the person's own
-        // commands still run, in the folder the app was started in.
-        let options = match &folder {
-            Some(folder) => ShellOptions::new().dir(folder),
-            None => ShellOptions::new(),
-        };
-        let answering = ai.default_provider_name();
-        let unpriced = roster.unpriced(&known);
-        // Keeps a record of each turn of a saved chat, beside the chats.
-        let about = records::About {
-            workspace: folder
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_default(),
-            memory: remembering.map(|memory| MemoryUse::of(memory.told())),
-        };
-        let kept = saved.as_ref().filter(|_| taken.is_some());
-        let records =
-            records::Keeper::start(&ai, kept, records_limit, about, suggests, runs_with).await;
-        let typed = typed::start(&ai, kept).await;
-        // Only the tools change files, so a chat without them has no use
-        // for copies.
-        let copies = match (&tools, &taken) {
-            (ToolSetup::In { .. }, Some(_)) => {
-                copies::start(&ai, saved.as_ref(), copies_limit).await
-            }
-            _ => None,
-        };
-        // A question about a remembered fact shows what the fact says.
-        if let (Some(desk), Some(memory)) = (&approvals, remembering) {
-            desk.show_facts_of(memory.handle());
-        }
-        let provider = ai
-            .provider_info(answering)
-            .context("the engine does not know the model that answers")?;
-        let settings = own_model::opened_with(
-            &own,
-            &provider,
-            effort,
-            // The model built into the app is for one run.
-            for_now || scripted,
-        );
-        let answers = Answers {
-            provider: Arc::from(answering),
-            model: Arc::from(known.models.get(answering).map_or("", String::as_str)),
-            effort: settings.sampling().reasoning_effort,
-            temperature: settings.sampling().temperature.and_then(Finite::new),
-        };
-        let goes_back = copies.is_some();
-        let opener = Opener {
+
+        // What every chat of the engine stands on, and the one that is open.
+        let ground = Ground {
+            ai: ai.clone(),
             sessions: Sessions::start(&ai).await,
-            ai: ai.clone(),
-            chat: saved.clone().filter(|_| taken.is_some()),
-            prompt,
-            commands: options,
-            tools: matches!(tools, ToolSetup::In { .. }),
-            memory: remembering.cloned(),
-            instructions: steering.by.clone(),
-            copies,
-            records,
-            typed,
-        };
-        let before = Before {
-            messages,
-            added,
-            rows: said,
-            queue: queue.clone(),
-            settings,
-            guard,
-            saved_as: kept_before,
-        };
-        let open = opener.open(0, taken.as_ref(), before).await?;
-        let is_saved = open.session.name().is_some();
-        let (typed_before, unsent) = (open.typing.before(), open.typing.left_unsent().clone());
-        // The chat as the front sees it, whichever session it has by then.
-        let (sees, seen) = watch::channel(open.session.view());
-        let (stands, standing) = watch::channel(Standing::from(open));
-        let config = ActorConfig::for_supervised_child(
-            "opening",
-            (*workspace).clone(),
-            Some(runtime.broker()),
-        )
-        .context("what opens the chat again could not be named")?;
-        let opener = Arc::new(opener);
-        let opening = workspace
-            .supervise_with::<Reopener, _>(&runtime, config, move |opening| {
-                opening::configure(opening, &opener, &stands);
-            })
-            .await
-            .context("what opens the chat again did not start")?;
-        let start = front::Start {
-            ai: ai.clone(),
-            standing: standing.clone(),
-            sees,
-            reopener: Some(opening),
-            chat: saved.clone().filter(|_| taken.is_some()),
-            roster: roster.clone(),
-            books,
-            caps: Arc::clone(&caps),
-            spend,
-            keeper: Some(ai.config_keeper().clone()),
+            workspace: workspace.clone(),
+            prompt: prompt.clone(),
+            folder: folder.clone(),
             changes: tools.changes(),
             by_list: lists_tools,
-            pictures: pictures.clone(),
-            remembers: remembering.is_some(),
-            goes_back,
+            facts: project,
+            steering: steering(&mut runtime, instructions).await,
+            pictures,
+            roster: roster.clone(),
+            books: Books::open(&ai).await,
+            attention: Attention::start(&mut runtime).await.handle().clone(),
+            calls_back,
+            keeps: Keeps {
+                records_mb: records_limit,
+                copies_mb: copies_limit,
+                suggests,
+                runs_with: runs_with.clone(),
+            },
+            keepers: OnceCell::new(),
         };
-        // What answers, and a chat that came over, are on the bridge
-        // before anybody can read it: the window is built from this, and
-        // the front publishes the same when it has started.
-        publish.send_replace(ChatView {
-            settled: rows,
-            live: None,
-            running: None,
-            alone: Arc::default(),
-            queue,
-            choosing: false,
-            not_made: None,
-            not_taken: None,
-            returned: Arc::default(),
-            answers,
-            caps,
-            spend,
-            unpriced,
-            remedies: Arc::default(),
-            sent_nothing: false,
-            stand_in: None,
-            changes: start.changes,
-            sent: context.clone().map(WasSent::last),
-            room: None,
-            context,
-            records: None,
-            goes_back,
-            saved: is_saved,
-            back: None,
-            opening: 0,
-            again: Again::No,
-            came: None,
-            told: false,
-            leaving: None,
-            guard,
-            plan_in_answer: false,
-            not_held: 0,
-            always: Arc::default(),
-            typed_before,
-            typed_elsewhere: None,
-            unsent,
-            check: None,
-        });
+        let answering = Answering {
+            effort,
+            // The model built into the app is for one run.
+            for_now: for_now || scripted,
+        };
+        let (open, bridge) = ground
+            .open(carried.unwrap_or_default(), taken, answering)
+            .await?;
 
-        let config = ActorConfig::for_supervised_child(
-            "front",
-            (*workspace).clone(),
-            Some(runtime.broker()),
-        )
-        .context("the front could not be named")?;
-        let front = workspace
-            .supervise_with::<Front, _>(&runtime, config, move |front| {
-                front::configure(front, &publish, &start);
-            })
-            .await
-            .context("the front did not start")?;
+        // The kept questions are asked as the open chat would be.
+        let kit = folder.map(|folder| Kit {
+            ai: ai.clone(),
+            with: runs_with,
+            folder,
+            closed,
+            prompt: Arc::from(prompt),
+            instructions: open.steered_by.clone(),
+            chat: open.published.subscribe(),
+            results: open.saved.as_ref().and_then(OpenChat::evals),
+        });
+        let evals = evals_of(&runtime, &workspace, kit).await;
 
         // What the engine holds, for the window to list: asked of the
         // engine's own keeper, which also announces every change to it.
@@ -1375,12 +1053,7 @@ impl Engine {
             lists_tools,
             feed: settings.clone(),
         };
-        let config = ActorConfig::for_supervised_child(
-            "settings",
-            (*workspace).clone(),
-            Some(runtime.broker()),
-        )
-        .context("the settings could not be named")?;
+        let config = child("settings", &workspace, &runtime)?;
         let listed = workspace
             .supervise_with::<settings::actor::Settings, _>(&runtime, config, move |actor| {
                 settings::configure(actor, &listing);
@@ -1399,12 +1072,7 @@ impl Engine {
             writes,
             feed: catalog.clone(),
         };
-        let config = ActorConfig::for_supervised_child(
-            "catalog",
-            (*workspace).clone(),
-            Some(runtime.broker()),
-        )
-        .context("the catalog could not be named")?;
+        let config = child("catalog", &workspace, &runtime)?;
         let looked = workspace
             .supervise_with::<catalog::actor::Models, _>(&runtime, config, move |actor| {
                 catalog::configure(actor, &looking);
@@ -1412,38 +1080,7 @@ impl Engine {
             .await
             .context("the catalog did not start")?;
 
-        // When the person is told something is the library's to decide. The
-        // caller looks at what is published anyway and says what happened.
-        let attention = Attention::start(&mut runtime).await;
-        let (calls, calling) = calling::open(
-            attention.handle().clone(),
-            published.subscribe(),
-            steering.files.published(),
-            calls_back,
-        );
-        // The pictures the answers show are read from the model's folder.
-        // Nothing else of the chat waits for them.
-        let hung =
-            shown_pictures(&runtime, &workspace, seen, folder.as_deref().zip(pictures)).await?;
-        let config = ActorConfig::for_supervised_child(
-            "caller",
-            (*workspace).clone(),
-            Some(runtime.broker()),
-        )
-        .context("the caller could not be named")?;
-        workspace
-            .supervise_with::<Caller, _>(&runtime, config, move |caller| {
-                calling::configure(caller, &calling);
-            })
-            .await
-            .context("the caller did not start")?;
-
         // Tracked by the workspace, so they are part of its shutdown.
-        drop(
-            workspace
-                .tracker()
-                .spawn(carry_intents(inlet, front.clone())),
-        );
         let (changes_asked, asked) = settings::actor::intents();
         drop(
             workspace
@@ -1457,7 +1094,6 @@ impl Engine {
                 .spawn(catalog::actor::carry(asked, looked)),
         );
         drop(workspace.tracker().spawn(skills_answered.carry(ai.clone())));
-        let intents = bridge.intents.clone();
         let (changes, no_tools) = match tools {
             ToolSetup::In { changes, .. } => (Some(changes), None),
             ToolSetup::Off(why) => (None, Some(why)),
@@ -1465,17 +1101,11 @@ impl Engine {
         Ok((
             Self {
                 ai,
-                standing,
-                published,
+                open,
                 settings,
                 changes_asked,
                 catalog,
                 models_asked,
-                files: steering.files,
-                files_answered: steering.answered,
-                intents,
-                calls,
-                front,
                 listing: listed,
                 workspace: (*workspace).clone(),
                 approvals,
@@ -1485,13 +1115,11 @@ impl Engine {
                 servers,
                 skills,
                 missing,
-                memory,
+                remembered: ground.facts.ok(),
                 facts,
                 evals,
                 mentions,
-                hung,
                 own_instructions,
-                saved,
                 spent,
             },
             bridge,
@@ -1573,13 +1201,13 @@ impl Engine {
     /// to read.
     #[must_use]
     pub fn instructions(&self) -> instructions::Feed {
-        self.files.clone()
+        self.open.files.clone()
     }
 
     /// Where a window says what the person answers about a file.
     #[must_use]
     pub fn instruction_intents(&self) -> instructions::Intents {
-        self.files_answered.clone()
+        self.open.files_answered.clone()
     }
 
     /// The skills there are and the way to answer about a project's, for a
@@ -1593,7 +1221,7 @@ impl Engine {
     /// started, or why the chat has none.
     #[must_use]
     pub fn memory(&self) -> MemoryView {
-        match &self.memory {
+        match &self.open.memory {
             Ok(memory) => MemoryView::On(memory.given()),
             Err(why) => MemoryView::Off(why.clone()),
         }
@@ -1629,7 +1257,7 @@ impl Engine {
     /// The pictures that the chat's answers show.
     #[must_use]
     pub fn pictures(&self) -> pictures::Feed {
-        self.hung.clone()
+        self.open.hung.clone()
     }
 
     /// The engine's configuration keeper: the actor that holds what the
@@ -1642,14 +1270,11 @@ impl Engine {
     /// The saved chat this engine writes to, if its chat is saved.
     #[must_use]
     pub fn chat(&self) -> Option<&ChatId> {
-        self.saved
+        self.open
+            .saved
             .as_ref()
-            .filter(|_| self.is_saved())
+            .filter(|_| self.open.is_saved())
             .map(OpenChat::id)
-    }
-
-    fn is_saved(&self) -> bool {
-        self.standing.borrow().open.session.name().is_some()
     }
 
     /// The chat as it stands, for an engine that takes it over: the
@@ -1664,55 +1289,34 @@ impl Engine {
     /// it is open again, and the window asks for another engine only then.
     #[must_use]
     pub fn carried(&self) -> Carried {
-        let (rows, queue, context) = {
-            let view = self.published.borrow();
-            (
-                Arc::clone(&view.settled),
-                view.queue.carried(),
-                view.context.clone(),
-            )
-        };
-        let open = self.standing.borrow().open.clone();
-        let view = open.session.view();
-        Carried {
-            messages: open.conversation.history(),
-            added: open.conversation.added_while_it_worked(),
-            said: view.rows,
-            rows,
-            queue,
-            context,
-            guard: view.guard,
-            saved: self.saved.clone(),
-            conversation: open.saved_as,
-            own: own_model::kept(&view.settings.own),
-        }
+        self.open.carried()
     }
 
     /// The way to say whether the person is at the window, and to read how
     /// the chat stands and what they are to be told.
     #[must_use]
     pub fn calls(&self) -> calling::Bridge {
-        self.calls.clone()
+        self.open.calls.clone()
     }
 
     /// The engine's session of the chat, which any front end can use beside
     /// the window. It is another one after the chat went back.
     #[must_use]
     pub fn session(&self) -> Session {
-        self.standing.borrow().open.session.clone()
+        self.open.session()
     }
 
     /// The chat as it is open now, and each time it is opened again.
     #[must_use]
     pub fn standing(&self) -> watch::Receiver<Standing> {
-        self.standing.clone()
+        self.open.standing.clone()
     }
 
     /// What stands between the window and the session, as its supervisor
     /// sees it. It follows the front across a restart.
     #[must_use]
     pub fn front(&self) -> SupervisedChild {
-        self.front.clone()
+        self.open.front.clone()
     }
 
     /// The settings actor as its supervisor sees it. It follows the actor
@@ -1739,42 +1343,13 @@ impl Engine {
     /// # Errors
     ///
     /// Fails if something did not stop in time.
-    pub async fn shutdown(mut self) -> anyhow::Result<()> {
-        // A chat that is being opened again has nobody to let go of it
-        // until it is open.
-        let opened = self
-            .standing
-            .wait_for(|standing| standing.again != Again::Opening);
-        if !matches!(
-            tokio::time::timeout(CLOSE_DEADLINE, opened).await,
-            Ok(Ok(_))
-        ) {
-            tracing::warn!("the engine stops while its chat is being opened again");
-        }
-        // The chat closes while the engine still answers. Its session hangs
-        // up the turn, saves what is not saved, has the last record written
-        // and lets go of the chat. Stopped side by side with the engine,
-        // the turn could end with whatever error a provider that is going
-        // away gave it, and be saved as a failure.
-        let Open {
-            nth: closed,
-            session,
-            ..
-        } = self.standing.borrow().open.clone();
-        let left = session.close(CLOSE_DEADLINE).await;
-        if let Some(why) = &left.unsaved.why {
-            tracing::warn!(%why, "the end of a chat is not saved");
-        }
-        // One in which nothing was said is not kept.
-        if let Some(chat) = self.saved.as_ref().filter(|_| self.is_saved()) {
-            chat.left().await;
-        }
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        // The chat closes while the engine still answers.
+        self.open.close(&self.workspace).await;
         // Each carrier waits on a queue of the window's. Closing the queue
         // ends it, so the workspace that tracks it can stop.
-        self.intents.close();
         self.changes_asked.close();
         self.models_asked.close();
-        self.files_answered.close();
         self.skills.answers.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();
@@ -1788,13 +1363,9 @@ impl Engine {
         if let Err(error) = self.workspace.stop().await {
             tracing::warn!(%error, "the app's own actors did not stop cleanly");
         }
-        // The chat may have been opened again since it was closed above.
-        if self.standing.borrow().open.nth != closed {
-            self.session().close(CLOSE_DEADLINE).await;
-        }
-        // No turn runs any more, so nothing asks it anything.
-        if let Ok(memory) = &self.memory {
-            memory.close().await;
+        // No chat is open any more, so nothing asks it anything.
+        if let Some(facts) = &self.remembered {
+            facts.close().await;
         }
         let Some(keeper) = self.spent else {
             return self
@@ -2590,10 +2161,6 @@ fn start(
 /// How long the actors get to stop before the app quits without them.
 const STOP_DEADLINE: Duration = Duration::from_secs(5);
 
-/// How much of that the chat gets to save what is not saved and to let go
-/// of what it holds. The rest of the stop still has its time.
-const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
-
 /// How long an engine that stops waits for its open requests to end
 /// before it reads its count. A provider closes a stopped request at once,
 /// so this passes only when something is wrong, and the rest of the stop
@@ -2659,19 +2226,6 @@ impl Shutdown {
                 Ok(Err(_)) => tracing::warn!(?STOP_DEADLINE, "the engine was still stopping"),
                 Err(error) => tracing::warn!(%error, "stopping the engine was interrupted"),
             }
-        }
-    }
-}
-
-/// Carries what the person did from the window to the front, in order.
-///
-/// It follows the front across a restart, because a handle names only one
-/// incarnation of an actor.
-async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
-    while let Some(Inbound::Intent(intent)) = inlet.recv().await {
-        match front.current() {
-            Some(front) => front.send(intent).await,
-            None => tracing::warn!(?intent, "no front is running to take this"),
         }
     }
 }

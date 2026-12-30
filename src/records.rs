@@ -102,22 +102,14 @@ pub(crate) fn news_of_setup(
     (news != SetupNews::default()).then_some(news)
 }
 
-/// What a chat's records say of the chat.
-#[derive(Clone, Debug)]
-pub struct About {
-    /// The folder its tools work in, or the one the app runs in.
-    pub workspace: PathBuf,
-    /// What the model was told of the project's memory.
-    pub memory: Option<MemoryUse>,
-}
-
-/// The engine's actor that writes the records, for the chat of this engine.
+/// The engine's actor that writes the records, for the chats of this engine.
 #[derive(Clone, Debug)]
 pub struct Keeper {
     records: ActorHandle,
     /// The most all records may take, in MB. 0 for no limit.
     limit_mb: u64,
-    about: About,
+    /// The folder the records name as the one the chats work in.
+    workspace: PathBuf,
     /// Who keeps a turn as a case, out of its record.
     cases: Desk,
 }
@@ -126,18 +118,19 @@ impl Keeper {
     /// Starts it for the turns of this engine.
     ///
     /// `limit_mb` is the most all records may take, 0 for no limit. `None`
-    /// keeps none, and neither does a chat that is saved nowhere. A model
+    /// keeps none, and neither do chats that are saved nowhere. `chat` is any
+    /// of those that are saved, and knows the place for all. `workspace` is the folder
+    /// the tools of the chats work in, or the one the app runs in. A model
     /// proposes checks for a turn only where `suggests` says so. A turn that
     /// is run again is launched `with` what this engine was.
     pub async fn start(
         ai: &ActonAI,
-        chat: Option<&OpenChat>,
+        chat: &OpenChat,
         limit_mb: Option<u64>,
-        about: About,
+        workspace: PathBuf,
         suggests: bool,
         with: LaunchedWith,
     ) -> Option<Self> {
-        let chat = chat?;
         let place = chat.records()?;
         let limit_mb = limit_mb?;
         let shelf = Shelf {
@@ -145,28 +138,29 @@ impl Keeper {
             limit_mb,
         };
         let records = TurnRecords::start(ai, place.with_limit_mb(limit_mb)).await;
-        let cases = Desk::start(ai, &records, &about.workspace, suggests, with, shelf).await;
+        let cases = Desk::start(ai, &records, &workspace, suggests, with, shelf).await;
         Some(Self {
             records,
             limit_mb,
-            about,
+            workspace,
             cases,
         })
     }
 
     /// Has the turns of `chat` kept under `conversation`, which is what the
     /// chat is saved as. `keeps_tool_work` says whether later turns are sent
-    /// the tool work of earlier ones.
+    /// the tool work of earlier ones, and `told` what the model was told of
+    /// the project's memory.
     pub async fn of(
         &self,
         chat: &OpenChat,
         conversation: &ConversationId,
         keeps_tool_work: bool,
+        told: Option<MemoryUse>,
     ) -> Recording {
-        let About { workspace, memory } = self.about.clone();
-        let keep = KeepConversation::new(conversation.clone(), workspace)
+        let keep = KeepConversation::new(conversation.clone(), self.workspace.clone())
             .in_session(chat.id().to_string())
-            .told(memory)
+            .told(told)
             .keeps_tool_history(keeps_tool_work);
         // Where this goes wrong each turn finds that its chat is not kept,
         // and says so.

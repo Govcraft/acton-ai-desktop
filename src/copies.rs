@@ -21,17 +21,13 @@ use acton_reactive::prelude::*;
 
 use crate::library::{CopiesPlace, OpenChat};
 
-/// Starts what keeps the copies for the turns of `chat` that `ai` runs.
+/// Starts what keeps the copies for the turns that `ai` runs, in the place
+/// `chat` knows. It is the same one for every saved chat.
 ///
 /// `limit_mb` is the most all copies may take, 0 for no limit. `None` is
-/// returned where none are made: under a setup that wants none, and in a
-/// chat that is saved nowhere. What its turns change is then not known.
-pub async fn start(
-    ai: &ActonAI,
-    chat: Option<&OpenChat>,
-    limit_mb: Option<u64>,
-) -> Option<ActorHandle> {
-    let chat = chat?;
+/// returned where none are made: under a setup that wants none, and where
+/// chats are saved nowhere. What their turns change is then not known.
+pub async fn start(ai: &ActonAI, chat: &OpenChat, limit_mb: Option<u64>) -> Option<ActorHandle> {
     let CopiesPlace { folder, chats } = chat.copies()?;
     let config = KeptFilesConfig::new(folder).with_limit_mb(limit_mb?);
     // Every chat of the app is saved in the one store. Named here, the

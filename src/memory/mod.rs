@@ -22,7 +22,7 @@ use acton_ai::memory::{
 };
 use serde_json::Value;
 
-pub use chat::{ForChat, Remembering, open};
+pub use chat::{ForChat, ProjectFacts, Remembering, open};
 
 use crate::library::place::Facts;
 

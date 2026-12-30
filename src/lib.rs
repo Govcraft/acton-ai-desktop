@@ -57,6 +57,7 @@ pub mod missing;
 pub mod models;
 pub mod moving;
 pub mod number;
+mod open_chats;
 pub mod opening;
 pub mod options;
 pub mod own_command;
