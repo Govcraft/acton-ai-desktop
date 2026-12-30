@@ -569,6 +569,7 @@ An engine has one folder for its tools, so chats that work in several folders at
 
 - **It starts from the same launch.** `Home::launch` takes the `Launch` of the engines that will run beside it and leaves the folder and the chat out. It starts by the engine's safe start for sharing (`SafeStart::to_share`), so the settings that every folder's page lists still say what the setup says of the sandbox.
 - **It has the count.** `Home` starts from what the run used and tells the keeper when it stops. An engine beside it does neither, so nothing is counted twice. It has to stop last, and `engine::stop` waits for open requests as for any engine.
+- **It has the list of the open chats.** `open-chats` runs there, under a supervisor of the home's own (`common`), so the list goes on when one folder's engine stops. See "Several chats at once".
 - **A change counts in every folder.** The keeper is the same one, and each engine is told of a change by its own broker. A stricter rule about changes that one folder was opened with is the exception, until a person sets the rule.
 
 The window starts each engine without a home so far: it has one engine at a time. `tests/home.rs` runs several side by side.
