@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::accounting::WithoutPrice;
 use acton_ai::agreements::Agreements;
 use acton_ai::approval::desk::Approvals;
 use acton_ai::attention::Attention;
@@ -2000,7 +2001,6 @@ pub async fn open_counting(
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
     let capped_in = file.clone().filter(|_| setup::plan_kept_out(&config));
-    let unpriced = setup::price_tables_missing(&config);
     let ledger = setup::ledger(&config).map(Path::to_path_buf);
 
     // The model on the plan that answers, when the plan is what answers.
@@ -2085,23 +2085,22 @@ pub async fn open_counting(
     };
     let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
         let reason = format!("{error:#}");
-        match (&on_plan, &file) {
-            (Some(model), _) => Problem::Plan {
+        match (&on_plan, &file, without_prices(&error)) {
+            (Some(model), ..) => Problem::Plan {
                 model: model.clone(),
                 reason,
                 capped_in: capped_in.clone(),
             },
-            (None, Some(file)) if is_about_the_cap(&error) && !unpriced.is_empty() => {
-                Problem::NoPrice {
-                    file: file.clone(),
-                    tables: unpriced.clone(),
-                }
-            }
-            (None, Some(file)) => Problem::Unusable {
+            (None, Some(file), Some((unpriced, on_plan))) => Problem::NoPrice {
+                file: file.clone(),
+                tables: setup::price_tables(unpriced),
+                on_plan: !on_plan.is_empty(),
+            },
+            (None, Some(file), None) => Problem::Unusable {
                 file: file.clone(),
                 reason,
             },
-            (None, None) => Problem::Engine { reason },
+            (None, None, _) => Problem::Engine { reason },
         }
     })?;
     let (name, model) = engine.answering();
@@ -2369,11 +2368,13 @@ pub struct Starting {
     pub workers: tokio::runtime::Handle,
 }
 
-/// Whether the engine did not start because of the setup's caps.
-fn is_about_the_cap(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<ActonAIError>()
-        .is_some_and(|error| matches!(&error.kind, ActonAIErrorKind::Configuration { field, .. } if field == "budget"))
+/// The models without a price that kept the engine from starting under a cap
+/// in dollars: those that can have one, and those on a ChatGPT plan.
+fn without_prices(error: &anyhow::Error) -> Option<(&[WithoutPrice], &[WithoutPrice])> {
+    match &error.downcast_ref::<ActonAIError>()?.kind {
+        ActonAIErrorKind::PricesMissing { unpriced, on_plan } => Some((unpriced, on_plan)),
+        _ => None,
+    }
 }
 
 /// An engine on its way.

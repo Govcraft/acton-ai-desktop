@@ -689,7 +689,10 @@ async fn each_turn_of_a_chat_is_saved_when_it_ends_however_it_ends() -> Outcome 
     assert_eq!(notes[0].note.ending, note::Ending::Complete);
     assert!(notes[0].note.receipt.is_some());
     assert_eq!(notes[1].note.ending, note::Ending::Stopped);
-    assert_eq!(notes[1].note.receipt, None);
+    // Nobody counted what the stopped one used, and its receipt says so.
+    let stopped = notes[1].note.receipt.as_ref().ok_or("no receipt")?;
+    assert!(stopped.incomplete, "{stopped:?}");
+    assert_eq!((stopped.input_tokens, stopped.output_tokens), (0, 0));
     for kept in &notes {
         let by = kept.note.answered_by.as_ref().ok_or("nothing says who")?;
         assert_eq!(by.provider, scripted::PROVIDER);

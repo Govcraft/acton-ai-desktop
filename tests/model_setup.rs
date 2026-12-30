@@ -255,7 +255,8 @@ async fn a_setup_the_engine_refuses_is_a_problem_to_show() -> anyhow::Result<()>
 async fn a_cap_without_prices_names_the_tables_that_put_it_right() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("config.toml");
-    let capped = format!("{LOCAL}\n[budget]\ntotal_usd = 5.0\n");
+    let capped =
+        format!("{LOCAL}\n[providers.local.models.\"v1.5\"]\n\n[budget]\ntotal_usd = 5.0\n");
     std::fs::write(&file, &capped)?;
     let read = || {
         setup::read(&[candidate(Origin::Own, &file)])
@@ -268,17 +269,25 @@ async fn a_cap_without_prices_names_the_tables_that_put_it_right() -> anyhow::Re
     let Err(Problem::NoPrice {
         file: named,
         tables,
+        on_plan: false,
     }) = problem
     else {
         anyhow::bail!("got {problem:?}");
     };
     assert_eq!(named, file);
-    assert_eq!(tables, ["[providers.local.pricing]"]);
-
-    let priced = format!(
-        "{capped}\n{}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n",
-        tables[0]
+    assert_eq!(
+        tables,
+        [
+            "[providers.local.pricing]",
+            "[providers.local.models.\"v1.5\".pricing]"
+        ]
     );
+
+    let prices: String = tables
+        .iter()
+        .map(|table| format!("{table}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n"))
+        .collect();
+    let priced = format!("{capped}\n{prices}");
     std::fs::write(&file, priced)?;
     let opened = engine::open(read()?, no_tools())
         .await

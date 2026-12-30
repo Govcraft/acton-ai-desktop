@@ -108,6 +108,7 @@ pub(super) fn receipt(took: note::Receipt, turn: Option<&TurnId>) -> Receipt {
         input_tokens: took.input_tokens,
         cached_tokens: took.cached_tokens,
         output_tokens: took.output_tokens,
+        incomplete: took.incomplete,
         turn: Arc::from(turn.map(ToString::to_string).unwrap_or_default()),
         cap: took.cap,
         bill: took.bill,

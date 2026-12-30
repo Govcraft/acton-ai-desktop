@@ -142,6 +142,9 @@ pub struct Receipt {
     pub cached_tokens: u64,
     /// Tokens the model wrote.
     pub output_tokens: u64,
+    /// Whether the turn used more tokens than the counts above say, as far
+    /// as anybody can tell. All zeros mean then that nothing is known.
+    pub incomplete: bool,
     /// The engine's own name for the turn, for finding its record later.
     pub turn: Arc<str>,
     /// Where the tokens of the provider that answered stood against the
