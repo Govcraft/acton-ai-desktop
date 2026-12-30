@@ -116,8 +116,8 @@ pub enum Ending {
     Complete,
     /// The person stopped the turn. The text is what had arrived by then.
     Stopped,
-    /// The person left the chat while the turn ran, by closing it or the
-    /// app. The text is what had arrived by then.
+    /// The chat was closed while the turn ran, with the app or with the
+    /// engine it was open in. The text is what had arrived by then.
     Left,
     /// The app, or whichever program had the chat open, ended while the turn
     /// ran: it was killed or it crashed. What the turn did until then is

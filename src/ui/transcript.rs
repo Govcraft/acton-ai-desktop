@@ -621,7 +621,7 @@ fn receipt_line(row: &Row) -> Option<String> {
         (Ending::Stopped, _) => Some(broke_off(row, "stopped by you · what had arrived is kept")),
         (Ending::Left, _) => Some(broke_off(
             row,
-            "you left the chat · what had arrived is kept",
+            "the chat was closed · what had arrived is kept",
         )),
         (Ending::CutOff, _) => Some(broke_off(
             row,
@@ -890,7 +890,7 @@ mod tests {
 
         assert_eq!(
             line.as_deref(),
-            Some("you left the chat · what had arrived is kept")
+            Some("the chat was closed · what had arrived is kept")
         );
         let line = receipt_line(&answer(Ending::CutOff, None));
 
