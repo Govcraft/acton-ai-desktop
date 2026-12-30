@@ -4,16 +4,14 @@
 //! it in words and draws the list.
 
 use acton_ai::config::conversation::NotChosen;
-use acton_ai::input::{Goes, Waiting};
-use acton_ai::messages::Image;
-use acton_ai::session::row::Question;
+use acton_ai::input::Goes;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div, px};
 
 use super::{ChatWindow, format, scrolls};
-use crate::chat::{EntryId, Queue};
+use crate::chat::Queue;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// The tallest the list gets before it scrolls.
@@ -136,31 +134,6 @@ fn in_a_line(text: &str, pictures: usize) -> String {
     }
 }
 
-/// The text of a box that gets a message back while something else is
-/// typed in it. Neither is lost.
-pub(super) fn joined(back: &str, typed: &str) -> String {
-    match (back.trim().is_empty(), typed.trim().is_empty()) {
-        (_, true) => back.to_owned(),
-        (true, false) => typed.to_owned(),
-        (false, false) => format!("{back}\n\n{typed}"),
-    }
-}
-
-/// Everything that was written and not sent, as one text: the messages that
-/// wait and then what is typed. That is how they go to another chat, where
-/// nothing is sent until the person sends it.
-pub(super) fn unsent(waiting: &[Waiting<EntryId>], typed: String) -> String {
-    waiting
-        .iter()
-        .rfold(typed, |after, message| joined(&message.text, &after))
-}
-
-/// The pictures that go with these messages and that no text names.
-pub(super) fn pictures(waiting: &[Waiting<EntryId>]) -> impl Iterator<Item = Image> + '_ {
-    let said = waiting.iter().cloned().map(Question::from);
-    said.flat_map(|said| said.attached())
-}
-
 /// The messages that wait, each with the way to take it back.
 pub(super) fn list(
     queue: &Queue,
@@ -251,7 +224,10 @@ pub(super) fn list(
 
 #[cfg(test)]
 mod tests {
+    use acton_ai::input::Waiting;
+
     use super::*;
+    use crate::chat::EntryId;
 
     #[test]
     fn the_note_says_what_the_messages_wait_for() {
@@ -290,17 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn what_waits_goes_to_another_chat_as_text_in_its_order() {
-        let waiting = ["One.", "Two."].map(|text| Waiting::new(EntryId::new(), text));
-        assert_eq!(
-            unsent(&waiting, "Three".to_owned()),
-            "One.\n\nTwo.\n\nThree"
-        );
-        assert_eq!(unsent(&waiting, String::new()), "One.\n\nTwo.");
-        assert_eq!(unsent(&[], "Three".to_owned()), "Three");
-    }
-
-    #[test]
     fn a_message_goes_into_the_work_of_a_model_and_not_of_a_command() {
         let message = |text: &str| Waiting::new(EntryId::new(), text);
         let mut queue = Queue::default();
@@ -329,12 +294,5 @@ mod tests {
         assert_eq!(in_a_line("one\ntwo", 1), "one … · 1 picture");
         assert_eq!(in_a_line("", 1), "1 picture");
         assert_eq!(in_a_line(" \n", 2), "2 pictures");
-    }
-
-    #[test]
-    fn a_message_that_comes_back_goes_before_what_is_typed() {
-        assert_eq!(joined("back", ""), "back");
-        assert_eq!(joined("back", "typed"), "back\n\ntyped");
-        assert_eq!(joined("", "typed"), "typed");
     }
 }

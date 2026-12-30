@@ -52,7 +52,7 @@ use crate::models::{self, Running};
 use crate::open_chats::actor::{self as open_actor, OpenChats};
 use crate::open_chats::{self, Answering, Chat, Chats, Ground, Keeps, OpenNow, Steering, child};
 use crate::opening::{self, Standing};
-use crate::own_model::{self, Comes, Starts};
+use crate::own_model::{self, Comes, OpensHere, Starts};
 use crate::plan_first::Guard;
 use crate::program_end::{self, ProgramEnd};
 use crate::roster::Roster;
@@ -1039,11 +1039,7 @@ impl Engine {
             books: Books::open(&ai).await,
             attention: Attention::start(&mut runtime).await.handle().clone(),
             calls_back,
-            answering: Answering {
-                effort,
-                // The model built into the app is for one run.
-                for_now: for_now || scripted,
-            },
+            answering: Answering { effort, scripted },
             keeps: Keeps {
                 records_mb: records_limit,
                 copies_mb: copies_limit,
@@ -1092,7 +1088,9 @@ impl Engine {
             .context("the catalog did not start")?;
 
         let remembered = ground.facts.as_ref().ok().cloned();
-        let first = ground.open(carried.unwrap_or_default()).await?;
+        let first = ground
+            .open_with(carried.unwrap_or_default(), for_now)
+            .await?;
         let bridge = first.bridge();
         let results = first.evals();
         let chats = chats_of(&runtime, &workspace, ground, first).await?;
@@ -1869,7 +1867,7 @@ impl Source {
             Self::Script(_) => {
                 return Comes {
                     offer: Some(models::scripted()),
-                    gone: None,
+                    ..Comes::default()
                 };
             }
             Self::Files(files) => (files, Remembered::default()),
@@ -1886,8 +1884,12 @@ impl Source {
         };
         let setup = setup::read(files).ok();
         let Starts { with, gone } = own_model::starts(own, &last, setup.as_ref());
+        let joins_again = setup
+            .as_ref()
+            .and_then(|setup| setup::joins_again(setup.source.origin, &setup.config, &with.choice));
         Comes {
             offer: own_model::offer(&with.choice, setup.as_ref()),
+            joins_again: joins_again.map(catalog::Wanted::from),
             gone,
         }
     }
@@ -1922,6 +1924,30 @@ impl Next {
         });
         let comes = looking.await.unwrap_or_default();
         Self { source, own, comes }
+    }
+
+    /// What the chat keeps of its own.
+    #[must_use]
+    pub const fn own(&self) -> &ConversationSettings {
+        &self.own
+    }
+
+    /// What a window has to know of `chat`, which is open in an engine with
+    /// the `listed` models that was started from `source`. `None` when the
+    /// chat's own model answers in it.
+    ///
+    /// A chat that is opened anew in the place of one that failed, or of one
+    /// that was closing, says this for itself: no window has seen it yet.
+    pub async fn misses(chat: &Chat, source: Source, listed: &[ProviderInfo]) -> Option<OpensHere> {
+        let next = Self::of(source, chat.stood_in_for()?.clone()).await;
+        let effort = next.effort();
+        Some(own_model::misses(&next.own, &next.comes, effort, listed))
+    }
+
+    /// The effort that new chats ask for.
+    #[must_use]
+    pub const fn effort(&self) -> Effort {
+        self.source.effort()
     }
 
     /// The same as the setup says it now. It reads the disk.
@@ -2236,6 +2262,12 @@ impl Shutdown {
     #[must_use]
     pub fn carried(&self) -> Carried {
         self.engine.carried()
+    }
+
+    /// The engine, for whoever opens another chat in it.
+    #[must_use]
+    pub const fn engine(&self) -> &Engine {
+        &self.engine
     }
 
     /// Starts stopping the engine. The returned future ends when the actors

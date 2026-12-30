@@ -1,4 +1,4 @@
-//! Whether a saved chat holds more than the chat an engine goes on with.
+//! What a saved chat holds more, or less, than the chat an engine had.
 //!
 //! A chat that goes from one engine to the next is let go of in between,
 //! and nobody has it either while it could not be taken. Another window can
@@ -11,10 +11,17 @@
 //! its name, which its note has, and what has no note is counted. So one
 //! thing stays unseen: as many commands from there as were run here while
 //! nothing could be saved, with no turn beside them.
+//!
+//! The other way round, a chat whose session failed for good can have asked
+//! something that never got into the store: a message that waited, and that
+//! the session took up when it was started again for the last time.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use acton_ai::session::row::{Row, What};
+use acton_ai::input::{MessageQueue, Waiting};
+use acton_ai::session::row::{Added, Question, Row, RowId, What};
+use acton_ai::session::view::View;
 use acton_ai::types::TurnId;
 
 /// Whether `kept`, the rows of a chat as the store has it, tell of
@@ -37,15 +44,47 @@ fn turns(rows: &[Row]) -> impl Iterator<Item = &TurnId> {
     })
 }
 
-/// How many messages the person sent. One they added to a turn is a
-/// question of its own when the turn has no note.
+/// How many messages the person sent.
 fn questions(rows: &[Row]) -> usize {
-    let asked = rows.iter().map(|row| match &row.what {
-        What::Question(_) => 1,
-        What::Answer(answer) => answer.added.len(),
-        _ => 0,
+    asked(rows).count()
+}
+
+/// What the person sent, in order. One they added to a turn is a question of
+/// its own when the turn has no note.
+fn asked(rows: &[Row]) -> impl Iterator<Item = (Option<&RowId>, &Question)> {
+    rows.iter().flat_map(|row| {
+        let (question, answer) = match &row.what {
+            What::Question(question) => (Some((Some(&row.id), question)), None),
+            What::Answer(answer) => (None, Some(answer)),
+            _ => (None, None),
+        };
+        let added = answer.into_iter().flat_map(|answer| added(&answer.added));
+        question.into_iter().chain(added)
+    })
+}
+
+fn added(added: &[Added]) -> impl Iterator<Item = (Option<&RowId>, &Question)> {
+    added.iter().map(|added| (added.row.as_ref(), &added.said))
+}
+
+/// What waits when a chat whose session `failed` for good goes on from the
+/// store, which has it as `kept`: what the person sent that is not there, and
+/// then what waited behind that. All of it is held, because nobody knows what
+/// became of the turn before.
+#[must_use]
+pub fn left_waiting(kept: &[Row], failed: &View) -> MessageQueue<RowId> {
+    let running = failed.turn.iter().flat_map(|turn| added(&turn.added));
+    let lost = asked(&failed.rows).chain(running).skip(questions(kept));
+    let lost = lost.map(|(row, said)| {
+        Waiting::new(row.cloned().unwrap_or_default(), Arc::clone(&said.text))
+            .with_images(Arc::clone(&said.images))
+            .with_skill(said.skill.clone())
     });
-    asked.sum()
+    let mut queue = MessageQueue::default();
+    for message in lost.chain(failed.queue.waiting().iter().cloned()) {
+        queue.push(message);
+    }
+    queue.carried().held()
 }
 
 fn commands(rows: &[Row]) -> usize {
@@ -124,5 +163,50 @@ mod tests {
         kept.push(command());
         assert!(holds_more(&kept, &had));
         assert!(!holds_more(&had, &kept));
+    }
+
+    /// The words that wait, in order.
+    fn words(queue: &MessageQueue<RowId>) -> Vec<&str> {
+        let waiting = queue.waiting().iter();
+        waiting.map(|message| &*message.text).collect()
+    }
+
+    fn failed(rows: Vec<Row>, waits: &[&str]) -> View {
+        let mut view = View::default();
+        view.rows = rows.into();
+        for text in waits {
+            view.queue.push(Waiting::new(RowId::new(), *text));
+        }
+        view
+    }
+
+    #[test]
+    fn what_waited_in_a_chat_that_failed_waits_again_and_is_held() {
+        let queue = left_waiting(&chat(&["one"]), &failed(chat(&["one"]), &["two", "three"]));
+        assert_eq!(words(&queue), ["two", "three"]);
+        assert!(queue.is_held());
+        assert!(queue.is_paused());
+    }
+
+    #[test]
+    fn what_was_asked_and_never_saved_waits_before_the_rest() {
+        let mut rows = chat(&["one"]);
+        let asked = Row::new(What::Question(Question::new("two")));
+        let id = asked.id.clone();
+        rows.push(asked);
+        let view = failed(rows, &["three"]);
+        let queue = left_waiting(&chat(&["one"]), &view);
+        assert_eq!(words(&queue), ["two", "three"]);
+        assert_eq!(queue.waiting()[0].id, id);
+        // The store has it once a tool of its turn was at work.
+        let queue = left_waiting(&chat(&["one", "two"]), &view);
+        assert_eq!(words(&queue), ["three"]);
+    }
+
+    #[test]
+    fn nothing_waits_where_the_store_has_it_all() {
+        let queue = left_waiting(&chat(&["one", "two"]), &failed(chat(&["one"]), &[]));
+        assert!(queue.is_empty());
+        assert!(!queue.is_paused());
     }
 }

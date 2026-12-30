@@ -10,15 +10,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use acton_ai::approval::SETTINGS_TOOL;
+use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::llm::ReasoningEffort;
+use acton_ai::prelude::ActorHandleInterface;
 use acton_ai_desktop::account::{Choice, Effort, Further, Remembered};
 use acton_ai_desktop::between::{Agreed, Between, Goes};
 use acton_ai_desktop::bridge::{Feed, Intents};
-use acton_ai_desktop::chat::{ChatView, Intent, Verdict};
-use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
+use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Intent, TakesOver, Verdict};
+use acton_ai_desktop::engine::{self, Carried, Engine, Next, Opened, Source};
 use acton_ai_desktop::library::{self, ChatId, Closing, LibraryBridge, LibraryIntent, Place};
 use acton_ai_desktop::moving::Own;
 use acton_ai_desktop::number::Finite;
+use acton_ai_desktop::open_chats::{Chat, Seen, Stands};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Setup};
 use acton_ai_testkit::{MockServer, Round};
 use serde_json::{Value, json};
@@ -494,6 +497,213 @@ async fn what_a_chat_gives_up_for_a_model_is_gone_only_once_that_has_started() -
         .open(&["a", "b"], &last("a", high), saved(&window, &id).await?)
         .await?;
     assert_eq!(page.answers(), ("b".to_owned(), None));
+    page.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+/// Waits until a chat looks the way `seen` says.
+async fn shown(chat: &Chat, what: &str, seen: impl Fn(&ChatView) -> bool) -> Fallible<ChatView> {
+    let mut feed = chat.bridge().feed;
+    let waited = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if seen(&view) {
+                return Some(view);
+            }
+            if !feed.changed().await {
+                return None;
+            }
+        }
+    });
+    let waited = waited
+        .await
+        .map_err(|_| format!("the chat never showed {what}"))?;
+    waited.ok_or_else(|| format!("the chat stopped before {what}").into())
+}
+
+fn question(view: &ChatView) -> Option<ApprovalId> {
+    let mut tools = view.live.iter().flat_map(|live| live.tools.iter());
+    tools.find_map(|tool| match &tool.consent {
+        Consent::Asking { approval, open, .. } => open.then(|| approval.clone()),
+        _ => None,
+    })
+}
+
+/// The model that waits until the last answer is over.
+fn next(provider: &str, by_itself: bool) -> Intent {
+    Intent::TakeOver {
+        next: Some(Box::new(TakesOver {
+            provider: provider.into(),
+            name: provider.into(),
+            gives_up: Own::default(),
+            by_itself,
+        })),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_picked_in_a_chat_takes_over_there_after_the_person_has_left() -> Outcome {
+    let writes = json!({ "path": "notes.txt", "content": "a note" });
+    let rounds = vec![
+        Round::tool_call("call-1", "write_file", writes),
+        Round::text("From A."),
+    ];
+    let rig = Rig::with_a(rounds).await?;
+    let (window, closing) = rig.library();
+    let first = new_chat(&window);
+    let id = first.saved.as_ref().ok_or("it is saved")?.id().clone();
+    let page = rig.open(&["a", "b"], &Remembered::default(), first).await?;
+    let chats = page.engine.chats();
+    let front = chats.front();
+    page.chat.send(Intent::Submit {
+        text: "one".to_owned(),
+    });
+    let view = shown(&front, "the question", |view| question(view).is_some()).await?;
+    let approval = question(&view).ok_or("the question is gone")?;
+
+    // While A works they pick B, and go on to a chat that has B already.
+    page.chat.send(Intent::Pause);
+    page.chat.send(Intent::Submit {
+        text: "two".to_owned(),
+    });
+    page.chat.send(next("b", true));
+    let own = ConversationSettings::read(Some(r#"{"provider":"b"}"#));
+    let beside = Carried {
+        own,
+        ..new_chat(&window)
+    };
+    let second = chats.open(beside).await.map_err(|why| format!("{why:?}"))?;
+    assert!(chats.show(second.id()).await);
+    chats.let_go(front.id(), Seen::default()).await;
+    second.bridge().intents.send(Intent::Submit {
+        text: "in the other".to_owned(),
+    });
+    shown(&second, "the answer", |view| view.settled.len() == 2).await?;
+    assert_eq!(rig.b.request_count(), 1);
+    let view = front.bridge().feed.latest();
+    assert_eq!(&*view.answers.provider, "a", "the turn is still A's");
+
+    // Nobody is there when A is done. B has what was sent for it.
+    page.chat.send(Intent::Answer {
+        approval,
+        answer: Answer::Yes,
+    });
+    let mut now = chats.watch();
+    let closed = now.wait_for(|now| now.opened(front.id()).is_none());
+    drop(tokio::time::timeout(PATIENCE, closed).await??);
+    assert_eq!(rig.a.request_count(), 2);
+    assert_eq!(rig.b.request_count(), 2);
+    let asked = sent_last(&rig.b)?;
+    let last = asked["messages"]
+        .as_array()
+        .and_then(|said| said.last().cloned());
+    assert_eq!(last.ok_or("nothing was said")?["content"], "two");
+
+    // It has B from then on. One that another engine has waits for them.
+    let mut feed = window.feed.clone();
+    let listed = feed
+        .latest()
+        .chats
+        .iter()
+        .find(|chat| chat.id == id)
+        .cloned();
+    let listed = listed.ok_or("the chat is not in the list")?;
+    let again = chats
+        .open_saved(&window.shelf, &listed)
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    let view = shown(&again, "the chat", |view| view.settled.len() == 4).await?;
+    assert_eq!(&*view.answers.provider, "b");
+    assert_eq!(view.takes_over, None);
+    again.bridge().intents.send(Intent::Pause);
+    again.bridge().intents.send(Intent::Submit {
+        text: "three".to_owned(),
+    });
+    again.bridge().intents.send(next("elsewhere", false));
+    chats.let_go(again.id(), Seen::default()).await;
+    let back = chats
+        .open_saved(&window.shelf, &listed)
+        .await
+        .map_err(|why| format!("{why:?}"))?;
+    assert_eq!(back.id(), again.id(), "it stayed open");
+    let view = shown(&back, "what waits", |view| view.queue.is_paused()).await?;
+    let waits = view.takes_over.ok_or("the pick is lost")?;
+    assert_eq!(&*waits.provider, "elsewhere");
+    assert_eq!(rig.b.request_count(), 2);
+
+    page.engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+/// Ends the session of a chat each time it is started again, until nobody
+/// does.
+async fn fails_for_good(chat: &Chat) -> Outcome {
+    let session = chat.session();
+    let failing = async {
+        while let Some(running) = session.running().await {
+            running.stop().await?;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(PATIENCE, failing).await?
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_failed_still_says_that_its_own_model_is_gone() -> Outcome {
+    let rig = Rig::start().await?;
+    let (window, closing) = rig.library();
+    let first = new_chat(&window);
+    let id = first.saved.as_ref().ok_or("it is saved")?.id().clone();
+    let last = Remembered::default();
+    let mut page = rig.open(&["b"], &last, first).await?;
+    page.asks("one").await?;
+    page.engine.shutdown().await?;
+
+    // B is taken out of the setup, and the chat is opened beside another.
+    let page = rig.open(&["a"], &last, new_chat(&window)).await?;
+    let chats = page.engine.chats();
+    assert!(chats.front().stood_in_for().is_none());
+    let source = Source::Files(vec![Candidate {
+        origin: Origin::Own,
+        file: rig.home.path().join("own.toml"),
+    }]);
+    let missing = async |chat: &Chat| {
+        let listed = page.engine.listed();
+        let misses = Next::misses(chat, source.clone(), &listed).await;
+        misses.and_then(|misses| misses.gone)
+    };
+    assert_eq!(missing(&chats.front()).await, None);
+    let carried = saved(&window, &id).await?;
+    let chat = chats.open(carried).await;
+    let chat = chat.map_err(|why| format!("{why:?}"))?;
+    assert_eq!(missing(&chat).await.as_deref(), Some("b"));
+
+    // Nobody answers in it any more, so it is opened anew. A only stands in
+    // there too, and whoever shows the chat hears of that again.
+    let mut now = chats.watch();
+    fails_for_good(&chat).await?;
+    let failed = now.wait_for(|now| {
+        now.opened(chat.id())
+            .is_some_and(|one| one.stands == Stands::Failed)
+    });
+    drop(tokio::time::timeout(PATIENCE, failed).await??);
+    let mut feed = window.feed.clone();
+    let listed = feed
+        .latest()
+        .chats
+        .iter()
+        .find(|chat| chat.id == id)
+        .cloned();
+    let listed = listed.ok_or("the chat is not in the list")?;
+    let again = chats.open_saved(&window.shelf, &listed).await;
+    let again = again.map_err(|why| format!("{why:?}"))?;
+    assert_ne!(again.id(), chat.id());
+    assert_eq!(&*again.bridge().feed.latest().answers.provider, "a");
+    assert_eq!(missing(&again).await.as_deref(), Some("b"));
+    assert_eq!(rig.a.request_count(), 0);
+
     page.engine.shutdown().await?;
     closing.close().await;
     Ok(())

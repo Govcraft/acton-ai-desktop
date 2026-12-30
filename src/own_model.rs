@@ -2,9 +2,11 @@
 //!
 //! A chat keeps the model it is on, by the name of the engine's provider,
 //! with the effort and the temperature it is asked at. The engine's session
-//! saves that with the chat. An engine is started for one chat, and this says
-//! what it is started with: the chat's own model, or the last pick for a new
-//! chat and for one that was saved before chats kept any.
+//! saves that with the chat. An engine is started with one chat, and this
+//! says what it is started with: the chat's own model, or the last pick for a
+//! new chat and for one that was saved before chats kept any. The chats that
+//! are opened beside that one have the same said of each of them, from the
+//! models the engine has by then.
 //!
 //! A chat whose model the setup no longer has gets no other one by itself.
 //! It is opened, what is sent in it is held, and the person says what
@@ -17,6 +19,7 @@ use acton_ai::providers::ProviderInfo;
 use acton_ai::session::note::Sent;
 
 use crate::account::{Choice, Effort, Further, Remembered};
+use crate::catalog::Wanted;
 use crate::models::{self, Leaves, Offer, Place};
 use crate::setup::{self, Origin, Setup};
 
@@ -148,6 +151,9 @@ fn of_setup(choice: &Choice, origin: Origin, config: &ActonAIConfig) -> Option<O
 pub struct Comes {
     /// The model. `None` when nobody can say which.
     pub offer: Option<Offer>,
+    /// The same model, where the setup does not name it and the engine has to
+    /// take it in once more ([`setup::joins_again`]).
+    pub joins_again: Option<Wanted>,
     /// The chat's own model, where it is gone.
     pub gone: Option<String>,
 }
@@ -228,6 +234,108 @@ pub fn opened_with(
         without_a_model(&own.starting_on(answering, effort))
     };
     own.asked_for(Some(answering.name.clone()), SamplingParams::default())
+}
+
+/// What answers a chat in an engine that runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnsweredBy {
+    /// The model.
+    pub info: ProviderInfo,
+    /// Whether it only stands in for the one the chat keeps, which the engine
+    /// does not have.
+    pub stands_in: bool,
+}
+
+/// What answers a chat that keeps `own` in an engine with the `listed`
+/// models. `None` only where the engine names no model of its own.
+#[must_use]
+pub fn answered_by(own: &ConversationSettings, listed: &[ProviderInfo]) -> Option<AnsweredBy> {
+    let own = kept(own);
+    let finds = Finds::new(listed).with_every_model_listed();
+    let opens_on = own.opens_on(&finds);
+    let info = finds.answering(&opens_on)?;
+    let is_its_own = matches!(opens_on, OpensOn::Chosen(_) | OpensOn::Default);
+    Some(AnsweredBy {
+        info,
+        stands_in: !is_its_own,
+    })
+}
+
+/// A chat that can be opened in the engine that runs, beside those that are
+/// open there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpensHere {
+    /// What it keeps.
+    pub own: ConversationSettings,
+    /// Its own model, where the engine has to take that in first.
+    pub joins_again: Option<Wanted>,
+    /// Its own model, where that is gone. The person has to say what answers
+    /// in its place.
+    pub gone: Option<String>,
+}
+
+/// How a chat that keeps `own` is opened in the engine that runs, which has
+/// the `listed` models. `comes` is what the setup says answers it now, and
+/// `effort` is the one that was picked last. `None` when only another engine
+/// has the model.
+///
+/// A chat with no model of its own keeps the one that answers it from here
+/// on, as it would in an engine that is started for it.
+#[must_use]
+pub fn opens_here(
+    own: &ConversationSettings,
+    comes: &Comes,
+    effort: Effort,
+    listed: &[ProviderInfo],
+) -> Option<OpensHere> {
+    let own = kept(own);
+    let has_one = own.provider().is_some();
+    if comes.gone.is_some() {
+        return Some(OpensHere {
+            own,
+            joins_again: None,
+            gone: comes.gone.clone(),
+        });
+    }
+    let offer = comes.offer.as_ref()?;
+    let there = listed.iter().find(|info| info.name == offer.provider);
+    let (own, joins_again) = match there {
+        // The model built into the app is for one run, so no chat keeps it.
+        Some(_) if has_one || offer.origin == models::Origin::Script => (own, None),
+        Some(info) => (own.starting_on(info, effort), None),
+        None => {
+            let joins = comes.joins_again.clone().filter(|_| has_one)?;
+            (own, Some(joins))
+        }
+    };
+    Some(OpensHere {
+        own,
+        joins_again,
+        gone: None,
+    })
+}
+
+/// What a window has to know of a chat that is open already and keeps `own`,
+/// where another model only [stands in](AnsweredBy::stands_in) for its own.
+///
+/// It is what [`opens_here`] says of one that is opened. Where only another
+/// engine has the model, that is as good as gone: nothing of the chat may go
+/// to the one that stands in before the person says so.
+#[must_use]
+pub fn misses(
+    own: &ConversationSettings,
+    comes: &Comes,
+    effort: Effort,
+    listed: &[ProviderInfo],
+) -> OpensHere {
+    opens_here(own, comes, effort, listed).unwrap_or_else(|| {
+        let own = kept(own);
+        OpensHere {
+            gone: own.provider().map(str::to_owned),
+            own,
+            joins_again: None,
+        }
+    })
 }
 
 /// The same chat without its model, for one the person just picked another
@@ -450,7 +558,7 @@ mod tests {
         let setup = setup(Origin::Own);
         let comes = |name: &str| Comes {
             offer: offer(&picked(name, None), Some(&setup)),
-            gone: None,
+            ..Comes::default()
         };
         let there = Sent::Host("api.example.com".to_owned());
         assert_eq!(comes("here").leaves(None), None);
@@ -477,7 +585,7 @@ mod tests {
     fn a_model_is_named_as_the_list_names_it() {
         let comes = Comes {
             offer: offer(&picked("far", None), Some(&setup(Origin::Own))),
-            gone: None,
+            ..Comes::default()
         };
         let name = |comes: Comes| comes.offer.map(|offer| offer.name);
         let known = |provider: &str| (provider == "far").then(|| "Large One".to_owned());
@@ -525,5 +633,150 @@ mod tests {
         // The next engine has it keep the model that was picked.
         let opened = opened_with(&without, &answering("here"), high, false);
         assert_eq!(holds(&opened), (Some("here".to_owned()), high, Some(0.25)));
+    }
+
+    /// Models of an engine that started with `here`.
+    fn has(names: &[&str]) -> Vec<ProviderInfo> {
+        let mut listed: Vec<_> = names.iter().map(|name| answering(name)).collect();
+        for info in &mut listed {
+            info.is_default = info.name == "here";
+        }
+        listed
+    }
+
+    fn comes(name: &str) -> Comes {
+        Comes {
+            offer: offer(&picked(name, None), Some(&setup(Origin::Own))),
+            ..Comes::default()
+        }
+    }
+
+    #[test]
+    fn each_chat_is_answered_by_the_model_it_keeps() {
+        let listed = has(&["here", "far"]);
+        let by = |kept: &Value| {
+            let by = answered_by(&own(kept), &listed).expect("one answers");
+            (by.info.name, by.stands_in)
+        };
+        assert_eq!(by(&json!({ "provider": "far" })), ("far".to_owned(), false));
+        assert_eq!(by(&json!({})), ("here".to_owned(), false));
+        // Once a further model, and its provider's main one now.
+        assert_eq!(
+            by(&json!({ "provider": "here/gemma" })),
+            ("here".to_owned(), false)
+        );
+        // Neither a model that is gone nor one that joins again is there.
+        for missing in ["old", "here/new"] {
+            let kept = json!({ "provider": missing });
+            assert_eq!(by(&kept), ("here".to_owned(), true), "{missing}");
+        }
+    }
+
+    #[test]
+    fn a_new_chat_opens_beside_the_others_on_the_last_pick() {
+        let listed = has(&["here", "far"]);
+        let new = ConversationSettings::default();
+        let low = Some(ReasoningEffort::Low);
+        let opens = opens_here(&new, &comes("far"), low, &listed).expect("it is there");
+        assert_eq!(holds(&opens.own), (Some("far".to_owned()), low, None));
+        assert_eq!((opens.joins_again, opens.gone), (None, None));
+
+        // The model built into the app is not kept by any chat.
+        let scripted = Comes {
+            offer: Some(models::scripted()),
+            ..Comes::default()
+        };
+        let listed = has(&[&models::scripted().provider]);
+        let opens = opens_here(&new, &scripted, low, &listed).expect("it is there");
+        assert_eq!(holds(&opens.own), (None, None, None));
+    }
+
+    #[test]
+    fn a_saved_chat_opens_beside_the_others_as_it_was_kept() {
+        let kept = own(&json!({ "provider": "far", "temperature": 0.25 }));
+        let low = Some(ReasoningEffort::Low);
+        let opens = opens_here(&kept, &comes("far"), low, &has(&["here", "far"]));
+        assert_eq!(opens.map(|opens| opens.own), Some(kept));
+    }
+
+    #[test]
+    fn a_model_only_another_engine_has_takes_that_engine() {
+        let new = ConversationSettings::default();
+        for own in [own(&json!({ "provider": "far" })), new] {
+            assert_eq!(opens_here(&own, &comes("far"), None, &has(&["here"])), None);
+            // Nobody can say what answers.
+            let nobody = Comes::default();
+            assert_eq!(opens_here(&own, &nobody, None, &has(&["here"])), None);
+        }
+    }
+
+    #[test]
+    fn a_model_that_joins_again_or_is_gone_does_not_take_another_engine() {
+        let listed = has(&["here"]);
+        let kept = own(&json!({ "provider": "here/new" }));
+        let joins = Comes {
+            joins_again: Some(Wanted::from(&Further {
+                provider: "here".to_owned(),
+                model: "new".to_owned(),
+            })),
+            offer: offer(
+                &picked("here/new", Some(("here", "new"))),
+                Some(&setup(Origin::Shared)),
+            ),
+            gone: None,
+        };
+        let opens = opens_here(&kept, &joins, None, &listed).expect("it can join");
+        assert_eq!(
+            (&opens.own, opens.joins_again),
+            (&kept, joins.joins_again.clone())
+        );
+        // It is there already, so nothing has to be added.
+        let there = opens_here(&kept, &joins, None, &has(&["here", "here/new"]));
+        assert_eq!(there.and_then(|opens| opens.joins_again), None);
+
+        let gone = Comes {
+            gone: Some("old".to_owned()),
+            ..comes("far")
+        };
+        let kept = own(&json!({ "provider": "old" }));
+        let opens = opens_here(&kept, &gone, None, &listed).expect("the person is asked");
+        assert_eq!((opens.own, opens.gone.as_deref()), (kept, Some("old")));
+    }
+
+    #[test]
+    fn a_window_hears_of_each_model_that_is_missing_in_a_chat_that_is_open() {
+        let listed = has(&["here"]);
+        let kept = own(&json!({ "provider": "old" }));
+        let gone = Comes {
+            gone: Some("old".to_owned()),
+            ..comes("here")
+        };
+        let hears = misses(&kept, &gone, None, &listed);
+        assert_eq!(
+            (hears.joins_again, hears.gone.as_deref()),
+            (None, Some("old"))
+        );
+
+        let joins = Comes {
+            joins_again: Some(Wanted::from(&Further {
+                provider: "here".to_owned(),
+                model: "new".to_owned(),
+            })),
+            ..comes("here/new")
+        };
+        let joins = Comes {
+            offer: comes("far").offer,
+            ..joins
+        };
+        let further = own(&json!({ "provider": "here/new" }));
+        let hears = misses(&further, &joins, None, &listed);
+        assert_eq!((hears.joins_again, hears.gone), (joins.joins_again, None));
+
+        // Only another engine has it, or nobody can say what answers.
+        let kept = own(&json!({ "provider": "far" }));
+        for comes in [comes("far"), Comes::default()] {
+            let hears = misses(&kept, &comes, None, &listed);
+            assert_eq!(hears.gone.as_deref(), Some("far"));
+        }
     }
 }

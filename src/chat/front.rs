@@ -79,7 +79,7 @@ use crate::records::{self, News, OnRecord, Recording, Written};
 use crate::roster::{self, Roster};
 use crate::skills;
 use crate::trust::Changes;
-use crate::typed::ToKeep;
+use crate::typed::{self, ToKeep};
 
 /// How often the elapsed time of what runs is refreshed.
 const TICK: Duration = Duration::from_millis(100);
@@ -122,6 +122,10 @@ pub struct Start {
     /// it in. A session has a feed of its own, which ends with it. This one
     /// goes on when the chat is opened again.
     pub sees: watch::Sender<View>,
+    /// What stands in the message box, as far as it is known: what came back
+    /// with the chat, until whoever shows it says otherwise. It is kept here,
+    /// so a front that is started again knows it too.
+    pub written: watch::Sender<Option<Unsent>>,
     /// What opens the chat again. `None` for a chat that never is.
     pub reopener: Option<SupervisedChild>,
     /// Which of the saved chats it is, for the list of them. `None` for a
@@ -339,9 +343,9 @@ pub struct Front {
     /// What is to be kept of what the person typed, sent or not, and who
     /// keeps it.
     to_keep: Vec<(ActorHandle, ToKeep)>,
-    /// What stands in the message box, as far as this front knows: what came
-    /// back with the chat, until whoever shows it says otherwise.
-    written: Option<Unsent>,
+    /// The messages that waited when what was not sent was kept last. `None`
+    /// where this front has not kept those that were there before it.
+    waited: Option<Vec<EntryId>>,
     /// Whether something was said in the chat that is open.
     has_begun: bool,
     /// Whether the person looks for a message they typed.
@@ -407,8 +411,6 @@ pub fn configure(
         before.unsent = open.typing.left_unsent().clone();
         before.unsent.here = None;
     }
-    let before_wrote = before.unsent.here.as_ref();
-    let before_wrote = before_wrote.map(|saved| saved.unsent.clone());
     // Runs that report to the last front have nobody to tell any more.
     let left_out = before.check.as_ref();
     let left_out = left_out.and_then(|check| check.running.left_out());
@@ -437,6 +439,7 @@ pub fn configure(
         always: before.always,
         returned: before.returned,
         not_taken: before.not_taken,
+        takes_over: before.takes_over,
         rows: Arc::new(drawing::known_of(&before.settled)),
         unsent: before.unsent,
         check: match before.check {
@@ -445,7 +448,7 @@ pub fn configure(
         },
         ..drawing::Known::default()
     };
-    model.written = before_wrote;
+    model.waited = before.queue.is_empty().then(Vec::new);
     model.has_begun = has_begun(&open.session.view());
     model.models = models;
     model.feed = Some(feed.clone());
@@ -1375,6 +1378,10 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             }
             None
         }
+        Intent::TakeOver { next } => {
+            actor.model.known.takes_over = next.as_deref().cloned();
+            None
+        }
         Intent::Reason { effort } => {
             let errand = Errand::Choose(ConversationChoice::Effort(*effort));
             actor.model.outbox.post_errand(errand);
@@ -1448,7 +1455,7 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
         }
         Intent::Written { unsent } => {
             // It changes nothing that is shown.
-            keep_unsent(&mut actor.model, unsent);
+            is_written(&mut actor.model, unsent);
             return bundle(actor, Vec::new());
         }
         Intent::GoBack { .. }
@@ -1614,14 +1621,49 @@ fn has_begun(view: &View) -> bool {
     !view.rows.is_empty() || view.turn.is_some() || view.command.is_some()
 }
 
-/// Has what stands in the message box kept for the chat.
-fn keep_unsent(model: &mut Front, unsent: &Unsent) {
+/// Takes in what stands in the message box now, and has it kept.
+fn is_written(model: &mut Front, unsent: &Unsent) {
     // Whoever shows the chat has what was kept before, and it can be large.
     model.known.unsent.here = None;
-    model.written = Some(unsent.clone());
-    let open = model.open.as_ref();
-    let keep = open.and_then(|open| open.typing.keeps_unsent(model.has_begun, unsent.clone()));
+    if let Some(start) = &model.start {
+        start.written.send_replace(Some(unsent.clone()));
+    }
+    keep_unsent(model);
+}
+
+/// Has everything kept that the person wrote in the chat and that was not
+/// sent.
+fn keep_unsent(model: &mut Front) {
+    let keep = model.open.as_ref().zip(unsent(model));
+    let keep = keep.and_then(|(open, unsent)| open.typing.keeps_unsent(model.has_begun, unsent));
     model.to_keep.extend(keep);
+}
+
+/// The same when other messages wait than before: also in a chat that goes on
+/// without the person, where nobody else would say so.
+fn keep_what_waits(model: &mut Front) {
+    let waiting = model.view.queue.waiting().iter();
+    let waits = Some(waiting.map(|message| message.id.clone()).collect());
+    if waits != model.waited {
+        model.waited = waits;
+        if let Some(start) = &model.start {
+            // From now on it is known what is kept, so it can go again.
+            start.written.send_modify(|written| {
+                written.get_or_insert_default();
+            });
+        }
+        keep_unsent(model);
+    }
+}
+
+/// What was not sent: the messages that wait, and then what stands in the
+/// message box. `None` where nobody knows of any.
+fn unsent(model: &Front) -> Option<Unsent> {
+    let waiting = model.view.queue.waiting();
+    let start = model.start.as_ref();
+    let written = start.and_then(|start| start.written.borrow().clone());
+    let known = written.is_some() || !waiting.is_empty();
+    known.then(|| typed::with_waiting(waiting, written.unwrap_or_default()))
 }
 
 /// Once something was said in the chat, the words in its message box are its
@@ -1632,8 +1674,8 @@ fn begin(model: &mut Front) {
     }
     model.has_begun = true;
     if let Some(open) = &model.open {
-        let unsent = model.written.clone();
-        model.to_keep.extend(open.typing.has_begun(unsent));
+        let begun = open.typing.has_begun(unsent(model));
+        model.to_keep.extend(begun);
     }
 }
 
@@ -1641,7 +1683,8 @@ fn begin(model: &mut Front) {
 /// `open` as another conversation now. The one before is a chat of its own,
 /// in which nobody wrote them. Words this front does not know stay there.
 fn go_along(model: &mut Front, open: &Open) {
-    if let (Some(last), Some(_)) = (&model.open, &model.written) {
+    let unsent = unsent(model);
+    if let (Some(last), Some(_)) = (&model.open, &unsent) {
         let nothing = Unsent::default();
         let empty = last.typing.keeps_unsent(model.has_begun, nothing);
         model.to_keep.extend(empty);
@@ -1649,10 +1692,8 @@ fn go_along(model: &mut Front, open: &Open) {
     model.has_begun = has_begun(&model.view);
     model.known.unsent = open.typing.left_unsent().clone();
     model.known.unsent.here = None;
-    if let Some(unsent) = &model.written {
-        let keep = open.typing.keeps_unsent(model.has_begun, unsent.clone());
-        model.to_keep.extend(keep);
-    }
+    let keep = unsent.and_then(|unsent| open.typing.keeps_unsent(model.has_begun, unsent));
+    model.to_keep.extend(keep);
 }
 
 /// Gives the message `row` back to the person, unless the session has said
@@ -1698,9 +1739,35 @@ fn has(view: &View, row: &EntryId) -> bool {
         || view.queue.waiting().iter().any(|it| it.id == *row)
 }
 
+/// Has the model take over that waited until nothing runs, where the person
+/// is not there to see to it. Should the chat not take it, what waits for it
+/// is held for the person.
+fn take_over(actor: &mut Running) {
+    let is_done = goes_by_itself(&actor.model);
+    let next = actor.model.known.takes_over.take_if(|_| is_done);
+    if let Some(choice) = next.and_then(|next| pick(actor, &next.provider)) {
+        let outbox = &mut actor.model.outbox;
+        outbox.post_errand(Errand::Choose(choice));
+        outbox.post(Parcel::Resume);
+    }
+}
+
+/// Whether the model that waits can take over now without the person: what
+/// they sent before they left is in the session's queue, which is paused, and
+/// the last answer is over.
+fn goes_by_itself(front: &Front) -> bool {
+    let next = front.known.takes_over.as_ref();
+    next.is_some_and(|next| next.by_itself)
+        && what_runs(&front.view).is_none()
+        && front.view.queue.is_paused()
+        && front.outbox.is_empty()
+        && front.unanswered.is_empty()
+}
+
 /// What of the outbox can go now. Has the errand run that keeps the rest
 /// from going.
 fn send_on(actor: &mut Running) -> Bundle {
+    take_over(actor);
     let parcels = actor.model.outbox.ready();
     if let Some(errand) = actor.model.outbox.begin() {
         let files = start_of(actor).and_then(|start| start.pictures.clone());
@@ -1899,6 +1966,7 @@ fn take_in(actor: &mut Running) -> Bundle {
     let model = &mut actor.model;
     were_taken(model, |row, view| has(view, row));
     begin(model);
+    keep_what_waits(model);
     let row = |view: &View| view.turn.as_ref().map(|turn| turn.row.clone());
     if row(&actor.model.view).is_some() && row(&actor.model.view) != row(&before) {
         // What was said of the last turn's record is not about this one.

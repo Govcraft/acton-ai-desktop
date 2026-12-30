@@ -5,7 +5,7 @@
 //! reason to have no chat at all. The engine starts without it and says so
 //! ([`LaunchEvent`]). What is here keeps that as data, so that a front end
 //! can say what is missing. It is tried again when the next engine starts,
-//! which is with the next chat.
+//! which is with the next chat that is opened while none is at work.
 
 use std::path::Path;
 use std::sync::Arc;

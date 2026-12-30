@@ -6,9 +6,10 @@
 //! beside the actor, which hears what came of them. So one chat can be opened
 //! while another is still being saved.
 //!
-//! A chat that cannot go on, because its actors failed too often, is noticed
-//! here. It stays in the list as [failed](Stands::Failed), its session is
-//! closed, and it can be opened again from the store like any other.
+//! A chat that cannot go on, because its session or its actors failed too
+//! often, is noticed here, whether the person is in it or not. It stays in
+//! the list as [failed](Stands::Failed), its session is closed, and it can
+//! be opened again from the store like any other.
 //!
 //! A chat the person turns away from is [let go of](Chats::let_go). It goes
 //! on [without them](Stands::Behind) and closes once its work is done. What
@@ -16,22 +17,30 @@
 //! again. One task looks after each chat that was let go of. It also takes
 //! that back when the person returns, so the two are never told to the
 //! session in the wrong order.
+//!
+//! What came of [running a turn again](crate::checks::runs) is only in the
+//! chat that asked for it. One whose runs ended with nobody there to look
+//! stays open for as long as that is so.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::follow::Batch;
 use acton_ai::attention::{Presence, Standing, WorkEnd};
 use acton_ai::session::row::RowId;
 use acton_ai::session::sessions::Session;
+use acton_ai::session::view::Leaving;
+use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
-use super::{Chat, Ground, OpenId};
+use super::{Chat, Ground, OpenId, cuts_something_short};
 use crate::calling::{Here, ended_since};
 use crate::chat::{ChatView, NotTaken, Returned};
 use crate::engine::Carried;
-use crate::library::{ChatId, Listed, NotOpened, OpenChat, Shelf};
+use crate::library::{ChatId, Listed, NotOpened, OpenChat, Shelf, left_waiting};
+use crate::opening;
 
 /// How long a chat may take to open before whoever asked is told so. The
 /// store may have to start first.
@@ -51,8 +60,8 @@ pub enum Stands {
     Behind,
     /// It is being closed.
     Leaving,
-    /// Its actors failed too often, and nobody answers in it any more. Open
-    /// it again to go on.
+    /// Its session or its actors failed too often, and nobody answers in it
+    /// any more. Open it again to go on.
     Failed,
 }
 
@@ -65,6 +74,9 @@ pub struct OpenOne {
     pub stands: Stands,
     /// How its work stands, for a mark beside its name.
     pub standing: Standing,
+    /// How the turns stand that are run again beside it. `None` when there
+    /// are none, or the person is in the chat.
+    pub runs: Option<Runs>,
     /// What the person had seen of what the chat gave back to them when it
     /// was last let go of.
     pub seen: Seen,
@@ -78,12 +90,34 @@ impl OpenOne {
             chat,
             stands: Stands::Open,
             standing: Standing::Quiet,
+            runs: None,
             seen: Seen {
                 returned: 0,
                 not_taken: 0,
+                runs: None,
             },
             left_at: None,
         }
+    }
+
+    /// How it stands for somebody who looks at a list. What a chat that
+    /// failed was at does not go on.
+    #[must_use]
+    pub fn shows(&self) -> Standing {
+        match self.stands {
+            Stands::Failed => Standing::Failed,
+            Stands::Open | Stands::Behind | Stands::Leaving => with_runs(self.standing, self.runs),
+        }
+    }
+
+    /// What would go if it stopped now. `None` when that is nothing.
+    #[must_use]
+    pub fn at_stake(&self) -> Option<AtStake> {
+        let leaving = self.chat.at_work();
+        (self.runs.is_some() || leaving.is_some()).then(|| AtStake {
+            leaving: leaving.unwrap_or_default(),
+            runs: self.runs,
+        })
     }
 
     /// What the person has not seen of a chat that has closed. `None` when
@@ -93,17 +127,70 @@ impl OpenOne {
         let id = self.chat.saved_as()?.clone();
         let ended = ended_since(&self.chat.session().view().rows, row.as_ref());
         let shown = self.chat.bridge.feed.published().borrow();
-        Done::of(id, ended, &shown, self.seen)
+        Done::of(id, ended, &shown, &self.seen)
+    }
+}
+
+/// How the runs of a turn stand that the person was not there to see the end
+/// of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// They are being made.
+    Out,
+    /// They are over, and nobody has looked at what they came to.
+    Over,
+}
+
+impl Runs {
+    /// How the runs in `batch` stand while nobody has looked.
+    #[must_use]
+    pub const fn of(batch: &Batch) -> Self {
+        if batch.is_out() {
+            Self::Out
+        } else {
+            Self::Over
+        }
+    }
+}
+
+/// What would go if a chat stopped: what it is at would end before its time,
+/// and the runs of a turn are kept nowhere.
+#[derive(Clone, Debug, Default)]
+pub struct AtStake {
+    /// What its session is at.
+    pub leaving: Leaving,
+    /// How the turns stand that are run again beside it.
+    pub runs: Option<Runs>,
+}
+
+impl AtStake {
+    /// Whether something still goes on in the chat.
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        self.runs == Some(Runs::Out) || cuts_something_short(&self.leaving)
+    }
+}
+
+/// How a chat shows whose session stands as `standing`, with what is run
+/// again beside it.
+const fn with_runs(standing: Standing, runs: Option<Runs>) -> Standing {
+    match (standing, runs) {
+        (Standing::Quiet | Standing::Finished, Some(Runs::Out)) => Standing::Working,
+        (Standing::Quiet, Some(Runs::Over)) => Standing::Finished,
+        (standing, _) => standing,
     }
 }
 
 /// How much a front end has shown of what a chat gave back to the person.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     /// How many of the messages in [`ChatView::returned`].
     pub returned: usize,
     /// Which choice was the last that was [not taken](NotTaken::nth).
     pub not_taken: usize,
+    /// The turn whose runs they have not seen the end of, or not taken note
+    /// of it.
+    pub runs: Option<TurnId>,
 }
 
 /// The last row of a chat when it was let go of, if it had any.
@@ -131,7 +218,7 @@ pub struct Done {
 impl Done {
     /// What `shown` has beyond what was `seen`. `None` when there is nothing
     /// to say.
-    fn of(id: ChatId, ended: Option<WorkEnd>, shown: &ChatView, seen: Seen) -> Option<Self> {
+    fn of(id: ChatId, ended: Option<WorkEnd>, shown: &ChatView, seen: &Seen) -> Option<Self> {
         let ended = ended.filter(|ended| *ended != WorkEnd::Stopped);
         let returned: Arc<[Returned]> =
             shown.returned.iter().skip(seen.returned).cloned().collect();
@@ -193,6 +280,45 @@ impl OpenNow {
     #[must_use]
     pub fn saved(&self, id: &ChatId) -> Option<&OpenOne> {
         self.chats.iter().find(|one| one.chat.is_of(id))
+    }
+
+    /// How each saved chat besides `front` stands, for the marks in a list.
+    /// One that has closed is in it for as long as the person has not seen
+    /// how it ended.
+    #[must_use]
+    pub fn others_stand(&self, front: &OpenId) -> HashMap<ChatId, Standing> {
+        let done = self.done.iter().filter_map(|done| {
+            let standing = match done.ended? {
+                WorkEnd::Finished => Standing::Finished,
+                WorkEnd::Failed => Standing::Failed,
+                _ => return None,
+            };
+            Some((done.id.clone(), standing))
+        });
+        let open = self.chats.iter().filter(|one| one.chat.id() != front);
+        let open = open.filter_map(|one| Some((one.chat.saved_as()?.clone(), one.shows())));
+        done.chain(open).collect()
+    }
+
+    /// The chats besides `front` that would lose something if the engine
+    /// stopped now, each with what that is.
+    #[must_use]
+    pub fn at_stake_beside(&self, front: &OpenId) -> Vec<(&OpenOne, AtStake)> {
+        let others = self.chats.iter().filter(|one| one.chat.id() != front);
+        others
+            .filter(|one| one.stands != Stands::Failed)
+            .filter_map(|one| Some((one, one.at_stake()?)))
+            .collect()
+    }
+
+    /// Takes on what came of chats in another engine, but for those that are
+    /// known here.
+    fn take_on(&mut self, done: Vec<Done>) {
+        for done in done {
+            if self.saved(&done.id).is_none() && self.done(&done.id).is_none() {
+                self.done.push(done);
+            }
+        }
     }
 
     fn now_stands(&mut self, id: &OpenId, stands: Stands) {
@@ -294,6 +420,15 @@ impl Chats {
         }
     }
 
+    /// Takes on what is still to be told of chats that closed in the engine
+    /// before this one, as [`OpenNow::done`] of its list had it. What is
+    /// known of a chat here already stands.
+    pub async fn remember(&self, done: Vec<Done>) {
+        if let Err(why) = self.ask(Remember(done), CLOSES_WITHIN).await {
+            tracing::warn!(%why, "how the chats before this engine ended is not told");
+        }
+    }
+
     /// Closes a chat, and returns once it has let go of everything. One that
     /// failed goes from the list.
     pub async fn leave(&self, id: &OpenId) {
@@ -359,8 +494,14 @@ impl Wanted {
         }
     }
 
-    /// Opens it on `ground`, with what the person has not seen of it.
-    async fn open_on(self, ground: &Ground, done: Option<Done>) -> Result<Chat, Unopened> {
+    /// Opens it on `ground`, with what the person has not seen of it, and
+    /// with what is [left waiting](left_waiting) of the one that `failed`.
+    async fn open_on(
+        self,
+        ground: &Ground,
+        done: Option<Done>,
+        failed: Option<Chat>,
+    ) -> Result<Chat, Unopened> {
         let mut carried = match self {
             Self::Carried(carried) => *carried,
             Self::Saved(shelf, listed) => {
@@ -371,6 +512,9 @@ impl Wanted {
         if let Some(done) = done {
             carried.returned = done.returned;
             carried.not_taken = done.not_taken;
+        }
+        if let Some(failed) = failed.filter(|_| carried.queue.is_empty()) {
+            carried.queue = left_waiting(&carried.said, &failed.session().view());
         }
         let chat = ground.open(carried).await;
         chat.map_err(|error| Unopened::Failed(Arc::from(format!("{error:#}"))))
@@ -416,6 +560,18 @@ impl Request for LetGo {
     type Response = IsLetGo;
 }
 
+/// Tell this of chats that closed in another engine.
+#[acton_message]
+struct Remember(Vec<Done>);
+
+/// It is in the list.
+#[acton_message]
+struct IsRemembered;
+
+impl Request for Remember {
+    type Response = IsRemembered;
+}
+
 /// To itself: what came of a chat that was let go of.
 #[acton_message]
 struct CameOfIt {
@@ -430,6 +586,14 @@ struct CameOfIt {
 struct WorkStands {
     id: OpenId,
     standing: Standing,
+}
+
+/// To itself: how the runs of a `turn` stand in a chat that was let go of.
+#[acton_message]
+struct RunsStand {
+    id: OpenId,
+    turn: TurnId,
+    runs: Runs,
 }
 
 /// Close this chat, or all of them for `None`.
@@ -555,9 +719,15 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
         })
         .mutate_on::<LetGo>(|actor, ctx| {
             let LetGo { id, seen } = ctx.message();
-            let_go(actor, id, *seen);
+            let_go(actor, id, seen.clone());
             let asker = ctx.reply_envelope();
             Reply::pending(async move { asker.send(IsLetGo).await })
+        })
+        .mutate_on::<Remember>(|actor, ctx| {
+            let Remember(done) = ctx.message().clone();
+            change(actor, |now| now.take_on(done));
+            let asker = ctx.reply_envelope();
+            Reply::pending(async move { asker.send(IsRemembered).await })
         })
         .mutate_on::<CameOfIt>(|actor, ctx| {
             let CameOfIt { id, stays } = ctx.message();
@@ -565,6 +735,16 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
             let mut answers = Answers::default();
             answer_who_waits(actor, &mut answers);
             Reply::pending(answers.send())
+        })
+        .mutate_on_sync::<RunsStand>(|actor, ctx| {
+            let RunsStand { id, turn, runs } = ctx.message().clone();
+            change(actor, |now| {
+                let one = now.one(&id).filter(|one| one.stands == Stands::Behind);
+                if let Some(one) = one {
+                    one.runs = Some(runs);
+                    one.seen.runs = Some(turn);
+                }
+            });
         })
         .mutate_on_sync::<WorkStands>(|actor, ctx| {
             let WorkStands { id, standing } = ctx.message();
@@ -605,8 +785,12 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
             // One that was closed ended with that.
             let goes_on = |one: &OpenOne| matches!(one.stands, Stands::Open | Stands::Behind);
             if let Some(one) = ended.filter(goes_on) {
-                tracing::error!(chat = %id, "a chat cannot go on: its actors ended by themselves");
+                tracing::error!(chat = %id, "a chat cannot go on: what runs it ended by itself");
                 change(actor, |now| now.now_stands(id, Stands::Failed));
+                if let Some(returned) = actor.model.behind.remove(id) {
+                    // Nothing is left for its task to wait for.
+                    returned.cancel();
+                }
                 // Its session may still be there. It saves what it can and
                 // lets go of the chat.
                 close(actor, one.chat);
@@ -710,11 +894,13 @@ fn seen_from(is_in_front: bool, presence: Presence) -> Presence {
     }
 }
 
-/// Hears of it when a chat cannot go on: when what a front end talks to is
-/// not started again any more, or all of the chat's actors have ended. Any
-/// other of them that is given up on leaves a chat that can be used.
+/// Hears of it when a chat cannot go on: when its session or what a front
+/// end talks to is not started again any more, or all of the chat's actors
+/// have ended. Any other of them that is given up on leaves a chat that can
+/// be used.
 fn watch_over(actor: &Running, chat: &Chat) {
     let id = chat.id().clone();
+    let of_its_session = its_session_gave_up(chat.standing());
     let (mut actors, mut front) = (chat.actors.clone(), chat.front());
     tell_how_it_stands(actor, chat);
     let stopping = actor.model.stopping.clone();
@@ -725,6 +911,7 @@ fn watch_over(actor: &Running, chat: &Chat) {
             tokio::select! {
                 _ = actors.wait_for(|status| status.state().is_terminal()) => {}
                 _ = front.wait_for(|status| status.state().is_terminal()) => {}
+                () = of_its_session => {}
             }
         };
         tokio::select! {
@@ -733,6 +920,24 @@ fn watch_over(actor: &Running, chat: &Chat) {
             () = ended => me.send(Ended(id)).await,
         }
     }));
+}
+
+/// Waits until the session a chat has failed too often to go on, whichever
+/// one that is by then: a chat that went back has another. Never ends for one
+/// that closes.
+async fn its_session_gave_up(mut chat: watch::Receiver<opening::Standing>) {
+    loop {
+        let (nth, session) = {
+            let open = &chat.borrow_and_update().open;
+            (open.nth, open.session.clone())
+        };
+        if session.gave_up().await {
+            return;
+        }
+        if chat.wait_for(|now| now.open.nth != nth).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Hears of it when the work of a chat stands differently.
@@ -786,6 +991,7 @@ fn let_go(actor: &mut Running, id: &OpenId, seen: Seen) {
 /// person comes back before that.
 fn look_after(actor: &mut Running, chat: Chat) {
     let returned = CancellationToken::new();
+    let unseen = in_list(actor, |now| now.opened(chat.id())?.seen.runs.clone());
     let behind = &mut actor.model.behind;
     behind.insert(chat.id().clone(), returned.clone());
     let stopping = actor.model.stopping.clone();
@@ -795,7 +1001,7 @@ fn look_after(actor: &mut Running, chat: Chat) {
             biased;
             // The next incarnation starts over.
             () = stopping.cancelled() => return,
-            stays = stays_open(&chat, &returned) => stays,
+            stays = stays_open(&me, &chat, unseen, &returned) => stays,
         };
         let id = chat.id().clone();
         me.send(CameOfIt { id, stays }).await;
@@ -803,14 +1009,47 @@ fn look_after(actor: &mut Running, chat: Chat) {
 }
 
 /// Lets `chat` close once its work is done. Gives `false` when it does, and
-/// `true` when the person `returned` before that.
-async fn stays_open(chat: &Chat, returned: &CancellationToken) -> bool {
-    let session = tokio::select! {
+/// `true` when the person `returned` before that. They have not seen the end
+/// of the runs of the turn `unseen`. How those stand is told to `me`.
+async fn stays_open(
+    me: &ActorHandle,
+    chat: &Chat,
+    unseen: Option<TurnId>,
+    returned: &CancellationToken,
+) -> bool {
+    let all_there = async {
+        chat.has_heard().await;
+        // Their last word may have started some.
+        let again = chat.runs_again();
+        let is_out = again.is_some();
+        let turn = again.or(unseen);
+        let tell = |runs| {
+            let turn = turn.clone();
+            async move {
+                if let (Some(turn), Some(runs)) = (turn, runs) {
+                    let id = chat.id().clone();
+                    me.send(RunsStand { id, turn, runs }).await;
+                }
+            }
+        };
+        let runs = turn.as_ref().and_then(|turn| chat.runs_of(turn));
+        tell(if is_out { Some(Runs::Out) } else { runs }).await;
+        let session = chat.all_there().await;
+        let runs = turn.as_ref().and_then(|turn| chat.runs_of(turn));
+        tell(runs).await;
+        (session, runs.is_some())
+    };
+    let (session, has_runs) = tokio::select! {
         biased;
         // It was not told anything yet.
         () = returned.cancelled() => return true,
-        session = chat.all_there() => session,
+        there = all_there => there,
     };
+    if has_runs {
+        // Nobody else has what they came to.
+        returned.cancelled().await;
+        return true;
+    }
     tokio::select! {
         biased;
         () = returned.cancelled() => {}
@@ -819,18 +1058,16 @@ async fn stays_open(chat: &Chat, returned: &CancellationToken) -> bool {
     session.stay_open().await
 }
 
-/// Tells a session to close once its work is done, and waits until it does.
+/// Tells a session to close once its work is done, and waits until it has.
+/// Never ends for one that cannot go on. The chat's [watch](watch_over) hears
+/// of that.
 async fn closes_when_done(session: &Session) {
-    let mut view = session.watch();
     if let Some(why) = session.close_when_done().await {
         tracing::debug!(?why, "a chat goes on without the person");
     }
-    if session.running().await.is_none() {
-        // It has closed already, or failed too often to go on.
-        return;
+    if session.gave_up().await {
+        std::future::pending::<()>().await;
     }
-    // An error means that nothing is left of it.
-    let _ = view.wait_for(|view| view.closing).await;
 }
 
 /// Takes in what came of a chat that was let go of. Whoever wants it is
@@ -847,6 +1084,7 @@ fn came_of_it(actor: &mut Running, id: &OpenId, stays: bool) {
             if let Some(one) = now.one(id) {
                 one.stands = Stands::Open;
                 one.left_at = None;
+                one.runs = None;
             }
         });
     } else {
@@ -875,7 +1113,7 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
         answers.opened.push((asker, IsOpen { chat }));
         return;
     }
-    let is_on_its_way = there.is_some_and(|one| is_on_its_way(actor, &one));
+    let is_on_its_way = there.as_ref().is_some_and(|one| is_on_its_way(actor, one));
     if is_on_its_way || (id.is_some() && actor.model.opening.contains(&id)) {
         actor.model.waiting.push(Wants::Open(wanted.clone(), asker));
         return;
@@ -883,6 +1121,8 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
     let done = id
         .as_ref()
         .and_then(|id| start.now.borrow().done(id).cloned());
+    let failed = there.filter(|one| one.stands == Stands::Failed);
+    let failed = failed.map(|one| one.chat);
     actor.model.opening.push(id.clone());
     let wanted = wanted.clone();
     let stopping = actor.model.stopping.clone();
@@ -890,7 +1130,7 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
     drop(actor.handle().tracker().spawn(async move {
         // On the heap: it is more than a thread's stack should hold for each
         // chat.
-        let chat = Box::pin(wanted.open_on(&start.ground, done)).await;
+        let chat = Box::pin(wanted.open_on(&start.ground, done, failed)).await;
         if stopping.is_cancelled() {
             // Nobody hears of it any more.
             if let Ok(chat) = chat {
@@ -1163,6 +1403,19 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn runs_are_work_and_are_done_once_somebody_should_look() {
+        let out = |standing| with_runs(standing, Some(Runs::Out));
+        assert_eq!(out(Standing::Quiet), Standing::Working);
+        assert_eq!(out(Standing::Finished), Standing::Working);
+        assert_eq!(out(Standing::NeedsAnswer), Standing::NeedsAnswer);
+        assert_eq!(out(Standing::Failed), Standing::Failed);
+        let over = |standing| with_runs(standing, Some(Runs::Over));
+        assert_eq!(over(Standing::Quiet), Standing::Finished);
+        assert_eq!(over(Standing::Working), Standing::Working);
+        assert_eq!(with_runs(Standing::Quiet, None), Standing::Quiet);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_that_opens_for_an_actor_that_is_gone_is_closed() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
@@ -1213,6 +1466,34 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_came_of_a_chat_is_told_in_the_next_engine_too() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let place = Place::File(folder.path().join("chats.db"));
+        let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+        let (engine, open, _) = engine(&library).await?;
+        let chats = engine.chats();
+        let ended = |id: &ChatId, ended| Done {
+            id: id.clone(),
+            ended: Some(ended),
+            returned: Arc::default(),
+            not_taken: None,
+        };
+        let other = ChatId::new();
+        let failed = ended(&other, WorkEnd::Failed);
+        chats
+            .remember(vec![failed.clone(), ended(open.id(), WorkEnd::Finished)])
+            .await;
+        // The one that is open here is told of by itself.
+        assert_eq!(chats.watch().borrow().done, std::slice::from_ref(&failed));
+        chats.remember(vec![ended(&other, WorkEnd::Finished)]).await;
+        assert_eq!(chats.watch().borrow().done, [failed]);
+
+        engine.shutdown().await?;
+        closing.close().await;
+        Ok(())
+    }
+
     #[test]
     fn only_what_nobody_was_told_is_kept_of_a_chat_that_closed() {
         let id = ChatId::new();
@@ -1234,8 +1515,9 @@ mod tests {
             let seen = Seen {
                 returned,
                 not_taken,
+                runs: None,
             };
-            Done::of(id.clone(), ended, &shown, seen)
+            Done::of(id.clone(), ended, &shown, &seen)
         };
         assert_eq!(done(None, 2, 2), None);
         assert_eq!(done(Some(WorkEnd::Stopped), 2, 2), None);

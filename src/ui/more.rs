@@ -76,11 +76,13 @@ impl More {
             },
         );
         Self {
+            // The engine has one catalog for all its windows. What came of a
+            // model that an earlier window asked for is no answer to this one.
+            asked: catalog.came.as_ref().map_or(0, |came| came.ask),
             catalog,
             intents,
             open: None,
             finder,
-            asked: 0,
             goes_there: false,
             _following: following,
             _typing: typing,

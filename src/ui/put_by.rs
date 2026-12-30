@@ -189,9 +189,33 @@ impl PutBy {
         }
     }
 
+    /// The window goes from one chat to another, and what was `written` in
+    /// the one it leaves is put by. Nothing is where both are the same: a chat
+    /// that failed is opened anew. Then what was written is given back, for
+    /// the message box it goes to. Nobody else has what was typed after the
+    /// chat had failed.
+    pub(super) fn turns(
+        &mut self,
+        from: WrittenIn,
+        written: Unsaid,
+        to: &WrittenIn,
+    ) -> Option<Unsaid> {
+        self.take(to);
+        if from == *to {
+            return Some(written).filter(|written| !written.is_nothing());
+        }
+        self.put(from, written);
+        None
+    }
+
     /// Gives back what was written in a chat, for its message box.
     pub(super) fn take(&mut self, chat: &WrittenIn) -> Unsaid {
         self.0.remove(chat).unwrap_or_default()
+    }
+
+    /// What was written in a chat, which stays put by.
+    pub(super) fn of(&self, chat: &WrittenIn) -> Option<&Unsaid> {
+        self.0.get(chat)
     }
 
     /// The chats something waits in.
@@ -220,11 +244,34 @@ mod tests {
         assert_eq!(put_by.chats(), HashSet::from([one.clone(), None]));
 
         assert_eq!(put_by.take(&other).text, "");
+        let there = put_by.of(&one).map(|written| written.text.as_str());
+        assert_eq!(there, Some("for the one"));
         assert_eq!(put_by.take(&one).text, "for the one");
         // They are in the message box now, and nowhere else.
         assert_eq!(put_by.take(&one).text, "");
         assert_eq!(put_by.take(&None).text, "for a new chat");
         assert!(put_by.chats().is_empty());
+    }
+
+    #[test]
+    fn words_go_along_to_the_same_chat_when_it_is_opened_anew() {
+        let (one, other) = (Some(ChatId::new()), Some(ChatId::new()));
+        let mut put_by = PutBy::default();
+        put_by.put(other.clone(), words("before"));
+        let along = put_by.turns(one.clone(), words("for the one"), &other);
+        assert!(along.is_none());
+        assert_eq!(put_by.chats(), HashSet::from([one.clone()]));
+
+        for same in [one, None] {
+            let along = put_by.turns(same.clone(), words("and more"), &same);
+            assert_eq!(
+                along.map(|written| written.text).as_deref(),
+                Some("and more")
+            );
+            assert!(put_by.chats().is_empty());
+            // What was kept of it counts then.
+            assert!(put_by.turns(same.clone(), words(" "), &same).is_none());
+        }
     }
 
     #[test]
