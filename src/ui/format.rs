@@ -524,11 +524,11 @@ pub fn servers_note(tools: &Tools) -> &'static str {
             servers, missing, ..
         } if servers.is_empty() && !missing.servers.is_empty() => {
             "None is running. The app tries again with the next chat you open while none is at \
-             work."
+             work or has unseen runs."
         }
         Tools::On { servers, .. } if servers.is_empty() => {
             "The setup file names none. A [mcp_servers.NAME] section adds one, and the app \
-             starts it with the next chat you open while none is at work."
+             starts it with the next chat you open while none is at work or has unseen runs."
         }
         Tools::On {
             changes: Changes::Ask,
@@ -572,7 +572,7 @@ pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
         Tools::Off(_) => "The model has no tools in this chat, so there are no skills either.",
         Tools::On { missing, .. } if none && !missing.skills.is_empty() => {
             "No skill was read. The app looks again with the next chat you open while none is at \
-             work."
+             work or has unseen runs."
         }
         Tools::On { .. } if none && skills.by_custom => {
             "There is none. The app looks in ~/.agents/skills for your own, in .agents/skills of \
@@ -581,7 +581,8 @@ pub fn skills_note(tools: &Tools, skills: &SkillsView) -> &'static str {
         }
         Tools::On { .. } if read.is_none() => {
             "The setup file names no place for skills. A [skills] section with paths = [...] \
-             adds one, and the app reads it with the next chat you open while none is at work."
+             adds one, and the app reads it with the next chat you open while none is at work or \
+             has unseen runs."
         }
         Tools::On { .. } if none => {
             "No skill was found where the setup file says to look. A skill is a file ending in \
@@ -659,7 +660,7 @@ pub fn missing_line(tools: &Tools) -> Option<String> {
     let said: Vec<String> = servers.into_iter().chain(skills).collect();
     Some(format!(
         "{} Settings says why. The app tries again with the next chat you open while none is at \
-         work.",
+         work or has unseen runs.",
         said.join(" ")
     ))
 }

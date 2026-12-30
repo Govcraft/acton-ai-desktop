@@ -223,7 +223,7 @@ pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
         .any(|change| change.key == entry.key && change.kept == Kept::Saved);
     (!entry.at_once && saved).then_some(
         "The chats that are open go on with what they started with. This counts in the next chat \
-         you open while none is at work, and from the app's next start.",
+         you open while none is at work or has unseen runs, and from the app's next start.",
     )
 }
 
@@ -354,9 +354,9 @@ pub const fn keeps_note(saves: bool) -> &'static str {
 
 /// The same, for a setting that is read when a chat is opened, where the
 /// file is the app's own. There is one way to keep such a change.
-pub const READ_NOTE: &str = "It counts in the next chat you open while none is at work, new or \
-    saved, and from the app's next start. The chats that are open go on as they are. It is \
-    written to the app's own file, so there is no way to use it for now only.";
+pub const READ_NOTE: &str = "It counts in the next chat you open while none is at work or has \
+    unseen runs, new or saved, and from the app's next start. The chats that are open go on as \
+    they are. It is written to the app's own file, so there is no way to use it for now only.";
 
 /// How long a change to `entry` lasts and from when it counts, under its
 /// field or its choices.
@@ -418,7 +418,7 @@ const fn counts_from(approval: bool, at_once: bool) -> &'static str {
     } else if at_once {
         "It counts from your next message."
     } else {
-        "It counts in the next chat you open while none is at work."
+        "It counts in the next chat you open while none is at work or has unseen runs."
     }
 }
 
@@ -651,7 +651,8 @@ fn head(shown: &Shown<'_>, palette: Palette) -> Div {
 }
 
 /// When something in the file counts that no running engine takes.
-const LATER: &str = "when you open another chat while none is at work, or start the app again";
+const LATER: &str = "when you open another chat while none is at work or has unseen runs, or \
+    start the app again";
 
 /// What an edit to the setup file brought that does not count yet, a line
 /// for each thing to know.
@@ -1671,10 +1672,10 @@ mod tests {
                 "The file was edited 2 min ago.",
                 "Not taken in this chat, because it loosens something and the app can't tell \
                  who made the edit: token cap · local. It counts when you open another chat \
-                 while none is at work, or start the app again.",
+                 while none is at work or has unseen runs, or start the app again.",
                 "The model can use more tokens.",
-                "Counts when you open another chat while none is at work, or start the app again: \
-                 skills.paths.",
+                "Counts when you open another chat while none is at work or has unseen runs, or \
+                 start the app again: skills.paths.",
             ]
         );
     }
@@ -1829,7 +1830,8 @@ mod tests {
         assert_eq!(lasts_note(&entry), READ_NOTE);
         assert_eq!(
             standing_line(&asked(Keep::Saved, Standing::Made { note: None }), false),
-            "Changed and saved. It counts in the next chat you open while none is at work."
+            "Changed and saved. It counts in the next chat you open while none is at work or has \
+             unseen runs."
         );
         let at_once = Entry {
             at_once: true,

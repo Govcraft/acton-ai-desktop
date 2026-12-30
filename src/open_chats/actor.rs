@@ -31,7 +31,7 @@ use acton_ai::attention::{Presence, Standing, WorkEnd};
 use acton_ai::session::row::RowId;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::Leaving;
-use acton_ai::types::TurnId;
+use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
@@ -95,6 +95,7 @@ impl OpenOne {
                 returned: 0,
                 not_taken: 0,
                 runs: None,
+                beside: Vec::new(),
             },
             left_at: None,
         }
@@ -181,7 +182,8 @@ const fn with_runs(standing: Standing, runs: Option<Runs>) -> Standing {
     }
 }
 
-/// How much a front end has shown of what a chat gave back to the person.
+/// How much a front end has shown of what a chat gave back to the person,
+/// and has said once in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     /// How many of the messages in [`ChatView::returned`].
@@ -191,6 +193,9 @@ pub struct Seen {
     /// The turn whose runs they have not seen the end of, or not taken note
     /// of it.
     pub runs: Option<TurnId>,
+    /// The other chats of which the person was told here that they work in
+    /// the same folder.
+    pub beside: Vec<ConversationId>,
 }
 
 /// The last row of a chat when it was let go of, if it had any.
@@ -274,6 +279,13 @@ impl OpenNow {
     #[must_use]
     pub fn opened(&self, id: &OpenId) -> Option<&OpenOne> {
         self.chats.iter().find(|one| one.chat.id() == id)
+    }
+
+    /// The chat whose session holds `conversation`, if it is in the list.
+    #[must_use]
+    pub fn holding(&self, conversation: &ConversationId) -> Option<&OpenOne> {
+        let mut chats = self.chats.iter();
+        chats.find(|one| one.chat.session().conversation() == conversation)
     }
 
     /// The opening of the saved chat `id`, if it is in the list.
@@ -1041,8 +1053,12 @@ async fn stays_open(
     };
     let (session, has_runs) = tokio::select! {
         biased;
-        // It was not told anything yet.
-        () = returned.cancelled() => return true,
+        // It was not told anything yet. What they did last is in what the
+        // chat shows before they see it again.
+        () = returned.cancelled() => {
+            chat.has_heard().await;
+            return true;
+        }
         there = all_there => there,
     };
     if has_runs {
@@ -1516,6 +1532,7 @@ mod tests {
                 returned,
                 not_taken,
                 runs: None,
+                ..Seen::default()
             };
             Done::of(id.clone(), ended, &shown, &seen)
         };

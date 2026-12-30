@@ -530,6 +530,7 @@ mod tests {
             check: None,
             on_its_way: false,
             takes_over: None,
+            others_at_work: Arc::default(),
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))

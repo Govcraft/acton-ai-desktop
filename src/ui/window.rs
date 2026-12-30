@@ -154,6 +154,11 @@ const ASK: &str = "Message the model";
 /// What the empty message box says while something runs.
 const ASK_NEXT: &str = "Type the next message. Enter queues it";
 
+/// What the empty message box says of a chat that `works` or does not.
+const fn asks_for(works: bool) -> &'static str {
+    if works { ASK_NEXT } else { ASK }
+}
+
 /// The key context of the chat window, for its shortcuts.
 const KEY_CONTEXT: &str = "Chat";
 
@@ -690,6 +695,9 @@ pub struct ChatWindow {
     beside: Beside,
     /// How many of the messages the chat gave back are in the box, or were.
     given_back: usize,
+    /// The other chats that work in the same folder, and which of them the
+    /// person was told of here.
+    work_beside: others::WorkBeside,
     /// The tools the model has.
     tools: Tools,
     /// Where a tool call runs, as the question about one says it.
@@ -1025,6 +1033,8 @@ impl ChatWindow {
         let keep = KeepWords::new(!brought.is_nothing());
         let first: Rc<[Turn]> = turns::turns(&view).into();
         let (goes_back, going_back) = (goes_back(&view), view.is_putting_back());
+        // A chat they come back to may be at work.
+        let works = first.last().is_some_and(Turn::is_live) || going_back;
         let Brought {
             draft,
             dropped,
@@ -1053,7 +1063,7 @@ impl ChatWindow {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
-                .placeholder(ASK)
+                .placeholder(asks_for(works))
                 .submit_on_enter(true)
         });
         let composer_events = cx.subscribe_in(
@@ -1158,6 +1168,8 @@ impl ChatWindow {
             running.of(turn).map(Arc::as_ref)
         });
         let runs = runs_to_say(view.check.as_ref(), unseen, false);
+        let mut work_beside = others::WorkBeside::after(seen.beside);
+        work_beside.follow(&view.others_at_work, works);
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
         // last one.
@@ -1271,6 +1283,7 @@ impl ChatWindow {
             kept_of: Arc::clone(&view.unsent.elsewhere),
             beside: Beside::default(),
             given_back: seen.returned,
+            work_beside,
             unfolded: HashSet::new(),
             finding: Self::finding(window, cx),
             settings_find: Self::settings_find(window, cx),
@@ -1506,6 +1519,14 @@ impl ChatWindow {
             .collect()
     }
 
+    /// What the list calls the chats that hold `conversations`.
+    fn names_of(&self, conversations: &[ConversationId]) -> Vec<String> {
+        let chats = conversations.iter();
+        chats
+            .filter_map(|held| Some(self.name_of(&self.open_now.holding(held)?.chat)))
+            .collect()
+    }
+
     /// The other chats that work and are not in the list of saved ones yet.
     fn not_listed_yet(&self) -> Vec<sidebar::Unlisted> {
         let others = self.open_now.chats.iter();
@@ -1646,6 +1667,7 @@ impl ChatWindow {
                 returned: self.given_back,
                 not_taken: self.not_taken,
                 runs: self.runs.as_ref().map(|batch| batch.plan.turn.clone()),
+                beside: self.work_beside.told(),
             },
         })
     }
@@ -3574,6 +3596,30 @@ impl ChatWindow {
         Some(line_above(says, palette.warn, [there]))
     }
 
+    /// That another chat works in the same folder while this one does. A
+    /// call that nobody is asked about would not say so. A question says it
+    /// itself, so the line waits until that is answered. A chat that waits
+    /// for an answer has a line of its own, and one without tools changes
+    /// nothing in the folder.
+    fn beside_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        self.tools_folder()
+            .filter(|_| self.first_asked().is_none())?;
+        let asks = |held: &ConversationId| {
+            let one = self.open_now.holding(held);
+            one.is_some_and(|one| one.shows() == Stood::NeedsAnswer)
+        };
+        let to_say = self.work_beside.to_say().iter();
+        let working: Vec<_> = to_say.filter(|held| !asks(held)).cloned().collect();
+        let says = others::same_files(&self.names_of(&working))?;
+        let read = Button::new("beside-read")
+            .accessibility_label("Put the note about the other chats away")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.work_beside.put_away(&working);
+                cx.notify();
+            }));
+        Some(note(says, read, palette))
+    }
+
     /// That nobody answers in this chat any more, with the way on.
     fn failed_note(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         if !self.has_failed() {
@@ -4117,10 +4163,13 @@ impl ChatWindow {
         self.receive(window, cx);
         self.get_back(&view.returned, window, cx);
         self.drop_reasons(window, cx);
-        if self.is_working() != was_working {
-            let says = if was_working { ASK } else { ASK_NEXT };
+        let works = self.is_working();
+        // A question says who else works in the folder, so it is higher then.
+        let asks = self.turns.last().is_some_and(Turn::asks);
+        let asks_anew = self.work_beside.follow(&view.others_at_work, works) && asks;
+        if works != was_working {
             self.composer.update(cx, |composer, cx| {
-                composer.set_placeholder(says, window, cx);
+                composer.set_placeholder(asks_for(works), window, cx);
             });
         }
         // The answer has finished: the model picked meanwhile takes over.
@@ -4144,6 +4193,11 @@ impl ChatWindow {
                 }
             }
         });
+        if let Some(last) = self.turns.len().checked_sub(1).filter(|_| asks_anew) {
+            self.scroller.update(cx, |scroller, cx| {
+                let _ = scroller.remeasure_items(last..last + 1, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -6008,6 +6062,7 @@ impl ChatWindow {
             opened: Rc::new(self.opened.clone()),
             whole: Rc::new(self.whole.clone()),
             place: self.place.clone(),
+            others: others::in_this_folder(&self.names_of(self.work_beside.now())).map(Into::into),
             servers: self.tools.servers().into(),
             guard: self.guard,
             each_command: self.tools.shell_each_time(),
@@ -6516,6 +6571,7 @@ impl Render for ChatWindow {
                             ))
                             .children(self.failed_note(palette, cx))
                             .children(self.others_note(palette, cx))
+                            .children(self.beside_note(palette, cx))
                             .children(self.leave_question(palette, cx))
                             .children(self.runs_note(palette, cx))
                             .children(self.again_note(palette, cx))

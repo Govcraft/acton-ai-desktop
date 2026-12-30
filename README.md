@@ -195,7 +195,7 @@ A setting that can be changed on the page has **Change** on its line, which open
 - how many rounds of tools a turn may take (**tool rounds**)
 - a cap in tokens or in dollars, and whether you are asked before a change
 
-The others are read when a chat is opened: the longest answer a model may give (**answer limit**), whether it is told **today's date**, the room for **turn records**, whether copies of changed files are kept and in how much room (**file copies**, **copies limit**), notifications (**notify**), and whether a web search looks for **latest releases**. A change to one of those counts in the next chat you open while none is at work, and from the app's next start, and the page says so while the open chats go on without it. It can only be saved, so it is offered when the engine was started from the app's own file.
+The others are read when a chat is opened: the longest answer a model may give (**answer limit**), whether it is told **today's date**, the room for **turn records**, whether copies of changed files are kept and in how much room (**file copies**, **copies limit**), notifications (**notify**), and whether a web search looks for **latest releases**. A change to one of those counts in the next chat you open while none is at work or has unseen runs, and from the app's next start, and the page says so while the open chats go on without it. It can only be saved, so it is offered when the engine was started from the app's own file.
 
 How long a change lasts is yours to pick:
 
@@ -242,8 +242,8 @@ The model and the effort are picked under the message box, as above. Everything 
 You can edit the setup file while the app runs, the app's own or the `acton-ai` command's. It is looked at every two seconds:
 
 - A temperature, an effort, a price, a stricter cap, a rule of `deny`, the sizes under `[context]` and how many rounds of tools a turn may take count from your next message. The page lists each under "Changes in this run", as made by an edit to the file.
-- What loosens something, such as a higher cap, is not taken, because the app can't tell who made the edit. The page names it and says what it would mean. Change it on the page, or open another chat while none is at work, which starts with the file as it is then.
-- Everything else counts when you open another chat while none is at work, or start the app again, and the page names it.
+- What loosens something, such as a higher cap, is not taken, because the app can't tell who made the edit. The page names it and says what it would mean. Change it on the page, or open another chat while none is at work or has unseen runs, which starts with the file as it is then.
+- Everything else counts when you open another chat while none is at work or has unseen runs, or start the app again, and the page names it.
 - A file that can't be used changes nothing, and the page says why.
 
 The app starts the engine with the parts of the file a chat uses: the providers, the default provider, the context, the cap, the sandbox, the rules for tools, the MCP servers, the web search, the skills, and four keys under `[defaults]`. One is whether the model is told the date (`date_in_prompt`). The others are the limits of a turn: how many times a turn may call tools (`max_tool_rounds`), how many times in a row it may repeat itself before it is stopped (`max_repeated_rounds`), and how long one tool may take (`tool_timeout_secs`). It also reads whether you want `AGENTS.md` files used, and your own instructions. The engine never sees the rest of the file, so a setting from the rest reads as the engine's default on this page. The models of a ChatGPT plan are not listed, and the MCP servers, the skills and the `AGENTS.md` files have sections of the app's own: see "MCP servers", "Skills" and "Instructions from AGENTS.md" below.
@@ -365,6 +365,7 @@ The sidebar lists the saved chats, the one used last first. Each is named by its
 - **A chat goes on when you open another one.** The answer keeps arriving, tools and your own `!` command run on, and messages that wait are sent when their turn comes. Open the chat again and you see it as it is by then. Several chats can work at the same time.
 - **The list says how each of them stands**: "Working", "Waits on you", "Finished" or "Failed". The last two stay until you have opened the chat. A new chat that is not saved yet has a row at the top while it works.
 - **A question waits for you in its own chat** and is never answered from another one. A line over the message box names that chat, and **Go to it** leads there. While the app's window is not in use you get a notification for a question, and when a chat has finished or failed.
+- **Chats that work in the same folder can change the same files.** When another chat is at work in the folder while this one is, a line over the message box names it, once, until you press **OK** or that chat is done. A question about a tool that runs in the folder names it too. Nothing is locked, and nothing is refused for it.
 - **Closing the app asks first when something still runs.** So do a folder you choose, a chat of another folder and a model the engine was not started with, because the engine starts again for those. A card names every chat in which something stops: the answer that is arriving, each tool that runs, your own `!` command, and questions nobody answered. It also names a chat in which a turn was run again and nobody has looked at the result yet, because that is not saved. "Stay here" changes nothing, and everything goes on while the card is there. What had arrived of an answer is saved, and the text of messages that were waiting is in the message box of their chat.
 - **What you have not sent stays with its chat.** Open another chat and its message box holds what you had written there, or nothing. The chat you left says "a message not sent yet" in its row, and "New chat •" says that a new chat you began is waiting. The pictures beside the box stay with their chat too. All of this is still there after the app was closed, or was killed: the message box says that what you had not sent is back. What you wrote in a new chat is in the first new chat after that. Two things are not kept once the app is closed: the keys and tokens named above, which are taken out, and pictures beyond 32 MB for one chat. The line over the message box says which, so that you can add them again. A chat that is not saved keeps nothing.
 - **Choose a folder takes a new chat's words to the other folder.** A picture you dropped is still that picture, and a line under the box says which folder the other names behind an `@` now mean.
@@ -467,12 +468,12 @@ A server your setup names gives the model tools of its own:
 command = "note-server"
 ```
 
-The app starts the servers with its engine, and all chats of the folder share them. Another folder or a model the engine was not started with starts them anew. A server that is a program starts in the folder the tools work in, unless its section has a `cwd`. A command such as `npx` may pick up a program that came with that folder, and a `cwd` in the server's section avoids that. **Settings** has a section that names each server, where it is and the tools it offers. A server added to the file is there from the next chat you open while none is at work.
+The app starts the servers with its engine, and all chats of the folder share them. Another folder or a model the engine was not started with starts them anew. A server that is a program starts in the folder the tools work in, unless its section has a `cwd`. A command such as `npx` may pick up a program that came with that folder, and a `cwd` in the server's section avoids that. **Settings** has a section that names each server, where it is and the tools it offers. A server added to the file is there from the next chat you open while none is at work or has unseen runs.
 
 - **The folder and the sandbox do not hold a server.** They hold the built-in tools. A server is a program with your own rights, or a machine somewhere else, so name only servers you trust. The question about a call to one says so, and names the server where the question about a built-in tool names the folder.
 - You are asked before a call to a server, whatever the tool says it does. "Always allow this tool" is for that one tool until the app closes. `approval = "deny"` refuses the calls, and an `allow` list decides about them by name, such as `mcp__notes__add_note`.
 - Where the model has no tools, no server is started.
-- A server that does not start is left out. The chat goes on without its tools, a line under the header names it, and **Settings** says why. The app gives a server 30 seconds and tries again when you open another chat while none is at work.
+- A server that does not start is left out. The chat goes on without its tools, a line under the header names it, and **Settings** says why. The app gives a server 30 seconds and tries again when you open another chat while none is at work or has unseen runs.
 
 #### Skills
 
@@ -563,7 +564,7 @@ To have the model told something with every message, whatever the folder, write 
 default_system_prompt = "Answer in French. Keep it short."
 ```
 
-It takes the place of the app's few words about being a helpful assistant, as it does for the `acton-ai` command. The app still tells the model how its answers are shown and which folder its tools work in. **Settings** shows the text. A change to it counts from the next chat you open while none is at work, also for a chat you go on with.
+It takes the place of the app's few words about being a helpful assistant, as it does for the `acton-ai` command. The app still tells the model how its answers are shown and which folder its tools work in. **Settings** shows the text. A change to it counts from the next chat you open while none is at work or has unseen runs, also for a chat you go on with.
 
 #### Instructions from AGENTS.md
 

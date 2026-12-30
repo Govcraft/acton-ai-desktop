@@ -173,6 +173,19 @@ async fn two_chats_are_open_in_one_engine_and_neither_hears_the_other() -> Outco
         second.session().conversation()
     );
 
+    // It hears who else works in the folder, which can be the same files.
+    let view = shown(&second, "the chat beside it", |view| {
+        !view.others_at_work.is_empty()
+    })
+    .await?;
+    assert_eq!(
+        &*view.others_at_work,
+        [first.session().conversation().clone()]
+    );
+    let now = chats.watch().borrow().clone();
+    let held = now.holding(&view.others_at_work[0]);
+    assert_eq!(held.map(|one| one.chat.id()), Some(first.id()));
+
     let view = answers(&second, "one").await?;
     assert_eq!(&*view.settled[1].text, scripted::reply_for(1));
     assert!(asks(&first.bridge().feed.latest()));
@@ -196,7 +209,8 @@ async fn two_chats_are_open_in_one_engine_and_neither_hears_the_other() -> Outco
     chats.leave(first.id()).await;
     assert!(!chats.show(first.id()).await);
     assert_eq!(chats.watch().borrow().chats.len(), 1);
-    answers(&second, "two").await?;
+    let view = answers(&second, "two").await?;
+    assert!(view.others_at_work.is_empty());
 
     engine.shutdown().await?;
     closing.close().await;

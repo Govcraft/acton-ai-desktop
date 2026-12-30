@@ -17,7 +17,7 @@ use acton_ai::record::{ContextAt, HistoryRoom, SetupNews};
 use acton_ai::session::note::{Agents, AnsweredBy, Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
-use acton_ai::types::TurnId;
+use acton_ai::types::{ConversationId, TurnId};
 
 use super::Queue;
 use super::back::{Back, Came, Stands};
@@ -582,6 +582,10 @@ pub struct ChatView {
     /// The model that takes over when what runs is done, where the person
     /// left the chat before that. What they sent for it waits meanwhile.
     pub takes_over: Option<TakesOver>,
+    /// The other chats of the engine in which something runs now, the one
+    /// that began first in front. They work in the same folder, so they can
+    /// change the same files.
+    pub others_at_work: Arc<[ConversationId]>,
 }
 
 impl ChatView {
