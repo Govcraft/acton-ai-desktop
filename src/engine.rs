@@ -3,7 +3,6 @@
 //! This is wiring only: the engine, the actors and the bridge are connected
 //! here and nothing is decided here.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +41,7 @@ use crate::catalog::{self, Catalog};
 use crate::chat::{NotTaken, Queue, Returned, Row};
 use crate::checks::runs::LaunchedWith;
 use crate::evals::{self, desk::EvalsBridge, desk::Kit};
-use crate::home::Shared;
+use crate::home::{Home, Shared};
 use crate::instructions::{self, Wanted};
 use crate::library::{ChatId, OpenChat, Reopened, Shelf, Taken, holds_more};
 use crate::memory::desk::{self, FactsBridge};
@@ -841,7 +840,7 @@ impl Engine {
     }
 
     /// Starts the engine and opens its first chat, which is the last thing
-    /// that can fail.
+    /// that can fail. An engine that cannot begin with it is stopped again.
     async fn with_chat(launch: Launch) -> anyhow::Result<(Self, Bridge)> {
         let Launch {
             model,
@@ -986,184 +985,194 @@ impl Engine {
             .context("the engine did not start")?;
         // The engine has started, so it has said all it will.
         let heard: Vec<LaunchEvent> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
-        let rule = match &approvals {
-            Some(approvals) => Some(
-                Rule::of(approvals)
-                    .await
-                    .context("the engine does not say which rule its tools go by")?,
-            ),
-            None => None,
-        };
-        let safeguards = Safeguards::of(&ai.safeguards());
-        let secrets = ai.secrets().await;
-        let missing = Missing::told_by(&heard, |text| secrets.taken_out_of(text));
+        let (runs, count) = (ai.clone(), spent.clone());
+        let begun: anyhow::Result<(Self, Bridge)> = async move {
+            let rule = match &approvals {
+                Some(approvals) => Some(
+                    Rule::of(approvals)
+                        .await
+                        .context("the engine does not say which rule its tools go by")?,
+                ),
+                None => None,
+            };
+            let safeguards = Safeguards::of(&ai.safeguards());
+            let secrets = ai.secrets().await;
+            let missing = Missing::told_by(&heard, |text| secrets.taken_out_of(text));
 
-        let servers = servers::connected(&ai, &named);
-        let (skills, skills_answered) = skills::open(&ai, by_custom);
+            let servers = servers::connected(&ai, &named);
+            let (skills, skills_answered) = skills::open(&ai, by_custom);
 
-        let prompt = system_prompt(
-            own_instructions.as_deref(),
-            &tools,
-            skills::told(ai.skills().as_deref()),
-        );
-        let mut runtime = ai.runtime().clone();
-        let workspace = runtime
-            .new_supervisor_with_name::<Workspace>(
-                "workspace".to_string(),
-                SupervisionStrategy::OneForOne,
+            let prompt = system_prompt(
+                own_instructions.as_deref(),
+                &tools,
+                skills::told(ai.skills().as_deref()),
+            );
+            let mut runtime = ai.runtime().clone();
+            let workspace = runtime
+                .new_supervisor_with_name::<Workspace>(
+                    "workspace".to_string(),
+                    SupervisionStrategy::OneForOne,
+                )
+                .start()
+                .await;
+            let kept = remembered.kept().cloned();
+            let project = open_chats::facts(&ai, remembered, folder.as_deref()).await;
+            let facts = facts_of(
+                &runtime,
+                &workspace,
+                &ai,
+                kept,
+                folder.as_deref(),
+                project.as_ref().ok(),
             )
-            .start()
             .await;
-        let kept = remembered.kept().cloned();
-        let project = open_chats::facts(&ai, remembered, folder.as_deref()).await;
-        let facts = facts_of(
-            &runtime,
-            &workspace,
-            &ai,
-            kept,
-            folder.as_deref(),
-            project.as_ref().ok(),
-        )
+            let (pictures, mentions) = files_of(&runtime, &workspace, &ai, folder.as_deref())
+                .await
+                .unzip();
+            let roster = Roster::of(&ai, offers);
+
+            // What every chat of the engine stands on, and the one that is open.
+            let ground = Ground {
+                id: EngineId::new(),
+                ai: ai.clone(),
+                sessions: Sessions::start(&ai).await,
+                workspace: workspace.clone(),
+                prompt: prompt.clone(),
+                folder: folder.clone(),
+                rule: rule.clone(),
+                by_list: lists_tools,
+                facts: project,
+                steering: steering(&mut runtime, instructions).await,
+                pictures,
+                roster: roster.clone(),
+                books: Books::open(&ai).await,
+                attention: Attention::start(&mut runtime).await.handle().clone(),
+                calls_back,
+                answering: Answering { effort, scripted },
+                keeps: Keeps {
+                    records_mb: records_limit,
+                    copies_mb: copies_limit,
+                    suggests,
+                    runs_with: runs_with.clone(),
+                },
+                keepers: OnceCell::new(),
+            };
+            // What the engine holds, for the window to list: asked of the
+            // engine's own keeper, which also announces every change to it.
+            let (settings, _) = watch::channel(SettingsView::default());
+            // A model a person adds is only ever written to the app's own file.
+            let writes = written_by_the_keeper(source.as_ref()).is_some();
+            let listing = settings::Start {
+                keeper: ai.config_keeper().clone(),
+                answer_within: settings::ANSWER_DEADLINE,
+                source,
+                lists_tools,
+                rule,
+                feed: settings.clone(),
+            };
+            let config = child("settings", &workspace, &runtime)?;
+            let listed = workspace
+                .supervise_with::<settings::actor::Settings, _>(&runtime, config, move |actor| {
+                    settings::configure(actor, &listing);
+                })
+                .await
+                .context("the settings did not start")?;
+
+            // Every model the setup's providers have, for the person to pick
+            // one the setup does not name.
+            let (catalog, _) = watch::channel(Catalog::default());
+            let looking = catalog::Start {
+                registry: ai.provider_registry().clone(),
+                keeper: ai.config_keeper().clone(),
+                asks: roster.asks(),
+                roster,
+                writes,
+                feed: catalog.clone(),
+            };
+            let config = child("catalog", &workspace, &runtime)?;
+            let looked = workspace
+                .supervise_with::<catalog::actor::Models, _>(&runtime, config, move |actor| {
+                    catalog::configure(actor, &looking);
+                })
+                .await
+                .context("the catalog did not start")?;
+
+            let remembered = ground.facts.as_ref().ok().cloned();
+            // One that several engines share has the list of their chats.
+            let list = match &home {
+                Some(home) => home.chats(),
+                None => OpenList::start(&runtime, &workspace).await?,
+            };
+            let chats = list
+                .begin(Arc::new(ground), carried.unwrap_or_default(), for_now)
+                .await?;
+            let first = chats.front();
+            let (bridge, results) = (first.bridge(), first.evals());
+
+            // The kept questions are asked as the chat in front would be.
+            let kit = folder.map(|folder| Kit {
+                ai: ai.clone(),
+                with: runs_with,
+                folder,
+                closed,
+                prompt: Arc::from(prompt),
+                chats: chats.clone(),
+                results,
+            });
+            let evals = evals_of(&runtime, &workspace, kit).await;
+
+            // Tracked by the workspace, so they are part of its shutdown.
+            let (changes_asked, asked) = settings::actor::intents();
+            drop(
+                workspace
+                    .tracker()
+                    .spawn(settings::actor::carry(asked, listed.clone())),
+            );
+            let (models_asked, asked) = catalog::actor::intents();
+            drop(
+                workspace
+                    .tracker()
+                    .spawn(catalog::actor::carry(asked, looked)),
+            );
+            drop(workspace.tracker().spawn(skills_answered.carry(ai.clone())));
+            let (changes, no_tools) = match tools {
+                ToolSetup::In { changes, .. } => (Some(changes), None),
+                ToolSetup::Off(why) => (None, Some(why)),
+            };
+            Ok((
+                Self {
+                    ai,
+                    chats,
+                    settings,
+                    changes_asked,
+                    catalog,
+                    models_asked,
+                    listing: listed,
+                    workspace: (*workspace).clone(),
+                    approvals,
+                    changes,
+                    no_tools,
+                    safeguards,
+                    servers,
+                    skills,
+                    missing,
+                    remembered,
+                    facts,
+                    evals,
+                    mentions,
+                    own_instructions,
+                    spent,
+                },
+                bridge,
+            ))
+        }
         .await;
-        let (pictures, mentions) = files_of(&runtime, &workspace, &ai, folder.as_deref())
-            .await
-            .unzip();
-        let roster = Roster::of(&ai, offers);
-
-        // What every chat of the engine stands on, and the one that is open.
-        let ground = Ground {
-            id: EngineId::new(),
-            ai: ai.clone(),
-            sessions: Sessions::start(&ai).await,
-            workspace: workspace.clone(),
-            prompt: prompt.clone(),
-            folder: folder.clone(),
-            rule: rule.clone(),
-            by_list: lists_tools,
-            facts: project,
-            steering: steering(&mut runtime, instructions).await,
-            pictures,
-            roster: roster.clone(),
-            books: Books::open(&ai).await,
-            attention: Attention::start(&mut runtime).await.handle().clone(),
-            calls_back,
-            answering: Answering { effort, scripted },
-            keeps: Keeps {
-                records_mb: records_limit,
-                copies_mb: copies_limit,
-                suggests,
-                runs_with: runs_with.clone(),
-            },
-            keepers: OnceCell::new(),
-        };
-        // What the engine holds, for the window to list: asked of the
-        // engine's own keeper, which also announces every change to it.
-        let (settings, _) = watch::channel(SettingsView::default());
-        // A model a person adds is only ever written to the app's own file.
-        let writes = written_by_the_keeper(source.as_ref()).is_some();
-        let listing = settings::Start {
-            keeper: ai.config_keeper().clone(),
-            answer_within: settings::ANSWER_DEADLINE,
-            source,
-            lists_tools,
-            rule,
-            feed: settings.clone(),
-        };
-        let config = child("settings", &workspace, &runtime)?;
-        let listed = workspace
-            .supervise_with::<settings::actor::Settings, _>(&runtime, config, move |actor| {
-                settings::configure(actor, &listing);
-            })
-            .await
-            .context("the settings did not start")?;
-
-        // Every model the setup's providers have, for the person to pick
-        // one the setup does not name.
-        let (catalog, _) = watch::channel(Catalog::default());
-        let looking = catalog::Start {
-            registry: ai.provider_registry().clone(),
-            keeper: ai.config_keeper().clone(),
-            asks: roster.asks(),
-            roster,
-            writes,
-            feed: catalog.clone(),
-        };
-        let config = child("catalog", &workspace, &runtime)?;
-        let looked = workspace
-            .supervise_with::<catalog::actor::Models, _>(&runtime, config, move |actor| {
-                catalog::configure(actor, &looking);
-            })
-            .await
-            .context("the catalog did not start")?;
-
-        let remembered = ground.facts.as_ref().ok().cloned();
-        // One that several engines share has the list of their chats.
-        let list = match &home {
-            Some(home) => home.chats(),
-            None => OpenList::start(&runtime, &workspace).await?,
-        };
-        let chats = list
-            .begin(Arc::new(ground), carried.unwrap_or_default(), for_now)
-            .await?;
-        let first = chats.front();
-        let (bridge, results) = (first.bridge(), first.evals());
-
-        // The kept questions are asked as the chat in front would be.
-        let kit = folder.map(|folder| Kit {
-            ai: ai.clone(),
-            with: runs_with,
-            folder,
-            closed,
-            prompt: Arc::from(prompt),
-            chats: chats.clone(),
-            results,
-        });
-        let evals = evals_of(&runtime, &workspace, kit).await;
-
-        // Tracked by the workspace, so they are part of its shutdown.
-        let (changes_asked, asked) = settings::actor::intents();
-        drop(
-            workspace
-                .tracker()
-                .spawn(settings::actor::carry(asked, listed.clone())),
-        );
-        let (models_asked, asked) = catalog::actor::intents();
-        drop(
-            workspace
-                .tracker()
-                .spawn(catalog::actor::carry(asked, looked)),
-        );
-        drop(workspace.tracker().spawn(skills_answered.carry(ai.clone())));
-        let (changes, no_tools) = match tools {
-            ToolSetup::In { changes, .. } => (Some(changes), None),
-            ToolSetup::Off(why) => (None, Some(why)),
-        };
-        Ok((
-            Self {
-                ai,
-                chats,
-                settings,
-                changes_asked,
-                catalog,
-                models_asked,
-                listing: listed,
-                workspace: (*workspace).clone(),
-                approvals,
-                changes,
-                no_tools,
-                safeguards,
-                servers,
-                skills,
-                missing,
-                remembered,
-                facts,
-                evals,
-                mentions,
-                own_instructions,
-                spent,
-            },
-            bridge,
-        ))
+        if begun.is_err()
+            && let Err(error) = stop(runs, count.as_ref()).await
+        {
+            tracing::warn!(%error, "an engine that could not begin did not stop cleanly");
+        }
+        begun
     }
 
     /// What the engine asks before a call that can change something runs.
@@ -1304,6 +1313,12 @@ impl Engine {
         self.ai.config_keeper()
     }
 
+    /// What the engine is called, which no other one ever is.
+    #[must_use]
+    pub fn id(&self) -> &EngineId {
+        self.chats.engine()
+    }
+
     /// The chats that are open, and the way to open another beside them.
     ///
     /// What this engine says of "the chat" is said of the one in front.
@@ -1388,6 +1403,12 @@ impl Engine {
     ///
     /// Fails if something did not stop in time.
     pub async fn shutdown(self) -> anyhow::Result<()> {
+        self.stop().await
+    }
+
+    /// The same, for an engine that somebody may still look at. Nothing
+    /// that is sent to it is heard any more.
+    pub(crate) async fn stop(&self) -> anyhow::Result<()> {
         // The chats close while the engine still answers.
         self.chats.leave_all().await;
         // Each carrier waits on a queue of the window's. Closing the queue
@@ -1411,7 +1432,7 @@ impl Engine {
         if let Some(facts) = &self.remembered {
             facts.close().await;
         }
-        stop(self.ai, self.spent.as_ref())
+        stop(self.ai.clone(), self.spent.as_ref())
             .await
             .context("the engine did not stop cleanly")
     }
@@ -1477,39 +1498,7 @@ pub async fn open_scripted(
     folder: Folder,
     carried: Option<Carried>,
 ) -> Result<Opened, Problem> {
-    let launch = Launch {
-        carried,
-        ..Launch::new(Model::Scripted(pace), ToolSetup::in_folder(folder))
-    };
-    let (engine, bridge) = Engine::launch(launch)
-        .await
-        .map_err(|error| Problem::Engine {
-            reason: format!("{error:#}"),
-        })?;
-    let tools = engine.tools();
-    let running = Running {
-        offers: models::as_running(vec![models::scripted()], &engine.listed()),
-        providers: engine.providers().collect(),
-        windows: models::windows(&engine.listed()),
-        listed: Arc::from(engine.listed()),
-        capped_in: None,
-        ledger: None,
-        signs_in: false,
-        file: None,
-        unread: None,
-    };
-    Ok(Opened {
-        engine,
-        bridge,
-        using: Using {
-            model: scripted::MODEL.to_owned(),
-            via: Via::Script,
-        },
-        tools,
-        running,
-        joins_again: None,
-        gone: None,
-    })
+    Ready::scripted(pace, folder, carried).open().await
 }
 
 /// Starts the engine on the model of a setup.
@@ -1570,147 +1559,146 @@ pub async fn open_counting(
     spent: Option<Keeper>,
     background: Background,
 ) -> Result<Opened, Problem> {
-    let Background {
-        instructions,
-        memory,
-        skills: places,
-    } = background;
-    // The chat's own model comes before the last pick.
-    let Starts { with: picked, gone } = own_model::starts(
-        &carried
-            .as_ref()
-            .map_or_else(ConversationSettings::default, |chat| chat.own.clone()),
-        picked,
-        setup.as_ref(),
-    );
-    // Closed to the file tools also where the setup wants no such files.
-    let answers = instructions.kept_in().map(Path::to_path_buf);
-    let instructions = instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
-    let memory = memory.allowed_by(setup.as_ref().is_none_or(|setup| setup.memory));
-    let own_instructions = setup
-        .as_ref()
-        .and_then(|setup| setup.own_instructions.clone());
-    let (config, source, changes, unread) = match setup {
-        Some(setup) => (
-            setup.config,
-            Some(setup.source),
-            setup.changes,
-            setup.unread,
-        ),
-        None => (ActonAIConfig::default(), None, Changes::Ask, None),
-    };
-    // The sign-in this run uses is kept from the tools too, wherever it is.
-    let closed = Closed {
-        sign_ins: account
-            .and_then(Plan::credentials)
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect(),
-        own: answers.into_iter().collect(),
-    };
-    // Decided here as the engine's start decides it, because a model of
-    // the plan that has no tools is given an empty folder of its own.
-    let everywhere = closed_here().and(closed.clone());
-    let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp)
-        .kept_from(&everywhere, trust::lists_tools(&config));
-    let answering = setup::answering(&config, &picked.choice);
-    let joins_again = source
-        .as_ref()
-        .and_then(|source| setup::joins_again(source.origin, &config, &picked.choice))
-        .map(catalog::Wanted::from);
-    let file = source.as_ref().map(|source| source.file.clone());
-    let offers = models::of_setup(&config);
-    let capped_in = file.clone().filter(|_| setup::plan_kept_out(&config));
-    let ledger = setup::ledger(&config).map(Path::to_path_buf);
+    let ready = Ready::set_up(setup, picked, account, folder, carried, spent, background);
+    ready.await?.open().await
+}
 
-    // The model on the plan that answers, when the plan is what answers.
-    let wanted: Vec<String> = picked
-        .choice
-        .plan()
-        .map(str::to_owned)
-        .into_iter()
-        .collect();
-    let signed = setup::signed_providers(&config, &wanted);
-    let on_plan = signed
-        .iter()
-        .find(|(name, _)| answering.as_deref() == Some(name.as_str()))
-        .map(|(_, model)| model.clone());
-    let needs_sign_in = !signed.is_empty();
-    let refused = |reason: String| Problem::Plan {
-        model: on_plan
-            .clone()
-            .or_else(|| signed.first().map(|(_, first)| first.clone()))
-            .unwrap_or_default(),
-        reason,
-        capped_in: None,
-    };
-    let granted = match account {
-        Some(account) => match account.service().await {
-            Ok(granted) => Some((account, granted)),
-            Err(reason) if needs_sign_in => return Err(refused(reason)),
-            // Nothing here needs the sign-in, so the setup's models
-            // answer without it.
-            Err(_) => None,
-        },
-        None if needs_sign_in => {
-            return Err(refused("this run was started without the sign-in".into()));
-        }
-        None => None,
-    };
-    if let Some(model) = on_plan.clone()
-        && !granted.as_ref().is_some_and(|(_, granted)| granted.on_plan)
-    {
-        return Err(Problem::SignIn { model });
+/// An engine that can start, with what there is to say of it.
+#[derive(Debug)]
+pub(crate) struct Ready {
+    launch: Launch,
+    /// The models it can answer with, before it runs.
+    offers: Vec<models::Offer>,
+    /// The file whose cap in dollars keeps the plan's models out.
+    capped_in: Option<PathBuf>,
+    ledger: Option<PathBuf>,
+    /// Whether there is a sign-in to use.
+    signs_in: bool,
+    unread: Option<PathBuf>,
+    /// The model on the plan that answers, when the plan is what answers.
+    on_plan: Option<String>,
+    joins_again: Option<catalog::Wanted>,
+    gone: Option<String>,
+}
+
+impl Ready {
+    /// For what a person started from, as the disk has it now.
+    pub(crate) async fn of(
+        source: Source,
+        folder: Folder,
+        carried: Option<Carried>,
+        spent: Option<Keeper>,
+    ) -> Result<Self, Problem> {
+        let picks = match source.picks() {
+            Ok(picks) => picks,
+            Err(pace) => return Ok(Self::scripted(pace, folder, carried)),
+        };
+        let own = carried.as_ref().map(|chat| chat.own.clone());
+        let reading = tokio::task::spawn_blocking(move || {
+            let found = picks.setup(&own.unwrap_or_default());
+            found.map(|(setup, _)| (setup, picks))
+        });
+        let (setup, picks) = reading.await.unwrap_or_else(|error| {
+            Err(Problem::Engine {
+                reason: format!("the setup could not be read: {error}"),
+            })
+        })?;
+        picks.ready(setup, folder, carried, spent).await
     }
-    let model = match granted {
-        None => Model::Configured(Box::new(config)),
-        Some((account, granted)) => {
-            // The plan's models are ready where the engine takes them: a
-            // spend cap that has no price for them keeps them out, and
-            // only the one that was picked is tried, so that the engine
-            // says why it will not start.
-            let listed = granted
-                .models
-                .iter()
-                .filter(|_| granted.on_plan && capped_in.is_none())
-                .map(|model| model.slug.to_string());
-            let mut plan = wanted;
-            for model in listed {
-                if !plan.contains(&model) {
-                    plan.push(model);
-                }
-            }
-            Model::Signed(Box::new(Signed {
-                config,
-                service: granted.service,
-                plan,
-                apart: apart_for(account).await,
-            }))
+
+    /// For the model built into the app.
+    fn scripted(pace: Pace, folder: Folder, carried: Option<Carried>) -> Self {
+        Self {
+            launch: Launch {
+                carried,
+                ..Launch::new(Model::Scripted(pace), ToolSetup::in_folder(folder))
+            },
+            offers: vec![models::scripted()],
+            capped_in: None,
+            ledger: None,
+            signs_in: false,
+            unread: None,
+            on_plan: None,
+            joins_again: None,
+            gone: None,
         }
-    };
-    let launch = Launch {
-        model,
-        tools,
-        answer_with: answering,
-        effort: picked.effort,
-        for_now: joins_again.is_some() || gone.is_some(),
-        carried,
-        closed,
-        source,
-        spent,
-        instructions,
-        memory,
-        skills: places,
-        own_instructions,
-        home: None,
-    };
-    let (engine, bridge) = Engine::launch(launch).await.map_err(|error| {
+    }
+
+    /// The same engine, sharing with those of other folders what `home`
+    /// holds. A rule about changes that the person has set for this run comes
+    /// before the setup's, as in the folders that are open already.
+    pub(crate) async fn beside(mut self, home: &Shared) -> Self {
+        if let ToolSetup::In { changes, .. } = &mut self.launch.tools
+            && let Some(now) = home.changes().await
+        {
+            let lists = self.launch.model.config().is_some_and(trust::lists_tools);
+            *changes = now.with_list(lists);
+        }
+        self.launch.home = Some(home.clone());
+        self
+    }
+
+    /// Starts what engines like this one share.
+    pub(crate) async fn home(&self) -> Result<Home, Problem> {
+        let home = Home::launch(&self.launch).await;
+        home.map_err(|error| self.problem(&error))
+    }
+
+    /// Starts it.
+    pub(crate) async fn open(self) -> Result<Opened, Problem> {
+        let (engine, bridge) = Engine::launch(self.launch.clone())
+            .await
+            .map_err(|error| self.problem(&error))?;
+        let file = self.file().cloned();
+        let (name, model) = engine.answering();
+        let tools = engine.tools();
+        // The engine that runs has the last word on its own providers.
+        let listed = engine.listed();
+        let running = Running {
+            offers: models::as_running(self.offers, &listed),
+            providers: engine.providers().collect(),
+            windows: models::windows(&listed),
+            listed: Arc::from(listed),
+            capped_in: self.capped_in,
+            ledger: self.ledger,
+            signs_in: self.signs_in,
+            file: file.clone(),
+            unread: self.unread.clone(),
+        };
+        let via = match (&self.launch.model, self.on_plan, file) {
+            (Model::Scripted(_), ..) => Via::Script,
+            (_, None, Some(file)) => Via::Provider {
+                name,
+                file,
+                unread: self.unread,
+            },
+            // No file names the model, so the sign-in is where it is from.
+            _ => Via::Plan,
+        };
+        Ok(Opened {
+            engine,
+            bridge,
+            using: Using { model, via },
+            tools,
+            running,
+            joins_again: self.joins_again,
+            gone: self.gone,
+        })
+    }
+
+    /// The setup file, if it is from one.
+    fn file(&self) -> Option<&PathBuf> {
+        self.launch.source.as_ref().map(|source| &source.file)
+    }
+
+    /// What a person is told when it does not start.
+    fn problem(&self, error: &anyhow::Error) -> Problem {
         let reason = format!("{error:#}");
-        match (&on_plan, &file, without_prices(&error)) {
+        match (&self.on_plan, self.file(), without_prices(error)) {
             (Some(model), ..) => Problem::Plan {
                 model: model.clone(),
                 reason,
-                capped_in: capped_in.clone(),
+                capped_in: self.capped_in.clone(),
             },
             (None, Some(file), Some((unpriced, on_plan))) => Problem::NoPrice {
                 file: file.clone(),
@@ -1723,38 +1711,167 @@ pub async fn open_counting(
             },
             (None, None, _) => Problem::Engine { reason },
         }
-    })?;
-    let (name, model) = engine.answering();
-    let tools = engine.tools();
-    // The engine that runs has the last word on its own providers.
-    let listed = engine.listed();
-    let offers = models::as_running(offers, &listed);
-    let providers: BTreeSet<String> = engine.providers().collect();
-    let running = Running {
-        offers,
-        providers,
-        windows: models::windows(&listed),
-        listed: Arc::from(listed),
-        capped_in,
-        ledger,
-        signs_in: account.is_some(),
-        file: file.clone(),
-        unread: unread.clone(),
-    };
-    let via = match (on_plan, file) {
-        (None, Some(file)) => Via::Provider { name, file, unread },
-        // No file names the model, so the sign-in is where it is from.
-        _ => Via::Plan,
-    };
-    Ok(Opened {
-        engine,
-        bridge,
-        using: Using { model, via },
-        tools,
-        running,
-        joins_again,
-        gone,
-    })
+    }
+
+    /// For a setup, as [`open_counting`] has it.
+    async fn set_up(
+        setup: Option<Setup>,
+        picked: &Remembered,
+        account: Option<&Plan>,
+        folder: Folder,
+        carried: Option<Carried>,
+        spent: Option<Keeper>,
+        background: Background,
+    ) -> Result<Self, Problem> {
+        let Background {
+            instructions,
+            memory,
+            skills: places,
+        } = background;
+        // The chat's own model comes before the last pick.
+        let Starts { with: picked, gone } = own_model::starts(
+            &carried
+                .as_ref()
+                .map_or_else(ConversationSettings::default, |chat| chat.own.clone()),
+            picked,
+            setup.as_ref(),
+        );
+        // Closed to the file tools also where the setup wants no such files.
+        let answers = instructions.kept_in().map(Path::to_path_buf);
+        let instructions =
+            instructions.allowed_by(setup.as_ref().is_none_or(|setup| setup.agents_md));
+        let memory = memory.allowed_by(setup.as_ref().is_none_or(|setup| setup.memory));
+        let own_instructions = setup
+            .as_ref()
+            .and_then(|setup| setup.own_instructions.clone());
+        let (config, source, changes, unread) = match setup {
+            Some(setup) => (
+                setup.config,
+                Some(setup.source),
+                setup.changes,
+                setup.unread,
+            ),
+            None => (ActonAIConfig::default(), None, Changes::Ask, None),
+        };
+        // The sign-in this run uses is kept from the tools too, wherever it is.
+        let closed = Closed {
+            sign_ins: account
+                .and_then(Plan::credentials)
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect(),
+            own: answers.into_iter().collect(),
+        };
+        // Decided here as the engine's start decides it, because a model of
+        // the plan that has no tools is given an empty folder of its own.
+        let everywhere = closed_here().and(closed.clone());
+        let tools = ToolSetup::of(folder, changes, Sandbox::AsSetUp)
+            .kept_from(&everywhere, trust::lists_tools(&config));
+        let answering = setup::answering(&config, &picked.choice);
+        let joins_again = source
+            .as_ref()
+            .and_then(|source| setup::joins_again(source.origin, &config, &picked.choice))
+            .map(catalog::Wanted::from);
+        let offers = models::of_setup(&config);
+        let capped_in = source
+            .as_ref()
+            .map(|source| source.file.clone())
+            .filter(|_| setup::plan_kept_out(&config));
+        let ledger = setup::ledger(&config).map(Path::to_path_buf);
+
+        // The model on the plan that answers, when the plan is what answers.
+        let wanted: Vec<String> = picked
+            .choice
+            .plan()
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let signed = setup::signed_providers(&config, &wanted);
+        let on_plan = signed
+            .iter()
+            .find(|(name, _)| answering.as_deref() == Some(name.as_str()))
+            .map(|(_, model)| model.clone());
+        let needs_sign_in = !signed.is_empty();
+        let refused = |reason: String| Problem::Plan {
+            model: on_plan
+                .clone()
+                .or_else(|| signed.first().map(|(_, first)| first.clone()))
+                .unwrap_or_default(),
+            reason,
+            capped_in: None,
+        };
+        let granted = match account {
+            Some(account) => match account.service().await {
+                Ok(granted) => Some((account, granted)),
+                Err(reason) if needs_sign_in => return Err(refused(reason)),
+                // Nothing here needs the sign-in, so the setup's models
+                // answer without it.
+                Err(_) => None,
+            },
+            None if needs_sign_in => {
+                return Err(refused("this run was started without the sign-in".into()));
+            }
+            None => None,
+        };
+        if let Some(model) = on_plan.clone()
+            && !granted.as_ref().is_some_and(|(_, granted)| granted.on_plan)
+        {
+            return Err(Problem::SignIn { model });
+        }
+        let model = match granted {
+            None => Model::Configured(Box::new(config)),
+            Some((account, granted)) => {
+                // The plan's models are ready where the engine takes them: a
+                // spend cap that has no price for them keeps them out, and
+                // only the one that was picked is tried, so that the engine
+                // says why it will not start.
+                let listed = granted
+                    .models
+                    .iter()
+                    .filter(|_| granted.on_plan && capped_in.is_none())
+                    .map(|model| model.slug.to_string());
+                let mut plan = wanted;
+                for model in listed {
+                    if !plan.contains(&model) {
+                        plan.push(model);
+                    }
+                }
+                Model::Signed(Box::new(Signed {
+                    config,
+                    service: granted.service,
+                    plan,
+                    apart: apart_for(account).await,
+                }))
+            }
+        };
+        let launch = Launch {
+            model,
+            tools,
+            answer_with: answering,
+            effort: picked.effort,
+            for_now: joins_again.is_some() || gone.is_some(),
+            carried,
+            closed,
+            source,
+            spent,
+            instructions,
+            memory,
+            skills: places,
+            own_instructions,
+            home: None,
+        };
+        Ok(Self {
+            launch,
+            offers,
+            capped_in,
+            ledger,
+            signs_in: account.is_some(),
+            unread,
+            on_plan,
+            joins_again,
+            gone,
+        })
+    }
 }
 
 /// The folders on this machine that no engine's tools get into: every one
@@ -1908,6 +2025,35 @@ impl Source {
         }
     }
 
+    /// What there is to start from besides the model built into the app, or
+    /// the pace of that one.
+    fn picks(self) -> Result<Picks, Pace> {
+        match self {
+            Self::Script(pace) => Err(pace),
+            Self::Files(files) => Ok(Picks {
+                files,
+                picked: Remembered::default(),
+                account: None,
+                background: Box::default(),
+            }),
+            Self::Picked {
+                files,
+                answer_with,
+                effort,
+                account,
+                background,
+            } => Ok(Picks {
+                files,
+                picked: Remembered {
+                    choice: answer_with,
+                    effort,
+                },
+                account: Some(account),
+                background,
+            }),
+        }
+    }
+
     /// What the person picked to answer with, where there is a choice.
     #[must_use]
     pub const fn answer_with(&self) -> Option<&Choice> {
@@ -1915,6 +2061,57 @@ impl Source {
             Self::Picked { answer_with, .. } => Some(answer_with),
             Self::Script(_) | Self::Files(_) => None,
         }
+    }
+}
+
+/// A [`Source`] that reads a setup.
+#[derive(Debug)]
+struct Picks {
+    files: Vec<Candidate>,
+    picked: Remembered,
+    account: Option<Plan>,
+    background: Box<Background>,
+}
+
+impl Picks {
+    /// The setup as it is now, and what an engine for a chat that keeps `own`
+    /// starts from. It reads the disk.
+    fn setup(&self, own: &ConversationSettings) -> Result<(Option<Setup>, StartsFrom), Problem> {
+        let setup = setup::read(&self.files);
+        let starts = own_model::starts(own, &self.picked, setup.as_ref().ok());
+        match (setup, starts.with.choice.plan()) {
+            (Ok(setup), Some(model)) => Ok((Some(setup), StartsFrom::Plan(model.to_owned()))),
+            (Ok(setup), None) => {
+                let from = StartsFrom::File(setup.source.file.clone());
+                Ok((Some(setup), from))
+            }
+            // The plan needs no file: it answers under the app's own defaults.
+            (Err(Problem::NoFile { .. }), Some(model)) => {
+                Ok((None, StartsFrom::Plan(model.to_owned())))
+            }
+            (Err(problem), _) => Err(problem),
+        }
+    }
+
+    async fn ready(
+        self,
+        setup: Option<Setup>,
+        folder: Folder,
+        carried: Option<Carried>,
+        spent: Option<Keeper>,
+    ) -> Result<Ready, Problem> {
+        let account = self.account.as_ref();
+        let background = *self.background;
+        Ready::set_up(
+            setup,
+            &self.picked,
+            account,
+            folder,
+            carried,
+            spent,
+            background,
+        )
+        .await
     }
 }
 
@@ -2180,8 +2377,9 @@ fn start(
     first: impl Future<Output = Option<Carried>> + Send + 'static,
     spent: Option<Keeper>,
 ) -> Opening {
-    let (files, picked, account, background) = match source {
-        Source::Script(pace) => {
+    let picks = match source.picks() {
+        Ok(picks) => picks,
+        Err(pace) => {
             let engine =
                 workers.spawn(async move { open_scripted(pace, folder, first.await).await });
             return Opening::Starting(Starting {
@@ -2190,39 +2388,14 @@ fn start(
                 workers: workers.clone(),
             });
         }
-        Source::Files(files) => (files, Remembered::default(), None, Box::default()),
-        Source::Picked {
-            files,
-            answer_with,
-            effort,
-            account,
-            background,
-        } => (
-            files,
-            Remembered {
-                choice: answer_with,
-                effort,
-            },
-            Some(account),
-            background,
-        ),
     };
-    let setup = setup::read(&files);
-    let starts = own_model::starts(own, &picked, setup.as_ref().ok());
-    let (setup, source) = match (setup, starts.with.choice.plan()) {
-        (Ok(setup), Some(model)) => (Some(setup), StartsFrom::Plan(model.to_owned())),
-        (Ok(setup), None) => {
-            let from = StartsFrom::File(setup.source.file.clone());
-            (Some(setup), from)
-        }
-        // The plan needs no file: it answers under the app's own defaults.
-        (Err(Problem::NoFile { .. }), Some(model)) => (None, StartsFrom::Plan(model.to_owned())),
-        (Err(problem), _) => return Opening::Refused(problem),
+    let (setup, source) = match picks.setup(own) {
+        Ok(found) => found,
+        Err(problem) => return Opening::Refused(problem),
     };
     let engine = workers.spawn(async move {
-        let carried = first.await;
-        let account = account.as_ref();
-        open_counting(setup, &picked, account, folder, carried, spent, *background).await
+        let ready = picks.ready(setup, folder, first.await, spent).await;
+        ready?.open().await
     });
     Opening::Starting(Starting {
         source,
@@ -2267,7 +2440,7 @@ impl Shutdown {
     /// closed the window.
     #[must_use]
     pub fn guarded_by(mut self, end: &ProgramEnd) -> Self {
-        self.guard = Some(end.guard(&self.engine, &self.workers));
+        self.guard = Some(end.guard(self.engine.chats().watch(), &self.workers));
         self
     }
 

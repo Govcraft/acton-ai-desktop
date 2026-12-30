@@ -8,6 +8,7 @@
 //! others run, and each of those is launched beside it. The app's own list of
 //! the chats that are open is one of those things too.
 
+use acton_ai::config::{ListSettings, SettingSource};
 use acton_ai::prelude::{ActonAI, ActonAIBuilder};
 use acton_ai::safe_defaults::SafeStart;
 use acton_reactive::prelude::*;
@@ -15,6 +16,7 @@ use anyhow::Context as _;
 
 use crate::engine::{self, Launch};
 use crate::open_chats::actor::OpenList;
+use crate::settings::APPROVAL;
 use crate::setup;
 use crate::spent::Keeper;
 use crate::trust::Changes;
@@ -47,6 +49,25 @@ impl Shared {
     /// Has the engine that `builder` launches share what the home holds.
     pub(crate) fn lend(&self, builder: ActonAIBuilder) -> ActonAIBuilder {
         builder.beside(&self.ai)
+    }
+
+    /// The rule about changes that the person has set for this run, in
+    /// whichever folder. `None` when they have set none, and then a setup
+    /// says it.
+    pub(crate) async fn changes(&self) -> Option<Changes> {
+        let listed = self.ai.config_keeper().ask(ListSettings).await;
+        let listed = listed.inspect_err(
+            |error| tracing::warn!(%error, "the settings that the folders share are not known"),
+        );
+        let entries = listed.ok()?.entries;
+        let rule = entries
+            .iter()
+            .find(|entry| entry.key.join(".") == APPROVAL)?;
+        if rule.source != SettingSource::ThisRun {
+            return None;
+        }
+        let written = rule.value.as_ref().and_then(|value| value.as_str());
+        Some(Changes::ruled(written))
     }
 
     /// The list that the engine's chats are put in.
@@ -125,6 +146,11 @@ impl Home {
                 Err(error)
             }
         }
+    }
+
+    /// Where the app's own actors that the folders share are started.
+    pub(crate) fn root(&self) -> (&ActorRuntime, &SupervisorHandle) {
+        (self.ai.runtime(), &self.common)
     }
 
     /// The way here, for [`Launch::home`].

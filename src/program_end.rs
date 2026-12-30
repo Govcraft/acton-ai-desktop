@@ -8,8 +8,8 @@
 //! [`ProgramEnd`] is what the parts of the app share about it. It says that
 //! the end has come, and it knows of every chat that is open, so that the
 //! end can wait until each of them has saved what it had. It knows nothing
-//! of a window: a front end hands it each engine it opens, and closes itself
-//! when the end comes.
+//! of a window: a front end hands it each list of chats there is, and closes
+//! itself when the end comes.
 //!
 //! Nothing is done in a signal handler. The handler is tokio's, which only
 //! notes the signal, and a task on the workers does the rest.
@@ -17,9 +17,10 @@
 use std::time::Duration;
 
 use acton_ai::ending::{EndSignal, EndSignals};
+use acton_reactive::prelude::runtime;
 use tokio::sync::watch;
 
-use crate::engine::Engine;
+use crate::open_chats::OpenNow;
 
 /// How long the chats get to save what they have. A chat that can be saved
 /// takes a moment. This passes only when the disk or the store is stuck.
@@ -44,7 +45,7 @@ const LISTENED_FOR: [EndSignal; 3] = [
 pub struct ProgramEnd {
     /// Turns true once, and stays so.
     come: watch::Sender<bool>,
-    /// Each engine holds a receiver until its chats are saved, so this is
+    /// Each list of chats holds a receiver until they are saved, so this is
     /// closed when there is none left to wait for.
     open: watch::Sender<()>,
 }
@@ -58,7 +59,7 @@ impl Default for ProgramEnd {
     }
 }
 
-/// Saves the open chats of one engine when the program ends.
+/// Saves the open chats of one list when the program ends.
 #[derive(Debug)]
 pub struct Guard {
     come: watch::Receiver<bool>,
@@ -93,16 +94,19 @@ impl ProgramEnd {
         let _ = self.come.subscribe().wait_for(|come| *come).await;
     }
 
-    /// Has every chat that is open in `engine` saved when the program ends,
-    /// for as long as the engine runs. All of them are saved side by side, so
-    /// that many take no longer than one.
+    /// Has every one of these `chats` saved that is open when the program
+    /// ends, for as long as somebody keeps their list. All of them are saved
+    /// side by side, so that many take no longer than one.
     #[must_use]
-    pub fn guard(&self, engine: &Engine, workers: &tokio::runtime::Handle) -> Guard {
+    pub fn guard(
+        &self,
+        mut chats: runtime::sync::watch::Receiver<OpenNow>,
+        workers: &tokio::runtime::Handle,
+    ) -> Guard {
         let mut come = self.come.subscribe();
-        let mut chats = engine.chats().watch();
         let open = self.open.subscribe();
         let saved = workers.spawn(async move {
-            // Dropped when the chats are saved or their engine has stopped.
+            // Dropped when the chats are saved or nobody keeps their list.
             let _open = open;
             let stopped = async { while chats.changed().await.is_ok() {} };
             let ends = tokio::select! {
