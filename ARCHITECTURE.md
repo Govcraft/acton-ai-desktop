@@ -48,6 +48,7 @@ flowchart TD
     subgraph workers["Workers (acton-reactive)"]
         WS["workspace<br/>supervisor, one for one"]
         CH["chat<br/>supervisor, one for one, one for each open chat"]
+        OC["open-chats<br/>owns which chats are open"]
         S["front<br/>owns what the app adds to the chat"]
         ST["settings<br/>owns SettingsState"]
         IN["instructions, the engine's InstructionFiles<br/>owns which files are in force"]
@@ -78,7 +79,11 @@ flowchart TD
     S -- "ChatView (latest value)" --> W
     ST -- "SettingsView (latest value)" --> W
     W -- "settings Intent (queue)" --> ST
+    WS -- supervises --> OC
     WS -- supervises --> CH
+    W -. "asks to open, show and leave a chat" .-> OC
+    OC -- "OpenNow (latest value)" --> W
+    OC -- "watches the end of" --> CH
     CH -- supervises --> S
     CH -- supervises --> IN
     CH -- supervises --> CA
@@ -141,7 +146,8 @@ flowchart TD
 ```
 
 - **workspace** is the root of the app's own actors. It supervises each of them and starts it again if it ends by accident. It holds no state.
-- **chat** is the root of what belongs to one open chat: `front`, `opening`, `instructions`, `caller` and `pictures`. `open_chats::Ground` holds what every chat of the engine stands on (the models, the folder, the project's facts, the actors that write records and copies) and opens a chat on it. Each chat has a supervisor of its own, so an actor that fails, or fails too often, touches that chat only. The workspace never starts a `chat` again (`RestartPolicy::Temporary`): its actors are started from outside, and a new one would have none. It ends when the chat closes. One chat is open at a time today.
+- **chat** is the root of what belongs to one open chat: `front`, `opening`, `instructions`, `caller` and `pictures`. `open_chats::Ground` holds what every chat of the engine stands on (the models, the folder, the project's facts, the actors that write records and copies) and opens a chat on it. Each chat has a supervisor of its own, so an actor that fails, or fails too often, touches that chat only. The workspace never starts a `chat` again (`RestartPolicy::Temporary`): its actors are started from outside, and a new one would have none. It ends when the chat closes, and it is named after that opening of the chat (`OpenId`), so two of them never want the same name.
+- **open-chats** owns which chats are open in the engine and which of them is in front. See "Several chats in one engine" below. The window opens one at a time today.
 - The **session** is the engine's (`acton_ai::session`), under the engine's own supervisor for sessions. It owns the conversation: the queue, the turn that runs, a command of the person's own, the questions that wait for them, the choice of model and effort, and what is saved. It publishes all of that as one `View`. The app opens it with `OpenSession`, in `opening`, and names there what goes with the chat: where it is saved, the records, the kept files, the guidance files, the memory and the settings tool.
 - **front** stands between that session and the window. It hands on what the person does, and each time the session has a new view it publishes the `ChatView` that `chat::drawing` makes of it. In between it keeps what the session does not say: what a command prints, where the caps stand, what was spent, which record the person looks at. It is built from a blueprint (`chat::front::configure`). All it knows is in what it published last or can be asked for again, so one that is started again goes on from there, and the chat never noticed. `tests/session_restart.rs` ends a front after a turn and in the middle of one and reads what the next one shows.
 - **settings** owns what the window shows of the engine's settings. See "The settings" below.
@@ -157,6 +163,19 @@ flowchart TD
 Two actors of the engine's library live only while nothing is set up, on a runtime of their own: its `FirstModel`, and the `Chooser` that keeps the choosing. See "Choosing a first model" below.
 
 Three more actors live as long as the app, each on a runtime of its own beside whichever engine runs: the account actor (the ChatGPT sign-in), the library (the saved chats) and the tally (`spent`, what the engines of this run have used).
+
+## Several chats in one engine
+
+A chat can go on while another one is in front. `open_chats::actor::OpenChats` owns the list, and a front end reaches it through `Chats`, which `Engine::chats` gives. It knows no window.
+
+- **It is asked, and it publishes.** `Chats::open`, `open_saved`, `show` and `leave` each ask the actor. What is open is an `OpenNow`: every chat with how it stands (`Stands`: open, leaving, failed) and the one in front. A `Chat` is what a front end needs of one: its bridge, its files, its pictures, its calls. `Engine::carried`, `calls`, `session` and the others speak of the one in front.
+- **Opening and closing are done beside the actor**, in tasks it tracks, which tell it what came of them. So one chat can be opened while another is still being saved. A saved chat that is open already is given as it is, and one that is just being opened or closed is waited for. So it is never open twice.
+- **An opening that fails leaves nothing.** `Ground::open` notes what there is of the chat so far (`Begun`), and lets go of all of it: the session, the actors, the memory and the claim in the store. The other chats go on.
+- **A chat that cannot go on is shown as failed.** A supervisor gives up on an actor that fails too often. When that is the front, or the supervisor itself ends, `open-chats` hears of it, marks the chat and closes its session, which saves what it can. It stays in the list until somebody leaves it or opens it again from the store. A chat without its caller or its pictures can still be used, so it stays open.
+- **All of them close side by side** as the engine stops, so three take no longer than one. Where `open-chats` itself does not run any more, `Chats::leave_all` closes what was in the list without it.
+- **An `open-chats` that is started again goes on.** The list is the value it publishes, which outlives it. It watches over the chats that are open and finishes closing those it was closing.
+
+`tests/several_chats.rs` has two chats at work and fails one of them in the middle of a turn, and closes three at once. The tests beside `open_chats::actor` end that actor itself.
 
 ## The bridge
 
@@ -239,7 +258,7 @@ sequenceDiagram
 **An end nobody asked for in the window.** A shutdown, a logout and a closed terminal end the app with a signal, and the desktop can go away under the window. `program_end::ProgramEnd` sees to it that the words a person has already seen are saved then. It knows no window.
 
 - `ProgramEnd::listen` starts a task on the workers that waits for `SIGTERM`, `SIGHUP` and `SIGINT`. The listening is the engine's (`acton_ai::ending::EndSignals`): one the app was started to ignore stays ignored, as `nohup` and a shell's `&` do it. On Linux the system says which these are. On macOS a shell is started for a moment to find out.
-- When the end comes, a `watch` says so to two sides. The window closes the way its close button closes it. And the guard of each engine (`Shutdown::guarded_by`) has the session cut off the turn (`Session::cut_off`), which saves the answer as far as it got. The guard runs on the workers, so it needs no window that still answers. `Shutdown::begin` waits for it, so the turn says that the app ended and not that the person left.
+- When the end comes, a `watch` says so to two sides. The window closes the way its close button closes it. And the guard of each engine (`Shutdown::guarded_by`) has the session of every open chat cut off its turn (`Session::cut_off`), side by side, which saves each answer as far as it got. The guard runs on the workers, so it needs no window that still answers. `Shutdown::begin` waits for it, so the turn says that the app ended and not that the person left.
 - When the desktop goes away first there may be no signal. GPUI then quits, and `ProgramEnd::save_all`, called as it quits, has the guards do the same and waits for them.
 - The app ends at the latest 4.5 seconds after the signal, whatever has not stopped by then, because some systems kill a program after five. A second signal ends it at once.
 - The guard is a task and no actor: it owns nothing and only waits for the end, and it is over when the engine has stopped. `tests/cut_off.rs` sends each signal to a program in the middle of an answer and opens the chat again.
@@ -436,11 +455,11 @@ The engine tells the parts of a line of code apart (`acton_ai::code`), and `them
 
 ## Calling the person back
 
-Someone who starts something long looks at another window meanwhile. When they are told something is decided in the engine's library, by the same rules as in the `acton-ai` command: `acton_ai::attention::Attention` is an actor that hears what happened (`Happening`: work began or ended, a question was asked or answered, where the person is) and broadcasts how the chat stands (`StandingChanged`) and that there is something to tell (`Notice`). It has the timers. The app has one chat for each engine, so nothing names a conversation.
+Someone who starts something long looks at another window meanwhile. When they are told something is decided in the engine's library, by the same rules as in the `acton-ai` command: `acton_ai::attention::Attention` is an actor that hears what happened (`Happening`: work began or ended, a question was asked or answered, where the person is) and broadcasts how the chat stands (`StandingChanged`) and that there is something to tell (`Notice`). It has the timers. What it hears and what it says name the conversation, and each chat has a caller of its own that listens for its own only.
 
 - **`calling::Caller` stands between the chat and that actor.** The front and the actor that keeps the project's files publish what they show anyway. A task the caller tracks waits on those channels, and on one that says whether the person is at the window. It sends the caller a look at how things stand (`Scene`: the work that goes on, the questions that wait, the person), and only when that has changed, so pieces of an answer cost no message. The caller compares it with the last one (`Seen::turn_to`, a pure function) and says what happened in between. So neither the front nor the files know that anybody is called.
 - **A question is one of three kinds**: whether a call may run, whether a setting may change as the model proposes, and whether a project's file may be used. The library knows each by a number the caller gives it.
-- **A caller that is started again has seen nothing.** It has the library forget the chat (`Forget`) and says how things stand as from the start. A question that waits can then be told a second time, which is better than not at all.
+- **A caller that is started again has seen nothing.** It has the library forget the chat (`Forget`) and says how things stand as from the start. The same goes for a chat that went back, which is another conversation from then on. A question that waits can then be told a second time, which is better than not at all.
 - **A front end has a `calling::Bridge`**: `Here`, to say where the person is, and a `Feed` of `Calls`, the latest value of how the chat stands and what was last to be told. Each call has a number, so one that is read twice is told once. Neither has a word in it for the person, nor anything a person, a model or a tool wrote.
 - **How it looks is the window's.** `ui::calling` has the words of a notification, the marks of the title and the line in the card. The person is there while the window is active (`observe_window_activation`). `cx.show_system_notification` posts the notification and one handler for the whole app brings the window forward when it is clicked. On Linux GPUI cannot take a notification back.
 - **`[cli] notify = false`** keeps `Notice`s from being published. The engine is given that key and lists it among its settings, and `setup::calls_back` reads it.
@@ -751,6 +770,7 @@ The parts, all in `library`:
 **Asking the kept questions is the engine's as well.** `acton_ai::eval::Evaluation` asks every question of the project's `cases.jsonl` on the engine that answers in the chat, so what it costs counts on the same books and under the same cap. `evals` is the app's side of it and draws nothing. Its actor, the desk (`evals::desk`), runs where the chat has a project.
 
 - *The desk decides by a pure state.* `evals::state::EvalsState` takes what happens (`Event`) and says what to do (`Effect`). What a front end reads is `EvalsView`, by a `watch`, and what it says is an `Intent`, by a queue.
+- *The questions are asked as the chat in front would be*, by what answers in it and with its `AGENTS.md` files (`desk::Kit`).
 - *A plan comes first, and it asks no model.* `Evaluation::prepare_beside` has the engine work out what asking would do. The person's yes names that plan (`Intent::Agree`). The model is told the `AGENTS.md` files that are in force in the chat and no others (`JobSetup::instructed_by`). Right before the start the desk looks whether they are still the ones agreed to, and prepares again when they are not.
 - *No handler waits.* The engine's actor reports `TrialStarted`, `TrialFinished` and `EvaluationOver` to the desk as messages. The task that prepared the evaluation holds it and shuts it down when the desk lets go, which is before the engine stops. Another task watches the engine's actor, so an asking whose actor goes down without an `EvaluationOver` ends with what had come in (`Event::WentQuiet`). A desk that is cut off cancels its tasks as its state is dropped, so no model is asked for nobody.
 - *A wait is part of what a front end reads.* The engine decides when to wait for a provider that fails, for how long and how often. It tells the desk with `EvaluationWaits`, and takes a trial back that it had begun with `TrialPutBack`. The state keeps the wait until something else happens to that model (`evals::state::Wait`), so a page that opens in the middle of it has it too. It holds the moment the wait ends, and the page counts down by a clock of its own, which runs only while something waits. A trial can also be put back with no wait after it, because no connection was made. It then begins anew. `TrialUnanswered` says that nothing of an answer has come for a while, and the state keeps that with the trial (`came::Slow`) until its result is in, it is put back or its model is over. A provider that never answered is not waited for, and neither is one that refuses every trial from the first: the engine ends that model with no `EvaluationWaits`. What was never sent comes as a result with `not_sent`, whose error is the failure that kept it back. The page says each such reason once and not again under every trial (`came::why_not_sent`), with how often it was waited for (`TrialError::waits`). Whether other providers answered in place of the one that was asked is the engine's count (`EvalResults::stand_ins`), and the page adds nothing up itself. It has no record, and `came::Stands::Unsent` keeps a question of which nothing was sent apart from one that nobody could judge.

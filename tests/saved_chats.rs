@@ -1208,7 +1208,7 @@ async fn a_saved_chat_is_opened_again_and_goes_on_as_the_chat_it_is() -> Outcome
         ..Launch::from(Model::Scripted(Pace::INSTANT))
     })
     .await?;
-    assert_eq!(engine.chat(), Some(&picked.id));
+    assert_eq!(engine.chat().as_ref(), Some(&picked.id));
     let view = bridge.feed.latest();
     let drawn: Vec<(Role, &str)> = view
         .settled
@@ -1657,12 +1657,12 @@ async fn a_chat_another_window_went_on_with_between_two_engines_is_not_written_i
         view.notice == Some(Notice::WentOnElsewhere)
     })
     .await?;
-    assert!(engine.chat().is_some_and(|now| now != chat.id()));
+    assert!(engine.chat().is_some_and(|now| now != *chat.id()));
     let ours = answered(&mut bridge, "two", 2).await?;
     assert_eq!(ours[0], "one");
 
     // The engine after that goes on with the chat it is now.
-    let own = engine.chat().cloned();
+    let own = engine.chat();
     let carried = engine.carried();
     engine.shutdown().await?;
     let (engine, mut bridge) = Engine::launch(Launch {
@@ -1670,7 +1670,7 @@ async fn a_chat_another_window_went_on_with_between_two_engines_is_not_written_i
         ..Launch::from(Model::Scripted(Pace::INSTANT))
     })
     .await?;
-    assert_eq!(engine.chat().cloned(), own);
+    assert_eq!(engine.chat(), own);
     let ours = answered(&mut bridge, "three", 4).await?;
     engine.shutdown().await?;
     here_closing.close().await;
@@ -1752,7 +1752,7 @@ async fn a_chat_another_window_only_looked_at_goes_on_as_the_chat_it_is() -> Out
 
     // What could not be saved then is saved now.
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
-    assert_eq!(engine.chat(), Some(chat.id()));
+    assert_eq!(engine.chat().as_ref(), Some(chat.id()));
     let on_screen = answered(&mut bridge, "three", 4).await?;
     engine.shutdown().await?;
     here_closing.close().await;
@@ -1782,7 +1782,7 @@ async fn a_chat_another_window_went_back_in_is_not_written_into() -> Outcome {
     go_back(&theirs, "two", 2).await?;
 
     let (engine, mut bridge) = Engine::launch(saving(Pace::INSTANT, &chat, Some(carried))).await?;
-    assert!(engine.chat().is_some_and(|now| now != chat.id()));
+    assert!(engine.chat().is_some_and(|now| now != *chat.id()));
     let ours = answered(&mut bridge, "three", 4).await?;
     engine.shutdown().await?;
     here_closing.close().await;

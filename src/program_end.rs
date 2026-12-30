@@ -44,8 +44,8 @@ const LISTENED_FOR: [EndSignal; 3] = [
 pub struct ProgramEnd {
     /// Turns true once, and stays so.
     come: watch::Sender<bool>,
-    /// Each open chat holds a receiver until it is saved, so this is closed
-    /// when there is none left to wait for.
+    /// Each engine holds a receiver until its chats are saved, so this is
+    /// closed when there is none left to wait for.
     open: watch::Sender<()>,
 }
 
@@ -58,7 +58,7 @@ impl Default for ProgramEnd {
     }
 }
 
-/// Saves the open chat of one engine when the program ends.
+/// Saves the open chats of one engine when the program ends.
 #[derive(Debug)]
 pub struct Guard {
     come: watch::Receiver<bool>,
@@ -66,16 +66,16 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// Waits until the chat is saved, if the program is ending. Returns at
+    /// Waits until the chats are saved, if the program is ending. Returns at
     /// once if it is not.
     ///
-    /// Whoever stops the engine waits for this first. The chat then says
-    /// that the app ended, not that the person left it.
+    /// Whoever stops the engine waits for this first. The chats then say
+    /// that the app ended, not that the person left them.
     pub async fn saved(self) {
         if *self.come.borrow()
             && let Err(error) = self.saved.await
         {
-            tracing::warn!(%error, "saving a chat as the program ends was interrupted");
+            tracing::warn!(%error, "saving the chats as the program ends was interrupted");
         }
     }
 }
@@ -93,17 +93,18 @@ impl ProgramEnd {
         let _ = self.come.subscribe().wait_for(|come| *come).await;
     }
 
-    /// Has the chat of `engine` saved when the program ends, for as long as
-    /// the engine runs. It follows the engine to a chat opened later.
+    /// Has every chat that is open in `engine` saved when the program ends,
+    /// for as long as the engine runs. All of them are saved side by side, so
+    /// that many take no longer than one.
     #[must_use]
     pub fn guard(&self, engine: &Engine, workers: &tokio::runtime::Handle) -> Guard {
         let mut come = self.come.subscribe();
-        let mut standing = engine.standing();
+        let mut chats = engine.chats().watch();
         let open = self.open.subscribe();
         let saved = workers.spawn(async move {
-            // Dropped when the chat is saved or its engine has stopped.
+            // Dropped when the chats are saved or their engine has stopped.
             let _open = open;
-            let stopped = async { while standing.changed().await.is_ok() {} };
+            let stopped = async { while chats.changed().await.is_ok() {} };
             let ends = tokio::select! {
                 ends = come.wait_for(|come| *come) => ends.is_ok(),
                 () = stopped => false,
@@ -111,11 +112,14 @@ impl ProgramEnd {
             if !ends {
                 return;
             }
-            let session = standing.borrow().open.session.clone();
-            let left = session.cut_off(SAVES_WITHIN).await;
-            if let Some(why) = &left.unsaved.why {
-                tracing::warn!(%why, "the end of a chat is not saved");
-            }
+            let open = chats.borrow().chats.clone();
+            let saving = open.into_iter().map(|one| async move {
+                let left = one.chat.session().cut_off(SAVES_WITHIN).await;
+                if let Some(why) = &left.unsaved.why {
+                    tracing::warn!(%why, "the end of a chat is not saved");
+                }
+            });
+            futures::future::join_all(saving).await;
         });
         Guard {
             come: self.come.subscribe(),

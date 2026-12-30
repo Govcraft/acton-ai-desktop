@@ -40,10 +40,11 @@ use super::state::{
     Effect, Ending, EvalsState, EvalsView, Event, Found, Over, Results, Sent, Wait,
 };
 use crate::caps::{self, PaidBeside};
-use crate::chat::state::{Answers, ChatView};
+use crate::chat::state::Answers;
 use crate::checks::DATASET;
 use crate::checks::runs::LaunchedWith;
 use crate::models::{self, Offer};
+use crate::open_chats::OpenNow;
 use crate::trust::Closed;
 
 /// The engine's name for the chat among the jobs.
@@ -152,14 +153,25 @@ pub(crate) struct Kit {
     pub(crate) closed: Closed,
     /// What the chat tells its model, for asking as the chat would.
     pub(crate) prompt: Arc<str>,
-    /// Which `AGENTS.md` files the person said yes to. `None` where the
-    /// chat uses none.
-    pub(crate) instructions: Option<ActorHandle>,
-    /// How the chat stands, and so what answers in it.
-    pub(crate) chat: watch::Receiver<ChatView>,
+    /// The chats that are open. The questions are asked as the one in front
+    /// would be: by what answers in it, and with the `AGENTS.md` files the
+    /// person said yes to there.
+    pub(crate) chats: watch::Receiver<OpenNow>,
     /// The folder for the results of all projects. `None` where nothing is
     /// kept.
     pub(crate) results: Option<PathBuf>,
+}
+
+impl Kit {
+    /// What answers in the chat in front.
+    fn answers(&self) -> Answers {
+        self.chats.borrow().front.answers()
+    }
+
+    /// What has that chat's `AGENTS.md` files. `None` where it uses none.
+    fn instructions(&self) -> Option<ActorHandle> {
+        self.chats.borrow().front.steered_by().cloned()
+    }
 }
 
 impl fmt::Debug for Kit {
@@ -503,7 +515,7 @@ fn begun(actor: &ManagedActor<Started, Desk>, choice: Choice) -> Choice {
     let had_several = actor.model.state.compares_models();
     match &actor.model.start {
         Some(start) if choice.several && !had_several && choice.models.is_empty() => {
-            let answers = start.kit.chat.borrow().answers.clone();
+            let answers = start.kit.answers();
             let provider = alone(&start.kit, &choice, &answers);
             let picked = Picked {
                 effort: match choice.asked_as {
@@ -723,7 +735,7 @@ async fn prepare(
     };
     let agreed = in_force(kit).await;
     let told: Arc<[ContextSource]> = Arc::from(agreed.sources.as_slice());
-    let answers = kit.chat.borrow().answers.clone();
+    let answers = kit.answers();
     let asking = Asking {
         start,
         choice,
@@ -1029,7 +1041,7 @@ fn as_the_chat(choice: &Choice, answers: &Answers) -> JobOverrides {
 /// The `AGENTS.md` files the person said yes to, as they are now. None when
 /// the engine does not say in time.
 async fn in_force(kit: &Kit) -> InForce {
-    let Some(files) = &kit.instructions else {
+    let Some(files) = kit.instructions() else {
         return InForce::default();
     };
     match files.ask_with_timeout(InForceNow, IN_FORCE_WAIT).await {
@@ -1055,7 +1067,7 @@ fn same(one: &[ContextSource], other: &[ContextSource]) -> bool {
 /// Whether there is an `AGENTS.md` that the chat would use and that is none
 /// of those the model is `told`.
 async fn leaves_out(kit: &Kit, told: &Arc<[ContextSource]>) -> bool {
-    if kit.instructions.is_none() {
+    if kit.instructions().is_none() {
         return false;
     }
     let (folder, told) = (kit.folder.clone(), Arc::clone(told));
@@ -1152,7 +1164,10 @@ mod tests {
     use acton_reactive::prelude::runtime::time::timeout;
 
     use super::*;
+    use crate::engine::Carried;
     use crate::hard_end::cut_off;
+    use crate::open_chats::tests::ground;
+    use acton_ai::llm::ReasoningEffort;
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -1204,5 +1219,37 @@ mod tests {
 
         assert!(holding.is_cancelled());
         app.shutdown_all().await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_questions_are_asked_as_the_chat_in_front_would_be() -> anyhow::Result<()> {
+        let mut ground = ground().await?;
+        let mut open = Vec::new();
+        for effort in [ReasoningEffort::Low, ReasoningEffort::High] {
+            ground.answering.effort = Some(effort);
+            open.push(ground.open(Carried::default()).await?);
+        }
+        let (now, chats) = watch::channel(OpenNow::with(open[0].clone()));
+        let kit = Kit {
+            ai: ground.ai.clone(),
+            with: ground.keeps.runs_with.clone(),
+            folder: PathBuf::new(),
+            closed: Closed::default(),
+            prompt: Arc::default(),
+            chats,
+            results: None,
+        };
+        let first = kit.answers().effort;
+
+        now.send_modify(|now| now.front = open[1].clone());
+
+        assert_eq!(first, open[0].answers().effort);
+        assert_eq!(kit.answers().effort, open[1].answers().effort);
+        assert_ne!(first, kit.answers().effort);
+        for chat in &open {
+            chat.close(&ground.workspace).await;
+        }
+        ground.ai.shutdown().await?;
+        Ok(())
     }
 }

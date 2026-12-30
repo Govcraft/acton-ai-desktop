@@ -15,6 +15,7 @@
 //! notification can show on a locked screen.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 
 use acton_ai::agreements::FileShown;
@@ -23,7 +24,7 @@ use acton_ai::attention::{
 };
 use acton_ai::instructions::InstructionsView;
 use acton_ai::shell::Ending as Ended;
-use acton_ai::types::ProposalId;
+use acton_ai::types::{ConversationId, ProposalId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
@@ -235,21 +236,48 @@ pub struct Bridge {
     pub feed: Feed,
 }
 
+/// Says which conversation a chat is open as. It is another one after the
+/// chat went back, and the chat is published anew then.
+#[derive(Clone)]
+struct OpenAs(Arc<dyn Fn() -> ConversationId + Send + Sync>);
+
+impl fmt::Debug for OpenAs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OpenAs").field(&(self.0)()).finish()
+    }
+}
+
 /// What is looked at.
 #[derive(Clone, Debug)]
-struct Sources {
+pub(crate) struct Sources {
+    open: OpenAs,
     presence: watch::Receiver<Presence>,
     chat: watch::Receiver<ChatView>,
     files: watch::Receiver<InstructionsView>,
 }
 
 impl Sources {
+    /// What is published of one chat and its project's files.
+    pub(crate) fn of(
+        open: impl Fn() -> ConversationId + Send + Sync + 'static,
+        chat: watch::Receiver<ChatView>,
+        files: watch::Receiver<InstructionsView>,
+    ) -> Self {
+        Self {
+            open: OpenAs(Arc::new(open)),
+            presence: watch::channel(Presence::default()).1,
+            chat,
+            files,
+        }
+    }
+
     /// How things stand now, with the finished rows.
     fn look(&mut self) -> Look {
         let presence = *self.presence.borrow_and_update();
         let files = self.files.borrow_and_update().clone();
         let chat = self.chat.borrow_and_update();
         Look {
+            conversation: (self.open.0)(),
             scene: Scene::of(presence, &chat, &files),
             rows: Arc::clone(&chat.settled),
         }
@@ -286,16 +314,11 @@ pub struct Start {
 /// Opens the way between a front end and the actor.
 ///
 /// `attention` is the actor that decides when the person is told. The
-/// `chat` and the `files` are looked at as they are published. Where the
-/// setup wants nobody called, `tells` is false, and then only how the chat
-/// stands is published.
+/// `sources` are looked at as they are published. Where the setup wants
+/// nobody called, `tells` is false, and then only how the chat stands is
+/// published.
 #[must_use]
-pub fn open(
-    attention: ActorHandle,
-    chat: watch::Receiver<ChatView>,
-    files: watch::Receiver<InstructionsView>,
-    tells: bool,
-) -> (Bridge, Start) {
+pub(crate) fn open(attention: ActorHandle, sources: Sources, tells: bool) -> (Bridge, Start) {
     let (here, presence) = watch::channel(Presence::default());
     let (feed, calls) = watch::channel(Calls::default());
     (
@@ -307,8 +330,7 @@ pub fn open(
             attention,
             sources: Sources {
                 presence,
-                chat,
-                files,
+                ..sources
             },
             feed,
             tells,
@@ -319,6 +341,8 @@ pub fn open(
 /// One look at how things stand.
 #[acton_message]
 struct Look {
+    /// The conversation it is about.
+    conversation: ConversationId,
     scene: Scene,
     /// The finished rows, which say how work ended.
     rows: Arc<[Row]>,
@@ -327,6 +351,9 @@ struct Look {
 /// The actor between the chat, the library's rules and a front end.
 #[acton_actor(no_default)]
 pub struct Caller {
+    /// The conversation the library was told of. `None` before the first
+    /// look.
+    about: Option<ConversationId>,
     seen: Seen,
     feed: watch::Sender<Calls>,
     attention: Option<ActorHandle>,
@@ -338,6 +365,7 @@ pub struct Caller {
 impl Default for Caller {
     fn default() -> Self {
         Self {
+            about: None,
             seen: Seen::default(),
             feed: watch::Sender::new(Calls::default()),
             attention: None,
@@ -352,6 +380,11 @@ impl Default for Caller {
 /// The supervisor calls this for every incarnation. One that had to be
 /// started again has seen nothing yet, so the library is told to forget
 /// what the last one said, and hears how things stand as from the start.
+/// The same goes for a chat that went back, which is another conversation
+/// from then on.
+///
+/// Every chat of an engine has one of these, and the library tells all of
+/// them about each. So each listens for its own conversation only.
 pub fn configure(caller: &mut ManagedActor<Idle, Caller>, start: &Start) {
     caller.model.feed = start.feed.clone();
     caller.model.attention = Some(start.attention.clone());
@@ -360,29 +393,66 @@ pub fn configure(caller: &mut ManagedActor<Idle, Caller>, start: &Start) {
 
     caller
         .mutate_on::<Look>(|actor, ctx| {
-            let Look { scene, rows } = ctx.message().clone();
+            let Look {
+                conversation,
+                scene,
+                rows,
+            } = ctx.message().clone();
+            let conversation = Some(conversation);
+            let forgets = if actor.model.about == conversation {
+                Vec::new()
+            } else {
+                actor.model.seen = Seen::default();
+                let before = actor.model.about.clone();
+                actor.model.about.clone_from(&conversation);
+                // What the library says of the one before is not listened
+                // to from here on, not even that it is quiet now.
+                actor
+                    .model
+                    .feed
+                    .send_modify(|calls| calls.standing = Standing::default());
+                before
+                    .map(Some)
+                    .into_iter()
+                    .chain([conversation.clone()])
+                    .collect()
+            };
             let happened = actor.model.seen.turn_to(scene, &rows);
             let attention = actor.model.attention.clone();
             Reply::pending(async move {
                 let Some(attention) = attention else {
                     return;
                 };
+                for conversation in forgets {
+                    attention.send(Forget { conversation }).await;
+                }
                 for what in happened {
-                    let conversation = None;
+                    let conversation = conversation.clone();
                     attention.send(Happening { conversation, what }).await;
                 }
             })
         })
         .mutate_on_sync::<StandingChanged>(|actor, ctx| {
-            let standing = ctx.message().standing;
+            let StandingChanged {
+                conversation,
+                standing,
+                ..
+            } = ctx.message().clone();
+            if conversation != actor.model.about {
+                return;
+            }
             actor
                 .model
                 .feed
                 .send_modify(|calls| calls.standing = standing);
         })
         .mutate_on_sync::<Notice>(|actor, ctx| {
-            let about = ctx.message().about;
-            if actor.model.tells {
+            let Notice {
+                conversation,
+                about,
+                ..
+            } = ctx.message().clone();
+            if actor.model.tells && conversation == actor.model.about {
                 actor
                     .model
                     .feed
@@ -392,7 +462,13 @@ pub fn configure(caller: &mut ManagedActor<Idle, Caller>, start: &Start) {
 
     caller.before_stop(|actor| {
         actor.model.stopping.cancel();
-        Reply::ready()
+        let attention = actor.model.attention.clone();
+        let conversation = actor.model.about.clone();
+        Reply::pending(async move {
+            if let (Some(attention), Some(_)) = (attention, &conversation) {
+                attention.send(Forget { conversation }).await;
+            }
+        })
     });
     caller.after_start(move |actor| {
         actor
@@ -400,7 +476,6 @@ pub fn configure(caller: &mut ManagedActor<Idle, Caller>, start: &Start) {
             .feed
             .send_modify(|calls| calls.standing = Standing::default());
         let handle = actor.handle().clone();
-        let attention = actor.model.attention.clone();
         let stopping = actor.model.stopping.clone();
         let sources = sources.clone();
         Reply::pending(async move {
@@ -408,9 +483,6 @@ pub fn configure(caller: &mut ManagedActor<Idle, Caller>, start: &Start) {
             // answers is missed.
             handle.subscribe::<StandingChanged>().await;
             handle.subscribe::<Notice>().await;
-            if let Some(attention) = attention {
-                attention.send(Forget { conversation: None }).await;
-            }
             let looking = follow(sources, handle.clone(), stopping);
             drop(handle.tracker().spawn(looking));
         })
@@ -426,8 +498,9 @@ async fn follow(mut sources: Sources, caller: ActorHandle, stopping: Cancellatio
     let mut told = None;
     loop {
         let look = sources.look();
-        if told.as_ref() != Some(&look.scene) {
-            told = Some(look.scene.clone());
+        let news = Some((look.conversation.clone(), look.scene.clone()));
+        if told != news {
+            told = news;
             caller.send(look).await;
         }
         let more = tokio::select! {
@@ -627,8 +700,12 @@ mod tests {
 
     /// A caller under a supervisor, and what stands around it.
     struct Stage {
-        _host: ActorHost,
+        _host: Arc<ActorHost>,
         runtime: ActorRuntime,
+        attention: ActorHandle,
+        above: SupervisorHandle,
+        /// The conversation the chat is open as.
+        open: watch::Sender<ConversationId>,
         caller: SupervisedChild,
         chat: watch::Sender<ChatView>,
         bridge: Bridge,
@@ -643,14 +720,35 @@ mod tests {
                 .start()
                 .await;
             let attention = acton_ai::attention::Attention::start(&mut runtime).await;
+            let attention = attention.handle().clone();
+            Self::on(Arc::new(host), runtime, attention, above, "caller", tells).await
+        }
+
+        /// Another chat's caller beside this one.
+        async fn beside(&self) -> anyhow::Result<Self> {
+            let (host, runtime) = (Arc::clone(&self._host), self.runtime.clone());
+            let (attention, above) = (self.attention.clone(), self.above.clone());
+            Self::on(host, runtime, attention, above, "another", true).await
+        }
+
+        async fn on(
+            host: Arc<ActorHost>,
+            runtime: ActorRuntime,
+            attention: ActorHandle,
+            above: SupervisorHandle,
+            name: &str,
+            tells: bool,
+        ) -> anyhow::Result<Self> {
+            let (open_as, opened) = watch::channel(ConversationId::new());
             let (chat, chats) = watch::channel(ChatView::default());
             let (files, looked) = watch::channel(InstructionsView::default());
-            let (bridge, start) = open(attention.handle().clone(), chats, looked, tells);
-            let config = ActorConfig::for_supervised_child(
-                "caller",
-                (*above).clone(),
-                Some(runtime.broker()),
-            )?;
+            let (bridge, start) = open(
+                attention.clone(),
+                Sources::of(move || opened.borrow().clone(), chats, looked),
+                tells,
+            );
+            let config =
+                ActorConfig::for_supervised_child(name, (*above).clone(), Some(runtime.broker()))?;
             let caller = above
                 .supervise_with::<Caller, _>(&runtime, config, move |caller| {
                     configure(caller, &start);
@@ -659,6 +757,9 @@ mod tests {
             Ok(Self {
                 _host: host,
                 runtime,
+                attention,
+                above,
+                open: open_as,
                 caller,
                 chat,
                 bridge,
@@ -717,6 +818,48 @@ mod tests {
             .await?;
 
         // And it goes on from there.
+        stage.run();
+        stage
+            .until(|calls| calls.standing == Standing::Working)
+            .await?;
+        stage.runtime.shutdown_all().await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_hears_nothing_of_another() -> anyhow::Result<()> {
+        let mut one = Stage::set(true).await?;
+        let mut other = one.beside().await?;
+        for stage in [&one, &other] {
+            stage.bridge.here.is(Presence::Away);
+        }
+        one.chat.send_modify(|chat| chat.live = Some(asking()));
+        let told = one.until(|calls| calls.last.is_some()).await?;
+        assert_eq!(told.standing, Standing::NeedsAnswer);
+
+        // What the library says next is of the other, which has heard all
+        // of the first by then.
+        other.run();
+        let calls = other.until(|calls| calls != Calls::default()).await?;
+        assert_eq!((calls.standing, calls.last), (Standing::Working, None));
+        assert_eq!(one.bridge.feed.latest(), told);
+        one.runtime.shutdown_all().await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_that_went_back_starts_as_a_new_one() -> anyhow::Result<()> {
+        let mut stage = Stage::set(true).await?;
+        stage.bridge.here.is(Presence::Away);
+        stage.run();
+        stage
+            .until(|calls| calls.standing == Standing::Working)
+            .await?;
+
+        // Nothing that went on before is said of what it is now.
+        stage.open.send_replace(ConversationId::new());
+        stage.chat.send_modify(|chat| chat.running = None);
+        stage
+            .until(|calls| calls.standing == Standing::Quiet)
+            .await?;
         stage.run();
         stage
             .until(|calls| calls.standing == Standing::Working)
