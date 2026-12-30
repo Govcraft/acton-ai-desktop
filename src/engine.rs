@@ -50,8 +50,8 @@ use crate::memory::{self, MemoryView, ProjectFacts};
 use crate::mention;
 use crate::missing::Missing;
 use crate::models::{self, Running};
-use crate::open_chats::actor::{self as open_actor, OpenChats};
-use crate::open_chats::{self, Answering, Chat, Chats, Ground, Keeps, OpenNow, Steering, child};
+use crate::open_chats::actor::OpenList;
+use crate::open_chats::{self, Answering, Chat, Chats, EngineId, Ground, Keeps, Steering, child};
 use crate::opening::{self, Standing};
 use crate::own_model::{self, Comes, OpensHere, Starts};
 use crate::plan_first::Guard;
@@ -145,39 +145,6 @@ async fn evals_of(
         .await
         .inspect_err(|error| tracing::warn!(%error, "the kept questions cannot be asked"))
         .ok()
-}
-
-/// Starts what decides which chats are open, with the `first` of them.
-async fn chats_of(
-    runtime: &ActorRuntime,
-    workspace: &SupervisorHandle,
-    ground: Ground,
-    first: Chat,
-) -> anyhow::Result<Chats> {
-    let (now, feed) = watch::channel(OpenNow::with(first));
-    let person = calling::Here::default();
-    let start = open_actor::Start {
-        ground: Arc::new(ground),
-        now,
-        person: person.clone(),
-    };
-    let chats = match child("open-chats", workspace, runtime) {
-        Ok(config) => workspace
-            .supervise_with::<OpenChats, _>(runtime, config, move |actor| {
-                open_actor::configure(actor, &start);
-            })
-            .await
-            .context("the chats did not start"),
-        Err(error) => Err(error),
-    };
-    match chats {
-        Ok(chats) => Ok(Chats::new(chats, feed, person)),
-        Err(error) => {
-            // Nobody else would let go of the chat.
-            open_actor::close_all(&feed, workspace).await;
-            Err(error)
-        }
-    }
 }
 
 /// Starts what finds the project's files for an `@`, and reads the pictures
@@ -1065,6 +1032,7 @@ impl Engine {
 
         // What every chat of the engine stands on, and the one that is open.
         let ground = Ground {
+            id: EngineId::new(),
             ai: ai.clone(),
             sessions: Sessions::start(&ai).await,
             workspace: workspace.clone(),
@@ -1129,12 +1097,16 @@ impl Engine {
             .context("the catalog did not start")?;
 
         let remembered = ground.facts.as_ref().ok().cloned();
-        let first = ground
-            .open_with(carried.unwrap_or_default(), for_now)
+        // One that several engines share has the list of their chats.
+        let list = match &home {
+            Some(home) => home.chats(),
+            None => OpenList::start(&runtime, &workspace).await?,
+        };
+        let chats = list
+            .begin(Arc::new(ground), carried.unwrap_or_default(), for_now)
             .await?;
-        let bridge = first.bridge();
-        let results = first.evals();
-        let chats = chats_of(&runtime, &workspace, ground, first).await?;
+        let first = chats.front();
+        let (bridge, results) = (first.bridge(), first.evals());
 
         // The kept questions are asked as the chat in front would be.
         let kit = folder.map(|folder| Kit {
@@ -1143,7 +1115,7 @@ impl Engine {
             folder,
             closed,
             prompt: Arc::from(prompt),
-            chats: chats.watch(),
+            chats: chats.clone(),
             results,
         });
         let evals = evals_of(&runtime, &workspace, kit).await;
@@ -1417,7 +1389,7 @@ impl Engine {
     /// Fails if something did not stop in time.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         // The chats close while the engine still answers.
-        self.chats.leave_all(&self.workspace).await;
+        self.chats.leave_all().await;
         // Each carrier waits on a queue of the window's. Closing the queue
         // ends it, so the workspace that tracks it can stop.
         self.changes_asked.close();

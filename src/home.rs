@@ -5,7 +5,8 @@
 //! the person set up for all of their work is there once all the same: the
 //! settings, the spend cap and what was spent, what a provider allows, and
 //! the sign-in. One engine without tools holds them for as long as the
-//! others run, and each of those is launched beside it.
+//! others run, and each of those is launched beside it. The app's own list of
+//! the chats that are open is one of those things too.
 
 use acton_ai::prelude::{ActonAI, ActonAIBuilder};
 use acton_ai::safe_defaults::SafeStart;
@@ -13,14 +14,23 @@ use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
 use crate::engine::{self, Launch};
+use crate::open_chats::actor::OpenList;
 use crate::setup;
 use crate::spent::Keeper;
 use crate::trust::Changes;
+
+/// The root of the app's own actors that the folders share.
+#[acton_actor]
+struct Common;
 
 /// Holds what the engines beside it share. It must outlive each of them.
 #[derive(Debug)]
 pub struct Home {
     ai: ActonAI,
+    /// The one list of the chats that are open, whichever engine they are in.
+    chats: OpenList,
+    /// The root of what owns the list.
+    common: SupervisorHandle,
     /// Where this run's count against the caps is kept, which is told what
     /// all of them used when this stops.
     spent: Option<Keeper>,
@@ -28,12 +38,20 @@ pub struct Home {
 
 /// The way to a [`Home`], for an engine that is launched beside it.
 #[derive(Clone, Debug)]
-pub struct Shared(ActonAI);
+pub struct Shared {
+    ai: ActonAI,
+    chats: OpenList,
+}
 
 impl Shared {
     /// Has the engine that `builder` launches share what the home holds.
     pub(crate) fn lend(&self, builder: ActonAIBuilder) -> ActonAIBuilder {
-        builder.beside(&self.0)
+        builder.beside(&self.ai)
+    }
+
+    /// The list that the engine's chats are put in.
+    pub(crate) fn chats(&self) -> OpenList {
+        self.chats.clone()
     }
 }
 
@@ -85,8 +103,19 @@ impl Home {
             .launch()
             .await
             .context("what the folders share did not start")?;
+        let mut runtime = ai.runtime().clone();
+        let common = runtime
+            .new_supervisor_with_name::<Common>(
+                "common".to_string(),
+                SupervisionStrategy::OneForOne,
+            )
+            .start()
+            .await;
+        let chats = OpenList::start(&runtime, &common).await?;
         Ok(Self {
             ai,
+            chats,
+            common,
             spent: spent.clone(),
         })
     }
@@ -94,7 +123,10 @@ impl Home {
     /// The way here, for [`Launch::home`].
     #[must_use]
     pub fn shared(&self) -> Shared {
-        Shared(self.ai.clone())
+        Shared {
+            ai: self.ai.clone(),
+            chats: self.chats.clone(),
+        }
     }
 
     /// Stops it, once every engine beside it has stopped, and says what they
@@ -104,6 +136,9 @@ impl Home {
     ///
     /// Fails if it did not stop in time.
     pub async fn shutdown(self) -> anyhow::Result<()> {
+        if let Err(error) = self.common.stop().await {
+            tracing::warn!(%error, "what owns the list of the chats did not stop cleanly");
+        }
         engine::stop(self.ai, self.spent.as_ref())
             .await
             .context("what the folders share did not stop cleanly")

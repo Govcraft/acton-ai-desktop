@@ -1,4 +1,4 @@
-//! The name of one opening of a chat.
+//! The names of an engine and of one opening of a chat.
 
 use std::fmt;
 
@@ -20,6 +20,29 @@ impl OpenId {
     /// A fresh, time-sortable identifier.
     pub(super) fn new() -> Self {
         Self(Self::PREFIX.create_type_id::<V7>())
+    }
+}
+
+/// Names an engine for as long as it runs, so that a list of chats can say
+/// which of several each one is open in.
+///
+/// Example: `engine_01h455vb4pex5vsknk084sn02q`
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EngineId(MagicTypeId);
+
+impl EngineId {
+    /// The TypeID prefix for engines.
+    pub const PREFIX: &'static str = "engine";
+
+    /// A fresh, time-sortable identifier.
+    pub(crate) fn new() -> Self {
+        Self(Self::PREFIX.create_type_id::<V7>())
+    }
+}
+
+impl fmt::Display for EngineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 

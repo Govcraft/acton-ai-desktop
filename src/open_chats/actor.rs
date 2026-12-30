@@ -1,6 +1,8 @@
-//! What decides which chats are open in an engine.
+//! What decides which chats are open.
 //!
-//! [`OpenChats`] is the one owner of the list. A chat is opened, brought to
+//! [`OpenChats`] is the one owner of the list. Engines that run side by side,
+//! each for a folder of its own, have one list between them, and each chat in
+//! it is open in one of them ([`Chat::engine`]). A chat is opened, brought to
 //! the front and closed by a message to it, and what it knows is published
 //! as an [`OpenNow`]. Opening and closing take their time, so they are done
 //! beside the actor, which hears what came of them. So one chat can be opened
@@ -23,6 +25,7 @@
 //! stays open for as long as that is so.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,9 +36,10 @@ use acton_ai::session::sessions::Session;
 use acton_ai::session::view::Leaving;
 use acton_ai::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
+use anyhow::Context as _;
 use runtime::sync::{CancellationToken, watch};
 
-use super::{Chat, Ground, OpenId, cuts_something_short};
+use super::{Chat, EngineId, Ground, OpenId, child, cuts_something_short};
 use crate::calling::{Here, ended_since};
 use crate::chat::{ChatView, NotTaken, Returned};
 use crate::engine::Carried;
@@ -239,33 +243,28 @@ impl Done {
     }
 }
 
-/// Which chats are open in an engine.
-#[derive(Clone, Debug)]
+/// Which chats are open.
+#[derive(Clone, Debug, Default)]
 pub struct OpenNow {
-    /// The chats, in the order they were opened.
+    /// The chats, in the order they were opened, whichever engine they are
+    /// open in.
     pub chats: Vec<OpenOne>,
     /// The one that is in front, or was last. It may have closed since. See
     /// [`in_front`](Self::in_front).
-    pub front: Chat,
+    front: Option<OpenId>,
+    /// The chat of each engine that is in front, or was last while one of
+    /// that engine was.
+    last: BTreeMap<EngineId, Chat>,
     /// What the person has not seen of the chats that closed without them.
     pub done: Vec<Done>,
 }
 
 impl OpenNow {
-    /// An engine that has just opened its first chat.
-    pub(crate) fn with(front: Chat) -> Self {
-        Self {
-            chats: vec![OpenOne::with(front.clone())],
-            front,
-            done: Vec::new(),
-        }
-    }
-
     /// The chat the person is in. `None` once it was let go of or cannot go
     /// on: nothing is to be sent to it any more.
     #[must_use]
     pub fn in_front(&self) -> Option<&Chat> {
-        let one = self.opened(self.front.id())?;
+        let one = self.opened(self.front.as_ref()?)?;
         (one.stands == Stands::Open).then_some(&one.chat)
     }
 
@@ -312,7 +311,7 @@ impl OpenNow {
         done.chain(open).collect()
     }
 
-    /// The chats besides `front` that would lose something if the engine
+    /// The chats besides `front` that would lose something if every engine
     /// stopped now, each with what that is.
     #[must_use]
     pub fn at_stake_beside(&self, front: &OpenId) -> Vec<(&OpenOne, AtStake)> {
@@ -323,7 +322,7 @@ impl OpenNow {
             .collect()
     }
 
-    /// Takes on what came of chats in another engine, but for those that are
+    /// Takes on what came of chats before this list was there, but for those that are
     /// known here.
     fn take_on(&mut self, done: Vec<Done>) {
         for done in done {
@@ -331,6 +330,12 @@ impl OpenNow {
                 self.done.push(done);
             }
         }
+    }
+
+    /// Brings `chat` to the front.
+    fn show(&mut self, chat: Chat) {
+        self.front = Some(chat.id().clone());
+        self.last.insert(chat.engine().clone(), chat);
     }
 
     fn now_stands(&mut self, id: &OpenId, stands: Stands) {
@@ -344,120 +349,78 @@ impl OpenNow {
     }
 }
 
-/// A front end's way to the chats of an engine. Cheap to clone.
+/// The way to the one list of the chats that are open. Cheap to clone.
 #[derive(Clone, Debug)]
-pub struct Chats {
+pub(crate) struct OpenList {
     actor: SupervisedChild,
     now: watch::Receiver<OpenNow>,
     person: Here,
 }
 
-impl Chats {
-    pub(crate) const fn new(
-        actor: SupervisedChild,
-        now: watch::Receiver<OpenNow>,
-        person: Here,
-    ) -> Self {
-        Self { actor, now, person }
-    }
-
-    /// Where a front end says whether the person is there. Each chat is told
-    /// what that means for it: they are at the one in front, and elsewhere
-    /// for the others.
-    #[must_use]
-    pub fn person(&self) -> Here {
-        self.person.clone()
-    }
-
-    /// Which chats are open, now and each time that changes.
-    #[must_use]
-    pub fn watch(&self) -> watch::Receiver<OpenNow> {
-        self.now.clone()
-    }
-
-    /// The chat that is in front, or was last.
-    #[must_use]
-    pub fn front(&self) -> Chat {
-        self.now.borrow().front.clone()
-    }
-
-    /// Opens a chat beside those that are open: a new one, or one that is
-    /// carried over. A saved one that is open already is given as it is, also
-    /// when it was [let go of](Self::let_go), and goes on with the person. It
-    /// is in front once it is [shown](Self::show).
+impl OpenList {
+    /// Starts a list with no chat in it, whose owner is under `workspace`.
     ///
     /// # Errors
     ///
-    /// Says why it could not be opened. Nothing of it is left running then,
-    /// and the others go on.
-    pub async fn open(&self, carried: Carried) -> Result<Chat, Unopened> {
-        self.want(Wanted::Carried(Box::new(carried))).await
-    }
-
-    /// The same for a chat in the list of saved ones, which goes on as the
-    /// store has it. One that is just closing here is opened once it has
-    /// closed, and one that failed takes the place it had.
-    ///
-    /// # Errors
-    ///
-    /// Says why it could not be opened, as [`open`](Self::open) does.
-    pub async fn open_saved(&self, shelf: &Shelf, listed: &Listed) -> Result<Chat, Unopened> {
-        self.want(Wanted::Saved(shelf.clone(), Box::new(listed.clone())))
+    /// Fails if the actor that owns it cannot start.
+    pub(crate) async fn start(
+        runtime: &ActorRuntime,
+        workspace: &SupervisorHandle,
+    ) -> anyhow::Result<Self> {
+        let (published, now) = watch::channel(OpenNow::default());
+        let person = Here::default();
+        let start = Start {
+            now: published,
+            person: person.clone(),
+        };
+        let actor = workspace
+            .supervise_with::<OpenChats, _>(
+                runtime,
+                child("open-chats", workspace, runtime)?,
+                move |actor| configure(actor, &start),
+            )
             .await
+            .context("the list of the open chats did not start")?;
+        Ok(Self { actor, now, person })
     }
 
-    async fn want(&self, wanted: Wanted) -> Result<Chat, Unopened> {
-        let answer = self.ask(wanted, OPENS_WITHIN).await;
+    /// Opens the first chat of an engine and brings it to the front. With
+    /// `for_now` what answers in it only stands in for the model it is to
+    /// have.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the chat does not open. Nothing of it is left running then.
+    pub(crate) async fn begin(
+        &self,
+        ground: Arc<Ground>,
+        carried: Carried,
+        for_now: bool,
+    ) -> anyhow::Result<Chats> {
+        let what = What::Carried {
+            carried: Box::new(carried),
+            for_now,
+        };
+        let first = self.want(&ground, what).await;
+        let first = first.map_err(|why| anyhow::anyhow!("{why}"))?;
+        // One that failed at once is not in front, and says so in the list.
+        self.show(first.id()).await;
+        Ok(Chats {
+            list: self.clone(),
+            ground,
+            first,
+        })
+    }
+
+    async fn want(&self, ground: &Arc<Ground>, what: What) -> Result<Chat, Unopened> {
+        let ground = Arc::clone(ground);
+        let answer = self.ask(Wanted { ground, what }, OPENS_WITHIN).await;
         answer.map_err(Unopened::Failed)?.chat
     }
 
-    /// Brings a chat to the front. Gives whether it is there: one that is
-    /// not open cannot be. One that was let go of and has not closed yet goes
-    /// on with the person.
-    pub async fn show(&self, id: &OpenId) -> bool {
+    async fn show(&self, id: &OpenId) -> bool {
         let shown = self.ask(Show(id.clone()), CLOSES_WITHIN).await;
         shown.is_ok_and(|shown| shown.is_in_front)
-    }
-
-    /// Lets a chat go on without the person, who has `seen` so much of what
-    /// it gave back to them. Nothing in it is stopped. Once its work is done
-    /// it closes by itself, but never over a question that waits for them or
-    /// over something that could not be saved.
-    ///
-    /// Everything they did in it before this still reaches it.
-    pub async fn let_go(&self, id: &OpenId, seen: Seen) {
-        let id = id.clone();
-        if let Err(why) = self.ask(LetGo { id, seen }, CLOSES_WITHIN).await {
-            tracing::warn!(%why, "a chat was not let go of, and stays open");
-        }
-    }
-
-    /// Takes on what is still to be told of chats that closed in the engine
-    /// before this one, as [`OpenNow::done`] of its list had it. What is
-    /// known of a chat here already stands.
-    pub async fn remember(&self, done: Vec<Done>) {
-        if let Err(why) = self.ask(Remember(done), CLOSES_WITHIN).await {
-            tracing::warn!(%why, "how the chats before this engine ended is not told");
-        }
-    }
-
-    /// Closes a chat, and returns once it has let go of everything. One that
-    /// failed goes from the list.
-    pub async fn leave(&self, id: &OpenId) {
-        if let Err(why) = self.ask(Leave(Some(id.clone())), CLOSES_WITHIN).await {
-            tracing::warn!(%why, "it is not known whether a chat closed");
-        }
-    }
-
-    /// Closes all of them, side by side. None is opened any more.
-    ///
-    /// `workspace` is the root of their actors, for closing them all the same
-    /// where the actor that knows of them does not run any more.
-    pub(crate) async fn leave_all(&self, workspace: &ActorHandle) {
-        if let Err(why) = self.ask(Leave(None), CLOSES_WITHIN).await {
-            tracing::warn!(%why, "the chats are closed without the actor that opened them");
-            close_all(&self.now, workspace).await;
-        }
     }
 
     async fn ask<Asked: Request>(
@@ -472,11 +435,132 @@ impl Chats {
     }
 }
 
-/// Closes the chats in the list, side by side, without the actor.
-pub(crate) async fn close_all(now: &watch::Receiver<OpenNow>, workspace: &ActorHandle) {
-    let open = now.borrow().chats.clone();
-    let closing = open.iter().map(|one| one.chat.close(workspace));
-    futures::future::join_all(closing).await;
+/// A front end's way to the chats of an engine. Cheap to clone.
+///
+/// Engines that run side by side have one list, so what is read here tells
+/// of the chats of all of them. What is opened here is opened in this one.
+#[derive(Clone, Debug)]
+pub struct Chats {
+    list: OpenList,
+    /// What the chats of this engine stand on.
+    ground: Arc<Ground>,
+    /// The chat this engine was started with.
+    first: Chat,
+}
+
+impl Chats {
+    /// Which engine this is.
+    #[must_use]
+    pub fn engine(&self) -> &EngineId {
+        &self.ground.id
+    }
+
+    /// Where a front end says whether the person is there. Each chat is told
+    /// what that means for it: they are at the one in front, and elsewhere
+    /// for the others.
+    #[must_use]
+    pub fn person(&self) -> Here {
+        self.list.person.clone()
+    }
+
+    /// Which chats are open, now and each time that changes.
+    #[must_use]
+    pub fn watch(&self) -> watch::Receiver<OpenNow> {
+        self.list.now.clone()
+    }
+
+    /// The chat of this engine that is in front, or was last while one of
+    /// them was.
+    #[must_use]
+    pub fn front(&self) -> Chat {
+        let now = self.list.now.borrow();
+        now.last.get(self.engine()).unwrap_or(&self.first).clone()
+    }
+
+    /// Opens a chat beside those that are open: a new one, or one that is
+    /// carried over. A saved one that is open already is given as it is, also
+    /// when it was [let go of](Self::let_go), and goes on with the person. It
+    /// is in front once it is [shown](Self::show).
+    ///
+    /// # Errors
+    ///
+    /// Says why it could not be opened. Nothing of it is left running then,
+    /// and the others go on.
+    pub async fn open(&self, carried: Carried) -> Result<Chat, Unopened> {
+        let what = What::Carried {
+            carried: Box::new(carried),
+            for_now: false,
+        };
+        self.list.want(&self.ground, what).await
+    }
+
+    /// The same for a chat in the list of saved ones, which goes on as the
+    /// store has it. One that is just closing here is opened once it has
+    /// closed, and one that failed takes the place it had.
+    ///
+    /// # Errors
+    ///
+    /// Says why it could not be opened, as [`open`](Self::open) does.
+    pub async fn open_saved(&self, shelf: &Shelf, listed: &Listed) -> Result<Chat, Unopened> {
+        let what = What::Saved(shelf.clone(), Box::new(listed.clone()));
+        self.list.want(&self.ground, what).await
+    }
+
+    /// Brings a chat to the front. Gives whether it is there: one that is
+    /// not open cannot be. One that was let go of and has not closed yet goes
+    /// on with the person.
+    pub async fn show(&self, id: &OpenId) -> bool {
+        self.list.show(id).await
+    }
+
+    /// Lets a chat go on without the person, who has `seen` so much of what
+    /// it gave back to them. Nothing in it is stopped. Once its work is done
+    /// it closes by itself, but never over a question that waits for them or
+    /// over something that could not be saved.
+    ///
+    /// Everything they did in it before this still reaches it.
+    pub async fn let_go(&self, id: &OpenId, seen: Seen) {
+        let id = id.clone();
+        if let Err(why) = self.list.ask(LetGo { id, seen }, CLOSES_WITHIN).await {
+            tracing::warn!(%why, "a chat was not let go of, and stays open");
+        }
+    }
+
+    /// Takes on what is still to be told of chats that closed before this list
+    /// was there, as [`OpenNow::done`] of the last one had it. What is known
+    /// of a chat here already stands.
+    pub async fn remember(&self, done: Vec<Done>) {
+        if let Err(why) = self.list.ask(Remember(done), CLOSES_WITHIN).await {
+            tracing::warn!(%why, "how the chats before this engine ended is not told");
+        }
+    }
+
+    /// Closes a chat, and returns once it has let go of everything. One that
+    /// failed goes from the list.
+    pub async fn leave(&self, id: &OpenId) {
+        if let Err(why) = self
+            .list
+            .ask(Leave(Which::One(id.clone())), CLOSES_WITHIN)
+            .await
+        {
+            tracing::warn!(%why, "it is not known whether a chat closed");
+        }
+    }
+
+    /// Closes all chats of this engine, side by side. None is opened in it any
+    /// more. Those of other engines go on.
+    ///
+    /// They are closed all the same where the actor that knows of them does
+    /// not run any more.
+    pub(crate) async fn leave_all(&self) {
+        let all = Leave(Which::AllOf(self.engine().clone()));
+        if let Err(why) = self.list.ask(all, CLOSES_WITHIN).await {
+            tracing::warn!(%why, "the chats are closed without the actor that opened them");
+            let mut open = self.list.now.borrow().chats.clone();
+            open.retain(|one| one.chat.engine() == self.engine());
+            futures::future::join_all(open.iter().map(|one| one.chat.close())).await;
+        }
+    }
 }
 
 /// Why a chat was not opened.
@@ -488,11 +572,31 @@ pub enum Unopened {
     Failed(Arc<str>),
 }
 
-/// Open this chat.
+impl fmt::Display for Unopened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(why) => write!(f, "the store does not give it: {why:?}"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Open this chat, on this ground.
 #[acton_message]
-enum Wanted {
+struct Wanted {
+    ground: Arc<Ground>,
+    what: What,
+}
+
+/// What is to be opened.
+#[derive(Clone, Debug)]
+enum What {
     /// One that is new, or as somebody else had it.
-    Carried(Box<Carried>),
+    Carried {
+        carried: Box<Carried>,
+        /// Whether what answers in it only stands in for its own model.
+        for_now: bool,
+    },
     /// One as the store has it.
     Saved(Shelf, Box<Listed>),
 }
@@ -500,25 +604,21 @@ enum Wanted {
 impl Wanted {
     /// Which saved chat it is.
     fn id(&self) -> Option<&ChatId> {
-        match self {
-            Self::Carried(carried) => carried.saved.as_ref().map(OpenChat::id),
-            Self::Saved(_, listed) => Some(&listed.id),
+        match &self.what {
+            What::Carried { carried, .. } => carried.saved.as_ref().map(OpenChat::id),
+            What::Saved(_, listed) => Some(&listed.id),
         }
     }
 
-    /// Opens it on `ground`, with what the person has not seen of it, and
-    /// with what is [left waiting](left_waiting) of the one that `failed`.
-    async fn open_on(
-        self,
-        ground: &Ground,
-        done: Option<Done>,
-        failed: Option<Chat>,
-    ) -> Result<Chat, Unopened> {
-        let mut carried = match self {
-            Self::Carried(carried) => *carried,
-            Self::Saved(shelf, listed) => {
+    /// Opens it, with what the person has not seen of it, and with what is
+    /// [left waiting](left_waiting) of the one that `failed`.
+    async fn open(self, done: Option<Done>, failed: Option<Chat>) -> Result<Chat, Unopened> {
+        let (mut carried, for_now) = match self.what {
+            What::Carried { carried, for_now } => (*carried, for_now),
+            What::Saved(shelf, listed) => {
                 let reopened = shelf.open(&listed).await;
-                Carried::from(reopened.map_err(Unopened::Store)?)
+                let reopened = reopened.map_err(Unopened::Store)?;
+                (Carried::from(reopened), false)
             }
         };
         if let Some(done) = done {
@@ -528,7 +628,7 @@ impl Wanted {
         if let Some(failed) = failed.filter(|_| carried.queue.is_empty()) {
             carried.queue = left_waiting(&carried.said, &failed.session().view());
         }
-        let chat = ground.open(carried).await;
+        let chat = self.ground.open(carried, for_now).await;
         chat.map_err(|error| Unopened::Failed(Arc::from(format!("{error:#}"))))
     }
 }
@@ -608,9 +708,28 @@ struct RunsStand {
     runs: Runs,
 }
 
-/// Close this chat, or all of them for `None`.
+/// Close these chats.
 #[acton_message]
-struct Leave(Option<OpenId>);
+struct Leave(Which);
+
+/// Which chats are meant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Which {
+    /// This one.
+    One(OpenId),
+    /// Every one that is open in this engine, which opens none any more.
+    AllOf(EngineId),
+}
+
+impl Which {
+    /// Whether `chat` is one of them.
+    fn has(&self, chat: &Chat) -> bool {
+        match self {
+            Self::One(id) => chat.id() == id,
+            Self::AllOf(engine) => chat.engine() == engine,
+        }
+    }
+}
 
 /// They have closed.
 #[acton_message]
@@ -627,8 +746,8 @@ struct GoOn;
 /// To itself: what came of opening a chat.
 #[acton_message]
 struct Opened {
-    /// Which saved chat was wanted.
-    wanted: Option<ChatId>,
+    /// What was wanted.
+    opening: Opening,
     chat: Result<Chat, Unopened>,
     asker: OutboundEnvelope,
 }
@@ -652,12 +771,20 @@ struct Ended(OpenId);
 /// What the actor works with. It outlives an incarnation.
 #[derive(Clone, Debug)]
 pub(crate) struct Start {
-    pub(crate) ground: Arc<Ground>,
     /// The list. It is kept here, so an actor that is started again goes on
     /// with the chats that are open.
     pub(crate) now: watch::Sender<OpenNow>,
     /// Whether the person is there, as a front end last said.
     pub(crate) person: Here,
+}
+
+/// A chat that is being opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Opening {
+    /// Which saved chat it is.
+    saved: Option<ChatId>,
+    /// The engine it is opened in.
+    engine: EngineId,
 }
 
 /// What somebody wants with a chat that is on its way, and who.
@@ -675,19 +802,19 @@ enum Wants {
 pub(crate) struct OpenChats {
     /// Always there: `configure` puts it in before the actor starts.
     start: Option<Start>,
-    /// The chats that are being opened, by the saved chat each of them is.
-    opening: Vec<Option<ChatId>>,
-    /// The chats that are being closed.
-    closing: BTreeSet<OpenId>,
+    /// The chats that are being opened.
+    opening: Vec<Opening>,
+    /// The chats that are being closed, each with its engine.
+    closing: BTreeMap<OpenId, EngineId>,
     /// The chats that were let go of, each with what says to its task that
     /// the person has come back.
     behind: BTreeMap<OpenId, CancellationToken>,
     /// Who wants a chat that is just being opened, closed or called back.
     waiting: Vec<Wants>,
-    /// Who waits until a chat has closed, or until all of them have.
-    leaving: Vec<(Option<OpenId>, OutboundEnvelope)>,
-    /// Whether all of them are to close, so that none is opened any more.
-    is_over: bool,
+    /// Who waits until a chat has closed, or until all of an engine have.
+    leaving: Vec<(Which, OutboundEnvelope)>,
+    /// The engines that stop, so that no chat is opened in them any more.
+    over: BTreeSet<EngineId>,
     /// Says to the tasks of this incarnation that it is stopping.
     stopping: CancellationToken,
 }
@@ -769,7 +896,7 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
         })
         .mutate_on::<Leave>(|actor, ctx| {
             let Leave(which) = ctx.message().clone();
-            leave(actor, which.as_ref());
+            leave(actor, &which);
             actor.model.leaving.push((which, ctx.reply_envelope()));
             let mut answers = Answers::default();
             answer_who_waits(actor, &mut answers);
@@ -1114,7 +1241,9 @@ fn came_of_it(actor: &mut Running, id: &OpenId, stays: bool) {
 /// being opened or closed is waited for, and one that was let go of is
 /// called back.
 fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: &mut Answers) {
-    let Some(start) = actor.model.start.clone().filter(|_| !actor.model.is_over) else {
+    let engine = &wanted.ground.id;
+    let is_over = actor.model.over.contains(engine);
+    let Some(start) = actor.model.start.clone().filter(|_| !is_over) else {
         let chat = Err(over());
         answers.opened.push((asker, IsOpen { chat }));
         return;
@@ -1130,7 +1259,8 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
         return;
     }
     let is_on_its_way = there.as_ref().is_some_and(|one| is_on_its_way(actor, one));
-    if is_on_its_way || (id.is_some() && actor.model.opening.contains(&id)) {
+    let mut opening = actor.model.opening.iter();
+    if is_on_its_way || (id.is_some() && opening.any(|one| one.saved == id)) {
         actor.model.waiting.push(Wants::Open(wanted.clone(), asker));
         return;
     }
@@ -1139,23 +1269,27 @@ fn open(actor: &mut Running, wanted: &Wanted, asker: OutboundEnvelope, answers: 
         .and_then(|id| start.now.borrow().done(id).cloned());
     let failed = there.filter(|one| one.stands == Stands::Failed);
     let failed = failed.map(|one| one.chat);
-    actor.model.opening.push(id.clone());
+    let opening = Opening {
+        saved: id,
+        engine: engine.clone(),
+    };
+    actor.model.opening.push(opening.clone());
     let wanted = wanted.clone();
     let stopping = actor.model.stopping.clone();
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         // On the heap: it is more than a thread's stack should hold for each
         // chat.
-        let chat = Box::pin(wanted.open_on(&start.ground, done, failed)).await;
+        let chat = Box::pin(wanted.open(done, failed)).await;
         if stopping.is_cancelled() {
             // Nobody hears of it any more.
             if let Ok(chat) = chat {
-                chat.close(&start.ground.workspace).await;
+                chat.close().await;
             }
             return;
         }
         let opened = Opened {
-            wanted: id,
+            opening,
             chat,
             asker,
         };
@@ -1173,7 +1307,7 @@ async fn hand_over(me: &ActorHandle, start: &Start, opened: Opened) {
         && start.now.borrow().opened(chat.id()).is_none()
     {
         tracing::warn!(chat = %chat.id(), "a chat opened that nobody took, so it is closed");
-        chat.close(&start.ground.workspace).await;
+        chat.close().await;
     }
 }
 
@@ -1181,7 +1315,7 @@ async fn hand_over(me: &ActorHandle, start: &Start, opened: Opened) {
 /// go of and is called back now.
 fn is_on_its_way(actor: &Running, one: &OpenOne) -> bool {
     let id = one.chat.id();
-    if actor.model.closing.contains(id) {
+    if actor.model.closing.contains_key(id) {
         return true;
     }
     if let Some(returned) = actor.model.behind.get(id) {
@@ -1198,16 +1332,17 @@ fn over() -> Unopened {
 /// Puts a chat that has opened in the list.
 fn has_opened(actor: &mut Running, opened: Opened) -> Answers {
     let Opened {
-        wanted,
+        opening,
         chat,
         asker,
     } = opened;
-    let opening = &mut actor.model.opening;
-    if let Some(at) = opening.iter().position(|one| *one == wanted) {
-        opening.swap_remove(at);
+    let on_their_way = &mut actor.model.opening;
+    if let Some(at) = on_their_way.iter().position(|one| *one == opening) {
+        on_their_way.swap_remove(at);
     }
+    let wanted = opening.saved;
     let chat = chat.and_then(|chat| {
-        if actor.model.is_over {
+        if actor.model.over.contains(chat.engine()) {
             close(actor, chat);
             return Err(over());
         }
@@ -1242,17 +1377,20 @@ fn show(actor: &mut Running, id: OpenId, asker: OutboundEnvelope, answers: &mut 
     let open = one.filter(|one| one.stands == Stands::Open);
     let is_in_front = open.is_some();
     if let Some(one) = open {
-        change(actor, |now| now.front = one.chat);
+        change(actor, |now| now.show(one.chat));
     }
     answers.shown.push((asker, Shown { is_in_front }));
 }
 
-/// Closes a chat, or all of them.
-fn leave(actor: &mut Running, which: Option<&OpenId>) {
-    actor.model.is_over |= which.is_none();
+/// Closes a chat, or all of an engine.
+fn leave(actor: &mut Running, which: &Which) {
+    if let Which::AllOf(engine) = which {
+        actor.model.over.insert(engine.clone());
+        change(actor, |now| drop(now.last.remove(engine)));
+    }
     let leaves = in_list(actor, |now| {
         let mut chats = now.chats.clone();
-        chats.retain(|one| which.is_none_or(|id| one.chat.id() == id));
+        chats.retain(|one| which.has(&one.chat));
         Some(chats)
     });
     for one in leaves.unwrap_or_default() {
@@ -1268,15 +1406,13 @@ fn leave(actor: &mut Running, which: Option<&OpenId>) {
 /// it ends by itself.
 fn close(actor: &mut Running, chat: Chat) {
     let id = chat.id().clone();
-    let (Some(start), true) = (
-        actor.model.start.clone(),
-        actor.model.closing.insert(id.clone()),
-    ) else {
+    let engine = chat.engine().clone();
+    if actor.model.closing.insert(id.clone(), engine).is_some() {
         return;
-    };
+    }
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        chat.close(&start.ground.workspace).await;
+        chat.close().await;
         me.send(Closed(id)).await;
     }));
 }
@@ -1291,11 +1427,13 @@ fn answer_who_waits(actor: &mut Running, answers: &mut Answers) {
         }
     }
     let model = &mut actor.model;
-    let nothing_left = model.opening.is_empty() && model.closing.is_empty();
-    let closing = &model.closing;
+    let (opening, closing) = (&model.opening, &model.closing);
     let gone = model.leaving.extract_if(.., |(which, _)| match which {
-        Some(id) => !closing.contains(id),
-        None => nothing_left,
+        Which::One(id) => !closing.contains_key(id),
+        Which::AllOf(engine) => {
+            let opens = opening.iter().any(|one| one.engine == *engine);
+            !opens && !closing.values().any(|one| one == engine)
+        }
     });
     answers.left.extend(gone.map(|(_, asker)| asker));
 }
@@ -1341,7 +1479,7 @@ mod tests {
         let chats = engine.chats();
         let mut now = chats.watch();
 
-        let mut actor = chats.actor.clone();
+        let mut actor = chats.list.actor.clone();
         let next = actor.status().generation().next();
         actor.wait_running().await?.stop().await?;
         tokio::time::timeout(PATIENCE, actor.wait_generation(next)).await??;
@@ -1398,7 +1536,7 @@ mod tests {
         };
         until(&chats, works).await?;
 
-        let mut actor = chats.actor.clone();
+        let mut actor = chats.list.actor.clone();
         let next = actor.status().generation().next();
         actor.wait_running().await?.stop().await?;
         tokio::time::timeout(PATIENCE, actor.wait_generation(next)).await??;
@@ -1437,11 +1575,9 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let place = Place::File(folder.path().join("chats.db"));
         let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
-        let ground = Arc::new(crate::open_chats::tests::ground().await?);
-        let first = ground.open(Carried::default()).await?;
+        let ground = crate::open_chats::tests::ground().await?;
         let start = Start {
-            ground: Arc::clone(&ground),
-            now: watch::Sender::new(OpenNow::with(first)),
+            now: watch::Sender::new(OpenNow::default()),
             person: Here::default(),
         };
         // One that stops with the message still in its mailbox reads as
@@ -1456,9 +1592,12 @@ mod tests {
         gone.stop().await?;
 
         let saved = library.shelf.new_chat(None);
-        let chat = ground.open(saved_as(&saved)).await?;
+        let chat = ground.open(saved_as(&saved), false).await?;
         let told = Opened {
-            wanted: Some(saved.id().clone()),
+            opening: Opening {
+                saved: Some(saved.id().clone()),
+                engine: ground.id.clone(),
+            },
             chat: Ok(chat.clone()),
             asker: OutboundEnvelope::new(gone.reply_address(), CancellationToken::new()),
         };
@@ -1467,16 +1606,9 @@ mod tests {
         assert!(chat.session().handle().is_none(), "it has closed");
         assert!(start.now.borrow().opened(chat.id()).is_none());
         // So it can be opened again.
-        let again = ground.open(saved_as(&saved)).await?;
+        let again = ground.open(saved_as(&saved), false).await?;
         assert!(again.session().handle().is_some());
-        again.close(&ground.workspace).await;
-        start
-            .now
-            .borrow()
-            .front
-            .clone()
-            .close(&ground.workspace)
-            .await;
+        again.close().await;
         ground.ai.clone().shutdown().await?;
         closing.close().await;
         Ok(())
@@ -1569,7 +1701,7 @@ mod tests {
         let (gone, saved, _) = engine(&library).await?;
 
         // It is ended each time it is started again, until nobody does.
-        let mut actor = gone.chats().actor;
+        let mut actor = gone.chats().list.actor;
         while let Ok(running) = tokio::time::timeout(PATIENCE, actor.wait_running()).await? {
             running.stop().await?;
         }
