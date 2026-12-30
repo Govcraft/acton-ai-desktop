@@ -357,7 +357,7 @@ pub(super) fn card(
 /// What stands under the person's own instructions on the settings page.
 const OF_THE_SETUP: &str = "The model is given this with every message, in this app and in the \
     acton-ai command where both use the same setup file. It is default_system_prompt under [cli] \
-    there. A change to it counts from the next chat you open.";
+    there. A change to it counts from the next chat you open while none is at work.";
 
 /// The person's own instructions on the settings page, where there are any.
 pub(super) fn own(said: Option<&str>, palette: Palette) -> Option<Div> {

@@ -158,8 +158,8 @@ pub struct Choice {
 /// How long a change the person asks for is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
-    /// For as long as this engine runs. A new chat starts an engine from
-    /// the file again.
+    /// For as long as this engine runs. The next one starts from the file
+    /// again.
     ThisRun,
     /// Written to the setup file, which the keeper does only for a file
     /// the app named to it: the app's own.
@@ -316,8 +316,8 @@ pub const NOT_KNOWN: &str = "The engine did not answer, so it is not known wheth
 
 /// What the page says to a change for now of a setting that is read when an
 /// engine starts: nothing that runs would take it.
-pub const READ_AT_A_START: &str = "This is read when a chat is opened, so a change to it has to \
-    be saved to count.";
+pub const READ_AT_A_START: &str = "No chat that is open takes a change to this, so it has to be \
+    saved to count.";
 
 /// What the page says to an answer this build does not know.
 pub const NOT_UNDERSTOOD: &str =
@@ -595,6 +595,25 @@ impl SettingsView {
             .iter()
             .find(|entry| *entry.key == *SIGN_IN_CAP)
             .is_some_and(|entry| entry.value.is_some() && entry.next.is_none())
+    }
+
+    /// Whether something was changed that only the next engine has: in the
+    /// setup file, or on the page and saved. A change for this run is no
+    /// such thing. It ends with this engine.
+    #[must_use]
+    pub fn waits_for_an_engine(&self) -> bool {
+        let saved = |entry: &Entry| {
+            let mut record = self.record.iter();
+            record.any(|change| change.key == entry.key && change.kept == Kept::Saved)
+        };
+        let waits = |entry: &Entry| {
+            (entry.next.is_some() && entry.came != Came::ThisRun)
+                || (!entry.at_once && saved(entry))
+        };
+        self.file_news
+            .as_ref()
+            .is_some_and(FileNews::says_something)
+            || self.entries.iter().any(waits)
     }
 
     /// The effort the setup sets for `provider`, as the engine holds it

@@ -4,7 +4,7 @@
 //! back to the window as a call, and from there to the library as an
 //! intent or to the shell as an event: the sidebar changes nothing itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use acton_ai::attention::Standing;
@@ -18,8 +18,9 @@ use super::copy::CopyButton;
 use super::found::{self, Finding, Found};
 use super::put_by::WrittenIn;
 use super::window::{ChatWindow, StopTurn, Way};
-use super::{calling, format, scrolls};
+use super::{calling, format, others, scrolls};
 use crate::library::{ChatId, LibraryView, Listed};
+use crate::open_chats::{OpenId, OpenNow, Stands};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Everything the list shows.
@@ -29,6 +30,15 @@ pub(super) struct Shown<'a> {
     /// The chat this window has open as the list has it, once its first
     /// turn is saved.
     pub(super) open: Option<&'a Listed>,
+    /// How the other chats stand that go on without the person, or have
+    /// ended without them.
+    pub(super) others: &'a HashMap<ChatId, Standing>,
+    /// The chats that are open in the engine.
+    pub(super) open_now: &'a OpenNow,
+    /// Those among them that are at work and not saved yet.
+    pub(super) unlisted: Vec<Unlisted>,
+    /// The folder the tools work in. `None` without tools.
+    pub(super) folder: Option<String>,
     /// The name of the chat that is open: its title, or how it begins.
     pub(super) title: String,
     /// The other chats in which something waits that was not sent.
@@ -43,8 +53,8 @@ pub(super) struct Shown<'a> {
     /// Whether the chat goes back or to another engine just now. It stays
     /// until that is done.
     pub(super) moving: bool,
-    /// Whether something runs in the chat, so that leaving it is asked
-    /// about first.
+    /// Whether something runs in any chat, so that the person is asked
+    /// before the engine stops for a chat from another folder.
     pub(super) asks: bool,
     /// The chat the person asked to delete, until they say yes or no.
     pub(super) confirming: Option<&'a ChatId>,
@@ -66,6 +76,50 @@ pub(super) struct Shown<'a> {
     pub(super) found: Option<(SharedString, Found<'a>)>,
     /// The time now, in seconds since 1970, for saying how long ago.
     pub(super) now: u64,
+}
+
+/// A chat that works and is in no list yet: its first answer is still on its
+/// way.
+pub(super) struct Unlisted {
+    pub(super) id: OpenId,
+    pub(super) name: String,
+    pub(super) standing: Standing,
+}
+
+impl Shown<'_> {
+    /// How a chat in the list stands.
+    fn standing_of(&self, chat: &ChatId) -> Standing {
+        self.others.get(chat).copied().unwrap_or_default()
+    }
+
+    /// Whether this engine has the chat open, so that no other window can.
+    fn is_open_here(&self, chat: &ChatId) -> bool {
+        let one = self.open_now.saved(chat);
+        one.is_some_and(|one| one.stands != Stands::Failed)
+    }
+
+    /// Whether opening the chat takes it to another folder.
+    fn goes_elsewhere(&self, chat: &Listed) -> bool {
+        chat.folder
+            .as_deref()
+            .is_some_and(|folder| Some(folder) != self.folder.as_deref())
+    }
+
+    /// What a press on a chat of the list does.
+    fn opening(&self, chat: &Listed) -> &'static str {
+        if self.moving {
+            "In a moment. This chat is still being changed."
+        } else if self.is_open_here(&chat.id) {
+            "Goes on with this chat, as it is now. What runs in the one that is open goes on."
+        } else if chat.elsewhere {
+            // It can still be tried: the other window may have closed since.
+            "Another window has this chat open. Close it there first."
+        } else if self.asks && self.goes_elsewhere(chat) {
+            "Goes on with this chat in its own folder. Asks first, because something still runs."
+        } else {
+            "Goes on with this chat. What runs in the one that is open goes on."
+        }
+    }
 }
 
 fn label(text: &'static str, palette: Palette) -> Div {
@@ -296,15 +350,13 @@ fn row(
     }
     let (picked, by_button, asked) = (chat.clone(), chat.clone(), chat.id.clone());
     let renamed = chat.clone();
-    let tooltip = if shown.moving {
-        "In a moment. This chat is still being changed."
-    } else if chat.elsewhere {
-        // It can still be tried: the other window may have closed since.
-        "Another window has this chat open. Close it there first."
-    } else if shown.asks {
-        "Goes on with this chat. Asks first, because something still runs."
+    let tooltip = shown.opening(chat);
+    let standing = shown.standing_of(&chat.id);
+    let works = shown.is_open_here(&chat.id);
+    let meta = if works {
+        format::chat_meta(chat, shown.now)
     } else {
-        "Goes on with this chat. The one that is open stays saved."
+        format::entry_meta(chat, shown.now)
     };
     let why = hit.map(|hit| hit.why.as_slice()).unwrap_or_default();
     let row = row
@@ -315,11 +367,17 @@ fn row(
                 .child(SharedString::from(why.clone()))
         }))
         .child(
-            div()
-                .truncate()
-                .typeset(Type::META)
-                .text_color(palette.mute)
-                .child(format::entry_meta(chat, shown.now)),
+            h_flex()
+                .gap(space::S3)
+                .children(calling::mark(standing, palette).map(Styled::flex_none))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typeset(Type::META)
+                        .text_color(palette.mute)
+                        .child(meta),
+                ),
         )
         .when(has_unsent, |row| {
             row.child(
@@ -337,7 +395,10 @@ fn row(
                 .child(
                     Button::new(SharedString::from(format!("open-{}", chat.id)))
                         .label("Open")
-                        .accessibility_label(format!("Open the chat {name}"))
+                        .accessibility_label(format!(
+                            "Open the chat {name}{}",
+                            others::spoken(standing)
+                        ))
                         .tooltip(tooltip)
                         .ghost()
                         .small()
@@ -365,9 +426,14 @@ fn row(
                     Button::new(SharedString::from(format!("delete-{}", chat.id)))
                         .label("Delete")
                         .accessibility_label(format!("Delete the chat {name}"))
-                        .tooltip("Asks first.")
+                        .tooltip(if works {
+                            "This chat is still at work. Stop what runs in it first."
+                        } else {
+                            "Asks first."
+                        })
                         .ghost()
                         .small()
+                        .disabled(works)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.ask_delete(&asked, window, cx);
@@ -437,7 +503,8 @@ fn versions(
             .children(
                 earlier
                     .into_iter()
-                    .filter(|_| open)
+                    // One that is at work, or has news, is always seen.
+                    .filter(|chat| open || shown.standing_of(&chat.id) != Standing::Quiet)
                     // Set in, because they belong to the chat above.
                     .map(|chat| {
                         div()
@@ -592,6 +659,36 @@ fn all(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Vec<Div
         .collect()
 }
 
+/// A chat that is at work and not saved yet. There is nothing to rename or
+/// to delete.
+fn unlisted(chat: &Unlisted, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
+    let (id, name) = (chat.id.clone(), &chat.name);
+    v_flex()
+        .px(space::S3)
+        .py(space::S3)
+        .gap(space::S1)
+        .child(name_line(name, Type::UI))
+        .children(calling::mark(chat.standing, palette))
+        .child(
+            h_flex().ml(-space::S3).child(
+                Button::new(SharedString::from(format!("open-{id}")))
+                    .label("Open")
+                    .accessibility_label(format!(
+                        "Open the chat {name}{}",
+                        others::spoken(chat.standing)
+                    ))
+                    .tooltip("Goes on with this chat, as it is now.")
+                    .ghost()
+                    .small()
+                    .disabled(shown.moving)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.back_to_the_chat(window, cx);
+                        this.go_to(&id, cx);
+                    })),
+            ),
+        )
+}
+
 /// The chats, as they stand in the sidebar between the folder and the
 /// sign-in: a way to a new chat, the chat that is open, and the saved
 /// ones, the one used last first.
@@ -602,7 +699,14 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
     let list = v_flex().id("saved-chats").gap(space::S1);
     let list = match &shown.found {
         Some((words, found)) => list.children(hits(words, found, shown, palette, cx)),
-        None => list.children(all(shown, palette, cx)),
+        None => list
+            .children(
+                shown
+                    .unlisted
+                    .iter()
+                    .map(|chat| unlisted(chat, shown, palette, cx)),
+            )
+            .children(all(shown, palette, cx)),
     };
     let list = scrolls::within(
         div().flex_1().min_h_0(),
@@ -623,22 +727,18 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                     "In a moment. This chat is still being changed."
                 } else if fresh {
                     "This is a new chat already."
-                } else if waits && shown.asks {
-                    "Goes back to the new chat with the message you have not sent. Asks first, \
-                     because something still runs."
                 } else if waits {
                     "Goes back to the new chat with the message you have not sent."
-                } else if shown.asks {
-                    "Starts a chat with nothing in it. Asks first, because something still runs."
                 } else {
-                    "Starts a chat with nothing in it (Ctrl N). The one that is open stays saved."
+                    "Starts a chat with nothing in it (Ctrl N). What runs in the one that is open \
+                     goes on."
                 })
                 .outline()
                 .small()
                 .disabled(shown.moving || fresh)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.back_to_the_chat(window, cx);
-                    this.new_chat(window, cx);
+                    this.new_chat(cx);
                 })),
         )
         .child(open_card(shown, palette, cx))

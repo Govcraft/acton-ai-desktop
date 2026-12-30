@@ -222,8 +222,8 @@ pub fn not_yet(entry: &Entry, record: &[Change]) -> Option<&'static str> {
         .iter()
         .any(|change| change.key == entry.key && change.kept == Kept::Saved);
     (!entry.at_once && saved).then_some(
-        "The chat that is open goes on with what it started with. This counts in the next chat \
-         you open, and from the app's next start.",
+        "The chats that are open go on with what they started with. This counts in the next chat \
+         you open while none is at work, and from the app's next start.",
     )
 }
 
@@ -324,7 +324,7 @@ pub fn takes_line(takes: &Takes) -> String {
 pub const FOR_NOW: &str = "Use for now";
 
 /// What it says when the pointer rests on it, where it is what Enter does.
-pub const FOR_NOW_TIP: &str = "Until you open another chat or close the app (Enter)";
+pub const FOR_NOW_TIP: &str = "Not longer than until you close the app (Enter)";
 
 /// The button for a change that is written to the app's own file.
 pub const SAVE: &str = "Save to the app's file";
@@ -335,26 +335,28 @@ pub const SAVE_TIP: &str = "Kept from now on (Enter)";
 /// How long each way of keeping a change lasts, under the field.
 ///
 /// A change for now is the engine's "for this run". The app starts another
-/// engine for each chat that is opened, new or saved, and for a model the
-/// one that runs was not started with, so that is how long it lasts here.
+/// engine for a chat from another folder, for a model the one that runs was
+/// not started with, and for a chat that is opened once something was saved
+/// that only the next engine has. So that is how long it lasts here.
 #[must_use]
 pub const fn keeps_note(saves: bool) -> &'static str {
     if saves {
         "Either way it counts from your next message. Saved, which is what Enter does, it is \
-         written to the app's own file and stays. For now, it lasts until you open another chat \
-         or close the app, a change of model can end it sooner, and the file stays as it is."
+         written to the app's own file and stays. For now, it lasts until you close the app, \
+         and the file stays as it is. Another folder, a change of model or another change here \
+         can end it sooner."
     } else {
-        "It counts from your next message and lasts until you open another chat or close the \
-         app. A change of model can end it sooner. It cannot be saved: the app writes only to \
-         a file of its own."
+        "It counts from your next message and lasts until you close the app. Another folder, a \
+         change of model or another change here can end it sooner. It cannot be saved: the app \
+         writes only to a file of its own."
     }
 }
 
 /// The same, for a setting that is read when a chat is opened, where the
 /// file is the app's own. There is one way to keep such a change.
-pub const READ_NOTE: &str = "It counts in the next chat you open, new or saved, and from the \
-    app's next start. The chat that is open goes on as it is. It is written to the app's own \
-    file, so there is no way to use it for now only.";
+pub const READ_NOTE: &str = "It counts in the next chat you open while none is at work, new or \
+    saved, and from the app's next start. The chats that are open go on as they are. It is \
+    written to the app's own file, so there is no way to use it for now only.";
 
 /// How long a change to `entry` lasts and from when it counts, under its
 /// field or its choices.
@@ -389,16 +391,16 @@ pub fn choice_line(choice: &Choice) -> String {
 pub const fn rule_note(saves: bool) -> &'static str {
     if saves {
         "It counts at once, from the next call that can change something. A question that is \
-         already on screen stays yours to answer. For now, it lasts until you open another \
-         chat or close the app, a change of model can end it sooner, and the file stays as it \
-         is. Saved, it is written to the app's own file, and the window starts with it from \
+         already on screen stays yours to answer. For now, it lasts until you close the app, \
+         and the file stays as it is. Another folder, a change of model or another change here \
+         can end it sooner. Saved, it is written to the app's own file, and the window starts with it from \
          then on: saved as deny, every change is refused at each start until you change it \
          back."
     } else {
         "It counts at once, from the next call that can change something. A question that is \
-         already on screen stays yours to answer. It lasts until you open another chat or \
-         close the app. A change of model can end it sooner. It cannot be saved: the app \
-         writes only to a file of its own."
+         already on screen stays yours to answer. It lasts until you close the app. Another \
+         folder, a change of model or another change here can end it sooner. It cannot be \
+         saved: the app writes only to a file of its own."
     }
 }
 
@@ -416,7 +418,7 @@ const fn counts_from(approval: bool, at_once: bool) -> &'static str {
     } else if at_once {
         "It counts from your next message."
     } else {
-        "It counts in the next chat you open."
+        "It counts in the next chat you open while none is at work."
     }
 }
 
@@ -649,7 +651,7 @@ fn head(shown: &Shown<'_>, palette: Palette) -> Div {
 }
 
 /// When something in the file counts that no running engine takes.
-const LATER: &str = "when you open another chat or start the app again";
+const LATER: &str = "when you open another chat while none is at work, or start the app again";
 
 /// What an edit to the setup file brought that does not count yet, a line
 /// for each thing to know.
@@ -1668,10 +1670,11 @@ mod tests {
             [
                 "The file was edited 2 min ago.",
                 "Not taken in this chat, because it loosens something and the app can't tell \
-                 who made the edit: token cap · local. It counts when you open another chat or \
-                 start the app again.",
+                 who made the edit: token cap · local. It counts when you open another chat \
+                 while none is at work, or start the app again.",
                 "The model can use more tokens.",
-                "Counts when you open another chat or start the app again: skills.paths.",
+                "Counts when you open another chat while none is at work, or start the app again: \
+                 skills.paths.",
             ]
         );
     }
@@ -1826,7 +1829,7 @@ mod tests {
         assert_eq!(lasts_note(&entry), READ_NOTE);
         assert_eq!(
             standing_line(&asked(Keep::Saved, Standing::Made { note: None }), false),
-            "Changed and saved. It counts in the next chat you open."
+            "Changed and saved. It counts in the next chat you open while none is at work."
         );
         let at_once = Entry {
             at_once: true,
@@ -1902,10 +1905,10 @@ mod tests {
         // Either way the person is told when it counts and how long.
         for saves in [true, false] {
             assert!(keeps_note(saves).contains("next message"));
-            assert!(keeps_note(saves).contains("open another chat or close the app"));
-            assert!(keeps_note(saves).contains("change of model can end it sooner"));
-            assert!(rule_note(saves).contains("open another chat or close the app"));
-            assert!(rule_note(saves).contains("change of model can end it sooner"));
+            for note in [keeps_note(saves), rule_note(saves)] {
+                assert!(note.contains("until you close the app"));
+                assert!(note.contains("another change here can end it sooner"));
+            }
         }
     }
 

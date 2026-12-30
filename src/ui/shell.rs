@@ -4,10 +4,13 @@
 //! running time, and then becomes the chat. If no model can be started it
 //! becomes the explanation of why.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::attention::Standing;
 use acton_ai::input::SavedUnsent;
+use acton_reactive::prelude::runtime::sync::watch;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -23,18 +26,22 @@ use super::put_by::{self, PutBy, Unsaid, WrittenIn};
 use super::setup::{Before, TryAgain};
 use super::window::{
     Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats as Saved, EngineNeeded,
-    FolderChosen, NewChat, Reasoning,
+    FolderChosen, NewChat, OpenPicked, Reasoning,
 };
 use super::wordmark::wordmark;
 use super::{ChatWindow, SetupNeeded, calling, chrome, format};
+pub(super) use beside::Awaits;
+use beside::To;
+
+mod beside;
+
 use crate::account::{AccountBridge, AccountIntent, Choice, Effort};
 use crate::between::{Agreed, Between, Goes};
 use crate::calling::Bridge as Calls;
-use crate::catalog::Wanted;
 use crate::engine::{self, Carried, Next, Opened, Opening, Shutdown, Source, Starting};
 use crate::library::{ChatId, LibraryBridge, LibraryIntent, Listed, NotOpened, Reopened};
 use crate::models::Running;
-use crate::open_chats::Chat;
+use crate::open_chats::{Chat, OpenId, OpenNow, Seen};
 use crate::program_end::ProgramEnd;
 use crate::setup::Problem;
 use crate::spent::Keeper;
@@ -89,10 +96,13 @@ fn behind(
     shutdown: Shutdown,
     running: Running,
     tools: Tools,
-    joins_again: Option<Wanted>,
-    gone: Option<String>,
+    awaits: Awaits,
+    seen: Seen,
 ) -> Behind {
     let engine = shutdown.engine();
+    let Awaits {
+        joins_again, gone, ..
+    } = awaits;
     Behind {
         bridge: chat.bridge(),
         settings: engine.settings(),
@@ -116,6 +126,8 @@ fn behind(
         joins_again,
         gone,
         shutdown,
+        id: chat.id().clone(),
+        seen,
     }
 }
 
@@ -137,9 +149,18 @@ pub struct Shell {
     /// Looks for what the draft names in the folder the window left, and
     /// puts it into `brought`. The next chat window waits for it.
     naming: Option<Task<()>>,
-    /// Whether a saved chat the person picked is being taken and read.
+    /// Whether a chat the person picked is on its way, a saved or a new one.
     /// Another pick waits for that one.
     picking: bool,
+    /// Lets go of the chat the window turned from last. The next one to turn
+    /// to waits for it.
+    settling: Option<tokio::task::JoinHandle<()>>,
+    /// What the chats of this engine still wait for that the window has
+    /// turned from.
+    awaited: HashMap<OpenId, Awaits>,
+    /// The chats of the engine that was stopped last, until the next one
+    /// knows how they ended.
+    before_this: Option<watch::Receiver<OpenNow>>,
     /// Whether the start on its way, or the one that failed last, was one
     /// more try of the start before it.
     tried_again: bool,
@@ -175,6 +196,9 @@ impl Shell {
             put_by: PutBy::default(),
             naming: None,
             picking: false,
+            settling: None,
+            awaited: HashMap::new(),
+            before_this: None,
             tried_again: false,
             screen,
             enters: Enters::default(),
@@ -275,7 +299,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+        let Some(shutdown) = self.stops(chat, cx) else {
             return;
         };
         let choice = agreed.choice.clone();
@@ -355,32 +379,20 @@ impl Shell {
         let Ok(Some(folder)) = folder else {
             return;
         };
-        let Unsaid {
-            text,
-            dropped,
-            mentions,
-            pictures,
-            folder: before,
-            ..
-        } = Unsaid::from(&kept.unsent);
-        let looking = (before.is_some() && before != folder).then(|| {
-            let text = text.clone();
-            cx.background_spawn(async move { taken(&text, &mentions, before.as_deref()) })
-        });
-        let taken = match looking {
-            Some(looking) => Some(looking.await),
-            None => None,
-        };
-        let back = put_by::back(kept);
+        let back = Some(put_by::back(kept));
+        let words = beside::words(Unsaid::from(&kept.unsent), back, folder.as_deref(), cx).await;
         let _ = this.update(cx, |this, _| {
-            let brought = &mut this.brought;
-            brought.draft = text;
-            brought.dropped = dropped;
-            brought.pictures = pictures;
-            brought.back = Some(back);
-            if let Some(taken) = taken {
-                brought.takes(taken);
-            }
+            let before = std::mem::take(&mut this.brought);
+            let mut names = words.names;
+            names.extend(before.names);
+            this.brought = Brought {
+                draft: words.draft,
+                dropped: words.dropped,
+                pictures: words.pictures,
+                back: words.back,
+                names,
+                ..before
+            };
         });
     }
 
@@ -413,7 +425,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+        let Some(shutdown) = self.stops(chat, cx) else {
             return;
         };
         self.leave_for(&None, folder, chat, cx);
@@ -426,11 +438,44 @@ impl Shell {
         self.show(opening, window, cx);
     }
 
-    /// Starts a chat with nothing in it: the engine that runs is stopped
-    /// and another is started, whose chat is a new one. The chat that was
-    /// open stays among the saved ones.
-    fn new_chat(&mut self, chat: &Entity<ChatWindow>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+    /// Takes the stop of the engine that runs, for another one that is
+    /// started in its place. `None` when it was taken before.
+    fn stops(&mut self, chat: &Entity<ChatWindow>, cx: &mut Context<Self>) -> Option<Shutdown> {
+        let shutdown = chat.update(cx, |chat, cx| chat.take_shutdown(cx))?;
+        let chats = shutdown.engine().chats().watch();
+        // The messages that wait in the other chats do not go on in them.
+        // They come back with what the engine has kept of the message box,
+        // and the window knows of the box alone.
+        for one in &chats.borrow().chats {
+            let waits = !one.chat.bridge().feed.latest().queue.waiting().is_empty();
+            if waits && one.chat.id() != chat.read(cx).id() && one.chat.saved_as().is_some() {
+                self.put_by.take(&one.chat.saved_as().cloned());
+            }
+        }
+        self.awaited.clear();
+        self.before_this = Some(chats);
+        Some(shutdown)
+    }
+
+    /// Starts a chat with nothing in it. The chat that was open goes on
+    /// without the person and stays among the saved ones. `anew` has another
+    /// engine started for it, which stops the one that runs.
+    fn new_chat(
+        &mut self,
+        chat: &Entity<ChatWindow>,
+        anew: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !anew {
+            if chat.read(cx).takes_a_new_chat(cx).is_some() {
+                self.go_beside(chat, To::New, window, cx);
+            } else {
+                chat.update(cx, |chat, cx| chat.needs_an_engine(cx));
+            }
+            return;
+        }
+        let Some(shutdown) = self.stops(chat, cx) else {
             return;
         };
         self.leave_for(&None, self.start.folder.clone(), chat, cx);
@@ -455,6 +500,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.picking {
+            return;
+        }
+        // The engine has this one, so there is nothing to read or to ask.
+        if Self::is_known(chat.read(cx), &listed.id) {
+            self.go_beside(chat, To::Known(listed), window, cx);
             return;
         }
         self.picking = true;
@@ -517,19 +567,27 @@ impl Shell {
         self.start.library.intents.send(LibraryIntent::LetGo(chat));
     }
 
-    /// Goes on with a saved chat: the engine that runs is stopped and
-    /// another is started that has the chat, as it does for a model the
-    /// engine was not started with. The next engine has its tools in the
-    /// folder the chat was started in, where that can be used.
+    /// Goes on with a saved chat in the engine that runs, or where that
+    /// cannot have it, in another one: the engine that runs is stopped then,
+    /// as it is for a model it was not started with. The next one has its
+    /// tools in the folder the chat was started in, where that can be used.
     fn go_on_with(
         &mut self,
         chat: &Entity<ChatWindow>,
-        ChatAllowed { reopened, folder }: ChatAllowed,
+        ChatAllowed {
+            reopened,
+            folder,
+            here,
+        }: ChatAllowed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(opens) = here {
+            self.go_beside(chat, To::Read(Box::new(reopened), opens), window, cx);
+            return;
+        }
         // The engine was taken meanwhile, for another model or folder.
-        let Some(shutdown) = chat.update(cx, |chat, cx| chat.take_shutdown(cx)) else {
+        let Some(shutdown) = self.stops(chat, cx) else {
             self.let_go(&reopened);
             return;
         };
@@ -539,7 +597,15 @@ impl Shell {
         let moves = to != from;
         self.leave_for(&Some(reopened.chat.id().clone()), to, chat, cx);
         self.brought.from = moves.then_some(from);
-        let carried = Carried::from(reopened);
+        let id = reopened.chat.id().clone();
+        let mut carried = Carried::from(reopened);
+        // What it gave back when it closed without the person.
+        let before = self.before_this.as_ref().map(|chats| chats.borrow());
+        if let Some(done) = before.as_ref().and_then(|now| now.done(&id)) {
+            carried.returned = Arc::clone(&done.returned);
+            carried.not_taken = done.not_taken.clone();
+        }
+        drop(before);
         self.between = Some(Between::new(carried.clone(), None));
         let opening = engine::reopen_carrying(
             shutdown,
@@ -661,8 +727,12 @@ impl Shell {
             },
         )
         .detach();
-        cx.subscribe_in(&chat, window, |this, chat, NewChat, window, cx| {
-            this.new_chat(chat, window, cx);
+        cx.subscribe_in(&chat, window, |this, chat, NewChat { anew }, window, cx| {
+            this.new_chat(chat, *anew, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |this, chat, OpenPicked(id), window, cx| {
+            this.go_beside(chat, To::Open(id.clone()), window, cx);
         })
         .detach();
         cx.subscribe(&chat, |this, _, Answering(choice), _| {
@@ -737,9 +807,21 @@ impl Shell {
                         if went_without.is_some() {
                             this.remember_effort(None);
                         }
-                        let chat = engine.chats().front();
+                        let chats = engine.chats();
+                        let chat = chats.front();
+                        if let Some(before) = this.before_this.take() {
+                            // The list goes on telling how they ended.
+                            let done = before.borrow().done.clone();
+                            workers.spawn(async move { chats.remember(done).await });
+                        }
                         let shutdown = Shutdown::new(engine, workers).guarded_by(&this.start.end);
-                        let behind = behind(&chat, shutdown, running, tools, joins_again, gone);
+                        let awaits = Awaits {
+                            joins_again,
+                            gone,
+                            at: None,
+                        };
+                        let seen = Seen::default();
+                        let behind = behind(&chat, shutdown, running, tools, awaits, seen);
                         this.chat_window(behind, chat.saved_as().cloned(), window, cx)
                     }
                     Err(problem) => Self::setup(&problem, &this.start, this.before(), window, cx),

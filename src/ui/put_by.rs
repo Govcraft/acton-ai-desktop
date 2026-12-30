@@ -194,6 +194,11 @@ impl PutBy {
         self.0.remove(chat).unwrap_or_default()
     }
 
+    /// What was written in a chat, which stays put by.
+    pub(super) fn of(&self, chat: &WrittenIn) -> Option<&Unsaid> {
+        self.0.get(chat)
+    }
+
     /// The chats something waits in.
     pub(super) fn chats(&self) -> HashSet<WrittenIn> {
         self.0.keys().cloned().collect()
@@ -220,6 +225,8 @@ mod tests {
         assert_eq!(put_by.chats(), HashSet::from([one.clone(), None]));
 
         assert_eq!(put_by.take(&other).text, "");
+        let there = put_by.of(&one).map(|written| written.text.as_str());
+        assert_eq!(there, Some("for the one"));
         assert_eq!(put_by.take(&one).text, "for the one");
         // They are in the message box now, and nowhere else.
         assert_eq!(put_by.take(&one).text, "");

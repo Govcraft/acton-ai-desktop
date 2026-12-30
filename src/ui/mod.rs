@@ -32,6 +32,7 @@ mod mentions;
 mod more;
 mod moved;
 mod named;
+mod others;
 mod own_command;
 mod page;
 mod picker;

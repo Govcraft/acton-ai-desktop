@@ -1,7 +1,11 @@
-//! What the window says before the person leaves a chat in which something
-//! still runs.
+//! What the window says before the engine stops while something still runs.
 //!
-//! What leaving cuts short is the engine's to say ([`Leaving`]), as for the
+//! Going to another chat stops nothing. Closing the app does, and so does
+//! anything that needs another engine: another folder, or a model or a
+//! setting this one does not have. Then every chat is named in which
+//! something ends before its time.
+//!
+//! What stopping cuts short is the engine's to say ([`Leaving`]), as for the
 //! `acton-ai` command. Here is when that needs a question, and the words.
 
 use acton_ai::session::view::Leaving;
@@ -9,16 +13,18 @@ use acton_ai::shell::MARK;
 
 use super::format;
 use crate::evals::state::Whole;
+use crate::open_chats::cuts_something_short;
 use crate::trust::{Folder, shown};
 
-/// Where the person goes from the chat that is open, when that is no saved
-/// chat.
+/// Where the person goes when the engine stops, when that is no saved chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Going {
     /// To a new chat in the same folder.
     New,
     /// To a new chat with the tools in this folder, or with none.
     Folder(Folder),
+    /// Out of the app.
+    Close,
 }
 
 impl Going {
@@ -27,12 +33,45 @@ impl Going {
         match self {
             Self::New | Self::Folder(Err(_)) => "Leave and start a new chat",
             Self::Folder(Ok(_)) => "Leave and use the folder",
+            Self::Close => "Close the app",
         }
     }
 }
 
-/// What is at stake when this chat is left.
-#[derive(Clone, Copy, Debug)]
+/// Another chat of the engine that something would stop in.
+#[derive(Clone, Debug)]
+pub(super) struct Other {
+    /// What the list calls it.
+    pub(super) name: String,
+    /// Whether it is saved.
+    pub(super) saved: bool,
+    /// What stops.
+    pub(super) leaving: Leaving,
+}
+
+impl Other {
+    /// What stops in it, in one line.
+    fn said(&self) -> String {
+        let leaving = &self.leaving;
+        let answer = leaving.turn.as_ref().map(|_| "the answer stops".to_owned());
+        let command = command(leaving).map(|command| format!("{command} is stopped"));
+        let questions = match leaving.questions {
+            0 => None,
+            1 => Some("1 question gets no answer".to_owned()),
+            open => Some(format!("{open} questions get no answer")),
+        };
+        let stops: Vec<String> = [answer, command, questions].into_iter().flatten().collect();
+        let after = match (self.saved, leaving.turn.is_some()) {
+            (true, true) => " What is there by then is saved.",
+            (true, false) => "",
+            (false, _) => " That chat is not saved.",
+        };
+        format!("In \"{}\" {}.{after}", self.name, stops.join(", and "))
+    }
+}
+
+/// What is at stake when the engine stops.
+#[derive(Clone, Debug)]
 pub(super) struct Stakes<'a> {
     /// What the engine says leaving would cut short or leave undone.
     pub(super) leaving: Option<&'a Leaving>,
@@ -43,16 +82,20 @@ pub(super) struct Stakes<'a> {
     /// How many models have a whole result, while several are compared.
     /// The engine answers the questions, but it is no part of the chat.
     pub(super) compared: Option<Whole>,
+    /// The other chats that something stops in.
+    pub(super) others: Vec<Other>,
 }
 
 impl Stakes<'_> {
-    /// Whether the person is asked before they leave. What only waits comes
-    /// along in the message box, so nothing is lost with it.
+    /// Whether the person is asked first. What only waits is kept with its
+    /// chat, so nothing is lost with it.
     pub(super) fn asks(&self) -> bool {
-        let is_cut_short = self.leaving.is_some_and(|leaving| {
-            leaving.turn.is_some() || leaving.command.is_some() || leaving.questions > 0
-        });
-        is_cut_short || self.compared.is_some()
+        self.stops_here() || !self.others.is_empty()
+    }
+
+    /// Whether something stops in the chat that is open.
+    fn stops_here(&self) -> bool {
+        self.leaving.is_some_and(cuts_something_short) || self.compared.is_some()
     }
 
     /// How the chat stands, and then what becomes of each thing in it. The
@@ -71,6 +114,8 @@ impl Stakes<'_> {
         } else {
             "Nothing runs in this chat any more."
         };
+        // The other chats speak for themselves.
+        let stands = (self.stops_here() || self.others.is_empty()).then(|| stands.to_owned());
         let answer = leaving.turn.as_ref().map(|_| {
             if self.saved {
                 "The answer stops. What is there by then is saved.".to_owned()
@@ -78,22 +123,26 @@ impl Stakes<'_> {
                 "The answer stops. This chat is not saved.".to_owned()
             }
         });
-        let command = leaving
-            .command
-            .as_deref()
-            .map(|command| shown::name(&format::chat_title(Some(command))))
-            .map(|command| stopped(&format!("{MARK}{command}")));
+        let command = command(leaving).map(|command| stopped(&command));
         let next = self
             .next
-            .map(|model| format!("{model} does not take over. Pick it again in the other chat."));
-        [Some(stands.to_owned()), answer]
+            .map(|model| format!("{model} does not take over. Pick it again afterwards."));
+        [stands, answer]
             .into_iter()
             .chain([calls(leaving), command])
             .chain([questions(leaving.questions), self.compared.map(comparison)])
             .chain([waiting(leaving.waiting.len()), next])
             .flatten()
+            .chain(self.others.iter().map(Other::said))
             .collect()
     }
+}
+
+/// The person's own command that runs, by its first line.
+fn command(leaving: &Leaving) -> Option<String> {
+    let command = leaving.command.as_deref()?;
+    let line = shown::name(&format::chat_title(Some(command)));
+    Some(format!("{MARK}{line}"))
 }
 
 /// What becomes of a comparison of models when it is stopped now. What the
@@ -176,6 +225,7 @@ mod tests {
             saved: true,
             next: None,
             compared: None,
+            others: Vec::new(),
         }
     }
 
@@ -196,6 +246,7 @@ mod tests {
             saved: true,
             next: None,
             compared: None,
+            others: Vec::new(),
         };
         assert!(!nothing.asks());
         let compares = Stakes {
@@ -236,7 +287,7 @@ mod tests {
                 "bash is stopped. What it has done by then stays done.",
                 "2 questions get no answer. What they ask about is not done.",
                 "1 message that waits stays with this chat, in its message box.",
-                "big does not take over. Pick it again in the other chat.",
+                "big does not take over. Pick it again afterwards.",
             ]
         );
 
@@ -255,6 +306,7 @@ mod tests {
                 saved: true,
                 next: None,
                 compared: Some(Whole { models, of: 4 }),
+                others: Vec::new(),
             };
             compares.said()
         };
@@ -322,7 +374,50 @@ mod tests {
             saved: true,
             next: None,
             compared: None,
+            others: Vec::new(),
         };
         assert_eq!(over.said(), ["Nothing runs in this chat any more."]);
+    }
+
+    #[test]
+    fn each_other_chat_is_named_with_what_stops_in_it() {
+        let other = |name: &str, saved, leaving| Other {
+            name: name.to_owned(),
+            saved,
+            leaving,
+        };
+        let mut asks = running(&["bash"]);
+        asks.questions = 1;
+        let mut command = Leaving::default();
+        command.command = Some("sleep 60\nls".into());
+        let others = vec![
+            other("Sort the notes", true, asks),
+            other("Wait a bit", true, command),
+            other("New chat", false, running(&[])),
+        ];
+        let stops = Stakes {
+            leaving: None,
+            saved: true,
+            next: None,
+            compared: None,
+            others,
+        };
+        assert!(stops.asks());
+        assert_eq!(
+            stops.said(),
+            [
+                "In \"Sort the notes\" the answer stops, and 1 question gets no answer. What is \
+                 there by then is saved.",
+                "In \"Wait a bit\" !sleep 60 is stopped.",
+                "In \"New chat\" the answer stops. That chat is not saved.",
+            ]
+        );
+        let here = running(&[]);
+        let both = Stakes {
+            leaving: Some(&here),
+            ..stops
+        };
+        assert_eq!(both.said()[0], "An answer is still arriving in this chat.");
+        assert_eq!(both.said().len(), 5);
     }
 }

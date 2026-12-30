@@ -105,8 +105,9 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
         )),
         Some(entry(
             "The side column",
-            "Starts a new chat and opens, renames or deletes an earlier one. The earlier versions \
-             of a chat are under it.",
+            "Starts a new chat and opens, renames or deletes an earlier one. A chat you leave goes \
+             on with its work, and its line says how it stands: working, waiting on you, finished \
+             or failed. The earlier versions of a chat are under it.",
         )),
         asks_kept.then_some(entry(
             kept::NAME,
@@ -120,7 +121,7 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
         )),
         Some(entry(
             "Ctrl N",
-            "Starts a new chat. The one that is open stays saved.",
+            "Starts a new chat. What runs in the one that is open goes on.",
         )),
         Some(entry("Ctrl ,", "Opens Settings, and closes them.")),
         Some(entry(
