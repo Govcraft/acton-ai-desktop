@@ -23,7 +23,7 @@ use acton_ai::chatgpt::{ChatGpt, SessionEnded};
 use acton_reactive::prelude::*;
 use runtime::sync::{oneshot, watch};
 
-use super::choice::{self, Choice, Effort};
+use super::choice::{self, Choice, Effort, Remembered};
 use super::service::{self, Browser};
 use super::state::{AccountState, AccountView, AttemptId, Effect, Event, Grant, PlanModel};
 
@@ -88,6 +88,9 @@ struct Report(Event);
 /// An answer on its way back to an engine.
 type Answered = (OutboundEnvelope, Granted);
 
+/// A choice of the person's on its way to its file.
+type ToRemember = (PathBuf, Remembered);
+
 /// What every incarnation of the actor is set up with.
 #[derive(Clone, Debug)]
 pub(crate) struct Parts {
@@ -151,17 +154,19 @@ pub(crate) fn configure(account: &mut ManagedActor<Idle, Account>, parts: &Parts
                 Ok(_) => None,
                 Err(why) => Some(Event::Read(Err(Arc::clone(why)))),
             };
-            let answered = match read {
+            let rest = match read {
                 Some(unusable) => advance(actor, unusable),
                 None => {
-                    for effect in AccountState::start() {
-                        perform(actor, effect);
-                    }
+                    let effects = AccountState::start();
+                    let to_remember = perform_all(actor, effects);
                     publish(actor);
-                    Vec::new()
+                    Rest {
+                        to_remember,
+                        ..Rest::default()
+                    }
                 }
             };
-            Reply::pending(deliver(answered))
+            Reply::pending(rest.go())
         })
         .mutate_on::<AccountIntent>(|actor, ctx| {
             let event = match ctx.message().clone() {
@@ -177,18 +182,18 @@ pub(crate) fn configure(account: &mut ManagedActor<Idle, Account>, parts: &Parts
                 AccountIntent::Choose(choice) => Event::Chose(choice),
                 AccountIntent::Reason(effort) => Event::Reasons(effort),
             };
-            Reply::pending(deliver(advance(actor, event)))
+            Reply::pending(advance(actor, event).go())
         })
         .mutate_on::<Report>(|actor, ctx| {
             let Report(event) = ctx.message().clone();
             if let Event::Concluded { attempt, .. } = &event {
                 actor.model.giving_up.remove(attempt);
             }
-            Reply::pending(deliver(advance(actor, event)))
+            Reply::pending(advance(actor, event).go())
         })
         .mutate_on::<SessionEnded>(|actor, ctx| {
             let why = Arc::from(ctx.message().error.to_string());
-            Reply::pending(deliver(advance(actor, Event::SessionOver(why))))
+            Reply::pending(advance(actor, Event::SessionOver(why)).go())
         })
         .mutate_on::<ServiceWanted>(|actor, ctx| {
             let reply = ctx.reply_envelope();
@@ -235,27 +240,57 @@ fn publish(actor: &ManagedActor<Started, Account>) {
 }
 
 /// Feeds one event to the state machine, carries out what it asks for and
-/// publishes the result. Returns the answers that became possible for the
-/// engines that were waiting.
-fn advance(actor: &mut ManagedActor<Started, Account>, event: Event) -> Vec<Answered> {
-    for effect in actor.model.state.apply(event) {
-        perform(actor, effect);
-    }
+/// publishes the result. Returns what the handler still has to wait for,
+/// with the answers that became possible for the engines that were waiting.
+fn advance(actor: &mut ManagedActor<Started, Account>, event: Event) -> Rest {
+    let effects = actor.model.state.apply(event);
+    let to_remember = perform_all(actor, effects);
     publish(actor);
-    if actor.model.state.grant() == Grant::NotYet {
-        return Vec::new();
+    let answered = if actor.model.state.grant() == Grant::NotYet {
+        Vec::new()
+    } else {
+        std::mem::take(&mut actor.model.asking)
+            .into_iter()
+            .filter_map(|reply| Some((reply, granted(actor)?)))
+            .collect()
+    };
+    Rest {
+        answered,
+        to_remember,
     }
-    std::mem::take(&mut actor.model.asking)
-        .into_iter()
-        .filter_map(|reply| Some((reply, granted(actor)?)))
-        .collect()
+}
+
+/// What a handler still has to wait for once the state has changed.
+#[derive(Default)]
+struct Rest {
+    answered: Vec<Answered>,
+    to_remember: Vec<ToRemember>,
+}
+
+impl Rest {
+    /// Answers first, because an engine waits for that.
+    ///
+    /// The choice is written before the next message is handled. Two writes
+    /// side by side could end in either order, and the older choice would
+    /// then be the one the next start finds.
+    async fn go(self) {
+        deliver(self.answered).await;
+        for (file, remembered) in self.to_remember {
+            let written =
+                tokio::task::spawn_blocking(move || choice::write(&file, &remembered)).await;
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "the choice of model was not saved"),
+                Err(error) => tracing::warn!(%error, "saving the choice was interrupted"),
+            }
+        }
+    }
 }
 
 /// Hands answers back, each to the engine that asked.
 ///
-/// The one thing a handler of this actor waits for. Each send goes into a
-/// channel whose other end is a request waiting for exactly this, so it
-/// never waits on another actor's mailbox.
+/// Each send goes into a channel whose other end is a request waiting for
+/// exactly this, so it never waits on another actor's mailbox.
 async fn deliver(answered: Vec<Answered>) {
     for (reply, granted) in answered {
         reply.send(granted).await;
@@ -281,8 +316,24 @@ where
     }));
 }
 
-fn perform(actor: &mut ManagedActor<Started, Account>, effect: Effect) {
+/// Carries out the effects in order. Returns the choices that are to be
+/// written, which the handler waits for.
+fn perform_all(
+    actor: &mut ManagedActor<Started, Account>,
+    effects: impl IntoIterator<Item = Effect>,
+) -> Vec<ToRemember> {
+    let effects = effects.into_iter();
+    effects
+        .filter_map(|effect| perform(actor, effect))
+        .collect()
+}
+
+fn perform(actor: &mut ManagedActor<Started, Account>, effect: Effect) -> Option<ToRemember> {
     match effect {
+        Effect::Remember(remembered) => {
+            let file = actor.model.remembered.clone()?;
+            return Some((file, remembered));
+        }
         Effect::Read => ask(actor, |service, _| async move {
             Some(Event::Read(
                 service
@@ -355,19 +406,6 @@ fn perform(actor: &mut ManagedActor<Started, Account>, effect: Effect) {
                     .map_err(|error| Arc::from(error.to_string())),
             ))
         }),
-        Effect::Remember(remembered) => {
-            let Some(file) = actor.model.remembered.clone() else {
-                return;
-            };
-            drop(actor.handle().tracker().spawn(async move {
-                let written =
-                    tokio::task::spawn_blocking(move || choice::write(&file, &remembered)).await;
-                match written {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::warn!(%error, "the choice of model was not saved"),
-                    Err(error) => tracing::warn!(%error, "saving the choice was interrupted"),
-                }
-            }));
-        }
     }
+    None
 }
