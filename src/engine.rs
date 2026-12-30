@@ -1926,6 +1926,18 @@ impl Next {
         Self { source, own, comes }
     }
 
+    /// What the chat keeps of its own.
+    #[must_use]
+    pub const fn own(&self) -> &ConversationSettings {
+        &self.own
+    }
+
+    /// The effort that new chats ask for.
+    #[must_use]
+    pub const fn effort(&self) -> Effort {
+        self.source.effort()
+    }
+
     /// The same as the setup says it now. It reads the disk.
     #[must_use]
     pub fn again(&self) -> Self {
@@ -2238,6 +2250,12 @@ impl Shutdown {
     #[must_use]
     pub fn carried(&self) -> Carried {
         self.engine.carried()
+    }
+
+    /// The engine, for whoever opens another chat in it.
+    #[must_use]
+    pub const fn engine(&self) -> &Engine {
+        &self.engine
     }
 
     /// Starts stopping the engine. The returned future ends when the actors

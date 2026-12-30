@@ -197,6 +197,16 @@ impl OpenNow {
         self.chats.iter().find(|one| one.chat.is_of(id))
     }
 
+    /// Takes on what came of chats in another engine, but for those that are
+    /// known here.
+    fn take_on(&mut self, done: Vec<Done>) {
+        for done in done {
+            if self.saved(&done.id).is_none() && self.done(&done.id).is_none() {
+                self.done.push(done);
+            }
+        }
+    }
+
     fn now_stands(&mut self, id: &OpenId, stands: Stands) {
         if let Some(one) = self.one(id) {
             one.stands = stands;
@@ -293,6 +303,15 @@ impl Chats {
         let id = id.clone();
         if let Err(why) = self.ask(LetGo { id, seen }, CLOSES_WITHIN).await {
             tracing::warn!(%why, "a chat was not let go of, and stays open");
+        }
+    }
+
+    /// Takes on what is still to be told of chats that closed in the engine
+    /// before this one, as [`OpenNow::done`] of its list had it. What is
+    /// known of a chat here already stands.
+    pub async fn remember(&self, done: Vec<Done>) {
+        if let Err(why) = self.ask(Remember(done), CLOSES_WITHIN).await {
+            tracing::warn!(%why, "how the chats before this engine ended is not told");
         }
     }
 
@@ -426,6 +445,18 @@ struct IsLetGo;
 
 impl Request for LetGo {
     type Response = IsLetGo;
+}
+
+/// Tell this of chats that closed in another engine.
+#[acton_message]
+struct Remember(Vec<Done>);
+
+/// It is in the list.
+#[acton_message]
+struct IsRemembered;
+
+impl Request for Remember {
+    type Response = IsRemembered;
 }
 
 /// To itself: what came of a chat that was let go of.
@@ -570,6 +601,12 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
             let_go(actor, id, *seen);
             let asker = ctx.reply_envelope();
             Reply::pending(async move { asker.send(IsLetGo).await })
+        })
+        .mutate_on::<Remember>(|actor, ctx| {
+            let Remember(done) = ctx.message().clone();
+            change(actor, |now| now.take_on(done));
+            let asker = ctx.reply_envelope();
+            Reply::pending(async move { asker.send(IsRemembered).await })
         })
         .mutate_on::<CameOfIt>(|actor, ctx| {
             let CameOfIt { id, stays } = ctx.message();
@@ -1246,6 +1283,34 @@ mod tests {
             .close(&ground.workspace)
             .await;
         ground.ai.clone().shutdown().await?;
+        closing.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_came_of_a_chat_is_told_in_the_next_engine_too() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let place = Place::File(folder.path().join("chats.db"));
+        let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+        let (engine, open, _) = engine(&library).await?;
+        let chats = engine.chats();
+        let ended = |id: &ChatId, ended| Done {
+            id: id.clone(),
+            ended: Some(ended),
+            returned: Arc::default(),
+            not_taken: None,
+        };
+        let other = ChatId::new();
+        let failed = ended(&other, WorkEnd::Failed);
+        chats
+            .remember(vec![failed.clone(), ended(open.id(), WorkEnd::Finished)])
+            .await;
+        // The one that is open here is told of by itself.
+        assert_eq!(chats.watch().borrow().done, [failed.clone()]);
+        chats.remember(vec![ended(&other, WorkEnd::Finished)]).await;
+        assert_eq!(chats.watch().borrow().done, [failed]);
+
+        engine.shutdown().await?;
         closing.close().await;
         Ok(())
     }
