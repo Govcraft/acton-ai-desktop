@@ -16,12 +16,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::config::conversation::ConversationSettings;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
 
 use crate::catalog;
-use crate::engine::{Carried, Engine, Next, Opened, Ready, Source};
+use crate::engine::{Carried, Engine, Next, Opened, Ready, Source, StartsFrom};
 use crate::evals::state::Stage;
 use crate::home::Home;
 use crate::library::{ChatId, Listed, NotOpened, OpenChat, Shelf};
@@ -43,6 +44,10 @@ const THERE_WITHIN: Duration = Duration::from_secs(300);
 /// How long all engines together may take to stop. They do so side by side.
 /// Then the [`Home`] still has its time before a program that ends has to.
 const STOP_WITHIN: Duration = Duration::from_millis(3500);
+
+/// How long all of it may take to stop before a program that ends goes on
+/// without it.
+const CLOSED_WITHIN: Duration = Duration::from_secs(5);
 
 /// A chat that is to be open.
 #[derive(Clone, Debug)]
@@ -80,6 +85,28 @@ pub struct Wish {
     pub folder: Folder,
     /// The chat.
     pub chat: ToOpen,
+}
+
+impl Wish {
+    /// What an engine that starts for it starts from.
+    fn starts_from(&self) -> Result<StartsFrom, Problem> {
+        match &self.chat {
+            ToOpen::Carried(carried) => self.source.starts_from(&carried.own),
+            ToOpen::Saved(..) => self.source.starts_from(&ConversationSettings::default()),
+        }
+    }
+}
+
+/// Which chat a person goes to.
+#[derive(Clone, Debug)]
+pub enum GoTo {
+    /// One that is open, with what new engines start from.
+    Open(OpenId, Source),
+    /// One to open in an engine of its folder.
+    Wish(Wish),
+    /// One to open in a new engine of its folder, in the place of the one
+    /// that runs there.
+    Anew(Wish),
 }
 
 /// A chat that is open, and the engine it is open in.
@@ -137,7 +164,8 @@ impl Came {
 
 impl NotHere {
     /// The same for somebody who has no engine at all.
-    fn problem(self) -> Problem {
+    #[must_use]
+    pub fn problem(self) -> Problem {
         let reason = match self {
             Self::Refused(problem) => return problem,
             Self::NeedsAnotherEngine => "the engine does not have the chat's model".to_owned(),
@@ -266,6 +294,61 @@ impl Way {
     /// it is because the one there [has something to do](NotHere::IsAtWork).
     pub async fn open_anew(&self, wish: Wish) -> Result<Came, NotHere> {
         self.ask(Anew(Box::new(wish))).await
+    }
+
+    /// Has the workers start another engine for a folder, and returns at once:
+    /// what [`open_anew`](Self::open_anew) does, for a front end that shows
+    /// no chat until then.
+    #[must_use]
+    pub fn begin(&self, wish: Wish, workers: &tokio::runtime::Handle) -> Opening {
+        let way = self.clone();
+        match wish.starts_from() {
+            Ok(source) => Opening::Starting(Starting {
+                source,
+                engine: Pending(workers.spawn(async move {
+                    let came = way.open_anew(wish).await.map_err(NotHere::problem)?;
+                    let engines = None;
+                    Ok(Began { engines, came })
+                })),
+            }),
+            Err(problem) => Opening::Refused(problem),
+        }
+    }
+
+    /// Opens a chat, if it is not open yet, and brings it to the front.
+    ///
+    /// One that goes on without the person closes when its work is done. If
+    /// that is just now, it is opened once more.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open) and [`open_anew`](Self::open_anew), and when a
+    /// chat that was open has closed.
+    pub async fn go_to(&self, chat: GoTo) -> Result<Came, NotHere> {
+        let mut to = chat;
+        for _ in 0..2 {
+            let came = match &to {
+                GoTo::Open(id, source) => self.to_open(id, source.clone()).await?,
+                GoTo::Wish(wish) => self.open(wish.clone()).await?,
+                GoTo::Anew(wish) => {
+                    let came = self.open_anew(wish.clone()).await?;
+                    to = GoTo::Wish(wish.clone());
+                    came
+                }
+            };
+            if came.opened.engine.chats().show(came.chat.id()).await {
+                return Ok(came);
+            }
+        }
+        Err(NotHere::Unopened(Unopened::Store(NotOpened::Gone)))
+    }
+
+    /// What the engine of `folder` would lose if it stopped now, if one runs
+    /// there.
+    #[must_use]
+    pub fn loses(&self, folder: &Folder) -> Option<Loses> {
+        let opened = Arc::clone(self.now.borrow().in_folder(folder)?);
+        Some(Loses::with(&opened.engine, &self.chats.borrow()))
     }
 
     async fn ask(
@@ -412,6 +495,24 @@ impl Engines {
         self.home.shared().chats().watch()
     }
 
+    /// Has the workers [shut them down](Self::shutdown), from now on. The
+    /// future ends when they have, or after a few seconds if they have not,
+    /// and nobody has to wait for it.
+    pub fn close(
+        self,
+        workers: &tokio::runtime::Handle,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let stopping =
+            workers.spawn(async { tokio::time::timeout(CLOSED_WITHIN, self.shutdown()).await });
+        async move {
+            match stopping.await {
+                Ok(Ok(())) => tracing::debug!("the engines stopped"),
+                Ok(Err(_)) => tracing::warn!(?CLOSED_WITHIN, "the engines were still stopping"),
+                Err(error) => tracing::warn!(%error, "stopping the engines was interrupted"),
+            }
+        }
+    }
+
     /// Closes all chats, stops every engine and then what they shared, which
     /// says what all of them used to where this run's count is kept.
     pub async fn shutdown(self) {
@@ -420,6 +521,87 @@ impl Engines {
         }
         self.way.end().await;
         stop(self.home).await;
+    }
+}
+
+/// What a front end that shows no chat yet opens with: an engine on its way,
+/// or the reason there is none.
+pub enum Opening {
+    /// No model can be started, and why.
+    Refused(Problem),
+    /// The engine is starting on the workers.
+    Starting(Starting),
+}
+
+/// An engine that is starting.
+pub struct Starting {
+    /// What it starts from.
+    pub source: StartsFrom,
+    /// The engine, when it has started.
+    pub engine: Pending,
+}
+
+/// What a front end waited for.
+pub struct Began {
+    /// All engines, for somebody who had none.
+    pub engines: Option<Engines>,
+    /// The chat, and the engine it is in.
+    pub came: Came,
+}
+
+/// An engine on its way, with a chat.
+pub struct Pending(tokio::task::JoinHandle<Result<Began, Problem>>);
+
+impl Pending {
+    /// Waits for it, and for the chat that was wished for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Problem`] to show when it did not start.
+    pub async fn opened(self) -> Result<Began, Problem> {
+        self.0.await.unwrap_or_else(|error| {
+            Err(Problem::Engine {
+                reason: format!("it stopped while starting: {error}"),
+            })
+        })
+    }
+}
+
+/// Starts the first engine on the workers and returns at once.
+///
+/// Reading the setup is quick, so it happens here and a missing or refused
+/// file is known before any window opens. Starting an engine can take a
+/// minute when a server loads its model first, so nothing waits for it: a
+/// front end says what it is waiting for.
+///
+/// `before` are the engines that it takes the place of. They stop first, also
+/// when no model can be started, so that `spent` has the count of all they
+/// used when the new one asks for it.
+#[must_use]
+pub fn begin(
+    wish: Wish,
+    before: Option<Engines>,
+    workers: &tokio::runtime::Handle,
+    spent: Option<Keeper>,
+) -> Opening {
+    match wish.starts_from() {
+        Ok(source) => Opening::Starting(Starting {
+            source,
+            engine: Pending(workers.spawn(async move {
+                let (engines, came) = match before {
+                    Some(before) => before.afresh(wish, spent).await?,
+                    None => Engines::open(wish, spent).await?,
+                };
+                let engines = Some(engines);
+                Ok(Began { engines, came })
+            })),
+        }),
+        Err(problem) => {
+            if let Some(before) = before {
+                drop(before.close(workers));
+            }
+            Opening::Refused(problem)
+        }
     }
 }
 
