@@ -2,7 +2,7 @@
 //!
 //! A page has its name and the way back at the top, where they stay while
 //! the rest of the page scrolls under them, and Done is in the same place on
-//! every page. Above the name stands the chat's question, when the chat
+//! every page. What else must stay in sight stands at its [`Edges`]. Above the name stands the chat's question, when the chat
 //! behind the page waits for the person.
 
 use gpui_kit::component::button::Button;
@@ -59,14 +59,23 @@ pub(super) fn frame(
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> AnyElement {
-    frame_with(page, None, body, palette, cx)
+    frame_with(page, Edges::default(), body, palette, cx)
 }
 
-/// The same, with `bar` under the head, where it stays as well: what a
-/// long page is gone through by, such as its sections and a search.
+/// What stays in sight at the edges of a page while the rest scrolls.
+#[derive(Default)]
+pub(super) struct Edges {
+    /// Under the head: what a long page is gone through by, such as its
+    /// sections and a search.
+    pub(super) bar: Option<AnyElement>,
+    /// At the bottom: what the page is there to have done.
+    pub(super) foot: Option<AnyElement>,
+}
+
+/// The same, with what stays at the page's edges.
 pub(super) fn frame_with(
     page: &Page<'_>,
-    bar: Option<AnyElement>,
+    Edges { bar, foot }: Edges,
     body: impl IntoElement,
     palette: Palette,
     cx: &Context<ChatWindow>,
@@ -110,6 +119,15 @@ pub(super) fn frame_with(
                 )
                 .vertical_scrollbar(page.scroll),
         )
+        .children(foot.map(|foot| {
+            div()
+                .flex_none()
+                .px(space::S7)
+                .py(space::S4)
+                .border_t_1()
+                .border_color(palette.line)
+                .child(foot)
+        }))
         .into_any_element()
 }
 

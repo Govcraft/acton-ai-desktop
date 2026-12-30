@@ -1001,7 +1001,8 @@ impl ChatWindow {
             intents.send(Intent::GoOn);
         }
 
-        let kept = evals.map(|evals| cx.new(|cx| KeptPage::new(evals, window, cx)));
+        let chat = cx.weak_entity();
+        let kept = evals.map(|evals| cx.new(|cx| KeptPage::new(evals, chat, window, cx)));
         if let Some(kept) = &kept {
             // The way to the page says how many there are and how far it is.
             cx.observe(kept, |_, _, cx| cx.notify()).detach();
@@ -1985,6 +1986,16 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Check), window, cx);
     }
 
+    /// Whether the last answer can be checked: the button for it is under the
+    /// answer then.
+    pub(super) fn has_one_to_check(&self) -> bool {
+        self.checks
+            && self
+                .turns
+                .last()
+                .is_some_and(|turn| turn.retry.is_some() && turn.command().is_none())
+    }
+
     /// Opens the page with the project's kept questions, or goes back to the
     /// chat.
     pub(super) fn toggle_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2036,6 +2047,7 @@ impl ChatWindow {
             Front::Check => {
                 // What they came to is on the page.
                 self.runs = self.runs.take().filter(|batch| batch.is_out());
+                self.check.read(cx).reveal.rewind();
                 self.intents.send(Intent::Check { which: Which::Last });
             }
             Front::Kept => self.come_to_the_kept(cx),
@@ -5025,7 +5037,12 @@ impl ChatWindow {
 
     /// What a person can do, in the place of the chat.
     fn help_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
-        let sections = help::sections(&self.tools, &self.memory, self.goes_back);
+        let sections = help::sections(
+            &self.tools,
+            &self.memory,
+            self.goes_back,
+            self.kept.is_some(),
+        );
         let body = help::body(&sections, palette);
         self.page("help-pane", help::NAME, &self.help_focus, body, palette, cx)
     }
@@ -5045,30 +5062,45 @@ impl ChatWindow {
     fn check_pane(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         // Figures and sentences, at a width that reads well.
         let body = div().max_w(size::FIGURES).child(self.check.clone());
-        self.page(
-            check::NAME,
-            check::NAME,
-            &self.check_focus,
-            body,
-            palette,
-            cx,
-        )
+        let behind = self.behind();
+        let page = page::Page {
+            id: check::NAME,
+            name: check::NAME,
+            scroll: self.check.read(cx).reveal.scrolled(),
+            chat: behind.as_ref(),
+            focus: &self.check_focus,
+        };
+        page::frame(&page, body, palette, cx)
     }
 
     /// The project's kept questions, in the place of the chat.
     fn kept_pane(&self, palette: Palette, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let body = div().max_w(size::FIGURES).child(self.kept.clone()?);
-        Some(self.page(kept::NAME, kept::NAME, &self.kept_focus, body, palette, cx))
+        let kept = self.kept.as_ref()?;
+        let body = div().max_w(size::FIGURES).child(kept.clone());
+        let behind = self.behind();
+        let page = page::Page {
+            id: kept::NAME,
+            name: kept::NAME,
+            scroll: kept.read(cx).reveal().scrolled(),
+            chat: behind.as_ref(),
+            focus: &self.kept_focus,
+        };
+        let edges = page::Edges {
+            bar: None,
+            foot: kept.read(cx).foot(palette),
+        };
+        Some(page::frame_with(&page, edges, body, palette, cx))
     }
 
-    /// The way to that page, under the project's folder, where the project
-    /// keeps a question.
+    /// The way to that page, under the project's folder, where the chat has
+    /// a project.
     fn way_to_the_kept(&self, cx: &Context<Self>) -> Option<gpui_kit::Div> {
-        let way_in = self.kept.as_ref()?.read(cx).way_in()?;
+        let way_in = self.kept.as_ref()?.read(cx).way_in();
         Some(
             h_flex().child(
                 Button::new("kept-questions")
                     .label(way_in)
+                    .tooltip(kept::WAY_IN_TIP)
                     .ghost()
                     .small()
                     .selected(self.front == Front::Kept)

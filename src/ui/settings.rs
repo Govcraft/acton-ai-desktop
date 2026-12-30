@@ -1394,7 +1394,10 @@ pub(super) fn pane(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>
     let open = sections::chosen(shown.section, &all);
     page::frame_with(
         &page,
-        Some(bar(shown, &all, &open, cx).into_any_element()),
+        page::Edges {
+            bar: Some(bar(shown, &all, &open, cx).into_any_element()),
+            foot: None,
+        },
         list(shown, &open, palette, cx),
         palette,
         cx,

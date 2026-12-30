@@ -4,8 +4,9 @@
 //!
 //! The page draws what the desk publishes ([`EvalsView`]) and sends back
 //! what the person does. Seeing what it would do and having it done are two
-//! buttons, because the second one can spend money. Of its own the page
-//! holds only what is folded.
+//! buttons, because the second one can spend money. They stand at the foot
+//! of the page ([`KeptPage::foot`]), where they stay in sight. Of its own the
+//! page holds only what is folded and where it is scrolled to.
 //!
 //! Several models can answer them too, side by side: see [`beside`].
 
@@ -13,7 +14,9 @@ mod beside;
 mod beside_words;
 mod words;
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,11 +26,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Div, Hsla, SharedString, Task, Window, div, relative,
+    AnyElement, ClipboardItem, Context, Div, Hsla, SharedString, Task, WeakEntity, Window, div,
+    relative,
 };
 
 use super::calls::{block, label};
 use super::check::{said, two_lines};
+use super::choice::one_of;
+use super::reveal::Reveal;
+use super::window::ChatWindow;
 use super::{chrome, format, sent};
 use crate::evals::came::{Question, Stands, Trial};
 use crate::evals::desk::{EvalsBridge, Intent, Intents};
@@ -35,14 +42,19 @@ use crate::evals::plan::{AskedAs, Asks, Choice, Plan, TIMES_MAX, Whom};
 use crate::evals::state::{Asked, EvalsView, Found, Opened, Over, Sent, Stage, Whole};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 
-pub use words::NAME;
+pub use words::{NAME, WAY_IN_TIP};
 
 /// How often what is left of a wait is drawn again.
 const TICK: Duration = Duration::from_secs(1);
 
+/// What asking would do, as a part of the page that is brought into view.
+const PLAN: &str = "plan";
+
 /// The page, without its name and the way back.
 pub(super) struct KeptPage {
     intents: Intents,
+    /// The window with the chat, where an answer is checked and kept.
+    chat: WeakEntity<ChatWindow>,
     view: EvalsView,
     /// The provider that answers in the chat, as it was when the page came
     /// to the front.
@@ -59,6 +71,11 @@ pub(super) struct KeptPage {
     levels: Option<usize>,
     /// Whether the models to add are shown.
     adds: bool,
+    /// Where the page is scrolled to.
+    reveal: Reveal,
+    /// Whether the person asked to see what it would do, and has not been
+    /// shown it yet.
+    looks: Rc<Cell<bool>>,
     _feed: Task<()>,
     /// Has the page drawn again each second while a model waits for its
     /// provider, for what is left of that.
@@ -77,7 +94,12 @@ struct Rows<'a> {
 }
 
 impl KeptPage {
-    pub(super) fn new(evals: EvalsBridge, window: &Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        evals: EvalsBridge,
+        chat: WeakEntity<ChatWindow>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let EvalsBridge { intents, mut feed } = evals;
         let view = feed.latest();
         let listening = cx.spawn_in(window, async move |this, cx| {
@@ -90,6 +112,7 @@ impl KeptPage {
         });
         let mut page = Self {
             intents,
+            chat,
             view: EvalsView::default(),
             answering: None,
             turned: HashSet::new(),
@@ -97,6 +120,8 @@ impl KeptPage {
             unfolded: HashSet::new(),
             levels: None,
             adds: false,
+            reveal: Reveal::default(),
+            looks: Rc::default(),
             _feed: listening,
             clock: None,
         };
@@ -104,9 +129,14 @@ impl KeptPage {
         page
     }
 
-    /// The name of the way here, where there is something to ask.
-    pub(super) fn way_in(&self) -> Option<String> {
+    /// The name of the way here.
+    pub(super) fn way_in(&self) -> String {
         words::way_in(&self.view)
+    }
+
+    /// Where the page is scrolled to.
+    pub(super) const fn reveal(&self) -> &Reveal {
+        &self.reveal
     }
 
     /// How many models have a whole result, while several are asked: the
@@ -118,6 +148,7 @@ impl KeptPage {
     /// The page comes to the front, in a chat this provider answers.
     pub(super) fn come_to(&mut self, answering: Option<&str>) {
         self.answering = answering.map(Arc::from);
+        self.reveal.rewind();
         self.look_again();
     }
 
@@ -132,6 +163,16 @@ impl KeptPage {
             self.turned.clear();
             self.open = None;
             self.unfolded.clear();
+            if matches!(
+                view.stage,
+                Stage::Starting(_) | Stage::Asking { .. } | Stage::Over { .. }
+            ) {
+                self.reveal.rewind();
+            }
+        }
+        if brings_a_plan(&self.view.stage, &view.stage, self.looks.get()) {
+            self.looks.set(false);
+            self.reveal.show(PLAN);
         }
         self.view = view;
         if !self.view.waits() {
@@ -178,7 +219,7 @@ impl KeptPage {
         };
     }
 
-    /// The questions, how to ask them, and what that would do.
+    /// How to ask the questions, what that would do, and the questions.
     fn before(&self, file: &DatasetFile, palette: Palette, cx: &Context<Self>) -> Div {
         let cases = file.dataset.cases.iter().map(|case| {
             let (name, asks) = words::titled(case);
@@ -197,17 +238,21 @@ impl KeptPage {
         });
         v_flex()
             .gap(space::S6)
-            .child(v_flex().gap(space::S3).children(cases))
             .child(sent::section("ASK THEM", self.asking(palette, cx), palette))
+            .child(sent::section(
+                "THE QUESTIONS",
+                v_flex().gap(space::S3).children(cases),
+                palette,
+            ))
     }
 
-    /// Who answers and how often, and the way to what that would do.
+    /// Who answers and how often, and what that would do.
     fn asking(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let choice = &self.view.choice;
         let is_preparing = matches!(self.view.stage, Stage::Preparing);
         let way = |id: SharedString, name: SharedString, asked_as: AskedAs| {
             let is_picked = choice.asked_as == asked_as;
-            picked(Button::new(id).label(name).xsmall(), is_picked)
+            one_of(Button::new(id).label(name).xsmall(), is_picked, palette)
                 .disabled(is_preparing)
                 .on_click(cx.listener(move |this, _, _, _| {
                     let asked_as = asked_as.clone();
@@ -227,9 +272,10 @@ impl KeptPage {
             AskedAs::Job(name) => words::job(name),
         };
         let how_many = |id: &'static str, name: &'static str, several: bool| {
-            picked(
+            one_of(
                 Button::new(id).label(name).xsmall(),
                 choice.several == several,
+                palette,
             )
             .disabled(is_preparing)
             .on_click(cx.listener(move |this, _, _, _| {
@@ -248,12 +294,6 @@ impl KeptPage {
                     this.choose(|choice| choice.times = to);
                 }))
         };
-        let look = Button::new("kept-plan")
-            .label("See what it would do")
-            .outline()
-            .xsmall()
-            .disabled(is_preparing || choice.lacks().is_some())
-            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::Plan)));
         let row = h_flex()
             .flex_wrap()
             .gap(space::S3)
@@ -274,14 +314,8 @@ impl KeptPage {
                 "+",
                 "Ask each question once more",
                 times.saturating_add(1).min(TIMES_MAX),
-            ))
-            .child(look)
-            .child(sent::quiet("This starts nothing yet.", palette));
+            ));
         let planned = match &self.view.stage {
-            Stage::Preparing => Some(sent::quiet(
-                "Looking at what it would do. No model is asked.",
-                palette,
-            )),
             Stage::NotPlanned(why) => Some(self.not_planned(why, palette, cx)),
             Stage::Ready { plan, renewed } => Some(self.plan(plan, *renewed, palette, cx)),
             _ => None,
@@ -289,19 +323,21 @@ impl KeptPage {
         let models = choice
             .several
             .then(|| self.models_to_compare(is_preparing, palette, cx));
+        // Without a job there is nothing to choose: they are asked as a chat.
+        let ways = (!self.view.jobs.is_empty()).then(|| {
+            h_flex()
+                .flex_wrap()
+                .gap(space::S3)
+                .child(way(
+                    "kept-as-chat".into(),
+                    "As a chat".into(),
+                    AskedAs::Chat,
+                ))
+                .children(jobs)
+        });
         v_flex()
             .gap(space::S4)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(space::S3)
-                    .child(way(
-                        "kept-as-chat".into(),
-                        "As a chat".into(),
-                        AskedAs::Chat,
-                    ))
-                    .children(jobs),
-            )
+            .children(ways)
             .child(
                 h_flex()
                     .flex_wrap()
@@ -312,7 +348,7 @@ impl KeptPage {
             .child(sent::quiet(about, palette))
             .children(models)
             .child(row)
-            .children(planned)
+            .children(planned.map(|planned| self.reveal.part(PLAN, planned)))
     }
 
     /// Why there is no plan. Copies that were asked for can be what is in the
@@ -329,7 +365,8 @@ impl KeptPage {
     /// Whether the tools work in the project's folder or in copies of it.
     fn where_tools_work(&self, in_copies: bool, palette: Palette, cx: &Context<Self>) -> Div {
         let side = |id: &'static str, name: &'static str, sets: bool| {
-            picked(Button::new(id).label(name).xsmall(), in_copies == sets).on_click(cx.listener(
+            let button = Button::new(id).label(name).xsmall();
+            one_of(button, in_copies == sets, palette).on_click(cx.listener(
                 move |this, _, _, _| {
                     this.choose(|choice| choice.in_copies = sets);
                 },
@@ -343,7 +380,7 @@ impl KeptPage {
             .child(side("kept-in-copies", "A fresh copy for each answer", true))
     }
 
-    /// What it would do, and the button that has it done.
+    /// What it would do. The button that has it done is at the foot.
     fn plan(&self, plan: &Arc<Plan>, renewed: bool, palette: Palette, cx: &Context<Self>) -> Div {
         let renewed = renewed.then(|| {
             said(
@@ -358,17 +395,6 @@ impl KeptPage {
             } => self.of_one(plan, model, *compares, palette, cx),
             Whom::Several { .. } => self.of_several(plan, palette, cx),
         };
-        let open = self.view.unsettled();
-        let id = plan.id.clone();
-        let yes = Button::new("kept-start")
-            .label(SharedString::from(words::yes(plan)))
-            .primary()
-            .xsmall()
-            .disabled(!open.is_empty())
-            .on_click(cx.listener(move |this, _, _, _| {
-                this.intents.send(Intent::Agree(id.clone()));
-            }));
-        let not_yet = beside_words::not_yet(&open);
         v_flex()
             .gap(space::S3)
             .p(space::S4)
@@ -377,8 +403,106 @@ impl KeptPage {
             .border_color(palette.line)
             .children(renewed)
             .child(does)
-            .child(h_flex().child(yes))
-            .children(not_yet.map(|said| sent::quiet(said, palette)))
+    }
+
+    /// What stays in sight at the bottom of the page: the way to what asking
+    /// would do, then the yes to it, and while they are asked the way to
+    /// stop.
+    pub(super) fn foot(&self, palette: Palette) -> Option<AnyElement> {
+        match (&self.view.stage, &self.view.found) {
+            (Stage::Asking { plan, stopping }, _) => {
+                let goes_on = match plan.whom {
+                    Whom::One { .. } => words::RUNNING,
+                    Whom::Several { .. } => beside_words::RUNNING,
+                };
+                let foot = foot_row()
+                    .child(self.stop(*stopping))
+                    .child(sent::quiet(goes_on, palette));
+                Some(foot.into_any_element())
+            }
+            (Stage::Starting(_) | Stage::Over { .. }, _) => None,
+            (_, Found::There(_)) => Some(self.ways_on(palette).into_any_element()),
+            _ => None,
+        }
+    }
+
+    /// The button that shows what asking would do, and the yes once that is
+    /// on the page. The yes comes beside the first button and never in its
+    /// place, so that a second press of that one starts nothing.
+    fn ways_on(&self, palette: Palette) -> Div {
+        let choice = &self.view.choice;
+        let lacks = choice
+            .lacks()
+            .map(|lacks| beside_words::lacks(lacks, choice, &self.view.offers));
+        let look = {
+            let (intents, looks) = (self.intents.clone(), Rc::clone(&self.looks));
+            Button::new("kept-plan")
+                .label("See what it would do")
+                .small()
+                .disabled(lacks.is_some() || matches!(self.view.stage, Stage::Preparing))
+                .on_click(move |_, _, _| {
+                    looks.set(true);
+                    intents.send(Intent::Plan);
+                })
+        };
+        if let Stage::Ready { plan, .. } = &self.view.stage {
+            let open = self.view.unsettled();
+            let (intents, id) = (self.intents.clone(), plan.id.clone());
+            let yes = Button::new("kept-start")
+                .label(SharedString::from(words::yes(plan)))
+                .primary()
+                .small()
+                .disabled(!open.is_empty())
+                .on_click(move |_, _, _| intents.send(Intent::Agree(id.clone())));
+            let not_yet = beside_words::not_yet(&open);
+            return v_flex()
+                .gap(space::S3)
+                .children(not_yet.map(|not_yet| said(not_yet, palette.warn)))
+                .child(foot_row().child(look.outline()).child(yes));
+        }
+        let note = match (lacks, &self.view.stage) {
+            (Some(lacks), _) => said(lacks, palette.warn),
+            (None, Stage::Preparing) => {
+                sent::quiet("Looking at what it would do. No model is asked.", palette)
+            }
+            (None, _) => sent::quiet(words::STARTS_NOTHING, palette),
+        };
+        foot_row().child(look.primary()).child(note)
+    }
+
+    /// What the page says where there is no question yet, and the way to
+    /// the first one: the check of the last answer, or the chat while that
+    /// has none.
+    fn none(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let has_one = self
+            .chat
+            .read_with(cx, |chat, _| chat.has_one_to_check())
+            .unwrap_or_default();
+        let (label, how) = if has_one {
+            ("Check the last answer", words::FIRST_ONE)
+        } else {
+            ("Ask something in the chat", words::NONE_TO_CHECK)
+        };
+        let chat = self.chat.clone();
+        let goes = Button::new("kept-first")
+            .label(label)
+            .primary()
+            .small()
+            .on_click(move |_, window, cx| {
+                // Fails only when the window has closed.
+                let _ = chat.update(cx, |chat, cx| {
+                    if has_one {
+                        chat.toggle_check(window, cx);
+                    } else {
+                        chat.back_to_the_chat(window, cx);
+                    }
+                });
+            });
+        v_flex()
+            .gap(space::S4)
+            .child(said(words::NONE, palette.text))
+            .child(sent::quiet(how, palette))
+            .child(h_flex().child(goes))
     }
 
     /// What asking one model would do.
@@ -395,8 +519,8 @@ impl KeptPage {
         let quiet = |said: String| sent::quiet(said, palette);
         let compare = model.last.as_ref().map(|last| {
             let side = |id: &'static str, name: SharedString, sets: bool| {
-                let is_picked = compares == sets;
-                picked(Button::new(id).label(name).xsmall(), is_picked).on_click(cx.listener(
+                let button = Button::new(id).label(name).xsmall();
+                one_of(button, compares == sets, palette).on_click(cx.listener(
                     move |this, _, _, _| {
                         this.choose(|choice| choice.compares = sets);
                     },
@@ -423,14 +547,15 @@ impl KeptPage {
     }
 
     /// The button that has it stopped.
-    fn stop(stopping: bool, cx: &Context<Self>) -> Button {
+    fn stop(&self, stopping: bool) -> Button {
+        let intents = self.intents.clone();
         Button::new("kept-stop")
             .label("Stop")
             .accessibility_label("Stop asking the kept questions")
             .outline()
-            .xsmall()
+            .small()
             .disabled(stopping)
-            .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::Stop)))
+            .on_click(move |_, _, _| intents.send(Intent::Stop))
     }
 
     /// The button that goes back to asking them.
@@ -457,12 +582,7 @@ impl KeptPage {
         let questions = self.view.questions().iter();
         v_flex()
             .gap(space::S4)
-            .child(
-                h_flex()
-                    .gap(space::S4)
-                    .child(headline(progress, warns, palette))
-                    .child(Self::stop(stopping, cx)),
-            )
+            .child(headline(progress, warns, palette))
             .child(bar(self.view.done(), plan.trials, palette))
             .children(
                 self.view
@@ -476,10 +596,6 @@ impl KeptPage {
                     .first()
                     .and_then(|asked| slow(plan, asked, stopping, palette)),
             )
-            .child(sent::quiet(
-                "You can go on with the chat. Leaving it stops the rest.",
-                palette,
-            ))
             .children(questions.map(|question| self.question(question, rows, cx)))
     }
 
@@ -738,13 +854,22 @@ impl KeptPage {
     }
 }
 
-/// A button of a row of which one is picked.
-fn picked(button: Button, is_picked: bool) -> Button {
-    if is_picked {
-        button.primary()
-    } else {
-        button.outline()
-    }
+/// Whether what asking would do is to be brought into view: the person
+/// asked for it, or it is not what they said yes to.
+fn brings_a_plan(before: &Stage, now: &Stage, looks: bool) -> bool {
+    let is_due = match now {
+        Stage::Ready { renewed, .. } => looks || *renewed,
+        Stage::NotPlanned(_) => true,
+        _ => false,
+    };
+    is_due && before != now
+}
+
+/// The buttons at the foot of the page. Where they do not fit on one line,
+/// the first one stays at the bottom, where it was, and the next stands
+/// above it.
+fn foot_row() -> Div {
+    h_flex().flex_wrap_reverse().gap(space::S3)
 }
 
 fn headline(said: String, warns: bool, palette: Palette) -> impl IntoElement {
@@ -829,10 +954,49 @@ impl Render for KeptPage {
                 .child(place(file))
                 .child(self.before(file, palette, cx)),
             (_, Found::Unreadable(why)) => page.child(said(words::unreadable(why), palette.warn)),
-            (_, Found::Nothing) => page.child(sent::quiet(words::NONE, palette)),
+            (_, Found::Nothing) => page.child(self.none(palette, cx)),
             (_, Found::NotYet) => {
                 page.child(sent::quiet("Looking at the project's questions.", palette))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evals::state::tests::plan;
+
+    fn ready(renewed: bool) -> Stage {
+        Stage::Ready {
+            plan: plan(&["a"]),
+            renewed,
+        }
+    }
+
+    #[test]
+    fn a_plan_comes_into_view_when_it_was_asked_for() {
+        let now = ready(false);
+        assert!(brings_a_plan(&Stage::Preparing, &now, true));
+        // The feed can skip the preparing.
+        assert!(brings_a_plan(&Stage::Choosing, &now, true));
+        // A choice on the plan itself makes another. The person is looking
+        // at it, so the page stays where it is.
+        assert!(!brings_a_plan(&Stage::Preparing, &now, false));
+        // Nothing new.
+        assert!(!brings_a_plan(&now, &now, true));
+    }
+
+    #[test]
+    fn what_stands_in_the_way_of_a_yes_comes_into_view_unasked() {
+        assert!(brings_a_plan(&Stage::Preparing, &ready(true), false));
+        let not_planned = Stage::NotPlanned(Arc::from("no"));
+        assert!(brings_a_plan(&Stage::Preparing, &not_planned, false));
+        assert!(!brings_a_plan(&not_planned, &not_planned, false));
+    }
+
+    #[test]
+    fn nothing_comes_into_view_while_it_is_looked_for() {
+        assert!(!brings_a_plan(&Stage::Choosing, &Stage::Preparing, true));
     }
 }
