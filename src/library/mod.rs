@@ -60,7 +60,7 @@ pub use acton_ai::session::note::Kept;
 use acton_ai::session::note::{self, Sent};
 pub use actor::LibraryIntent;
 pub use id::ChatId;
-pub use more::holds_more;
+pub use more::{holds_more, left_waiting};
 pub use place::{CopiesPlace, Place, Unsaved};
 pub use state::{Aside, Findable, Keeps, LibraryView, Listed, Notice, Shared};
 
@@ -254,8 +254,8 @@ impl OpenChat {
     }
 
     /// Takes the chat to write to it, and makes it when it is not there. A
-    /// new chat is made with the engine that starts it, because the
-    /// engine's session saves into a chat that is there. It is listed once
+    /// new chat is made as it is opened, because the engine's session
+    /// saves into a chat that is there. It is listed once
     /// something was said in it.
     ///
     /// # Errors

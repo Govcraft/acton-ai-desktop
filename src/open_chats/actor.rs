@@ -18,13 +18,14 @@
 //! that back when the person returns, so the two are never told to the
 //! session in the wrong order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::attention::{Presence, Standing, WorkEnd};
 use acton_ai::session::row::RowId;
 use acton_ai::session::sessions::Session;
+use acton_ai::session::view::Leaving;
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
@@ -32,7 +33,7 @@ use super::{Chat, Ground, OpenId};
 use crate::calling::{Here, ended_since};
 use crate::chat::{ChatView, NotTaken, Returned};
 use crate::engine::Carried;
-use crate::library::{ChatId, Listed, NotOpened, OpenChat, Shelf};
+use crate::library::{ChatId, Listed, NotOpened, OpenChat, Shelf, left_waiting};
 use crate::opening;
 
 /// How long a chat may take to open before whoever asked is told so. The
@@ -85,6 +86,16 @@ impl OpenOne {
                 not_taken: 0,
             },
             left_at: None,
+        }
+    }
+
+    /// How it stands for somebody who looks at a list. What a chat that
+    /// failed was at does not go on.
+    #[must_use]
+    pub fn shows(&self) -> Standing {
+        match self.stands {
+            Stands::Failed => Standing::Failed,
+            Stands::Open | Stands::Behind | Stands::Leaving => self.standing,
         }
     }
 
@@ -195,6 +206,35 @@ impl OpenNow {
     #[must_use]
     pub fn saved(&self, id: &ChatId) -> Option<&OpenOne> {
         self.chats.iter().find(|one| one.chat.is_of(id))
+    }
+
+    /// How each saved chat besides `front` stands, for the marks in a list.
+    /// One that has closed is in it for as long as the person has not seen
+    /// how it ended.
+    #[must_use]
+    pub fn others_stand(&self, front: &OpenId) -> HashMap<ChatId, Standing> {
+        let done = self.done.iter().filter_map(|done| {
+            let standing = match done.ended? {
+                WorkEnd::Finished => Standing::Finished,
+                WorkEnd::Failed => Standing::Failed,
+                _ => return None,
+            };
+            Some((done.id.clone(), standing))
+        });
+        let open = self.chats.iter().filter(|one| one.chat.id() != front);
+        let open = open.filter_map(|one| Some((one.chat.saved_as()?.clone(), one.shows())));
+        done.chain(open).collect()
+    }
+
+    /// The chats besides `front` that something would stop in if the engine
+    /// stopped now, each with what that is.
+    #[must_use]
+    pub fn at_work_beside(&self, front: &OpenId) -> Vec<(&OpenOne, Leaving)> {
+        let others = self.chats.iter().filter(|one| one.chat.id() != front);
+        others
+            .filter(|one| one.stands != Stands::Failed)
+            .filter_map(|one| Some((one, one.chat.at_work()?)))
+            .collect()
     }
 
     /// Takes on what came of chats in another engine, but for those that are
@@ -381,7 +421,7 @@ impl Wanted {
     }
 
     /// Opens it on `ground`, with what the person has not seen of it, and
-    /// with the messages that wait in the one that `failed`.
+    /// with what is [left waiting](left_waiting) of the one that `failed`.
     async fn open_on(
         self,
         ground: &Ground,
@@ -400,8 +440,7 @@ impl Wanted {
             carried.not_taken = done.not_taken;
         }
         if let Some(failed) = failed.filter(|_| carried.queue.is_empty()) {
-            // Nobody knows what became of the turn before them.
-            carried.queue = failed.carried().queue.held();
+            carried.queue = left_waiting(&carried.said, &failed.session().view());
         }
         let chat = ground.open(carried).await;
         chat.map_err(|error| Unopened::Failed(Arc::from(format!("{error:#}"))))
@@ -1306,7 +1345,7 @@ mod tests {
             .remember(vec![failed.clone(), ended(open.id(), WorkEnd::Finished)])
             .await;
         // The one that is open here is told of by itself.
-        assert_eq!(chats.watch().borrow().done, [failed.clone()]);
+        assert_eq!(chats.watch().borrow().done, std::slice::from_ref(&failed));
         chats.remember(vec![ended(&other, WorkEnd::Finished)]).await;
         assert_eq!(chats.watch().borrow().done, [failed]);
 

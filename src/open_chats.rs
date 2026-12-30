@@ -22,12 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::pictures::{self, ChatPictures, PicturesConfig};
 use acton_ai::prelude::ActonAI;
 use acton_ai::session::sessions::Session;
-use acton_ai::session::view::View;
+use acton_ai::session::view::{Leaving, View};
 use acton_ai::shell::ShellOptions;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
@@ -733,6 +734,13 @@ pub(crate) fn child(
         .with_context(|| format!("the actor `{name}` could not be named"))
 }
 
+/// Whether something ends before its time when the chat is closed now. What
+/// only waits does not.
+#[must_use]
+pub const fn cuts_something_short(leaving: &Leaving) -> bool {
+    leaving.turn.is_some() || leaving.command.is_some() || leaving.questions > 0
+}
+
 impl Chat {
     /// Which opening of a chat this is.
     #[must_use]
@@ -834,6 +842,20 @@ impl Chat {
     #[must_use]
     pub fn session(&self) -> Session {
         self.standing.borrow().open.session.clone()
+    }
+
+    /// What the chat itself is set to, as far as it is kept with it.
+    #[must_use]
+    pub fn own(&self) -> ConversationSettings {
+        own_model::kept(&self.session().view().settings.own)
+    }
+
+    /// What closing the chat now would cut short. `None` when that is
+    /// nothing. What only waits is kept with the chat.
+    #[must_use]
+    pub fn at_work(&self) -> Option<Leaving> {
+        let view = self.bridge.feed.published().borrow();
+        view.leaving.clone().filter(cuts_something_short)
     }
 
     /// The chat as it stands, for an engine that takes it over. See
