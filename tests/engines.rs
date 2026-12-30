@@ -10,10 +10,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::mention::{Coverage, Looking};
 use acton_ai::messages::Usage;
 use acton_ai_desktop::chat::{ChatView, Consent, Intent as ChatIntent};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, Source, ToolSetup};
-use acton_ai_desktop::engines::{Came, Engines, EnginesNow, Loses, NotHere, ToOpen, Way, Wish};
+use acton_ai_desktop::engines::{
+    self, Came, Engines, EnginesNow, GoTo, Loses, NotHere, Opening, Questions, ToOpen, Way, Wish,
+};
 use acton_ai_desktop::evals::desk::Intent as EvalsIntent;
 use acton_ai_desktop::evals::plan::Choice;
 use acton_ai_desktop::evals::state::{EvalsView, Stage};
@@ -324,8 +327,13 @@ async fn an_engine_goes_on_for_its_kept_questions() -> anyhow::Result<()> {
         project.path().join("cases.jsonl"),
         "{\"id\":\"count\",\"input\":\"How many?\",\"expect\":{\"contains\":[\"three\"]}}\n",
     )?;
-    let (engines, _) = rig.engines(&here).await?;
+    let (engines, stays) = rig.engines(&here).await?;
     let way = engines.way();
+    let beside = |now: &EnginesNow| {
+        let others = now.questions_beside(stays.chat.engine());
+        let others = others.into_iter().map(|(at, how)| (at.clone(), how));
+        others.collect::<Vec<_>>()
+    };
     let one = rig.open(&way, &there).await?;
     let mut evals = one.opened.engine.evals().context("it works in a folder")?;
     let mut comes_to = async |what: &str, wanted: fn(&EvalsView) -> bool| {
@@ -358,13 +366,18 @@ async fn an_engine_goes_on_for_its_kept_questions() -> anyhow::Result<()> {
     one.opened.engine.chats().leave(one.chat.id()).await;
     assert!(!is_open(&engines.chats().borrow(), &one.chat));
     comes_to("the end", |view| matches!(view.stage, Stage::Over { .. })).await?;
-    assert_eq!(way.watch().borrow().engines.len(), 2);
+    // Whoever is in the other folder is told where the result waits.
+    let waits = [(there.clone(), Questions::Answered)];
+    let now = until(&way, "a result", |now| beside(now) == waits).await?;
+    assert_eq!(now.engines.len(), 2);
+    assert_eq!(now.questions_beside(one.chat.engine()), []);
 
     intents.send(EvalsIntent::Choose(Choice {
         times: 2,
         ..Choice::default()
     }));
-    until(&way, "one engine", |now| now.engines.len() == 1).await?;
+    let now = until(&way, "one engine", |now| now.engines.len() == 1).await?;
+    assert_eq!(beside(&now), []);
     engines.shutdown().await;
     rig.close().await
 }
@@ -470,6 +483,114 @@ async fn a_chat_in_another_folder_is_gone_to_with_its_folder() -> anyhow::Result
         "{closed:?}"
     );
     engines.shutdown().await;
+    rig.close().await
+}
+
+/// The names of the files that `came`'s engine finds for `part`.
+async fn files(came: &Came, part: &str) -> anyhow::Result<Vec<String>> {
+    let mut mentions = came.opened.engine.mentions().context("it has files")?;
+    mentions.intents.send(Looking::For(part.to_owned()));
+    let waiting = async {
+        loop {
+            let found = mentions.feed.latest();
+            if let Some(found) = found.filter(|found| found.coverage == Coverage::Whole) {
+                return Ok(found.matches.into_iter().map(|one| one.insert).collect());
+            }
+            anyhow::ensure!(mentions.feed.changed().await, "the files went away");
+        }
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?
+}
+
+/// Whoever goes to a chat shows what is beside it as well: the folder, the
+/// files in it and the model. All of that is of the chat's own engine, also
+/// when the chat was open already.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_goes_to_a_chat_has_all_of_its_engine() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![hello()], "").await?;
+    let ((a, here), (b, there)) = (folder()?, folder()?);
+    std::fs::write(a.path().join("plan-here.md"), "one")?;
+    std::fs::write(b.path().join("plan-there.md"), "two")?;
+    let (engines, one) = rig.engines(&here).await?;
+    let way = engines.way();
+    rig.set_up("other", "")?;
+    let kept = rig.new_chat();
+    let two = came(way.go_to(GoTo::Wish(rig.wish(&there, &kept))).await)?;
+    let front = |came: &Came| {
+        let now = engines.chats().borrow().clone();
+        now.in_front().map(|chat| chat.id().clone()) == Some(came.chat.id().clone())
+    };
+    assert!(front(&two));
+    ask(&two.chat).await?;
+
+    let to_open = |came: &Came| GoTo::Open(came.chat.id().clone(), rig.source());
+    let first = came(way.go_to(to_open(&one)).await)?;
+    assert!(same(&first, &one) && front(&one));
+    assert_eq!(first.folder, here);
+    assert_eq!(first.opened.engine.answering().0, "local");
+    assert_eq!(files(&first, "plan").await?, ["@plan-here.md"]);
+
+    // The list of saved chats does not say that this one is open, and the
+    // folder that somebody has in mind for it is not the one it works in.
+    let listed = Wish {
+        chat: rig.saved(&kept).await?,
+        ..rig.wish(&here, &kept)
+    };
+    let second = came(way.go_to(GoTo::Wish(listed)).await)?;
+    assert!(same(&second, &two) && front(&two));
+    assert_eq!(second.chat.id(), two.chat.id());
+    assert_eq!(second.folder, there);
+    assert_eq!(second.opened.engine.answering().0, "other");
+    assert_eq!(files(&second, "plan").await?, ["@plan-there.md"]);
+    assert_eq!(way.watch().borrow().engines.len(), 2);
+    engines.shutdown().await;
+    rig.close().await
+}
+
+/// A front end that shows no chat yet asks and returns to its own work. It
+/// has the engines when they are there, and a folder's next engine later
+/// without the others noticing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_end_begins_without_waiting() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![hello()], "").await?;
+    let ((_a, here), (_b, there)) = (folder()?, folder()?);
+    let workers = tokio::runtime::Handle::current();
+    let began = async |opening: Opening| {
+        let Opening::Starting(starting) = opening else {
+            anyhow::bail!("the setup is right");
+        };
+        let began = tokio::time::timeout(PATIENCE, starting.engine.opened()).await?;
+        began.map_err(|problem| anyhow::anyhow!("{problem:?}"))
+    };
+    let first = rig.wish(&here, &rig.new_chat());
+    let first = began(engines::begin(first, None, &workers, None)).await?;
+    let engines = first.engines.context("nobody had engines before")?;
+    let way = engines.way();
+    let two = rig.open(&way, &there).await?;
+    ask(&two.chat).await?;
+
+    // The chat that is carried over does not stand in its own way.
+    say(&two.chat);
+    rig.set_up("other", "")?;
+    let wish = Wish {
+        chat: ToOpen::from(two.chat.carried().for_another_model()),
+        ..rig.wish(&there, &rig.new_chat())
+    };
+    let next = way.begin(wish, Some(two.chat.id().clone()), &workers);
+    let next = began(next).await?;
+    assert!(next.engines.is_none(), "they are the same engines");
+    assert!(!same(&next.came, &two));
+    assert_eq!(next.came.opened.engine.answering().0, "other");
+    let now = way.watch().borrow().clone();
+    let stays = now.in_folder(&here).context("the first one runs")?;
+    assert!(Arc::ptr_eq(stays, &first.came.opened));
+
+    // A setup that cannot be read is said at once, and ends what was there.
+    rig.write("default_provider = 3")?;
+    let wish = rig.wish(&here, &rig.new_chat());
+    let refused = engines::begin(wish, Some(engines), &workers, None);
+    assert!(matches!(refused, Opening::Refused(_)));
+    until(&way, "no engine", |now| now.engines.is_empty()).await?;
     rig.close().await
 }
 
