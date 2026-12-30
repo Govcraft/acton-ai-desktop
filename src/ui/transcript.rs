@@ -37,7 +37,7 @@ use super::sent;
 use super::skills;
 use super::turns::{self, Answer, Turn};
 use crate::chat::{
-    Ending, EntryId, LiveView, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
+    Ending, EntryId, LiveView, Receipt, Retry, Row, RunningView, Said, Step, ToolCall, WentWithout,
 };
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -649,11 +649,14 @@ fn broke_off(row: &Row, how: &str) -> String {
         .into_iter()
         .chain(format::tool_count(&row.tools))
         .chain(format::who_answered(&row.asked_of, row.stand_in.as_deref()))
-        .chain(
-            row.receipt
-                .as_ref()
-                .map(|receipt| format!("at least {}", format::used(receipt))),
-        )
+        .chain(row.receipt.as_ref().map(|receipt| {
+            // One that was saved before the library said so itself is a
+            // least all the same.
+            format::used(&Receipt {
+                incomplete: true,
+                ..receipt.clone()
+            })
+        }))
         .chain(turn.map(|turn| format!("turn `{}`", format::id_tail(&turn.to_string()))))
         .collect();
     let took = (!took.is_empty()).then(|| took.join(" · "));
@@ -789,7 +792,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::chat::{Receipt, Role};
+    use crate::chat::Role;
 
     fn answer(ending: Ending, receipt: Option<Receipt>) -> Row {
         Row {
@@ -808,6 +811,7 @@ mod tests {
                 input_tokens: 14_210,
                 cached_tokens: 0,
                 output_tokens: 1_932,
+                incomplete: false,
                 turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                 cap: None,
                 bill: Bill::default(),
@@ -850,6 +854,7 @@ mod tests {
                     input_tokens: 14_210,
                     cached_tokens: 0,
                     output_tokens: 1_932,
+                    incomplete: false,
                     turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
                     cap: None,
                     bill: Bill::default(),
@@ -926,6 +931,7 @@ mod tests {
             input_tokens: 1_200,
             output_tokens: 34,
             cached_tokens: 0,
+            incomplete: false,
             turn: Arc::from(turn.to_string()),
             cap: None,
             bill: Bill::default(),
@@ -933,6 +939,12 @@ mod tests {
         });
         let line = receipt_line(&stopped).expect("it broke off");
         assert!(line.contains("· at least 1,200 in, 34 out ·"), "{line}");
+        // And says when there are none.
+        if let Some(receipt) = &mut stopped.receipt {
+            (receipt.input_tokens, receipt.output_tokens) = (0, 0);
+        }
+        let line = receipt_line(&stopped).expect("it broke off");
+        assert!(line.contains("· qwen3:8b · tokens not known ·"), "{line}");
         // Too short to be a figure.
         let at_once = Some(Duration::from_millis(40));
         assert_eq!(
@@ -967,6 +979,7 @@ mod tests {
                 input_tokens: 20,
                 output_tokens: 7,
                 cached_tokens: 0,
+                incomplete: false,
                 turn: Arc::default(),
                 cap: None,
                 bill: Bill::default(),

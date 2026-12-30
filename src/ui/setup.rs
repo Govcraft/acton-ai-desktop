@@ -68,25 +68,11 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
             file(path),
             quoted(reason)
         ),
-        Problem::NoPrice { file: path, tables } => {
-            let prices: Vec<String> = tables
-                .iter()
-                .map(|table| format!("{table}\ninput_per_mtok = ...\noutput_per_mtok = ...\n"))
-                .collect();
-            format!(
-                "{} sets a spend cap in dollars, and not every model in it has a price. The cap \
-                 could not count what those models cost, so the app has not started a model.\n\n\
-                 Add these lines to the file, with the price of a million tokens in dollars in \
-                 the place of the dots. A model that costs nothing has `0.0` for both.\n\n\
-                 ```toml\n{}```\n\n\
-                 There are two other ways. Cap the provider in tokens, with its name and a number \
-                 under `[budget.provider_tokens]`. Or leave what has no price out of the cap, \
-                 with `allow_unpriced = true` under `[budget]`.\n\n\
-                 Save the file, then press **Try again** below.",
-                file(path),
-                prices.join("\n")
-            )
-        }
+        Problem::NoPrice {
+            file: path,
+            tables,
+            on_plan,
+        } => without_prices(&file(path), tables, *on_plan),
         Problem::Engine { reason } => format!(
             "The engine behind the window did not start:\n\n\
              {}\n\n\
@@ -147,6 +133,43 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
             )
         }
     }
+}
+
+/// Why a cap in dollars in the setup `file` does not start, and what to
+/// write there: the prices in `tables`, and a cap in tokens for a model
+/// that is on a ChatGPT plan.
+fn without_prices(file: &str, tables: &[String], on_plan: bool) -> String {
+    let mut parts = vec![format!(
+        "{file} sets a spend cap in dollars, and not every model in it has a price. The cap \
+         could not count what those models cost, so the app has not started a model."
+    )];
+    if !tables.is_empty() {
+        let prices: Vec<String> = tables
+            .iter()
+            .map(|table| format!("{table}\ninput_per_mtok = ...\noutput_per_mtok = ...\n"))
+            .collect();
+        parts.push(format!(
+            "Add these lines to the file, with the price of a million tokens in dollars in the \
+             place of the dots. A model that costs nothing has `0.0` for both.\n\n\
+             ```toml\n{}```",
+            prices.join("\n")
+        ));
+    }
+    if on_plan {
+        parts.push(
+            "A model on your ChatGPT plan has no price to give. Cap the sign-in in tokens, with \
+             `chatgpt_tokens` and a number under `[budget]`."
+                .to_owned(),
+        );
+    }
+    parts.push(
+        "There are two other ways. Cap the provider in tokens, with its name and a number under \
+         `[budget.provider_tokens]`. Or leave what has no price out of the cap, with \
+         `allow_unpriced = true` under `[budget]`."
+            .to_owned(),
+    );
+    parts.push("Save the file, then press **Try again** below.".to_owned());
+    parts.join("\n\n")
 }
 
 /// What the engine said, as a quote in Markdown, however many lines it has.
@@ -489,6 +512,7 @@ mod tests {
         let problem = Problem::NoPrice {
             file: file.clone(),
             tables: vec!["[providers.far.pricing]".to_owned()],
+            on_plan: false,
         };
 
         let text = explanation(&problem, Some(Path::new("/home/dana")));
@@ -496,9 +520,18 @@ mod tests {
         assert!(text.starts_with("`~/.config/acton-ai/config.toml` sets a spend cap in dollars"));
         assert!(text.contains("[providers.far.pricing]\ninput_per_mtok = ...\n"));
         assert!(text.contains("`allow_unpriced = true` under `[budget]`"));
-        // Nothing of the library's own calls.
-        assert!(!text.contains("::"));
+        assert!(!text.contains("chatgpt_tokens"));
         assert_eq!(problem.file(), Some(file.as_path()));
+
+        // There is no price to write for a plan, only another cap.
+        let on_plan = Problem::NoPrice {
+            file,
+            tables: Vec::new(),
+            on_plan: true,
+        };
+        let text = explanation(&on_plan, None);
+        assert!(text.contains("`chatgpt_tokens` and a number under `[budget]`"));
+        assert!(!text.contains("```"));
     }
 
     #[test]

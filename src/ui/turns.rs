@@ -1083,6 +1083,7 @@ mod tests {
                 input_tokens: 1,
                 cached_tokens: 0,
                 output_tokens: 1,
+                incomplete: false,
                 turn: Arc::from(name),
                 cap: None,
                 bill: acton_ai::session::note::Bill::default(),

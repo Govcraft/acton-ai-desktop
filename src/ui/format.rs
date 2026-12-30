@@ -310,20 +310,39 @@ pub fn receipt(receipt: &Receipt) -> String {
     format!("{} · {}", took(receipt.elapsed), used(receipt))
 }
 
-/// The same without the time: `14,210 in, 1,932 out · $0.0421`.
-#[must_use]
-pub fn used(receipt: &Receipt) -> String {
+/// The tokens of a receipt: `14,210 in, 1,932 out`. Where the turn used more
+/// than that and nobody says how much, they are named as the least it was,
+/// and no tokens at all as not known.
+fn tokens(receipt: &Receipt) -> String {
+    let least = match (
+        receipt.incomplete,
+        receipt.input_tokens,
+        receipt.output_tokens,
+    ) {
+        (true, 0, 0) => return "tokens not known".to_owned(),
+        (true, ..) => "at least ",
+        (false, ..) => "",
+    };
     let cached = match receipt.cached_tokens {
         0 => String::new(),
         cached => format!(" ({} from cache)", count(cached)),
     };
+    format!(
+        "{least}{} in{cached}, {} out",
+        count(receipt.input_tokens),
+        count(receipt.output_tokens),
+    )
+}
+
+/// The same without the time: `14,210 in, 1,932 out · $0.0421`.
+#[must_use]
+pub fn used(receipt: &Receipt) -> String {
     let capped = receipt
         .cap
         .map_or_else(String::new, |cap| format!(" · {}", token_cap(cap)));
     format!(
-        "{} in{cached}, {} out{}{}{capped}{}",
-        count(receipt.input_tokens),
-        count(receipt.output_tokens),
+        "{}{}{}{capped}{}",
+        tokens(receipt),
         cost_of(receipt).map_or_else(String::new, |cost| format!(" · {cost}")),
         agents(receipt.agents, receipt.bill.cost)
             .map_or_else(String::new, |agents| format!(" · {agents}")),
@@ -2291,6 +2310,7 @@ mod tests {
             input_tokens: 14_210,
             cached_tokens: 0,
             output_tokens: 1_932,
+            incomplete: false,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             cap: None,
             bill: Bill::default(),
@@ -2298,6 +2318,27 @@ mod tests {
         });
 
         assert_eq!(receipt, "38s · 14,210 in, 1,932 out");
+    }
+
+    #[test]
+    fn tokens_nobody_counted_are_never_shown_as_none() {
+        let of = |incomplete, input_tokens, output_tokens| {
+            used(&Receipt {
+                elapsed: Duration::ZERO,
+                input_tokens,
+                cached_tokens: 0,
+                output_tokens,
+                incomplete,
+                turn: Arc::default(),
+                cap: None,
+                bill: Bill::default(),
+                agents: Agents::default(),
+            })
+        };
+        assert_eq!(of(false, 1_200, 34), "1,200 in, 34 out");
+        assert_eq!(of(true, 1_200, 34), "at least 1,200 in, 34 out");
+        assert_eq!(of(true, 1_200, 0), "at least 1,200 in, 0 out");
+        assert_eq!(of(true, 0, 0), "tokens not known");
     }
 
     #[test]
@@ -2332,6 +2373,7 @@ mod tests {
             input_tokens: 14_210,
             cached_tokens: 0,
             output_tokens: 1_932,
+            incomplete: false,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             cap: None,
             bill,
@@ -2347,6 +2389,7 @@ mod tests {
                 input_tokens: 0,
                 cached_tokens: 0,
                 output_tokens: 0,
+                incomplete: false,
                 turn: Arc::default(),
                 cap: None,
                 bill: Bill::of(cost, None).at_least(at_least),
@@ -2513,6 +2556,7 @@ mod tests {
             input_tokens: 23_480,
             cached_tokens: 21_172,
             output_tokens: 602,
+            incomplete: false,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             cap: None,
             bill: Bill::default(),
@@ -3235,6 +3279,7 @@ mod tests {
             input_tokens: 14_210,
             cached_tokens: 0,
             output_tokens: 1_932,
+            incomplete: false,
             turn: Arc::from("turn_01h455vb4pex5vsknk084sn02q"),
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
             bill: Bill::default(),

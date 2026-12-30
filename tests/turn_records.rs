@@ -174,8 +174,10 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     .await?;
     let stopped = &view.settled[3];
     assert_eq!(stopped.ending, Ending::Stopped);
-    // It has no receipt, and yet says what is known of what it took.
-    assert_eq!(stopped.receipt, None);
+    // Nobody counted its tokens, and yet it says what else is known of it.
+    let took = stopped.receipt.as_ref().ok_or("no receipt")?;
+    assert!(took.incomplete, "{took:?}");
+    assert_eq!((took.input_tokens, took.output_tokens), (0, 0));
     assert!(stopped.elapsed.is_some(), "{stopped:?}");
     assert!(!stopped.asked_of.is_empty(), "{stopped:?}");
     // The answered one came with the chat, which keeps its time too.
