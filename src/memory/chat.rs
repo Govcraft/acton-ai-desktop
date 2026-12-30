@@ -1,9 +1,10 @@
-//! The engine's actors behind the memory of one chat, and what the app
+//! The engine's actors behind the memory of its chats, and what the app
 //! asks them.
 //!
-//! One keeps the facts and one knows what this chat's model has been told
-//! of them. Both are the engine's. Everything here waits for an answer, so
-//! it is called as the engine starts and stops, and never in an actor's
+//! One keeps the facts of the project ([`ProjectFacts`]), for every chat
+//! about it. Each chat has one of its own that knows what its model has been
+//! told of them ([`Remembering`]). Everything here waits for an answer, so it
+//! is called as an engine or a chat starts and stops, and never in an actor's
 //! handler.
 
 use std::path::{Path, PathBuf};
@@ -40,11 +41,17 @@ pub struct ForChat {
     pub window: Option<ContextWindow>,
 }
 
+/// The facts of one project, for every chat about it. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct ProjectFacts {
+    /// The engine's actor that keeps them.
+    store: ActorHandle,
+    project: Project,
+}
+
 /// The memory of one chat. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Remembering {
-    /// The engine's actor that keeps the facts.
-    facts: ActorHandle,
     /// The engine's actor that knows what this chat was told.
     chat: ActorHandle,
     /// What the chat was told when it was opened.
@@ -53,7 +60,7 @@ pub struct Remembering {
     project: Arc<Path>,
 }
 
-/// Opens the facts of the project `folder` belongs to, for one chat.
+/// Opens the facts of the project `folder` belongs to.
 ///
 /// # Errors
 ///
@@ -64,24 +71,45 @@ pub async fn open(
     secrets: SecretSource,
     time: TimeSource,
     folder: &Path,
-    chat: ForChat,
-) -> Result<Remembering, String> {
+) -> Result<ProjectFacts, String> {
     let project = Project::of_folder(folder)
         .map_err(|error| format!("the project's folder could not be found: {error}"))?;
     let store = FactStore::start_with_time_source(runtime, facts, secrets, time)
         .await
         .map_err(|error| error.to_string())?;
-    match told(runtime, &store, &project, chat).await {
-        Ok((chat, told)) => Ok(Remembering {
-            facts: store,
+    Ok(ProjectFacts { store, project })
+}
+
+impl ProjectFacts {
+    /// The memory of one chat about the project, which is told of the facts
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// Says why the chat cannot be told of them. Nothing of the chat's is
+    /// left running then.
+    pub async fn told_to(
+        &self,
+        runtime: &mut ActorRuntime,
+        chat: ForChat,
+    ) -> Result<Remembering, String> {
+        let (chat, told) = told(runtime, &self.store, &self.project, chat).await?;
+        Ok(Remembering {
             chat,
             told: Arc::new(told),
-            project: Arc::from(project.root()),
-        }),
-        Err(why) => {
-            stop(&store).await;
-            Err(why)
-        }
+            project: Arc::from(self.project.root()),
+        })
+    }
+
+    /// The engine's actor that keeps the facts.
+    #[must_use]
+    pub const fn store(&self) -> &ActorHandle {
+        &self.store
+    }
+
+    /// Stops the actor. The chats that ask it have to be closed first.
+    pub async fn close(&self) {
+        stop(&self.store).await;
     }
 }
 
@@ -142,15 +170,8 @@ impl Remembering {
         &self.chat
     }
 
-    /// The engine's actor that keeps the facts.
-    #[must_use]
-    pub const fn store(&self) -> &ActorHandle {
-        &self.facts
-    }
-
-    /// Stops the actors, the one that asks before the one it asks.
+    /// Stops the actor of the chat. The facts stay open for the others.
     pub async fn close(&self) {
         stop(&self.chat).await;
-        stop(&self.facts).await;
     }
 }

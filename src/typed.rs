@@ -46,10 +46,11 @@ const WAIT: Duration = Duration::from_secs(5);
 /// with its messages, the oldest first.
 pub type Elsewhere = Arc<[(ConversationId, Vec<String>)]>;
 
-/// Starts what keeps the typed messages for the chat that `ai` runs. `None`
-/// for a chat that is saved nowhere.
-pub async fn start(ai: &ActonAI, chat: Option<&OpenChat>) -> Option<ActorHandle> {
-    let folder: PathBuf = chat?.typed()?;
+/// Starts what keeps the typed messages for the chats that `ai` runs, in the
+/// place `chat` knows. It is the same one for every saved chat. `None` where
+/// chats are saved nowhere.
+pub async fn start(ai: &ActonAI, chat: &OpenChat) -> Option<ActorHandle> {
+    let folder: PathBuf = chat.typed()?;
     Some(TypedMessages::start(ai.runtime(), folder, ai.secret_source()).await)
 }
 

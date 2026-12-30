@@ -318,16 +318,14 @@ pub struct Books {
 }
 
 impl Books {
-    /// The books of an engine, and where its count stands as it starts:
-    /// at nothing, where the engines before it in this run left it, or
-    /// where a ledger file left it.
+    /// The books of an engine. Its count starts at nothing, where the
+    /// engines before it in this run left it, or where a ledger file left it.
     ///
     /// `None` for an engine that keeps no count. There is nothing to ask
     /// such an engine after a turn.
-    pub async fn open(ai: &ActonAI) -> Option<(Self, Counted)> {
+    pub async fn open(ai: &ActonAI) -> Option<Self> {
         let books = Self { ai: ai.clone() };
-        let counted = books.count().await?;
-        Some((books, counted))
+        books.count().await.map(|_| books)
     }
 
     /// Where the count stands now. `None` when the engine did not say,

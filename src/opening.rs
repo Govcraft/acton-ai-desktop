@@ -26,6 +26,7 @@ use acton_ai::conversation::Conversation;
 use acton_ai::memory::MemoryTools;
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActonAI;
+use acton_ai::record::MemoryUse;
 use acton_ai::session::asked::Presence;
 use acton_ai::session::chat::{CLOSE_LIMIT, SessionClosed};
 use acton_ai::session::row;
@@ -211,7 +212,8 @@ impl Opener {
         let recording = match (&self.records, &self.chat, &saved_as) {
             (Some(records), Some(chat), Some(id)) => {
                 let keeps_tool_work = conversation.keeps_tool_rounds();
-                records.of(chat, id, keeps_tool_work).await
+                let told = remembers.map(|memory| MemoryUse::of(memory.told()));
+                records.of(chat, id, keeps_tool_work, told).await
             }
             _ => Recording::default(),
         };
