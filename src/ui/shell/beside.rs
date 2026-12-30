@@ -146,6 +146,19 @@ async fn open(chats: &Chats, carried: Carried, opens: OpensHere) -> Result<Came,
     Ok(Came { chat, awaits })
 }
 
+impl From<Unsaid> for Brought {
+    /// For a window that works in the folder it was written in.
+    fn from(written: Unsaid) -> Self {
+        Self {
+            draft: written.text,
+            dropped: written.dropped,
+            pictures: written.pictures,
+            names: written.names,
+            ..Self::default()
+        }
+    }
+}
+
 /// What was written in a chat, for the window that shows it next.
 ///
 /// What the text names behind an `@` was picked in the folder it was written
@@ -156,25 +169,14 @@ pub(super) async fn words(
     here: Option<&Path>,
     cx: &mut AsyncWindowContext,
 ) -> Brought {
-    let Unsaid {
-        text,
-        dropped,
-        mentions,
-        pictures,
-        names,
-        folder: before,
-    } = written;
+    let before = written.folder.clone();
     let looking = (before.is_some() && before.as_deref() != here).then(|| {
-        let text = text.clone();
+        let (text, mentions) = (written.text.clone(), written.mentions.clone());
         cx.background_spawn(async move { taken(&text, &mentions, before.as_deref()) })
     });
     let mut brought = Brought {
-        draft: text,
-        dropped,
-        pictures,
-        names,
         back,
-        ..Brought::default()
+        ..Brought::from(written)
     };
     if let Some(looking) = looking {
         brought.takes(looking.await);
@@ -371,8 +373,8 @@ impl Shell {
             written_in,
             written,
         } = from;
-        self.put_by.take(&to);
-        self.put_by.put(written_in, written);
+        let along = self.put_by.turns(written_in, written, &to);
+        let brought = along.map_or(brought, Brought::from);
         self.awaited.retain(|id, _| now.opened(id).is_some());
         let awaits = self.awaited.remove(&id).unwrap_or(awaits);
         self.awaited.insert(left.clone(), before);
