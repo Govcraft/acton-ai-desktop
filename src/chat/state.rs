@@ -35,7 +35,7 @@ use crate::own_command::{Line, Output, Ran};
 use crate::plan_first::Guard;
 use crate::records::News;
 use crate::trust::Changes;
-use crate::typed::Elsewhere;
+use crate::typed::{Elsewhere, LeftUnsent};
 
 /// How long a question has to be on screen before an answer to it counts.
 ///
@@ -553,6 +553,9 @@ pub struct ChatView {
     /// What the person typed in the other chats they look for a message in.
     /// `None` until that is read, and while they look for none.
     pub typed_elsewhere: Option<Elsewhere>,
+    /// What was written and not sent when the chats were last open, in this
+    /// one and in which others, and whether keeping that goes wrong.
+    pub unsent: LeftUnsent,
     /// The turn the person holds to checks, and what came of that. `None`
     /// where no turn can be: its record is needed for it.
     pub check: Option<Checking>,

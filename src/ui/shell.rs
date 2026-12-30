@@ -7,14 +7,18 @@
 use std::time::{Duration, Instant};
 
 use acton_ai::attention::Standing;
+use acton_ai::input::SavedUnsent;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, AsyncWindowContext, Context, Div, Entity, SharedString, Task, WeakEntity,
+    Window, div, px,
+};
 
 use super::account::Picked;
 use super::named::taken;
-use super::put_by::{PutBy, Unsaid, WrittenIn};
+use super::put_by::{self, PutBy, Unsaid, WrittenIn};
 use super::setup::{Before, TryAgain};
 use super::window::{
     Answering, Behind, Brought, ChatAllowed, ChatPicked, Chats, EngineNeeded, FolderChosen,
@@ -268,6 +272,45 @@ impl Shell {
         self.folder = chrome::folder_named(self.start.folder.as_deref().ok());
     }
 
+    /// Brings what the engine kept of a chat to its message box, unless the
+    /// window knows better.
+    async fn bring_back(this: &WeakEntity<Self>, kept: &SavedUnsent, cx: &mut AsyncWindowContext) {
+        let folder = this.update(cx, |this, _| {
+            let folder = this.start.folder.as_ref().ok().cloned();
+            this.brought.is_nothing().then_some(folder)
+        });
+        let Ok(Some(folder)) = folder else {
+            return;
+        };
+        let Unsaid {
+            text,
+            dropped,
+            mentions,
+            pictures,
+            folder: before,
+            ..
+        } = Unsaid::from(&kept.unsent);
+        let looking = (before.is_some() && before != folder).then(|| {
+            let text = text.clone();
+            cx.background_spawn(async move { taken(&text, &mentions, before.as_deref()) })
+        });
+        let taken = match looking {
+            Some(looking) => Some(looking.await),
+            None => None,
+        };
+        let back = put_by::back(kept);
+        let _ = this.update(cx, |this, _| {
+            let brought = &mut this.brought;
+            brought.draft = text;
+            brought.dropped = dropped;
+            brought.pictures = pictures;
+            brought.back = Some(back);
+            if let Some(taken) = taken {
+                brought.takes(taken);
+            }
+        });
+    }
+
     /// What a window brings along for the chat it has.
     fn the_same_chat(chat: &ChatWindow, cx: &App) -> Brought {
         let draft = chat.draft(cx);
@@ -280,6 +323,7 @@ impl Shell {
             typed: chat.sent_here(),
             at: chat.stands_at(),
             setting: chat.typed_setting(cx),
+            stays: true,
             ..Brought::default()
         }
     }
@@ -522,10 +566,15 @@ impl Shell {
         });
 
         let engine = cx.spawn_in(window, async move |this, cx| {
-            let opened = engine.opened().await;
+            let mut opened = engine.opened().await;
             // What the person had written is there before the window is.
             if let Ok(Some(naming)) = this.update(cx, |this, _| this.naming.take()) {
                 naming.await;
+            }
+            let kept = opened.as_mut().ok();
+            let kept = kept.and_then(|opened| opened.bridge.feed.latest().unsent.here);
+            if let Some(kept) = kept {
+                Self::bring_back(&this, &kept, cx).await;
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.screen = match opened {

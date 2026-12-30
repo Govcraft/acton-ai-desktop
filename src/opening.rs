@@ -42,7 +42,7 @@ use crate::library::{NotOpened, OpenChat, Taken};
 use crate::memory::Remembering;
 use crate::plan_first::Guard;
 use crate::records::{self, Recording};
-use crate::typed::Typing;
+use crate::typed::{Said, Typing};
 
 /// The chat as it is open now.
 #[derive(Clone, Debug)]
@@ -215,9 +215,20 @@ impl Opener {
             }
             _ => Recording::default(),
         };
+        let said = match taken {
+            Some(taken) if before.rows.is_empty() && taken.says_nothing() => {
+                if nth == 0 {
+                    Said::Nothing
+                } else {
+                    Said::NothingAnyMore
+                }
+            }
+            _ => Said::Something,
+        };
         let typing = match (&self.typed, &saved_as) {
             (Some(typed), Some(id)) => {
-                Typing::of(typed, id, before.saved_as.as_ref(), &before.rows).await
+                let from = before.saved_as.as_ref();
+                Typing::of(typed, id, from, &before.rows, said).await
             }
             _ => Typing::default(),
         };

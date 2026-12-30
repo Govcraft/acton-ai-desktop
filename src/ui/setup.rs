@@ -162,12 +162,15 @@ fn without_prices(file: &str, tables: &[String], on_plan: bool) -> String {
                 .to_owned(),
         );
     }
-    parts.push(
+    parts.push(if tables.is_empty() {
+        "Or leave what has no price out of the cap, with `allow_unpriced = true` under `[budget]`."
+            .to_owned()
+    } else {
         "There are two other ways. Cap the provider in tokens, with its name and a number under \
          `[budget.provider_tokens]`. Or leave what has no price out of the cap, with \
          `allow_unpriced = true` under `[budget]`."
-            .to_owned(),
-    );
+            .to_owned()
+    });
     parts.push("Save the file, then press **Try again** below.".to_owned());
     parts.join("\n\n")
 }
