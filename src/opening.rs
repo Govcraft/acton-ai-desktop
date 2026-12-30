@@ -160,7 +160,9 @@ impl Opener {
             Some(memory) => memory.told().resume(before.messages),
             None => before.messages,
         };
-        let conversation = self.ai.conversation();
+        // Near a cap a chat waits for the requests that are on their way,
+        // whether anybody looks at it or not.
+        let conversation = self.ai.conversation().wait_for_room();
         let conversation = match &saved_as {
             Some(id) => conversation.with_id(id.clone()),
             None => conversation,

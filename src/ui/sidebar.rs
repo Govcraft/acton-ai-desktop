@@ -18,9 +18,9 @@ use super::copy::CopyButton;
 use super::found::{self, Finding, Found};
 use super::put_by::WrittenIn;
 use super::window::{ChatWindow, StopTurn, Way};
-use super::{calling, format, others, scrolls};
+use super::{calling, format, scrolls};
 use crate::library::{ChatId, LibraryView, Listed};
-use crate::open_chats::{OpenId, OpenNow, Stands};
+use crate::open_chats::{OpenId, OpenNow, OpenOne, Stands};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
 /// Everything the list shows.
@@ -49,7 +49,7 @@ pub(super) struct Shown<'a> {
     /// How many turns the chat that is open has.
     pub(super) turns: usize,
     /// How the chat that is open stands.
-    pub(super) standing: Standing,
+    pub(super) shows: calling::Shows,
     /// Whether the chat goes back or to another engine just now. It stays
     /// until that is done.
     pub(super) moving: bool,
@@ -80,13 +80,17 @@ pub(super) struct Shown<'a> {
 pub(super) struct Unlisted {
     pub(super) id: OpenId,
     pub(super) name: String,
-    pub(super) standing: Standing,
+    pub(super) shows: calling::Shows,
 }
 
 impl Shown<'_> {
     /// How a chat in the list stands.
-    fn standing_of(&self, chat: &ChatId) -> Standing {
-        self.others.get(chat).copied().unwrap_or_default()
+    fn standing_of(&self, chat: &ChatId) -> calling::Shows {
+        let one = self.open_now.saved(chat);
+        calling::Shows {
+            standing: self.others.get(chat).copied().unwrap_or_default(),
+            for_room: one.is_some_and(OpenOne::waits_for_room),
+        }
     }
 
     /// Whether this engine has the chat open, so that no other window can.
@@ -193,7 +197,7 @@ fn renaming<'a>(shown: &Shown<'a>, chat: &ChatId) -> Option<&'a Entity<InputStat
 /// How the chat stands takes the place of how long it is, while there is
 /// something to say about it.
 fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
-    let state = calling::mark(shown.standing, palette).unwrap_or_else(|| {
+    let state = calling::mark(shown.shows, palette).unwrap_or_else(|| {
         div()
             .min_w_0()
             .truncate()
@@ -362,9 +366,9 @@ fn row(
     let (picked, by_button, asked) = (chat.clone(), chat.clone(), chat.id.clone());
     let renamed = chat.clone();
     let tooltip = shown.opening(chat);
-    let standing = shown.standing_of(&chat.id);
+    let shows = shown.standing_of(&chat.id);
     let works = shown.is_open_here(&chat.id);
-    let meta = if standing != Standing::Quiet {
+    let meta = if shows.standing != Standing::Quiet {
         format::beside_standing(chat)
     } else if works {
         format::chat_meta(chat, shown.now)
@@ -382,7 +386,7 @@ fn row(
         .child(
             h_flex()
                 .gap(space::S3)
-                .children(calling::mark(standing, palette).map(Styled::flex_none))
+                .children(calling::mark(shows, palette).map(Styled::flex_none))
                 .child(
                     div()
                         .min_w_0()
@@ -410,7 +414,7 @@ fn row(
                         .label("Open")
                         .accessibility_label(format!(
                             "Open the chat {name}{}",
-                            others::spoken(standing)
+                            calling::spoken(shows)
                         ))
                         .tooltip(tooltip)
                         .ghost()
@@ -439,7 +443,7 @@ fn row(
                     Button::new(SharedString::from(format!("delete-{}", chat.id)))
                         .label("Delete")
                         .accessibility_label(format!("Delete the chat {name}"))
-                        .tooltip(deleting(works, standing))
+                        .tooltip(deleting(works, shows.standing))
                         .ghost()
                         .small()
                         .disabled(works)
@@ -513,7 +517,7 @@ fn versions(
                 earlier
                     .into_iter()
                     // One that is at work, or has news, is always seen.
-                    .filter(|chat| open || shown.standing_of(&chat.id) != Standing::Quiet)
+                    .filter(|chat| open || shown.standing_of(&chat.id).standing != Standing::Quiet)
                     // Set in, because they belong to the chat above.
                     .map(|chat| {
                         div()
@@ -679,14 +683,14 @@ fn unlisted(chat: &Unlisted, shown: &Shown<'_>, palette: Palette, cx: &Context<C
         .py(space::S3)
         .gap(space::S1)
         .child(name_line(name, Type::UI))
-        .children(calling::mark(chat.standing, palette))
+        .children(calling::mark(chat.shows, palette))
         .child(
             h_flex().ml(-space::S3).child(
                 Button::new(SharedString::from(format!("open-{id}")))
                     .label("Open")
                     .accessibility_label(format!(
                         "Open the chat {name}{}",
-                        others::spoken(chat.standing)
+                        calling::spoken(chat.shows)
                     ))
                     .tooltip("Goes on with this chat, as it is now.")
                     .ghost()

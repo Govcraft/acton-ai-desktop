@@ -1714,7 +1714,7 @@ impl ChatWindow {
             .map(|one| sidebar::Unlisted {
                 id: one.chat.id().clone(),
                 name: self.name_of(&one.chat),
-                standing: one.shows(),
+                shows: one.into(),
             })
             .collect()
     }
@@ -5822,10 +5822,13 @@ impl ChatWindow {
                 chrome::home().as_deref(),
             ),
             turns: self.turns.len(),
-            standing: if self.has_failed() {
-                Stood::Failed
-            } else {
-                self.calls.standing
+            shows: calling::Shows {
+                standing: if self.has_failed() {
+                    Stood::Failed
+                } else {
+                    self.calls.standing
+                },
+                for_room: self.turns.last().is_some_and(Turn::waits_for_room),
             },
             moving: self.is_moving(),
             confirming: self.confirming.as_ref(),

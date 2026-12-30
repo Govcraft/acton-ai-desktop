@@ -137,6 +137,8 @@ The engine counts what the provider is sent and what it writes, and refuses its 
 - The count lasts as long as whatever keeps it. When the file names a `ledger` under `[budget]`, the count is kept there across chats and restarts and never starts again by itself. Without one the app keeps it for as long as it runs: a new chat, another model and another folder all go on from the same count, and closing the app starts it again. The list says which of the two holds.
 - The cap counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own.
 
+**Near a cap, a chat waits.** What a request costs is known when it has ended. So while others are on their way, a request that could cross a cap together with them waits until they have ended, and then goes out by itself. It does so in every chat, whether you look at it or not. The others can be of another chat, in this folder or in another, of a turn that is run again, or of a kept question. Where the answer goes it says "Waits for other requests to finish. Together they could cross the cap.", and the chat's row in the list says "Waits near a cap". `Esc` ends the wait like any other work. A request is refused only once the cap is reached. With a `ledger` nothing waits: a request that could cross the cap is refused, also when the cap is not reached yet.
+
 **What a chat costs.** Where a provider has a price, the app shows dollars. You give the prices, under **price** on the settings page or in your setup file, and the arithmetic is the engine's: the app works out no price itself.
 
 ```toml
@@ -280,7 +282,7 @@ Start something long and go to another window. The app calls you back with a not
 
 You are told once for each, and not at all while the app's window is the one in use. A click on the notification brings the window forward. Some Linux desktops mark the window instead, and there the notification stays until the desktop or you take it away.
 
-The card of the open chat says how it stands: "Working", "Waits on you", and "Finished" or "Failed" when work ended since you were last there. The window's title has a mark for each: `…`, `?`, `✓` and `✗`. Chats that go on while you are in another one have the same in their row of the list. See [Saved chats](#saved-chats).
+The card of the open chat says how it stands: "Working", "Waits near a cap" (see [caps](#change-the-model-and-the-effort)), "Waits on you", and "Finished" or "Failed" when work ended since you were last there. The window's title has a mark for each: `…`, `?`, `✓` and `✗`. Chats that go on while you are in another one have the same in their row of the list. See [Saved chats](#saved-chats).
 
 A notification has a few fixed words and the name of the chat's folder, never what you, the model or a tool wrote, because it can show on a locked screen. A chat in your home folder is not named.
 
@@ -363,7 +365,7 @@ The sidebar lists the saved chats, the one used last first. Each is named by its
 - **Open** goes on with a chat: the window reads it and the model has all of it again. The chat that was open stays saved.
 - **New chat** starts one with nothing in it. It is saved with its first turn.
 - **A chat goes on when you open another one.** The answer keeps arriving, tools and your own `!` command run on, and messages that wait are sent when their turn comes. Open the chat again and you see it as it is by then. Several chats can work at the same time, in one folder or in several. All of them count against the same caps.
-- **The list says how each of them stands**: "Working", "Waits on you", "Finished" or "Failed". The last two stay until you have opened the chat. A new chat that is not saved yet has a row at the top while it works.
+- **The list says how each of them stands**: "Working", "Waits near a cap", "Waits on you", "Finished" or "Failed". The last two stay until you have opened the chat. A new chat that is not saved yet has a row at the top while it works.
 - **A question waits for you in its own chat** and is never answered from another one. A line over the message box names that chat, and **Go to it** leads there. While the app's window is not in use you get a notification for a question, and when a chat has finished or failed.
 - **Chats that work in the same folder can change the same files.** When another chat is at work in the folder while this one is, a line over the message box names it, once, until you press **OK** or that chat is done. A question about a tool that runs in the folder names it too. Nothing is locked, and nothing is refused for it.
 - **Closing the app asks first when something still runs.** So does a model the engine was not started with, because the engine of the chat's folder starts again for it. A card names every chat in which something stops: the answer that is arriving, each tool that runs, your own `!` command, and questions nobody answered. It also names a chat in which a turn was run again and nobody has looked at the result yet, because that is not saved, and each folder whose kept questions are being asked or have a result. "Stay here" changes nothing, and everything goes on while the card is there. What had arrived of an answer is saved, and the text of messages that were waiting is in the message box of their chat.

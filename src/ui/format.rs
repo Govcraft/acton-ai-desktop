@@ -21,7 +21,7 @@ use acton_ai::tools::{HowRead, Source};
 use crate::account::Effort;
 use crate::catalog::{Keeping, Service, Wanted};
 use crate::chat::tools::approved_by_person;
-use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, ToolCall, WentWithout};
+use crate::chat::{Consent, LiveView, NotSent, Progress, Receipt, Step, ToolCall, WentWithout};
 use crate::engine::StartsFrom;
 use crate::library::{Keeps, Listed, NotOpened, Notice, Unsaved};
 use crate::models::{
@@ -722,6 +722,30 @@ pub fn stopping(live: &LiveView) -> String {
         || "Waiting for the engine to confirm.".to_owned(),
         |name| format!("Waiting for {name} to end. What you send next goes after it."),
     )
+}
+
+/// Why nothing moves in a turn, or in its agents, where that is because of a
+/// cap. Whose the other requests are is not known: they can be of this chat's
+/// own agents.
+#[must_use]
+pub fn waits_near_a_cap(live: &LiveView) -> Option<String> {
+    let waits = match (live.step, live.agents_waiting) {
+        (Step::WaitingForRoom, _) => "Waits for other requests".to_owned(),
+        (Step::Stopping, _) | (_, 0) => return None,
+        (_, count) => agents_waiting(count),
+    };
+    Some(format!(
+        "{waits} to finish. Together they could cross the cap."
+    ))
+}
+
+/// How many agents wait until other requests have ended.
+#[must_use]
+pub fn agents_waiting(count: usize) -> String {
+    match count {
+        1 => "1 agent waits for other requests".to_owned(),
+        count => format!("{count} agents wait for other requests"),
+    }
 }
 
 /// The tool of the first call that runs, by its name.
@@ -3664,8 +3688,26 @@ mod tests {
             skills_changed: None,
             without: std::sync::Arc::default(),
             step: crate::chat::Step::Stopping,
+            agents_waiting: 0,
             elapsed: Duration::ZERO,
         };
+        let near_a_cap = |step, agents_waiting| {
+            waits_near_a_cap(&LiveView {
+                step,
+                agents_waiting,
+                ..live(Vec::new())
+            })
+        };
+        assert_eq!(near_a_cap(Step::Working, 0), None);
+        assert_eq!(near_a_cap(Step::Stopping, 1), None);
+        assert_eq!(
+            near_a_cap(Step::WaitingForRoom, 0).as_deref(),
+            Some("Waits for other requests to finish. Together they could cross the cap.")
+        );
+        assert_eq!(
+            near_a_cap(Step::Working, 1).as_deref(),
+            Some("1 agent waits for other requests to finish. Together they could cross the cap.")
+        );
         let nothing = "Waiting for the engine to confirm.";
         assert_eq!(stopping(&live(Vec::new())), nothing);
         let asks = Consent::Asking {

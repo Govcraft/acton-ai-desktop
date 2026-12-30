@@ -196,6 +196,10 @@ impl Turn {
             Answer::Live(live) if live.step == Step::Asking => {
                 format!("{progress} · F6 to answer · Esc stops")
             }
+            Answer::Live(live) if live.agents_waiting > 0 => {
+                let waiting = super::format::agents_waiting(live.agents_waiting);
+                format!("{progress} · {waiting} · Esc stops")
+            }
             _ => format!("{progress} · Esc stops"),
         })
     }
@@ -206,6 +210,12 @@ impl Turn {
     #[must_use]
     pub fn asks(&self) -> bool {
         matches!(&self.answer, Answer::Live(live) if live.step == Step::Asking)
+    }
+
+    /// Whether its next request goes out only once others have ended.
+    #[must_use]
+    pub fn waits_for_room(&self) -> bool {
+        matches!(&self.answer, Answer::Live(live) if live.step == Step::WaitingForRoom)
     }
 
     /// The first question of this turn that waits for the person.
@@ -546,6 +556,7 @@ mod tests {
                 without: Arc::default(),
                 proposal: None,
                 step: Step::Answering,
+                agents_waiting: 0,
                 elapsed: Duration::from_secs(1),
             }),
             running: None,
@@ -759,6 +770,28 @@ mod tests {
         assert_eq!(
             last.status().as_deref(),
             Some("Waiting on you · 0:01 · F6 to answer · Esc stops")
+        );
+
+        // One that waits for other requests goes on by itself.
+        if let Some(live) = running.live.as_mut() {
+            live.step = Step::WaitingForRoom;
+        }
+        let waiting = turns(&running);
+        let last = waiting.last().expect("a turn");
+        assert!(last.waits_for_room() && !last.asks());
+        assert_eq!(
+            last.status().as_deref(),
+            Some("Waiting for other requests · 0:01 · Esc stops")
+        );
+        if let Some(live) = running.live.as_mut() {
+            (live.step, live.agents_waiting) = (Step::Working, 2);
+        }
+        let agents = turns(&running);
+        let last = agents.last().expect("a turn");
+        assert!(!last.waits_for_room(), "its other agents may be at work");
+        assert_eq!(
+            last.status().as_deref(),
+            Some("Running a tool · 0:01 · 2 agents wait for other requests · Esc stops")
         );
 
         // A turn that has ended is doing nothing and asks nothing.

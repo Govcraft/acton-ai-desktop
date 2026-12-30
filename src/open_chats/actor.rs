@@ -78,6 +78,9 @@ pub struct OpenOne {
     pub stands: Stands,
     /// How its work stands, for a mark beside its name.
     pub standing: Standing,
+    /// Whether its turn waits until other requests have ended. See
+    /// [`waits_for_room`](Self::waits_for_room).
+    for_room: bool,
     /// How the turns stand that are run again beside it. `None` when there
     /// are none, or the person is in the chat.
     pub runs: Option<Runs>,
@@ -94,6 +97,7 @@ impl OpenOne {
             chat,
             stands: Stands::Open,
             standing: Standing::Quiet,
+            for_room: false,
             runs: None,
             seen: Seen {
                 returned: 0,
@@ -113,6 +117,14 @@ impl OpenOne {
             Stands::Failed => Standing::Failed,
             Stands::Open | Stands::Behind | Stands::Leaving => with_runs(self.standing, self.runs),
         }
+    }
+
+    /// Whether its work stands still until other requests have ended, of
+    /// this chat or of others, because together they could cross a cap. It
+    /// goes on by itself.
+    #[must_use]
+    pub fn waits_for_room(&self) -> bool {
+        self.for_room && self.shows() == Standing::Working
     }
 
     /// What would go if it stopped now. `None` when that is nothing.
@@ -738,6 +750,8 @@ struct CameOfIt {
 struct WorkStands {
     id: OpenId,
     standing: Standing,
+    /// Whether it waits until other requests have ended.
+    for_room: bool,
 }
 
 /// To itself: how the runs of a `turn` stand in a chat that was let go of.
@@ -926,11 +940,19 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
             });
         })
         .mutate_on_sync::<WorkStands>(|actor, ctx| {
-            let WorkStands { id, standing } = ctx.message();
+            let WorkStands {
+                id,
+                standing,
+                for_room,
+            } = ctx.message();
             if let Some(start) = &actor.model.start {
                 start.now.send_if_modified(|now| {
-                    let one = now.one(id).filter(|one| one.standing != *standing);
-                    one.map(|one| one.standing = *standing).is_some()
+                    let Some(one) = now.one(id) else {
+                        return false;
+                    };
+                    let before = (one.standing, one.for_room);
+                    (one.standing, one.for_room) = (*standing, *for_room);
+                    before != (*standing, *for_room)
                 });
             }
         })
@@ -1127,21 +1149,29 @@ async fn its_session_gave_up(mut chat: watch::Receiver<opening::Standing>) {
 fn tell_how_it_stands(actor: &Running, chat: &Chat) {
     let id = chat.id().clone();
     let mut feed = chat.calls().feed;
+    let mut shown = chat.bridge.feed.published().clone();
     let stopping = actor.model.stopping.clone();
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         let mut told = None;
         loop {
-            let standing = feed.latest().standing;
-            if told != Some(standing) {
-                told = Some(standing);
-                let id = id.clone();
-                me.send(WorkStands { id, standing }).await;
+            let for_room = shown.borrow_and_update().waits_for_room();
+            let now = (feed.latest().standing, for_room);
+            if told != Some(now) {
+                told = Some(now);
+                let (id, standing) = (id.clone(), now.0);
+                me.send(WorkStands {
+                    id,
+                    standing,
+                    for_room,
+                })
+                .await;
             }
             let more = tokio::select! {
                 biased;
                 () = stopping.cancelled() => false,
                 more = feed.changed() => more,
+                more = shown.changed() => more.is_ok(),
             };
             if !more {
                 break;
