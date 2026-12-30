@@ -632,7 +632,7 @@ impl Shell {
                         }
                         let chats = Chats {
                             library: this.start.library.clone(),
-                            open: engine.chat().cloned(),
+                            open: engine.chat(),
                         };
                         let behind = Behind {
                             bridge,

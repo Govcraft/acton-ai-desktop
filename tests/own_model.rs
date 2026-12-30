@@ -194,7 +194,7 @@ async fn saved(window: &LibraryBridge, id: &ChatId) -> Fallible<Carried> {
 }
 
 fn id_of(page: &Page) -> Fallible<ChatId> {
-    Ok(page.engine.chat().ok_or("the chat is not saved")?.clone())
+    Ok(page.engine.chat().ok_or("the chat is not saved")?)
 }
 
 fn sent_last(server: &MockServer) -> Fallible<Value> {

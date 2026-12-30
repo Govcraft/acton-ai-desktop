@@ -51,7 +51,7 @@ impl Intents {
 pub type Inlet = mpsc::UnboundedReceiver<Inbound>;
 
 /// The window's end for reading the conversation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Feed(watch::Receiver<ChatView>);
 
 impl Feed {
@@ -59,6 +59,12 @@ impl Feed {
     #[must_use]
     pub fn latest(&mut self) -> ChatView {
         self.0.borrow_and_update().clone()
+    }
+
+    /// What the conversation is published on, for reading it beside a
+    /// window.
+    pub(crate) const fn published(&self) -> &watch::Receiver<ChatView> {
+        &self.0
     }
 
     /// Waits until the conversation has changed since it was last read.
@@ -69,7 +75,7 @@ impl Feed {
 }
 
 /// Both of the window's ends.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Bridge {
     /// For sending what the person did.
     pub intents: Intents,

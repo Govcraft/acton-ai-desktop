@@ -274,7 +274,8 @@ impl OpenChat {
                     self.make(&store).await.map_err(NotOpened::Unread)?;
                 }
                 // This app runs one engine at a time and stops the last one
-                // first, so the claim is one that nobody uses any more: its
+                // first, and an engine never takes a chat that is open in
+                // it. So the claim is one that nobody uses any more: its
                 // session was cut off before it could let go.
                 OpenErrorKind::Open { here: true, .. } => {
                     store.send(store::release(&self.id)).await;
