@@ -13,14 +13,11 @@ use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
 use super::state::{Effect, Folders};
-use super::{Came, EnginesNow, NotHere, Wish};
+use super::{Came, EnginesNow, Loses, NotHere, Questions, ToOpen, Wish};
 use crate::engine::{Carried, Next, Opened, Ready};
-use crate::evals::state::Stage;
 use crate::home::Shared;
-use crate::library::OpenChat;
-use crate::open_chats::{EngineId, OpenNow};
+use crate::open_chats::{Chat, EngineId, OpenNow, Unopened};
 use crate::own_model::opens_here;
-use crate::setup::Problem;
 use crate::trust::Folder;
 
 /// How long the actor may take to note that an engine has started.
@@ -35,6 +32,14 @@ pub(super) struct Ask(pub(super) Box<Wish>);
 pub(super) struct Answer(pub(super) Result<Came, NotHere>);
 
 impl Request for Ask {
+    type Response = Answer;
+}
+
+/// Open this chat in a new engine of its folder.
+#[acton_message]
+pub(super) struct Anew(pub(super) Box<Wish>);
+
+impl Request for Anew {
     type Response = Answer;
 }
 
@@ -54,7 +59,7 @@ impl Request for End {
 #[acton_message]
 struct HasStarted {
     folder: Folder,
-    engine: Result<Arc<Opened>, Problem>,
+    engine: Result<Arc<Opened>, NotHere>,
     asker: OutboundEnvelope,
 }
 
@@ -142,6 +147,26 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
             let todo = actor.model.folders.wanted(folder, wanted);
             Reply::pending(carry_out(actor, todo))
         })
+        .mutate_on::<Anew>(|actor, ctx| {
+            let Anew(wish) = ctx.message().clone();
+            let asker = ctx.reply_envelope();
+            let Some(start) = actor.model.start.clone() else {
+                return Reply::ready();
+            };
+            let folder = wish.folder.clone();
+            let wanted = Wanted { wish: *wish, asker };
+            let todo = actor.model.folders.wanted_anew(folder, wanted, |opened| {
+                let chats = start.shared.chats().watch();
+                let loses = Loses::with(&opened.engine, &chats.borrow());
+                loses.is_nothing()
+            });
+            match todo {
+                Ok(todo) => Reply::pending(carry_out(actor, todo)),
+                Err(Wanted { asker, .. }) => Reply::pending(async move {
+                    asker.send(Answer(Err(NotHere::IsAtWork))).await;
+                }),
+            }
+        })
         .mutate_on::<HasStarted>(|actor, ctx| {
             let HasStarted {
                 folder,
@@ -162,13 +187,14 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
                     chat: opened.engine.chats().front(),
                     joins_again: opened.joins_again.clone(),
                     gone: opened.gone.clone(),
+                    folder,
                     opened,
                 });
-                let came = match came {
-                    // It is stopped again already.
-                    Ok(_) if is_over => Err(NotHere::Stopping),
-                    came => came.map_err(NotHere::Refused),
-                };
+                // One that started at the end is stopped again already.
+                let came = came.and_then(|came| {
+                    let is_there = (!is_over).then_some(came);
+                    is_there.ok_or(NotHere::Stopping)
+                });
                 asker.send(Answer(came)).await;
                 goes_on.await;
                 ended.await;
@@ -203,8 +229,7 @@ pub(super) fn configure(owner: &mut ManagedActor<Idle, Owner>, start: &Start) {
 /// The folder whose engine is to have the chat: the one that has it already,
 /// or the one that was named.
 fn where_it_opens(actor: &Running, wish: &Wish) -> Folder {
-    let saved = wish.carried.saved.as_ref().map(OpenChat::id);
-    let there = actor.model.start.as_ref().zip(saved);
+    let there = actor.model.start.as_ref().zip(wish.chat.id());
     let there = there.and_then(|(start, id)| {
         let chats = start.shared.chats().watch();
         let engine = chats.borrow().saved(id)?.chat.engine().clone();
@@ -218,10 +243,9 @@ fn looked(actor: &mut Running) -> impl Future<Output = ()> + Send + 'static {
     let todo = match actor.model.start.as_ref() {
         Some(start) => {
             let used = with_chats(&start.shared.chats().watch().borrow());
-            actor
-                .model
-                .folders
-                .stop_idle(|opened| used.contains(opened.engine.id()) || has_questions(opened))
+            actor.model.folders.stop_idle(|opened| {
+                used.contains(opened.engine.id()) || Questions::of(&opened.engine).is_some()
+            })
         }
         None => Vec::new(),
     };
@@ -233,17 +257,6 @@ fn looked(actor: &mut Running) -> impl Future<Output = ()> + Send + 'static {
 fn with_chats(now: &OpenNow) -> BTreeSet<EngineId> {
     let chats = now.chats.iter();
     chats.map(|one| one.chat.engine().clone()).collect()
-}
-
-/// Whether the engine's kept questions are being asked, or it has what came
-/// of that.
-fn has_questions(opened: &Opened) -> bool {
-    let evals = opened.engine.evals();
-    evals.is_some_and(|mut evals| holds(&evals.feed.latest().stage))
-}
-
-const fn holds(stage: &Stage) -> bool {
-    stage.asks() || matches!(stage, Stage::Over { .. })
 }
 
 /// Does what is to be done, and publishes which engines run. What it gives
@@ -313,14 +326,32 @@ fn start(actor: &Running, folder: Folder, wanted: Wanted) {
     }));
 }
 
-async fn launched(wish: Wish, shared: &Shared) -> Result<Opened, Problem> {
+async fn launched(wish: Wish, shared: &Shared) -> Result<Opened, NotHere> {
     let Wish {
         source,
         folder,
-        carried,
+        chat,
     } = wish;
-    let ready = Ready::of(source, folder, Some(carried), None).await?;
-    ready.beside(shared).await.open().await
+    let carried = match chat {
+        ToOpen::Carried(carried) => *carried,
+        ToOpen::Saved(shelf, listed) => {
+            let reopened = shelf.open(&listed).await;
+            let reopened = reopened.map_err(|why| NotHere::Unopened(Unopened::Store(why)))?;
+            let mut carried = Carried::from(reopened);
+            // It closed with the engine it was in, and the person has not
+            // seen all of it.
+            let done = shared.chats().watch().borrow().done(&listed.id).cloned();
+            if let Some(done) = done {
+                carried.returned = done.returned;
+                carried.not_taken = done.not_taken;
+            }
+            carried
+        }
+    };
+    let ready = Ready::of(source, folder, Some(carried), None).await;
+    let ready = ready.map_err(NotHere::Refused)?;
+    let opened = ready.beside(shared).await.open().await;
+    opened.map_err(NotHere::Refused)
 }
 
 /// Opens a chat in an engine that runs, beside the actor.
@@ -333,21 +364,39 @@ fn open(actor: &Running, folder: Folder, opened: Arc<Opened>, wanted: Wanted) {
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         let Wanted { wish, asker } = wanted;
-        let came = Box::pin(opened_in(opened, now, wish)).await;
+        let came = match now {
+            Some(now) => Box::pin(opened_in(folder.clone(), opened, now, wish)).await,
+            None => Err(NotHere::Stopping),
+        };
         asker.send(Answer(came)).await;
         me.send(WasAnswered(folder)).await;
     }));
 }
 
 async fn opened_in(
+    folder: Folder,
     opened: Arc<Opened>,
-    now: Option<watch::Receiver<EnginesNow>>,
+    now: watch::Receiver<EnginesNow>,
     wish: Wish,
 ) -> Result<Came, NotHere> {
-    let Wish {
-        source, carried, ..
-    } = wish;
-    let next = Next::of(source, carried.own.clone()).await;
+    let chats = opened.engine.chats();
+    // Somebody may have opened it in another one meanwhile.
+    let with_engine = |chat: &Chat| {
+        let elsewhere = (chat.engine() != chats.engine())
+            .then(|| now.borrow().with(chat.engine()).cloned())
+            .flatten();
+        elsewhere.unwrap_or_else(|| (folder.clone(), Arc::clone(&opened)))
+    };
+    let carried = match wish.chat {
+        ToOpen::Carried(carried) => *carried,
+        ToOpen::Saved(shelf, listed) => {
+            let chat = chats.open_saved(&shelf, &listed).await;
+            let chat = chat.map_err(NotHere::Unopened)?;
+            let (folder, opened) = with_engine(&chat);
+            return Ok(Came::with(opened, folder, chat, wish.source).await);
+        }
+    };
+    let next = Next::of(wish.source, carried.own.clone()).await;
     let listed = opened.engine.listed();
     let opens = opens_here(next.own(), &next.comes, next.effort(), &listed);
     let opens = opens.ok_or(NotHere::NeedsAnotherEngine)?;
@@ -355,14 +404,11 @@ async fn opened_in(
         own: opens.own,
         ..carried
     };
-    let chats = opened.engine.chats();
     let chat = chats.open(carried).await.map_err(NotHere::Unopened)?;
-    // Somebody may have opened it in another one meanwhile.
-    let elsewhere = (chat.engine() != chats.engine())
-        .then(|| now?.borrow().of(chat.engine()).cloned())
-        .flatten();
+    let (folder, opened) = with_engine(&chat);
     Ok(Came {
-        opened: elsewhere.unwrap_or(opened),
+        opened,
+        folder,
         chat,
         joins_again: opens.joins_again,
         gone: opens.gone,
@@ -419,7 +465,7 @@ fn look_as_it_is_asked(actor: &Running, opened: &Opened) {
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         loop {
-            let is_held = holds(&evals.feed.latest().stage);
+            let is_held = Questions::at(&evals.feed.latest().stage).is_some();
             if !is_held {
                 me.send(Look).await;
             }

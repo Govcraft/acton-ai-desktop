@@ -11,15 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::messages::Usage;
-use acton_ai_desktop::chat::{ChatView, Intent as ChatIntent};
+use acton_ai_desktop::chat::{ChatView, Consent, Intent as ChatIntent};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, Source, ToolSetup};
-use acton_ai_desktop::engines::{Came, Engines, EnginesNow, NotHere, Way, Wish};
+use acton_ai_desktop::engines::{Came, Engines, EnginesNow, Loses, NotHere, ToOpen, Way, Wish};
 use acton_ai_desktop::evals::desk::Intent as EvalsIntent;
 use acton_ai_desktop::evals::plan::Choice;
 use acton_ai_desktop::evals::state::{EvalsView, Stage};
 use acton_ai_desktop::home::Home;
-use acton_ai_desktop::library::{self, Closing, LibraryBridge, OpenChat, Place};
-use acton_ai_desktop::open_chats::{Chat, OpenNow, Seen, Stands};
+use acton_ai_desktop::library::{self, Closing, LibraryBridge, NotOpened, OpenChat, Place};
+use acton_ai_desktop::open_chats::{Chat, OpenNow, Seen, Stands, Unopened};
 use acton_ai_desktop::program_end::ProgramEnd;
 use acton_ai_desktop::settings::{self, APPROVAL, Keep};
 use acton_ai_desktop::setup::{Candidate, Origin, Problem};
@@ -94,10 +94,10 @@ impl Rig {
         Wish {
             source: self.source(),
             folder: folder.clone(),
-            carried: Carried {
+            chat: ToOpen::from(Carried {
                 saved: Some(chat.clone()),
                 ..Carried::default()
-            },
+            }),
         }
     }
 
@@ -110,6 +110,24 @@ impl Rig {
     /// Opens a new chat in `folder`.
     async fn open(&self, way: &Way, folder: &Folder) -> anyhow::Result<Came> {
         came(way.open(self.wish(folder, &self.new_chat())).await)
+    }
+
+    /// The chat `chat` as the list of saved ones has it, once it is there.
+    async fn saved(&self, chat: &OpenChat) -> anyhow::Result<ToOpen> {
+        let mut feed = self.library.feed.clone();
+        let waiting = async {
+            loop {
+                let view = feed.latest();
+                let listed = view.chats.iter().find(|one| one.id == *chat.id());
+                if let Some(listed) = listed {
+                    return Ok(listed.clone());
+                }
+                anyhow::ensure!(feed.changed().await, "the library stopped");
+            }
+        };
+        let listed = tokio::time::timeout(PATIENCE, waiting).await??;
+        let shelf = self.library.shelf.clone();
+        Ok(ToOpen::Saved(shelf, Box::new(listed)))
     }
 
     async fn close(self) -> anyhow::Result<()> {
@@ -421,6 +439,170 @@ async fn a_chat_that_is_open_comes_with_the_engine_it_is_in() -> anyhow::Result<
     assert!(same(&two, &again));
     assert_eq!(way.watch().borrow().engines.len(), 2);
     engines.shutdown().await;
+    rig.close().await
+}
+
+/// Going to a chat takes nobody who starts engines: it comes with its own
+/// engine and that one's folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_in_another_folder_is_gone_to_with_its_folder() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![hello()], "").await?;
+    let ((_a, here), (_b, there)) = (folder()?, folder()?);
+    let (engines, one) = rig.engines(&here).await?;
+    let way = engines.way();
+    let two = rig.open(&way, &there).await?;
+    assert_eq!((&one.folder, &two.folder), (&here, &there));
+    for known in [&one, &two] {
+        let found = came(way.to_open(known.chat.id(), rig.source()).await)?;
+        assert_eq!(found.chat.id(), known.chat.id());
+        assert_eq!(found.folder, known.folder);
+        assert!(same(&found, known));
+        assert_eq!((found.joins_again, found.gone), (None, None));
+    }
+
+    two.opened.engine.chats().leave(two.chat.id()).await;
+    let closed = way.to_open(two.chat.id(), rig.source()).await;
+    assert!(
+        matches!(
+            closed,
+            Err(NotHere::Unopened(Unopened::Store(NotOpened::Gone)))
+        ),
+        "{closed:?}"
+    );
+    engines.shutdown().await;
+    rig.close().await
+}
+
+/// A person picks a chat from the list, whether it is open or not, and in
+/// whatever folder it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_chat_opens_in_an_engine_of_its_folder() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![hello()], "").await?;
+    let ((_a, here), (_b, there)) = (folder()?, folder()?);
+    let (engines, one) = rig.engines(&here).await?;
+    let way = engines.way();
+    let chat = rig.new_chat();
+    let two = came(way.open(rig.wish(&there, &chat)).await)?;
+    let said = ask(&two.chat).await?.settled.len();
+    let wish = async |folder: &Folder| {
+        anyhow::Ok(Wish {
+            chat: rig.saved(&chat).await?,
+            ..rig.wish(folder, &chat)
+        })
+    };
+    // It is open there, whatever folder somebody thinks it is in.
+    let again = came(way.open(wish(&here).await?).await)?;
+    assert_eq!(again.chat.id(), two.chat.id());
+    assert_eq!(again.folder, there);
+    assert!(same(&again, &two));
+
+    // Its engine starts anew for it.
+    two.opened.engine.chats().leave(two.chat.id()).await;
+    until(&way, "one engine", |now| now.engines.len() == 1).await?;
+    let read = came(way.open(wish(&there).await?).await)?;
+    assert_eq!(read.folder, there);
+    assert!(!same(&read, &two) && !same(&read, &one));
+    assert_eq!(read.chat.bridge().feed.latest().settled.len(), said);
+
+    // Or it opens in the one that runs.
+    let beside = rig.open(&way, &there).await?;
+    read.opened.engine.chats().leave(read.chat.id()).await;
+    let read = came(way.open(wish(&there).await?).await)?;
+    assert!(same(&read, &beside));
+    assert_eq!(read.chat.bridge().feed.latest().settled.len(), said);
+    engines.shutdown().await;
+    rig.close().await
+}
+
+/// An engine makes place for one with other models only when nothing in it
+/// is lost by that, and the other folders do not notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_is_replaced_when_nothing_goes_on_in_it() -> anyhow::Result<()> {
+    let writes = json!({ "path": "note.txt", "content": "written" });
+    let rounds = vec![Round::tool_call("call_1", "write_file", writes)];
+    let rig = Rig::start(rounds, "").await?;
+    let ((_a, here), (_b, there)) = (folder()?, folder()?);
+    let (engines, one) = rig.engines(&here).await?;
+    let way = engines.way();
+    let kept = rig.new_chat();
+    let two = came(way.open(rig.wish(&there, &kept)).await)?;
+    let three = rig.open(&way, &there).await?;
+    for busy in [&one, &three] {
+        say(&busy.chat);
+        shown(&busy.chat, "the question", |view| {
+            let mut tools = view.live.iter().flat_map(|live| live.tools.iter());
+            tools.any(|tool| matches!(tool.consent, Consent::Asking { open: true, .. }))
+        })
+        .await?;
+    }
+
+    rig.set_up("other", "")?;
+    let carried = || Wish {
+        chat: ToOpen::from(two.chat.carried().for_another_model()),
+        ..rig.wish(&there, &kept)
+    };
+    let refused = way.open_anew(carried()).await;
+    assert!(matches!(refused, Err(NotHere::IsAtWork)), "{refused:?}");
+    let loses = Loses::with(&two.opened.engine, &engines.chats().borrow());
+    let at_work: Vec<_> = loses.chats.iter().map(|(chat, _)| chat.id()).collect();
+    assert_eq!(at_work, [three.chat.id()]);
+    assert_eq!(loses.questions, None);
+    assert!(is_open(&engines.chats().borrow(), &three.chat));
+
+    two.opened.engine.chats().leave(three.chat.id()).await;
+    let again = came(way.open_anew(carried()).await)?;
+    assert!(!same(&again, &two));
+    assert_eq!(again.folder, there);
+    assert_eq!(again.opened.engine.answering().0, "other");
+    let now = way.watch().borrow().clone();
+    assert_eq!(now.engines.len(), 2);
+    assert!(
+        now.in_folder(&here)
+            .is_some_and(|it| Arc::ptr_eq(it, &one.opened))
+    );
+    assert!(is_open(&engines.chats().borrow(), &one.chat));
+    engines.shutdown().await;
+    rig.close().await
+}
+
+/// When no other folder has an engine, what all of them share starts anew
+/// with it, and the count of what was used goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_only_engine_starts_afresh_with_all_it_shares() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![hello()], "").await?;
+    let ((_a, here), (_b, there)) = (folder()?, folder()?);
+    let (keeper, closing) = spent::begin(&tokio::runtime::Handle::current());
+    let chat = rig.new_chat();
+    let opened = Engines::open(rig.wish(&here, &chat), Some(keeper.clone())).await;
+    let (engines, one) = opened.map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    let two = rig.open(&engines.way(), &there).await?;
+    assert!(!engines.has_only(&here));
+    two.opened.engine.chats().leave(two.chat.id()).await;
+    until(&engines.way(), "one engine", |now| now.engines.len() == 1).await?;
+    assert!(engines.has_only(&here) && !engines.has_only(&there));
+
+    let said = ask(&one.chat).await?.settled.len();
+    rig.set_up("other", "")?;
+    let wish = Wish {
+        chat: ToOpen::from(one.chat.carried().for_another_model()),
+        ..rig.wish(&here, &chat)
+    };
+    let opened = engines.afresh(wish, Some(keeper.clone())).await;
+    let (engines, again) = opened.map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+    assert_eq!(again.opened.engine.answering().0, "other");
+    assert_eq!(again.chat.bridge().feed.latest().settled.len(), said);
+    ask(&again.chat).await?;
+    engines.shutdown().await;
+    let used = Usage {
+        input_tokens: 30,
+        output_tokens: 10,
+        ..Usage::default()
+    };
+    let expected = Spent::new()
+        .with_provider("local", used)
+        .with_provider("other", used);
+    assert_eq!(keeper.so_far().await, expected);
+    closing.close().await;
     rig.close().await
 }
 
