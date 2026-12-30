@@ -324,7 +324,10 @@ impl Shell {
         } = shows;
         let id = next.id().clone();
         let now = chats.watch().borrow().clone();
-        let seen = now.opened(&id).map(|one| one.seen).unwrap_or_default();
+        let seen = now
+            .opened(&id)
+            .map(|one| one.seen.clone())
+            .unwrap_or_default();
         // A saved chat that was read has been let through for a place.
         let opens_at = chat.read_with(cx, |chat, _| chat.opens_at()).ok().flatten();
         let turned = chat.update(cx, |chat, cx| {

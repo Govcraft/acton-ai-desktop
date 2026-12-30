@@ -122,6 +122,20 @@ impl Shown<'_> {
     }
 }
 
+/// What the button says that deletes a chat which stands as `standing`. One
+/// that is `open` here is not deleted.
+const fn deleting(open: bool, standing: Standing) -> &'static str {
+    match (open, standing) {
+        (false, _) => "Asks first.",
+        (true, Standing::Working | Standing::NeedsAnswer) => {
+            "This chat is still at work. Stop what runs in it first."
+        }
+        (true, _) => {
+            "This chat is still open, because something in it waits for you. See to that first."
+        }
+    }
+}
+
 fn label(text: &'static str, palette: Palette) -> Div {
     div()
         .typeset(Type::LABEL)
@@ -426,11 +440,7 @@ fn row(
                     Button::new(SharedString::from(format!("delete-{}", chat.id)))
                         .label("Delete")
                         .accessibility_label(format!("Delete the chat {name}"))
-                        .tooltip(if works {
-                            "This chat is still at work. Stop what runs in it first."
-                        } else {
-                            "Asks first."
-                        })
+                        .tooltip(deleting(works, standing))
                         .ghost()
                         .small()
                         .disabled(works)

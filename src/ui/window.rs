@@ -1153,7 +1153,11 @@ impl ChatWindow {
         }
         let to_the_kept = kept.is_some().then(|| cx.weak_entity());
         let check = cx.new(|_| CheckPage::new(intents.clone(), to_the_kept));
-        let runs = runs_to_say(view.check.as_ref(), None, false);
+        let unseen = seen.runs.as_ref().and_then(|turn| {
+            let running = &view.check.as_ref()?.running;
+            running.of(turn).map(Arc::as_ref)
+        });
+        let runs = runs_to_say(view.check.as_ref(), unseen, false);
         // The one place the window listens to the actors. Each pass takes the
         // newest conversation, however many changes were published since the
         // last one.
@@ -1483,10 +1487,10 @@ impl ChatWindow {
     fn others_at_work(&self) -> Vec<Other> {
         let others = self.open_now.at_work_beside(&self.id).into_iter();
         others
-            .map(|(one, leaving)| Other {
+            .map(|(one, at)| Other {
                 name: self.name_of(&one.chat),
                 saved: one.chat.saved_as().is_some(),
-                leaving,
+                at,
             })
             .collect()
     }
@@ -1639,6 +1643,7 @@ impl ChatWindow {
             seen: Seen {
                 returned: self.given_back,
                 not_taken: self.not_taken,
+                runs: self.runs.as_ref().map(|batch| batch.plan.turn.clone()),
             },
         })
     }
@@ -1958,6 +1963,7 @@ impl ChatWindow {
             saved: self.goes_back.chat,
             next: self.queued.as_ref().map(|waited| waited.name.as_str()),
             compared: self.compared(cx),
+            runs: self.runs.as_ref().is_some_and(|batch| batch.is_out()),
             others: self.others_at_work(),
         }
     }

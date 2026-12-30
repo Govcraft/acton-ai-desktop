@@ -9,6 +9,7 @@ use acton_ai::again::follow::{Batch, NotPlanned, Planning, Stage, fits};
 use acton_ai::again::{
     AgainErrorKind, Difference, NeedsYes, RunEnding, RunPlan, RunSet, RunsFinished,
 };
+use acton_ai::attention::{Presence, Standing};
 use acton_ai::case::Expect;
 use acton_ai::llm::ReasoningEffort;
 use acton_ai_desktop::bridge::Bridge;
@@ -17,6 +18,7 @@ use acton_ai_desktop::checks::Turn;
 use acton_ai_desktop::checks::draft::{Kind, Line};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{self, LibraryIntent, OpenChat, Place};
+use acton_ai_desktop::open_chats::{OpenNow, OpenOne, Runs, Seen};
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::trust::{Changes, Sandbox};
@@ -627,6 +629,93 @@ async fn a_chat_that_is_set_anew_after_the_look_starts_nothing() -> Outcome {
     assert_eq!(page.running.planning, Planning::None(changed));
     assert_eq!(page.running.of(&planned.turn), None);
     assert_eq!(server.request_count(), 1);
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+/// A person who leaves a chat while a turn of it is run again finds what the
+/// runs came to when they return: nothing else has it to show.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_that_end_with_nobody_there_are_shown_when_the_person_returns() -> Outcome {
+    let (data, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(data.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let run = Round::text_chunks(["Fo", "ur."]).paced(Duration::from_millis(100));
+    let slow = Round::text_chunks(["Fo", "ur."]).paced(Duration::from_secs(600));
+    let server = MockServer::start(vec![Round::text("Four."), run, slow]).await;
+    let launch = chat_on(&server, "", &chat, project.path())?;
+    let (engine, mut bridge) = Engine::launch(launch).await?;
+    let chats = engine.chats();
+    chats.person().is(Presence::Here);
+    ask(&mut bridge, "How many?", 1).await?;
+    open(&mut bridge, Which::Last).await?;
+    let planned = plan(&mut bridge, 1, None).await?;
+    let id = chats.front().id().clone();
+    let mut now = chats.watch();
+
+    // They leave before the runs have begun.
+    start(&bridge, &planned, &planned.needs_yes);
+    chats.let_go(&id, Seen::default()).await;
+    let is_over = |one: &OpenOne| one.runs == Some(Runs::Over);
+    let ended = now.wait_for(|now| now.opened(&id).is_some_and(is_over));
+    let ended = tokio::time::timeout(PATIENCE, ended).await??.clone();
+    let one = ended.opened(&id).ok_or("it stays")?;
+    assert_eq!(one.shows(), Standing::Finished);
+    assert!(one.at_work().is_none());
+
+    assert!(chats.show(&id).await);
+    let returned = now.borrow().opened(&id).cloned().ok_or("it is open")?;
+    assert_eq!((returned.runs, returned.shows()), (None, Standing::Quiet));
+    assert_eq!(returned.seen.runs.as_ref(), Some(&planned.turn));
+    let batch = runs(&mut bridge, &planned, |batch| !batch.is_out()).await?;
+    assert_eq!(over(&batch)?.runs.len(), 1);
+
+    // Runs that are being made would stop with the engine.
+    let planned = plan(&mut bridge, 1, None).await?;
+    start(&bridge, &planned, &planned.needs_yes);
+    chats.let_go(&id, Seen::default()).await;
+    let works = |now: &OpenNow| {
+        let one = now.opened(&id);
+        one.is_some_and(|one| one.shows() == Standing::Working)
+    };
+    let at_work = tokio::time::timeout(PATIENCE, now.wait_for(works))
+        .await??
+        .clone();
+    let one = at_work.opened(&id).ok_or("it stays")?;
+    assert!(one.at_work().is_some_and(|at| at.runs));
+
+    engine.shutdown().await?;
+    drop(chat);
+    closing.close().await;
+    Ok(())
+}
+
+/// Once they have seen what the runs came to, the chat closes like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_whose_runs_were_seen_closes_when_the_person_leaves() -> Outcome {
+    let (data, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(data.path().join("chats.db")), &workers);
+    let chat = library.shelf.new_chat(None);
+    let server = MockServer::start(vec![Round::text("Four."), Round::text("Four.")]).await;
+    let launch = chat_on(&server, "", &chat, project.path())?;
+    let (engine, mut bridge) = Engine::launch(launch).await?;
+    ask(&mut bridge, "How many?", 1).await?;
+    open(&mut bridge, Which::Last).await?;
+    let planned = plan(&mut bridge, 1, None).await?;
+    start(&bridge, &planned, &planned.needs_yes);
+    runs(&mut bridge, &planned, |batch| !batch.is_out()).await?;
+
+    let chats = engine.chats();
+    let id = chats.front().id().clone();
+    chats.let_go(&id, Seen::default()).await;
+    let mut now = chats.watch();
+    let gone = now.wait_for(|now| now.opened(&id).is_none());
+    tokio::time::timeout(PATIENCE, gone).await??;
+
     engine.shutdown().await?;
     drop(chat);
     closing.close().await;

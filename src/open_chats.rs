@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::again::follow::Planning;
 use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::memory::facts::window_holds_memory;
@@ -30,6 +31,7 @@ use acton_ai::prelude::ActonAI;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{Leaving, View};
 use acton_ai::shell::ShellOptions;
+use acton_ai::types::TurnId;
 use acton_reactive::prelude::*;
 use anyhow::Context as _;
 use runtime::sync::watch;
@@ -58,7 +60,7 @@ use crate::roster::Roster;
 use crate::trust::Changes;
 use crate::typed;
 
-pub use actor::{Chats, Done, OpenNow, OpenOne, Seen, Stands, Unopened};
+pub use actor::{AtWork, Chats, Done, OpenNow, OpenOne, Runs, Seen, Stands, Unopened};
 pub use id::OpenId;
 
 /// How long a chat gets to save what is not saved and to let go of what it
@@ -896,9 +898,7 @@ impl Chat {
     /// Nobody may do anything in the chat meanwhile, or this waits for that
     /// as well.
     async fn all_there(&self) -> Session {
-        if self.bridge.intents.carried().await {
-            self.has_published().await;
-        }
+        self.has_heard().await;
         let mut feed = self.bridge.feed.published().clone();
         // An error means that the chat has closed.
         let _ = feed.wait_for(|view| !view.has_more_to_do()).await;
@@ -908,6 +908,35 @@ impl Chat {
             .wait_for(|standing| standing.again != Again::Opening)
             .await;
         self.session()
+    }
+
+    /// Waits until what was sent to the chat before this is in what it
+    /// publishes.
+    async fn has_heard(&self) {
+        if self.bridge.intents.carried().await {
+            self.has_published().await;
+        }
+    }
+
+    /// The turn that is being run again, or is about to be.
+    fn runs_again(&self) -> Option<TurnId> {
+        let view = self.bridge.feed.published().borrow();
+        let running = &view.check.as_ref()?.running;
+        if let Planning::Starting(plan) = &running.planning {
+            return Some(plan.turn.clone());
+        }
+        running.out().map(|batch| batch.plan.turn.clone())
+    }
+
+    /// How the runs of `turn` stand. `None` when there are none.
+    fn runs_of(&self, turn: &TurnId) -> Option<Runs> {
+        let view = self.bridge.feed.published().borrow();
+        let batch = view.check.as_ref()?.running.of(turn)?;
+        Some(if batch.is_out() {
+            Runs::Out
+        } else {
+            Runs::Over
+        })
     }
 
     /// Waits until the front has published what was sent to it before this.
