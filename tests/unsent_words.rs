@@ -143,6 +143,23 @@ fn came_back(bridge: &mut Bridge) -> Option<String> {
     here.map(|saved| saved.unsent.text.clone())
 }
 
+/// Goes back to before the row `at`, after which `rows` are left.
+async fn go_back(bridge: &mut Bridge, at: usize, rows: usize) -> Outcome {
+    let at = bridge.feed.latest().settled[at].id.clone();
+    bridge.intents.send(Intent::GoBack { at });
+    until(bridge, |view| {
+        let stands = view.back.as_ref().map(|back| &back.stands);
+        matches!(stands, Some(Stands::Offered(_)))
+    })
+    .await?;
+    bridge.intents.send(Intent::TakeTheChatBack);
+    until(bridge, |view| {
+        view.opening > 0 && view.settled.len() == rows
+    })
+    .await?;
+    Ok(())
+}
+
 /// Opens the saved chat `picked` again.
 async fn reopen(library: &LibraryBridge, picked: &Listed) -> Fallible<Carried> {
     let reopened = library.shelf.open(picked).await;
@@ -247,18 +264,7 @@ async fn words_go_along_with_a_chat_that_goes_back() -> Outcome {
         say(&mut bridge, "By name", 4).await?;
         write(&bridge, "By date");
 
-        let at = bridge.feed.latest().settled[at].id.clone();
-        bridge.intents.send(Intent::GoBack { at });
-        until(&mut bridge, |view| {
-            let stands = view.back.as_ref().map(|back| &back.stands);
-            matches!(stands, Some(Stands::Offered(_)))
-        })
-        .await?;
-        bridge.intents.send(Intent::TakeTheChatBack);
-        until(&mut bridge, |view| {
-            view.opening > 0 && view.settled.len() == rows
-        })
-        .await?;
+        go_back(&mut bridge, at, rows).await?;
         engine.shutdown().await?;
         chat.leave().await;
 
@@ -280,6 +286,53 @@ async fn words_go_along_with_a_chat_that_goes_back() -> Outcome {
         drop((chat, next));
         closing.close().await;
     }
+    Ok(())
+}
+
+/// The words came back, and the person has not touched them: nobody says
+/// again what stands in the message box.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_that_came_back_go_along_as_well() -> Outcome {
+    let model = MockServer::start_looping(vec![Round::text("Fine.")]).await;
+    let (home, folder) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let workers = tokio::runtime::Handle::current();
+    let (library, closing) = library::begin(Place::File(home.path().join("chats.db")), &workers);
+
+    // From the place of a new chat to its conversation.
+    let chat = library.shelf.new_chat(None);
+    let (engine, bridge) = open(&model, home.path(), folder.path(), with(&chat)).await?;
+    write(&bridge, "By date");
+    engine.shutdown().await?;
+    drop(chat);
+    let chat = library.shelf.new_chat(None);
+    let (engine, mut bridge) = open(&model, home.path(), folder.path(), with(&chat)).await?;
+    assert_eq!(came_back(&mut bridge).as_deref(), Some("By date"));
+    say(&mut bridge, "Sort the notes", 2).await?;
+    say(&mut bridge, "By name", 4).await?;
+    engine.shutdown().await?;
+    chat.leave().await;
+
+    // And on to the conversation it goes back to.
+    let view = listed(&library, |view| view.chats.len() == 1).await?;
+    let picked = chat_of(&view, "Sort the notes")?;
+    let carried = reopen(&library, &picked).await?;
+    let (engine, mut bridge) = open(&model, home.path(), folder.path(), carried).await?;
+    assert_eq!(came_back(&mut bridge).as_deref(), Some("By date"));
+    go_back(&mut bridge, 2, 2).await?;
+    engine.shutdown().await?;
+
+    let view = listed(&library, |view| view.chats.len() == 2).await?;
+    let went_on = view.chats.iter().find(|one| one.id == picked.id);
+    let went_on = went_on.ok_or("the chat is gone")?;
+    assert_ne!(went_on.conversation, picked.conversation);
+    let next = library.shelf.new_chat(None);
+    let (engine, mut bridge) = open(&model, home.path(), folder.path(), with(&next)).await?;
+    let unsent = bridge.feed.latest().unsent;
+    assert_eq!(unsent.here, None);
+    assert_eq!(&*unsent.elsewhere, slice::from_ref(&went_on.conversation));
+    engine.shutdown().await?;
+    drop(next);
+    closing.close().await;
     Ok(())
 }
 
