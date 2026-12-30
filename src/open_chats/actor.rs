@@ -6,9 +6,10 @@
 //! beside the actor, which hears what came of them. So one chat can be opened
 //! while another is still being saved.
 //!
-//! A chat that cannot go on, because its actors failed too often, is noticed
-//! here. It stays in the list as [failed](Stands::Failed), its session is
-//! closed, and it can be opened again from the store like any other.
+//! A chat that cannot go on, because its session or its actors failed too
+//! often, is noticed here, whether the person is in it or not. It stays in
+//! the list as [failed](Stands::Failed), its session is closed, and it can
+//! be opened again from the store like any other.
 //!
 //! A chat the person turns away from is [let go of](Chats::let_go). It goes
 //! on [without them](Stands::Behind) and closes once its work is done. What
@@ -32,6 +33,7 @@ use crate::calling::{Here, ended_since};
 use crate::chat::{ChatView, NotTaken, Returned};
 use crate::engine::Carried;
 use crate::library::{ChatId, Listed, NotOpened, OpenChat, Shelf};
+use crate::opening;
 
 /// How long a chat may take to open before whoever asked is told so. The
 /// store may have to start first.
@@ -51,8 +53,8 @@ pub enum Stands {
     Behind,
     /// It is being closed.
     Leaving,
-    /// Its actors failed too often, and nobody answers in it any more. Open
-    /// it again to go on.
+    /// Its session or its actors failed too often, and nobody answers in it
+    /// any more. Open it again to go on.
     Failed,
 }
 
@@ -605,8 +607,12 @@ pub(crate) fn configure(chats: &mut ManagedActor<Idle, OpenChats>, start: &Start
             // One that was closed ended with that.
             let goes_on = |one: &OpenOne| matches!(one.stands, Stands::Open | Stands::Behind);
             if let Some(one) = ended.filter(goes_on) {
-                tracing::error!(chat = %id, "a chat cannot go on: its actors ended by themselves");
+                tracing::error!(chat = %id, "a chat cannot go on: what runs it ended by itself");
                 change(actor, |now| now.now_stands(id, Stands::Failed));
+                if let Some(returned) = actor.model.behind.remove(id) {
+                    // Nothing is left for its task to wait for.
+                    returned.cancel();
+                }
                 // Its session may still be there. It saves what it can and
                 // lets go of the chat.
                 close(actor, one.chat);
@@ -710,11 +716,13 @@ fn seen_from(is_in_front: bool, presence: Presence) -> Presence {
     }
 }
 
-/// Hears of it when a chat cannot go on: when what a front end talks to is
-/// not started again any more, or all of the chat's actors have ended. Any
-/// other of them that is given up on leaves a chat that can be used.
+/// Hears of it when a chat cannot go on: when its session or what a front
+/// end talks to is not started again any more, or all of the chat's actors
+/// have ended. Any other of them that is given up on leaves a chat that can
+/// be used.
 fn watch_over(actor: &Running, chat: &Chat) {
     let id = chat.id().clone();
+    let of_its_session = its_session_gave_up(chat.standing());
     let (mut actors, mut front) = (chat.actors.clone(), chat.front());
     tell_how_it_stands(actor, chat);
     let stopping = actor.model.stopping.clone();
@@ -725,6 +733,7 @@ fn watch_over(actor: &Running, chat: &Chat) {
             tokio::select! {
                 _ = actors.wait_for(|status| status.state().is_terminal()) => {}
                 _ = front.wait_for(|status| status.state().is_terminal()) => {}
+                () = of_its_session => {}
             }
         };
         tokio::select! {
@@ -733,6 +742,24 @@ fn watch_over(actor: &Running, chat: &Chat) {
             () = ended => me.send(Ended(id)).await,
         }
     }));
+}
+
+/// Waits until the session a chat has failed too often to go on, whichever
+/// one that is by then: a chat that went back has another. Never ends for one
+/// that closes.
+async fn its_session_gave_up(mut chat: watch::Receiver<opening::Standing>) {
+    loop {
+        let (nth, session) = {
+            let open = &chat.borrow_and_update().open;
+            (open.nth, open.session.clone())
+        };
+        if session.gave_up().await {
+            return;
+        }
+        if chat.wait_for(|now| now.open.nth != nth).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Hears of it when the work of a chat stands differently.
@@ -819,18 +846,16 @@ async fn stays_open(chat: &Chat, returned: &CancellationToken) -> bool {
     session.stay_open().await
 }
 
-/// Tells a session to close once its work is done, and waits until it does.
+/// Tells a session to close once its work is done, and waits until it has.
+/// Never ends for one that cannot go on. The chat's [watch](watch_over) hears
+/// of that.
 async fn closes_when_done(session: &Session) {
-    let mut view = session.watch();
     if let Some(why) = session.close_when_done().await {
         tracing::debug!(?why, "a chat goes on without the person");
     }
-    if session.running().await.is_none() {
-        // It has closed already, or failed too often to go on.
-        return;
+    if session.gave_up().await {
+        std::future::pending::<()>().await;
     }
-    // An error means that nothing is left of it.
-    let _ = view.wait_for(|view| view.closing).await;
 }
 
 /// Takes in what came of a chat that was let go of. Whoever wants it is

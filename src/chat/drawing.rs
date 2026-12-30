@@ -40,7 +40,7 @@ use super::noted::{CUT_SHORT, agents_call, receipt, restored_call, within};
 use super::proposal::Proposal;
 use super::state::{
     Answers, ChatView, Ending, EntryId, LiveView, NotTaken, OPENS_AFTER, Returned, Role, Row,
-    RunningView, Said, Step, WentWithout,
+    RunningView, Said, Step, TakesOver, WentWithout,
 };
 use super::tools::{ApprovalId, Consent, Progress, Shortened, ToolCall};
 use crate::caps::Caps;
@@ -111,6 +111,8 @@ pub struct Known {
     pub check: Option<Checking>,
     /// See [`ChatView::on_its_way`].
     pub on_its_way: bool,
+    /// See [`ChatView::takes_over`].
+    pub takes_over: Option<TakesOver>,
 }
 
 /// What there is to say of one row that the engine's row does not hold.
@@ -324,6 +326,7 @@ impl Drawing {
             unsent: known.unsent.clone(),
             check: known.check.clone(),
             on_its_way: known.on_its_way,
+            takes_over: known.takes_over.clone(),
         }
     }
 

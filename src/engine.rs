@@ -1039,11 +1039,7 @@ impl Engine {
             books: Books::open(&ai).await,
             attention: Attention::start(&mut runtime).await.handle().clone(),
             calls_back,
-            answering: Answering {
-                effort,
-                // The model built into the app is for one run.
-                for_now: for_now || scripted,
-            },
+            answering: Answering { effort, scripted },
             keeps: Keeps {
                 records_mb: records_limit,
                 copies_mb: copies_limit,
@@ -1092,7 +1088,9 @@ impl Engine {
             .context("the catalog did not start")?;
 
         let remembered = ground.facts.as_ref().ok().cloned();
-        let first = ground.open(carried.unwrap_or_default()).await?;
+        let first = ground
+            .open_with(carried.unwrap_or_default(), for_now)
+            .await?;
         let bridge = first.bridge();
         let results = first.evals();
         let chats = chats_of(&runtime, &workspace, ground, first).await?;
@@ -1869,7 +1867,7 @@ impl Source {
             Self::Script(_) => {
                 return Comes {
                     offer: Some(models::scripted()),
-                    gone: None,
+                    ..Comes::default()
                 };
             }
             Self::Files(files) => (files, Remembered::default()),
@@ -1886,8 +1884,12 @@ impl Source {
         };
         let setup = setup::read(files).ok();
         let Starts { with, gone } = own_model::starts(own, &last, setup.as_ref());
+        let joins_again = setup
+            .as_ref()
+            .and_then(|setup| setup::joins_again(setup.source.origin, &setup.config, &with.choice));
         Comes {
             offer: own_model::offer(&with.choice, setup.as_ref()),
+            joins_again: joins_again.map(catalog::Wanted::from),
             gone,
         }
     }

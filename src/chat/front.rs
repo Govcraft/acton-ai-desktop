@@ -437,6 +437,7 @@ pub fn configure(
         always: before.always,
         returned: before.returned,
         not_taken: before.not_taken,
+        takes_over: before.takes_over,
         rows: Arc::new(drawing::known_of(&before.settled)),
         unsent: before.unsent,
         check: match before.check {
@@ -1375,6 +1376,10 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             }
             None
         }
+        Intent::TakeOver { next } => {
+            actor.model.known.takes_over = next.as_deref().cloned();
+            None
+        }
         Intent::Reason { effort } => {
             let errand = Errand::Choose(ConversationChoice::Effort(*effort));
             actor.model.outbox.post_errand(errand);
@@ -1698,9 +1703,35 @@ fn has(view: &View, row: &EntryId) -> bool {
         || view.queue.waiting().iter().any(|it| it.id == *row)
 }
 
+/// Has the model take over that waited until nothing runs, where the person
+/// is not there to see to it. Should the chat not take it, what waits for it
+/// is held for the person.
+fn take_over(actor: &mut Running) {
+    let is_done = goes_by_itself(&actor.model);
+    let next = actor.model.known.takes_over.take_if(|_| is_done);
+    if let Some(choice) = next.and_then(|next| pick(actor, &next.provider)) {
+        let outbox = &mut actor.model.outbox;
+        outbox.post_errand(Errand::Choose(choice));
+        outbox.post(Parcel::Resume);
+    }
+}
+
+/// Whether the model that waits can take over now without the person: what
+/// they sent before they left is in the session's queue, which is paused, and
+/// the last answer is over.
+fn goes_by_itself(front: &Front) -> bool {
+    let next = front.known.takes_over.as_ref();
+    next.is_some_and(|next| next.by_itself)
+        && what_runs(&front.view).is_none()
+        && front.view.queue.is_paused()
+        && front.outbox.is_empty()
+        && front.unanswered.is_empty()
+}
+
 /// What of the outbox can go now. Has the errand run that keeps the rest
 /// from going.
 fn send_on(actor: &mut Running) -> Bundle {
+    take_over(actor);
     let parcels = actor.model.outbox.ready();
     if let Some(errand) = actor.model.outbox.begin() {
         let files = start_of(actor).and_then(|start| start.pictures.clone());

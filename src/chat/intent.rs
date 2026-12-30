@@ -13,7 +13,7 @@ use super::checking::Which;
 use super::proposal::Verdict;
 #[cfg(doc)]
 use super::state::ChatView;
-use super::state::EntryId;
+use super::state::{EntryId, TakesOver};
 use super::tools::{Answer, ApprovalId};
 use crate::account::Effort;
 use crate::number::Finite;
@@ -78,6 +78,14 @@ pub enum Intent {
     AnswerWith {
         /// The engine's name for the provider.
         provider: String,
+    },
+    /// The person leaves the chat before the model they picked could answer.
+    /// It takes over when what runs is done, and then has what waits for it,
+    /// which was [kept](Self::Pause) before this. `None` when they are back,
+    /// and see to it themselves.
+    TakeOver {
+        /// The model.
+        next: Option<Box<TakesOver>>,
     },
     /// Have the model reason this much from the next message on.
     Reason {

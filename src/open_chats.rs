@@ -51,7 +51,7 @@ use crate::memory::{self, ForChat, MemoryView, ProjectFacts, Remembering};
 use crate::mention;
 use crate::number::Finite;
 use crate::opening::{self, Again, Before, Open, Opener, Reopener, Standing};
-use crate::own_model;
+use crate::own_model::{self, AnsweredBy};
 use crate::records;
 use crate::roster::Roster;
 use crate::trust::Changes;
@@ -159,11 +159,12 @@ struct Steered {
 /// How a chat's model is to answer as the chat is opened.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Answering {
-    /// How much the model is asked to reason.
+    /// How much a model is asked to reason in a chat that says nothing about
+    /// it.
     pub(crate) effort: Effort,
-    /// Whether what answers only stands in for the chat's own model, so that
-    /// the chat does not keep it.
-    pub(crate) for_now: bool,
+    /// Whether what answers is the model built into the app. That is for one
+    /// run, so no chat keeps it.
+    pub(crate) scripted: bool,
 }
 
 /// The root of one chat's actors. It starts each of them again if one ever
@@ -240,12 +241,30 @@ impl Ground {
     ///
     /// Fails if the session or one of the chat's actors cannot start. Then
     /// nothing of the chat is left running, and nobody has it.
-    pub(crate) async fn open(&self, mut carried: Carried) -> anyhow::Result<Chat> {
+    pub(crate) async fn open(&self, carried: Carried) -> anyhow::Result<Chat> {
+        self.open_with(carried, false).await
+    }
+
+    /// [`open`](Self::open), for a chat that keeps no model yet. With
+    /// `for_now` what answers only stands in for the one it is to have, so it
+    /// does not keep that either.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub(crate) async fn open_with(
+        &self,
+        mut carried: Carried,
+        for_now: bool,
+    ) -> anyhow::Result<Chat> {
         let taken = engine::taken(&mut carried).await;
         let runtime = self.ai.runtime();
         let id = OpenId::new();
         match self.supervisor(&id, runtime).await {
-            Ok(actors) => self.open_or_let_go(id, actors, carried, taken).await,
+            Ok(actors) => {
+                self.open_or_let_go(id, actors, carried, taken, for_now)
+                    .await
+            }
             Err(error) => {
                 if let Some(chat) = carried.saved.filter(|_| taken.is_some()) {
                     chat.leave().await;
@@ -263,6 +282,7 @@ impl Ground {
         actors: SupervisedChild<Supervising>,
         carried: Carried,
         taken: Option<Taken>,
+        for_now: bool,
     ) -> anyhow::Result<Chat> {
         let runtime = self.ai.runtime().clone();
         let taken_for_it = carried.saved.clone().filter(|_| taken.is_some());
@@ -272,7 +292,7 @@ impl Ground {
             session: None,
         };
         let opened = self
-            .open_under(id, &mut begun, &runtime, carried, taken)
+            .open_under(id, &mut begun, &runtime, carried, taken, for_now)
             .await;
         if opened.is_err() {
             let had_a_session = begun.session.is_some();
@@ -295,8 +315,9 @@ impl Ground {
         runtime: &ActorRuntime,
         carried: Carried,
         taken: Option<Taken>,
+        for_now: bool,
     ) -> anyhow::Result<Chat> {
-        let answering = self.answering;
+        let Answering { effort, scripted } = self.answering;
         let Carried {
             messages,
             added,
@@ -321,10 +342,16 @@ impl Ground {
             .current()
             .context("the supervisor of the chat's actors did not start")?;
 
+        // Each chat has the model it keeps, whatever the engine started with.
+        let AnsweredBy { info, stands_in } = own_model::answered_by(&own, &self.ai.providers())
+            .context("the engine does not know the model that answers")?;
+        let settings =
+            own_model::opened_with(&own, &info, effort, for_now || stands_in || scripted);
+
         // What earlier chats, here and in the terminal, found worth
         // keeping about the project. It is read anew by each chat and never
         // saved with it.
-        let memory = self.remember(saved.as_ref()).await;
+        let memory = self.remember(saved.as_ref(), &info.name).await;
         begun.memory = memory.as_ref().ok().cloned();
         let remembering = memory.as_ref().ok();
         // The files that steer the model, which every question asks for.
@@ -337,16 +364,10 @@ impl Ground {
         let keepers = self.keepers(kept.as_ref()).await;
         let goes_back = keepers.copies.is_some();
 
-        let provider = self.ai.default_provider_name();
-        let info = self
-            .ai
-            .provider_info(provider)
-            .context("the engine does not know the model that answers")?;
-        let settings = own_model::opened_with(&own, &info, answering.effort, answering.for_now);
         let known = self.roster.known();
         let answers = Answers {
-            provider: Arc::from(provider),
-            model: Arc::from(known.models.get(provider).map_or("", String::as_str)),
+            provider: Arc::from(info.name.as_str()),
+            model: Arc::from(info.model.as_str()),
             effort: settings.sampling().reasoning_effort,
             temperature: settings.sampling().temperature.and_then(Finite::new),
         };
@@ -453,6 +474,7 @@ impl Ground {
             unsent,
             check: None,
             on_its_way: false,
+            takes_over: None,
         });
         let front = actors
             .supervise_with::<Front, _>(runtime, child("front", &actors, runtime)?, move |front| {
@@ -522,9 +544,14 @@ impl Ground {
             .context("the supervisor of the chat's actors did not start")
     }
 
-    /// Tells a chat what is remembered about the project, or says why it goes
-    /// without. A chat never fails to open for want of its memory.
-    async fn remember(&self, saved: Option<&OpenChat>) -> Result<Remembering, memory::Off> {
+    /// Tells a chat what is remembered about the project, as much as the
+    /// model that answers has room for, or says why it goes without. A chat
+    /// never fails to open for want of its memory.
+    async fn remember(
+        &self,
+        saved: Option<&OpenChat>,
+        answers: &str,
+    ) -> Result<Remembering, memory::Off> {
         let facts = self.facts.as_ref().map_err(Clone::clone)?;
         let chat = ForChat {
             session: saved.map(|chat| chat.id().to_string()),
@@ -532,7 +559,7 @@ impl Ground {
                 Some(chat) => chat.store().await,
                 None => None,
             },
-            window: self.ai.context_window_for(self.ai.default_provider_name()),
+            window: self.ai.context_window_for(answers),
         };
         facts
             .told_to(&mut self.ai.runtime().clone(), chat)
@@ -1004,7 +1031,7 @@ pub(crate) mod tests {
             calls_back: false,
             answering: Answering {
                 effort: Effort::default(),
-                for_now: true,
+                scripted: true,
             },
             keeps: Keeps {
                 records_mb: None,
@@ -1047,7 +1074,9 @@ pub(crate) mod tests {
             .supervise_with::<InTheWay, _>(runtime, name, |_| {})
             .await?;
         let mut ended = actors.clone();
-        let failed = ground.open_or_let_go(id, actors, carried, taken).await;
+        let failed = ground
+            .open_or_let_go(id, actors, carried, taken, false)
+            .await;
 
         let why = failed.err().context("it was to fail")?;
         assert_eq!(why.to_string(), "the pictures of the chat did not start");

@@ -257,6 +257,58 @@ async fn a_chat_that_fails_in_a_turn_leaves_the_other_alone_and_opens_again() ->
     Ok(())
 }
 
+/// Ends the session of a chat in the middle of a turn, each time it is
+/// started again, until nobody does.
+async fn fails_for_good(chat: &Chat) -> Outcome {
+    let session = chat.session();
+    let failing = async {
+        while let Some(running) = session.running().await {
+            running.stop().await?;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(PATIENCE, failing).await?
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_whose_session_fails_for_good_is_listed_as_failed_wherever_it_is() -> Outcome {
+    let (folder, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let place = Place::File(folder.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let mut saved = library.feed.clone();
+    let (one, two) = (library.shelf.new_chat(None), library.shelf.new_chat(None));
+    let engine = engine_in(work.path(), &one).await?;
+    let chats = engine.chats();
+    let mut now = chats.watch();
+    let (behind, front) = (chats.front(), opened(&chats, &two).await?);
+    assert!(chats.show(front.id()).await);
+    for chat in [&behind, &front] {
+        // A chat is listed once something in it is saved.
+        answers(chat, "one").await?;
+        stands_at_a_question(chat).await?;
+    }
+    chats.let_go(behind.id(), Seen::default()).await;
+
+    for (chat, is) in [(&behind, &one), (&front, &two)] {
+        fails_for_good(chat).await?;
+        until(&mut now, "the failure", |now| {
+            now.opened(chat.id())
+                .is_some_and(|one| one.stands == Stands::Failed)
+        })
+        .await?;
+        // It let go of the saved chat, so that one goes on from the store.
+        let listed = listed(&mut saved, is).await?;
+        let again = opened_again(&chats, &library, &listed).await?;
+        assert_ne!(again.id(), chat.id());
+        assert!(now.borrow().opened(chat.id()).is_none());
+        answers(&again, "and now?").await?;
+    }
+
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
 /// A model that never comes to an answer.
 const STUCK: Pace = Pace {
     first: Duration::from_secs(600),

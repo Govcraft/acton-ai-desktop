@@ -29,6 +29,7 @@ use crate::account::Effort;
 use crate::caps::Caps;
 use crate::memory::{Beside, Checked};
 use crate::mention::{Attached, Unseen};
+use crate::moving::Own;
 use crate::number::Finite;
 use crate::opening::Again;
 use crate::own_command::{Line, Output, Ran};
@@ -444,6 +445,21 @@ pub struct NotTaken {
     pub why: Arc<NotChosen>,
 }
 
+/// A model the person picked while an answer arrived. It answers what waits
+/// in the chat, and what they send from then on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakesOver {
+    /// The engine's name for its provider.
+    pub provider: Arc<str>,
+    /// What the person knows it as.
+    pub name: Arc<str>,
+    /// What the person agreed the chat gives up for it.
+    pub gives_up: Own,
+    /// Whether it can do so while nobody is there: this engine has it, and
+    /// the chat gives nothing up. Otherwise it waits for the person.
+    pub by_itself: bool,
+}
+
 /// Everything the window needs to draw the conversation.
 ///
 /// Cheap to clone: the finished rows and the lines of a command are shared,
@@ -563,6 +579,9 @@ pub struct ChatView {
     /// session, as a message whose pictures are being read. The session does
     /// not know of it yet, and says nothing about it.
     pub on_its_way: bool,
+    /// The model that takes over when what runs is done, where the person
+    /// left the chat before that. What they sent for it waits meanwhile.
+    pub takes_over: Option<TakesOver>,
 }
 
 impl ChatView {
@@ -591,12 +610,13 @@ impl ChatView {
 
     /// Whether something goes on in the chat that its session does not know
     /// of, so that nobody should let it close yet: what the person did is
-    /// still on its way to it, something goes back, or turns are run again
-    /// beside it for a check.
+    /// still on its way to it, a model they picked has not taken over yet,
+    /// something goes back, or turns are run again beside it for a check.
     #[must_use]
     pub fn has_more_to_do(&self) -> bool {
         let checks = self.check.as_ref();
         self.on_its_way
+            || self.takes_over.is_some()
             || self.is_putting_back()
             || checks.is_some_and(|check| check.running.left_out().is_some())
     }
