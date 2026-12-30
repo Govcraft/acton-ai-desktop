@@ -23,13 +23,15 @@ use acton_ai::attention::{
     About, Forget, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
 };
 use acton_ai::instructions::InstructionsView;
+use acton_ai::session::row;
 use acton_ai::shell::Ending as Ended;
 use acton_ai::types::{ConversationId, ProposalId};
 use acton_reactive::prelude::*;
 use runtime::sync::{CancellationToken, watch};
 
+use crate::chat::drawing::finished;
 use crate::chat::tools::ApprovalId;
-use crate::chat::{ChatView, Ending, EntryId, Row};
+use crate::chat::{ChatView, Ending, EntryId, Role, Row};
 
 /// A question that waits for the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +101,20 @@ pub fn how_it_ended(rows: &[Row], id: &EntryId) -> WorkEnd {
         Ending::Stopped | Ending::Left => WorkEnd::Stopped,
         Ending::Failed(_) | Ending::CutOff | Ending::Unanswered => WorkEnd::Failed,
     }
+}
+
+/// How the last work ended that did so after the row `since`, going by all
+/// the `rows` the engine has. `None` when none did, or that row is gone: the
+/// chat went back then.
+#[must_use]
+pub fn ended_since(rows: &[row::Row], since: Option<&EntryId>) -> Option<WorkEnd> {
+    let from = match since {
+        Some(id) => rows.iter().position(|row| row.id == *id)? + 1,
+        None => 0,
+    };
+    let news = finished(&rows[from..].into());
+    let last = news.iter().rfind(|row| row.role != Role::User)?;
+    Some(how_it_ended(&news, &last.id))
 }
 
 /// The questions that wait, each with the number the library knows it by.
@@ -205,7 +221,20 @@ pub struct Here(watch::Sender<Presence>);
 impl Here {
     /// Says where the person is. Returns at once.
     pub fn is(&self, presence: Presence) {
-        self.0.send_replace(presence);
+        self.0
+            .send_if_modified(|before| std::mem::replace(before, presence) != presence);
+    }
+
+    /// Hears where the person is.
+    pub(crate) fn listen(&self) -> watch::Receiver<Presence> {
+        self.0.subscribe()
+    }
+}
+
+impl Default for Here {
+    /// Nobody has said anything yet.
+    fn default() -> Self {
+        Self(watch::Sender::new(Presence::default()))
     }
 }
 
@@ -648,6 +677,40 @@ mod tests {
 
         // A row that is gone is one nobody can say more about.
         assert_eq!(how_it_ended(&[], &id), WorkEnd::Failed);
+    }
+
+    #[test]
+    fn what_ended_since_is_the_last_work_after_the_row_the_person_saw() {
+        use acton_ai::session::row::{Answer, Command, Printed, Question as Asked, Row, What};
+
+        let asked = || Row::new(What::Question(Asked::new("Sort the notes")));
+        let answered = || Row::new(What::Answer(Arc::new(Answer::complete("Done."))));
+        let ran = |ending| {
+            let ran = Command::new("make", Printed::default(), ending);
+            Row::new(What::Command(ran))
+        };
+        let rows = [
+            ran(Ended::Exited(Some(2))),
+            asked(),
+            answered(),
+            ran(Ended::Stopped),
+            asked(),
+        ];
+        let since = |nth: usize| ended_since(&rows[..], Some(&rows[nth].id));
+
+        // What failed before the person looked away is no news.
+        assert_eq!(
+            ended_since(&rows[..3], Some(&rows[0].id)),
+            Some(WorkEnd::Finished)
+        );
+        assert_eq!(ended_since(&rows[..1], None), Some(WorkEnd::Failed));
+        assert_eq!(since(0), Some(WorkEnd::Stopped));
+        // A question alone is no work that ended.
+        assert_eq!(since(3), None);
+        assert_eq!(since(4), None);
+        assert_eq!(ended_since(&[], None), None);
+        // The chat went back behind it.
+        assert_eq!(ended_since(&rows[..], Some(&asked().id)), None);
     }
 
     #[test]

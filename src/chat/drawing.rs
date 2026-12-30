@@ -109,6 +109,8 @@ pub struct Known {
     pub unsent: LeftUnsent,
     /// See [`ChatView::check`].
     pub check: Option<Checking>,
+    /// See [`ChatView::on_its_way`].
+    pub on_its_way: bool,
 }
 
 /// What there is to say of one row that the engine's row does not hold.
@@ -321,6 +323,7 @@ impl Drawing {
             typed_elsewhere: known.typed_elsewhere.clone(),
             unsent: known.unsent.clone(),
             check: known.check.clone(),
+            on_its_way: known.on_its_way,
         }
     }
 

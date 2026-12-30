@@ -39,7 +39,7 @@ use crate::bridge::{self, Bridge, Inbound, Inlet};
 use crate::calling::{self, Caller};
 use crate::caps::Books;
 use crate::chat::drawing::finished;
-use crate::chat::front::{self, Front};
+use crate::chat::front::{self, Front, Publish};
 use crate::chat::state::Answers;
 use crate::chat::{ChatView, WasSent};
 use crate::checks::runs::LaunchedWith;
@@ -57,12 +57,16 @@ use crate::roster::Roster;
 use crate::trust::Changes;
 use crate::typed;
 
-pub use actor::{Chats, OpenNow, OpenOne, Stands, Unopened};
+pub use actor::{Chats, Done, OpenNow, OpenOne, Seen, Stands, Unopened};
 pub use id::OpenId;
 
 /// How long a chat gets to save what is not saved and to let go of what it
 /// holds. The rest of an engine's stop still has its time.
 const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long the front of a chat may take to publish it before it is asked
+/// again. It does so from memory.
+const PUBLISHES_WITHIN: Duration = Duration::from_secs(10);
 
 /// What every chat of an engine stands on.
 ///
@@ -304,6 +308,8 @@ impl Ground {
             saved,
             conversation: kept_before,
             own,
+            returned,
+            not_taken,
         } = carried;
         let rows = if rows.is_empty() {
             finished(&said)
@@ -416,8 +422,8 @@ impl Ground {
             queue,
             choosing: false,
             not_made: None,
-            not_taken: None,
-            returned: Arc::default(),
+            not_taken,
+            returned,
             answers,
             caps: counted.caps,
             spend: counted.spend,
@@ -446,6 +452,7 @@ impl Ground {
             typed_elsewhere: None,
             unsent,
             check: None,
+            on_its_way: false,
         });
         let front = actors
             .supervise_with::<Front, _>(runtime, child("front", &actors, runtime)?, move |front| {
@@ -762,8 +769,9 @@ impl Chat {
         self.hung.clone()
     }
 
-    /// The way to say whether the person is there, and to read how the chat
-    /// stands and what they are to be told.
+    /// How the chat stands and what the person is to be told of it. Whether
+    /// they are there is said for all the chats at once, with
+    /// [`Chats::person`].
     #[must_use]
     pub fn calls(&self) -> calling::Bridge {
         self.calls.clone()
@@ -824,6 +832,47 @@ impl Chat {
             saved: self.saved.clone(),
             conversation: open.saved_as,
             own: own_model::kept(&view.settings.own),
+            // Whoever showed the chat has had these.
+            returned: Arc::default(),
+            not_taken: None,
+        }
+    }
+
+    /// Waits until the chat's session knows of everything the person did in
+    /// it so far, and gives the session. What runs beside it for the person,
+    /// as turns they have run again, is over then too.
+    ///
+    /// Nobody may do anything in the chat meanwhile, or this waits for that
+    /// as well.
+    async fn all_there(&self) -> Session {
+        if self.bridge.intents.carried().await {
+            self.has_published().await;
+        }
+        let mut feed = self.bridge.feed.published().clone();
+        // An error means that the chat has closed.
+        let _ = feed.wait_for(|view| !view.has_more_to_do()).await;
+        // One that goes back has another session once it has.
+        let mut standing = self.standing();
+        let _ = standing
+            .wait_for(|standing| standing.again != Again::Opening)
+            .await;
+        self.session()
+    }
+
+    /// Waits until the front has published what was sent to it before this.
+    /// One that has ended for good never does, and is not waited for.
+    async fn has_published(&self) {
+        let mut front = self.front.clone();
+        while let Ok(running) = front.wait_running().await {
+            let next = front.status().generation().next();
+            let Err(error) = running.ask_with_timeout(Publish, PUBLISHES_WITHIN).await else {
+                return;
+            };
+            tracing::debug!(%error, "the front of a chat is asked once more");
+            // One that is only slow is asked again. For one that has ended
+            // the next is waited for.
+            let another = front.wait_generation(next);
+            let _ = tokio::time::timeout(PUBLISHES_WITHIN, another).await;
         }
     }
 
@@ -889,7 +938,16 @@ async fn stop_actors(workspace: &ActorHandle, actors: &SupervisedChild<Supervisi
 /// It follows the front across a restart, because a handle names only one
 /// incarnation of an actor.
 async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
-    while let Some(Inbound::Intent(intent)) = inlet.recv().await {
+    loop {
+        let intent = match inlet.recv().await {
+            Some(Inbound::Intent(intent)) => intent,
+            Some(Inbound::Reached(told)) => {
+                // Whoever asked may have gone.
+                let _ = told.send(());
+                continue;
+            }
+            Some(Inbound::Closed) | None => return,
+        };
         match front.current() {
             Some(front) => front.send(intent).await,
             None => tracing::warn!(?intent, "no front is running to take this"),

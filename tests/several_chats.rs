@@ -3,15 +3,15 @@
 
 use std::time::{Duration, Instant};
 
-use acton_ai::attention::{Presence, Standing};
+use acton_ai::attention::{Presence, Standing, WorkEnd};
 use acton_ai::session::note;
 use acton_ai_desktop::bridge::Feed;
-use acton_ai_desktop::chat::{ChatView, Consent, Intent};
+use acton_ai_desktop::chat::{Answer, ApprovalId, ChatView, Consent, Ending, Intent};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::library::{
     self, LibraryBridge, LibraryFeed, Listed, NotOpened, OpenChat, Place,
 };
-use acton_ai_desktop::open_chats::{Chat, Chats, OpenNow, Stands, Unopened};
+use acton_ai_desktop::open_chats::{Chat, Chats, OpenNow, Seen, Stands, Unopened};
 use acton_ai_desktop::program_end::{ENDS_WITHIN, ProgramEnd};
 use acton_ai_desktop::scripted::{self, Pace};
 use acton_ai_desktop::trust::{Changes, Sandbox};
@@ -87,8 +87,20 @@ async fn stands_at_a_question(chat: &Chat) -> Outcome {
 }
 
 fn asks(view: &ChatView) -> bool {
+    asked(view).is_some()
+}
+
+/// The question that is up and takes an answer.
+fn asked(view: &ChatView) -> Option<ApprovalId> {
     let mut tools = view.live.iter().flat_map(|live| live.tools.iter());
-    tools.any(|tool| matches!(tool.consent, Consent::Asking { open: true, .. }))
+    tools.find_map(|tool| match &tool.consent {
+        Consent::Asking {
+            approval,
+            open: true,
+            ..
+        } => Some(approval.clone()),
+        _ => None,
+    })
 }
 
 /// Has a chat answer a question.
@@ -149,7 +161,7 @@ async fn two_chats_are_open_in_one_engine_and_neither_hears_the_other() -> Outco
     let first = chats.front();
 
     // The first goes on while another is opened and brought to the front.
-    first.calls().here.is(Presence::Away);
+    chats.person().is(Presence::Away);
     stands_at_a_question(&first).await?;
     let second = opened(&chats, &two).await?;
     assert_eq!(engine.chat().as_ref(), Some(one.id()));
@@ -364,6 +376,158 @@ async fn a_chat_that_is_wanted_while_it_closes_opens_once_it_has() -> Outcome {
     let refused = chats.open_saved(&library.shelf, &gone).await;
     assert!(matches!(refused, Err(Unopened::Store(NotOpened::Gone))));
     assert_eq!(chats.watch().borrow().chats.len(), 2);
+
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_was_let_go_of_works_on_and_closes_once_it_is_done() -> Outcome {
+    let (folder, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let place = Place::File(folder.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let mut saved = library.feed.clone();
+    let (one, two) = (library.shelf.new_chat(None), library.shelf.new_chat(None));
+    let engine = engine_in(work.path(), &one).await?;
+    let chats = engine.chats();
+    chats.person().is(Presence::Here);
+    let mut now = chats.watch();
+    let first = chats.front();
+    stands_at_a_question(&first).await?;
+    say(&first, "and then?");
+    let second = opened(&chats, &two).await?;
+    assert!(chats.show(second.id()).await);
+    chats.let_go(first.id(), Seen::default()).await;
+
+    // It waits for the person at its question, however long they are away.
+    until(&mut now, "the question", |now| {
+        now.opened(first.id()).is_some_and(|one| {
+            one.stands == Stands::Behind && one.standing == Standing::NeedsAnswer
+        })
+    })
+    .await?;
+    answers(&second, "one").await?;
+    assert!(asks(&first.bridge().feed.latest()));
+
+    // They come back to the same chat, and it does not close under them.
+    let again = opened(&chats, &one).await?;
+    assert_eq!(again.id(), first.id());
+    assert!(chats.show(first.id()).await);
+    let stands = now.borrow().opened(first.id()).map(|one| one.stands);
+    assert_eq!(stands, Some(Stands::Open));
+
+    // What they do right before they leave still reaches it.
+    let approval = asked(&first.bridge().feed.latest()).ok_or("the question is gone")?;
+    first.bridge().intents.send(Intent::Answer {
+        approval,
+        answer: Answer::Yes,
+    });
+    say(&first, "and at last?");
+    assert!(chats.show(second.id()).await);
+    chats.let_go(first.id(), Seen::default()).await;
+    let list = until(&mut now, "the close", |now| {
+        now.opened(first.id()).is_none()
+    })
+    .await?;
+    assert_eq!(list.in_front().map(Chat::id), Some(second.id()));
+    let done = list.done(one.id()).ok_or("nothing is said of it")?;
+    assert_eq!(done.ended, Some(WorkEnd::Finished));
+    assert!(work.path().join("notes.txt").exists());
+
+    // All of it is there, and the mark is gone once they look.
+    let listed = listed(&mut saved, &one).await?;
+    let again = opened_again(&chats, &library, &listed).await?;
+    assert_ne!(again.id(), first.id());
+    let view = again.bridge().feed.latest();
+    // A turn that still runs takes in what is said meanwhile, so how many
+    // turns there are depends on when each was said.
+    let said: Vec<&str> = view.typed_before.iter().map(|said| &**said).collect();
+    assert_eq!(said, [ASKS, "and then?", "and at last?"]);
+    assert!(
+        view.settled
+            .iter()
+            .all(|row| row.ending == Ending::Complete)
+    );
+    assert!(view.unsent.here.is_none(), "all of it was sent");
+    assert_eq!(now.borrow().done, []);
+
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_with_nothing_to_do_closes_when_the_person_leaves_it() -> Outcome {
+    let (folder, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let place = Place::File(folder.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let mut saved = library.feed.clone();
+    let one = library.shelf.new_chat(None);
+    let engine = engine_in(work.path(), &one).await?;
+    let chats = engine.chats();
+    let mut now = chats.watch();
+    let first = chats.front();
+    answers(&first, "one").await?;
+    chats.let_go(first.id(), Seen::default()).await;
+    let list = until(&mut now, "the close", |now| now.chats.is_empty()).await?;
+    // They saw all there was.
+    assert_eq!(list.done, []);
+    assert!(list.in_front().is_none(), "nothing is sent to it any more");
+    assert!(!chats.show(first.id()).await);
+
+    // What it could not take after they left is told when they are back.
+    let listed = listed(&mut saved, &one).await?;
+    let second = opened_again(&chats, &library, &listed).await?;
+    second.bridge().intents.send(Intent::AnswerWith {
+        provider: "nobody".to_owned(),
+    });
+    chats.let_go(second.id(), Seen::default()).await;
+    let list = until(&mut now, "the second close", |now| now.chats.is_empty()).await?;
+    let done = list.done(one.id()).ok_or("nothing is said of the model")?;
+    assert!(done.not_taken.is_some() && done.ended.is_none());
+    let third = opened_again(&chats, &library, &listed).await?;
+    assert!(third.bridge().feed.latest().not_taken.is_some());
+    assert_eq!(now.borrow().done, []);
+
+    // Somebody who wants it at once gets it, whether it had closed or not.
+    for _ in 0..20 {
+        let before = chats.watch().borrow().chats[0].chat.clone();
+        chats.let_go(before.id(), Seen::default()).await;
+        let again = opened_again(&chats, &library, &listed).await?;
+        assert!(chats.show(again.id()).await);
+        assert_eq!(now.borrow().chats.len(), 1);
+    }
+    let last = now.borrow().chats[0].chat.clone();
+    answers(&last, "two").await?;
+
+    engine.shutdown().await?;
+    closing.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_finishes_out_of_sight_is_marked_until_the_person_looks() -> Outcome {
+    let (folder, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let place = Place::File(folder.path().join("chats.db"));
+    let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
+    let (one, two) = (library.shelf.new_chat(None), library.shelf.new_chat(None));
+    let engine = engine_in(work.path(), &one).await?;
+    let chats = engine.chats();
+    chats.person().is(Presence::Here);
+    let mut now = chats.watch();
+    let first = chats.front();
+    let second = opened(&chats, &two).await?;
+    assert!(chats.show(second.id()).await);
+
+    let stands = |standing| {
+        let id = first.id().clone();
+        move |now: &OpenNow| now.opened(&id).is_some_and(|one| one.standing == standing)
+    };
+    answers(&first, "one").await?;
+    until(&mut now, "the mark", stands(Standing::Finished)).await?;
+    assert!(chats.show(first.id()).await);
+    until(&mut now, "no mark", stands(Standing::Quiet)).await?;
 
     engine.shutdown().await?;
     closing.close().await;

@@ -528,6 +528,7 @@ mod tests {
             typed_elsewhere: None,
             unsent: crate::typed::LeftUnsent::default(),
             check: None,
+            on_its_way: false,
             settled: rows
                 .iter()
                 .map(|(role, text)| Row::complete(*role, text))
