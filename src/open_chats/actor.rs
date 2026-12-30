@@ -430,6 +430,11 @@ impl OpenList {
         answer.map_err(Unopened::Failed)?.chat
     }
 
+    /// Which chats are open, now and each time that changes.
+    pub(crate) fn watch(&self) -> watch::Receiver<OpenNow> {
+        self.now.clone()
+    }
+
     /// Closes all chats of an engine, also when the actor that knows of them
     /// does not run any more. None is opened in it from then on.
     async fn leave_all(&self, engine: &EngineId) {
@@ -490,7 +495,7 @@ impl Chats {
     /// Which chats are open, now and each time that changes.
     #[must_use]
     pub fn watch(&self) -> watch::Receiver<OpenNow> {
-        self.list.now.clone()
+        self.list.watch()
     }
 
     /// The chat of this engine that is in front, or was last while one of

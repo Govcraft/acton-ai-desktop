@@ -572,7 +572,21 @@ An engine has one folder for its tools, so chats that work in several folders at
 - **It has the list of the open chats.** `open-chats` runs there, under a supervisor of the home's own (`common`), so the list goes on when one folder's engine stops. See "Several chats at once".
 - **A change counts in every folder.** The keeper is the same one, and each engine is told of a change by its own broker. A stricter rule about changes that one folder was opened with is the exception, until a person sets the rule.
 
-The window starts each engine without a home so far: it has one engine at a time. `tests/home.rs` runs several side by side.
+`tests/home.rs` runs several engines side by side.
+
+### What starts and stops the engine of a folder
+
+`engines::Engines` owns the `Home` and an engine for each folder that has a chat open. A front end asks it for a chat (`Way::open` with a `Wish`: what to start from, the folder and the chat) and gets the chat with the engine it is in (`Came`), or why it is not open (`NotHere`). `Way::watch` says which engines run.
+
+- **One actor decides, and tasks do the work.** `engines::actor::Owner` is a supervised child of the home. What it does next is a pure function of what has happened (`engines::state::Folders`, tested without an engine): start one, open a chat in one that runs, stop one, or refuse. Starting, opening and stopping are tracked tasks that tell the actor what came of them, so a folder whose engine takes long to start holds up no other. The engines are in the channel the actor publishes, so one that its supervisor starts again goes on with them.
+- **A folder has one engine at a time.** Whoever wants a chat in a folder whose engine is starting waits for that engine, and whoever wants one where it is stopping waits until it has stopped and gets the next. When a start fails, the one it was for is told, and it is tried again for the next who waits.
+- **An engine stops by itself when no chat is open in it.** Chats count however they stand: one the person let go of until its work is done, and one that failed until the person has left it. An engine also goes on while its kept questions are asked and as long as it has their results, because nobody else shows them.
+- **A chat that is open stays where it is.** A saved chat is open once over all folders. Whoever asks for it by another folder gets it with the engine that has it, and no engine is started for that.
+- **An engine that runs keeps the models it started with.** A chat that would be answered by another one is refused with `NotHere::NeedsAnotherEngine`, and what to do about that is up to the front end. An engine that starts reads the setup as it is then. A rule about changes that the person set for this run comes before the setup's.
+- **What cannot begin leaves nothing.** An engine whose first chat does not open is stopped by `Engine::launch` itself, with every process it had started.
+- **All stop at the end.** `Engines::shutdown` waits for the chats to be saved if the program ends (`program_end`), stops all engines side by side, and then the home, which hands the count on.
+
+`tests/engines.rs` does this with real engines, from a setup file and on a model server of the test's own. The window does not use it yet: it has one engine at a time, without a home.
 
 ## The settings
 

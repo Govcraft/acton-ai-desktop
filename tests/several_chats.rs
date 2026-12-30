@@ -413,7 +413,7 @@ async fn every_chat_is_saved_when_the_program_ends() -> Outcome {
     let (library, closing) = library::begin(place, &tokio::runtime::Handle::current());
     let end = ProgramEnd::default();
     let (engine, open) = three_at_work(&library).await?;
-    let guard = end.guard(&engine, &tokio::runtime::Handle::current());
+    let guard = end.guard(engine.chats().watch(), &tokio::runtime::Handle::current());
 
     tokio::time::timeout(ENDS_WITHIN, end.save_all()).await?;
 
