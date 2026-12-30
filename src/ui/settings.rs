@@ -24,7 +24,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, SharedString, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, Hsla, SharedString, div, px};
 
 use super::facts::FactsPanel;
 use super::format;
@@ -551,13 +551,23 @@ pub const fn change_label(entry: &Entry) -> &'static str {
     }
 }
 
-/// The button that leads to what is picked under the message box.
+/// The button that opens the list a model, its effort and this chat's own
+/// temperature are picked in.
 #[must_use]
 pub const fn pick_label(picked: Picked) -> &'static str {
     match picked {
-        Picked::Model => "Pick the model under the message box",
-        Picked::Effort => "Pick the effort under the message box",
-        Picked::Temperature => "See this chat's own under the message box",
+        Picked::Model | Picked::Effort => "Choose",
+        Picked::Temperature => "See",
+    }
+}
+
+/// What that button does, said when the pointer rests on it.
+#[must_use]
+pub const fn pick_tip(picked: Picked) -> &'static str {
+    match picked {
+        Picked::Model => "Opens the list of models, under the chat",
+        Picked::Effort => "Opens the effort levels, under the chat",
+        Picked::Temperature => "This chat has a temperature of its own. Opens it, under the chat",
     }
 }
 
@@ -638,20 +648,18 @@ pub fn file_news(news: &FileNews, entries: &[Entry], now_seconds: u64) -> Vec<St
     lines
 }
 
-/// What can be changed on the page, said at its top.
+/// Where a setting that has no button is changed, under the settings.
+///
 /// Where the engine was started from another file than the app's own, a
 /// change can't be saved, and what is read only when a chat is opened can't
-/// be changed.
+/// be changed on the page.
 #[must_use]
-pub const fn can_be_changed(saves: bool) -> &'static str {
+pub const fn without_a_button(saves: bool) -> &'static str {
     if saves {
-        "A setting with a button under it can be changed here. The model and the effort are \
-         picked under the message box. The other settings are changed in the app's own file."
+        "A setting without a button is changed in the app's own file."
     } else {
-        "A setting with a button under it can be changed here, for now: the app writes only to a \
-         file of its own, and there is none. The model and the effort are picked under the \
-         message box. The other settings are read when a chat is opened, and are changed in the \
-         setup file."
+        "A change here lasts for now: the app writes only to a file of its own, and there is \
+         none. A setting without a button is changed in the setup file."
     }
 }
 
@@ -924,125 +932,153 @@ fn the_way_back(entry: &Entry, back: Back, shown: &Shown<'_>, cx: &Context<ChatW
         .on_click(cx.listener(move |this, _, _, cx| this.take_setting_back(&key, cx)))
 }
 
-/// What the page offers to do about a setting, under its line.
-fn offered(
+/// The button of a setting, at the end of its line. None where nothing is
+/// offered, and none while its field or its choices are open: those have
+/// their own.
+fn action(entry: &Entry, shown: &Shown<'_>, cx: &Context<ChatWindow>) -> Option<Button> {
+    let key = Arc::clone(&entry.key);
+    let name = called(entry);
+    match offer(entry, shown.answers, shown.tools) {
+        Offer::Nothing => None,
+        Offer::Pick(picked) => Some(
+            Button::new(SharedString::from(format!("setting-pick-{key}")))
+                .label(pick_label(picked))
+                .accessibility_label(format!("{} {name}", pick_label(picked)))
+                .tooltip(pick_tip(picked))
+                .outline()
+                .xsmall()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_the_pick(window, cx);
+                })),
+        ),
+        Offer::Change | Offer::Choose => (!is_begun(entry, shown)).then(|| {
+            Button::new(SharedString::from(format!("setting-change-{key}")))
+                .label(change_label(entry))
+                .accessibility_label(format!("{} {name}", change_label(entry)))
+                .outline()
+                .xsmall()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_setting(&key, window, cx);
+                }))
+        }),
+    }
+}
+
+/// The change of `entry` that the engine holds, with the field for its
+/// word.
+fn held_change<'a>(entry: &Entry, shown: &Shown<'a>) -> Option<(&'a Held, &'a Entity<InputState>)> {
+    let asked = shown.view.asked.as_ref()?;
+    match &asked.standing {
+        Standing::Held(held) if asked.key == entry.key => Some((held, shown.wording?)),
+        _ => None,
+    }
+}
+
+/// Whether something is open under the line of `entry`: the field for its
+/// value, its choices, or the box for a word.
+fn is_begun(entry: &Entry, shown: &Shown<'_>) -> bool {
+    let key = &*entry.key;
+    held_change(entry, shown).is_some()
+        || shown.choosing == Some(key)
+        || shown.editing.is_some_and(|(editing, _)| editing == key)
+}
+
+/// What is open under a setting's line, and what came of a change to it.
+/// None while there is neither.
+fn begun(
     entry: &Entry,
     shown: &Shown<'_>,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let key = &entry.key;
-    match offer(entry, shown.answers, shown.tools) {
-        Offer::Nothing => None,
-        Offer::Pick(picked) => Some(
-            h_flex().child(
-                Button::new(SharedString::from(format!("setting-pick-{key}")))
-                    .label(pick_label(picked))
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_the_pick(window, cx);
-                    })),
-            ),
-        ),
-        Offer::Change | Offer::Choose => {
-            let asked = shown.view.asked.as_ref().filter(|asked| asked.key == *key);
-            // A change the engine holds has the word's box in the place
-            // of the field for the value.
-            let held = asked.and_then(|asked| match &asked.standing {
-                Standing::Held(held) => Some((held, shown.wording?)),
-                _ => None,
-            });
-            if let Some((held, input)) = held {
-                return Some(
-                    shown
-                        .reveal
-                        .part(key, word_box(entry, held, input, palette, cx)),
-                );
-            }
-            // Open: the choices of a setting that takes one of a few
-            // words, or the field for any other.
-            let open = match &entry.takes {
-                Takes::OneOf(choices) => (shown.choosing == Some(&**key))
-                    .then(|| chooser(entry, choices, shown, palette, cx)),
-                _ => shown
-                    .editing
-                    .filter(|(editing, _)| *editing == &**key)
-                    .map(|(_, fields)| editor(entry, fields, shown, palette, cx)),
-            };
-            let control = open.unwrap_or_else(|| {
-                let entry_key = Arc::clone(key);
-                h_flex()
-                    .flex_wrap()
-                    .gap(space::S3)
-                    .child(
-                        Button::new(SharedString::from(format!("setting-change-{key}")))
-                            .label(change_label(entry))
-                            .accessibility_label(format!(
-                                "{} {}",
-                                change_label(entry),
-                                called(entry)
-                            ))
-                            .outline()
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_setting(&entry_key, window, cx);
-                            })),
-                    )
-                    .children(back(entry).map(|way| the_way_back(entry, way, shown, cx)))
-            });
-            Some(
-                shown.reveal.part(
-                    key,
-                    v_flex()
-                        .gap(space::S2)
-                        .child(control)
-                        .children(asked.map(|asked| {
-                            let amiss =
-                                matches!(asked.standing, Standing::Refused(_) | Standing::Unknown);
-                            div()
-                                .typeset(Type::SMALL)
-                                .text_color(if amiss { palette.warn } else { palette.mute })
-                                .child(SharedString::from(standing_line(asked, entry.at_once)))
-                        }))
-                        .children(reached_line(entry, shown.caps).map(|reached| {
-                            div()
-                                .typeset(Type::SMALL)
-                                .text_color(palette.warn)
-                                .child(SharedString::from(reached))
-                        })),
-                ),
-            )
-        }
+    if !matches!(
+        offer(entry, shown.answers, shown.tools),
+        Offer::Change | Offer::Choose
+    ) {
+        return None;
     }
+    // A change the engine holds has the word's box in the place of the
+    // field for the value.
+    if let Some((held, input)) = held_change(entry, shown) {
+        let held = word_box(entry, held, input, palette, cx);
+        return Some(shown.reveal.part(key, held));
+    }
+    // The choices of a setting that takes one of a few words, or the field
+    // for any other.
+    let open = match &entry.takes {
+        Takes::OneOf(choices) => {
+            (shown.choosing == Some(&**key)).then(|| chooser(entry, choices, shown, palette, cx))
+        }
+        _ => shown
+            .editing
+            .filter(|(editing, _)| *editing == &**key)
+            .map(|(_, fields)| editor(entry, fields, shown, palette, cx)),
+    };
+    let asked = shown.view.asked.as_ref().filter(|asked| asked.key == *key);
+    let came = asked.map(|asked| {
+        let amiss = matches!(asked.standing, Standing::Refused(_) | Standing::Unknown);
+        div()
+            .typeset(Type::SMALL)
+            .text_color(if amiss { palette.warn } else { palette.mute })
+            .child(SharedString::from(standing_line(asked, entry.at_once)))
+    });
+    let reached = reached_line(entry, shown.caps).map(|reached| {
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.warn)
+            .child(SharedString::from(reached))
+    });
+    if open.is_none() && came.is_none() && reached.is_none() {
+        return None;
+    }
+    let lines = v_flex()
+        .gap(space::S2)
+        .children(open)
+        .children(came)
+        .children(reached);
+    Some(shown.reveal.part(key, lines))
 }
 
-/// What a setting is called, or the provider of its row with where its
-/// value came from `aside`, and the value.
-fn top(title: String, aside: Option<String>, value: &str, palette: Palette) -> Div {
-    let row = aside.is_some();
+/// The line of a setting: its `title`, where its value came from with the
+/// way back from it, the value, and the button at the end. The button has a
+/// column of its own, so that the values stand under each other.
+fn line(
+    title: String,
+    kind: Type,
+    entry: &Entry,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Div {
+    let came = came_from(
+        entry,
+        shown.view.source.as_ref().map(|source| source.origin),
+    );
+    let changes = matches!(
+        offer(entry, shown.answers, shown.tools),
+        Offer::Change | Offer::Choose
+    );
+    let way_back = back(entry).filter(|_| changes && !is_begun(entry, shown));
     h_flex()
         .min_w_0()
-        .gap(space::S4)
-        .items_start()
-        .justify_between()
+        .gap(space::S3)
+        .items_center()
         .child(
             h_flex()
+                .flex_1()
                 .min_w_0()
                 .flex_wrap()
                 .gap_x(space::S3)
-                .items_baseline()
+                .items_center()
+                .child(div().typeset(kind).child(SharedString::from(title)))
                 .child(
-                    div()
-                        .typeset(if row { Type::UI } else { Type::UI_STRONG })
-                        .child(SharedString::from(title)),
-                )
-                .children(aside.map(|aside| {
                     div()
                         .typeset(Type::META)
                         .text_color(palette.mute)
-                        .child(SharedString::from(aside))
-                })),
+                        .child(SharedString::from(came)),
+                )
+                .children(way_back.map(|way| the_way_back(entry, way, shown, cx))),
         )
         // A long value, such as a model's name, wraps in a narrow window
         // and does not push past its edge.
@@ -1050,20 +1086,34 @@ fn top(title: String, aside: Option<String>, value: &str, palette: Palette) -> D
             div()
                 .min_w_0()
                 .typeset(Type::META)
-                .child(SharedString::from(value.to_owned())),
+                .text_right()
+                .child(SharedString::from(entry.shown.to_string())),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .w(size::COLUMN)
+                .justify_end()
+                .children(action(entry, shown, cx)),
         )
 }
 
-/// One setting: what it is called and its value, what it does, and the
-/// rest of what [`details`] says.
+/// One setting: its line, what it does, and the rest of what [`details`]
+/// says.
 fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
     v_flex()
         .min_w_0()
         .gap(space::S1)
-        .child(top(called(entry), None, &entry.shown, palette))
+        .child(line(
+            called(entry),
+            Type::UI_STRONG,
+            entry,
+            shown,
+            palette,
+            cx,
+        ))
         .child(note(entry.about.to_string(), palette))
-        .child(source(entry, shown, palette))
-        .child(details(entry, shown, palette, cx))
+        .children(details(entry, shown, palette, cx))
 }
 
 /// The same setting of several providers: its name and what it does,
@@ -1101,82 +1151,61 @@ fn family(
                 .border_color(palette.line)
                 .children(family.members.iter().map(|entry| {
                     let provider = entry.provider.as_deref().unwrap_or_default();
-                    let came = came_from(entry, shown.view.source.as_ref().map(|s| s.origin));
                     v_flex()
                         .min_w_0()
                         .gap(space::S1)
-                        .child(top(provider.to_owned(), Some(came), &entry.shown, palette))
-                        .child(details(entry, shown, palette, cx))
+                        .child(line(
+                            provider.to_owned(),
+                            Type::UI,
+                            entry,
+                            shown,
+                            palette,
+                            cx,
+                        ))
+                        .children(details(entry, shown, palette, cx))
                 })),
         )
 }
 
-/// Where a setting's value came from, on a line of its own.
-fn source(entry: &Entry, shown: &Shown<'_>, palette: Palette) -> Div {
-    div()
-        .typeset(Type::META)
-        .text_color(palette.mute)
-        .child(SharedString::from(came_from(
-            entry,
-            shown.view.source.as_ref().map(|source| source.origin),
-        )))
-}
-
-/// What the window does when a setting's value is something else, what it
-/// counts, and what the page offers to do about it.
-fn details(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Div {
-    // A sentence about what is picked under the message box leads there.
-    let leads = matches!(offer(entry, shown.answers, shown.tools), Offer::Pick(_));
-    let key = &entry.key;
-    v_flex()
-        .min_w_0()
-        .gap(space::S1)
-        .children(here(entry, shown.answers, shown.tools).map(|here| {
-            let said = div()
-                .id(SharedString::from(format!("setting-here-{key}")))
-                .typeset(Type::SMALL)
-                .child(SharedString::from(here));
-            if leads {
-                said.cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_the_pick(window, cx);
-                    }))
-            } else {
-                said
-            }
-        }))
-        .children(
+/// The lines under a setting's own: what the window does when the value is
+/// something else, what it counts, and what is open for a change.
+fn details(
+    entry: &Entry,
+    shown: &Shown<'_>,
+    palette: Palette,
+    cx: &Context<ChatWindow>,
+) -> Vec<Div> {
+    let said = |line: String, color: Hsla| {
+        div()
+            .typeset(Type::SMALL)
+            .text_color(color)
+            .child(SharedString::from(line))
+    };
+    let counted = |reached: bool| if reached { palette.warn } else { palette.ink };
+    let offers = &shown.running.offers;
+    let spent = shown.spend.is_some_and(Dollars::reached);
+    let here = here(entry, shown.answers, shown.tools);
+    let quiet = [
+        counts_line(entry, shown.caps, offers),
+        together_line(entry, offers),
+        not_yet(entry, &shown.view.record),
+    ];
+    here.map(|here| said(here, palette.text))
+        .into_iter()
+        .chain(
             spent_lines(entry, shown.spend, shown.unpriced)
                 .into_iter()
-                .map(|line| {
-                    div()
-                        .typeset(Type::SMALL)
-                        .text_color(
-                            if is_spend_cap(entry) && shown.spend.is_some_and(Dollars::reached) {
-                                palette.warn
-                            } else {
-                                palette.ink
-                            },
-                        )
-                        .child(SharedString::from(line))
-                }),
+                .map(|line| said(line, counted(spent))),
         )
-        .children(provider_spend(entry, shown.caps).map(|spend| {
-            div()
-                .typeset(Type::SMALL)
-                .text_color(if spend.reached() {
-                    palette.warn
-                } else {
-                    palette.ink
-                })
-                .child(SharedString::from(format::provider_spend_line(*spend)))
+        .chain(provider_spend(entry, shown.caps).map(|spend| {
+            said(
+                format::provider_spend_line(*spend),
+                counted(spend.reached()),
+            )
         }))
-        .children(
-            counts_line(entry, shown.caps, &shown.running.offers).map(|line| note(line, palette)),
-        )
-        .children(together_line(entry, &shown.running.offers).map(|line| note(line, palette)))
-        .children(not_yet(entry, &shown.view.record).map(|line| note(line, palette)))
-        .children(offered(entry, shown, palette, cx))
+        .chain(quiet.into_iter().flatten().map(|line| note(line, palette)))
+        .chain(begun(entry, shown, palette, cx))
+        .collect()
 }
 
 /// `entries` as families, under their heading where it is given: in what a
@@ -1213,18 +1242,16 @@ fn held(title: &str, shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindo
         .collect();
     v_flex()
         .gap(space::S6)
-        .child(
-            div()
-                .px(space::S4)
-                .py(space::S3)
-                .rounded(size::RADIUS)
-                .bg(palette.surf)
-                .border_1()
-                .border_color(palette.line)
-                .child(note(can_be_changed(shown.view.saves_to.is_some()), palette)),
-        )
         .child(heading(None, &entries, shown, palette, cx))
-        .child(note(ENGINES_LIST, palette))
+        .child(
+            v_flex()
+                .gap(space::S1)
+                .child(note(
+                    without_a_button(shown.view.saves_to.is_some()),
+                    palette,
+                ))
+                .child(note(ENGINES_LIST, palette)),
+        )
 }
 
 fn change(change: &Change, now_seconds: u64, palette: Palette) -> Div {
@@ -2083,21 +2110,22 @@ mod tests {
     }
 
     #[test]
-    fn the_page_says_at_its_top_what_can_be_changed_and_where_the_rest_is() {
-        for saves in [true, false] {
-            assert!(can_be_changed(saves).contains("a button under it"));
-            assert!(can_be_changed(saves).contains("under the message box"));
+    fn the_page_says_where_a_setting_without_a_button_is_changed() {
+        assert!(without_a_button(true).contains("the app's own file"));
+        // With no file to save to, a change does not stay.
+        assert!(without_a_button(false).contains("lasts for now"));
+        assert!(without_a_button(false).contains("there is none"));
+    }
+
+    #[test]
+    fn what_is_picked_elsewhere_has_a_button_that_says_where_it_leads() {
+        for picked in [Picked::Model, Picked::Effort, Picked::Temperature] {
+            assert!(pick_tip(picked).contains("under the chat"), "{picked:?}");
         }
-        assert!(can_be_changed(true).contains("the app's own file"));
-        assert!(can_be_changed(false).contains("there is none"));
-        assert_eq!(
-            pick_label(Picked::Model),
-            "Pick the model under the message box"
-        );
-        assert_eq!(
-            pick_label(Picked::Effort),
-            "Pick the effort under the message box"
-        );
+        assert_eq!(pick_label(Picked::Model), "Choose");
+        assert_eq!(pick_label(Picked::Effort), "Choose");
+        // A temperature of the chat's own is looked at, not chosen.
+        assert_eq!(pick_label(Picked::Temperature), "See");
     }
 
     #[test]
