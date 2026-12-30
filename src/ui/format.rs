@@ -1135,7 +1135,7 @@ pub fn library_notice(notice: &Notice) -> String {
         Notice::NotListed(why) => format!("The saved chats could not be listed: {why}"),
         Notice::NotDeleted(why) => format!("The chat was not deleted: {why}"),
         Notice::StillOpen => {
-            "The chat was not deleted: a window has it open. Close it there first.".to_owned()
+            "The chat was not deleted, because it is still open. Stop what runs in it, or close the other window that has it.".to_owned()
         }
         Notice::NotRenamed(why) => format!("The chat was not renamed: {why}"),
         Notice::CopiedFirst(copy) => format!(
@@ -2267,7 +2267,7 @@ mod tests {
     fn what_the_saved_chats_could_not_do_is_said_in_words() {
         assert_eq!(
             library_notice(&Notice::StillOpen),
-            "The chat was not deleted: a window has it open. Close it there first."
+            "The chat was not deleted, because it is still open. Stop what runs in it, or close the other window that has it."
         );
         assert_eq!(
             library_notice(&Notice::Closed(Arc::from(
