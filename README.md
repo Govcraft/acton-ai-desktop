@@ -14,7 +14,9 @@ The aim is that what works in `acton-ai chat` works here too. [The command and t
 cargo run
 ```
 
-Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` closes what is open, such as the list of models, a question or a page, one with each press. With nothing open it stops the turn in flight. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
+Type a question and press `Enter`. `Shift Enter` makes a new line and `Esc` closes what is open, such as the list of models, a question or a page, one with each press. With nothing open it stops the turn in flight. `Ctrl+N` starts a new chat, `Ctrl+M` opens the list of models and `Ctrl+,` opens the settings. **Help** in the side column, or `F1`, lists the keys and what you can do in the chat you have open.
+
+**Copy**, at the right of the line under an answer, puts the whole answer on the clipboard as Markdown. A code block has a **Copy** of its own that takes only the code. The button says for two seconds that it was done.
 
 Under the last turn is a button for another try. **Try again** is there when the turn was stopped or failed, when you left the chat while it ran, or when the app was killed or crashed under it. The question is not asked a second time: the model takes up from what its tools had done, and the new answer comes under the earlier try, which stays. **Ask again** is there when the question was answered, and asks it once more as a new turn. You can choose another model first. What you have typed in the message box stays there.
 
@@ -278,7 +280,7 @@ Start something long and go to another window. The app calls you back with a not
 
 You are told once for each, and not at all while the app's window is the one in use. A click on the notification brings the window forward. Some Linux desktops mark the window instead, and there the notification stays until the desktop or you take it away.
 
-The card of the open chat says how it stands: "Working", "Needs your answer", and "Finished" or "Failed" when work ended since you were last there. The window's title has a mark for each: `…`, `?`, `✓` and `✗`.
+The card of the open chat says how it stands: "Working", "Waits on you", and "Finished" or "Failed" when work ended since you were last there. The window's title has a mark for each: `…`, `?`, `✓` and `✗`.
 
 A notification has a few fixed words and the name of the chat's folder, never what you, the model or a tool wrote, because it can show on a locked screen. A chat in your home folder is not named.
 
@@ -311,7 +313,7 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 
 - They are asked as the chat is set now: with its model, its prompt and its tools. What is remembered about the project, the date and skills from the app's own extra folders are left out. When your setup file has jobs, you choose between **As a chat** and each job, which answers with its own prompt, model and tools.
 - **Compare models** has several models answer the same questions. They come from the list a chat picks from, each with an effort of its own, so one model can be there twice with two efforts.
-- **See what it would do** starts nothing and asks no model. It says who is asked and how many answers that makes, what the last time cost, what is left of your spend cap, where the tools work and what is left out. Then the button that has the questions asked comes beside it and says when it can spend money. Both stay at the bottom of the page wherever it is scrolled to, and **Stop** takes their place while the questions are asked.
+- **See what it would do** starts nothing and asks no model. It says who is asked and how many answers that makes, what the last time cost, what is left of your spend cap, where the tools work and what is left out. Then the button that has the questions asked comes beside it and says when it can spend money. Both stay at the bottom of the page wherever it is scrolled to, and **Stop** takes their place while the questions are asked. When a question of the page has to be answered first, the words there say so, and **Go to that question** brings it into view.
 - The tools of one model work in the project's folder itself. Where they can change files, **Tools work in** can be set to **A fresh copy for each answer**, so no answer finds what an earlier one did and your files stay as they are. Several models that are compared always work in copies then. A copy is made with git and leaves out the files git ignores, so the project has to be in a git repository. Folders outside the project and MCP servers are not copied, and the page names them. A call that would need your yes is refused, because nobody is asked, and the answer says so.
 - The page fills while the answers come in, and **Stop** ends it. You can go on with the chat meanwhile. Leaving the chat, answering with another model or closing the app stops the rest. While models are compared the app asks before you leave the chat, and says how many of them have a whole result by then.
 - At the end the wrong answers stand first. Each opens to its text, what was wrong with it, and what the model was sent. An answer that never came because the provider failed is not a wrong one: it stands under **NOT JUDGED**.

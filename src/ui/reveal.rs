@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{Div, ParentElement, Pixels, ScrollHandle, Styled, canvas, point, px};
+use gpui_kit::{Div, ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, point, px};
 
 use crate::theme::space;
 
@@ -49,6 +49,15 @@ impl Reveal {
     /// view when it is next drawn.
     pub(super) fn show(&self, key: &str) {
         self.due.replace(Some(Arc::from(key)));
+    }
+
+    /// The same, for a button that leads to the part under `key`.
+    pub(super) fn shower(&self, key: &'static str) -> impl Fn(&mut Window) + 'static {
+        let due = Rc::clone(&self.due);
+        move |window| {
+            due.replace(Some(Arc::from(key)));
+            window.refresh();
+        }
     }
 
     /// The page starts at its top, with nothing to bring into view.

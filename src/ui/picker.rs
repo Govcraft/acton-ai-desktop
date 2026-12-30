@@ -13,7 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Pixels, ScrollHandle, SharedString, div, px};
+use gpui_kit::{
+    AnyElement, Context, Div, FocusHandle, Pixels, ScrollHandle, SharedString, div, px,
+};
 
 use super::account::plan_notice;
 use super::choice::one_of;
@@ -67,6 +69,8 @@ pub(super) struct Shown<'a> {
     pub(super) answers: &'a str,
     /// Where the list is scrolled to.
     pub(super) scrolled: &'a ScrollHandle,
+    /// What has the keyboard when the list was opened by a key.
+    pub(super) focus: &'a FocusHandle,
     /// How tall the window is.
     pub(super) window: Pixels,
 }
@@ -111,7 +115,7 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
                         .accessibility_label(format!("Cancel the switch to {name}"))
                         .tooltip("What answers now goes on answering.")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| this.keep_answering(cx))),
                 );
         }
@@ -133,7 +137,7 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
             .accessibility_label(format!("Use {name}"))
             .tooltip(tooltip)
             .outline()
-            .xsmall()
+            .small()
             .on_click(cx.listener(move |this, _, _, cx| this.pick(&picked, cx))),
     )
 }
@@ -228,7 +232,7 @@ fn level(
     let button = Button::new(SharedString::from(format!("effort-{id}")))
         .label(named.clone())
         .accessibility_label(format!("Effort: {named}"))
-        .xsmall()
+        .small()
         .on_click(cx.listener(move |this, _, _, cx| this.reason(effort, cx)));
     one_of(button, effort == chosen, palette)
 }
@@ -289,7 +293,7 @@ fn own_temperature(
                     .accessibility_label("Take this chat's own temperature away")
                     .tooltip("Counts from your next message.")
                     .outline()
-                    .xsmall()
+                    .small()
                     .on_click(cx.listener(|this, _, _, _| this.leave_temperature())),
             ),
         )
@@ -355,6 +359,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx));
     v_flex()
+        .track_focus(shown.focus)
         .min_h_0()
         .max_h(tallest(shown.window))
         .mx(space::S7)

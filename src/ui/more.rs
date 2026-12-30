@@ -252,7 +252,7 @@ impl More {
             .label(label)
             .accessibility_label(spoken)
             .ghost()
-            .xsmall()
+            .small()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.more_of(&provider, window, cx);
             }));
@@ -330,7 +330,7 @@ impl More {
             .label("Use")
             .accessibility_label(format!("Use {name}, which is in the list"))
             .outline()
-            .xsmall()
+            .small()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.take_typed(Typed::Runs(Arc::clone(&runs)), window, cx);
             }));
@@ -365,7 +365,7 @@ impl More {
                     .accessibility_label(format!("Use {model} from {provider}"))
                     .tooltip("Answers from your next message, once it is ready. The chat stays.")
                     .outline()
-                    .xsmall()
+                    .small()
                     .disabled(joining.is_some())
                     .on_click(cx.listener(move |this, _, _, cx| this.add(wanted.clone(), cx))),
             )

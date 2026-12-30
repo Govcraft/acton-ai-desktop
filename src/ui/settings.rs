@@ -249,6 +249,18 @@ pub fn called(entry: &Entry) -> String {
     )
 }
 
+/// `name` as it stands at the head of a line, where it begins with a capital
+/// like every other heading of the app. The engine's names are written for the
+/// middle of a sentence. One that is a key of the file stays as it is.
+#[must_use]
+pub fn headed(name: &str) -> String {
+    let mut rest = name.chars();
+    match rest.next() {
+        Some(first) if !name.contains('_') => first.to_uppercase().chain(rest).collect(),
+        _ => name.to_owned(),
+    }
+}
+
 /// What the new value of a setting is typed in: one field, or two for a
 /// price, whose amounts for input and output are changed together.
 pub(super) struct Fields {
@@ -613,14 +625,14 @@ fn head(shown: &Shown<'_>, palette: Palette) -> Div {
                     Button::new("settings-open-file")
                         .label("Open the file")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(move |_, _, cx| cx.open_with_system(&file)),
                 )
                 .child(
                     Button::new("settings-show-file")
                         .label("Show in its folder")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(move |_, _, cx| cx.reveal_path(&shown)),
                 )
         }))
@@ -747,7 +759,7 @@ fn editor(
                             div()
                                 .w(px(120.0))
                                 .flex_none()
-                                .child(Input::new(input).xsmall().aria_label(says)),
+                                .child(Input::new(input).small().aria_label(says)),
                         )
                 }))
                 // A setting is expected to stay, so saving comes first and
@@ -758,7 +770,7 @@ fn editor(
                         .accessibility_label(format!("Save this {name} to the app's own file"))
                         .tooltip(SAVE_TIP)
                         .primary()
-                        .xsmall()
+                        .small()
                         .disabled(asking)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.change_setting(Keep::Saved, cx);
@@ -768,7 +780,7 @@ fn editor(
                     let button = Button::new(SharedString::from(format!("setting-use-{key}")))
                         .label(FOR_NOW)
                         .accessibility_label(format!("Use this {name} for now"))
-                        .xsmall()
+                        .small()
                         .disabled(asking)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.change_setting(Keep::ThisRun, cx);
@@ -784,7 +796,7 @@ fn editor(
                         .label("Cancel")
                         .accessibility_label(format!("Leave {name} as it is"))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.keep_setting(window, cx);
                         })),
@@ -832,7 +844,7 @@ fn chooser(
                             "Save {word} for {name} to the app's own file"
                         ))
                         .primary()
-                        .xsmall()
+                        .small()
                         .disabled(asking)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_setting(&to_save, Keep::Saved, cx);
@@ -843,7 +855,7 @@ fn chooser(
                         Button::new(SharedString::from(format!("setting-use-{key}-{word}")))
                             .label(FOR_NOW)
                             .accessibility_label(format!("Use {word} for {name} for now"))
-                            .xsmall()
+                            .small()
                             .disabled(asking)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.choose_setting(&for_now, Keep::ThisRun, cx);
@@ -861,7 +873,7 @@ fn chooser(
                     .label("Cancel")
                     .accessibility_label(format!("Leave {name} as it is"))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.keep_setting(window, cx);
                     })),
@@ -907,7 +919,7 @@ fn word_box(
                 .child(
                     div().w(px(160.0)).flex_none().child(
                         Input::new(input)
-                            .xsmall()
+                            .small()
                             .aria_label(format!("The word to go ahead with {name}")),
                     ),
                 )
@@ -916,7 +928,7 @@ fn word_box(
                         .label("Go ahead")
                         .accessibility_label(format!("Go ahead with the change to {name}"))
                         .primary()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| this.confirm_setting(cx))),
                 )
                 .child(
@@ -924,7 +936,7 @@ fn word_box(
                         .label("Leave it as it is")
                         .accessibility_label(format!("Leave {name} as it is"))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.leave_held(window, cx);
                         })),
@@ -949,7 +961,7 @@ fn the_way_back(entry: &Entry, back: Back, shown: &Shown<'_>, cx: &Context<ChatW
         .label(back_label(entry, back))
         .accessibility_label(format!("{}: {}", called(entry), back_label(entry, back)))
         .ghost()
-        .xsmall()
+        .small()
         .disabled(asking)
         .on_click(cx.listener(move |this, _, _, cx| this.take_setting_back(&key, cx)))
 }
@@ -968,7 +980,7 @@ fn action(entry: &Entry, shown: &Shown<'_>, cx: &Context<ChatWindow>) -> Option<
                 .accessibility_label(format!("{} {name}", pick_label(picked)))
                 .tooltip(pick_tip(picked))
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.show_the_pick(window, cx);
                 })),
@@ -978,7 +990,7 @@ fn action(entry: &Entry, shown: &Shown<'_>, cx: &Context<ChatWindow>) -> Option<
                 .label(change_label(entry))
                 .accessibility_label(format!("{} {name}", change_label(entry)))
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.edit_setting(&key, window, cx);
                 }))
@@ -1133,7 +1145,7 @@ fn setting(entry: &Entry, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
         .min_w_0()
         .gap(space::S1)
         .child(line(
-            called(entry),
+            headed(&called(entry)),
             Type::UI_STRONG,
             entry,
             shown,
@@ -1166,7 +1178,7 @@ fn family(
         .child(
             div()
                 .typeset(Type::UI_STRONG)
-                .child(SharedString::from(family.name.to_owned())),
+                .child(SharedString::from(headed(family.name))),
         )
         .child(note(family.about.to_owned(), palette))
         .child(
@@ -1493,7 +1505,7 @@ fn results(query: &Query, shown: &Shown<'_>, palette: Palette, cx: &Context<Chat
                         .label(title.clone())
                         .accessibility_label(format!("Open the section {title}"))
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_section(section.clone(), window, cx);
                         }))
@@ -1721,6 +1733,10 @@ mod tests {
     fn a_setting_of_a_provider_is_called_by_its_name_and_the_providers() {
         let mut entry = listed("temperature", "config file");
         assert_eq!(called(&entry), "temperature");
+        assert_eq!(headed(&called(&entry)), "Temperature");
+        assert_eq!(headed("ChatGPT sign-in"), "ChatGPT sign-in");
+        assert_eq!(headed("max_tokens"), "max_tokens");
+        assert_eq!(headed(""), "");
         entry.provider = Some(Arc::from("local"));
         assert_eq!(called(&entry), "temperature · local");
     }

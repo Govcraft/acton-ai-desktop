@@ -77,7 +77,7 @@ pub(super) fn switch(guard: Guard, palette: Palette, cx: &Context<ChatWindow>) -
         .accessibility_label(format!("{}. {}", says(guard), does(guard)))
         .tooltip(does(guard))
         .ghost()
-        .xsmall()
+        .small()
         .child(
             div()
                 .when(on, |label| label.text_color(palette.ok))

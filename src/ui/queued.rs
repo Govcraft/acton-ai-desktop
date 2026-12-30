@@ -202,7 +202,7 @@ pub(super) fn list(
                             "Puts it in the message box and does not send it"
                         })
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.take_back(&id, window, cx);
                         })),
@@ -241,7 +241,7 @@ pub(super) fn list(
                                 .label("Send")
                                 .accessibility_label("Send the next message that waits")
                                 .outline()
-                                .xsmall()
+                                .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_next(window, cx);
                                 })),

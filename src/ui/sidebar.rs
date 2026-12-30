@@ -12,8 +12,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{ClipboardItem, Context, Div, Entity, SharedString, Stateful, div};
+use gpui_kit::{Context, Div, Entity, SharedString, Stateful, div};
 
+use super::copy::CopyButton;
 use super::found::{self, Finding, Found};
 use super::put_by::WrittenIn;
 use super::window::{ChatWindow, Way};
@@ -83,7 +84,7 @@ fn title_field(
         .gap(space::S2)
         .child(
             Input::new(input)
-                .xsmall()
+                .small()
                 .aria_label(format!("A title for the chat {name}")),
         )
         .child(
@@ -95,7 +96,7 @@ fn title_field(
                         .accessibility_label(format!("Save the title of the chat {name}"))
                         .tooltip("With nothing typed, the chat is named by how it begins.")
                         .primary()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))),
                 )
                 .child(
@@ -103,7 +104,7 @@ fn title_field(
                         .label("Cancel")
                         .accessibility_label(format!("Leave the title of the chat {name} as it is"))
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, window, cx| this.keep_name(window, cx))),
                 ),
         )
@@ -159,6 +160,8 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
         .child(
             h_flex()
                 .gap(space::S2)
+                // The button's last letter comes nearer to the card's edge.
+                .mr(-space::S2)
                 .justify_between()
                 .child(state)
                 .child(
@@ -166,7 +169,7 @@ fn open_card(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> D
                         .label("Rename")
                         .accessibility_label(format!("Give the chat {} a title", shown.title))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.ask_rename(&renamed, window, cx);
                         })),
@@ -212,7 +215,7 @@ fn confirm(
                         .label("Delete")
                         .accessibility_label(format!("Delete the chat {name} for good"))
                         .danger()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| this.delete(&gone, cx))),
                 )
                 .child(
@@ -220,7 +223,7 @@ fn confirm(
                         .label("Keep")
                         .accessibility_label(format!("Keep the chat {name}"))
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| this.keep(cx))),
                 ),
         )
@@ -314,7 +317,7 @@ fn row(
         .child(
             h_flex()
                 // The words of the first button stand under the name.
-                .ml(-space::S2)
+                .ml(-space::S3)
                 .gap(space::S1)
                 .child(
                     Button::new(SharedString::from(format!("open-{}", chat.id)))
@@ -322,7 +325,7 @@ fn row(
                         .accessibility_label(format!("Open the chat {name}"))
                         .tooltip(tooltip)
                         .ghost()
-                        .xsmall()
+                        .small()
                         .disabled(shown.moving)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // The row under the button hears the same
@@ -337,7 +340,7 @@ fn row(
                         .label("Rename")
                         .accessibility_label(format!("Give the chat {name} a title"))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.ask_rename(&renamed, window, cx);
@@ -349,7 +352,7 @@ fn row(
                         .accessibility_label(format!("Delete the chat {name}"))
                         .tooltip("Asks first.")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.ask_delete(&asked, cx);
@@ -455,7 +458,7 @@ fn notice(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opti
                         .label("OK")
                         .accessibility_label("Put the note about the saved chats away")
                         .outline()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| this.read_note(cx))),
                 ),
             ),
@@ -496,21 +499,17 @@ fn remains(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> Opt
                 h_flex()
                     .gap(space::S2)
                     .child(
-                        Button::new("chat-remains-copy")
-                            .label("Copy the list")
-                            .accessibility_label("Copy the list of what is left of deleted chats")
-                            .outline()
-                            .xsmall()
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                            }),
+                        CopyButton::new("chat-remains-copy", "Copy the list", move || {
+                            copied.clone()
+                        })
+                        .spoken("Copy the list of what is left of deleted chats"),
                     )
                     .child(
                         Button::new("chat-remains-read")
                             .label("OK")
                             .accessibility_label("Put the list of what is left away")
                             .outline()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, _, _| this.read_remains())),
                     ),
             ),
@@ -622,7 +621,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 } else if shown.asks {
                     "Starts a chat with nothing in it. Asks first, because something still runs."
                 } else {
-                    "Starts a chat with nothing in it. The one that is open stays saved."
+                    "Starts a chat with nothing in it (Ctrl N). The one that is open stays saved."
                 })
                 .outline()
                 .small()

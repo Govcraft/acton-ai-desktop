@@ -11,10 +11,11 @@ use acton_ai::types::BatchId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClipboardItem, Context, Div, Hsla, SharedString, div};
+use gpui_kit::{AnyElement, Context, Div, Hsla, SharedString, div};
 
 use super::super::calls::{block, label};
 use super::super::choice::one_of;
+use super::super::copy::CopyButton;
 use super::super::{chrome, sent};
 use super::{CheckPage, beside, beside_words, run_words as words, said};
 use crate::bridge::Intents;
@@ -137,7 +138,7 @@ impl CheckPage {
                 .label(label)
                 .accessibility_label(says)
                 .outline()
-                .xsmall()
+                .small()
                 .disabled(self.asked.stepped(more) == self.asked.times)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.asked.count(more);
@@ -146,7 +147,7 @@ impl CheckPage {
         };
         let compare = self.asked.compare;
         let way = |id: &'static str, label: &'static str, beside: bool| {
-            let button = Button::new(id).label(label).xsmall();
+            let button = Button::new(id).label(label).small();
             one_of(button, compare == beside, palette).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.asked.go_beside(beside);
@@ -166,7 +167,7 @@ impl CheckPage {
         let look = Button::new("runs-plan")
             .label("See what it would do")
             .outline()
-            .xsmall()
+            .small()
             .disabled(!can)
             .on_click(cx.listener(|this, _, _, _| this.plan_runs()));
         let row = h_flex()
@@ -276,7 +277,7 @@ impl CheckPage {
                     |beside| beside_words::start(plan, beside),
                 )))
                 .primary()
-                .xsmall()
+                .small()
                 .on_click(move |_, _, _| {
                     intents.send(Intent::StartRuns {
                         batch: batch.clone(),
@@ -438,7 +439,7 @@ impl CheckPage {
                 .label(label)
                 .accessibility_label(says)
                 .ghost()
-                .xsmall()
+                .small()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.asked.turn_to(place.clone());
                     cx.notify();
@@ -463,7 +464,7 @@ impl CheckPage {
     fn opened(&self, run: &Run, turn: &Turn, palette: Palette, cx: &Context<Self>) -> Div {
         let shows_the_turn = self.asked.shows_the_turn;
         let side = |id: &'static str, label: String, is_turn: bool| {
-            let button = Button::new(id).label(SharedString::from(label)).xsmall();
+            let button = Button::new(id).label(SharedString::from(label)).small();
             one_of(button, shows_the_turn == is_turn, palette).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.asked.shows_the_turn = is_turn;
@@ -504,13 +505,9 @@ impl CheckPage {
             .map(|missed| said(missed, palette.warn));
         let record = run.record.as_ref().map(|record| {
             let path = record.to_string_lossy().into_owned();
-            Button::new("runs-record")
-                .label("Copy the path of its record")
-                .outline()
-                .xsmall()
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                })
+            CopyButton::new("runs-record", "Copy the path of its record", move || {
+                path.clone()
+            })
         });
         v_flex()
             .gap(space::S3)
@@ -601,7 +598,7 @@ fn elsewhere(batch: &Batch, intents: &Intents, palette: Palette) -> Div {
         Button::new("runs-elsewhere")
             .label("Show that turn")
             .outline()
-            .xsmall()
+            .small()
             .on_click(move |_, _, _| {
                 let which = Which::Turn(turn.clone());
                 intents.send(Intent::Check { which });
@@ -624,7 +621,7 @@ fn stop(id: &'static str, intents: &Intents) -> Button {
         .label("Stop")
         .accessibility_label("Stop the runs")
         .outline()
-        .xsmall()
+        .small()
         .on_click(move |_, _, _| intents.send(Intent::StopRuns))
 }
 

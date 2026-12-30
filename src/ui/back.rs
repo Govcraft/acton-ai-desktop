@@ -390,7 +390,7 @@ pub fn button(at: &EntryId, turn: usize, tooling: &Tooling) -> Option<Button> {
         )
         .accessibility_label(format!("Go back to before turn {turn}"))
         .ghost()
-        .xsmall()
+        .small()
         .disabled(returns.busy),
     )
 }
@@ -588,7 +588,7 @@ fn offered(
         )
         .accessibility_label(format!("{does} {named}"))
         .ghost()
-        .xsmall();
+        .small();
         line(
             named,
             format!("{says}: {}", fate(file.was, file.now)),

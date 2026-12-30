@@ -18,11 +18,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, div, px};
+use gpui_kit::{
+    AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, div, px,
+};
 
 use super::back;
 use super::calls::{self, Part, Tooling};
 use super::check;
+use super::copy::CopyButton;
 use super::format;
 use super::mentions;
 use super::own_command;
@@ -57,7 +60,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
             sources(row, palette),
             pictures::after(tooling.albums.get(&row.id), palette),
             remembered::line_after(&row.memory, palette),
-            receipt(row, palette),
+            receipt(row, turn.number, palette),
         ]
     });
     let settled = match &turn.answer {
@@ -109,7 +112,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(settled.and_then(|row| mentions::after(row.unseen.as_deref(), palette)))
                 .children(settled.and_then(|row| remembered::line_after(&row.memory, palette)))
                 .children(settled.and_then(|row| truncated(row, palette)))
-                .children(settled.and_then(|row| receipt(row, palette)))
+                .children(settled.and_then(|row| receipt(row, turn.number, palette)))
                 .children(settled.map_or_else(Vec::new, |row| answered_instead(row, palette)))
                 .children(settled.map_or_else(Vec::new, |row| made_with(row, palette)))
                 .children(sent_nothing(turn, tooling, palette))
@@ -278,7 +281,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
         Button::new(SharedString::from(format!("fix-{turn}-{index}")))
             .label(fix.label())
             .outline()
-            .xsmall()
+            .small()
             .on_click(move |_, app, cx| {
                 // Fails only when the window has closed.
                 let _ = window.update(cx, |window, cx| window.take(&taken, app, cx));
@@ -289,7 +292,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
         Button::new(SharedString::from(format!("sent-{turn}")))
             .label(sent::NAME)
             .ghost()
-            .xsmall()
+            .small()
             .on_click(move |_, app, cx| {
                 // Fails only when the window has closed.
                 let _ = window.update(cx, |window, cx| window.toggle_sent(app, cx));
@@ -300,7 +303,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
         Button::new(SharedString::from(format!("check-{turn}")))
             .label(check::NAME)
             .ghost()
-            .xsmall()
+            .small()
             .on_click(move |_, app, cx| {
                 // Fails only when the window has closed.
                 let _ = window.update(cx, |window, cx| window.toggle_check(app, cx));
@@ -315,7 +318,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
                 .label(label)
                 .accessibility_label(format!("{label}: turn {turn}"))
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(move |_, app, cx| {
                     // Fails only when the window has closed.
                     let _ = window.update(cx, |window, cx| window.retry(app, cx));
@@ -425,7 +428,7 @@ fn source(id: &EntryId, place: usize, page: &Source, palette: Palette) -> Div {
             .label("Open")
             .accessibility_label(format!("Open {url} in the browser"))
             .ghost()
-            .xsmall()
+            .small()
             .on_click(move |_, _, cx| cx.open_url(&url))
     });
     h_flex()
@@ -548,11 +551,42 @@ pub(super) fn text(
         background_color: Some(gpui_kit::transparent_black()),
         ..HighlightStyle::default()
     };
+    // The language and the button that copies stand over the code, not on it.
+    let code_block = StyleRefinement::default().pt(size::CODE_HEAD);
     TextView::markdown(id.into(), text.into())
-        .style(TextViewStyle::default().inline_code(inline_code))
+        .style(
+            TextViewStyle::default()
+                .inline_code(inline_code)
+                .code_block(code_block),
+        )
         .image_source(pictures::none)
         .selectable(true)
         .stream_fade(streaming)
+        .code_block_actions(move |block, _, _| {
+            let code = block.code();
+            h_flex()
+                .gap(space::S3)
+                // Else the button's label is in the letters of the code.
+                .typeset(Type::UI)
+                // The library leaves the language out where a block has
+                // something else in its corner.
+                .children(
+                    block
+                        .lang()
+                        .filter(|language| !language.is_empty())
+                        .map(|language| {
+                            div()
+                                .typeset(Type::SMALL)
+                                .text_color(palette.mute)
+                                .child(language)
+                        }),
+                )
+                .child(
+                    CopyButton::new("copy-code", "Copy", move || code.to_string())
+                        .spoken("Copy this code")
+                        .quiet(),
+                )
+        })
 }
 
 /// A square that says how something ended: filled when it ran to its end,
@@ -644,10 +678,29 @@ pub const TRUNCATED: &str = "This answer is not complete. It reached the limit o
 /// Less time than this would read "0.0s".
 const WORTH_SAYING: Duration = Duration::from_millis(100);
 
-/// What a finished turn took, between two dashed rules. The line is a text
-/// view, so it can be selected and copied like the answer above it.
-fn receipt(row: &Row, palette: Palette) -> Option<Div> {
-    let line = receipt_line(row)?;
+/// The button that copies an answer as the model wrote it, in Markdown, or
+/// what had arrived of one. `None` where the model wrote nothing.
+fn copy(row: &Row, turn: usize) -> Option<CopyButton> {
+    let text = Arc::clone(&row.text);
+    (!text.trim().is_empty()).then(|| {
+        CopyButton::new(format!("copy-{}", row.id), "Copy", move || {
+            text.trim().to_owned()
+        })
+        .spoken(format!("Copy the answer: turn {turn}"))
+        .tip("Copies the answer as Markdown")
+        .quiet()
+    })
+}
+
+/// What a finished turn took, between two dashed rules, with the button that
+/// copies the answer at its end. The line is a text view, so it can be
+/// selected and copied like the answer above it. An answer that nothing is
+/// known of has the button alone.
+fn receipt(row: &Row, turn: usize, palette: Palette) -> Option<Div> {
+    let copy = copy(row, turn);
+    let Some(line) = receipt_line(row) else {
+        return copy.map(|copy| h_flex().pl(size::INDENT).justify_end().child(copy));
+    };
     let (mark, color) = match row.ending {
         Ending::Complete => (mark(palette.ok, true), palette.mute),
         Ending::Stopped | Ending::Left | Ending::CutOff | Ending::Unanswered => {
@@ -673,7 +726,8 @@ fn receipt(row: &Row, palette: Palette) -> Option<Div> {
                 line,
                 false,
                 palette,
-            ))),
+            )))
+            .children(copy.map(|copy| div().flex_none().typeset(Type::UI).child(copy))),
     )
 }
 

@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, Entity, EventEmitter, SharedString, Window, div, px};
@@ -15,7 +14,7 @@ use super::account::{AccountPanel, Lists, Picked};
 use super::chrome;
 use super::first_model::FirstModelPanel;
 use super::format;
-use super::pictures;
+use super::transcript;
 use super::wordmark::wordmark;
 use crate::account::{AccountBridge, Choice};
 use crate::first_model;
@@ -230,7 +229,15 @@ impl SetupNeeded {
             true
         });
         let account = account.map(|account| {
-            let panel = cx.new(|cx| AccountPanel::new(account, Lists::Models, cx));
+            let panel = cx.new(|cx| {
+                let panel = AccountPanel::new(account, Lists::Models, cx);
+                // Opening the file is what helps where one is in the way.
+                if problem.file().is_some() {
+                    panel.stepping_back()
+                } else {
+                    panel
+                }
+            });
             // What the person picks there is for whoever starts engines.
             cx.subscribe(&panel, |_, _, picked: &Picked, cx| cx.emit(picked.clone()))
                 .detach();
@@ -351,11 +358,15 @@ impl SetupNeeded {
     }
 
     fn body(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let explanation = div().max_w(px(680.0)).typeset(Type::BODY).child(
-            TextView::markdown("explanation", self.explanation.clone())
-                .image_source(pictures::none)
-                .selectable(true),
-        );
+        let explanation = div()
+            .max_w(px(680.0))
+            .typeset(Type::BODY)
+            .child(transcript::text(
+                "explanation",
+                self.explanation.clone(),
+                false,
+                palette,
+            ));
         let choices = self.choices(palette, cx);
         let (first, second) = if self.choices_first {
             (

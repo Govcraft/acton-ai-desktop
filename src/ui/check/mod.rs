@@ -24,11 +24,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    ClipboardItem, Context, Div, Entity, SharedString, Subscription, WeakEntity, Window, div,
-};
+use gpui_kit::{Context, Div, Entity, SharedString, Subscription, WeakEntity, Window, div};
 
 use super::calls::block;
+use super::copy::CopyButton;
 use super::reveal::Reveal;
 use super::window::ChatWindow;
 use super::{chrome, sent};
@@ -249,7 +248,7 @@ impl CheckPage {
             Button::new(id)
                 .label(label)
                 .outline()
-                .xsmall()
+                .small()
                 .disabled(turn.is_none() || stays)
                 .on_click(cx.listener(move |this, _, _, _| {
                     if let Some(turn) = turn.clone() {
@@ -315,7 +314,7 @@ impl CheckPage {
                     .label(words::adds(kind))
                     .accessibility_label(format!("Add a check: {}", words::asks(kind)))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.add_one(kind, window, cx);
                     }))
@@ -356,7 +355,7 @@ impl CheckPage {
         let button = |id: &'static str, label: SharedString, earlier: Option<EarlierCalls>| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .disabled(!can)
                 .on_click(cx.listener(move |this, _, _, _| this.keep(earlier)))
         };
@@ -424,7 +423,7 @@ impl CheckPage {
             Button::new("check-ask-kept")
                 .label("Ask the kept questions")
                 .outline()
-                .xsmall()
+                .small()
                 .on_click(move |_, window, cx| {
                     // Fails only when the window has closed.
                     let _ = chat.update(cx, |chat, cx| chat.toggle_kept(window, cx));
@@ -442,17 +441,11 @@ impl CheckPage {
                 palette,
             ))
             .child(block("check-command", &command))
-            .child(
-                h_flex().child(
-                    Button::new("check-copy-command")
-                        .label("Copy the command")
-                        .outline()
-                        .xsmall()
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                        }),
-                ),
-            )
+            .child(h_flex().child(CopyButton::new(
+                "check-copy-command",
+                "Copy the command",
+                move || copied.clone(),
+            )))
             .children(notes)
     }
 }
@@ -534,7 +527,7 @@ fn line(
                         .label("Remove")
                         .accessibility_label(format!("Remove check {number}: {asks}"))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
                 ),
         )
@@ -575,7 +568,7 @@ fn proposing(checking: &Checking, palette: Palette, cx: &Context<CheckPage>) -> 
         Button::new("check-propose")
             .label(label)
             .outline()
-            .xsmall()
+            .small()
             .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::ProposeCheck)))
     };
     let row = h_flex().flex_wrap().gap(space::S4);
@@ -591,7 +584,7 @@ fn proposing(checking: &Checking, palette: Palette, cx: &Context<CheckPage>) -> 
                     .label("Skip")
                     .accessibility_label("Do not wait for the model's checks")
                     .outline()
-                    .xsmall()
+                    .small()
                     .on_click(cx.listener(|this, _, _, _| this.intents.send(Intent::SkipCheck))),
             ),
         Proposing::Came(proposal) => row

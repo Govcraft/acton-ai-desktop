@@ -298,7 +298,7 @@ pub(super) fn row(
                     .label("Remove")
                     .accessibility_label(label)
                     .ghost()
-                    .xsmall()
+                    .small()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.remove_picture(id, window, cx);
                     })),

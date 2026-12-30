@@ -609,7 +609,7 @@ pub(super) fn beside(
         .label(does)
         .accessibility_label(format!("{does} what the skill {name} says: turn {turn}"))
         .outline()
-        .xsmall()
+        .small()
         .on_click(move |_, _, cx| {
             // Fails only when the window has closed.
             let _ = window.update(cx, |this, cx| this.toggle(pressed.clone(), Some(turn), cx));
@@ -679,7 +679,7 @@ pub(super) fn section(
                 .children(change(at, offered, cx).map(|button| {
                     div()
                         .flex_none()
-                        .child(button.outline().xsmall().disabled(view.keeping))
+                        .child(button.outline().small().disabled(view.keeping))
                 }))
         }))
         .children(passed_over.into_iter().map(|skill| {

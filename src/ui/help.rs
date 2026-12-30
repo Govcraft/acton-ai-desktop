@@ -100,7 +100,8 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
     [
         Some(entry(
             "The model's name",
-            "Under the message box: another model, or how much it reasons.",
+            "Under the message box: another model, or how much it reasons. Ctrl M opens the \
+             list from anywhere, and Tab goes through it.",
         )),
         Some(entry(
             "The side column",
@@ -117,6 +118,11 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
             "What the setup decides: when you are asked, the servers, the skills, the \
              instructions and what is remembered.",
         )),
+        Some(entry(
+            "Ctrl N",
+            "Starts a new chat. The one that is open stays saved.",
+        )),
+        Some(entry("Ctrl ,", "Opens Settings, and closes them.")),
         Some(entry(
             "F3",
             "Goes to the field over the saved chats, which finds one by its title or by its first \

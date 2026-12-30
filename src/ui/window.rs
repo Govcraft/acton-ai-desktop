@@ -123,7 +123,13 @@ actions!(
         FindMessage,
         /// Go to the question that waits for the person, or back to the
         /// message box.
-        GoToQuestion
+        GoToQuestion,
+        /// Start a chat with nothing in it.
+        StartChat,
+        /// Open the settings, or go back to the chat.
+        ToggleSettings,
+        /// Open the list of models, or close it.
+        ToggleModels
     ]
 );
 
@@ -149,6 +155,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f3", FindChat, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-r", FindMessage, Some(KEY_CONTEXT)),
         KeyBinding::new("f6", GoToQuestion, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-n", StartChat, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-,", ToggleSettings, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-m", ToggleModels, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -473,6 +482,8 @@ pub struct ChatWindow {
     help_focus: FocusHandle,
     /// The first answer of the question the chat waits on.
     answer_focus: FocusHandle,
+    /// Has the keyboard when the list of models was opened by a key.
+    models_focus: FocusHandle,
     /// What has the keyboard while the page of figures is open.
     sent_focus: FocusHandle,
     /// What a turn sent the model: the last one, or the one the person
@@ -1073,6 +1084,7 @@ impl ChatWindow {
             page_scroll: ScrollHandle::new(),
             help_focus: cx.focus_handle(),
             answer_focus: cx.focus_handle(),
+            models_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
             check,
             check_focus: cx.focus_handle(),
@@ -1715,6 +1727,23 @@ impl ChatWindow {
         } else {
             self.list_models();
         }
+        cx.notify();
+    }
+
+    /// The same by a key, from any page. The keyboard goes to the list, so
+    /// that Tab goes through it, and back to the message box after it.
+    fn models_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_in_sight = self.front == Front::Chat && self.listing;
+        self.back_to_the_chat(window, cx);
+        if was_in_sight {
+            self.toggle_models(window, cx);
+            self.focus_the_box(window, cx);
+            return;
+        }
+        if !self.listing {
+            self.list_models();
+        }
+        window.focus(&self.models_focus, cx);
         cx.notify();
     }
 
@@ -3133,14 +3162,14 @@ impl ChatWindow {
             Joins::Joining => (
                 format::joins_again(model),
                 palette.mute,
-                h_flex().child(stay().ghost().xsmall()),
+                h_flex().child(stay().ghost().small()),
             ),
             Joins::FellBack(why) => (
                 format::fell_back(model, why, instead),
                 palette.warn,
                 h_flex()
-                    .child(other().outline().xsmall())
-                    .child(stay().ghost().xsmall()),
+                    .child(other().outline().small())
+                    .child(stay().ghost().small()),
             ),
             Joins::Asks(why) => {
                 let elsewhere = Place::Away(models::UNLISTED.to_owned());
@@ -3474,6 +3503,7 @@ impl ChatWindow {
             more: &self.more,
             answers: &self.answers.provider,
             scrolled: &self.models_scroll,
+            focus: &self.models_focus,
             window,
         };
         Some(picker::panel(&shown, palette, cx))
@@ -4974,7 +5004,7 @@ impl ChatWindow {
                             } else if unused {
                                 "What you typed there is not used yet"
                             } else {
-                                "What the engine runs on, and what has changed since it started"
+                                "What the engine runs on, and what has changed since it started (Ctrl ,)"
                             })
                             .ghost()
                             .small()
@@ -5570,13 +5600,16 @@ impl ChatWindow {
                     .flex_wrap()
                     .min_w_0()
                     .max_w_full()
+                    // The words of the first button stand under the box.
+                    .ml(-space::S3)
                     .gap_x(space::S3)
+                    .typeset(Type::SMALL)
                     .child(
                         Button::new("answers")
                             .accessibility_label(format!("{model} · {effort}"))
-                            .tooltip("Change the model or the effort")
+                            .tooltip("Change the model or the effort (Ctrl M)")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .min_w_0()
                             .max_w_full()
                             .child(
@@ -5665,7 +5698,7 @@ fn line_above(says: String, color: gpui_kit::Hsla, does: impl IntoIterator<Item 
             h_flex()
                 .flex_none()
                 .gap(space::S3)
-                .children(does.into_iter().map(Button::xsmall)),
+                .children(does.into_iter().map(Button::small)),
         )
 }
 
@@ -5684,6 +5717,16 @@ impl Render for ChatWindow {
             }))
             .on_action(cx.listener(|this, _: &FindMessage, window, cx| {
                 this.find_message(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &StartChat, window, cx| {
+                this.back_to_the_chat(window, cx);
+                this.new_chat(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                this.toggle_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleModels, window, cx| {
+                this.models_by_key(window, cx);
             }))
             .bg(palette.bg)
             .text_color(palette.text)

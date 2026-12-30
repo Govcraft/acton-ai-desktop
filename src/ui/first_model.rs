@@ -313,7 +313,7 @@ impl FirstModelPanel {
                         .label("Use")
                         .accessibility_label(format!("Use {chosen}"))
                         .outline()
-                        .xsmall()
+                        .small()
                         .disabled(!self.view.choosing.writing.takes_a_choice())
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.choose(from.clone(), chosen.clone());
@@ -350,7 +350,7 @@ impl FirstModelPanel {
                     Button::new(SharedString::from(format!("first-all-{place}")))
                         .label(format!("Show all {}", models.len()))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             match place {
                                 LOCAL => this.all_local = true,
@@ -523,7 +523,7 @@ impl FirstModelPanel {
             .label("Look again")
             .accessibility_label("Look for models on this machine again")
             .ghost()
-            .xsmall()
+            .small()
             .disabled(self.view.choosing.looking)
             .on_click(cx.listener(|this, _, _, _| this.intents.look()))
             .into_any_element()

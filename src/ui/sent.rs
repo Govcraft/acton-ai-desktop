@@ -17,8 +17,9 @@ use acton_ai::types::TurnId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClipboardItem, Context, Div, SharedString, div};
+use gpui_kit::{AnyElement, Context, Div, SharedString, div};
 
+use super::copy::CopyButton;
 use super::format;
 use super::window::ChatWindow;
 use crate::chat::WasSent;
@@ -345,7 +346,7 @@ pub(super) fn gauge(
         .accessibility_label(format!("{}. {NAME}", at_a_glance(percent)))
         .tooltip(stands_for(percent, room.available))
         .ghost()
-        .xsmall()
+        .small()
         .child(words)
         .on_click(cx.listener(|this, _, window, cx| this.toggle_sent(window, cx)))
         .into_any_element()
@@ -386,7 +387,7 @@ fn place(sent: &ContextAt, number: Option<usize>, cx: &Context<ChatWindow>) -> D
         Button::new(id)
             .label(label)
             .outline()
-            .xsmall()
+            .small()
             .disabled(turn.is_none())
             .on_click(cx.listener(move |this, _, _, _| this.look_at(turn.clone())))
     };
@@ -516,22 +517,17 @@ fn record(file: &Arc<Path>, home: Option<&Path>, palette: Palette) -> Div {
                 h_flex()
                     .gap(space::S3)
                     .child(
-                        Button::new("sent-copy-path")
-                            .label("Copy the path")
-                            .accessibility_label("Copy the path of this turn's record")
-                            .outline()
-                            .xsmall()
-                            .on_click(move |_, _, cx| {
-                                let path = copied.display().to_string();
-                                cx.write_to_clipboard(ClipboardItem::new_string(path));
-                            }),
+                        CopyButton::new("sent-copy-path", "Copy the path", move || {
+                            copied.display().to_string()
+                        })
+                        .spoken("Copy the path of this turn's record"),
                     )
                     .child(
                         Button::new("sent-show-file")
                             .label("Show in its folder")
                             .accessibility_label("Show this turn's record in its folder")
                             .outline()
-                            .xsmall()
+                            .small()
                             .on_click(move |_, _, cx| cx.reveal_path(&shown)),
                     ),
             ),
