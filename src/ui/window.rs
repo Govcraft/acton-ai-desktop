@@ -1322,6 +1322,7 @@ impl ChatWindow {
         }
         this.put_pictures(pictures, false, window, cx);
         this.hear_of_the_kept(view.unsent.trouble.as_ref());
+        this.has_checked(view.check.as_ref(), window, cx);
         this.bring_back_a_setting(window, cx);
         // What came of the chat while the person was elsewhere.
         this.hear_what_was_not_taken(view.not_taken.as_ref());
@@ -4034,6 +4035,21 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Has the page that checks an answer show how far the chat is with it.
+    /// Says whether a question was kept since.
+    fn has_checked(
+        &self,
+        checking: Option<&Checking>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let turns = Rc::clone(&self.turns);
+        self.check.update(cx, |page, cx| {
+            let number = |turn: &TurnId| turns::number_of(&turns, &turn.to_string());
+            page.take(checking, number, window, cx)
+        })
+    }
+
     /// Draws what the session published.
     fn show(&mut self, view: &ChatView, window: &mut Window, cx: &mut Context<Self>) {
         let was_working = self.is_working();
@@ -4069,12 +4085,7 @@ impl ChatWindow {
         self.checks = view.check.is_some();
         let looks = self.front == Front::Check;
         self.runs = runs_to_say(view.check.as_ref(), self.runs.as_deref(), looks);
-        let turns = Rc::clone(&self.turns);
-        let has_kept_one = self.check.update(cx, |page, cx| {
-            let number = |turn: &TurnId| turns::number_of(&turns, &turn.to_string());
-            page.take(view.check.as_ref(), number, window, cx)
-        });
-        if has_kept_one {
+        if self.has_checked(view.check.as_ref(), window, cx) {
             self.come_to_the_kept(cx);
         }
         self.records.clone_from(&view.records);
