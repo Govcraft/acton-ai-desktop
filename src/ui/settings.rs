@@ -602,6 +602,26 @@ fn head(shown: &Shown<'_>, palette: Palette) -> Div {
                 .text_color(palette.mute)
                 .child(revision_line(view.listing, view.revision)),
         )
+        .children(view.source.as_ref().map(|source| {
+            let file = source.file.clone();
+            let shown = source.file.clone();
+            h_flex()
+                .gap(space::S3)
+                .child(
+                    Button::new("settings-open-file")
+                        .label("Open the file")
+                        .outline()
+                        .xsmall()
+                        .on_click(move |_, _, cx| cx.open_with_system(&file)),
+                )
+                .child(
+                    Button::new("settings-show-file")
+                        .label("Show in its folder")
+                        .outline()
+                        .xsmall()
+                        .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+                )
+        }))
 }
 
 /// When something in the file counts that no running engine takes.

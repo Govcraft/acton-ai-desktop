@@ -3,7 +3,9 @@
 //! The app still opens. It says what is wrong, where it looked, and what to
 //! put there, so the person can fix it without reading a manual.
 
-use gpui_kit::component::button::Button;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -53,7 +55,7 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
                  {unread}\
                  To write the setup yourself, a file like this one is enough:\n\n\
                  ```toml\n{}```\n\n\
-                 Save it, then start the app again. To look around without a model, start \
+                 Save it, then press **Try again** below. To look around without a model, start \
                  the app with `--scripted`.",
                 setup::EXAMPLE
             )
@@ -61,15 +63,34 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
         Problem::Unusable { file: path, reason } => format!(
             "The app read {} and could not start a model from it:\n\n\
              {}\n\n\
-             Fix the file, then start the app again. To look around without a model, start \
-             the app with `--scripted`.",
+             Correct the file and save it, then press **Try again** below. To look around \
+             without a model, start the app with `--scripted`.",
             file(path),
             quoted(reason)
         ),
+        Problem::NoPrice { file: path, tables } => {
+            let prices: Vec<String> = tables
+                .iter()
+                .map(|table| format!("{table}\ninput_per_mtok = ...\noutput_per_mtok = ...\n"))
+                .collect();
+            format!(
+                "{} sets a spend cap in dollars, and not every model in it has a price. The cap \
+                 could not count what those models cost, so the app has not started a model.\n\n\
+                 Add these lines to the file, with the price of a million tokens in dollars in \
+                 the place of the dots. A model that costs nothing has `0.0` for both.\n\n\
+                 ```toml\n{}```\n\n\
+                 There are two other ways. Cap the provider in tokens, with its name and a number \
+                 under `[budget.provider_tokens]`. Or leave what has no price out of the cap, \
+                 with `allow_unpriced = true` under `[budget]`.\n\n\
+                 Save the file, then press **Try again** below.",
+                file(path),
+                prices.join("\n")
+            )
+        }
         Problem::Engine { reason } => format!(
             "The engine behind the window did not start:\n\n\
              {}\n\n\
-             Start the app again. If it happens again, the engine's log says more: on \
+             Press **Try again** below. If it happens again, the engine's log says more: on \
              Linux it is in the journal under `acton-ai-desktop`.",
             quoted(reason)
         ),
@@ -119,7 +140,7 @@ fn explanation(problem: &Problem, home: Option<&std::path::Path>) -> String {
                  does not write to the command's files. Without the ledger the cap would \
                  start from zero with every window, so the app has not started a model.\n\n\
                  To use the app, put a setup in {own}. It can name the same providers, \
-                 with a cap and a ledger of its own.\n\n\
+                 with a cap and a ledger of its own. Then press **Try again** below.\n\n\
                  To look around without a model, start the app with `--scripted`.",
                 file(path),
                 file(ledger),
@@ -137,6 +158,28 @@ fn quoted(reason: &str) -> String {
     lines.join("\n")
 }
 
+/// What came before a start that failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Before {
+    /// A chat waits for a model: the one it was handed to did not start.
+    pub keeps_chat: bool,
+    /// The start was one more try of the one before it.
+    pub tried_again: bool,
+}
+
+/// The person has changed something and wants the same start once more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TryAgain;
+
+/// Whether one more try can come out differently. Where nobody is signed in
+/// it can't: signing in and picking a model is the way on.
+const fn can_try_again(problem: &Problem) -> bool {
+    !matches!(problem, Problem::SignIn { .. })
+}
+
+/// What stands beside the buttons after one more try.
+const STILL: &str = "Tried again. This is what is wrong now.";
+
 /// The window shown in place of the chat when no model could be started.
 pub struct SetupNeeded {
     folder: SharedString,
@@ -148,9 +191,11 @@ pub struct SetupNeeded {
     /// Where the person signs in with ChatGPT and picks a model, which is
     /// a way out of every problem this window shows.
     account: Option<Entity<AccountPanel>>,
-    /// Whether a chat is waiting for a model: the one it was handed to did
-    /// not start.
-    keeps_chat: bool,
+    before: Before,
+    /// The file to change, where one stands in the way.
+    file: Option<PathBuf>,
+    /// Whether to offer one more try.
+    tries_again: bool,
     /// Whether the ways to a model come ahead of the explanation: nothing
     /// is set up at all.
     choices_first: bool,
@@ -164,6 +209,7 @@ const KEEPS_CHAT: &str = "The chat you were in is kept while this window is open
      with the model you pick here.";
 
 impl EventEmitter<Picked> for SetupNeeded {}
+impl EventEmitter<TryAgain> for SetupNeeded {}
 
 impl SetupNeeded {
     /// Builds the window for a problem. Its title names `folder`, as the
@@ -174,7 +220,7 @@ impl SetupNeeded {
         problem: &Problem,
         workers: &tokio::runtime::Handle,
         account: Option<&AccountBridge>,
-        keeps_chat: bool,
+        before: Before,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -206,7 +252,9 @@ impl SetupNeeded {
             explanation: explanation(problem, chrome::home().as_deref()).into(),
             first,
             account,
-            keeps_chat,
+            before,
+            file: problem.file().map(Path::to_path_buf),
+            tries_again: can_try_again(problem),
             choices_first: matches!(problem, Problem::NoFile { .. }),
             plan_was_picked: matches!(problem, Problem::SignIn { .. } | Problem::Plan { .. }),
         }
@@ -253,6 +301,55 @@ impl SetupNeeded {
         )
     }
 
+    /// The ways on that stay in sight however long the explanation is: the
+    /// file, and one more try. The file comes first where there is one,
+    /// because nothing changes until it does.
+    fn ways_on(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        if self.file.is_none() && !self.tries_again {
+            return None;
+        }
+        let file_buttons = self.file.clone().map(|file| {
+            let shown = file.clone();
+            [
+                Button::new("setup-open-file")
+                    .label("Open the file")
+                    .primary()
+                    .small()
+                    .on_click(move |_, _, cx| cx.open_with_system(&file)),
+                Button::new("setup-show-file")
+                    .label("Show in its folder")
+                    .outline()
+                    .small()
+                    .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+            ]
+        });
+        let again = self.tries_again.then(|| {
+            Button::new("setup-try-again")
+                .label("Try again")
+                .outline()
+                .small()
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TryAgain)))
+        });
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .gap(space::S3)
+                .px(space::S7)
+                .py(space::S4)
+                .border_t_1()
+                .border_color(palette.line)
+                .children(file_buttons.into_iter().flatten())
+                .children(again)
+                .children(self.before.tried_again.then(|| {
+                    div()
+                        .typeset(Type::SMALL)
+                        .text_color(palette.warn)
+                        .child(STILL)
+                })),
+        )
+    }
+
     fn body(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
         let explanation = div().max_w(px(680.0)).typeset(Type::BODY).child(
             TextView::markdown("explanation", self.explanation.clone())
@@ -287,7 +384,7 @@ impl SetupNeeded {
                         palette.text,
                     ))
                     .child(div().typeset(Type::HEADING).child(self.headline))
-                    .children(self.keeps_chat.then(|| {
+                    .children(self.before.keeps_chat.then(|| {
                         div()
                             .max_w(px(680.0))
                             .typeset(Type::BODY)
@@ -313,13 +410,12 @@ impl Render for SetupNeeded {
                     .on_close_window(|_, _, cx| cx.quit()),
             )
             .child(self.body(palette, cx))
+            .children(self.ways_on(palette, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
     use super::*;
 
     #[test]
@@ -369,6 +465,43 @@ mod tests {
 
         assert!(text.contains("`~/.config/acton-ai/config.toml`"));
         assert!(text.contains("> default provider \\'x\\' not found"));
+    }
+
+    #[test]
+    fn a_cap_without_prices_says_what_to_write_in_the_file() {
+        let file = PathBuf::from("/home/dana/.config/acton-ai/config.toml");
+        let problem = Problem::NoPrice {
+            file: file.clone(),
+            tables: vec!["[providers.far.pricing]".to_owned()],
+        };
+
+        let text = explanation(&problem, Some(Path::new("/home/dana")));
+
+        assert!(text.starts_with("`~/.config/acton-ai/config.toml` sets a spend cap in dollars"));
+        assert!(text.contains("[providers.far.pricing]\ninput_per_mtok = ...\n"));
+        assert!(text.contains("`allow_unpriced = true` under `[budget]`"));
+        // Nothing of the library's own calls.
+        assert!(!text.contains("::"));
+        assert_eq!(problem.file(), Some(file.as_path()));
+    }
+
+    #[test]
+    fn a_file_that_can_be_corrected_is_tried_again_and_a_missing_sign_in_is_not() {
+        let unusable = Problem::Unusable {
+            file: PathBuf::from("config.toml"),
+            reason: "bad".to_owned(),
+        };
+        assert!(can_try_again(&unusable));
+        assert!(explanation(&unusable, None).contains("**Try again**"));
+        let engine = Problem::Engine {
+            reason: "bad".to_owned(),
+        };
+        assert!(can_try_again(&engine));
+        assert_eq!(engine.file(), None);
+        let signed_out = Problem::SignIn {
+            model: "gpt-stand-in".to_owned(),
+        };
+        assert!(!can_try_again(&signed_out));
     }
 
     #[test]

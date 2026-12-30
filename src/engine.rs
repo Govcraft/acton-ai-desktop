@@ -15,6 +15,7 @@ use acton_ai::attention::Attention;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::error::ActonAIErrorKind;
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::launch::LaunchEvent;
@@ -22,7 +23,7 @@ use acton_ai::memory::FactStoreConfig;
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::messages::Message;
 use acton_ai::pictures::{self, ChatPictures, PicturesConfig};
-use acton_ai::prelude::{ActonAI, ActonAIBuilder, ProviderConfig};
+use acton_ai::prelude::{ActonAI, ActonAIBuilder, ActonAIError, ProviderConfig};
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB, MemoryUse};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
@@ -1999,6 +2000,7 @@ pub async fn open_counting(
     let file = source.as_ref().map(|source| source.file.clone());
     let offers = models::of_setup(&config);
     let capped_in = file.clone().filter(|_| setup::plan_kept_out(&config));
+    let unpriced = setup::price_tables_missing(&config);
     let ledger = setup::ledger(&config).map(Path::to_path_buf);
 
     // The model on the plan that answers, when the plan is what answers.
@@ -2089,6 +2091,12 @@ pub async fn open_counting(
                 reason,
                 capped_in: capped_in.clone(),
             },
+            (None, Some(file)) if is_about_the_cap(&error) && !unpriced.is_empty() => {
+                Problem::NoPrice {
+                    file: file.clone(),
+                    tables: unpriced.clone(),
+                }
+            }
             (None, Some(file)) => Problem::Unusable {
                 file: file.clone(),
                 reason,
@@ -2359,6 +2367,13 @@ pub struct Starting {
     pub engine: Pending,
     /// The workers it runs on.
     pub workers: tokio::runtime::Handle,
+}
+
+/// Whether the engine did not start because of the setup's caps.
+fn is_about_the_cap(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ActonAIError>()
+        .is_some_and(|error| matches!(&error.kind, ActonAIErrorKind::Configuration { field, .. } if field == "budget"))
 }
 
 /// An engine on its way.
