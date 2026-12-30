@@ -658,6 +658,24 @@ async fn signing_out_revokes_the_sign_in_and_forgets_the_plan_model() -> Outcome
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn of_many_choices_in_a_row_the_last_one_is_remembered() -> Outcome {
+    let rig = Rig::start()?;
+    let provider = |nth: usize| Choice::Provider {
+        name: format!("model-{nth}"),
+        further: None,
+    };
+    let last = 40;
+    for nth in 0..=last {
+        let choice = AccountIntent::Choose(provider(nth));
+        rig.account.intents.send(choice);
+    }
+    let file = remembered(rig.folder.path());
+    rig.closing.close().await;
+    assert_eq!(choice::read(&file).choice, provider(last));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_next_start_of_the_app_finds_the_person_signed_in() -> Outcome {
     let stand_in = StandIn::start(service::NAME).await;
     let mut rig = Rig::at(&stand_in)?;
