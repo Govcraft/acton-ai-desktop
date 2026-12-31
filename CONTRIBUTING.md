@@ -34,4 +34,6 @@ cargo deny check licenses sources
 - When you change what a person sees or does, change [the guide](docs/guide.md) with it. When the feature is also in `acton-ai chat`, change its line in [the command and the app](docs/cli-and-desktop.md) too.
 - A picture of the window, light and dark, makes a change to it much quicker to review.
 
-Your contribution is under the license of the project, [GPL-3.0-or-later](LICENSE).
+## The license of what you send
+
+Your contribution is under the license of this project, [GPL-3.0-or-later](LICENSE). By sending it, you also allow its use in [acton-ai](https://github.com/Govcraft/acton-ai) under the [MIT license](https://github.com/Govcraft/acton-ai/blob/main/LICENSE-MIT). Code that starts in the window often turns out to be useful to the `acton-ai` command too, and without this we could not move yours there.
