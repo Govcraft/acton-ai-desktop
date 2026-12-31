@@ -9,7 +9,7 @@
 
 It is for engineers who build and evaluate agents. Behind the window runs [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness: the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). To work in a terminal instead, [download the command](https://github.com/Govcraft/acton-ai/releases/latest) or run `cargo install acton-ai --locked`.
 
-**This is an early version.** What you can download is a candidate for the first release, for people who want to try it before that. [Install it](#install) on Linux, macOS or Windows.
+**This is an early version.** What you can download is a candidate for the first release, for people who want to try it before that. [Install it](#install) on Linux, macOS or Windows. On macOS and Windows only automatic tests have used it so far, not a person. These pages describe the newest source, which can be ahead of the download: for the documentation that fits your download, choose its tag, such as `v0.1.0-rc.1`, in GitHub's list of branches and tags.
 
 ## What you can do
 
