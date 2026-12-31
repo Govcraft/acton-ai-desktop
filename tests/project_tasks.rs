@@ -373,6 +373,35 @@ async fn what_is_said_in_the_moment_the_person_leaves_is_answered() -> anyhow::R
     Ok(())
 }
 
+/// The page asks for the chat again when the person comes back to it.
+#[tokio::test]
+async fn a_chat_stays_open_for_who_left_and_came_back_while_it_was_opened() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("Green tea.")]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let number = work.hand_out("What do we sell?", false).await?;
+    work.task(number, |task| task.now == TaskNow::AtRest)
+        .await?;
+
+    let open = Order::Open {
+        number,
+        agreed: false,
+    };
+    let first = work.ends.intents.make(&work.key, open);
+    work.ends.intents.send(Intent::Leave(first));
+    let chat = work.open(number).await?;
+    chat_shows(&chat, |view| view.settled.len() == 2).await?;
+    // Longer than a chat that nobody looks at is left open.
+    let closed = work.task(number, |task| task.now != TaskNow::Open);
+    let closed = tokio::time::timeout(Duration::from_secs(7), closed).await;
+    assert!(closed.is_err(), "it was closed: {closed:?}");
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_change_is_looked_at_and_merged_and_another_is_kept() -> anyhow::Result<()> {
     let edit = json!({"path": "tea.txt", "content": "green\nblack\n"});
