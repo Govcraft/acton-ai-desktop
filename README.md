@@ -529,8 +529,8 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 - Yours are in `~/.agents/agents`, one Markdown file each, and are there in every folder. A project's are in its `.agents/agents`. `acton-ai agent` lists the same files.
 - Change one in the **Form**, or as **Text**, which is the whole file. Comments and settings the app doesn't know stay in it.
 - When the file was changed elsewhere since you opened it, nothing is overwritten. The page shows what differs, and you take the file's or save yours over it.
-- What you typed stays when you leave the page, and a dot behind **Agents** says that it isn't saved. `Esc` goes back to the list and asks before it drops anything.
-- A project's agent is marked until you have agreed to it, since a cloned project can bring such a file along.
+- What you typed stays when you leave the page, and a dot behind **Agents** says that it isn't saved. `Esc` goes back to the list and asks before it drops anything. So does closing the app.
+- A project's agent waits for your yes, since a cloned project can bring such a file along. **Look at it** shows its file, which model it answers on and what it may use, and says when it names a provider you have not set up. **Use in this project** or **Leave out** is kept, counts for the command too, and is asked for again when the file changes. `F6` goes to the first answer.
 - A chat in the app can't run as an agent yet. `acton-ai chat --agent NAME` can, and asks about a project's agent first.
 
 #### Files and pictures in a message

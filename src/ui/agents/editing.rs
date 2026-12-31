@@ -102,6 +102,14 @@ pub(in crate::ui) struct Unsaved {
 }
 
 impl Unsaved {
+    /// What the person knows the agent by: the name its file has, or else
+    /// the one they typed.
+    pub(super) fn name(&self) -> Option<String> {
+        let base = self.base.as_ref().map(Base::name);
+        base.or_else(|| Some(self.form.name.trim().to_owned()))
+            .filter(|name| !name.is_empty())
+    }
+
     /// Whether a window in the folder `project` can go on with it.
     pub(super) fn is_of(&self, project: Option<&Path>) -> bool {
         let source = self.base.as_ref().map_or(self.source, |base| base.source);

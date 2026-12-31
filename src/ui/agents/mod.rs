@@ -6,6 +6,7 @@
 //! typed ([`editing`]) and the question before a file is deleted. What was
 //! typed and not saved stays there while the person goes back to the chat.
 
+mod asking;
 mod editing;
 mod words;
 
@@ -18,8 +19,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, FocusHandle, SharedString, Task, WeakEntity, Window,
-    div,
+    AnyElement, App, ClickEvent, Context, Div, FocusHandle, ScrollHandle, SharedString, Task,
+    WeakEntity, Window, div,
 };
 
 use super::check::said;
@@ -32,6 +33,7 @@ use crate::agents::{AgentsView, Bridge, ChangeId, Intents, Outcome};
 use crate::theme::{self, Palette, Type, Typeset as _, space};
 use crate::trust::shown::one_line;
 
+use asking::Asking;
 use editing::Editing;
 pub(super) use editing::Unsaved;
 pub use words::{Answering, NAME, UNSAVED_TIP, WAY_IN_TIP};
@@ -55,6 +57,10 @@ pub(super) struct AgentsPage {
     aside: Vec<Unsaved>,
     /// The file the person may be about to delete.
     removing: Option<FileShown>,
+    /// The question about an agent of the project's, while it is open.
+    asking: Option<Asking>,
+    /// The first answer of that question.
+    first: FocusHandle,
     /// The change of the list's that is under way.
     changing: Option<ChangeId>,
     /// What came of the last change, and whether it went wrong.
@@ -103,6 +109,8 @@ impl AgentsPage {
             editing,
             aside,
             removing: None,
+            asking: None,
+            first: cx.focus_handle(),
             changing: None,
             news: None,
             reveal: Reveal::default(),
@@ -134,6 +142,7 @@ impl AgentsPage {
         self.tools = tools;
         self.news = None;
         self.removing = None;
+        self.asking = None;
         self.look();
         cx.notify();
     }
@@ -151,6 +160,12 @@ impl AgentsPage {
             .into_iter()
             .chain(self.aside.iter().cloned())
             .collect()
+    }
+
+    /// The agents that something is typed of and not saved, by name. `None`
+    /// for one without a name yet.
+    pub(super) fn typed_of(&self, cx: &App) -> Vec<Option<String>> {
+        self.unsaved(cx).iter().map(Unsaved::name).collect()
     }
 
     /// What a button at the page's edge does.
@@ -173,14 +188,14 @@ impl AgentsPage {
 
     /// Whether something is open here that `Esc` closes before the page.
     pub(super) const fn has_begun(&self) -> bool {
-        self.editing.is_some() || self.removing.is_some()
+        self.editing.is_some() || self.removing.is_some() || self.asking.is_some()
     }
 
     /// Goes back one step, to the list in the end. What was typed goes only
     /// after a yes.
     pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let has_typed = self.has_typed(cx);
-        if self.removing.take().is_some() {
+        if self.removing.take().is_some() || self.asking.take().is_some() {
             window.focus(&self.rest, cx);
         } else if let Some(editing) = &mut self.editing {
             if editing.saving.is_some() {
@@ -197,6 +212,19 @@ impl AgentsPage {
             }
         }
         cx.notify();
+    }
+
+    /// The first answer of the question that is open here, for the key that
+    /// leads to it.
+    pub(super) fn first_answer(&self) -> Option<FocusHandle> {
+        self.asking.as_ref().map(|_| self.first.clone())
+    }
+
+    /// The text there is to read on the page: the file a question is about,
+    /// or else the page.
+    pub(super) fn read_to(&self) -> &ScrollHandle {
+        let asking = self.asking.as_ref();
+        asking.map_or_else(|| self.reveal.scrolled(), Asking::read_to)
     }
 
     /// What the keyboard goes to when the page comes to the front.
@@ -219,6 +247,7 @@ impl AgentsPage {
         window.focus(&editing.focus(cx), cx);
         self.editing = Some(editing);
         self.removing = None;
+        self.asking = None;
         self.news = None;
         self.reveal.rewind();
         cx.notify();
@@ -254,16 +283,49 @@ impl AgentsPage {
     fn take(&mut self, view: AgentsView, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
         self.take_the_saved(window, cx);
-        let came = self.changing.as_ref().and_then(|id| self.view.came_of(id));
-        if let Some(outcome) = came {
+        let outcome = self.changing.as_ref().and_then(|id| self.view.came_of(id));
+        let came = outcome.is_some();
+        if let Some(outcome) = outcome {
             let wrong = words::went_wrong(outcome);
-            self.news = Some(match (wrong, outcome) {
-                (Some(why), _) => (why, true),
-                (None, Outcome::Removed) => ("Deleted.".to_owned(), false),
-                (None, _) => ("Done.".to_owned(), false),
-            });
+            // The agent's own line says what the person answered.
+            let news = match (wrong, outcome) {
+                (Some(why), _) => Some((why, true)),
+                (None, Outcome::Answered(_)) => {
+                    self.asking = None;
+                    if self.first.is_focused(window) {
+                        window.focus(&self.rest, cx);
+                    }
+                    None
+                }
+                (None, Outcome::Removed) => Some(("Deleted.".to_owned(), false)),
+                (None, _) => Some(("Done.".to_owned(), false)),
+            };
+            self.news = news;
             self.changing = None;
-            self.reveal.show(NEWS);
+        }
+        if let Some(list) = self.view.list.clone()
+            && let Some(asking) = self.asking.take()
+        {
+            let asked = asking.shown.clone();
+            self.asking = asking.after(&list);
+            if self.asking.as_ref().map(|asking| &asking.shown) != Some(&asked) {
+                // A key meant for the one never answers the other.
+                if self.first.is_focused(window) {
+                    window.focus(&self.rest, cx);
+                }
+                self.open_in_time(cx);
+            }
+        }
+        if came {
+            // What went wrong with an answer is said where the question is.
+            if let Some(asking) = &mut self.asking {
+                if let Some((why, _)) = self.news.take() {
+                    asking.news.get_or_insert(why);
+                }
+                self.reveal.show(asking::CARD);
+            } else if self.news.is_some() {
+                self.reveal.show(NEWS);
+            }
         }
         if let (Some(editing), Some(list)) = (&mut self.editing, self.view.list.as_deref())
             && editing.saving.is_none()
@@ -350,14 +412,20 @@ impl AgentsPage {
     }
 
     /// The agents of one source, under whose they are.
-    fn group(&self, source: AgentSource, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+    fn group(
+        &self,
+        source: AgentSource,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let list = self.view.list.as_deref()?;
         let mut theirs = list
             .iter()
             .filter(|found| found.source == source)
             .peekable();
         theirs.peek()?;
-        let rows = theirs.map(|found| self.row(found, palette, cx));
+        let rows = theirs.map(|found| self.row(found, palette, window, cx));
         Some(sent::section(
             words::group(source),
             v_flex().gap(space::S3).children(rows),
@@ -366,7 +434,16 @@ impl AgentsPage {
     }
 
     /// One agent, with what can be done to it.
-    fn row(&self, found: &FoundAgent, palette: Palette, cx: &Context<Self>) -> Div {
+    fn row(
+        &self,
+        found: &FoundAgent,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        if let Some(asking) = self.asking.as_ref().filter(|it| it.shown == found.shown) {
+            return self.card(asking, found, palette, window, cx);
+        }
         let agent = &found.agent;
         let home = chrome::home();
         let name = one_line(&agent.name, words::LINE_MAX);
@@ -407,6 +484,7 @@ impl AgentsPage {
             let (base, shown) = (Base::from(found), found.shown.clone());
             h_flex()
                 .gap(space::S3)
+                .children(self.answer_button(found, &name, cx))
                 .child(self.edit_button(&name, base, cx))
                 .child(
                     Button::new(SharedString::from(format!("agent-delete-{name}")))
@@ -417,6 +495,7 @@ impl AgentsPage {
                         .disabled(self.changing.is_some())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.removing = Some(shown.clone());
+                            this.asking = None;
                             this.news = None;
                             cx.notify();
                         })),
@@ -441,6 +520,7 @@ impl AgentsPage {
             })
             .child(sent::quiet(words::may_use(agent), palette))
             .children(words::waits(found).map(|says| warn(says.to_owned())))
+            .children(words::agreed(found).map(|says| sent::quiet(says, palette)))
             .children(words::no_effect(agent).map(warn))
             .child(below)
     }
@@ -480,7 +560,7 @@ impl AgentsPage {
             .children(puts_right)
     }
 
-    fn list(&self, palette: Palette, cx: &Context<Self>) -> Div {
+    fn list(&self, palette: Palette, window: &Window, cx: &Context<Self>) -> Div {
         let problems = self.view.list.as_deref().map(|list| list.problems());
         let problems = problems.filter(|problems| !problems.is_empty());
         let problems = problems.map(|problems| {
@@ -507,18 +587,18 @@ impl AgentsPage {
             .children(news)
             .children(trouble.map(|why| said(why.to_owned(), palette.warn)))
             .children(nothing.map(|says| said(says, palette.text)))
-            .children(self.group(AgentSource::Own, palette, cx))
-            .children(self.group(AgentSource::Project, palette, cx))
+            .children(self.group(AgentSource::Own, palette, window, cx))
+            .children(self.group(AgentSource::Project, palette, window, cx))
             .children(problems)
     }
 }
 
 impl Render for AgentsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
         match &self.editing {
             Some(editing) => self.editor(editing, palette, cx),
-            None => self.list(palette, cx),
+            None => self.list(palette, window, cx),
         }
     }
 }
