@@ -75,13 +75,20 @@ pub(super) struct Stakes<'a> {
     /// The agents that something is typed of and not saved, by their names.
     /// One that has none yet is `None`.
     pub(super) agents: Vec<Option<String>>,
+    /// The same for the project that something is typed of, if there is one.
+    pub(super) project: Option<Option<String>>,
 }
 
 impl Stakes<'_> {
     /// Whether the person is asked first. What only waits is kept with its
     /// chat, so nothing is lost with it.
     pub(super) fn asks(&self) -> bool {
-        self.stops_something() || !self.agents.is_empty()
+        self.stops_something() || self.has_typed()
+    }
+
+    /// Whether something is typed of an agent or a project and not saved.
+    fn has_typed(&self) -> bool {
+        !self.agents.is_empty() || self.project.is_some()
     }
 
     /// Whether something stops or is lost with an engine. What was typed of
@@ -92,7 +99,7 @@ impl Stakes<'_> {
 
     /// Whether nothing is lost outside the chat that is open.
     fn only_here(&self) -> bool {
-        self.others.is_empty() && self.kept.is_empty() && self.agents.is_empty()
+        self.others.is_empty() && self.kept.is_empty() && !self.has_typed()
     }
 
     /// Whether something stops in the chat that is open, or is lost there.
@@ -149,18 +156,21 @@ impl Stakes<'_> {
                     .iter()
                     .map(|(folder, stand)| kept_there(folder, *stand)),
             )
-            .chain(self.agents.iter().map(|name| typed_of(name.as_deref())))
+            .chain(typed_of("agent", &self.agents))
+            .chain(typed_of("project", self.project.as_slice()))
             .collect()
     }
 }
 
-/// What becomes of what was typed of an agent.
-fn typed_of(agent: Option<&str>) -> String {
-    let agent = agent.map_or_else(
-        || "a new agent".to_owned(),
-        |name| format!("the agent {}", shown::name(name)),
-    );
-    format!("What you typed of {agent} isn't saved. Closing the app drops it.")
+/// What becomes of what was typed of each of these agents or projects.
+fn typed_of(what: &str, names: &[Option<String>]) -> impl Iterator<Item = String> {
+    names.iter().map(move |name| {
+        let which = name.as_deref().map_or_else(
+            || format!("a new {what}"),
+            |name| format!("the {what} {}", shown::name(name)),
+        );
+        format!("What you typed of {which} isn't saved. Closing the app drops it.")
+    })
 }
 
 /// What becomes of the kept questions of another folder.
@@ -284,6 +294,7 @@ mod tests {
             others: Vec::new(),
             kept: Vec::new(),
             agents: Vec::new(),
+            project: None,
         }
     }
 
@@ -308,6 +319,7 @@ mod tests {
             others: Vec::new(),
             kept: Vec::new(),
             agents: Vec::new(),
+            project: None,
         };
         assert!(!nothing.asks());
         let compares = Stakes {
@@ -371,6 +383,7 @@ mod tests {
                 others: Vec::new(),
                 kept: Vec::new(),
                 agents: Vec::new(),
+                project: None,
             };
             compares.said()
         };
@@ -476,6 +489,7 @@ mod tests {
             others: Vec::new(),
             kept: Vec::new(),
             agents: Vec::new(),
+            project: None,
         };
         assert_eq!(over.said(), ["Nothing runs in this chat any more."]);
     }
@@ -486,6 +500,7 @@ mod tests {
         let result = Stakes {
             kept: vec![("~/site".to_owned(), Questions::Answered)],
             agents: Vec::new(),
+            project: None,
             ..stakes(&leaving)
         };
         assert!(result.asks());
@@ -496,10 +511,11 @@ mod tests {
     }
 
     #[test]
-    fn what_was_typed_of_an_agent_is_asked_about() {
+    fn what_was_typed_of_an_agent_or_a_project_is_asked_about() {
         let nothing = Leaving::default();
         let typed = Stakes {
             agents: vec![Some("reviewer".to_owned()), None],
+            project: Some(Some("Shop".to_owned())),
             ..stakes(&nothing)
         };
         assert!(typed.asks());
@@ -508,6 +524,7 @@ mod tests {
             [
                 "What you typed of the agent reviewer isn't saved. Closing the app drops it.",
                 "What you typed of a new agent isn't saved. Closing the app drops it.",
+                "What you typed of the project Shop isn't saved. Closing the app drops it.",
             ]
         );
     }
@@ -546,6 +563,7 @@ mod tests {
             others,
             kept: vec![("~/site".to_owned(), Questions::Asked)],
             agents: Vec::new(),
+            project: None,
         };
         assert!(stops.asks());
         assert_eq!(

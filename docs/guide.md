@@ -21,6 +21,7 @@ The pictures are of the running app, with a scripted model and an invented proje
   - [MCP servers](#mcp-servers)
   - [Skills](#skills)
   - [Agents](#agents)
+  - [Projects](#projects)
   - [Files and pictures in a message](#files-and-pictures-in-a-message)
   - [Pictures in an answer](#pictures-in-an-answer)
   - [Code in an answer](#code-in-an-answer)
@@ -572,6 +573,16 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 - **Only these** in the form holds an agent to some tools. It lists every tool the chat has, those that read skills once there is a skill, so an agent that should remember things or show you a plan needs those tools picked too. The model is told which tools it has then, and what it can't do with them. The list under the message box says how many an agent is held to.
 - The line under each answer names the agent that gave it, before the model. When you change the agent, the next answer has a line that says so, and **What the model was sent** names the version of its file.
 - A chat keeps the agent as you picked it. When its file changes, the chat goes on as before, and **Take its new version** beside the button takes the new one. The app looks at the files after each answer and when you come back to its window. A new version that you left out is not offered there, and the list says so.
+
+#### Projects
+
+A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. So far you set a project up here. Giving its agents tasks comes next.
+
+- Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folder as it is.
+- Change one in the **Form**, or as **Text**, which is the whole file. It works as it does for an agent: settings the app doesn't know stay, a file that was changed elsewhere is not overwritten, and what you typed stays until you save or drop it.
+- **Who works on it** is every agent of yours, or only the ones you pick.
+- **Who may see it** is every provider you have set up, or only the ones you pick. An agent whose model runs anywhere else then gets no task in the project, so its files are not sent there.
+- **Git worktrees** gives each task that changes files a copy of its own, so that agents work side by side. Without them, one task at a time changes files in your folder.
 
 #### Files and pictures in a message
 

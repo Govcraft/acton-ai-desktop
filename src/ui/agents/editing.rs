@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::agents::{AgentFile, AgentFileError, AgentSource};
-use acton_ai::approval::{Change, Extent, Limits};
 use acton_ai::llm::ReasoningEffort;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
@@ -27,12 +26,12 @@ use super::{AgentsPage, words};
 use crate::agents::ChangeId;
 use crate::agents::draft::{self, Base, Since};
 use crate::models::{Offer, levels};
-use crate::theme::{Palette, size, space};
+use crate::theme::{Palette, space};
 use crate::trust::shown::one_line;
-use crate::ui::calls::{folded_change, label};
 use crate::ui::check::said;
 use crate::ui::choice::one_of;
-use crate::ui::{chrome, scrolls, sent};
+use crate::ui::kept_file::{CHANGED, Differs, GONE, outdated, setting};
+use crate::ui::{chrome, sent};
 
 /// How many lines of the instructions are seen at once.
 const LINES: usize = 10;
@@ -42,12 +41,6 @@ const LINES_MAX: usize = 400;
 
 /// The least of the file as text that a low window leaves.
 const LEAST: Pixels = px(96.0);
-
-/// The most of what differs that is seen at once.
-const DIFFERS: Pixels = px(140.0);
-
-/// How many lines that are the same stand beside one that differs.
-const AROUND: usize = 1;
 
 /// Which of the two is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,20 +369,6 @@ impl Editing {
     }
 }
 
-/// A setting of the form: its name, what it is, and what sets it.
-fn setting(
-    name: &'static str,
-    about: &'static str,
-    sets: impl IntoElement,
-    palette: Palette,
-) -> Div {
-    v_flex()
-        .gap(space::S2)
-        .child(label(name, palette))
-        .child(sets)
-        .child(sent::quiet(about, palette))
-}
-
 impl AgentsPage {
     /// Something was typed. What was said of it before is about another
     /// text.
@@ -459,23 +438,15 @@ impl AgentsPage {
     fn since(&self, editing: &Editing, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let (says, now) = match &editing.since {
             Since::Same => return None,
-            Since::Gone => (words::GONE, None),
-            Since::Changed(now) => (words::CHANGED, Some(now.clone())),
+            Since::Gone => (GONE, None),
+            Since::Changed(now) => (CHANGED, Some(now.clone())),
         };
-        // One look for both answers: what stands only in the file goes when
-        // theirs is saved over it, and what stands only here when it is not.
         let differs = now.as_ref().map(|now| {
             let mine = editing.text(cx).unwrap_or_else(|_| editing.had.clone());
-            let differs = Change::between(&mine, &now.text, Extent::Whole, &Limits::default());
-            v_flex()
-                .gap(space::S1)
-                .min_h_0()
-                .child(label(words::DIFFERS, palette).flex_none())
-                .child(scrolls::short(
-                    "agent-differs",
-                    DIFFERS,
-                    folded_change(&differs, AROUND, palette),
-                ))
+            Differs {
+                mine,
+                now: Arc::clone(&now.text),
+            }
         });
         let take = now.map(|now| {
             Button::new("agent-take-theirs")
@@ -491,17 +462,13 @@ impl AgentsPage {
                     cx.notify();
                 }))
         });
-        Some(
-            v_flex()
-                .gap(space::S3)
-                .p(space::S4)
-                .rounded(size::RADIUS)
-                .border_1()
-                .border_color(palette.warn)
-                .child(said(says, palette.warn).flex_none())
-                .children(differs)
-                .children(take.map(|take| h_flex().flex_none().child(take))),
-        )
+        Some(outdated(
+            "agent-differs",
+            says,
+            differs.as_ref(),
+            take,
+            palette,
+        ))
     }
 
     fn form(&self, editing: &Editing, palette: Palette, cx: &Context<Self>) -> Div {

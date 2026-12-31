@@ -38,6 +38,7 @@ use asking::Asking;
 use editing::Editing;
 pub(super) use editing::Unsaved;
 pub use words::{Answering, NAME, UNSAVED_TIP, WAY_IN_TIP};
+pub(super) use words::{LINE_MAX, place_of, runs_at, sentence};
 
 /// What was done last, over the list.
 const NEWS: &str = "news";
