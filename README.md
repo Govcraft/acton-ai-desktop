@@ -1,10 +1,10 @@
 # Acton AI Desktop
 
-An AI agent for your desktop that you can test. It works in a folder you choose and asks before it changes a file or runs a command. When an answer is good, keep it as a test case. After you change the prompt or the model, ask the kept questions again and see which answers are wrong now.
+**The AI agent you can test.** See which model gets your work right: keep an answer as a test case, ask it again after you change the prompt or the model, and compare models on your own questions. The app says how often each one was right and how sure that figure is. Every turn leaves a record of what the model was sent and what its tools did.
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/approval-light.png">
-  <img src="docs/screenshots/approval-dark.png" alt="The app's window. The chat is called Add a test for a partial refund. The model has read two files and now wants to edit tests/test_refund.py. A box shows the three lines it would add, says that the sandbox is on, and asks: Allow edit_file to run this? The buttons are Allow once, Always allow this tool, Deny, and Deny and say why.">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/compare-light.png">
+  <img src="docs/screenshots/compare-dark.png" alt="The kept questions page after two models answered 12 questions 3 times each. A table has a row for each model: large-model passed 100.0% (76% to 100%), cost $0.1513 and took 1.4 seconds per answer. small-model passed 41.7% (19% to 68%), cost $0.0150 and took 0.5 seconds. Below it says that large-model passes more often than small-model, and that cost and time are for you to weigh.">
 </picture>
 
 It is for engineers who build and evaluate agents. Behind the window runs [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness: the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). To work in a terminal instead, [download the command](https://github.com/Govcraft/acton-ai/releases/latest) or run `cargo install acton-ai --locked`.
@@ -13,18 +13,18 @@ It is for engineers who build and evaluate agents. Behind the window runs [acton
 
 ## What you can do
 
-- **Say yes before anything changes.** The app shows the lines an edit takes out and puts in, or the command and its folder, and waits. On Linux with Landlock in the kernel, the sandbox keeps a command's writes inside the folder. [Tools](docs/guide.md#tools)
 - **Turn an answer into a test.** Write what a right answer must have, or let the model propose it, and see at once whether this one passes. The cases go to `cases.jsonl`, the file that `acton-ai eval` runs. [Checking an answer](docs/guide.md#checking-an-answer)
 - **See how steady an answer is.** Run a turn up to 20 more times. In a git repository each run works on its own copy, so your files stay as they are. Or run it both as it was and as the chat is set now, to see whether your change helped. [Run it again](docs/guide.md#checking-an-answer)
-- **Compare models on your own questions.** Several models answer the kept questions, and the page shows how many each got right, what that cost and how long it took. It says that one passes more often only when that is more than chance. [Asking the kept questions](docs/guide.md#asking-the-kept-questions)
+- **Compare models on your own questions.** Several models answer the kept questions, and the page shows how often each was right, the range that rate would most likely fall in with many more questions, what it cost and how long it took. It says that one passes more often only when that is more than chance. [Asking the kept questions](docs/guide.md#asking-the-kept-questions)
 - **Know what an answer took.** The line under it has the time, the tokens and, once you give a price, the cost. A record on your disk has what the model was sent and what its tools did. [What a chat costs](docs/guide.md#change-the-model-and-the-effort)
 - **Use the model you want.** Ollama, Anthropic, OpenAI, any server that speaks OpenAI's API, or your ChatGPT Plus or Pro plan. Before a chat goes to a service it has not been sent to, the app asks. [Choose a first model](docs/guide.md#choose-a-first-model)
 - **Bring what you have.** MCP servers, skills, agents and a project's `AGENTS.md` work as they do in the `acton-ai` command. [All of it, feature by feature](docs/cli-and-desktop.md)
 - **Keep several chats at work,** in different folders at once. The app tells you when one needs you. [Saved chats](docs/guide.md#saved-chats)
+- **Say yes before anything changes.** The app shows the lines an edit takes out and puts in, or the command and its folder, and waits. On Linux with Landlock in the kernel, the sandbox keeps a command's writes inside the folder. [Tools](docs/guide.md#tools)
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/compare-light.png">
-  <img src="docs/screenshots/compare-dark.png" alt="The kept questions page after two models answered 12 questions 3 times each. A table has a row for each model: large-model passed 100.0% (76% to 100%), cost $0.1513 and took 1.4 seconds per answer. small-model passed 41.7% (19% to 68%), cost $0.015 and took 0.5 seconds. Below it says that large-model passes more often than small-model, and that cost and time are for you to weigh.">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/approval-light.png">
+  <img src="docs/screenshots/approval-dark.png" alt="The app's window. The chat is called Add a test for a partial refund. The model has read two files and now wants to edit tests/test_refund.py. A box shows the three lines it would add, says that the sandbox is on, and asks: Allow edit_file to run this? The buttons are Allow once, Always allow this tool, Deny, and Deny and say why.">
 </picture>
 
 <sub>Both pictures are of the running app, with a scripted model and an invented project. The figures show the layout and measure nothing.</sub>

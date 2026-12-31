@@ -344,7 +344,7 @@ A notification has a few fixed words and the name of the chat's folder, never wh
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="screenshots/compare-light.png">
-  <img src="screenshots/compare-dark.png" alt="The kept questions page after two models answered 12 questions 3 times each. A table has a row for each model: large-model passed 100.0% (76% to 100%), cost $0.1513 and took 1.4 seconds per answer. small-model passed 41.7% (19% to 68%), cost $0.015 and took 0.5 seconds. Below it says that large-model passes more often than small-model, and that cost and time are for you to weigh.">
+  <img src="screenshots/compare-dark.png" alt="The kept questions page after two models answered 12 questions 3 times each. A table has a row for each model: large-model passed 100.0% (76% to 100%), cost $0.1513 and took 1.4 seconds per answer. small-model passed 41.7% (19% to 68%), cost $0.0150 and took 0.5 seconds. Below it says that large-model passes more often than small-model, and that cost and time are for you to weigh.">
 </picture>
 
 - They are asked as the chat is set now: with its model, its prompt and its tools. What is remembered about the project, the date and skills from the app's own extra folders are left out. When your setup file has jobs, you choose between **As a chat** and each job, which answers with its own prompt, model and tools.
