@@ -1,6 +1,6 @@
 # Acton AI Desktop
 
-A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors.
+A desktop app for [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). Behind it runs the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors. To work in a terminal instead, [download the command](https://github.com/Govcraft/acton-ai/releases/latest) or run `cargo install acton-ai --locked`.
 
 **Status: an early working slice.** One chat with a live model, sign-in with a ChatGPT plan, streamed answers, the built-in tools with a question before anything that changes something, a receipt under each finished turn, stop, and a clean close. Each turn is saved when it ends, and the sidebar lists the saved chats: find one by typing, open one to go on with it, start a new one, give one a title, delete one. Test cases come next.
 
