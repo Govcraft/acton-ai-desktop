@@ -4,7 +4,7 @@ The app runs what a model asks for, on your machine, so a way around its questio
 
 ## Report a problem
 
-[Report it privately on GitHub](https://github.com/Govcraft/acton-ai-desktop/security/advisories/new). Please don't open a public issue for it. Say which commit you built, which system you are on, and what to do to see it.
+[Report it privately on GitHub](https://github.com/Govcraft/acton-ai-desktop/security/advisories/new). Please don't open a public issue for it. Say which version you have (`acton-ai-desktop --version`) or which commit you built, which system you are on, and what to do to see it.
 
 These are the kind of thing to report privately:
 

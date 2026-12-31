@@ -9,7 +9,7 @@
 
 It is for engineers who build and evaluate agents. Behind the window runs [acton-ai](https://github.com/Govcraft/acton-ai), the Rust agent harness: the same engine as the `acton-ai` command, on [acton-reactive](https://github.com/Govcraft/acton-reactive) actors. The window is drawn with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). To work in a terminal instead, [download the command](https://github.com/Govcraft/acton-ai/releases/latest) or run `cargo install acton-ai --locked`.
 
-**This is an early version.** It has been tried on Linux only, and there are no downloads yet: you [build it from source](#install).
+**This is an early version.** What you can download is a candidate for the first release, for people who want to try it before that. [Install it](#install) on Linux, macOS or Windows. On macOS and Windows only automatic tests have used it so far, not a person. These pages describe the newest source, which can be ahead of the download: for the documentation that fits your download, choose its tag, such as `v0.1.0-rc.1`, in GitHub's list of branches and tags.
 
 ## What you can do
 
@@ -31,7 +31,21 @@ It is for engineers who build and evaluate agents. Behind the window runs [acton
 
 ## Install
 
-There are no builds to download yet. To build the app you need a current stable [Rust](https://rustup.rs). On Debian or Ubuntu, install the packages the window is built against:
+Take the file for your computer from [the releases](https://github.com/Govcraft/acton-ai-desktop/releases):
+
+| Your computer | File |
+|---|---|
+| Mac with an M1 or newer | `macos-apple-silicon.dmg` |
+| Mac with an Intel processor | `macos-intel.dmg` |
+| Windows 10 or 11, x86_64 | `windows-x86_64-setup.exe` |
+| Debian, Ubuntu and their relatives, x86_64 or arm64 | `.deb` |
+| Any other Linux, x86_64 or arm64 | `.AppImage` |
+
+The app is not signed yet, so macOS and Windows stop it the first time. [How to install it](docs/install.md) takes you past that and says what each system needs. On Windows the model's commands need [Git for Windows](https://git-scm.com/downloads/win).
+
+### Build it from source
+
+You need a current stable [Rust](https://rustup.rs). On Debian or Ubuntu, install the packages the window is built against:
 
 ```bash
 sudo apt-get install build-essential clang cmake pkg-config \
@@ -50,18 +64,17 @@ cargo run --release -- --workspace ~/some/project
 
 `--workspace` names the folder the model's tools work in.
 
-The toolkit supports macOS and Windows, but nobody has tried this app there yet.
-
 ## Your first chat
 
 If you already use the `acton-ai` command, the app starts with the same setup. Otherwise the first screen lists what you can use: the models of your Ollama server, Anthropic or OpenAI with an API key, a server of your own, or your ChatGPT plan. **Use** beside a model starts the chat.
 
-To look around without a model, run `cargo run --release -- --scripted`. It answers from a script. Ask it to `list`, `write notes.txt` or `run ls`.
+To look around without a model, start the app with `--scripted`, or from its source with `cargo run --release -- --scripted`. It answers from a script. Ask it to `list`, `write notes.txt` or `run ls`.
 
 `F1` lists the keys and what you can do in the chat you have open.
 
 ## More
 
+- [Installing it](docs/install.md), system by system
 - [Guide](docs/guide.md): every screen and setting
 - [The command and the app, feature by feature](docs/cli-and-desktop.md)
 - [Architecture](ARCHITECTURE.md): the rules, the actors and how a turn goes through them

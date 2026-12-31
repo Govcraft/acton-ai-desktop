@@ -710,4 +710,4 @@ With the scripted model you can try the built-in tools without a model of your o
 
 On Linux the engine writes its log to the journal under the app's name.
 
-Linux needs the usual GPUI build packages (Wayland, X11, xkbcommon, fontconfig, Vulkan). macOS and Windows are supported by GPUI and have not been tried with this app yet.
+What each system needs is in [how to install it](install.md).
