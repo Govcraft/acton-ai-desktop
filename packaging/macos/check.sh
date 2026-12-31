@@ -40,10 +40,12 @@ mkdir "$work/tools"
 printf '#!/bin/sh\necho found\n' >"$work/tools/only-in-my-terminal"
 chmod +x "$work/tools/only-in-my-terminal"
 echo "export PATH=\"$work/tools:\$PATH\"" >>~/.zprofile
-launchctl setenv SHELL /bin/zsh
 
-# As the Finder starts it: with the environment of the desktop, not ours.
-open -n "$app" --args --scripted --workspace "$folder"
+# With no more than the Finder gives a program. `open` hands over what it has
+# itself, which here is the environment of the machine that runs this.
+env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" TMPDIR="${TMPDIR:-/tmp}" \
+  SHELL=/bin/zsh PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+  open -n "$app" --args --scripted --workspace "$folder"
 
 finish() {
   screencapture -x "$picture" || true
