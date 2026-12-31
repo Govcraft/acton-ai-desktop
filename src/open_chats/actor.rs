@@ -1154,6 +1154,7 @@ fn tell_how_it_stands(actor: &Running, chat: &Chat) {
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         let mut told = None;
+        let mut is_drawn = true;
         loop {
             let for_room = shown.borrow_and_update().waits_for_room();
             let now = (feed.latest().standing, for_room);
@@ -1171,7 +1172,12 @@ fn tell_how_it_stands(actor: &Running, chat: &Chat) {
                 biased;
                 () = stopping.cancelled() => false,
                 more = feed.changed() => more,
-                more = shown.changed() => more.is_ok(),
+                // Its work may still come to an end once nobody draws it any
+                // more, and that is to be told too.
+                more = shown.changed(), if is_drawn => {
+                    is_drawn = more.is_ok();
+                    true
+                }
             };
             if !more {
                 break;

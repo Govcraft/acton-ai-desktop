@@ -494,7 +494,9 @@ impl Engines {
         }
     }
 
-    /// Whether no engine runs but the one in `folder`.
+    /// Whether no engine runs but the one in `folder`. One that is still
+    /// starting does not count: no chat is open in it yet, so nothing is lost
+    /// when it is stopped with the others.
     #[must_use]
     pub fn has_only(&self, folder: &Folder) -> bool {
         let now = self.way.now.borrow();

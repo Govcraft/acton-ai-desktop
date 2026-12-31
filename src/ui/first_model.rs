@@ -289,7 +289,8 @@ impl FirstModelPanel {
                     .justify_between()
                     .gap(space::S3)
                     .child(div().typeset(Type::UI_STRONG).child(name))
-                    .children(end),
+                    // Its words end where the buttons under it do.
+                    .children(end.map(|end| div().flex_none().mr(-space::S3).child(end))),
             )
             .child(under)
     }
@@ -362,7 +363,8 @@ impl FirstModelPanel {
                     .map(|model| self.model(place, provider, model, palette, cx)),
             )
             .children(more.then(|| {
-                h_flex().child(
+                // The words of the button stand under the names.
+                h_flex().ml(-space::S3).child(
                     Button::new(SharedString::from(format!("first-all-{place}")))
                         .label(format!("Show all {}", models.len()))
                         .ghost()

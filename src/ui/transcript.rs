@@ -625,10 +625,13 @@ fn receipt_line(row: &Row) -> Option<String> {
                 .join(" · "),
         ),
         (Ending::Complete, None) => None,
-        (Ending::Stopped, _) => Some(broke_off(row, "stopped by you · what had arrived is kept")),
+        (Ending::Stopped, _) => Some(broke_off(
+            row,
+            &format!("stopped by you · {}", what_is_kept(row)),
+        )),
         (Ending::Left, _) => Some(broke_off(
             row,
-            "the chat was closed · what had arrived is kept",
+            &format!("the chat was closed · {}", what_is_kept(row)),
         )),
         (Ending::CutOff, _) => Some(broke_off(
             row,
@@ -639,6 +642,16 @@ fn receipt_line(row: &Row) -> Option<String> {
             &format!("failed · {}", format::plain(reason)),
         )),
         (Ending::Unanswered, _) => Some("no answer on record for this turn".to_owned()),
+    }
+}
+
+/// What is left of a turn that was ended before its time.
+fn what_is_kept(row: &Row) -> &'static str {
+    let has_come = !row.text.trim().is_empty() || !row.tools.is_empty();
+    if has_come || !row.for_agents.is_empty() {
+        "what had arrived is kept"
+    } else {
+        "nothing had arrived yet"
     }
 }
 
@@ -904,6 +917,19 @@ mod tests {
             line.as_deref(),
             Some("the chat was closed · what had arrived is kept")
         );
+        for (ending, says) in [
+            (Ending::Stopped, "stopped by you · nothing had arrived yet"),
+            (
+                Ending::Left,
+                "the chat was closed · nothing had arrived yet",
+            ),
+        ] {
+            let nothing_came = Row {
+                text: Arc::from(""),
+                ..answer(ending, None)
+            };
+            assert_eq!(receipt_line(&nothing_came).as_deref(), Some(says));
+        }
         let line = receipt_line(&answer(Ending::CutOff, None));
 
         assert_eq!(

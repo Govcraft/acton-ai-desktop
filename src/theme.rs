@@ -401,8 +401,9 @@ pub mod size {
     /// The least width a question's name gets beside what came of it. With
     /// less that goes under the name.
     pub const QUESTION: Pixels = px(160.0);
-    /// The place at the end of a row for the button that unfolds it.
-    pub const COLUMN_FOLD: Pixels = px(44.0);
+    /// The place at the end of a row for the button that unfolds it, with
+    /// some room between its word and the figure before it.
+    pub const COLUMN_FOLD: Pixels = px(60.0);
     /// The narrowest window that shows figures in columns. In a narrower one
     /// they stand under the name of what they are the figures of.
     pub const COLUMNS_FROM: Pixels = px(900.0);
