@@ -1357,6 +1357,11 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             }
             None
         }
+        Intent::RunAs { agent } => {
+            let choice = ConversationChoice::Agent(agent.clone());
+            actor.model.outbox.post_errand(Errand::Choose(choice));
+            None
+        }
         Intent::TakeOver { next } => {
             actor.model.known.takes_over = next.as_deref().cloned();
             None

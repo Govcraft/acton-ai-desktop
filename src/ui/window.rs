@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::again::follow::Batch;
+use acton_ai::agents::{AgentFile, FoundAgent};
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::attention::Standing as Stood;
 use acton_ai::config::conversation::NotChosen;
@@ -17,6 +18,7 @@ use acton_ai::messages::Image;
 use acton_ai::pictures::{Feed, Pictures};
 use acton_ai::prelude::Remedy;
 use acton_ai::record::HistoryRoom;
+use acton_ai::session::choices::ChatSettings;
 use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
 use acton_ai::session::row::Question;
 use acton_ai::session::view::Leaving;
@@ -41,6 +43,7 @@ use gpui_kit::{
 };
 
 use super::account::{AccountPanel, Lists};
+use super::agents::choosing::{self, Choosing, NextAgent};
 use super::agents::{self, AgentsPage, Unsaved};
 use super::back::{self, GoesBack, Returns};
 use super::calling;
@@ -503,6 +506,12 @@ struct NextModel {
     means: Move,
 }
 
+/// What the person picked for the chat that they are asked about first.
+enum Picked {
+    Model(NextModel),
+    Agent(Box<NextAgent>),
+}
+
 /// A way through the message box and the earlier messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Way {
@@ -586,6 +595,10 @@ pub struct ChatWindow {
     account_intents: Option<AccountIntents>,
     /// Whether the list of models is open.
     listing: bool,
+    /// The list of whom the chat can run as.
+    whom: Choosing,
+    /// What the chat has for itself. See [`ChatView::settings`].
+    of_the_chat: ChatSettings,
     /// Where the list of models is scrolled to. It opens at its top.
     models_scroll: ScrollHandle,
     /// The models the setup's providers have besides the ones in it.
@@ -784,7 +797,7 @@ pub struct ChatWindow {
     account: Option<Entity<AccountPanel>>,
     /// The model the person picked, while the window asks whether the chat
     /// may go on with it, for all that this means.
-    asking: Option<NextModel>,
+    asking: Option<Picked>,
     /// Where the window says what the person does about the saved chats.
     library: LibraryIntents,
     /// The saved chats, as the library last published them.
@@ -1097,9 +1110,7 @@ impl ChatWindow {
                 this.library.send(LibraryIntent::Refresh);
                 // A file may have been written in an editor meanwhile.
                 this.file_answers.send(FilesIntent::Look);
-                if this.front == Front::Agents {
-                    this.agents.read(cx).look();
-                }
+                this.agents.read(cx).look();
             }
         });
         // The window lists every model itself, so the panel only signs in.
@@ -1309,6 +1320,7 @@ impl ChatWindow {
             }),
             running,
             answers: view.answers,
+            of_the_chat: view.settings,
             caps: view.caps,
             spend: view.spend,
             unpriced: view.unpriced,
@@ -1318,6 +1330,7 @@ impl ChatWindow {
             signed: signed_now,
             account_intents: account.map(|account| account.intents.clone()),
             listing: false,
+            whom: Choosing::new(cx.focus_handle()),
             models_scroll: ScrollHandle::new(),
             more,
             settings: settings_now,
@@ -2355,6 +2368,27 @@ impl ChatWindow {
         .reasoning(|provider| self.settings.effort_of(provider))
     }
 
+    /// Opens the list of whom the chat can run as, or closes it again.
+    pub(super) fn toggle_agents_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opens = !self.whom.open;
+        self.close_the_lists(window, cx);
+        if opens {
+            self.whom.open = true;
+            self.whom.scrolled.set_offset(point(px(0.0), px(0.0)));
+            self.agents.read(cx).look();
+        }
+        cx.notify();
+    }
+
+    /// Closes the lists that open above the message box.
+    fn close_the_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing {
+            self.stop_finding(window, cx);
+        }
+        self.listing = false;
+        self.whom.open = false;
+    }
+
     /// Opens the list of models, or closes it again.
     pub(super) fn toggle_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.listing {
@@ -2396,6 +2430,7 @@ impl ChatWindow {
     /// Opens the list of models and has the providers' services asked
     /// which others they have.
     fn list_models(&mut self) {
+        self.whom.open = false;
         self.listing = true;
         self.models_scroll.set_offset(point(px(0.0), px(0.0)));
         self.more.look();
@@ -2668,19 +2703,36 @@ impl ChatWindow {
     }
 
     /// Opens the page with the agents, or goes back to the chat.
-    fn toggle_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.turn_to(self.front.toggled(Front::Agents), window, cx);
+    }
+
+    /// Opens the page with the agents at the question about this one.
+    pub(super) fn look_at_agent(
+        &mut self,
+        found: &FoundAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn_to(Front::Agents, window, cx);
+        self.agents
+            .update(cx, |agents, cx| agents.ask_about(found, window, cx));
+    }
+
+    /// What of the engine's can answer for an agent.
+    fn can_answer(&self) -> agents::Answering {
+        let has = |offer: &&Offer| self.running.providers.contains(&offer.provider);
+        let offers = self.running.offers.iter().filter(has).cloned().collect();
+        agents::Answering {
+            offers,
+            listed: Arc::clone(&self.running.listed),
+        }
     }
 
     /// Has the agents looked at again, and says to their page what can
     /// answer here and which tools there are.
     fn come_to_the_agents(&self, cx: &mut Context<Self>) {
-        let has = |offer: &&Offer| self.running.providers.contains(&offer.provider);
-        let offers = self.running.offers.iter().filter(has).cloned().collect();
-        let there = agents::Answering {
-            offers,
-            listed: Arc::clone(&self.running.listed),
-        };
+        let there = self.can_answer();
         let tools = self.tools.names();
         self.agents
             .update(cx, |agents, cx| agents.come_to(there, tools, cx));
@@ -3319,10 +3371,10 @@ impl ChatWindow {
         let means = moving::moving(&chat, &line.offer, &self.running);
         if means.asks() {
             self.leave_focus = cx.focus_handle();
-            self.asking = Some(NextModel {
+            self.asking = Some(Picked::Model(NextModel {
                 offer: line.offer.clone(),
                 means,
-            });
+            }));
             cx.notify();
         } else {
             self.hand_to(line, Own::default(), false, cx);
@@ -3332,11 +3384,20 @@ impl ChatWindow {
     /// The person's answer to whether the chat may go on with the model
     /// they picked.
     fn settle(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(NextModel { offer, means }) = self.asking.take() else {
+        let Some(picked) = self.asking.take() else {
             return;
         };
         self.focus_the_box(window, cx);
         cx.notify();
+        let NextModel { offer, means } = match picked {
+            Picked::Model(next) => next,
+            Picked::Agent(next) => {
+                if send {
+                    self.runs_as(next.agent);
+                }
+                return;
+            }
+        };
         if !send {
             if self.is_kept_for(&offer) {
                 self.stay_away(cx);
@@ -3352,6 +3413,41 @@ impl ChatWindow {
         }
     }
 
+    /// The person has the chat run as `agent`, or as none any more. They are
+    /// asked first where that takes the whole chat somewhere else: they may
+    /// know the agent, and not where it answers.
+    pub(super) fn run_as(&mut self, agent: Option<&AgentFile>, cx: &mut Context<Self>) {
+        // As with a model, a chat that is on its way here comes first.
+        if self.fetching || self.leaving.is_some() {
+            return;
+        }
+        self.opening = None;
+        self.closing = false;
+        let settings = &self.of_the_chat;
+        let goes = (!self.turns.is_empty())
+            .then(|| settings.sent_elsewhere_as(agent, &self.running.listed))
+            .flatten();
+        self.asking = goes.map(|location| {
+            let was = settings.own.agent().map(|was| was.name.clone());
+            Picked::Agent(Box::new(NextAgent {
+                agent: agent.cloned(),
+                was,
+                place: models::Place::of(&location),
+            }))
+        });
+        if self.asking.is_some() {
+            self.leave_focus = cx.focus_handle();
+        } else {
+            self.runs_as(agent.cloned());
+        }
+        cx.notify();
+    }
+
+    fn runs_as(&self, agent: Option<AgentFile>) {
+        let agent = agent.map(Box::new);
+        self.intents.send(Intent::RunAs { agent });
+    }
+
     /// Hands the chat to a model, the way its line says. What the model
     /// does not take, and the person agreed to do without, goes first: the
     /// chat does not go to a model that lacks its effort.
@@ -3362,13 +3458,13 @@ impl ChatWindow {
     fn hand_to(&mut self, line: &Line, gives_up: Own, agreed: bool, cx: &mut Context<Self>) {
         if !agreed && line.standing == Standing::Restart && self.kept_goes(cx).is_some() {
             self.leave_focus = cx.focus_handle();
-            self.asking = Some(NextModel {
+            self.asking = Some(Picked::Model(NextModel {
                 offer: line.offer.clone(),
                 means: Move {
                     refused: gives_up,
                     ..Move::default()
                 },
-            });
+            }));
             // What waited for the model waits for the answer to this.
             if std::mem::take(&mut self.pausing) {
                 self.intents.send(Intent::Hold);
@@ -4183,7 +4279,10 @@ impl ChatWindow {
                 );
             return Some(Self::question(self.stakes(cx).said(), leave, stay, palette));
         }
-        let NextModel { offer, means } = self.asking.as_ref()?;
+        let NextModel { offer, means } = match self.asking.as_ref()? {
+            Picked::Model(next) => next,
+            Picked::Agent(next) => return Some(self.agent_question(next, palette, cx)),
+        };
         let menu = self.menu();
         let line = menu.line(&offer.provider);
         let restarts = line.is_some_and(|line| line.standing == Standing::Restart);
@@ -4213,6 +4312,21 @@ impl ChatWindow {
             .small()
             .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
         Some(Self::question(said, send, stay, palette))
+    }
+
+    /// The question before the chat goes elsewhere for an agent.
+    fn agent_question(&self, next: &NextAgent, palette: Palette, cx: &Context<Self>) -> Div {
+        let send = Button::new("leave-send")
+            .track_focus(&self.leave_focus)
+            .label("Send the chat there")
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| this.settle(true, window, cx)));
+        let stay = Button::new("leave-stay")
+            .label("Leave it as it is")
+            .outline()
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
+        Self::question([next.question(self.turns.len())], send, stay, palette)
     }
 
     /// A question about leaving a chat or sending it somewhere, with its
@@ -4284,6 +4398,23 @@ impl ChatWindow {
             window,
         };
         Some(picker::panel(&shown, palette, cx))
+    }
+
+    /// The list of whom the chat can run as, while it is open.
+    fn whom(
+        &self,
+        window: Pixels,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let shown = choosing::Shown {
+            chat: &self.of_the_chat,
+            list: self.agents.read(cx).there_are().map(Arc::as_ref),
+            there: &self.can_answer(),
+            choosing: &self.whom,
+            window,
+        };
+        self.whom.open.then(|| choosing::panel(&shown, palette, cx))
     }
 
     /// What answers, in one line: the model, then where it is from.
@@ -4363,6 +4494,7 @@ impl ChatWindow {
         }
         self.cut_short.clone_from(&view.leaving);
         self.answers = view.answers.clone();
+        self.of_the_chat = view.settings.clone();
         self.caps = Arc::clone(&view.caps);
         self.spend = view.spend;
         self.unpriced = Arc::clone(&view.unpriced);
@@ -4522,6 +4654,7 @@ impl ChatWindow {
         };
         // The list would cover what comes of the message.
         self.listing = false;
+        self.whom.open = false;
         if !self.is_working() {
             self.show_the_end(cx);
         }
@@ -4596,6 +4729,7 @@ impl ChatWindow {
             return;
         };
         self.listing = false;
+        self.whom.open = false;
         let focus = match &question {
             // The field for what goes with a no stands in place of the
             // answers.
@@ -4632,6 +4766,7 @@ impl ChatWindow {
             }
             Front::Agents => Some(self.agents.read(cx).read_to().clone()),
             Front::Chat if self.listing => Some(self.models_scroll.clone()),
+            Front::Chat if self.whom.open => Some(self.whom.scrolled.clone()),
             Front::Chat if self.skills.asks() => self.skills.read_to().cloned(),
             Front::Chat => self.file_asked.as_ref().map(|asked| asked.read.clone()),
         }
@@ -5774,7 +5909,7 @@ impl ChatWindow {
             }
             Layer::Skill => self.put_off_skill(window, cx),
             Layer::Models => {
-                self.toggle_models(window, cx);
+                self.close_the_lists(window, cx);
                 self.focus_the_box(window, cx);
             }
             Layer::Leaving => self.stay_in_the_chat(window, cx),
@@ -5813,7 +5948,7 @@ impl ChatWindow {
                         .is_some_and(|files| files.list().is_some())
             }
             Layer::Skill => self.skills.asks(),
-            Layer::Models => self.listing,
+            Layer::Models => self.listing || self.whom.open,
             Layer::Leaving => self.opening.is_some() || self.closing || self.asking.is_some(),
             Layer::Back => self.back.is_some(),
             Layer::Answer => self.is_working(),
@@ -6703,6 +6838,12 @@ impl ChatWindow {
                             .clone()
                             .map(|place| div().min_w_0().max_w_full().truncate().child(place)),
                     )
+                    .children(choosing::in_the_row(
+                        &self.of_the_chat,
+                        self.agents.read(cx).there_are().map(Arc::as_ref),
+                        palette,
+                        cx,
+                    ))
                     .children(self.stand_in.as_deref().map(|by| {
                         div()
                             .min_w_0()
@@ -6866,6 +7007,7 @@ impl Render for ChatWindow {
                             .children(self.chat_notes(palette))
                             .child(self.transcript(palette, cx))
                             .children(self.models(height, palette, cx))
+                            .children(self.whom(height, palette, cx))
                             .children(self.questions_alone(height, palette, cx))
                             // One question about a file at a time, and the
                             // one the person's message waits for first.

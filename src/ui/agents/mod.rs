@@ -7,13 +7,14 @@
 //! typed and not saved stays there while the person goes back to the chat.
 
 mod asking;
+pub(super) mod choosing;
 mod editing;
 mod words;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use acton_ai::agents::{AgentChangeError, AgentProblem, AgentSource, FoundAgent};
+use acton_ai::agents::{AgentChangeError, AgentList, AgentProblem, AgentSource, FoundAgent};
 use acton_ai::agreements::FileShown;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -145,6 +146,11 @@ impl AgentsPage {
         self.asking = None;
         self.look();
         cx.notify();
+    }
+
+    /// The agents there are, once somebody has looked.
+    pub(super) fn there_are(&self) -> Option<&Arc<AgentList>> {
+        self.view.list.as_ref()
     }
 
     /// Has the files read again: one may have been written elsewhere.

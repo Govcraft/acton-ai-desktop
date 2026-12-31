@@ -9,6 +9,7 @@ use acton_ai::approval::make_safe;
 use acton_ai::instructions::Standing;
 use acton_ai::providers::ProviderInfo;
 
+use super::choosing::Now;
 use crate::agents::Outcome;
 use crate::models::{Offer, Place};
 use crate::trust::shown::one_line;
@@ -29,7 +30,7 @@ pub const UNSAVED_TIP: &str = "What you typed there is not saved yet";
 /// What an agent is, at the top of the list.
 pub const ABOUT: &str = "An agent is a role with its own instructions. It can have a model of its \
      own, and be held to some of the tools. Each is a file, which the acton-ai command uses too: \
-     acton-ai chat --agent NAME starts a chat as one. A chat here can't run as one yet.";
+     acton-ai chat --agent NAME starts a chat as one. Here you choose one under the message box.";
 
 /// What stands in the place of the agents when there are none.
 pub const NONE: &str = "There are no agents yet.";
@@ -135,6 +136,64 @@ pub fn may_use(agent: &AgentFile) -> String {
         Some([]) => "May use no tools".to_owned(),
         Some(tools) => format!("May use {}", one_line(&tools.join(", "), LINE_MAX)),
     }
+}
+
+/// The choice of no agent.
+pub const NOBODY: &str = "No agent";
+
+/// What a chat is that runs as none.
+pub const AS_NOBODY: &str = "Your own instructions and the project's, and every tool the chat has";
+
+/// Said of the agent of a chat when its file says something else by now.
+pub const HAS_CHANGED: &str = "Its file has changed since this chat took it";
+
+/// The same where a yes is needed first.
+pub const HAS_CHANGED_AND_ASKS: &str =
+    "Its file has changed since this chat took it, and waits for your yes";
+
+/// Whom a chat runs as, beside its model.
+pub fn runs_as(agent: Option<&AgentFile>) -> String {
+    agent.map_or_else(
+        || "no agent".to_owned(),
+        |agent| format!("as {}", one_line(&agent.name, LINE_MAX)),
+    )
+}
+
+/// What has become of the file of the agent a chat runs as.
+pub const fn since(now: Now<'_>) -> Option<&'static str> {
+    match now {
+        Now::Same => None,
+        Now::Another(_) => Some("Its file has changed since. This chat keeps it as it was."),
+        Now::Asks(_) => Some(
+            "Its file has changed since, and waits for your yes. This chat keeps it as it was.",
+        ),
+        Now::Gone => Some("Its file can't be found any more. This chat keeps it as it was."),
+    }
+}
+
+/// The tools an agent names and nobody here has.
+pub fn does_without(tools: &[String]) -> Option<String> {
+    let names = one_line(&tools.join(", "), LINE_MAX);
+    (!tools.is_empty()).then(|| format!("Goes without {names}, which this chat does not have."))
+}
+
+/// What the person is asked before a chat of so many `turns` goes to `place`
+/// because it is to run as `agent`, or as none any more after `was`.
+pub fn goes_elsewhere(
+    agent: Option<&str>,
+    was: Option<&str>,
+    place: &Place,
+    turns: usize,
+) -> String {
+    if let Some(agent) = agent {
+        return format::leave_question(&one_line(agent, LINE_MAX), place, turns);
+    }
+    let was = was.map_or_else(|| "an agent".to_owned(), |was| one_line(was, LINE_MAX));
+    format!(
+        "Without {was}, this chat is answered from {}: {} would go there with your next message.",
+        format::whereabouts(place),
+        format::its_turns(turns)
+    )
 }
 
 /// That settings in the file have no effect.

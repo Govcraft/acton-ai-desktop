@@ -28,6 +28,7 @@ use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, Instructi
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::pictures::{self, ChatPictures, PicturesConfig};
 use acton_ai::prelude::ActonAI;
+use acton_ai::session::choices::ChatSettings;
 use acton_ai::session::sessions::Session;
 use acton_ai::session::view::{Leaving, View};
 use acton_ai::shell::ShellOptions;
@@ -446,6 +447,8 @@ impl Ground {
             not_taken,
             returned,
             answers,
+            // The session says it once it runs.
+            settings: ChatSettings::default(),
             caps: counted.caps,
             spend: counted.spend,
             unpriced: self.roster.unpriced(&known),

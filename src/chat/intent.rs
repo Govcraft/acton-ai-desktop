@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use acton_ai::again::NeedsYes;
+use acton_ai::agents::AgentFile;
 use acton_ai::case::{EarlierCalls, Expect};
 use acton_ai::input::Unsent;
 use acton_ai::messages::Image;
@@ -78,6 +79,13 @@ pub enum Intent {
     AnswerWith {
         /// The engine's name for the provider.
         provider: String,
+    },
+    /// Have the chat run as this agent from the next message on, or as none
+    /// any more. A turn that runs goes on as it began. Whether the chat goes
+    /// to another service with that is for the person to know before.
+    RunAs {
+        /// The agent, as its file is now.
+        agent: Option<Box<AgentFile>>,
     },
     /// The person leaves the chat before the model they picked could answer.
     /// It takes over when what runs is done, and then has what waits for it,

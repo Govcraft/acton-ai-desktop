@@ -298,6 +298,7 @@ impl Drawing {
             not_taken: known.not_taken.clone(),
             returned: Arc::clone(&known.returned),
             answers: known.answers.clone(),
+            settings: view.settings.clone(),
             caps: Arc::clone(&known.caps),
             spend: known.spend,
             unpriced: Arc::clone(&known.unpriced),

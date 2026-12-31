@@ -1664,7 +1664,7 @@ pub fn move_question(to: &Offer, means: Move, turns: usize) -> Vec<String> {
 }
 
 /// The turns of a chat that go along when it is sent somewhere.
-fn its_turns(turns: usize) -> String {
+pub fn its_turns(turns: usize) -> String {
     match turns {
         1 => "its one turn".to_owned(),
         turns => format!("all {turns} of its turns"),

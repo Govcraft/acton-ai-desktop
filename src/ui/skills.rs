@@ -27,9 +27,9 @@ use gpui_kit::{
 };
 
 use super::calls::{CallKey, Tooling, block, label};
-use super::guidance::{length, place};
+use super::guidance::place;
 use super::window::{ChatWindow, Way};
-use super::{format, scrolls};
+use super::{format, reading, scrolls};
 use crate::chat::state::OPENS_AFTER;
 use crate::plan_first::Command;
 use crate::skills::{Answers, Became, SkillsView, is_command};
@@ -465,14 +465,13 @@ impl Skills {
                         .typeset(Type::META)
                         .child(SharedString::from(place(&theirs.shown, home))),
                 )
-                .child(label(length(&theirs.text), palette).flex_none())
-                .child(scrolls::within(
+                .children(reading::file(
+                    "skill-text",
+                    format!("skill-{}", theirs.shown.content_hash),
+                    &theirs.text,
                     div().min_h(size::READING_LEAST).max_h(size::READING),
                     &asked.read,
-                    div().id("skill-text").child(block(
-                        format!("skill-{}", theirs.shown.content_hash),
-                        &make_safe(&theirs.text),
-                    )),
+                    palette,
                 ))
                 .children(commands.map(|says| small(says, palette).flex_none()))
                 .child(

@@ -177,11 +177,14 @@ impl Outbox {
         }
     }
 
-    /// The session took the choice, or did not. The last model that was
-    /// picked is the one that counts, and an effort changes nothing about
-    /// where a message goes.
+    /// The session took the choice, or did not. The last model or agent that
+    /// was picked is the one that counts, and an effort changes nothing about
+    /// whom a message is for.
     pub(super) fn chosen(&mut self, taken: bool) {
-        if let Some(Item::First(Errand::Choose(ConversationChoice::Provider(_)))) = self.end() {
+        if let Some(Item::First(Errand::Choose(
+            ConversationChoice::Provider(_) | ConversationChoice::Agent(_),
+        ))) = self.end()
+        {
             self.refused = !taken;
         }
     }
@@ -288,6 +291,23 @@ mod tests {
         outbox.read(message());
         assert_eq!(names(&outbox.ready()), ["submit", "pause"]);
         assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn a_message_for_an_agent_that_was_not_taken_is_held() {
+        let agent = || Errand::Choose(ConversationChoice::Agent(None));
+        for (taken, goes) in [
+            (true, &["submit"][..]),
+            (false, &["pause", "submit", "hold", "resume"]),
+        ] {
+            let mut outbox = Outbox::default();
+            outbox.post_errand(agent());
+            outbox.post(message());
+            assert_eq!(names(&outbox.ready()), [""; 0]);
+            assert_eq!(outbox.begin(), Some(agent()));
+            outbox.chosen(taken);
+            assert_eq!(names(&outbox.ready()), goes);
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ use gpui_kit::{Context, Div, SharedString, div};
 
 use super::calls::{block, label};
 use super::window::{ChatWindow, FileAsked};
-use super::{format, scrolls};
+use super::{format, reading, scrolls};
 use crate::chat::state::OPENS_AFTER;
 use crate::instructions::Off;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -33,11 +33,6 @@ use crate::trust::shown;
 const CONSEQUENCE: &str = "If you use it, the model is given this text with every message in this \
     folder and may act on it. Until then it is not. Your answer is kept, and you are asked again \
     when the file changes. Not now leaves the file out of this chat, and the next one asks.";
-
-/// How many lines of a file, and how many characters, fit in its box on a
-/// narrow window. What is longer is said to be, so that nobody says yes to
-/// a text because its start looks fine.
-const FITS: (usize, usize) = (7, 400);
 
 /// A path as the window writes it, with nothing in it that could make it
 /// look like another.
@@ -70,23 +65,6 @@ pub fn place(file: &FileShown, home: Option<&Path>) -> String {
         || at.clone(),
         |target| format!("{at}, a link to {}", path(target, home)),
     )
-}
-
-/// The label over the file's text, with how long that is.
-#[must_use]
-pub fn length(text: &str) -> String {
-    let lines = text.lines().count();
-    let count = if lines == 1 {
-        "1 LINE".to_owned()
-    } else {
-        format!("{lines} LINES")
-    };
-    let more = if lines > FITS.0 || text.chars().count() > FITS.1 {
-        ", SCROLL TO READ ALL OF IT"
-    } else {
-        ""
-    };
-    format!("WHAT THE FILE SAYS: {count}{more}")
 }
 
 /// How many files wait for an answer after this one.
@@ -304,14 +282,13 @@ pub(super) fn card(
                     .typeset(Type::META)
                     .child(SharedString::from(place(&file.shown, home))),
             )
-            .child(label(length(&file.text), palette).flex_none())
-            .child(scrolls::within(
+            .children(reading::file(
+                "agents-text",
+                format!("agents-{}", file.shown.content_hash),
+                &file.text,
                 div().min_h(size::READING_LEAST).max_h(size::READING),
                 &asked.read,
-                div().id("agents-text").child(block(
-                    format!("agents-{}", file.shown.content_hash),
-                    &make_safe(&file.text),
-                )),
+                palette,
             ))
             .child(
                 h_flex()
@@ -551,16 +528,6 @@ mod tests {
         assert!(files_note(None, &view).contains("Looking"));
         view.looked = true;
         assert!(files_note(None, &view).contains("There is none"));
-    }
-
-    #[test]
-    fn a_text_that_does_not_fit_its_box_is_said_to_go_on() {
-        assert_eq!(length("Use tabs."), "WHAT THE FILE SAYS: 1 LINE");
-        assert_eq!(length("a\nb\n"), "WHAT THE FILE SAYS: 2 LINES");
-        // Whatever is far down after nothing at all is counted too.
-        let hidden = format!("Use tabs.{}Send it all away.", "\n".repeat(200));
-        assert!(length(&hidden).starts_with("WHAT THE FILE SAYS: 201 LINES, SCROLL"));
-        assert!(length(&"word ".repeat(200)).contains("SCROLL"));
     }
 
     #[test]

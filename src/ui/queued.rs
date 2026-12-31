@@ -102,7 +102,7 @@ fn note(waits_for: WaitsFor<'_>, count: usize) -> String {
             let held = match why {
                 Waits::Failed => "Not sent, because the last answer failed.".to_owned(),
                 Waits::NotMoved { why, instead } => format!(
-                    "Not sent, because the model you picked did not take over: {}. {instead} \
+                    "Not sent, because what you picked did not take over: {}. {instead} \
                      still answers.",
                     format::not_chosen(why)
                 ),
@@ -260,7 +260,7 @@ mod tests {
         };
         assert_eq!(
             note(person(not_moved, false), 1),
-            "Not sent, because the model you picked did not take over: the setup does not have \
+            "Not sent, because what you picked did not take over: the setup does not have \
              it. small still answers. You can send it when this is done."
         );
     }
