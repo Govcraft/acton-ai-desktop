@@ -26,7 +26,7 @@ pub mod state;
 pub use actor::{Feed, Intent, Intents, Setup};
 pub use chat::TaskChat;
 pub use id::OrderId;
-pub use state::{Differs, Done, NotDone, Order, TasksView};
+pub use state::{COORDINATOR, Differs, Done, NotDone, Order, TasksView};
 
 /// Where a run keeps the tasks of the person's projects.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -41,6 +41,9 @@ pub const DROP: &str = "Drop what you changed? The file stays as it is.";
 /// The same for a project that has no file yet.
 pub const DROP_NEW: &str = "Drop this new project? What you typed is lost.";
 
+/// Why nothing was saved in a project whose file is not there any more.
+pub const GONE: &str = "The project's file is gone, so nothing was saved.";
+
 /// Why a form without a name is not saved.
 pub const NO_NAME: &str = "Give the project a name first.";
 

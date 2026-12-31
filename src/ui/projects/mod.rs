@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use acton_ai::accounting::Allowance;
 use acton_ai::agents::AgentSource;
 use acton_ai::agreements::FileShown;
 use acton_ai::projects::{FoundProject, ProjectChangeError, ProjectFile, ProjectProblem};
@@ -31,7 +32,7 @@ use gpui_kit::{
 use super::check::said;
 use super::reveal::Reveal;
 use super::{chrome, sent};
-use crate::projects::draft::{Base, Since, goes_to};
+use crate::projects::draft::{Base, Since, goes_to, text_of};
 use crate::projects::state::Change;
 use crate::projects::{Bridge, ChangeId, Intent, Intents, Outcome, ProjectsView};
 use crate::tasks::{self, TasksView, state::Count};
@@ -40,7 +41,7 @@ use crate::trust::shown::one_line;
 
 use editing::{Editing, Typed};
 pub use words::{NAME, UNSAVED_TIP, WAY_IN_TIP};
-use work::{Board, ChangesProject, Drafts, Opens};
+use work::{Board, Drafts, FromBoard, Opens};
 
 /// What was done last, over the list.
 const NEWS: &str = "news";
@@ -100,6 +101,8 @@ pub(super) struct ProjectsPage {
     removing: Option<FileShown>,
     /// The change of the list's that is under way.
     changing: Option<ChangeId>,
+    /// The new limit of the project whose tasks are shown, while it is saved.
+    limiting: Option<ChangeId>,
     /// What came of the last change, and whether it went wrong.
     news: Option<(String, bool)>,
     /// Where the page is scrolled to.
@@ -170,6 +173,7 @@ impl ProjectsPage {
             comes_from: None,
             removing: None,
             changing: None,
+            limiting: None,
             news: None,
             reveal: Reveal::default(),
             rest,
@@ -215,7 +219,7 @@ impl ProjectsPage {
 
     /// What the way to the page says after its name.
     pub(super) fn stands(&self) -> Option<String> {
-        let Count { ask, work } = self.work.count();
+        let Count { ask, work, .. } = self.work.count();
         work::count(ask, work)
     }
 
@@ -267,9 +271,9 @@ impl ProjectsPage {
         unsaved.is_some_and(|unsaved| !unsaved.work.is_empty())
     }
 
-    /// How many tasks agents are at.
+    /// How many agents work in the projects.
     pub(super) fn at_work(&self) -> usize {
-        self.work.count().at_work()
+        self.work.count().at_work
     }
 
     /// What a button at the page's edge does.
@@ -305,9 +309,7 @@ impl ProjectsPage {
     /// after a yes.
     pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = &self.open {
-            if open.read(cx).has_begun() {
-                open.update(cx, |open, cx| open.step_back(window, cx));
-            } else {
+            if !open.update(cx, |open, cx| open.step_back(window, cx)) {
                 self.go_to_all(window, cx);
             }
             return;
@@ -356,14 +358,17 @@ impl ProjectsPage {
         };
         let open = cx.new(|cx| Board::new(opens, window, cx));
         cx.observe(&open, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(&open, window, |this, _, _: &ChangesProject, window, cx| {
-            this.change_the_open(window, cx);
+        cx.subscribe_in(&open, window, |this, _, event, window, cx| match event {
+            FromBoard::ChangesProject => this.change_the_open(window, cx),
+            FromBoard::HasLimit(limit) => this.limit_the_open(*limit, window, cx),
         })
         .detach();
+        let focus = open.read(cx).focus(cx);
         self.open = Some(open);
+        self.limiting = None;
         self.removing = None;
         self.news = None;
-        window.focus(&self.rest, cx);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -394,6 +399,46 @@ impl ProjectsPage {
             window.focus(&editing.limit_focus(cx), cx);
         }
         self.reveal.show(LIMITS);
+    }
+
+    /// Has the file of the project whose tasks are shown say this limit.
+    fn limit_the_open(&mut self, limit: Allowance, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.open.clone() else {
+            return;
+        };
+        let list = self.view.list.as_deref();
+        let found = list.and_then(|list| list.get(open.read(cx).key()));
+        let Some(base) = found.map(Base::from) else {
+            let why = Some(words::GONE.to_owned());
+            open.update(cx, |open, cx| open.limit_was_set(why, window, cx));
+            return;
+        };
+        let text = base.project().and_then(|mut project| {
+            project.budget = limit;
+            text_of(&project, Some(&base))
+        });
+        match text {
+            Ok(text) => {
+                let (to, text) = (goes_to(Some(&base), false), Arc::from(text));
+                self.limiting = Some(self.intents.make(Change::Save { to, text }));
+            }
+            Err(why) => {
+                let why = Some(words::sentence(&why.to_string()));
+                open.update(cx, |open, cx| open.limit_was_set(why, window, cx));
+            }
+        }
+    }
+
+    /// Takes in what came of a limit that was set from the project's page.
+    fn take_the_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let outcome = self.limiting.as_ref().and_then(|id| self.view.came_of(id));
+        let Some(why) = outcome.map(words::went_wrong) else {
+            return;
+        };
+        self.limiting = None;
+        if let Some(open) = &self.open {
+            open.update(cx, |open, cx| open.limit_was_set(why, window, cx));
+        }
     }
 
     /// Shows the list again, or the page that the form was opened from.
@@ -454,6 +499,7 @@ impl ProjectsPage {
         self.view = view;
         self.look_for_the_folders(cx);
         self.take_the_saved(window, cx);
+        self.take_the_limit(window, cx);
         if let (Some(open), Some(list)) = (&self.open, self.view.list.as_deref()) {
             open.update(cx, |open, _| {
                 if let Some(project) = list.get(open.key()) {
@@ -702,7 +748,7 @@ impl ProjectsPage {
 
     /// What agents do in a project, once that is known.
     fn work_in(&self, found: &FoundProject, palette: Palette) -> Option<Div> {
-        let Count { ask, work } = self.work.count_in(&found.key);
+        let Count { ask, work, .. } = self.work.count_in(&found.key);
         let color = if ask > 0 { palette.warn } else { palette.text };
         work::count(ask, work).map(|says| said(says, color))
     }

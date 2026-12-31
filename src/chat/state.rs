@@ -14,6 +14,7 @@ use acton_ai::config::conversation::{ConversationChoice, NotChosen};
 use acton_ai::llm::StoodIn;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
+use acton_ai::projects::work::TasksReported;
 use acton_ai::providers::ProviderLocation;
 use acton_ai::record::{ContextAt, HistoryRoom, SetupNews};
 use acton_ai::session::choices::ChatSettings;
@@ -73,6 +74,7 @@ impl Row {
             ran: None,
             memory: Beside::default(),
             skills: None,
+            tasks: None,
             without: Arc::default(),
             attached: Attached::default(),
             skill: None,
@@ -208,6 +210,9 @@ pub struct Row {
     /// Which skills came, changed or went before the question, as the model
     /// was told it, for an answer.
     pub skills: Option<Arc<SkillsTold>>,
+    /// What became of tasks, as a project's coordinator was told it before
+    /// it answered.
+    pub tasks: Option<Arc<TasksReported>>,
     /// What else the question went to the model without, for an answer. It
     /// is not saved with the chat.
     pub without: Arc<[WentWithout]>,
@@ -335,6 +340,8 @@ pub struct LiveView {
     /// Which skills came, changed or went, as the model was told it with the
     /// question.
     pub skills_changed: Option<Arc<SkillsTold>>,
+    /// What became of tasks, as a project's coordinator was told it.
+    pub tasks: Option<Arc<TasksReported>>,
     /// What else the question went to the model without.
     pub without: Arc<[WentWithout]>,
     /// What the turn is doing.

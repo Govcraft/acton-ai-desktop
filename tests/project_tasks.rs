@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::accounting::Allowance;
+use acton_ai::projects::work::coordinator::StartAnswer;
 use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView};
 use acton_ai::projects::{FoundProject, ProjectChangeError, SaveProjectTo};
 use acton_ai::worktrees::{MergeAs, WorktreeError};
@@ -20,7 +21,7 @@ use acton_ai_desktop::projects::Outcome;
 use acton_ai_desktop::projects::state::Change;
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::tasks::{
-    self, Done, Intent, NotDone, Order, OrderId, Places, TaskChat, TasksView,
+    self, COORDINATOR, Done, Intent, NotDone, Order, OrderId, Places, TaskChat, TasksView,
 };
 use acton_ai_desktop::trust::NoFolder;
 use acton_ai_testkit::{MockServer, Round};
@@ -107,7 +108,17 @@ impl Rig {
 
     /// Has the project made whose folder is `folder`.
     async fn project(&self, engine: &Engine, folder: &Path) -> anyhow::Result<FoundProject> {
-        let text = format!("---\nname: Shop\nfolders: [{folder:?}]\n---\n");
+        self.project_with(engine, folder, "").await
+    }
+
+    /// The same, with more `lines` in its file.
+    async fn project_with(
+        &self,
+        engine: &Engine,
+        folder: &Path,
+        lines: &str,
+    ) -> anyhow::Result<FoundProject> {
+        let text = format!("---\nname: Shop\nfolders: [{folder:?}]\n{lines}---\n");
         let to = SaveProjectTo::New;
         let text = Arc::from(text);
         match change(engine, Change::Save { to, text }).await? {
@@ -601,6 +612,89 @@ async fn no_agent_works_where_the_app_keeps_its_own_files() -> anyhow::Result<()
         "{refused:?}"
     );
     assert!(rig.model.requests().is_empty());
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+/// What the coordinator says when it has a task started, and what everybody
+/// says after that.
+fn starts_a_task() -> Vec<Round> {
+    let words = json!({ "words": "Say what teas there are.", "changes_files": false });
+    let mut rounds = vec![Round::tool_call("one", "start_task", words)];
+    rounds.extend((0..3).map(|_| Round::text("Green tea.")));
+    rounds
+}
+
+#[tokio::test]
+async fn the_person_decides_what_the_coordinator_starts_and_hears_what_came_of_it()
+-> anyhow::Result<()> {
+    let rig = Rig::start(starts_a_task()).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let asks = "coordinator_asks: true\n";
+    let project = rig.project_with(&engine, &rig.shop(), asks).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let key = Arc::clone(&work.key);
+
+    let chat = work.open(COORDINATOR).await?;
+    chat.bridge.intents.send(ChatIntent::Submit {
+        text: "What teas are there?".to_owned(),
+    });
+    let asked = work
+        .shows(|view| view.project(&key)?.asks.first().cloned())
+        .await?;
+    assert_eq!(asked.words, "Say what teas there are.");
+    let count = work.ends.feed.latest().count();
+    assert_eq!((count.ask, count.work, count.at_work), (1, 0, 1));
+
+    let yes = Order::AnswerStart(asked.id, StartAnswer::Yes);
+    assert!(matches!(work.make(yes).await?, Ok(Done::Heard)));
+    work.task(1, answered).await?;
+    // It goes on by itself once the task has answered, and what it heard
+    // stands with what it says to that.
+    let heard = |view: &ChatView| {
+        let last = view.settled.last();
+        view.live.is_none() && last.is_some_and(|last| last.tasks.is_some())
+    };
+    let view = chat_shows(&chat, heard).await?;
+    let told = view.settled.last().and_then(|last| last.tasks.clone());
+    let told = told.context("it heard of the task")?;
+    assert_eq!(told.reports.len(), 1);
+    assert_eq!(told.reports[0].task, 1);
+    assert_eq!(work.ends.feed.latest().count(), Default::default());
+
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_everything_takes_back_what_the_coordinator_asks() -> anyhow::Result<()> {
+    let rig = Rig::start(starts_a_task()).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let asks = "coordinator_asks: true\n";
+    let project = rig.project_with(&engine, &rig.shop(), asks).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let key = Arc::clone(&work.key);
+    let chat = work.open(COORDINATOR).await?;
+    chat.bridge.intents.send(ChatIntent::Submit {
+        text: "What teas are there?".to_owned(),
+    });
+    work.shows(|view| view.project(&key)?.asks.first().cloned())
+        .await?;
+
+    assert!(matches!(work.make(Order::StopAll).await?, Ok(Done::Heard)));
+    work.shows(|view| {
+        let now = view.project(&key)?;
+        (now.is_stopped && now.asks.is_empty() && !now.is_under_way()).then_some(())
+    })
+    .await?;
+    let latest = work.ends.feed.latest();
+    let now = latest.project(&key).context("it is open")?;
+    assert!(now.tasks.is_empty());
+
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())

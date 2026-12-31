@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use acton_ai::projects::work::TasksReported;
 use acton_ai::shell::MARK;
 use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
@@ -128,6 +129,26 @@ impl Turn {
             Answer::Settled(row) => row.skills.as_deref(),
             Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
         }
+    }
+
+    /// What became of tasks, as a project's coordinator was told it before
+    /// this turn's answer.
+    #[must_use]
+    pub fn reported(&self) -> Option<&TasksReported> {
+        match &self.answer {
+            Answer::Live(live) => live.tasks.as_deref(),
+            Answer::Settled(row) => row.tasks.as_deref(),
+            Answer::Missing | Answer::Running(_) | Answer::Ran(_) => None,
+        }
+    }
+
+    /// Whether it began by itself, because tasks had news, and not with a
+    /// message of the person's.
+    #[must_use]
+    pub fn is_for_news(&self) -> bool {
+        let question = self.question.as_ref();
+        self.reported().is_some()
+            && question.is_none_or(|row| row.text.is_empty() && row.attached.says() == 0)
     }
 
     /// What else this turn's question went to the model without.
@@ -273,8 +294,8 @@ impl Turn {
     /// text it has, how each of its tool calls stands, which proposal
     /// is in front of the person, how many tries came before, and whether
     /// it offers another or speaks of the project's memory, of the skills
-    /// that changed, of pictures or
-    /// of what the question went without.
+    /// that changed, of tasks, of pictures or of what the question went
+    /// without.
     /// Of a command, how much it printed. The text counts and not only its
     /// length: an answer that starts over has another one in its place.
     fn shape(&self) -> Shape<'_> {
@@ -316,6 +337,7 @@ impl Turn {
             offers: (self.retry.is_some(), self.may_be_a_plan),
             checked: self.checked().is_some(),
             skills_changed: self.skills_changed().is_some(),
+            reported: self.reported().map_or(0, |told| told.reports.len()),
             without: self.without().len(),
             attached: self
                 .question
@@ -346,6 +368,7 @@ struct Shape<'a> {
     offers: (bool, bool),
     checked: bool,
     skills_changed: bool,
+    reported: usize,
     without: usize,
     attached: usize,
     skill: bool,
@@ -554,6 +577,7 @@ mod tests {
                 said: Arc::default(),
                 checked: None,
                 skills_changed: None,
+                tasks: None,
                 without: Arc::default(),
                 proposal: None,
                 step: Step::Answering,
@@ -577,6 +601,26 @@ mod tests {
             elapsed: Duration::from_secs(3),
             stopping: false,
         }
+    }
+
+    #[test]
+    fn a_turn_for_news_of_tasks_is_told_from_one_the_person_asked_for() {
+        let told = Arc::new(TasksReported::default());
+        let mut said = view(
+            &[(Role::User, "how far is it?"), (Role::Assistant, "done")],
+            None,
+        );
+        assert!(!turns(&said)[0].is_for_news());
+
+        let with = |text: &str| {
+            let mut answer = Row::complete(Role::Assistant, "done");
+            answer.tasks = Some(told.clone());
+            vec![Row::complete(Role::User, text), answer]
+        };
+        said.settled = with("how far is it?").into_iter().collect();
+        assert!(!turns(&said)[0].is_for_news());
+        said.settled = with("").into_iter().collect();
+        assert!(turns(&said)[0].is_for_news());
     }
 
     #[test]

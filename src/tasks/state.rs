@@ -6,14 +6,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::accounting::Allowance;
-use acton_ai::projects::work::{ProjectView, Settle, Task, TaskError, TaskNow, TaskView};
-use acton_ai::types::ChangeId;
+use acton_ai::projects::work::coordinator::StartAnswer;
+use acton_ai::projects::work::{ProjectView, Settle, Task, TaskError, TaskNow};
+use acton_ai::types::{ChangeId, StartQuestionId};
 use acton_ai::worktrees::Change;
 
 use super::chat::TaskChat;
 use super::id::OrderId;
 use crate::diff::Rows;
 use crate::trust::NoFolder;
+
+/// The number that the project's coordinator goes by in an order for a chat.
+/// The tasks count from one.
+pub const COORDINATOR: u32 = 0;
 
 /// How many outcomes stay to be read.
 const KEPT: usize = 32;
@@ -40,9 +45,9 @@ pub enum Order {
     /// Let a task use this much from now on, also while its agent works. `None`
     /// for what the project gives each task.
     Limit(u32, Option<Allowance>),
-    /// Open a task's chat.
+    /// Open a task's chat, or the coordinator's.
     Open {
-        /// The task.
+        /// The task, or [`COORDINATOR`].
         number: u32,
         /// Whether the person agreed that it goes to somebody new.
         agreed: bool,
@@ -60,6 +65,11 @@ pub enum Order {
     },
     /// Do with a task what the person decided. Its agent is stopped first.
     Settle(u32, Settle),
+    /// Answer whether the coordinator may start something.
+    AnswerStart(StartQuestionId, StartAnswer),
+    /// Stop every agent, and have the coordinator start nothing until the
+    /// person writes to it.
+    StopAll,
 }
 
 /// What came of an order that was carried out.
@@ -73,6 +83,8 @@ pub enum Done {
     Looked(Arc<Change>),
     /// What differs in a file.
     Read(Arc<Differs>),
+    /// It was heard. The project's view says what follows.
+    Heard,
 }
 
 /// What differs in one file, ready to be drawn.
@@ -103,34 +115,43 @@ impl From<TaskError> for NotDone {
     }
 }
 
-/// How many tasks of a project need the person, and how many go on without
-/// them.
+/// How much of a project needs the person, and how much goes on without
+/// them: its tasks, and its coordinator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Count {
-    /// Their agents wait for an answer.
+    /// Agents that wait for an answer, and tasks that the coordinator wants
+    /// to start.
     pub ask: usize,
-    /// Their agents work, or are about to.
+    /// Agents that work, or are about to.
     pub work: usize,
+    /// All of these agents, asking or not. They break off when the app
+    /// closes.
+    pub at_work: usize,
 }
 
 impl Count {
-    fn of<'a>(tasks: impl Iterator<Item = &'a TaskView>) -> Self {
+    fn of<'a>(projects: impl Iterator<Item = &'a ProjectView>) -> Self {
         let mut count = Self::default();
-        for task in tasks {
-            match task.now {
-                TaskNow::Asks(_) => count.ask += 1,
-                TaskNow::Starting | TaskNow::Working => count.work += 1,
-                _ => {}
+        for project in projects {
+            let own = project.coordinator.as_ref().map(|own| &own.now);
+            count.at_work += usize::from(own.is_some_and(TaskNow::is_at_work));
+            // While it waits to start something, that is what counts.
+            count.ask += project.asks.len();
+            count.adds(own.filter(|_| project.asks.is_empty()));
+            for task in &*project.tasks {
+                count.at_work += usize::from(task.now.is_at_work());
+                count.adds(Some(&task.now));
             }
         }
         count
     }
 
-    /// How many are at work, asking or not. They break off when the app
-    /// closes.
-    #[must_use]
-    pub const fn at_work(self) -> usize {
-        self.ask + self.work
+    fn adds(&mut self, now: Option<&TaskNow>) {
+        match now {
+            Some(TaskNow::Asks(_)) => self.ask += 1,
+            Some(TaskNow::Starting | TaskNow::Working) => self.work += 1,
+            _ => {}
+        }
     }
 }
 
@@ -163,15 +184,13 @@ impl TasksView {
     /// How many tasks of one project need the person.
     #[must_use]
     pub fn count_in(&self, key: &str) -> Count {
-        let project = self.projects.get(key);
-        Count::of(project.into_iter().flat_map(|project| &*project.tasks))
+        Count::of(self.projects.get(key).into_iter())
     }
 
     /// The same of all projects.
     #[must_use]
     pub fn count(&self) -> Count {
-        let projects = self.projects.values();
-        Count::of(projects.flat_map(|project| &*project.tasks))
+        Count::of(self.projects.values())
     }
 
     /// What came of the order `id`. `None` while it is under way.

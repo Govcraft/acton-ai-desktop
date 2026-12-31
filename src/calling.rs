@@ -587,6 +587,7 @@ pub(crate) mod tests {
             }),
             checked: None,
             skills_changed: None,
+            tasks: None,
             without: Arc::default(),
             step: Step::Asking,
             agents_waiting: 0,
