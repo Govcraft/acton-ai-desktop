@@ -228,6 +228,12 @@ pub fn count(ask: usize, work: usize) -> Option<String> {
     }
 }
 
+/// The name of a part of the page, with how much there waits for the person.
+pub fn with_count(name: &str, ask: usize) -> String {
+    let waits = count(ask, 0);
+    waits.map_or_else(|| name.to_owned(), |waits| format!("{name} · {waits}"))
+}
+
 /// Why nothing came of what the person asked for.
 pub fn not_done(why: &NotDone) -> String {
     match why {
@@ -345,6 +351,8 @@ mod tests {
         assert_eq!(count(0, 2).as_deref(), Some("2 at work"));
         assert_eq!(count(1, 2).as_deref(), Some("1 needs you"));
         assert_eq!(count(3, 0).as_deref(), Some("3 need you"));
+        assert_eq!(with_count("Tasks", 0), "Tasks");
+        assert_eq!(with_count("Conversation", 1), "Conversation · 1 needs you");
     }
 
     #[test]

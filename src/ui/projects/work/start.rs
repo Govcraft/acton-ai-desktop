@@ -241,6 +241,15 @@ impl Board {
         cx.notify();
     }
 
+    /// The answer did not arrive, so the question can be answered again. What
+    /// the person wrote with it is still there.
+    pub(super) fn is_not_answered(&mut self, cx: &mut Context<Self>) {
+        if let Some(up) = &mut self.start {
+            up.is_answered = false;
+            cx.notify();
+        }
+    }
+
     fn writes_a_no(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let words = cx.new(|cx| {
             TextareaState::new(window, cx)

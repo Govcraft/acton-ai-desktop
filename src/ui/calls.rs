@@ -240,6 +240,9 @@ pub fn note(tool: &ToolCall) -> String {
         } if *tool.name == *PRESENT_PLAN_TOOL && *success => {
             return allowed.map_or("shown", |_| "you agreed").to_owned();
         }
+        Progress::Finished { success: true, .. } if plan::steps_of(tool).is_some() => {
+            "written down".to_owned()
+        }
         Progress::Finished {
             success,
             summary,
@@ -278,6 +281,9 @@ fn spoken(tool: &str) -> String {
 pub fn headline(tool: &ToolCall) -> String {
     if let Some(plan) = present_plan::plan_in(&tool.name, &tool.arguments) {
         return shown::one_line(present_plan::first_line(plan), HEADLINE_MAX);
+    }
+    if let Some(steps) = plan::steps_of(tool) {
+        return shown::one_line(&plan::how_far(&steps), HEADLINE_MAX);
     }
     let proposed = (&*tool.name == SETTINGS_TOOL)
         .then(|| tool.arguments.get("propose"))
@@ -658,10 +664,12 @@ fn details(
         }
     };
     let plan = plan::shown_by(tool);
-    let (given, seen) = plan.map_or_else(
-        || given(key, tool, extent(key), palette),
-        |plan| (vec![plan::text(key, plan, palette)], Seen::All),
-    );
+    let steps = plan::steps_of(tool);
+    let (given, seen) = match (plan, &steps) {
+        (Some(plan), _) => (vec![plan::text(key, plan, palette)], Seen::All),
+        (None, Some(steps)) => (vec![plan::steps(steps, palette)], Seen::All),
+        (None, None) => given(key, tool, extent(key), palette),
+    };
     // What came back of a no with words is those words once more.
     let said = match &tool.consent {
         Consent::Declined { words: Some(words) } => Some(
@@ -674,7 +682,7 @@ fn details(
     };
     let returned = match &tool.progress {
         // What comes back of a plan is a word to the model.
-        Progress::Finished { success: true, .. } if plan.is_some() => None,
+        Progress::Finished { success: true, .. } if plan.is_some() || steps.is_some() => None,
         Progress::Finished {
             summary, output, ..
         } if said.is_none() => {
@@ -1071,6 +1079,23 @@ mod tests {
         assert_eq!(note(&plan(Consent::NotAsked, finished)), "shown");
         assert_eq!(spoken("present_plan"), "the plan");
         assert_eq!(spoken("bash"), "the bash call");
+    }
+
+    #[test]
+    fn the_models_steps_say_how_far_it_is() {
+        let steps = |now: &str, next: &str| ToolCall {
+            name: Arc::from("update_plan"),
+            arguments: Arc::new(json!({ "steps": [
+                { "title": "Read the file", "status": now },
+                { "title": "Write the test", "status": next },
+            ] })),
+            ..tool(0, Consent::NotAsked, finished(true, "{\"plan\":{}}"))
+        };
+        let begun = steps("completed", "in_progress");
+        assert_eq!(headline(&begun), "1 of 2 steps done · Write the test");
+        assert_eq!(note(&begun), "written down");
+        let over = steps("completed", "completed");
+        assert_eq!(headline(&over), "all 2 steps done");
     }
 
     fn tool(at: usize, consent: Consent, progress: Progress) -> ToolCall {

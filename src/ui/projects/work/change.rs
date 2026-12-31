@@ -104,7 +104,7 @@ pub(super) fn is_there(view: &TaskView) -> bool {
 
 /// What a commit of the task says unless the person writes something else.
 fn message_for(view: Option<&TaskView>) -> String {
-    view.map_or_else(String::new, |view| one_line(&view.task.title, 72))
+    view.map_or_else(String::new, |view| view.task.commit_message())
 }
 
 impl Board {

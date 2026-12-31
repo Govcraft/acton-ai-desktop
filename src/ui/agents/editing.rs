@@ -642,11 +642,11 @@ impl AgentsPage {
             h_flex().flex_wrap().gap(space::S3).children(row)
         });
         let about = match named {
-            None => "It still asks before a change, as the chat does.",
+            None => words::ASKS,
             Some(named) if named.is_empty() => {
                 "It has none now. Pick those it may use, or leave it without."
             }
-            Some(_) => "It has no other tool, and still asks before a change, as the chat does.",
+            Some(_) => words::ONLY_THESE,
         };
         let row = v_flex()
             .gap(space::S3)

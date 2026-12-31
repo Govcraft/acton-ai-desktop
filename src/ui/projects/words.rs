@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use acton_ai::projects::work::{ProjectView, UnfinishedTasks};
 use acton_ai::projects::{ProjectChangeError, ProjectFile, ProjectProblem};
 use acton_ai::providers::ProviderInfo;
 
@@ -131,9 +132,7 @@ pub fn went_wrong(outcome: &Outcome) -> Option<String> {
         Outcome::NotChanged(ProjectChangeError::ChangedSince { .. }) => {
             Some("Not done: the file was changed outside the app in the meantime.".to_owned())
         }
-        Outcome::NotChanged(ProjectChangeError::HasTasks(tasks)) => {
-            Some(has_tasks(tasks.at_work, tasks.undecided, tasks.unreadable))
-        }
+        Outcome::NotChanged(ProjectChangeError::HasTasks(tasks)) => Some(has_tasks(*tasks)),
         Outcome::NotChanged(why) => Some(format!(
             "Nothing was changed. {}",
             sentence(&why.to_string())
@@ -144,8 +143,18 @@ pub fn went_wrong(outcome: &Outcome) -> Option<String> {
     }
 }
 
+/// Why a project can't be deleted, as far as the app knows its tasks.
+pub fn why_it_stays(view: &ProjectView) -> Option<String> {
+    let unfinished = view.unfinished();
+    (unfinished.count() > 0).then(|| has_tasks(unfinished))
+}
+
 /// Why a project is not deleted that has work in it.
-fn has_tasks(at_work: usize, undecided: usize, unreadable: usize) -> String {
+fn has_tasks(tasks: UnfinishedTasks) -> String {
+    says_what_is_left(tasks.at_work, tasks.undecided, tasks.unreadable)
+}
+
+fn says_what_is_left(at_work: usize, undecided: usize, unreadable: usize) -> String {
     let some = |count: usize, one: &str, many: &str| match count {
         0 => None,
         1 => Some(format!("1 task {one}")),
@@ -199,11 +208,11 @@ mod tests {
     #[test]
     fn a_project_with_work_in_it_says_why_it_stays() {
         assert_eq!(
-            has_tasks(0, 1, 0),
+            says_what_is_left(0, 1, 0),
             "The project was not deleted: 1 task waits for you to merge, keep, throw away or \
              close it. Open the project to see to that."
         );
-        let more = has_tasks(1, 2, 0);
+        let more = says_what_is_left(1, 2, 0);
         assert!(
             more.contains("1 task is at work or waits to begin, 2 tasks wait for you"),
             "{more}"

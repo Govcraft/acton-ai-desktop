@@ -243,8 +243,17 @@ pub fn agreed(found: &FoundAgent) -> Option<&'static str> {
 /// What happens to an agent while nobody has answered, and for how long an
 /// answer holds.
 pub const CONSEQUENCE: &str = "Until you say yes, no chat runs as it and no model is given its text. \
-    It still asks before a change, as every chat does. Your answer is kept, also for the acton-ai \
-    command, and you are asked again when the file changes.";
+    In a chat it still asks before a change, and in a project's task it edits a copy of its own \
+    without asking. Your answer is kept, also for the acton-ai command, and you are asked again \
+    when the file changes.";
+
+/// The same of one that has only some of the tools.
+pub const ONLY_THESE: &str = "It has no other tool. In a chat it still asks before a change. In a \
+    project's task it edits a copy of its own without asking.";
+
+/// What an agent does before it changes a file.
+pub const ASKS: &str = "In a chat it still asks before a change. In a project's task it edits a \
+    copy of its own without asking.";
 
 /// What the person is asked about an agent that stands as `standing` says.
 pub fn question(agent: &AgentFile, standing: Standing) -> String {

@@ -54,6 +54,12 @@ impl TaskChat {
         !shown.view().closing && shown.conversation() == now.conversation()
     }
 
+    /// Whether the other is over the same session, which has not ended.
+    #[must_use]
+    pub fn is_still(&self, other: &Self) -> bool {
+        self.is_of(&other.runs)
+    }
+
     /// Whether somebody took the files of its worktree away before, so that
     /// the agent may speak of changes that aren't there.
     #[must_use]

@@ -238,9 +238,17 @@ impl ProjectsPage {
         self.look_for_the_folders(cx);
         self.look();
         if let Some(open) = &self.open {
-            open.read(cx).look();
+            open.update(cx, |open, _| open.comes_back());
         }
         cx.notify();
+    }
+
+    /// Something else comes to the front. The page is as it was when the
+    /// person is back.
+    pub(super) fn goes_away(&self, cx: &mut Context<Self>) {
+        if let Some(open) = &self.open {
+            open.update(cx, |open, _| open.goes_away());
+        }
     }
 
     /// Has the files read again: one may have been written elsewhere.
@@ -657,6 +665,7 @@ impl ProjectsPage {
             self.sure(found, &name, palette, cx)
         } else {
             let (base, shown) = (Base::from(found), found.shown.clone());
+            let key = found.key.clone();
             h_flex()
                 .gap(space::S3)
                 .children(self.open_button(found, &name, cx))
@@ -669,8 +678,14 @@ impl ProjectsPage {
                         .small()
                         .disabled(self.changing.is_some())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.removing = Some(shown.clone());
-                            this.news = None;
+                            // The engine refuses it then, and it looks itself.
+                            let why = this.work.project(&key).and_then(words::why_it_stays);
+                            this.removing = why.is_none().then(|| shown.clone());
+                            this.news = why.map(|why| (why, true));
+                            // The press can have been far below it.
+                            if this.news.is_some() {
+                                this.reveal.show(NEWS);
+                            }
                             cx.notify();
                         })),
                 )
