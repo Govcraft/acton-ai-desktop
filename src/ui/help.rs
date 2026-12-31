@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Div, SharedString, div};
 
 use super::back::GoesBack;
-use super::{agents, check, kept};
+use super::{agents, check, kept, projects};
 use crate::memory::MemoryView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Changes, Tools};
@@ -129,6 +129,11 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
             agents::NAME,
             "In the side column: the roles you keep, each with its own instructions, and with a \
              model and tools of its own where you give it some. Change one in a form or as text.",
+        )),
+        Some(entry(
+            projects::NAME,
+            "In the side column: what you work on. Each has a goal, a folder and instructions, and \
+             says which agents work on it and which providers may see it.",
         )),
         Some(entry(
             "Settings",

@@ -16,6 +16,7 @@ use anyhow::Context as _;
 
 use crate::engine::{self, Launch};
 use crate::open_chats::actor::OpenList;
+use crate::projects;
 use crate::settings::APPROVAL;
 use crate::setup;
 use crate::spent::Keeper;
@@ -31,7 +32,10 @@ pub struct Home {
     ai: ActonAI,
     /// The one list of the chats that are open, whichever engine they are in.
     chats: OpenList,
-    /// The root of what owns the list.
+    /// What is known of the person's projects. `None` where nobody said which
+    /// folder has them.
+    projects: Option<projects::actor::Kept>,
+    /// The root of the app's own actors.
     common: SupervisorHandle,
     /// Where this run's count against the caps is kept, which is told what
     /// all of them used when this stops.
@@ -43,6 +47,7 @@ pub struct Home {
 pub struct Shared {
     ai: ActonAI,
     chats: OpenList,
+    projects: Option<projects::actor::Kept>,
 }
 
 impl Shared {
@@ -74,6 +79,11 @@ impl Shared {
     pub(crate) fn chats(&self) -> OpenList {
         self.chats.clone()
     }
+
+    /// The person's projects, for a window.
+    pub(crate) fn projects(&self) -> Option<projects::Bridge> {
+        Some(self.projects.as_ref()?.bridge())
+    }
 }
 
 impl Home {
@@ -93,6 +103,7 @@ impl Home {
             closed,
             source,
             spent,
+            projects,
             ..
         } = launch;
         // The rule about changes that the window has is everybody's to begin
@@ -132,10 +143,21 @@ impl Home {
             )
             .start()
             .await;
-        match OpenList::start(&runtime, &common).await {
-            Ok(chats) => Ok(Self {
+        let begun = async {
+            let chats = OpenList::start(&runtime, &common).await?;
+            let projects = match projects.clone() {
+                Some(folder) => {
+                    Some(projects::actor::Kept::start(&mut runtime, &common, folder).await?)
+                }
+                None => None,
+            };
+            anyhow::Ok((chats, projects))
+        };
+        match begun.await {
+            Ok((chats, projects)) => Ok(Self {
                 ai,
                 chats,
+                projects,
                 common,
                 spent: spent.clone(),
             }),
@@ -159,6 +181,7 @@ impl Home {
         Shared {
             ai: self.ai.clone(),
             chats: self.chats.clone(),
+            projects: self.projects.clone(),
         }
     }
 
@@ -169,8 +192,11 @@ impl Home {
     ///
     /// Fails if it did not stop in time.
     pub async fn shutdown(self) -> anyhow::Result<()> {
+        if let Some(projects) = &self.projects {
+            projects.close();
+        }
         if let Err(error) = self.common.stop().await {
-            tracing::warn!(%error, "what owns the list of the chats did not stop cleanly");
+            tracing::warn!(%error, "what the folders share did not stop cleanly");
         }
         engine::stop(self.ai, self.spent.as_ref())
             .await

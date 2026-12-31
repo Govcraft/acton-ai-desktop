@@ -59,6 +59,7 @@ flowchart TD
         FF["files-found<br/>holds nothing"]
         CT["catalog<br/>owns CatalogState"]
         AF["agents<br/>owns AgentsView"]
+        PJ["projects, one for all engines<br/>owns ProjectsView"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
             SE["sessions, and the chat's session<br/>owns the conversation's view"]
@@ -69,6 +70,7 @@ flowchart TD
             SP["settings tool"]
             AG["agreements"]
             AK["agent keeper<br/>owns the agents' files"]
+            PK["project keeper<br/>owns the projects' files"]
             SH["shell"]
             TR["turn records, kept files"]
             FS["fact store and its watch"]
@@ -112,6 +114,10 @@ flowchart TD
     AF -- "AgentsView (latest value)" --> W
     AF -. "tracked tasks ask LookAtAgents, SaveAgent, RemoveAgent and AnswerAboutAgent, with a deadline" .-> AK
     B -- "AgentsChanged" --> AF
+    W -- "projects Intent (queue)" --> PJ
+    PJ -- "ProjectsView (latest value)" --> W
+    PJ -. "tracked tasks ask LookAtProjects, SaveProject and RemoveProject, with a deadline" .-> PK
+    PK -- "ProjectsChanged" --> PJ
     W -- "evals Intent (queue)" --> EV
     EV -- "EvalsView (latest value)" --> W
     EV -- "StartEvaluation, StopEvaluation" --> EA
@@ -165,6 +171,7 @@ flowchart TD
 - **pictures** has the pictures that the answers name: which there are, what came of reading them, and which are kept. It is the engine's actor (`acton_ai::pictures::ChatPictures`). See "Pictures in an answer" below.
 - **catalog** owns what a window shows of the models a provider has besides the ones the engine runs. See "Every model a provider has" below.
 - **agents** owns what a window shows of the agents, which are files of the person's or of a project. See "The agents" below.
+- **projects** owns what a window shows of the projects, which are files of the person's. They are the same in every folder, so the engines have one between them in their `Home`, as with **open-chats**. See "The projects" below.
 - The **engine's** other actors (kernel, provider and the rest) are `acton-ai`'s own. The front shares their runtime and their broker.
 
 Two actors of the engine's library live only while nothing is set up, on a runtime of their own: its `FirstModel`, and the `Chooser` that keeps the choosing. See "Choosing a first model" below.
@@ -660,6 +667,14 @@ An agent is a role: instructions, and where it says so a model, an effort and th
 - **The window compares, and never swaps by itself.** `ui::agents::choosing::now` holds the chat's agent against the files as they are now (`AgentList::changed_since`). A changed file gets one button to take it, or to look at it where a project's agent asks again.
 - **Going somewhere else asks.** `ChatSettings::sent_elsewhere_as` says whether an agent, or none, would send what was said to a service that has not had it. The window then puts the same card in front as for a model picked by hand (`Picked`), with the place in it. The session holds to the same rule and refuses a pick that names no agreed place (`NotChosen::SentElsewhere`). `ui::going::after_a_refusal` turns that into the same question, which takes no answer for its first moment, because nobody pressed anything to bring it up. A yes names the place (`agreed`).
 - **The tools to pick from are the chat's own.** `ChatSettings::tools` has every tool of the chat, those of the project's memory, the settings and the plan among them. An agent that is held to some has no other.
+
+## The projects
+
+A project is what the person works on: a goal, the folder it is about, the agents that work on it, the providers that may see it, and what everybody is told. Each is a Markdown file in the person's `~/.agents/projects`.
+
+- **It is laid out like the agents.** `ProjectKeeper` in the engine's library owns the files, the `projects` actor publishes one `ProjectsView`, and `projects::draft` goes between the form and the text. What is said there of files that somebody else changed, and of what was typed and not saved, holds here too (`ui::kept_file` has what both pages show of it, and `Stakes::project` what closing the app asks).
+- **A form tells none apart from all.** A project without a list of agents or providers takes every one of them, and an empty list takes nobody. The buttons and the words for the two are different (`ui::projects::words`).
+- **There is one actor for all engines.** `Home` starts it, and each engine hands its windows the same ends (`Engine::projects`). An engine without a `Home`, as in most tests, has none, and its window has no way to the page.
 
 ## The ChatGPT sign-in
 

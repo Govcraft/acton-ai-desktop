@@ -1,0 +1,514 @@
+//! The page with the projects: which there are, in which folder, who works on
+//! each and who may see it, and making, changing and deleting one without
+//! leaving the app.
+//!
+//! The page draws what the app's actor for them publishes ([`ProjectsView`])
+//! and sends back what the person does. Of its own it holds what is being
+//! typed ([`editing`]) and the question before a file is deleted. What was
+//! typed and not saved stays there while the person goes back to the chat.
+
+mod editing;
+mod words;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use acton_ai::agents::AgentSource;
+use acton_ai::agreements::FileShown;
+use acton_ai::projects::{FoundProject, ProjectChangeError, ProjectProblem};
+use acton_ai::providers::ProviderInfo;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, Div, FocusHandle, SharedString, Task, WeakEntity, Window,
+    div,
+};
+
+use super::check::said;
+use super::reveal::Reveal;
+use super::{chrome, sent};
+use crate::projects::draft::{Base, Since, goes_to};
+use crate::projects::state::Change;
+use crate::projects::{Bridge, ChangeId, Intent, Intents, Outcome, ProjectsView};
+use crate::theme::{self, Palette, Type, Typeset as _, space};
+use crate::trust::shown::one_line;
+
+use editing::Editing;
+pub(super) use editing::Unsaved;
+pub use words::{NAME, UNSAVED_TIP, WAY_IN_TIP};
+
+/// What was done last, over the list.
+const NEWS: &str = "news";
+
+/// The page, without its name and the way back.
+pub(super) struct ProjectsPage {
+    intents: Intents,
+    view: ProjectsView,
+    /// The folder of the chat, to make a project of.
+    here: Option<PathBuf>,
+    /// The agents there are, by name: the person's, and those of the
+    /// chat's folder.
+    agents: Vec<(Arc<str>, AgentSource)>,
+    /// The providers of the setup that runs.
+    listed: Arc<[ProviderInfo]>,
+    /// The project that is made or changed. The list without one.
+    editing: Option<Editing>,
+    /// The file the person may be about to delete.
+    removing: Option<FileShown>,
+    /// The change of the list's that is under way.
+    changing: Option<ChangeId>,
+    /// What came of the last change, and whether it went wrong.
+    news: Option<(String, bool)>,
+    /// Where the page is scrolled to.
+    reveal: Reveal,
+    /// What takes the keyboard when a field is put away.
+    rest: FocusHandle,
+    /// The page itself, for the buttons that stand at its edges.
+    page: WeakEntity<Self>,
+    _feed: Task<()>,
+}
+
+impl ProjectsPage {
+    pub(super) fn new(
+        projects: Bridge,
+        here: Option<PathBuf>,
+        unsaved: Option<Unsaved>,
+        rest: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let Bridge { intents, mut feed } = projects;
+        let view = feed.latest();
+        let listening = cx.spawn_in(window, async move |this, cx| {
+            while feed.changed().await {
+                let view = feed.latest();
+                let taken = this.update_in(cx, |this, window, cx| this.take(view, window, cx));
+                if taken.is_err() {
+                    break;
+                }
+            }
+        });
+        let editing = unsaved.map(|unsaved| Editing::again(unsaved, window, cx));
+        Self {
+            intents,
+            view,
+            here,
+            agents: Vec::new(),
+            listed: Arc::default(),
+            editing,
+            removing: None,
+            changing: None,
+            news: None,
+            reveal: Reveal::default(),
+            rest,
+            page: cx.weak_entity(),
+            _feed: listening,
+        }
+    }
+
+    /// Where the page is scrolled to.
+    pub(super) const fn reveal(&self) -> &Reveal {
+        &self.reveal
+    }
+
+    /// Whether a whole file is edited here, which has all the room there is.
+    pub(super) fn fills(&self) -> bool {
+        self.editing.as_ref().is_some_and(Editing::is_text)
+    }
+
+    /// The page comes to the front, where there are these `agents` and the
+    /// setup `listed` these providers.
+    pub(super) fn come_to(
+        &mut self,
+        agents: Vec<(Arc<str>, AgentSource)>,
+        listed: Arc<[ProviderInfo]>,
+        cx: &mut Context<Self>,
+    ) {
+        self.agents = agents;
+        self.listed = listed;
+        self.news = None;
+        self.removing = None;
+        self.look();
+        cx.notify();
+    }
+
+    /// Has the files read again: one may have been written elsewhere.
+    pub(super) fn look(&self) {
+        self.intents.send(Intent::Look);
+    }
+
+    /// What was typed and is not saved, for the window after this one.
+    pub(super) fn unsaved(&self, cx: &App) -> Option<Unsaved> {
+        self.editing
+            .as_ref()
+            .and_then(|editing| editing.unsaved(cx))
+    }
+
+    /// The project that something is typed of and not saved, by name. `None`
+    /// in it for one without a name yet.
+    pub(super) fn typed_of(&self, cx: &App) -> Option<Option<String>> {
+        self.unsaved(cx).map(|unsaved| unsaved.name())
+    }
+
+    /// What a button at the page's edge does.
+    fn does(
+        &self,
+        does: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let page = self.page.clone();
+        move |_, window, cx| {
+            // Fails only when the window has closed.
+            let _ = page.update(cx, |page, cx| does(page, window, cx));
+        }
+    }
+
+    /// Whether something was typed here that is not saved.
+    pub(super) fn has_typed(&self, cx: &App) -> bool {
+        let editing = self.editing.as_ref();
+        editing.is_some_and(|editing| editing.has_changes(cx))
+    }
+
+    /// Whether something is open here that `Esc` closes before the page.
+    pub(super) const fn has_begun(&self) -> bool {
+        self.editing.is_some() || self.removing.is_some()
+    }
+
+    /// Goes back one step, to the list in the end. What was typed goes only
+    /// after a yes.
+    pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_typed = self.has_typed(cx);
+        if self.removing.take().is_some() {
+            window.focus(&self.rest, cx);
+        } else if let Some(editing) = &mut self.editing {
+            if editing.saving.is_some() {
+                return;
+            }
+            if editing.dropping {
+                editing.dropping = false;
+                let focus = editing.focus(cx);
+                window.focus(&focus, cx);
+            } else if has_typed {
+                editing.dropping = true;
+            } else {
+                self.close(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// What the keyboard goes to when the page comes to the front.
+    pub(super) fn focus(&self, cx: &App) -> FocusHandle {
+        let editing = self.editing.as_ref();
+        editing.map_or_else(|| self.rest.clone(), |editing| editing.focus(cx))
+    }
+
+    /// Shows the list again.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.reveal.rewind();
+        window.focus(&self.rest, cx);
+        cx.notify();
+    }
+
+    /// Opens a project to change it, or a new one.
+    fn edit(&mut self, base: Option<Base>, window: &mut Window, cx: &mut Context<Self>) {
+        let editing = Editing::open(base, window, cx);
+        window.focus(&editing.focus(cx), cx);
+        self.editing = Some(editing);
+        self.removing = None;
+        self.news = None;
+        self.reveal.rewind();
+        cx.notify();
+    }
+
+    /// Has what is typed saved.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if editing.saving.is_some() {
+            return;
+        }
+        match editing.text(cx) {
+            Ok(text) => {
+                // What the person was shown last is what they save over.
+                let (base, gone) = match &editing.since {
+                    Since::Changed(now) => (Some(&**now), false),
+                    Since::Gone => (editing.base.as_ref(), true),
+                    Since::Same => (editing.base.as_ref(), false),
+                };
+                let to = goes_to(base, gone);
+                let text = Arc::from(text);
+                editing.saving = Some(self.intents.make(Change::Save { to, text }));
+                editing.trouble = None;
+            }
+            Err(why) => editing.trouble = Some(editing.why_not(&why, cx)),
+        }
+        cx.notify();
+    }
+
+    /// Takes in what the app's actor published.
+    fn take(&mut self, view: ProjectsView, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = view;
+        self.take_the_saved(window, cx);
+        let outcome = self.changing.as_ref().and_then(|id| self.view.came_of(id));
+        if let Some(outcome) = outcome {
+            let wrong = words::went_wrong(outcome);
+            let news = match (wrong, outcome) {
+                (Some(why), _) => (why, true),
+                (None, Outcome::Removed) => ("Deleted.".to_owned(), false),
+                (None, _) => ("Done.".to_owned(), false),
+            };
+            self.news = Some(news);
+            self.changing = None;
+            self.reveal.show(NEWS);
+        }
+        if let (Some(editing), Some(list)) = (&mut self.editing, self.view.list.as_deref())
+            && editing.saving.is_none()
+            && let Some(base) = &editing.base
+        {
+            let since = base.since(list);
+            editing.follow(since, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes in what came of saving what was typed.
+    fn take_the_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let Some(outcome) = editing.saving.as_ref().and_then(|id| self.view.came_of(id)) else {
+            return;
+        };
+        if let Some(why) = words::went_wrong(outcome) {
+            // That the file has changed is said over the text, with how.
+            let is_shown = matches!(
+                outcome,
+                Outcome::NotChanged(ProjectChangeError::ChangedSince { .. })
+            ) && self.view.list.is_some();
+            editing.trouble = (!is_shown).then_some(why);
+            editing.saving = None;
+            return;
+        }
+        if let Outcome::Saved(found) = outcome {
+            let name = one_line(&found.project.name, words::LINE_MAX);
+            self.news = Some((format!("Saved {name}."), false));
+        }
+        self.close(window, cx);
+    }
+
+    fn remove(&mut self, shown: FileShown, cx: &mut Context<Self>) {
+        self.removing = None;
+        self.changing = Some(self.intents.make(Change::Remove(shown)));
+        cx.notify();
+    }
+
+    /// What stays in sight under the page's name.
+    pub(super) fn bar(&self, palette: Palette) -> AnyElement {
+        if let Some(editing) = &self.editing {
+            let name = editing.base.as_ref().map_or_else(
+                || "New project".to_owned(),
+                |base| {
+                    let project = base.project();
+                    project.map_or_else(
+                        |_| "A file that is no project yet".to_owned(),
+                        |project| one_line(&project.name, words::LINE_MAX),
+                    )
+                },
+            );
+            return h_flex()
+                .gap(space::S5)
+                .justify_between()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typeset(Type::UI_STRONG)
+                        .child(name),
+                )
+                .child(self.ways(editing, palette))
+                .into_any_element();
+        }
+        h_flex()
+            .child(
+                Button::new("project-new")
+                    .label("New project")
+                    .primary()
+                    .small()
+                    .on_click(self.does(|this, window, cx| this.edit(None, window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// What stays in sight at the bottom.
+    pub(super) fn foot(&self, palette: Palette, cx: &App) -> Option<AnyElement> {
+        let editing = self.editing.as_ref()?;
+        Some(self.editors_foot(editing, palette, cx).into_any_element())
+    }
+
+    /// One project, with what can be done to it.
+    fn row(&self, found: &FoundProject, palette: Palette, cx: &Context<Self>) -> Div {
+        let project = &found.project;
+        let home = chrome::home();
+        let home = home.as_deref();
+        let name = one_line(&project.name, words::LINE_MAX);
+        let below = if self.removing.as_ref() == Some(&found.shown) {
+            self.sure(found, &name, palette, cx)
+        } else {
+            let (base, shown) = (Base::from(found), found.shown.clone());
+            h_flex()
+                .gap(space::S3)
+                .child(self.edit_button(&name, base, cx))
+                .child(
+                    Button::new(SharedString::from(format!("project-delete-{}", found.key)))
+                        .label("Delete…")
+                        .accessibility_label(format!("Delete {name}"))
+                        .ghost()
+                        .small()
+                        .disabled(self.changing.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.removing = Some(shown.clone());
+                            this.news = None;
+                            cx.notify();
+                        })),
+                )
+        };
+        let warn = |says: String| sent::quiet(says, palette).text_color(palette.warn);
+        let folders = words::folders(&project.folders, home);
+        let folders = if project.folders.is_empty() {
+            warn(folders)
+        } else {
+            div().typeset(Type::META).child(folders)
+        };
+        let goal = project.goal.as_deref();
+        v_flex()
+            .gap(space::S2)
+            .pt(space::S3)
+            .border_t_1()
+            .border_color(palette.line)
+            .child(div().typeset(Type::UI_STRONG).child(name))
+            .children(goal.map(|goal| {
+                div()
+                    .typeset(Type::UI)
+                    .child(one_line(goal, words::LINE_MAX))
+            }))
+            .child(folders)
+            .child(sent::quiet(words::team(project), palette))
+            .child(sent::quiet(words::seen_by(project), palette))
+            .children(words::no_effect(project).map(warn))
+            .child(below)
+    }
+
+    /// The question before a file is deleted.
+    fn sure(&self, found: &FoundProject, name: &str, palette: Palette, cx: &Context<Self>) -> Div {
+        let home = chrome::home();
+        let shown = found.shown.clone();
+        v_flex()
+            .gap(space::S3)
+            .child(said(
+                words::sure(name, home.as_deref(), &found.shown.path),
+                palette.warn,
+            ))
+            .child(
+                h_flex()
+                    .gap(space::S3)
+                    .child(
+                        Button::new("project-delete-yes")
+                            .label("Delete")
+                            .accessibility_label(format!("Delete {name}"))
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove(shown.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("project-keep")
+                            .label("Keep")
+                            .accessibility_label(format!("Keep {name}"))
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_back(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn edit_button(&self, name: &str, base: Base, cx: &Context<Self>) -> Button {
+        Button::new(SharedString::from(format!("project-edit-{name}")))
+            .label("Change")
+            .accessibility_label(format!("Change {name}"))
+            .outline()
+            .small()
+            .disabled(self.changing.is_some())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.edit(Some(base.clone()), window, cx);
+            }))
+    }
+
+    /// A file that no project came of, with the way to put it right where its
+    /// text could be read.
+    fn problem(&self, problem: &ProjectProblem, palette: Palette, cx: &Context<Self>) -> Div {
+        let home = chrome::home();
+        let place = words::place_of(&problem.path, home.as_deref());
+        let puts_right = problem.read.clone().map(|(shown, text)| {
+            let base = Base { shown, text };
+            h_flex().child(self.edit_button(&place, base, cx))
+        });
+        v_flex()
+            .gap(space::S2)
+            .pt(space::S3)
+            .border_t_1()
+            .border_color(palette.line)
+            .child(div().typeset(Type::META).child(place.clone()))
+            .child(said(words::problem(problem), palette.warn))
+            .children(puts_right)
+    }
+
+    fn list(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let problems = self.view.list.as_deref().map(|list| list.problems());
+        let problems = problems.filter(|problems| !problems.is_empty());
+        let problems = problems.map(|problems| {
+            let rows = problems
+                .iter()
+                .map(|problem| self.problem(problem, palette, cx));
+            sent::section("NOT READ", v_flex().gap(space::S3).children(rows), palette)
+        });
+        let list = self.view.list.as_deref();
+        let rows = list.into_iter().flat_map(|list| list.iter());
+        let rows = rows.map(|found| self.row(found, palette, cx));
+        let nothing = match self.view.list.as_deref() {
+            None if self.view.trouble.is_none() => Some(words::LOOKING),
+            Some(list) if list.iter().next().is_none() && list.problems().is_empty() => {
+                Some(words::NONE)
+            }
+            _ => None,
+        };
+        let news = self.news.as_ref().map(|(says, wrong)| {
+            let color = if *wrong { palette.warn } else { palette.ok };
+            self.reveal.part(NEWS, said(says.clone(), color))
+        });
+        let trouble = self.view.trouble.as_deref();
+        v_flex()
+            .gap(space::S6)
+            .child(sent::quiet(words::ABOUT, palette))
+            .children(news)
+            .children(trouble.map(|why| said(why.to_owned(), palette.warn)))
+            .children(nothing.map(|says| said(says, palette.text)))
+            .children(rows)
+            .children(problems)
+    }
+}
+
+impl Render for ProjectsPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = theme::palette(cx);
+        match &self.editing {
+            Some(editing) => self.editor(editing, palette, cx),
+            None => self.list(palette, cx),
+        }
+    }
+}

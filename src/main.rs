@@ -24,6 +24,7 @@ use acton_ai_desktop::library;
 use acton_ai_desktop::memory;
 use acton_ai_desktop::options::{self, Asked};
 use acton_ai_desktop::program_end::ProgramEnd;
+use acton_ai_desktop::projects;
 use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::skills;
@@ -132,6 +133,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 memory: remembered,
                 skills,
                 agents,
+                projects: dirs::home_dir().as_deref().map(projects::folder_in),
             },
         ),
         folder: engine::folder_here(asked.workspace.as_deref()),

@@ -67,6 +67,7 @@ use super::others;
 use super::picker::{self, Shown};
 use super::pictures::Hanging;
 use super::plan;
+use super::projects::{self, ProjectsPage};
 use super::put_by::{KeepWords, OfTheKept, Unsaid, WrittenIn};
 use super::queued::{self, Waits, WaitsFor};
 use super::reason::{self, About, Asked, Reason, Written};
@@ -221,6 +222,8 @@ enum Front {
     Kept,
     /// Who a chat can run as.
     Agents,
+    /// What the person works on.
+    Projects,
 }
 
 impl Front {
@@ -382,6 +385,9 @@ pub struct Behind {
     pub catalog: catalog::Bridge,
     /// The agents there are, and the way to change them.
     pub agents: crate::agents::Bridge,
+    /// The projects there are, and the way to change them. `None` where
+    /// nobody has a home folder to keep them in.
+    pub projects: Option<crate::projects::Bridge>,
     /// The `AGENTS.md` files, as the instructions actor publishes them.
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
@@ -446,6 +452,8 @@ pub struct Brought {
     pub(super) setting: Option<TypedSetting>,
     /// What was typed of agents and not saved.
     pub(super) agents: Vec<Unsaved>,
+    /// What was typed of a project and not saved.
+    pub(super) project: Option<projects::Unsaved>,
     /// Whether the window had this very chat before, and knows better than
     /// anybody what is written in it.
     pub(super) stays: bool,
@@ -538,6 +546,8 @@ pub(super) struct TurnedFrom {
     pub(super) setting: Option<TypedSetting>,
     /// What was typed of agents and not saved.
     pub(super) agents: Vec<Unsaved>,
+    /// What was typed of a project and not saved.
+    pub(super) project: Option<projects::Unsaved>,
     /// Which chat it is, as what is written in it is kept.
     pub(super) written_in: WrittenIn,
     /// What stands in its message box.
@@ -683,6 +693,9 @@ pub struct ChatWindow {
     /// The page with the agents.
     agents: Entity<AgentsPage>,
     agents_focus: FocusHandle,
+    /// The page with the projects.
+    projects: Option<Entity<ProjectsPage>>,
+    projects_focus: FocusHandle,
     /// Whether an answer in this chat can be checked.
     checks: bool,
     /// The runs of a turn that are being made, or that ended while the
@@ -950,6 +963,7 @@ impl ChatWindow {
             changes,
             catalog,
             agents,
+            projects,
             files: mut steering,
             answers: file_answers,
             skills:
@@ -1104,6 +1118,9 @@ impl ChatWindow {
                 // A file may have been written in an editor meanwhile.
                 this.file_answers.send(FilesIntent::Look);
                 this.agents.read(cx).look();
+                if let Some(projects) = &this.projects {
+                    projects.read(cx).look();
+                }
             }
         });
         // The window lists every model itself, so the panel only signs in.
@@ -1143,6 +1160,7 @@ impl ChatWindow {
             waits_in,
             setting,
             agents: unsaved,
+            project: unsaved_project,
             stays: _,
             back,
         } = brought;
@@ -1260,14 +1278,23 @@ impl ChatWindow {
             cx.observe(kept, |_, _, cx| cx.notify()).detach();
         }
         let agents_focus = cx.focus_handle();
+        let here = match &tools {
+            Tools::On { folder, .. } => Some(folder.clone()),
+            Tools::Off(_) => None,
+        };
         let agents = cx.new(|cx| {
-            let project = match &tools {
-                Tools::On { folder, .. } => Some(folder.clone()),
-                Tools::Off(_) => None,
-            };
+            let project = here.clone();
             AgentsPage::new(agents, project, unsaved, agents_focus.clone(), window, cx)
         });
         cx.observe(&agents, |_, _, cx| cx.notify()).detach();
+        let projects_focus = cx.focus_handle();
+        let projects = projects.map(|projects| {
+            let rest = projects_focus.clone();
+            cx.new(|cx| ProjectsPage::new(projects, here, unsaved_project, rest, window, cx))
+        });
+        if let Some(projects) = &projects {
+            cx.observe(projects, |_, _, cx| cx.notify()).detach();
+        }
         let to_the_kept = kept.is_some().then(|| cx.weak_entity());
         let check = cx.new(|_| CheckPage::new(intents.clone(), to_the_kept));
         let unseen = seen.runs.as_ref().and_then(|turn| {
@@ -1360,6 +1387,8 @@ impl ChatWindow {
             kept_focus: cx.focus_handle(),
             agents,
             agents_focus,
+            projects,
+            projects_focus,
             checks: view.check.is_some(),
             runs,
             sent: view.sent,
@@ -1873,6 +1902,7 @@ impl ChatWindow {
             },
             setting: self.typed_setting(cx),
             agents: self.unsaved_agents(cx),
+            project: self.unsaved_project(cx),
             written_in: self.written_in(),
             written: self.in_the_box(cx),
             opened,
@@ -2165,6 +2195,10 @@ impl ChatWindow {
                 .map(|(folder, stand)| (folder_name(folder), stand))
                 .collect(),
             agents: self.agents.read(cx).typed_of(cx),
+            project: self
+                .projects
+                .as_ref()
+                .and_then(|projects| projects.read(cx).typed_of(cx)),
         }
     }
 
@@ -2712,6 +2746,11 @@ impl ChatWindow {
         self.turn_to(self.front.toggled(Front::Agents), window, cx);
     }
 
+    /// Opens the page with the projects, or goes back to the chat.
+    pub(super) fn toggle_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(self.front.toggled(Front::Projects), window, cx);
+    }
+
     /// Opens the page with the agents at the question about this one.
     pub(super) fn look_at_agent(
         &mut self,
@@ -2745,6 +2784,20 @@ impl ChatWindow {
         let tools = tools.map(|name| Arc::from(name.as_str())).collect();
         self.agents
             .update(cx, |agents, cx| agents.come_to(there, tools, cx));
+    }
+
+    /// Has the projects looked at again, and says to their page which agents
+    /// and which providers there are to name.
+    fn come_to_the_projects(&self, cx: &mut Context<Self>) {
+        let Some(projects) = &self.projects else {
+            return;
+        };
+        let agents = self.agents.read(cx).there_are().cloned();
+        let agents = agents.iter().flat_map(|list| list.iter());
+        let agents = agents.map(|found| (Arc::from(found.agent.name.as_str()), found.source));
+        let agents = agents.collect();
+        let listed = Arc::clone(&self.running.listed);
+        projects.update(cx, |projects, cx| projects.come_to(agents, listed, cx));
     }
 
     /// Has the page show what another turn sent, or the last one.
@@ -2797,6 +2850,7 @@ impl ChatWindow {
             }
             Front::Kept => self.come_to_the_kept(cx),
             Front::Agents => self.come_to_the_agents(cx),
+            Front::Projects => self.come_to_the_projects(cx),
         }
         self.focus_front(window, cx);
         cx.notify();
@@ -2826,6 +2880,11 @@ impl ChatWindow {
             Front::Agents => {
                 let focus = self.agents.read(cx).focus(cx);
                 window.focus(&focus, cx);
+            }
+            Front::Projects => {
+                let focus = self.projects.as_ref();
+                let focus = focus.map(|projects| projects.read(cx).focus(cx));
+                window.focus(focus.as_ref().unwrap_or(&self.projects_focus), cx);
             }
         }
     }
@@ -3108,6 +3167,11 @@ impl ChatWindow {
     /// one.
     pub(super) fn unsaved_agents(&self, cx: &App) -> Vec<Unsaved> {
         self.agents.read(cx).unsaved(cx)
+    }
+
+    /// The same of a project.
+    pub(super) fn unsaved_project(&self, cx: &App) -> Option<projects::Unsaved> {
+        self.projects.as_ref()?.read(cx).unsaved(cx)
     }
 
     /// The fields for a new value of `entry`, with the value it has in them
@@ -4887,6 +4951,10 @@ impl ChatWindow {
                 Some(kept.read(cx).reveal().scrolled().clone())
             }
             Front::Agents => Some(self.agents.read(cx).read_to().clone()),
+            Front::Projects => {
+                let projects = self.projects.as_ref()?;
+                Some(projects.read(cx).reveal().scrolled().clone())
+            }
             Front::Chat if self.listing => Some(self.models_scroll.clone()),
             Front::Chat if self.whom.open => Some(self.whom.scrolled.clone()),
             Front::Chat if self.skills.asks() => self.skills.read_to().cloned(),
@@ -6016,6 +6084,11 @@ impl ChatWindow {
                 self.agents
                     .update(cx, |agents, cx| agents.step_back(window, cx));
             }
+            Layer::ProjectBegun => {
+                if let Some(projects) = &self.projects {
+                    projects.update(cx, |projects, cx| projects.step_back(window, cx));
+                }
+            }
             Layer::Page => self.back_to_the_chat(window, cx),
             Layer::Reason => {
                 if let Some(asked) = self.writing_no(window, cx) {
@@ -6060,6 +6133,11 @@ impl ChatWindow {
                 self.front == Front::Settings && self.begun_in_view(cx).is_some()
             }
             Layer::AgentBegun => self.front == Front::Agents && self.agents.read(cx).has_begun(),
+            Layer::ProjectBegun => {
+                let projects = self.projects.as_ref();
+                self.front == Front::Projects
+                    && projects.is_some_and(|projects| projects.read(cx).has_begun())
+            }
             Layer::Page => self.front != Front::Chat,
             Layer::Reason => self.writing_no(window, cx).is_some(),
             Layer::Typed => {
@@ -6244,6 +6322,7 @@ impl ChatWindow {
                 }),
             )
             .children(self.way_to_the_kept(cx))
+            .children(self.way_to_the_projects(cx))
             .child(self.way_to_the_agents(cx))
             .children(self.ways_to_the_others(cx))
             .child(sidebar::panel(&shown, palette, cx))
@@ -6460,6 +6539,45 @@ impl ChatWindow {
             fills,
         };
         page::frame_with(&page, edges, body, palette, cx)
+    }
+
+    /// The way to the page with the projects.
+    fn way_to_the_projects(&self, cx: &Context<Self>) -> Option<gpui_kit::Div> {
+        let unsaved = self.projects.as_ref()?.read(cx).has_typed(cx);
+        let (says, tip) = if unsaved {
+            (format!("{} •", projects::NAME), projects::UNSAVED_TIP)
+        } else {
+            (projects::NAME.to_owned(), projects::WAY_IN_TIP)
+        };
+        let way = kept_button("projects", says.into(), tip)
+            .selected(self.front == Front::Projects)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_projects(window, cx)));
+        Some(h_flex().min_w_0().child(way))
+    }
+
+    /// The projects, in the place of the chat.
+    fn projects_pane(&self, palette: Palette, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let behind = self.behind();
+        let page = self.projects.as_ref()?;
+        let projects = page.read(cx);
+        let fills = projects.fills();
+        let body = div()
+            .max_w(size::FIGURES)
+            .when(fills, |body| body.flex_1().min_h_0())
+            .child(page.clone());
+        let page = page::Page {
+            id: "projects-page",
+            name: projects::NAME,
+            scroll: projects.reveal().scrolled(),
+            chat: behind.as_ref(),
+            focus: &self.projects_focus,
+        };
+        let edges = page::Edges {
+            bar: Some(projects.bar(palette)),
+            foot: projects.foot(palette, cx),
+            fills,
+        };
+        Some(page::frame_with(&page, edges, body, palette, cx))
     }
 
     /// The settings, in the place of the chat.
@@ -7115,6 +7233,11 @@ impl Render for ChatWindow {
                             .min_w_0()
                             .h_full()
                             .child(self.agents_pane(palette, cx)),
+                        Front::Projects => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(self.projects_pane(palette, cx)),
                         Front::Chat => v_flex()
                             .flex_1()
                             .min_w_0()

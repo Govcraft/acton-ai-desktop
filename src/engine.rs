@@ -58,6 +58,7 @@ use crate::opening::{self, Standing};
 use crate::own_model::{self, Comes, OpensHere, Starts};
 use crate::plan_first::Guard;
 use crate::program_end::{self, ProgramEnd};
+use crate::projects;
 use crate::roster::Roster;
 use crate::scripted::{self, Pace, ScriptedModel};
 use crate::servers::{self, Server};
@@ -189,6 +190,8 @@ pub struct Engine {
     agents: watch::Sender<AgentsView>,
     /// Where a window says what the person does with them.
     agents_asked: agents::Intents,
+    /// The projects, when it shares them with the engines of other folders.
+    projects: Option<projects::Bridge>,
     /// The settings actor, across its restarts.
     listing: SupervisedChild,
     /// The root of the app's own actors, which stops before the engine.
@@ -556,6 +559,9 @@ pub struct Launch {
     pub skills: Option<skills::Places>,
     /// Where the person and a project keep agents.
     pub agents: agents::Places,
+    /// The folder with the person's projects. The engines that share a
+    /// [`Home`] have them from it, so this is only looked at to start one.
+    pub projects: Option<PathBuf>,
     /// The person's own instructions, which the model is given with every
     /// message. `None` leaves it at the app's few words.
     pub own_instructions: Option<Arc<str>>,
@@ -590,6 +596,7 @@ impl Launch {
                 answers: None,
                 own: None,
             },
+            projects: None,
             own_instructions: None,
             home: None,
         }
@@ -879,6 +886,7 @@ impl Engine {
             memory: remembered,
             skills: places,
             agents: agents_in,
+            projects: _,
             own_instructions,
             home,
         } = launch;
@@ -1140,6 +1148,7 @@ impl Engine {
                 Some(home) => home.chats(),
                 None => OpenList::start(&runtime, &workspace).await?,
             };
+            let projects = home.as_ref().and_then(Shared::projects);
             let chats = list
                 .begin(Arc::new(ground), carried.unwrap_or_default(), for_now)
                 .await?;
@@ -1192,6 +1201,7 @@ impl Engine {
                     models_asked,
                     agents,
                     agents_asked,
+                    projects,
                     listing: listed,
                     workspace: (*workspace).clone(),
                     approvals,
@@ -1289,6 +1299,13 @@ impl Engine {
             intents: self.models_asked.clone(),
             feed: catalog::Feed::of(&self.catalog),
         }
+    }
+
+    /// The person's projects, and the way to change them. `None` for an
+    /// engine that shares nothing with others.
+    #[must_use]
+    pub fn projects(&self) -> Option<projects::Bridge> {
+        self.projects.clone()
     }
 
     /// The agents of the person and of the project, and the way to change
@@ -1784,6 +1801,7 @@ impl Ready {
             memory,
             skills: places,
             agents,
+            projects,
         } = background;
         // The chat's own model comes before the last pick.
         let Starts { with: picked, gone } = own_model::starts(
@@ -1915,6 +1933,7 @@ impl Ready {
             memory,
             skills: places,
             agents,
+            projects,
             own_instructions,
             home: None,
         };
@@ -1972,6 +1991,8 @@ pub struct Background {
     pub skills: Option<skills::Places>,
     /// Where the person and a project keep agents.
     pub agents: agents::Places,
+    /// The folder with the person's projects. With `None` there are none.
+    pub projects: Option<PathBuf>,
 }
 
 /// Which model to start the engine on.

@@ -48,15 +48,6 @@ pub const DROP: &str = "Drop what you changed? The file stays as it is.";
 /// The same for an agent that has no file yet.
 pub const DROP_NEW: &str = "Drop this new agent? What you typed is lost.";
 
-/// Said over the form while the file is not what it was.
-pub const CHANGED: &str = "Not saved: the file was changed outside the app since you opened it.";
-
-/// What the lines under that show.
-pub const DIFFERS: &str = "+ IS IN THE FILE NOW · − IS ONLY IN YOURS";
-
-/// Said over the form while the file is not there any more.
-pub const GONE: &str = "The file is not there any more. If you save, it is made again.";
-
 /// Whose agents these are, over them.
 pub const fn group(source: AgentSource) -> &'static str {
     match source {
