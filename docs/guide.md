@@ -576,19 +576,32 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 
 #### Projects
 
-A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. **Open** shows what its agents are at, and gives them more to do.
+A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. **Open** is where you give it work: you say in a conversation what the project needs, and see beside it what its agents are at.
 
 - Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folder as it is. A project with a task that waits, is at work, or is not merged, kept, thrown away or closed yet is not deleted, and the page says how many there are.
 - Change one in the **Form**, or as **Text**, which is the whole file. It works as it does for an agent: settings the app doesn't know stay, a file that was changed elsewhere is not overwritten, and what you typed stays until you save or drop it.
 - **Who works on it** is every agent of yours, or only the ones you pick.
 - **Who may see it** is every provider you have set up, or only the ones you pick. An agent whose model runs anywhere else then gets no task in the project, so its files are not sent there.
 - **Most all tasks together may use** and **Most each task may use** are limits in dollars, in tokens or in both. See [what the tasks may use](#what-the-tasks-may-use).
+- **Who you talk with** is the agent that answers in the project's conversation, and **How tasks start** is whether it asks you before each task. See [the conversation](#talking-with-a-project).
 - **Git worktrees** gives each task that changes files a copy of its own, so that agents work side by side. Without them, one task at a time changes files in your folder.
 - A line says so when a project's folder is not on this machine. No agent can work in it then.
 
+##### Talking with a project
+
+Open a project and write in its box what it needs, or how it stands. What answers there is its coordinator. It splits the work into tasks, hands them to the project's agents, hears when they are done, and tells you what came of it. You can write to it while it works.
+
+- **It starts tasks by itself, within limits.** Those are the project's limit, and eight tasks for each message of yours. In a project without a limit it asks before a task that goes to a provider outside this machine. So it does for a ninth task, and before it goes on with a task that you handed out yourself. With **Ask me each time** in the project's form it asks before every one.
+- **Such a question stands over the box**, with what the agent would be told. **Start it** says yes to this one. **Set a limit for the project…** has the project's file keep a limit, and it starts tasks within that without asking you. **No, and say…** tells it why not, or what to do instead. `F6` goes to the question, and `Enter` in the box never answers it.
+- **It can't do what is yours to do.** It has no way to merge, keep or throw away a change, to stop a task or to change a limit, and it reads the project's files without changing any.
+- **Stop everything** stops every agent of the project and its answer. What they did stays. Nothing is started from then on until you write to it again. **Stop answering** stops only its answer, and the agents go on.
+- **Its agent is yours to choose** in the project's form. An agent brings its role and its model with it. Without one, the model that your setup names first answers.
+- The tasks stand beside the conversation. In a narrow window, **Conversation** and **Tasks** switch between the two.
+- The conversation is kept, and is the one that `acton-ai project chat` opens in a terminal. One program has it open at a time.
+
 ##### Giving agents tasks
 
-Open a project and press **New task**. Say what is to be done, who does it, and whether the agent may change files. Each task is a chat of its own that the agent works in by itself, and several go on at once. You need not wait for it: go back to your chat, or hand out the next one.
+You can also hand out a task yourself. Open a project and press **New task**. Say what is to be done, who does it, and whether the agent may change files. Each task is a chat of its own that the agent works in by itself, and several go on at once. You need not wait for it: go back to your chat, or hand out the next one.
 
 - **An agent that may change files works in a git worktree of its own**, made from your folder as it is now, with what you have not committed. It changes files there without asking, and nothing of it is in your folder. Shell commands and tools that reach outside still ask. In a folder without git, or in a project without worktrees, it works in your folder and asks before each change.
 - **The list says how each stands**: which need you, which have answered, and which are working, waiting or not finished. **Projects** in the side column counts those that need you, or that are at work, from wherever you are.
@@ -604,7 +617,7 @@ Open a project and press **New task**. Say what is to be done, who does it, and 
 
 Agents that work by themselves can use a lot while you look away. A project's form has a limit for all its tasks together and one for each task. You can give a task a limit of its own in **New task**, or later with **Limit…** over its chat. An empty field sets no limit. When the agent asks something while you type a new limit, `F6` goes to its question, and **Limit…** then brings back what you typed.
 
-- **The list says what was used**, by all tasks and by each, next to the limit. "About" stands before it when the model's service did not say how much a request was, so the app had to estimate it.
+- **You see what was used**, by the whole project under its conversation and by each task in the list, next to the limit. What the conversation itself used counts too. "About" stands before it when the model's service did not say how much a request was, so the app had to estimate it.
 - **When a limit is used up, no further message goes to a model.** The task fails and says so. Press **Raise its limit…**, or **Raise the project's limit…**, and then **Try again**, or tell the agent how to go on. What it did so far is still there.
 - When the limit of the project is used up, tasks that have not begun wait, and begin by themselves once you raise it.
 - A limit stops the next request, not the one that is on its way, so a task can use a little more than its limit.

@@ -24,6 +24,7 @@ use acton_ai::clock::EventTime;
 use acton_ai::config::tool::ProposeSetting;
 use acton_ai::llm::StoodIn;
 use acton_ai::prelude::ActonAIError;
+use acton_ai::projects::work::TasksReported;
 use acton_ai::record::{ContextAt, SetupNews};
 use acton_ai::session::asked::AskedCall;
 use acton_ai::session::note::{self, AgentCall, Cost, Dollars, Tool};
@@ -205,6 +206,8 @@ struct Noticed {
     checked: Option<Checked>,
     /// Which skills changed before the question, as the model was told it.
     skills: Option<Arc<SkillsTold>>,
+    /// What became of tasks, as a project's coordinator was told it.
+    tasks: Option<Arc<TasksReported>>,
     /// What else the question went without.
     without: Arc<[WentWithout]>,
 }
@@ -224,8 +227,8 @@ pub struct Drawing {
     /// The proposal that is up, and since when.
     proposed: Option<(ProposalId, EventTime)>,
     noticed: HashMap<EntryId, Noticed>,
-    /// The rows with news of the project's memory or of the skills that
-    /// were taken in.
+    /// The rows with news of the project's memory, of the skills or of tasks
+    /// that were taken in.
     heard: HashSet<EntryId>,
     /// What the last question went without, as the engine listed it.
     without: Arc<[Without]>,
@@ -264,6 +267,7 @@ impl Drawing {
                     facts,
                     checked: row.memory.checked.clone(),
                     skills: row.skills.clone(),
+                    tasks: row.tasks.clone(),
                     without: Arc::clone(&row.without),
                 };
                 (noticed != Noticed::default()).then(|| (row.id.clone(), noticed))
@@ -416,6 +420,9 @@ impl Drawing {
                     What::SkillsChanged(changes) => {
                         noticed.skills = Some(Arc::new(changes.clone()));
                     }
+                    What::Reported(reported) => {
+                        noticed.tasks = Some(Arc::new(reported.clone()));
+                    }
                     _ => {}
                 }
                 self.settled = None;
@@ -552,6 +559,7 @@ impl Drawing {
             proposal,
             checked: noticed.and_then(|noticed| noticed.checked.clone()),
             skills_changed: noticed.and_then(|noticed| noticed.skills.clone()),
+            tasks: noticed.and_then(|noticed| noticed.tasks.clone()),
             without: noticed
                 .map(|noticed| Arc::clone(&noticed.without))
                 .unwrap_or_default(),
@@ -755,14 +763,17 @@ fn failure(view: &View) -> Option<&ActonAIError> {
 fn was_told(rows: &[row::Row]) -> bool {
     matches!(
         rows.last().map(|row| &row.what),
-        Some(What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_))
+        Some(What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_) | What::Reported(_))
     )
 }
 
 /// Whether the row is something that changed before a question and that the
 /// person is told of, too.
 fn is_news(row: &row::Row) -> bool {
-    matches!(row.what, What::MemoryChanged(_) | What::SkillsChanged(_))
+    matches!(
+        row.what,
+        What::MemoryChanged(_) | What::SkillsChanged(_) | What::Reported(_)
+    )
 }
 
 fn is_answer(row: &row::Row) -> bool {
@@ -781,8 +792,8 @@ pub fn known_of(rows: &[Row]) -> HashMap<EntryId, OfRow> {
 /// The finished rows.
 ///
 /// What the engine told the model gets no row. What changed in the
-/// project's memory or of the skills stands with the answer that comes
-/// after it, and any other note is not drawn.
+/// project's memory or of the skills, and what became of tasks, stands with
+/// the answer that comes after it, and any other note is not drawn.
 fn settled(
     rows: &[row::Row],
     known: &HashMap<EntryId, OfRow>,
@@ -888,6 +899,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
             unchanged: of.unchanged,
         },
         skills: noticed.and_then(|noticed| noticed.skills.clone()),
+        tasks: noticed.and_then(|noticed| noticed.tasks.clone()),
         without: noticed
             .map(|noticed| Arc::clone(&noticed.without))
             .unwrap_or_default(),
@@ -997,6 +1009,7 @@ mod tests {
             turn: turn.clone(),
             memory: news.map(MemoryChanges::read),
             skills: skills.map(SkillsTold::read),
+            reports: None,
             without,
         });
     }

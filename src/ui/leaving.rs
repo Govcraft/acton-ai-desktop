@@ -79,7 +79,7 @@ pub(super) struct Stakes<'a> {
     pub(super) project: Option<Option<String>>,
     /// Whether something is typed for an agent of a project and not sent.
     pub(super) to_agents: bool,
-    /// How many tasks agents are at. They go on in another engine, and end
+    /// How many agents work in projects. They go on in another engine, and end
     /// only with the app.
     pub(super) tasks: usize,
 }
@@ -183,16 +183,16 @@ fn typed_of(what: &str, names: &[Option<String>]) -> impl Iterator<Item = String
     })
 }
 
-/// What becomes of the tasks that agents are at.
+/// What becomes of what agents are at in projects.
 fn tasks(at_work: usize) -> Option<String> {
     let after = "What was done by then stays, and you can go on from there later.";
     match at_work {
         0 => None,
         1 => Some(format!(
-            "An agent is at work on a task of a project, and stops. {after}"
+            "An agent is at work in a project, and stops. {after}"
         )),
         many => Some(format!(
-            "Agents are at work on {many} tasks of your projects, and stop. {after}"
+            "{many} agents are at work in your projects, and stop. {after}"
         )),
     }
 }
@@ -346,7 +346,7 @@ mod tests {
         let [said] = said.as_slice() else {
             panic!("{said:?}");
         };
-        assert!(said.starts_with("Agents are at work on 2 tasks"), "{said}");
+        assert!(said.starts_with("2 agents are at work"), "{said}");
         let typed = Stakes {
             to_agents: true,
             ..stakes(&nothing)

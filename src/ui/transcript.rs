@@ -34,6 +34,7 @@ use super::plan;
 use super::press::Press;
 use super::proposal;
 use super::remembered;
+use super::reported;
 use super::sent;
 use super::skills;
 use super::turns::{self, Answer, Turn};
@@ -56,6 +57,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
         [
             remembered::line_before(row.memory.checked.as_ref(), palette),
             skills::line_before(row.skills.as_deref(), palette),
+            reported::before(row.tasks.as_deref(), palette),
             without(&row.without, palette),
             drawn(row, turn.number, tooling, palette),
             sources(row, palette),
@@ -103,6 +105,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(earlier.flatten())
                 .children(remembered::line_before(turn.checked(), palette))
                 .children(skills::line_before(turn.skills_changed(), palette))
+                .children(reported::before(turn.reported(), palette))
                 .children(without(turn.without(), palette))
                 .children(answer(turn, tooling, palette))
                 .children(settled.and_then(|row| sources(row, palette)))
@@ -122,7 +125,12 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                     turn.may_be_a_plan
                         .then(|| plan::offer(turn.number, tooling, palette)),
                 )
-                .children(turn.retry.map(|retry| again(retry, turn, tooling))),
+                .children(
+                    turn.retry
+                        // Nobody asked what began for news of tasks alone.
+                        .filter(|retry| *retry == Retry::TryAgain || !turn.is_for_news())
+                        .map(|retry| again(retry, turn, tooling)),
+                ),
         )
         .children(with_margin.then(|| margin(&turn.answer, tooling.of_a_task, palette)))
         .into_any_element()

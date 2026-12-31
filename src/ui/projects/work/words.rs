@@ -18,6 +18,48 @@ use crate::ui::projects::words::{LINE_MAX, place_of, sentence};
 /// What stands in the place of the tasks when there are none.
 pub const NONE: &str = "Nobody works on this project yet. Give an agent a task.";
 
+/// What stands in the box of the project's conversation.
+pub const TO_THE_LEAD: &str = "Give the project work, or ask how it stands";
+
+/// What the project's conversation is for, before anything was said in it.
+pub const ABOUT_THE_LEAD: &str = "Say what the project needs. It is split into tasks here, handed \
+     to the project's agents, and you are told what came of it. Only you merge, stop a task or \
+     change a limit.";
+
+/// What is said while it is opened.
+pub const OPENING: &str = "Opening the conversation…";
+
+/// What is said once the person stopped everything.
+pub const STOPPED: &str = "You stopped everything. It starts nothing more until you write here.";
+
+/// What is said while the conversation is open somewhere else.
+pub const LEAD_ELSEWHERE: &str = "This conversation is open in another program. Close it there to \
+     go on with it here.";
+
+/// What is said when it was closed.
+pub const LEAD_CLOSED: &str = "This conversation is closed.";
+
+/// Why the project's conversation was not opened.
+pub fn lead_not_opened(why: &NotDone) -> String {
+    match why {
+        NotDone::Said(TaskError::OpenElsewhere) => LEAD_ELSEWHERE.to_owned(),
+        NotDone::Said(TaskError::NoFolder) => {
+            "The project names no folder yet, so nobody can work on it.".to_owned()
+        }
+        NotDone::Said(why) => {
+            format!(
+                "The conversation was not opened. {}",
+                sentence(&why.to_string())
+            )
+        }
+        NotDone::NotShown(why) => {
+            format!("The conversation can't be shown. {}", sentence(why))
+        }
+        NotDone::Unknown => "The engine did not say whether the conversation opened.".to_owned(),
+        why @ NotDone::Folder(_) => not_done(why),
+    }
+}
+
 /// What is said while the tasks are read for the first time.
 pub const LOOKING: &str = "Looking for its tasks…";
 
@@ -242,13 +284,18 @@ fn no_folder(why: &NoFolder) -> String {
 }
 
 /// Where a chat would go that has not been there.
-pub fn new_place(at: &NewPlace) -> String {
+pub fn new_place(at: &NewPlace, is_the_lead: bool) -> String {
     let place = models::place_of(&at.answering.place);
     let place = place.map_or_else(
         || "a place that is not known here".to_owned(),
         |place| one_line(&format::whereabouts(&place), 80),
     );
-    format!("All that was said in this task would go to {place}, where it has not been yet.")
+    let of = if is_the_lead {
+        "this conversation"
+    } else {
+        "this task"
+    };
+    format!("All that was said in {of} would go to {place}, where it has not been yet.")
 }
 
 /// Where its tools work, for a question about a call. The top of the page

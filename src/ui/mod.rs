@@ -52,6 +52,7 @@ mod reading;
 mod reason;
 mod remedy;
 mod remembered;
+mod reported;
 mod reveal;
 mod scrolls;
 mod searching;

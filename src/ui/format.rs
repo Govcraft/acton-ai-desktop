@@ -3826,6 +3826,7 @@ mod tests {
             proposal: None,
             checked: None,
             skills_changed: None,
+            tasks: None,
             without: std::sync::Arc::default(),
             step: crate::chat::Step::Stopping,
             agents_waiting: 0,

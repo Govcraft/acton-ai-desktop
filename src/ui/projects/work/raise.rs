@@ -7,20 +7,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, EventEmitter, FocusHandle, Subscription, Window};
+use gpui_kit::{App, Context, Div, FocusHandle, Subscription, Window};
 
-use super::{Asked, Board, words};
+use super::{Asked, Board, FromBoard, words};
 use crate::tasks::{Done, NotDone, Order};
 use crate::theme::{Palette, space};
 use crate::ui::check::said;
 use crate::ui::kept_file::setting;
 use crate::ui::projects::limit;
 use crate::ui::sent;
-
-/// The person wants to change the project whose tasks are shown.
-pub(in crate::ui::projects) struct ChangesProject;
-
-impl EventEmitter<ChangesProject> for Board {}
 
 /// The new limit of a task, as it is typed.
 pub(super) struct Raising {
@@ -115,22 +110,30 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if came.is_ok() {
+        let is_it = |raising: &&mut Raising| raising.number == number;
+        let Err(why) = came else {
             self.set_aside = None;
+            if self.raising.as_mut().filter(is_it).is_some() {
+                self.leave_the_limit(window, cx);
+            }
+            return;
+        };
+        let why = words::not_done(&why);
+        if let Some(raising) = self.raising.as_mut().filter(is_it) {
+            raising.under_way = false;
+            raising.trouble = Some(why);
+            return;
         }
-        let raising = self.raising.as_mut().or(self.set_aside.as_mut());
-        let raising = raising.filter(|raising| raising.number == number);
-        match (raising, came) {
-            (Some(_), Ok(_)) => self.leave_the_limit(window, cx),
-            (Some(raising), Err(why)) => {
-                raising.under_way = false;
-                raising.trouble = Some(words::not_done(&why));
-            }
-            (None, Ok(_)) => {}
-            (None, Err(why)) => {
-                let says = format!("Task {number}: {}", words::not_done(&why));
-                self.tell(says, true);
-            }
+        // The agent asked something meanwhile, and the fields made room for
+        // that. The reason is said where the person looks now.
+        if let Some(aside) = self.set_aside.as_mut().filter(is_it) {
+            aside.under_way = false;
+            aside.trouble = Some(why.clone());
+        }
+        let says = format!("The limit of task {number} was not changed. {why}");
+        match self.page_mut(number) {
+            Some(page) => page.trouble = Some(says),
+            None => self.tell(says, true),
         }
     }
 
@@ -218,13 +221,16 @@ impl Board {
         (!all.is_empty()).then(|| v_flex().gap(space::S3).children(all))
     }
 
-    /// What all tasks of the project used, over the list of them.
+    /// What all tasks of the project used, under its conversation.
     pub(super) fn what_it_used(&self, spending: &Spending, palette: Palette) -> Option<Div> {
         if spending.is_used_up() {
             return Some(self.project_is_used_up(spending, palette));
         }
         let used = limit::used(spending)?;
-        Some(sent::quiet(format!("All tasks together: {used}."), palette))
+        Some(sent::quiet(
+            format!("{used} by the whole project."),
+            palette,
+        ))
     }
 
     fn project_is_used_up(&self, spending: &Spending, palette: Palette) -> Div {
@@ -232,7 +238,7 @@ impl Board {
             .label("Raise the project's limit…")
             .outline()
             .small()
-            .on_click(self.does(|_, _, cx| cx.emit(ChangesProject)));
+            .on_click(self.does(|_, _, cx| cx.emit(FromBoard::ChangesProject)));
         used_up("The project", spending, raises, palette)
     }
 }

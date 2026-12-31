@@ -19,10 +19,11 @@ use acton_ai::instructions::InstructionFilesConfig;
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::{ActonAI, ActonAIBuilder};
 use acton_ai::projects::FoundProject;
+use acton_ai::projects::work::coordinator::{AnswerStart, OpenCoordinator, StopAll};
 use acton_ai::projects::work::{
     HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
-    ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskSaid,
-    TaskStage, WatchTasks, WorkConfig, chats_of,
+    ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskRuns,
+    TaskSaid, TaskStage, WatchTasks, WorkConfig, chats_of,
 };
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::types::ChangeId;
@@ -33,7 +34,7 @@ use anyhow::Context as _;
 
 use super::chat::TaskChat;
 use super::id::OrderId;
-use super::state::{Differs, Done, NotDone, Order, TasksView};
+use super::state::{COORDINATOR, Differs, Done, NotDone, Order, TasksView};
 use super::{Bridge, Places};
 use crate::agents;
 use crate::diff::Rows;
@@ -367,7 +368,7 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
             let Moved { key, now } = ctx.message().clone();
             // A chat goes with the run it is of.
             actor.model.chats.retain(|(of, number), chat| {
-                let runs = now.task(*number).and_then(|task| task.runs.as_ref());
+                let runs = runs_of(&now, *number);
                 *of != key || runs.is_some_and(|runs| chat.is_of(runs))
             });
             if let Some(start) = &actor.model.start {
@@ -422,6 +423,14 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
         actor.model.stopping.cancel();
         Reply::ready()
     });
+}
+
+/// The chat of a task or of the coordinator, while it is open.
+fn runs_of(project: &ProjectView, number: u32) -> Option<&TaskRuns> {
+    if number == COORDINATOR {
+        return project.coordinator.as_ref()?.runs.as_ref();
+    }
+    project.task(number)?.runs.as_ref()
 }
 
 fn has_come(actor: &Running, id: OrderId, came: Result<Done, NotDone>) {
@@ -687,6 +696,16 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
                 let settling = work.ask_with_timeout(SettleTask { number, how }, WITHIN);
                 said(settling.await)
             }
+            Order::AnswerStart(question, answer) => {
+                let id = question;
+                let answered = work.ask_with_timeout(AnswerStart { id, answer }, WITHIN);
+                // One that was not open any more is gone from the view.
+                answered.await.map(|_| Done::Heard).map_err(unknown)
+            }
+            Order::StopAll => {
+                let stopped = work.ask_with_timeout(StopAll, WITHIN).await;
+                stopped.map(|_| Done::Heard).map_err(unknown)
+            }
             Order::Look(number) => looked(&work, number).await,
             Order::Read {
                 number,
@@ -777,7 +796,7 @@ async fn hand_out(work: &ActorHandle, order: HandOut) -> Result<Done, NotDone> {
     Ok(Done::Task(Box::new(task)))
 }
 
-/// Opens a task's chat, and has it shown by `chat` where that is over the
+/// Opens a task's chat or the coordinator's, and has it shown by `chat` where that is over the
 /// same run of the task.
 async fn opened(
     start: &Start,
@@ -786,8 +805,13 @@ async fn opened(
     agreed: bool,
     chat: Option<TaskChat>,
 ) -> Result<TaskChat, NotDone> {
-    let opened = work.ask_with_timeout(OpenTask { number, agreed }, WITHIN);
-    let runs = opened.await.map_err(unknown)?.result?;
+    let runs = if number == COORDINATOR {
+        let opened = work.ask_with_timeout(OpenCoordinator { agreed }, WITHIN);
+        opened.await.map_err(unknown)?.result?
+    } else {
+        let opened = work.ask_with_timeout(OpenTask { number, agreed }, WITHIN);
+        opened.await.map_err(unknown)?.result?
+    };
     if let Some(chat) = chat.filter(|chat| chat.is_of(&runs)) {
         return Ok(chat);
     }

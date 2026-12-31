@@ -522,6 +522,8 @@ impl ProjectsPage {
             .child(self.folders(editing, palette, cx))
             .child(self.team(editing, palette, cx))
             .child(self.providers(editing, palette, cx))
+            .child(self.coordinator(editing, palette, cx))
+            .child(self.starts(editing, palette, cx))
             .child(self.at_once(editing, palette, cx))
             .child(self.reveal.part(
                 LIMITS,
@@ -706,6 +708,65 @@ impl ProjectsPage {
             Some(_) => "An agent whose model runs anywhere else gets no task here.",
         };
         setting("WHO MAY SEE IT", about, row, palette)
+    }
+
+    /// Who the person talks with on the project's page.
+    fn coordinator(&self, editing: &Editing, palette: Palette, cx: &Context<Self>) -> Div {
+        let picked = editing.form.coordinator.as_deref();
+        let is_here = self.is_about_here(&editing.form);
+        let known = self.agents.iter();
+        let known = known.filter(|(_, source)| is_here || *source == AgentSource::Own);
+        let known: Vec<Arc<str>> = known.map(|(name, _)| Arc::clone(name)).collect();
+        // One that the file names and that is not there can be seen.
+        let other = picked.filter(|picked| known.iter().all(|name| **name != **picked));
+        let other = other.map(Arc::from);
+        let row = std::iter::once(None)
+            .chain(known.into_iter().chain(other).map(Some))
+            .map(|agent| {
+                let name = agent.as_deref();
+                let id = name.map_or_else(|| "none".to_owned(), |name| format!("agent-{name}"));
+                let says = name.map_or_else(
+                    || "No agent in particular".to_owned(),
+                    |name| one_line(name, 60),
+                );
+                let button = Button::new(SharedString::from(format!("project-coordinator-{id}")))
+                    .label(says)
+                    .small();
+                let is_picked = picked == name;
+                one_of(button, is_picked, palette).on_click(cx.listener(move |this, _, _, cx| {
+                    let agent = agent.as_deref().map(str::to_owned);
+                    this.change(|form| form.coordinator = agent, cx);
+                }))
+            });
+        setting(
+            "WHO YOU TALK WITH",
+            "It splits the work into tasks and hands them out. An agent brings its own model and \
+             role. It counts from the next time the conversation is opened.",
+            h_flex().flex_wrap().gap(space::S3).children(row),
+            palette,
+        )
+    }
+
+    /// Whether it starts tasks by itself.
+    fn starts(&self, editing: &Editing, palette: Palette, cx: &Context<Self>) -> Div {
+        let way = |id: &'static str, name: &'static str, asks: bool| {
+            let button = Button::new(id).label(name).small();
+            one_of(button, editing.form.coordinator_asks == asks, palette).on_click(cx.listener(
+                move |this, _, _, cx| this.change(|form| form.coordinator_asks = asks, cx),
+            ))
+        };
+        let row = h_flex()
+            .flex_wrap()
+            .gap(space::S3)
+            .child(way("project-starts", "By itself", false))
+            .child(way("project-asks", "Ask me each time", true));
+        let about = if editing.form.coordinator_asks {
+            "You say yes to each task before an agent begins with it."
+        } else {
+            "Up to eight tasks for each message of yours, within the limit below. Without a limit \
+             it asks before a task that goes to a provider outside this machine."
+        };
+        setting("HOW TASKS START", about, row, palette)
     }
 
     /// How many tasks are at work at the same time.

@@ -266,7 +266,9 @@ impl Board {
                             .label("Back to the project")
                             .ghost()
                             .small()
-                            .on_click(self.does(Self::step_back)),
+                            .on_click(self.does(|this, window, cx| {
+                                this.step_back(window, cx);
+                            })),
                     ),
             )
     }

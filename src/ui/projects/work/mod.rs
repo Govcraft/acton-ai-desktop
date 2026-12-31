@@ -1,5 +1,5 @@
-//! One project, opened: its tasks by what they need, giving an agent a new
-//! one, and the chat of a task.
+//! One project, opened: the conversation with its coordinator, its tasks by
+//! what they need, giving an agent a new one, and the chat of a task.
 //!
 //! The page draws what the app's actor for the tasks publishes
 //! ([`TasksView`]) and sends back what the person does. What is typed here
@@ -8,7 +8,9 @@
 mod change;
 mod change_words;
 mod form;
+mod lead;
 mod raise;
+mod start;
 mod task;
 mod words;
 
@@ -16,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use acton_ai::accounting::Allowance;
 use acton_ai::agents::AgentSource;
 use acton_ai::projects::FoundProject;
 use acton_ai::projects::work::{ProjectView, TaskNow, TaskStage, TaskView};
@@ -24,11 +27,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, FocusHandle, SharedString, Task, WeakEntity, Window,
-    div,
+    AnyElement, App, ClickEvent, Context, Div, EventEmitter, FocusHandle, SharedString, Task,
+    WeakEntity, Window, div,
 };
 
-use crate::tasks::{Bridge, Done, Intent, Intents, NotDone, Order, OrderId, TasksView};
+use crate::tasks::{
+    Bridge, COORDINATOR, Done, Intent, Intents, NotDone, Order, OrderId, TasksView,
+};
 use crate::theme::{self, Palette, Type, Typeset as _, space};
 use crate::trust::shown::one_line;
 use crate::ui::check::said;
@@ -40,13 +45,10 @@ use crate::ui::{chrome, sent};
 
 use change::ChangePage;
 use form::Form;
-pub(super) use raise::ChangesProject;
 use raise::Raising;
+use start::StartAsked;
 use task::TaskPage;
 pub(super) use words::count;
-
-/// What came of the last thing that was asked for, over the tasks.
-const NEWS: &str = "work-news";
 
 /// How much is shown of what was typed too late. Copying takes all of it.
 const UNSENT_MAX: usize = 400;
@@ -72,12 +74,22 @@ impl Default for Draft {
     }
 }
 
+/// What the page asks of the one it stands on, which has the projects' files.
+pub(super) enum FromBoard {
+    /// The person wants to change the project whose tasks are shown.
+    ChangesProject,
+    /// All its tasks together may use this much from now on.
+    HasLimit(Allowance),
+}
+
+impl EventEmitter<FromBoard> for Board {}
+
 /// What is typed on this page and was not sent, of all projects.
 #[derive(Clone, Debug, Default)]
 pub(in crate::ui) struct Drafts {
     /// New tasks, by the key of their project.
     new: HashMap<Arc<str>, Draft>,
-    /// What was typed to the agent of a task.
+    /// What was typed to the agent of a task, or to the coordinator.
     said: HashMap<(Arc<str>, u32), String>,
     /// What the commit of a task's change is to say. It is no message to
     /// anybody, so nobody is asked before it goes with the app.
@@ -145,6 +157,10 @@ enum Asked {
     Read(u32, ChangeId, PathBuf),
     /// What the person decided about its change.
     Settle(u32),
+    /// Whether the coordinator may start something.
+    Start,
+    /// That everything stops.
+    StopAll,
 }
 
 /// A project that is open.
@@ -159,11 +175,18 @@ pub(super) struct Board {
     /// The task that is typed. The list or a task without one.
     form: Option<Form>,
     task: Option<TaskPage>,
+    /// The project's own conversation. It is there from the start.
+    lead: Option<TaskPage>,
+    /// What the coordinator asks to start.
+    start: Option<StartAsked>,
+    /// Whether the tasks are in front of the conversation, where a window has
+    /// no room for both.
+    shows_tasks: bool,
     /// The change of a task, in front of its chat.
     change: Option<ChangePage>,
     asked: Vec<(OrderId, Asked)>,
-    /// The orders that opened the chat of the task, or are to.
-    looks: Vec<OrderId>,
+    /// The orders that opened the chat of a page, or are to, with its number.
+    looks: Vec<(OrderId, u32)>,
     /// What came of the last thing, and whether it went wrong.
     news: Option<(String, bool)>,
     /// What a task may use from now on, as the person types it.
@@ -210,8 +233,8 @@ impl Board {
                 }
             }
         });
-        cx.on_release(|this, _| this.leave_the_task()).detach();
-        Self {
+        cx.on_release(|this, _| this.leaves(|_| true)).detach();
+        let mut this = Self {
             intents,
             view,
             key: Arc::from(project.key.as_str()),
@@ -220,6 +243,9 @@ impl Board {
             drafts,
             form: None,
             task: None,
+            lead: None,
+            start: None,
+            shows_tasks: false,
             change: None,
             asked: Vec::new(),
             looks: Vec::new(),
@@ -230,16 +256,51 @@ impl Board {
             rest,
             me: cx.weak_entity(),
             _feed: listening,
+        };
+        this.lead = Some(this.new_page(COORDINATOR, words::TO_THE_LEAD, window, cx));
+        this.follow(COORDINATOR);
+        this.follow_the_starts(window, cx);
+        this
+    }
+
+    /// The page with this number, where it is open.
+    fn page(&self, number: u32) -> Option<&TaskPage> {
+        let page = if number == COORDINATOR {
+            &self.lead
+        } else {
+            &self.task
+        };
+        page.as_ref().filter(|page| page.number == number)
+    }
+
+    fn page_mut(&mut self, number: u32) -> Option<&mut TaskPage> {
+        let page = if number == COORDINATOR {
+            &mut self.lead
+        } else {
+            &mut self.task
+        };
+        page.as_mut().filter(|page| page.number == number)
+    }
+
+    /// The page that is seen, or that a change stands in front of.
+    fn in_front(&self) -> Option<&TaskPage> {
+        if self.form.is_some() {
+            return None;
         }
+        self.task.as_ref().or(self.lead.as_ref())
     }
 
     pub(super) const fn reveal(&self) -> &Reveal {
         &self.reveal
     }
 
-    /// Whether a chat is shown, which scrolls by itself.
+    /// Whether a chat or the project's own page is shown, whose parts scroll
+    /// by themselves.
     pub(super) fn fills(&self) -> bool {
-        self.change.is_none() && self.task.as_ref().is_some_and(TaskPage::has_chat)
+        !self.has_begun()
+            || (self.form.is_none()
+                && self.change.is_none()
+                && self.task.as_ref().is_some_and(TaskPage::has_chat))
     }
 
     /// What this is open for.
@@ -260,8 +321,8 @@ impl Board {
         if let Some(form) = &self.form {
             drafts.keep_new(&self.key, form.draft(cx));
         }
-        if let Some(task) = &self.task {
-            drafts.keep_said(&self.key, task.number, task.typed(cx));
+        for page in self.task.iter().chain(&self.lead) {
+            drafts.keep_said(&self.key, page.number, page.typed(cx));
         }
         if let Some(change) = &self.change {
             let task = (Arc::clone(&self.key), change.number);
@@ -277,42 +338,51 @@ impl Board {
         self.intents.send(Intent::Show(project));
     }
 
-    /// Whether something is in front of the list of tasks.
+    /// Whether something is in front of the project's own page.
     pub(super) const fn has_begun(&self) -> bool {
         self.form.is_some() || self.task.is_some() || self.change.is_some()
     }
 
-    /// Goes back to the list of tasks. What was typed stays with the page.
-    pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Goes one step back, to the project's own page in the end. What was
+    /// typed stays with the page. Says whether there was something to go back
+    /// from.
+    pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.change.is_some() {
             self.leave_change(window, cx);
-            return;
+            return true;
         }
         if self.raising.is_some() {
             self.leave_the_limit(window, cx);
-            return;
+            return true;
         }
-        let leaves_a_no = self
-            .task
-            .as_ref()
-            .and_then(|task| task.writing_no(window, cx));
-        if let Some(asked) = leaves_a_no {
-            self.leave_no(&asked, window, cx);
-            return;
+        let page = self.in_front();
+        let leaves_a_no = page.and_then(|page| Some((page.number, page.writing_no(window, cx)?)));
+        if let Some((number, asked)) = leaves_a_no {
+            self.leave_no(number, &asked, window, cx);
+            return true;
+        }
+        if !self.has_begun() {
+            return self.leaves_a_start(window, cx);
         }
         self.drafts = self.drafts(cx);
         self.form = None;
         self.leave_the_task();
         self.reveal.rewind();
-        window.focus(&self.rest, cx);
+        self.to_the_box(window, cx);
         cx.notify();
+        true
     }
 
     fn leave_the_task(&mut self) {
         self.task = None;
         self.raising = None;
         self.set_aside = None;
-        for look in self.looks.drain(..) {
+        self.leaves(|number| number != COORDINATOR);
+    }
+
+    /// Stops looking at the chats of these pages.
+    fn leaves(&mut self, which: impl Fn(u32) -> bool) {
+        for (look, _) in self.looks.extract_if(.., |(_, number)| which(*number)) {
             self.intents.send(Intent::Leave(look));
         }
     }
@@ -325,8 +395,8 @@ impl Board {
             return raising.focus(cx);
         }
         let form = self.form.as_ref().map(|form| form.focus(cx));
-        let task = || self.task.as_ref().map(|task| task.focus(cx));
-        form.or_else(task).unwrap_or_else(|| self.rest.clone())
+        let page = || self.in_front().map(|page| page.focus(cx));
+        form.or_else(page).unwrap_or_else(|| self.rest.clone())
     }
 
     fn does(
@@ -353,8 +423,8 @@ impl Board {
     /// The same for something that follows from what the person did.
     fn ask_quietly(&mut self, order: Order, asked: Asked) {
         let id = self.intents.make(&self.key, order);
-        if matches!(asked, Asked::Open(_)) {
-            self.looks.push(id.clone());
+        if let Asked::Open(number) = asked {
+            self.looks.push((id.clone(), number));
         }
         self.asked.push((id, asked));
     }
@@ -376,7 +446,16 @@ impl Board {
                 None => self.asked.push((id, asked)),
             }
         }
-        self.follow_the_task();
+        for number in self
+            .task
+            .as_ref()
+            .map(|page| page.number)
+            .into_iter()
+            .chain([COORDINATOR])
+        {
+            self.follow(number);
+        }
+        self.follow_the_starts(window, cx);
         self.follow_the_change();
         self.give_back_unsent(window, cx);
         cx.notify();
@@ -445,7 +524,7 @@ impl Board {
         match (asked, came) {
             (Asked::HandOut, Ok(Done::Task(task))) => {
                 if self.form.take().is_some() {
-                    window.focus(&self.rest, cx);
+                    self.to_the_box(window, cx);
                 }
                 self.drafts.new.remove(&self.key);
                 self.tell(format!("Handed out as task {}.", task.number), false);
@@ -461,14 +540,14 @@ impl Board {
             (Asked::Limit(number), came) => self.limited(*number, came, window, cx),
             (Asked::Of(number), Err(why)) => {
                 let says = words::not_done(&why);
-                match self.task.as_mut().filter(|task| task.number == *number) {
+                match self.page_mut(*number) {
                     Some(task) => task.refused(says),
                     None => self.tell(says, true),
                 }
             }
+            (Asked::Start | Asked::StopAll, Err(why)) => self.tell(words::not_done(&why), true),
             (Asked::Of(number), Ok(_)) => {
-                let task = self.task.as_mut().filter(|task| task.number == *number);
-                if let Some(task) = task {
+                if let Some(task) = self.page_mut(*number) {
                     task.done();
                 }
             }
@@ -478,7 +557,6 @@ impl Board {
 
     fn tell(&mut self, says: String, wrong: bool) {
         self.news = Some((says, wrong));
-        self.reveal.show(NEWS);
     }
 
     /// The name of the project and the ways on, which stay in sight.
@@ -495,6 +573,30 @@ impl Board {
         } else {
             name
         };
+        let begins = self.form.is_none().then(|| {
+            Button::new("work-new")
+                .label("New task")
+                .outline()
+                .small()
+                .disabled(self.tasks().is_none())
+                .on_click(self.does(Self::begin_a_task))
+        });
+        // It stays in sight for as long as something goes on.
+        let goes_on = self
+            .tasks()
+            .is_some_and(|view| view.is_under_way() && !view.is_stopped);
+        let stops = (goes_on && self.form.is_none()).then(|| {
+            Button::new("work-stop-all")
+                .label("Stop everything")
+                .tooltip("Stops every agent. What they did stays, and nothing is started until you write.")
+                .outline()
+                .small()
+                .disabled(self.asked.iter().any(|(_, asked)| matches!(asked, Asked::StopAll)))
+                .on_click(self.does(|this, _, cx| {
+                    this.ask(Order::StopAll, Asked::StopAll);
+                    cx.notify();
+                }))
+        });
         h_flex()
             .gap(space::S5)
             .justify_between()
@@ -505,14 +607,13 @@ impl Board {
                     .typeset(Type::UI_STRONG)
                     .child(name),
             )
-            .children(self.form.is_none().then(|| {
-                Button::new("work-new")
-                    .label("New task")
-                    .primary()
-                    .small()
-                    .disabled(self.tasks().is_none())
-                    .on_click(self.does(Self::begin_a_task))
-            }))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(space::S3)
+                    .children(stops)
+                    .children(begins),
+            )
             .into_any_element()
     }
 
@@ -532,7 +633,8 @@ impl Board {
     }
 
     /// One task of the list, with what can be done to it from here.
-    fn row(&self, view: &TaskView, palette: Palette) -> Div {
+    /// In a narrow column the buttons stand under it.
+    fn row(&self, view: &TaskView, is_narrow: bool, palette: Palette) -> Div {
         let number = view.task.number;
         let part = words::Part::of(view);
         let title = one_line(&view.task.title, LINE_MAX);
@@ -590,10 +692,11 @@ impl Board {
             .border_t_1()
             .border_color(palette.line)
             .child(
-                h_flex()
-                    .gap(space::S5)
-                    .items_start()
-                    .justify_between()
+                div()
+                    .flex()
+                    .when(is_narrow, gpui_kit::Styled::flex_col)
+                    .gap(if is_narrow { space::S2 } else { space::S5 })
+                    .when(!is_narrow, |row| row.items_start().justify_between())
                     .child(
                         v_flex()
                             .min_w_0()
@@ -609,6 +712,7 @@ impl Board {
                     .child(
                         h_flex()
                             .flex_none()
+                            .flex_wrap()
                             .gap(space::S3)
                             .children(begins)
                             .children(raises)
@@ -619,13 +723,9 @@ impl Board {
     }
 
     /// The tasks by what they need, and what there is to know of the project.
-    fn list(&self, palette: Palette) -> Div {
+    fn list(&self, is_narrow: bool, palette: Palette) -> Div {
         let project = &self.project.project;
         let home = chrome::home();
-        let news = self.news.as_ref().map(|(says, wrong)| {
-            let color = if *wrong { palette.warn } else { palette.ok };
-            self.reveal.part(NEWS, said(says.clone(), color))
-        });
         let goal = project.goal.as_deref().map(|goal| {
             let goal = one_line(goal, LINE_MAX);
             div().typeset(Type::UI).child(goal)
@@ -647,7 +747,9 @@ impl Board {
                 .iter()
                 .filter(|task| words::Part::of(task) == part);
             // The newest of what is over is what the person looks for.
-            let mut rows: Vec<_> = tasks.map(|task| self.row(task, palette)).collect();
+            let mut rows: Vec<_> = tasks
+                .map(|task| self.row(task, is_narrow, palette))
+                .collect();
             if part == words::Part::Over {
                 rows.reverse();
             }
@@ -673,8 +775,6 @@ impl Board {
         v_flex()
             .gap(space::S6)
             .child(about)
-            .children(self.what_it_used(&view.spending, palette))
-            .children(news)
             .children(self.came_too_late(None, palette))
             .children(nothing.then(|| said(words::NONE, palette.text)))
             .children(parts)
@@ -706,7 +806,7 @@ fn there_are(
 }
 
 impl Render for Board {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
         if let Some(form) = &self.form {
             return self.form(form, palette);
@@ -716,7 +816,7 @@ impl Render for Board {
         }
         match &self.task {
             Some(task) => self.task_body(task, palette, cx),
-            None => self.list(palette),
+            None => self.home(window.viewport_size().width, palette, cx),
         }
     }
 }

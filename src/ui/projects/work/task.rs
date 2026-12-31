@@ -1,6 +1,10 @@
 //! A task, opened: how it stands, its chat with the questions in it, and the
 //! box to say something to its agent.
 //!
+//! The project's own conversation, with its coordinator, is a page like that
+//! too, under the number [`COORDINATOR`]. What is about the task and not
+//! about its chat is not in it: see [`super::lead`].
+//!
 //! The chat is drawn as any other ([`transcript`]). What its buttons are for
 //! is done here ([`Presses`]), because the chat of a task has a front of its
 //! own and no window.
@@ -26,7 +30,7 @@ use super::{Asked as For, Board, change, raise, words};
 use crate::chat::state::OPENS_AFTER;
 use crate::chat::{Answer, ChatView, EntryId, Intent as ChatIntent, Verdict};
 use crate::instructions;
-use crate::tasks::{Done, NotDone, Order, TaskChat};
+use crate::tasks::{COORDINATOR, Done, NotDone, Order, TaskChat};
 use crate::theme::{self, Palette, Type, Typeset as _, size, space};
 use crate::trust::shown::one_line;
 use crate::typed;
@@ -40,7 +44,7 @@ use crate::ui::turns::{self, Turn};
 use crate::ui::window::FileAsked;
 use crate::ui::{alone, chrome, format, guidance, queued, sent, transcript};
 
-/// A task that is open on the page.
+/// A task that is open on the page, or the project's own conversation.
 pub(super) struct TaskPage {
     pub(super) number: u32,
     /// Whether its chat is to be opened as soon as it can be.
@@ -50,18 +54,18 @@ pub(super) struct TaskPage {
     /// Whether its worktree was found to be gone.
     is_gone: bool,
     /// What the person is asked before the chat goes to somebody new.
-    asks_to_go: Option<String>,
-    chat: Option<Shown>,
+    pub(super) asks_to_go: Option<String>,
+    pub(super) chat: Option<Shown>,
     /// What is typed to the agent.
-    words: Entity<TextareaState>,
+    pub(super) words: Entity<TextareaState>,
     _events: Subscription,
 }
 
 /// The chat of a task, as it is drawn.
-struct Shown {
+pub(super) struct Shown {
     chat: Box<TaskChat>,
-    view: ChatView,
-    turns: Rc<[Turn]>,
+    pub(super) view: ChatView,
+    pub(super) turns: Rc<[Turn]>,
     /// The top of the page is the first of its items, and the turns follow.
     scroller: Entity<MessageScrollerState>,
     /// The calls that the person opened, and what they want to see all of.
@@ -124,7 +128,7 @@ impl TaskPage {
 
 impl Shown {
     /// Whether an answer is on its way.
-    fn is_working(&self) -> bool {
+    pub(super) fn is_working(&self) -> bool {
         self.view.live.is_some() || self.view.running.is_some()
     }
 
@@ -191,7 +195,8 @@ fn can_open(task: &TaskView) -> bool {
 impl Board {
     /// What there is to read by page.
     pub(in crate::ui::projects) fn read_to(&self) -> Option<ScrollHandle> {
-        let Some(shown) = self.chat().filter(|_| self.change.is_none()) else {
+        let shown = self.in_front().and_then(|page| page.chat.as_ref());
+        let Some(shown) = shown.filter(|_| self.change.is_none()) else {
             return Some(self.reveal.scrolled().clone());
         };
         shown.file_asked.as_ref().map(|asked| asked.read.clone())
@@ -204,7 +209,10 @@ impl Board {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let Some(shown) = self.task.as_ref().and_then(|page| page.chat.as_ref()) else {
+        if self.go_to_a_start(window, cx) {
+            return true;
+        }
+        let Some(shown) = self.in_front().and_then(|page| page.chat.as_ref()) else {
             return false;
         };
         let file = shown.file_asked.as_ref().map(|asked| &asked.focus);
@@ -219,14 +227,18 @@ impl Board {
         let Some(question) = asked.or_else(|| file.cloned()) else {
             return false;
         };
-        // It is behind what the task changed, and behind the new limit.
+        let asks = shown.turns.last().is_some_and(Turn::asks);
+        let asks_in = asks.then(|| shown.scroller.clone());
+        // It is behind what the task changed, and behind the new limit. On a
+        // narrow window the conversation can be behind the tasks.
         self.change = None;
+        self.shows_tasks = false;
         if let Some(raising) = self.raising.take() {
             self.set_aside = Some(raising);
         }
         let was_there = question.is_focused(window);
-        if !was_there && shown.turns.last().is_some_and(Turn::asks) {
-            shown.scroller.update(cx, |it, cx| it.scroll_to_end(cx));
+        if !was_there && let Some(scroller) = asks_in {
+            scroller.update(cx, |it, cx| it.scroll_to_end(cx));
         }
         let to = if was_there { self.focus(cx) } else { question };
         window.focus(&to, cx);
@@ -237,32 +249,34 @@ impl Board {
         self.tasks().and_then(|view| view.task(number))
     }
 
-    /// Opens the page of a task.
-    pub(super) fn show_task(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+    /// A page with nothing on it yet but the box, with what was typed there
+    /// before.
+    pub(super) fn new_page(
+        &self,
+        number: u32,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TaskPage {
         let typed = self.drafts.said.get(&(Arc::clone(&self.key), number));
         let typed = typed.cloned().unwrap_or_default();
         let words = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
-                .placeholder("Say something to the agent")
+                .placeholder(placeholder)
                 .submit_on_enter(true)
         });
-        let events =
-            cx.subscribe_in(
-                &words,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.say(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                },
-            );
+        let events = cx.subscribe_in(
+            &words,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.say(number, window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
         words.update(cx, |field, cx| field.set_value(typed, window, cx));
-        self.news = None;
-        self.raising = None;
-        self.set_aside = None;
-        self.reveal.rewind();
-        self.task = Some(TaskPage {
+        TaskPage {
             number,
             wants: true,
             trouble: None,
@@ -271,39 +285,71 @@ impl Board {
             chat: None,
             words,
             _events: events,
-        });
-        self.follow_the_task();
+        }
+    }
+
+    /// Opens the page of a task.
+    pub(super) fn show_task(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.news = None;
+        self.raising = None;
+        self.set_aside = None;
+        self.reveal.rewind();
+        self.task = Some(self.new_page(number, "Say something to the agent", window, cx));
+        self.follow(number);
         let focus = self.focus(cx);
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    /// Has the chat of the task on the page opened, once that can be.
-    pub(super) fn follow_the_task(&mut self) {
-        let Some(page) = self.task.as_ref().filter(|page| page.wants) else {
+    /// Whether the chat of a page is open in the engine.
+    pub(super) fn runs(&self, number: u32) -> bool {
+        if number == COORDINATOR {
+            let own = self.tasks().and_then(|view| view.coordinator.as_ref());
+            return own.is_some_and(|own| own.runs.is_some());
+        }
+        self.task_now(number)
+            .is_some_and(|task| task.runs.is_some())
+    }
+
+    /// Whether the chat of a page can be opened now.
+    pub(super) fn can_be_opened(&self, number: u32) -> bool {
+        if number == COORDINATOR {
+            return self.tasks().is_some_and(|view| {
+                let own = view.coordinator.as_ref();
+                own.is_none_or(|own| {
+                    !matches!(
+                        own.now,
+                        TaskNow::Elsewhere | TaskNow::Stopping | TaskNow::Starting
+                    )
+                })
+            });
+        }
+        self.task_now(number).is_some_and(can_open)
+    }
+
+    /// Has the chat of a page opened, once that can be.
+    pub(super) fn follow(&mut self, number: u32) {
+        let Some(page) = self.page(number).filter(|page| page.wants) else {
             return;
         };
-        let number = page.number;
-        let task = self.task_now(number);
-        let runs = task.is_some_and(|task| task.runs.is_some());
-        let is_open = (page.chat.is_some() && runs) || page.asks_to_go.is_some();
-        if !is_open && !self.is_busy(number) && task.is_some_and(can_open) {
+        let is_open = (page.chat.is_some() && self.runs(number)) || page.asks_to_go.is_some();
+        if !is_open && !self.is_busy(number) && self.can_be_opened(number) {
             // Why it was closed, if it was, is still to be read.
-            let trouble = self.task.as_mut().and_then(|page| page.trouble.take());
+            let trouble = self.page_mut(number).and_then(|page| page.trouble.take());
             self.open_chat(number, false);
-            if let Some(page) = &mut self.task {
+            if let Some(page) = self.page_mut(number) {
                 page.trouble = trouble;
             }
         }
     }
 
-    fn open_chat(&mut self, number: u32, agreed: bool) {
-        if let Some(page) = &mut self.task {
+    pub(super) fn open_chat(&mut self, number: u32, agreed: bool) {
+        if let Some(page) = self.page_mut(number) {
             page.wants = false;
             page.trouble = None;
             page.asks_to_go = None;
         }
-        self.ask(Order::Open { number, agreed }, For::Open(number));
+        self.ask_quietly(Order::Open { number, agreed }, For::Open(number));
     }
 
     /// What came of opening the chat of a task.
@@ -314,49 +360,60 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let on_the_page = self.task.as_mut().filter(|page| page.number == number);
-        let Some(page) = on_the_page else {
+        let Some(page) = self.page_mut(number) else {
             // They went back meanwhile.
             return;
         };
         match came {
             Ok(Done::Open(_, chat)) => {
-                page.chat = Some(shown(chat, window, cx));
-                self.ask_about_the_next_file(cx);
+                page.chat = Some(shown(number, chat, window, cx));
+                self.ask_about_the_next_file(number, cx);
             }
             Ok(_) => {}
             Err(NotDone::Said(TaskError::NewPlace(at))) => {
-                page.asks_to_go = Some(words::new_place(&at));
+                page.asks_to_go = Some(words::new_place(&at, number == COORDINATOR));
             }
             // It was just closed because nobody looked at it.
             Err(NotDone::Said(TaskError::Stopping)) => page.wants = true,
             Err(why) => {
                 page.is_gone = words::is_gone(&why);
-                page.trouble = Some(words::not_done(&why));
+                page.trouble = Some(if number == COORDINATOR {
+                    words::lead_not_opened(&why)
+                } else {
+                    words::not_done(&why)
+                });
             }
         }
     }
 
-    /// Changes the chat that is shown.
-    fn with_chat(&mut self, does: impl FnOnce(&mut Shown)) {
-        if let Some(chat) = self.task.as_mut().and_then(|page| page.chat.as_mut()) {
+    /// Changes the chat that a page shows.
+    fn with_chat(&mut self, number: u32, does: impl FnOnce(&mut Shown)) {
+        if let Some(chat) = self.page_mut(number).and_then(|page| page.chat.as_mut()) {
             does(chat);
         }
     }
 
-    fn chat(&self) -> Option<&Shown> {
-        self.task.as_ref()?.chat.as_ref()
+    fn chat(&self, number: u32) -> Option<&Shown> {
+        self.page(number)?.chat.as_ref()
     }
 
-    fn send(&self, intent: ChatIntent) {
-        if let Some(shown) = self.chat() {
+    pub(super) fn send(&self, number: u32, intent: ChatIntent) {
+        if let Some(shown) = self.chat(number) {
             shown.chat.bridge.intents.send(intent);
         }
     }
 
     /// Takes in what the chat published.
-    fn chat_shows(&mut self, view: ChatView, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.task else { return };
+    fn chat_shows(
+        &mut self,
+        number: u32,
+        view: ChatView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.page_mut(number) else {
+            return;
+        };
         let Some(shown) = &mut page.chat else { return };
         let turns: Rc<[Turn]> = turns::turns(&view).into();
         let change = turns::Change::between(&shown.turns, &turns);
@@ -424,17 +481,34 @@ impl Board {
         cx.notify();
     }
 
-    fn files_are(&mut self, files: InstructionsView, cx: &mut Context<Self>) {
-        self.with_chat(|shown| shown.files = files);
-        self.ask_about_the_next_file(cx);
+    /// Puts words that were not sent in front of what is typed in a box.
+    pub(super) fn joins_the_box(
+        &mut self,
+        number: u32,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self.page(number).filter(|_| !words.is_empty());
+        if let Some(page) = page {
+            page.words.update(cx, |field, cx| {
+                let now = field.value().to_string();
+                field.set_value(typed::joined(words, &now), window, cx);
+            });
+        }
+    }
+
+    fn files_are(&mut self, number: u32, files: InstructionsView, cx: &mut Context<Self>) {
+        self.with_chat(number, |shown| shown.files = files);
+        self.ask_about_the_next_file(number, cx);
         cx.notify();
     }
 
     /// Notes since when a file of the project is asked about. The question
     /// takes no answer at first: the person may be about to press what was
     /// there.
-    fn ask_about_the_next_file(&mut self, cx: &mut Context<Self>) {
-        let Some(shown) = self.task.as_mut().and_then(|page| page.chat.as_mut()) else {
+    fn ask_about_the_next_file(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(shown) = self.page_mut(number).and_then(|page| page.chat.as_mut()) else {
             return;
         };
         let next = shown.files.next().map(|file| file.shown.clone());
@@ -455,14 +529,14 @@ impl Board {
     }
 
     /// Sends what is typed to the agent, or the next message that waits.
-    fn say(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.task else { return };
-        let Some(shown) = &mut page.chat else { return };
-        let is_there = self.view.project(&self.key);
-        let is_there = is_there.and_then(|view| view.task(page.number));
-        if is_there.is_none_or(|task| task.runs.is_none()) {
+    fn say(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.runs(number) {
             return;
         }
+        let Some(page) = self.page_mut(number) else {
+            return;
+        };
+        let Some(shown) = &mut page.chat else { return };
         let text = page.words.read(cx).value().to_string();
         if text.trim().is_empty() {
             if shown.view.queue.is_held() && !shown.is_working() {
@@ -478,54 +552,61 @@ impl Board {
         cx.notify();
     }
 
-    fn presses(&self) -> Presses {
+    fn presses(&self, number: u32) -> Presses {
         let me = self.me.clone();
         Presses::to(move |press, window, cx| {
             // Fails only when the window has closed.
-            let _ = me.update(cx, |this, cx| this.pressed(press, window, cx));
+            let _ = me.update(cx, |this, cx| this.pressed(number, press, window, cx));
         })
     }
 
-    fn pressed(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) {
+    fn pressed(&mut self, number: u32, press: &Press, window: &mut Window, cx: &mut Context<Self>) {
         match press.clone() {
             Press::Answer(approval, answer) => {
-                self.send(ChatIntent::Answer { approval, answer });
+                self.send(number, ChatIntent::Answer { approval, answer });
                 self.to_the_box(window, cx);
             }
             Press::Judge(proposal, verdict) => {
-                self.send(ChatIntent::Judge { proposal, verdict });
+                self.send(number, ChatIntent::Judge { proposal, verdict });
                 self.to_the_box(window, cx);
             }
-            Press::WriteNo { asked, about, turn } => self.write_no(asked, &about, turn, window, cx),
-            Press::SendNo(asked) => self.send_no(&asked, window, cx),
-            Press::LeaveNo(asked) => self.leave_no(&asked, window, cx),
-            Press::Toggle(call, turn) => self.with_chat(|shown| {
+            Press::WriteNo { asked, about, turn } => {
+                self.write_no(number, asked, &about, turn, window, cx)
+            }
+            Press::SendNo(asked) => self.send_no(number, &asked, window, cx),
+            Press::LeaveNo(asked) => self.leave_no(number, &asked, window, cx),
+            Press::Toggle(call, turn) => self.with_chat(number, |shown| {
                 if !shown.unfolded.remove(&call) {
                     shown.unfolded.insert(call);
                 }
                 shown.resized(turn, cx);
             }),
-            Press::Unfold(call, turn) => self.with_chat(|shown| {
+            Press::Unfold(call, turn) => self.with_chat(number, |shown| {
                 if !shown.whole.remove(&call) {
                     shown.whole.insert(call);
                 }
                 shown.resized(turn, cx);
             }),
-            Press::Retry => self.send(ChatIntent::Retry),
+            Press::Retry => self.send(number, ChatIntent::Retry),
             Press::TakeBack(id) => {
-                self.with_chat(|shown| shown.awaited = Some(id.clone()));
-                self.send(ChatIntent::TakeBack { id });
+                self.with_chat(number, |shown| shown.awaited = Some(id.clone()));
+                self.send(number, ChatIntent::TakeBack { id });
                 self.to_the_box(window, cx);
             }
             Press::SendNext => {
-                self.send(ChatIntent::SendNext);
+                self.send(number, ChatIntent::SendNext);
                 self.to_the_box(window, cx);
             }
             Press::AboutFile(shown, answer) => {
-                self.about_a_file(instructions::Intent::Answer { shown, answer }, window, cx);
+                self.about_a_file(
+                    number,
+                    instructions::Intent::Answer { shown, answer },
+                    window,
+                    cx,
+                );
             }
             Press::AboutFileLater(shown) => {
-                self.about_a_file(instructions::Intent::Later { shown }, window, cx);
+                self.about_a_file(number, instructions::Intent::Later { shown }, window, cx);
             }
             // Nothing in a task's chat has a button for these.
             Press::Take(_) | Press::Sent | Press::Check | Press::GoAhead { .. } => {}
@@ -535,18 +616,19 @@ impl Board {
 
     fn about_a_file(
         &self,
+        number: u32,
         says: instructions::Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(shown) = self.chat() {
+        if let Some(shown) = self.chat(number) {
             shown.chat.about_a_file(says);
         }
         self.to_the_box(window, cx);
     }
 
     /// A button goes away with its press, and the keyboard goes to the box.
-    fn to_the_box(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn to_the_box(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.focus(cx);
         window.focus(&focus, cx);
     }
@@ -554,6 +636,7 @@ impl Board {
     /// Opens the field for what goes with a no.
     fn write_no(
         &mut self,
+        number: u32,
         asked: Asked,
         about: &About,
         turn: Option<usize>,
@@ -571,9 +654,11 @@ impl Board {
             &input,
             window,
             move |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.send_no(&answers, window, cx),
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.send_no(number, &answers, window, cx)
+                }
                 InputEvent::Change => {
-                    this.with_chat(|shown| shown.resized(turn, cx));
+                    this.with_chat(number, |shown| shown.resized(turn, cx));
                     cx.notify();
                 }
                 _ => {}
@@ -585,36 +670,45 @@ impl Board {
             input,
             _events: events,
         };
-        self.with_chat(|shown| {
+        self.with_chat(number, |shown| {
             shown.reasons.insert(asked, reason);
             shown.resized(turn, cx);
         });
     }
 
-    fn send_no(&mut self, asked: &Asked, window: &mut Window, cx: &mut Context<Self>) {
-        let reason = self.chat().and_then(|shown| shown.reasons.get(asked));
+    fn send_no(&mut self, number: u32, asked: &Asked, window: &mut Window, cx: &mut Context<Self>) {
+        let reason = self.chat(number).and_then(|shown| shown.reasons.get(asked));
         let Some(words) = reason.map(|reason| reason.input.read(cx).value()) else {
             return;
         };
         if !reason::fits(&words) {
             return;
         }
-        self.send(match asked.clone() {
-            Asked::Call(approval) => ChatIntent::Answer {
-                approval,
-                answer: Answer::no_saying(&words),
+        self.send(
+            number,
+            match asked.clone() {
+                Asked::Call(approval) => ChatIntent::Answer {
+                    approval,
+                    answer: Answer::no_saying(&words),
+                },
+                Asked::Setting(proposal) => ChatIntent::Judge {
+                    proposal,
+                    verdict: Verdict::no_saying(&words),
+                },
             },
-            Asked::Setting(proposal) => ChatIntent::Judge {
-                proposal,
-                verdict: Verdict::no_saying(&words),
-            },
-        });
-        self.leave_no(asked, window, cx);
+        );
+        self.leave_no(number, asked, window, cx);
     }
 
     /// Puts the field away. The question stays while nobody answered it.
-    pub(super) fn leave_no(&mut self, asked: &Asked, window: &mut Window, cx: &mut Context<Self>) {
-        self.with_chat(|shown| {
+    pub(super) fn leave_no(
+        &mut self,
+        number: u32,
+        asked: &Asked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_chat(number, |shown| {
             if let Some(reason) = shown.reasons.remove(asked) {
                 shown.resized(reason.turn, cx);
             }
@@ -719,7 +813,9 @@ impl Board {
                             .label("Back to the project")
                             .outline()
                             .small()
-                            .on_click(self.does(Self::step_back)),
+                            .on_click(self.does(|this, window, cx| {
+                                this.step_back(window, cx);
+                            })),
                     ),
             )
             .into_any_element()
@@ -743,20 +839,34 @@ impl Board {
         let Some(shown) = &page.chat else {
             return self.without_a_chat(page, top, palette);
         };
-        let tooling = self.tooling(shown, cx);
+        self.transcript(page.number, shown, top, true, palette, cx)
+    }
+
+    /// The turns of a chat, under `top`. In a column that is narrower than
+    /// the window there is no room for the margin.
+    pub(super) fn transcript(
+        &self,
+        number: u32,
+        shown: &Shown,
+        top: Option<Top>,
+        is_whole: bool,
+        palette: Palette,
+        cx: &App,
+    ) -> Div {
+        let tooling = self.tooling(number, shown, cx);
         let turns = Rc::clone(&shown.turns);
         let asks = shown.turns.last().is_some_and(Turn::asks);
         let warn = palette.warn;
         div().size_full().flex().flex_col().child(
             MessageScroller::new(
-                "task-transcript",
+                ("task-transcript", number as usize),
                 shown.scroller.clone(),
                 move |index, window, cx| {
                     let palette = theme::palette(cx);
                     let Some(index) = index.checked_sub(1) else {
                         return over_the_turns(top.as_ref(), palette).into_any_element();
                     };
-                    let margin = transcript::has_margin(window.viewport_size().width);
+                    let margin = is_whole && transcript::has_margin(window.viewport_size().width);
                     turns.get(index).map_or_else(
                         || div().into_any_element(),
                         |turn| transcript::turn(turn, margin, &tooling, palette),
@@ -766,7 +876,13 @@ impl Board {
             .with_row_style(StyleRefinement::default().pb(space::S6))
             .with_jump_button_renderer(move |button| {
                 if asks {
-                    button.label("The agent waits on you").border_color(warn)
+                    let who = if number == COORDINATOR {
+                        "It"
+                    } else {
+                        "The agent"
+                    };
+                    let says = format!("{who} waits on you");
+                    button.label(says).border_color(warn)
                 } else {
                     button
                 }
@@ -789,46 +905,9 @@ impl Board {
         let over = over.map(|view| said(format!("{}.", words::stands(view)), palette.text));
         let is_opening = self.is_busy(number) && page.trouble.is_none();
         let gone = view.is_some_and(|view| view.chat_is_gone);
-        let goes = page.asks_to_go.clone().map(|says| {
-            v_flex()
-                .gap(space::S3)
-                .child(said(says, palette.warn))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(space::S3)
-                        .child(
-                            Button::new("task-goes")
-                                .label("Go on there")
-                                .outline()
-                                .small()
-                                .on_click(self.does(move |this, _, cx| {
-                                    this.open_chat(number, true);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("task-stays")
-                                .label("Leave it")
-                                .ghost()
-                                .small()
-                                .on_click(self.does(Self::step_back)),
-                        ),
-                )
-        });
+        let goes = self.asks_to_go(page, palette);
         let again = page.trouble.is_some() && !page.is_gone && view.is_some_and(can_open);
-        let again = again.then(|| {
-            h_flex().child(
-                Button::new("task-again")
-                    .label("Try again")
-                    .outline()
-                    .small()
-                    .on_click(self.does(move |this, _, cx| {
-                        this.open_chat(number, false);
-                        cx.notify();
-                    })),
-            )
-        });
+        let again = again.then(|| self.opens_again(number));
         v_flex()
             .gap(space::S5)
             .child(over_the_turns(top.as_ref(), palette))
@@ -854,13 +933,61 @@ impl Board {
             }))
     }
 
+    /// The question before the chat goes to somebody new.
+    pub(super) fn asks_to_go(&self, page: &TaskPage, palette: Palette) -> Option<Div> {
+        let number = page.number;
+        let says = page.asks_to_go.clone()?;
+        let goes = Button::new("task-goes")
+            .label("Go on there")
+            .outline()
+            .small()
+            .on_click(self.does(move |this, _, cx| {
+                this.open_chat(number, true);
+                cx.notify();
+            }));
+        // The project's own page is the one to stay on.
+        let stays = (number != COORDINATOR).then(|| {
+            Button::new("task-stays")
+                .label("Leave it")
+                .ghost()
+                .small()
+                .on_click(self.does(|this, window, cx| {
+                    this.step_back(window, cx);
+                }))
+        });
+        Some(
+            v_flex()
+                .gap(space::S3)
+                .child(said(says, palette.warn))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(space::S3)
+                        .child(goes)
+                        .children(stays),
+                ),
+        )
+    }
+
+    /// The way to have a chat opened that could not be.
+    pub(super) fn opens_again(&self, number: u32) -> Div {
+        h_flex().child(
+            Button::new("task-again")
+                .label("Try again")
+                .outline()
+                .small()
+                .disabled(self.is_busy(number))
+                .on_click(self.does(move |this, _, cx| {
+                    this.open_chat(number, false);
+                    cx.notify();
+                })),
+        )
+    }
+
     /// What the drawing of the chat needs to know.
-    fn tooling(&self, shown: &Shown, cx: &App) -> Tooling {
+    fn tooling(&self, number: u32, shown: &Shown, cx: &App) -> Tooling {
         let tools = &shown.chat.tools;
-        let task = self
-            .task
-            .as_ref()
-            .and_then(|page| self.task_now(page.number));
+        let task = self.task_now(number);
         let own = task.is_some_and(|view| view.task.writes && view.task.worktree.is_some());
         let reasons = shown.reasons.iter().map(|(asked, reason)| {
             let written = Written {
@@ -889,7 +1016,7 @@ impl Board {
             sent_nothing: shown.view.sent_nothing,
             fixes: Rc::default(),
             returns: None,
-            presses: self.presses(),
+            presses: self.presses(number),
         }
     }
 
@@ -930,15 +1057,57 @@ impl Board {
             );
         }
         let lost = shown.chat.lost_files();
-        let presses = self.presses();
+        Some(
+            v_flex()
+                .gap(space::S3)
+                .children(limits)
+                .children(lost.then(|| said(words::LOST_FILES, palette.warn)))
+                .children(trouble)
+                .children(self.above_the_box(number, shown, palette, cx))
+                .child(self.the_box(page, "Message the agent", palette, cx)),
+        )
+    }
+
+    /// What waits in a chat for the person, above its box: a file to answer
+    /// about, questions that belong to no turn, and what they sent.
+    pub(super) fn above_the_box(
+        &self,
+        number: u32,
+        shown: &Shown,
+        palette: Palette,
+        cx: &App,
+    ) -> impl IntoIterator<Item = AnyElement> + use<> {
+        let presses = self.presses(number);
         let home = chrome::home();
         let file = shown.file_asked.as_ref().and_then(|asked| {
             guidance::card(&shown.files, asked, home.as_deref(), &presses, palette)
         });
-        let tooling = self.tooling(shown, cx);
+        let tooling = self.tooling(number, shown, cx);
         let alone = alone::card(&shown.view.alone, size::READING, &tooling, palette);
+        let not_sent = shown.not_sent.clone().map(|why| said(why, palette.warn));
+        let queue = queued::list(&shown.view.queue, shown.waits_for(), &presses, palette);
+        [
+            file.map(IntoElement::into_any_element),
+            alone.map(IntoElement::into_any_element),
+            not_sent.map(IntoElement::into_any_element),
+            queue.map(IntoElement::into_any_element),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The box to say something in, which a screen reader calls `name`.
+    pub(super) fn the_box(
+        &self,
+        page: &TaskPage,
+        name: &'static str,
+        palette: Palette,
+        cx: &App,
+    ) -> Div {
+        let number = page.number;
         let typed = page.words.read(cx).value();
-        let send = if shown.is_working() {
+        let is_working = page.chat.as_ref().is_some_and(Shown::is_working);
+        let send = if is_working {
             "Send at the model's next step"
         } else {
             "Send"
@@ -949,53 +1118,35 @@ impl Board {
             .tooltip(send)
             .outline()
             .small()
-            .disabled(typed.trim().is_empty())
-            .on_click(self.does(Self::say));
-        Some(
-            v_flex()
-                .gap(space::S3)
-                .children(limits)
-                .children(lost.then(|| said(words::LOST_FILES, palette.warn)))
-                .children(trouble)
-                .children(file)
-                .children(alone)
-                .children(shown.not_sent.clone().map(|why| said(why, palette.warn)))
-                .children(queued::list(
-                    &shown.view.queue,
-                    shown.waits_for(),
-                    &presses,
-                    palette,
-                ))
-                .child(
-                    h_flex()
-                        .items_end()
-                        .gap(space::S3)
-                        .px(space::S4)
-                        .py(space::S3)
-                        .rounded(size::RADIUS)
-                        .bg(palette.surf)
-                        .border_1()
-                        .border_color(palette.line)
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Textarea::new(&page.words)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .aria_label("Message the agent"),
-                            ),
-                        )
-                        .child(send),
+            .disabled(typed.trim().is_empty() || !self.runs(number) || page.chat.is_none())
+            .on_click(self.does(move |this, window, cx| this.say(number, window, cx)));
+        h_flex()
+            .items_end()
+            .gap(space::S3)
+            .px(space::S4)
+            .py(space::S3)
+            .rounded(size::RADIUS)
+            .bg(palette.surf)
+            .border_1()
+            .border_color(palette.line)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Textarea::new(&page.words)
+                        .appearance(false)
+                        .bordered(false)
+                        .aria_label(name),
                 ),
-        )
+            )
+            .child(send)
     }
 }
 
 /// What stands over the turns of a task's chat.
-struct Top {
-    /// Where its agent works.
-    works: String,
+pub(super) struct Top {
+    /// Where its agent works, or what a conversation is for.
+    pub(super) works: String,
     /// Where what it changed is.
-    merge: Option<&'static str>,
+    pub(super) merge: Option<&'static str>,
 }
 
 fn over_the_turns(top: Option<&Top>, palette: Palette) -> Div {
@@ -1008,7 +1159,7 @@ fn over_the_turns(top: Option<&Top>, palette: Palette) -> Div {
 }
 
 /// Listens to the chat of a task and to the files it is given.
-fn shown(chat: Box<TaskChat>, window: &mut Window, cx: &mut Context<Board>) -> Shown {
+fn shown(number: u32, chat: Box<TaskChat>, window: &mut Window, cx: &mut Context<Board>) -> Shown {
     let mut feed = chat.bridge.feed.clone();
     let mut files = chat.files.clone();
     let (view, files_now) = (feed.latest(), files.latest());
@@ -1019,7 +1170,9 @@ fn shown(chat: Box<TaskChat>, window: &mut Window, cx: &mut Context<Board>) -> S
     let chat_feed = cx.spawn_in(window, async move |this, cx| {
         while feed.changed().await {
             let view = feed.latest();
-            let shown = this.update_in(cx, |this, window, cx| this.chat_shows(view, window, cx));
+            let shown = this.update_in(cx, |this, window, cx| {
+                this.chat_shows(number, view, window, cx)
+            });
             if shown.is_err() {
                 break;
             }
@@ -1028,7 +1181,10 @@ fn shown(chat: Box<TaskChat>, window: &mut Window, cx: &mut Context<Board>) -> S
     let files_feed = cx.spawn(async move |this, cx| {
         while files.changed().await {
             let now = files.latest();
-            if this.update(cx, |this, cx| this.files_are(now, cx)).is_err() {
+            if this
+                .update(cx, |this, cx| this.files_are(number, now, cx))
+                .is_err()
+            {
                 break;
             }
         }
