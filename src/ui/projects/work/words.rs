@@ -6,6 +6,7 @@ use acton_ai::projects::work::{QueuedFor, Task, TaskError, TaskNow, TaskStage, T
 use acton_ai::session::note::NewPlace;
 use acton_ai::worktrees::WorktreeError;
 
+use super::change_words;
 use crate::models;
 use crate::tasks::NotDone;
 use crate::trust::shown::one_line;
@@ -30,8 +31,7 @@ pub const WRITES_HERE: &str = "This project has no worktrees, so it works in you
 /// The same for one that only looks.
 pub const LOOKS: &str = "It reads your folder as it is and answers. It changes nothing.";
 
-/// What becomes of the change of a task. Merging comes with a page of its
-/// own.
+/// Where the change of a task is until the person decides about it.
 pub const TO_MERGE: &str = "Anything it changed is in its worktree. Your folder is as it was.";
 
 /// That files the agent changed were taken away.
@@ -46,12 +46,12 @@ pub const NO_WORDS: &str = "Say what is to be done first.";
 pub enum Part {
     /// Their agents wait for an answer.
     NeedsYou,
+    /// There is an answer to read, and a change to decide about.
+    Answered,
     Working,
     Waiting,
     /// They ended before they were done.
     BrokenOff,
-    /// There is an answer to read.
-    Answered,
     /// Another program has them.
     Elsewhere,
     /// The person is done with them.
@@ -62,10 +62,10 @@ impl Part {
     /// Every part, in order.
     pub const ALL: [Self; 7] = [
         Self::NeedsYou,
+        Self::Answered,
         Self::Working,
         Self::Waiting,
         Self::BrokenOff,
-        Self::Answered,
         Self::Elsewhere,
         Self::Over,
     ];
@@ -187,6 +187,8 @@ pub fn not_done(why: &NotDone) -> String {
              Close the task, and hand it out again if it is still to be done."
                 .to_owned()
         }
+        NotDone::Said(TaskError::NotMerged(why)) => change_words::not_merged(why),
+        NotDone::Said(TaskError::NotABranch(why)) => change_words::not_kept(why),
         NotDone::Said(why) => format!("Not done. {}", sentence(&why.to_string())),
         NotDone::NotShown(why) => format!("The task can't be shown. {}", sentence(why)),
         NotDone::Unknown => {

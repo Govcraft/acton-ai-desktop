@@ -590,13 +590,30 @@ A project is what you work on: a goal, the folder it is about, the agents that w
 Open a project and press **New task**. Say what is to be done, who does it, and whether the agent may change files. Each task is a chat of its own that the agent works in by itself, and several go on at once. You need not wait for it: go back to your chat, or hand out the next one.
 
 - **An agent that may change files works in a git worktree of its own**, made from your folder as it is now, with what you have not committed. It changes files there without asking, and nothing of it is in your folder. Shell commands and tools that reach outside still ask. In a folder without git, or in a project without worktrees, it works in your folder and asks before each change.
-- **The list says how each stands**: which need you, which are working, waiting or not finished, and which have answered. **Projects** in the side column counts those that need you, or that are at work, from wherever you are.
+- **The list says how each stands**: which need you, which have answered, and which are working, waiting or not finished. **Projects** in the side column counts those that need you, or that are at work, from wherever you are.
 - **Open a task to see its chat.** You answer the agent's questions there, `F6` goes to the one that waits, and you can say something more to it, while it works or after. `Esc` goes back to the project and stops nothing. **Stop** does. An "Always" given there lasts until the task's chat is closed.
 - Three tasks of a project are at work at once unless you choose another number in its form. A model on this machine works on one at a time. The others wait.
 - **Closing the app stops the agents**, and it asks first. What was done by then stays. Open such a task again and press **Try again**, or tell the agent how to go on.
-- **Close task** is for one you are done with. It is refused for one that changed files, because nobody has decided what becomes of them. Looking at a change and merging it comes next. Until then it is in the worktree, whose folder the top of the chat names.
+- **See the change**, on a task that has answered or at the top of its chat, shows what the agent changed, and there you decide what becomes of it. See the next part.
+- **Close task** is for one that changed no files.
 - When somebody deletes a worktree, the task says so. If only its files are gone, they come back as the app last saw them, and what the agent changed after that is lost. If the record of it in the repository is gone too, all of it is lost. The chat can still be read.
 - The tasks and their chats are in `acton-ai/tasks` in your data folder, and the worktrees beside them. These chats are not in the list of chats, neither here nor in the `acton-ai` command.
+
+##### Taking over what an agent changed
+
+Nothing an agent changed in its worktree reaches your folder before you say so, and no agent can say it for you. **See the change** lists the files with the lines that differ. Over them stands whether the change fits on your branch as it is now, and what else to know: that other commits came to your branch since, or that you have edits of your own in the same files. Then there are three ways:
+
+- **Merge** takes over the change, all of it or nothing. **As one commit** makes one commit on the branch your folder is on, with the words in the field and in your name. **As edits you commit** puts the change in your folder, and the commit is yours to make. Your own uncommitted edits stay, and stay uncommitted.
+- **Keep as a branch** makes a branch of the change, to merge with git later. Your folder stays as it is.
+- **Throw away** deletes the change for good. It asks first.
+
+After each of them the worktree is deleted and the task is done. Its chat can still be read.
+
+- **A change that doesn't fit is not merged**, and nothing in your folder is touched. The page names the files where your branch changed in the same places. Keep it as a branch and merge that with git, or throw it away and hand the task out again.
+- **You decide about the change you see.** If the agent changed something since, nothing is done, and the page shows how it is now. While the agent is still at work the page says so, and deciding stops it first.
+- **A task that began from edits you had not committed** goes back on top of them, as edits. To take it as a commit, commit yours first and press **Look again**.
+- **The commit is not signed**, even if your git settings ask for it. The page says so then. Take the change as edits to sign it yourself.
+- Your repository's own git hooks don't run for a merge.
 
 #### Files and pictures in a message
 

@@ -20,10 +20,12 @@ use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::{ActonAI, ActonAIBuilder};
 use acton_ai::projects::FoundProject;
 use acton_ai::projects::work::{
-    HandOut, LeaveProject, LookAtTasks, OpenTask, ProjectView, ProjectWork, Settle, SettleTask,
-    StartTask, StopTask, TaskNow, TaskSaid, TaskStage, WatchTasks, WorkConfig, chats_of,
+    HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
+    ReadTaskDiff, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskSaid, TaskStage,
+    WatchTasks, WorkConfig, chats_of,
 };
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
+use acton_ai::types::ChangeId;
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::{CancellationToken, watch};
 use acton_reactive::prelude::*;
@@ -31,9 +33,10 @@ use anyhow::Context as _;
 
 use super::chat::TaskChat;
 use super::id::OrderId;
-use super::state::{Done, NotDone, Order, TasksView};
+use super::state::{Differs, Done, NotDone, Order, TasksView};
 use super::{Bridge, Places};
 use crate::agents;
+use crate::diff::Rows;
 use crate::instructions;
 use crate::models::Offer;
 use crate::open_chats::child;
@@ -47,6 +50,11 @@ const WITHIN: Duration = Duration::from_secs(600);
 /// How long all agents get to let go when the app closes.
 const LEFT_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long a task that nobody looks at has to have nothing to do before it
+/// is closed. What the person said last reaches its chat on another way than
+/// that they left, so it may still be coming.
+const RESTS_FOR: Duration = Duration::from_secs(5);
+
 /// What the person does with the tasks.
 #[acton_message]
 pub enum Intent {
@@ -57,7 +65,7 @@ pub enum Intent {
     Make(OrderId, Arc<str>, Order),
     /// They stop looking at the chat that this order opened or is to open.
     /// Once nobody looks at a task whose agent has nothing to do, it is
-    /// closed. It opens again when they come back.
+    /// closed after a moment. It opens again when they come back.
     Leave(OrderId),
 }
 
@@ -65,7 +73,7 @@ pub enum Intent {
 #[derive(Debug)]
 enum Inbound {
     /// Something the person did.
-    Intent(Intent),
+    Intent(Box<Intent>),
     /// The engine is stopping. Nothing after this is carried.
     Closed,
 }
@@ -77,7 +85,7 @@ pub struct Intents(mpsc::UnboundedSender<Inbound>);
 impl Intents {
     /// Sends an intent. Returns at once.
     pub fn send(&self, intent: Intent) {
-        self.deliver(Inbound::Intent(intent));
+        self.deliver(Inbound::Intent(Box::new(intent)));
     }
 
     /// Asks for `order` in the project `key`, and returns the name to find
@@ -100,7 +108,7 @@ impl Intents {
 async fn carry(mut inlet: mpsc::UnboundedReceiver<Inbound>, tasks: SupervisedChild) {
     while let Some(Inbound::Intent(intent)) = inlet.recv().await {
         match tasks.current() {
-            Some(tasks) => tasks.send(intent).await,
+            Some(tasks) => tasks.send(*intent).await,
             None => tracing::warn!("nobody is there to look after the tasks"),
         }
     }
@@ -269,6 +277,14 @@ struct Shows {
     chat: TaskChat,
 }
 
+/// A task had nothing to do for a while, unless its `rest` ended before.
+#[acton_message]
+struct Rested {
+    key: Arc<str>,
+    number: u32,
+    rest: u64,
+}
+
 /// The tasks of the projects that are open.
 #[acton_actor]
 struct Tasks {
@@ -282,6 +298,11 @@ struct Tasks {
     /// The tasks that are looked at, by the order that opened each: two
     /// windows can show one, for a moment also the old window and the new.
     looks: HashMap<OrderId, (Arc<str>, u32)>,
+    /// The tasks that have nothing to do and that nobody looks at, each with
+    /// the number of its rest.
+    resting: HashMap<(Arc<str>, u32), u64>,
+    /// How many rests there were.
+    rests: u64,
     /// Says to this incarnation's tasks that it is stopping.
     stopping: CancellationToken,
 }
@@ -307,13 +328,14 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
             Intent::Make(id, key, order) => {
                 if let Order::Open { number, .. } = order {
                     let task = (Arc::clone(&key), number);
+                    actor.model.resting.remove(&task);
                     actor.model.looks.insert(id.clone(), task);
                 }
                 make(actor, id, key, order);
             }
             Intent::Leave(id) => {
                 if let Some((key, _)) = actor.model.looks.remove(&id) {
-                    close_at_rest(actor, &key);
+                    note_the_rests(actor, &key);
                 }
             }
         })
@@ -353,7 +375,17 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
                     view.projects.insert(Arc::clone(&key), now);
                 });
             }
-            close_at_rest(actor, &key);
+            note_the_rests(actor, &key);
+        })
+        .mutate_on_sync::<Rested>(|actor, ctx| {
+            let Rested { key, number, rest } = ctx.message().clone();
+            let task = (Arc::clone(&key), number);
+            if actor.model.resting.get(&task) == Some(&rest)
+                && at_rest(actor, &key).contains(&number)
+            {
+                actor.model.resting.remove(&task);
+                close(actor, &key, number);
+            }
         })
         .mutate_on_sync::<Came>(|actor, ctx| {
             let Came { id, came } = ctx.message().clone();
@@ -544,40 +576,56 @@ fn follow(actor: &Running, key: &Arc<str>) {
     }));
 }
 
-/// Closes the tasks of a project whose agents have nothing to do and that
-/// nobody looks at. What was said stays, and so does how far each is.
-fn close_at_rest(actor: &Running, key: &Arc<str>) {
+/// The open tasks of a project whose agents have nothing to do and that nobody
+/// looks at.
+fn at_rest(actor: &Running, key: &Arc<str>) -> Vec<u32> {
     let Some(start) = &actor.model.start else {
-        return;
+        return Vec::new();
     };
-    let at_rest: Vec<u32> = {
-        let view = start.feed.borrow();
-        let tasks = view.project(key).into_iter().flat_map(|now| &*now.tasks);
-        tasks
-            // One that was told something and has not begun on it is at work.
-            .filter(|one| one.now == TaskNow::Open && one.task.stage != TaskStage::Working)
-            .map(|one| one.task.number)
-            .filter(|number| {
-                let task = (Arc::clone(key), *number);
-                let chat = actor.model.chats.get(&task);
-                // What the person sent there and did not go would be lost.
-                !actor
-                    .model
-                    .looks
-                    .values()
-                    .any(|looked_at| *looked_at == task)
-                    && chat.is_none_or(TaskChat::holds_nothing)
-            })
-            .collect()
-    };
-    let Some(work) = work_of(actor, key).filter(|_| !at_rest.is_empty()) else {
+    let view = start.feed.borrow();
+    let tasks = view.project(key).into_iter().flat_map(|now| &*now.tasks);
+    tasks
+        // One that was told something and has not begun on it is at work.
+        .filter(|one| one.now == TaskNow::Open && one.task.stage != TaskStage::Working)
+        .map(|one| one.task.number)
+        .filter(|number| {
+            let task = (Arc::clone(key), *number);
+            let is_seen = actor.model.looks.values().any(|seen| *seen == task);
+            let chat = actor.model.chats.get(&task);
+            // What the person sent there and did not go would be lost.
+            !is_seen && chat.is_none_or(TaskChat::holds_nothing)
+        })
+        .collect()
+}
+
+/// Notes which tasks of a project rest from now on, and which don't any more.
+/// One that rests for long enough is closed.
+fn note_the_rests(actor: &mut Running, key: &Arc<str>) {
+    let now = at_rest(actor, key);
+    let resting = &mut actor.model.resting;
+    resting.retain(|(of, number), _| of != key || now.contains(number));
+    for number in now {
+        let task = (Arc::clone(key), number);
+        if actor.model.resting.contains_key(&task) {
+            continue;
+        }
+        actor.model.rests += 1;
+        let rest = actor.model.rests;
+        actor.model.resting.insert(task, rest);
+        let key = Arc::clone(key);
+        let rested = Rested { key, number, rest };
+        drop(actor.handle().send_after(rested, RESTS_FOR));
+    }
+}
+
+/// Closes a task that is open. What was said stays, and so does how far it is.
+fn close(actor: &Running, key: &Arc<str>, number: u32) {
+    let Some(work) = work_of(actor, key) else {
         return;
     };
     drop(actor.handle().tracker().spawn(async move {
-        for number in at_rest {
-            if let Err(error) = work.ask_with_timeout(StopTask { number }, WITHIN).await {
-                tracing::warn!(%error, "a task's chat may stay open");
-            }
+        if let Err(error) = work.ask_with_timeout(StopTask { number }, WITHIN).await {
+            tracing::warn!(%error, "a task's chat may stay open");
         }
     }));
 }
@@ -602,7 +650,14 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
     };
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        let needs_folder = !matches!(order, Order::Stop(_) | Order::Close(_));
+        // The rest is about the worktree or about the task alone.
+        let needs_folder = matches!(
+            order,
+            Order::HandOut { .. }
+                | Order::Start(_)
+                | Order::Open { .. }
+                | Order::Settle(_, Settle::Merge { .. })
+        );
         if needs_folder && let Err(why) = may_work_in(&start, &key).await {
             me.send(Came { id, came: Err(why) }).await;
             return;
@@ -615,13 +670,16 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
             } => hand_out(&work, agent, &words, writes).await,
             Order::Start(number) => said(work.ask_with_timeout(StartTask { number }, WITHIN).await),
             Order::Stop(number) => said(work.ask_with_timeout(StopTask { number }, WITHIN).await),
-            Order::Close(number) => {
-                let how = Settle::Close;
-                said(
-                    work.ask_with_timeout(SettleTask { number, how }, WITHIN)
-                        .await,
-                )
+            Order::Settle(number, how) => {
+                let settling = work.ask_with_timeout(SettleTask { number, how }, WITHIN);
+                said(settling.await)
             }
+            Order::Look(number) => looked(&work, number).await,
+            Order::Read {
+                number,
+                change,
+                path,
+            } => read(&work, number, change, path).await,
             Order::Open { number, agreed } => {
                 match opened(&start, &work, number, agreed, chat).await {
                     Ok(chat) => {
@@ -674,6 +732,30 @@ async fn may_work_in(start: &Start, key: &str) -> Result<(), NotDone> {
         Ok(Err(why)) => Err(NotDone::Folder(why)),
         Ok(Ok(_)) | Err(_) => Ok(()),
     }
+}
+
+async fn looked(work: &ActorHandle, number: u32) -> Result<Done, NotDone> {
+    let looked = work.ask_with_timeout(LookAtTask { number }, WITHIN).await;
+    Ok(Done::Looked(looked.map_err(unknown)?.result?))
+}
+
+async fn read(
+    work: &ActorHandle,
+    number: u32,
+    change: ChangeId,
+    path: PathBuf,
+) -> Result<Done, NotDone> {
+    let asked = ReadTaskDiff {
+        number,
+        change,
+        path,
+    };
+    let read = work.ask_with_timeout(asked, WITHIN).await;
+    let read = read.map_err(unknown)?.result?;
+    Ok(Done::Read(Arc::new(Differs {
+        rows: Rows::read(&read.text),
+        is_cut: read.is_cut,
+    })))
 }
 
 async fn hand_out(

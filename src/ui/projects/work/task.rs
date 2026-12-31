@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use acton_ai::instructions::InstructionsView;
-use acton_ai::projects::work::{TaskError, TaskNow, TaskStage, TaskView};
+use acton_ai::projects::work::{Settle, TaskError, TaskNow, TaskStage, TaskView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -22,7 +22,7 @@ use gpui_kit::{
     StyleRefinement, Subscription, Task, Window, div,
 };
 
-use super::{Asked as For, Board, words};
+use super::{Asked as For, Board, change, words};
 use crate::chat::state::OPENS_AFTER;
 use crate::chat::{Answer, ChatView, EntryId, Intent as ChatIntent, Verdict};
 use crate::instructions;
@@ -185,7 +185,7 @@ fn can_open(task: &TaskView) -> bool {
 impl Board {
     /// What there is to read by page.
     pub(in crate::ui::projects) fn read_to(&self) -> Option<ScrollHandle> {
-        let Some(shown) = self.chat() else {
+        let Some(shown) = self.chat().filter(|_| self.change.is_none()) else {
             return Some(self.reveal.scrolled().clone());
         };
         shown.file_asked.as_ref().map(|asked| asked.read.clone())
@@ -194,11 +194,11 @@ impl Board {
     /// Takes the keyboard to the first answer of the question that waits, and
     /// from there to the box. It answers nothing: that takes another key.
     pub(in crate::ui::projects) fn go_to_question(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let Some(shown) = self.chat() else {
+        let Some(shown) = self.task.as_ref().and_then(|page| page.chat.as_ref()) else {
             return false;
         };
         let file = shown.file_asked.as_ref().map(|asked| &asked.focus);
@@ -213,6 +213,8 @@ impl Board {
         let Some(question) = asked.or_else(|| file.cloned()) else {
             return false;
         };
+        // It is behind what the task changed.
+        self.change = None;
         let was_there = question.is_focused(window);
         if !was_there && shown.turns.last().is_some_and(Turn::asks) {
             shown.scroller.update(cx, |it, cx| it.scroll_to_end(cx));
@@ -222,7 +224,7 @@ impl Board {
         true
     }
 
-    fn task_now(&self, number: u32) -> Option<&TaskView> {
+    pub(super) fn task_now(&self, number: u32) -> Option<&TaskView> {
         self.tasks().and_then(|view| view.task(number))
     }
 
@@ -311,7 +313,7 @@ impl Board {
                 page.chat = Some(shown(chat, window, cx));
                 self.ask_about_the_next_file(cx);
             }
-            Ok(Done::Task(_)) => {}
+            Ok(_) => {}
             Err(NotDone::Said(TaskError::NewPlace(at))) => {
                 page.asks_to_go = Some(words::new_place(&at));
             }
@@ -630,17 +632,29 @@ impl Board {
                     cx.notify();
                 }))
         });
-        // One that changed files is decided about with its change in view.
-        let closes = matches!(part, Some(words::Part::BrokenOff | words::Part::Answered));
+        // One that may have changed files is decided about with its change in
+        // view.
+        let changes = view.filter(|view| change::is_there(view)).map(|_| {
+            let button = Button::new("task-change").label("See the change").small();
+            let button = if part == Some(words::Part::Answered) {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            button.on_click(self.does(move |this, window, cx| this.show_change(number, window, cx)))
+        });
+        let is_closable = matches!(part, Some(words::Part::BrokenOff | words::Part::Answered));
+        let closes = is_closable && (changes.is_none() || page.is_gone);
+        let changes = changes.filter(|_| !page.is_gone);
         let closes = closes.then(|| {
             Button::new("task-close")
                 .label("Close task")
-                .tooltip("You are done with it. A task that changed files is not closed this way.")
+                .tooltip("You are done with it. The list keeps the end of its answer.")
                 .outline()
                 .small()
                 .disabled(self.is_busy(number))
                 .on_click(self.does(move |this, _, cx| {
-                    this.ask(Order::Close(number), For::Of(number));
+                    this.ask(Order::Settle(number, Settle::Close), For::Of(number));
                     cx.notify();
                 }))
         });
@@ -676,6 +690,7 @@ impl Board {
                     .flex_none()
                     .gap(space::S3)
                     .children(stops)
+                    .children(changes)
                     .children(closes)
                     .child(
                         Button::new("task-back")
@@ -748,6 +763,7 @@ impl Board {
             _ => None,
         });
         let over = view.filter(|view| view.task.stage.is_over());
+        let trouble = page.trouble.clone().filter(|_| over.is_none());
         let over = over.map(|view| said(format!("{}.", words::stands(view)), palette.text));
         let is_opening = self.is_busy(number) && page.trouble.is_none();
         let gone = view.is_some_and(|view| view.chat_is_gone);
@@ -805,7 +821,8 @@ impl Board {
                     palette.warn,
                 )
             }))
-            .children(page.trouble.clone().map(|why| said(why, palette.warn)))
+            // What was in the way of a task that is over is no matter any more.
+            .children(trouble.map(|why| said(why, palette.warn)))
             .children(goes)
             .children(again)
             .children(answered.filter(|_| !is_opening).map(|answer| {
