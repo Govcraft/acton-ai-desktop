@@ -578,7 +578,7 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 
 A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. **Open** shows what its agents are at, and gives them more to do.
 
-- Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folder as it is.
+- Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folder as it is. A project with a task that waits, is at work, or is not merged, kept, thrown away or closed yet is not deleted, and the page says how many there are.
 - Change one in the **Form**, or as **Text**, which is the whole file. It works as it does for an agent: settings the app doesn't know stay, a file that was changed elsewhere is not overwritten, and what you typed stays until you save or drop it.
 - **Who works on it** is every agent of yours, or only the ones you pick.
 - **Who may see it** is every provider you have set up, or only the ones you pick. An agent whose model runs anywhere else then gets no task in the project, so its files are not sent there.
@@ -602,7 +602,7 @@ Open a project and press **New task**. Say what is to be done, who does it, and 
 
 ##### What the tasks may use
 
-Agents that work by themselves can use a lot while you look away. A project's form has a limit for all its tasks together and one for each task. You can give a task a limit of its own in **New task**, or later with **Limit…** over its chat. An empty field sets no limit.
+Agents that work by themselves can use a lot while you look away. A project's form has a limit for all its tasks together and one for each task. You can give a task a limit of its own in **New task**, or later with **Limit…** over its chat. An empty field sets no limit. When the agent asks something while you type a new limit, `F6` goes to its question, and **Limit…** then brings back what you typed.
 
 - **The list says what was used**, by all tasks and by each, next to the limit. "About" stands before it when the model's service did not say how much a request was, so the app had to estimate it.
 - **When a limit is used up, no further message goes to a model.** The task fails and says so. Press **Raise its limit…**, or **Raise the project's limit…**, and then **Try again**, or tell the agent how to go on. What it did so far is still there.

@@ -168,6 +168,8 @@ pub(super) struct Board {
     news: Option<(String, bool)>,
     /// What a task may use from now on, as the person types it.
     raising: Option<Raising>,
+    /// The same, half typed when the agent asked something.
+    set_aside: Option<Raising>,
     reveal: Reveal,
     /// What takes the keyboard when a field is put away.
     rest: FocusHandle,
@@ -223,6 +225,7 @@ impl Board {
             looks: Vec::new(),
             news: None,
             raising: None,
+            set_aside: None,
             reveal: Reveal::default(),
             rest,
             me: cx.weak_entity(),
@@ -308,6 +311,7 @@ impl Board {
     fn leave_the_task(&mut self) {
         self.task = None;
         self.raising = None;
+        self.set_aside = None;
         for look in self.looks.drain(..) {
             self.intents.send(Intent::Leave(look));
         }

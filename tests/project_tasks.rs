@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use acton_ai::accounting::Allowance;
 use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView};
-use acton_ai::projects::{FoundProject, SaveProjectTo};
+use acton_ai::projects::{FoundProject, ProjectChangeError, SaveProjectTo};
 use acton_ai::worktrees::{MergeAs, WorktreeError};
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
 use acton_ai_desktop::diff::Kind;
@@ -108,24 +108,29 @@ impl Rig {
     /// Has the project made whose folder is `folder`.
     async fn project(&self, engine: &Engine, folder: &Path) -> anyhow::Result<FoundProject> {
         let text = format!("---\nname: Shop\nfolders: [{folder:?}]\n---\n");
-        let projects = engine.projects().context("there are projects")?;
         let to = SaveProjectTo::New;
         let text = Arc::from(text);
-        let id = projects.intents.make(Change::Save { to, text });
-        let mut feed = projects.feed;
-        let waiting = async {
-            loop {
-                if let Some(came) = feed.latest().came_of(&id) {
-                    return match came {
-                        Outcome::Saved(found) => Ok((**found).clone()),
-                        other => anyhow::bail!("{other:?}"),
-                    };
-                }
-                anyhow::ensure!(feed.changed().await, "it is published no more");
-            }
-        };
-        tokio::time::timeout(PATIENCE, waiting).await?
+        match change(engine, Change::Save { to, text }).await? {
+            Outcome::Saved(found) => Ok(*found),
+            other => anyhow::bail!("{other:?}"),
+        }
     }
+}
+
+/// What comes of a change to the projects.
+async fn change(engine: &Engine, change: Change) -> anyhow::Result<Outcome> {
+    let projects = engine.projects().context("there are projects")?;
+    let id = projects.intents.make(change);
+    let mut feed = projects.feed;
+    let waiting = async {
+        loop {
+            if let Some(came) = feed.latest().came_of(&id) {
+                return Ok(came.clone());
+            }
+            anyhow::ensure!(feed.changed().await, "it is published no more");
+        }
+    };
+    tokio::time::timeout(PATIENCE, waiting).await?
 }
 
 /// A window's ends of the tasks of one project.
@@ -544,6 +549,31 @@ async fn a_task_whose_limit_is_used_up_goes_on_when_the_person_raises_it() -> an
     chat.bridge.intents.send(says());
     work.task(number, |task| answered(task) && task.spending.tokens == 200)
         .await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_with_a_task_that_is_not_done_is_not_deleted() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("There is green tea.")]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let number = work.hand_out("Which teas are there?", true).await?;
+    work.task(number, answered).await?;
+
+    let refused = change(&engine, Change::Remove(project.shown.clone())).await?;
+    let Outcome::NotChanged(ProjectChangeError::HasTasks(tasks)) = &refused else {
+        anyhow::bail!("{refused:?}");
+    };
+    assert_eq!((tasks.undecided, tasks.at_work), (1, 0), "{tasks:?}");
+
+    let closed = work.make(Order::Settle(number, Settle::Close)).await?;
+    assert!(closed.is_ok(), "{closed:?}");
+    let removed = change(&engine, Change::Remove(project.shown.clone())).await?;
+    assert!(matches!(removed, Outcome::Removed), "{removed:?}");
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())

@@ -157,7 +157,12 @@ impl Home {
             let chats = OpenList::start(&runtime, &common).await?;
             let projects = match projects.clone() {
                 Some(folder) => {
-                    Some(projects::actor::Kept::start(&mut runtime, &common, folder).await?)
+                    // A run without tasks has none that a project could keep.
+                    let work = tasks.as_ref().map(|places| places.tasks.clone());
+                    let work = work.unwrap_or_else(|| folder.join("tasks"));
+                    let started =
+                        projects::actor::Kept::start(&mut runtime, &common, folder, work).await;
+                    Some(started?)
                 }
                 None => None,
             };
