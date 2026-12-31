@@ -4,7 +4,7 @@
 //! window.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acton_ai::approval::make_safe;
@@ -1357,11 +1357,33 @@ pub const fn keeps_note(keeps: Keeps) -> Option<&'static str> {
 /// A folder as a person writes it, with `~` for their home.
 #[must_use]
 pub fn folder(path: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|home| path.strip_prefix(home).ok()) {
+    let path = as_written(path);
+    let home = home.map(as_written);
+    match home.as_ref().and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Some(rest) => format!("~/{}", rest.display()),
+        Some(rest) => {
+            let rest = rest.display().to_string();
+            // Both are in use on Windows, but not in one path.
+            let between = if rest.contains('\\') { '\\' } else { '/' };
+            format!("~{between}{rest}")
+        }
         None => path.display().to_string(),
     }
+}
+
+/// `path` without the `\\?\` that a resolved path begins with on Windows. It
+/// is for reading only: nobody writes a path that way, while the app opens
+/// and compares it as it was resolved.
+#[must_use]
+pub fn as_written(path: &Path) -> Cow<'_, Path> {
+    let Some(rest) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\")) else {
+        return Cow::Borrowed(path);
+    };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Cow::Owned(PathBuf::from(format!(r"\\{share}")));
+    }
+    let on_a_drive = matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    Cow::Borrowed(if on_a_drive { Path::new(rest) } else { path })
 }
 
 /// What answers, in one line: the model, then where it is from.
@@ -1961,7 +1983,7 @@ pub fn folder_note(started: Option<&str>, tools: &Tools, home: Option<&Path>) ->
 /// A file's own name, without its folder.
 pub fn file_name(file: &Path) -> String {
     file.file_name().map_or_else(
-        || file.display().to_string(),
+        || as_written(file).display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
 }
@@ -3139,6 +3161,30 @@ mod tests {
         assert_eq!(folder(Path::new("/home/dana"), Some(home)), "~");
         assert_eq!(folder(Path::new("/srv/app"), Some(home)), "/srv/app");
         assert_eq!(folder(Path::new("/srv/app"), None), "/srv/app");
+    }
+
+    #[test]
+    fn a_resolved_path_of_windows_is_shown_as_people_write_it() {
+        for (resolved, shown) in [
+            (r"\\?\C:\work\app", r"C:\work\app"),
+            (r"\\?\UNC\server\share\app", r"\\server\share\app"),
+            // Without it this is no path any more.
+            (r"\\?\Volume{1}\app", r"\\?\Volume{1}\app"),
+            (r"C:\work", r"C:\work"),
+            ("/srv/app", "/srv/app"),
+        ] {
+            assert_eq!(folder(Path::new(resolved), None), shown);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_folder_under_home_starts_with_a_tilde_too() {
+        let home = Path::new(r"C:\Users\dana");
+        let shown = |path| folder(Path::new(path), Some(home));
+        assert_eq!(shown(r"\\?\C:\Users\dana\code\app"), r"~\code\app");
+        assert_eq!(shown(r"\\?\C:\Users\dana"), "~");
+        assert_eq!(shown(r"\\?\D:\code"), r"D:\code");
     }
 
     #[test]

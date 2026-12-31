@@ -240,11 +240,11 @@ pub fn folder(
     kind: impl FnOnce(&Path) -> WorkFolder,
 ) -> Folder {
     let usable = |folder: &Path| {
-        let folder = folder
+        let resolved = folder
             .canonicalize()
             .map_err(|error| NoFolder::Unusable(format!("{}: {error}", folder.display())))?;
-        if folder.is_dir() {
-            Ok(folder)
+        if resolved.is_dir() {
+            Ok(resolved)
         } else {
             Err(NoFolder::Unusable(format!(
                 "{} is not a folder",

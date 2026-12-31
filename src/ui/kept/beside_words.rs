@@ -218,7 +218,7 @@ fn told(said: &LineupNotice, plan: &Plan) -> Option<String> {
         LineupNotice::LeftOver { folder } => Some(format!(
             "{} has results of an earlier time that ended while they were put in place. They are \
              not used here.",
-            make_safe(&folder.to_string_lossy())
+            make_safe(&format::as_written(folder).to_string_lossy())
         )),
         _ => None,
     }
