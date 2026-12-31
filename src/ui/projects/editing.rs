@@ -22,7 +22,7 @@ use gpui_kit::{
     SharedString, Subscription, Window, div, px,
 };
 
-use super::{ProjectsPage, words};
+use super::{LIMITS, ProjectsPage, limit, words};
 use crate::projects::ChangeId;
 use crate::projects::draft::{self, Base, Since};
 use crate::theme::{Palette, Type, Typeset as _, space};
@@ -55,6 +55,9 @@ pub(super) enum Shows {
 struct Fields {
     name: Entity<InputState>,
     goal: Entity<InputState>,
+    /// What all tasks may use together, and what each may.
+    limit: limit::Fields,
+    task_limit: limit::Fields,
     instructions: Entity<TextareaState>,
 }
 
@@ -87,6 +90,8 @@ pub(super) struct Typed {
     base: Option<Base>,
     shows: Shows,
     form: ProjectFile,
+    /// The two limits as they are typed, which may be none yet.
+    limits: [limit::Typed; 2],
     /// The file as text, while that is what was shown.
     text: String,
 }
@@ -135,6 +140,8 @@ impl Editing {
         let fields = Fields {
             name: line("stats-lib 1.0", window, cx),
             goal: line("Ship 1.0 by the end of January", window, cx),
+            limit: limit::Fields::new(window, cx),
+            task_limit: limit::Fields::new(window, cx),
             instructions: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(LINES, LINES_MAX)
@@ -150,7 +157,7 @@ impl Editing {
                 .folding(false)
                 .soft_wrap(true)
         });
-        let events = vec![
+        let mut events = vec![
             cx.subscribe(&fields.name, |this, _, event, cx| this.typed(event, cx)),
             cx.subscribe(&fields.goal, |this, _, event, cx| this.typed(event, cx)),
             cx.subscribe(&fields.instructions, |this, _, event, cx| {
@@ -158,6 +165,9 @@ impl Editing {
             }),
             cx.subscribe(&text, |this, _, event, cx| this.typed(event, cx)),
         ];
+        for fields in [&fields.limit, &fields.task_limit] {
+            events.extend(fields.listen(ProjectsPage::typed, cx));
+        }
         let mut editing = Self {
             had: base
                 .as_ref()
@@ -183,8 +193,8 @@ impl Editing {
             base,
             shows,
             form,
+            limits: [limit, task_limit],
             text,
-            ..
         } = typed;
         let mut editing = Self::open(base, window, cx);
         editing.shows = shows;
@@ -193,6 +203,8 @@ impl Editing {
             Shows::Form => {
                 editing.form = form;
                 editing.fill_the_form(window, cx);
+                editing.fields.limit.fill(limit, window, cx);
+                editing.fields.task_limit.fill(task_limit, window, cx);
             }
             Shows::Text => editing
                 .text
@@ -207,6 +219,7 @@ impl Editing {
             base: self.base.clone(),
             shows: self.shows,
             form: self.in_the_form(cx),
+            limits: [&self.fields.limit, &self.fields.task_limit].map(|it| it.typed(cx)),
             text: self.text.read(cx).value().to_string(),
         })
     }
@@ -224,8 +237,14 @@ impl Editing {
             name,
             goal,
             instructions,
+            budget,
+            task_budget,
             ..
         } = self.form.clone();
+        let limit = limit::Typed::from(budget);
+        self.fields.limit.fill(limit, window, cx);
+        let limit = limit::Typed::from(task_budget);
+        self.fields.task_limit.fill(limit, window, cx);
         self.fields
             .name
             .update(cx, |field, cx| field.set_value(name, window, cx));
@@ -248,21 +267,43 @@ impl Editing {
         project.name = self.fields.name.read(cx).value().trim().to_owned();
         let goal = self.fields.goal.read(cx).value().trim().to_owned();
         project.goal = (!goal.is_empty()).then_some(goal);
+        // One that can't be read is said when it matters: see `text`.
+        if let Ok(limit) = self.fields.limit.read(cx) {
+            project.budget = limit;
+        }
+        if let Ok(limit) = self.fields.task_limit.read(cx) {
+            project.task_budget = limit;
+        }
         project.instructions = self.fields.instructions.read(cx).value().trim().to_owned();
         project
     }
 
-    /// The whole text as it would be saved now.
-    pub(super) fn text(&self, cx: &App) -> Result<String, ProjectFileError> {
-        match self.shows {
-            Shows::Text => Ok(self.text.read(cx).value().to_string()),
-            Shows::Form => draft::text_of(&self.in_the_form(cx), self.base.as_ref()),
+    /// The first field for what all tasks may use.
+    pub(super) fn limit_focus(&self, cx: &App) -> FocusHandle {
+        self.fields.limit.focus(cx)
+    }
+
+    /// Why a limit in the form is none.
+    fn wrong_limit(&self, cx: &App) -> Option<&'static str> {
+        let limits = [&self.fields.limit, &self.fields.task_limit];
+        limits.into_iter().find_map(|limit| limit.read(cx).err())
+    }
+
+    /// The whole text as it would be saved now, or why it can't be.
+    pub(super) fn text(&self, cx: &App) -> Result<String, String> {
+        if self.shows == Shows::Text {
+            return Ok(self.text.read(cx).value().to_string());
         }
+        if let Some(why) = self.wrong_limit(cx) {
+            return Err(why.to_owned());
+        }
+        let text = draft::text_of(&self.in_the_form(cx), self.base.as_ref());
+        text.map_err(|why| self.why_not(&why, cx))
     }
 
     /// Why what is typed is no project's file. A form without a name lacks
     /// the one thing it needs.
-    pub(super) fn why_not(&self, why: &ProjectFileError, cx: &App) -> String {
+    fn why_not(&self, why: &ProjectFileError, cx: &App) -> String {
         let is_form = self.shows == Shows::Form;
         if is_form && self.fields.name.read(cx).value().trim().is_empty() {
             return words::NO_NAME.to_owned();
@@ -274,7 +315,9 @@ impl Editing {
     pub(super) fn has_changes(&self, cx: &App) -> bool {
         match (self.shows, &self.base) {
             (Shows::Text, _) => *self.text.read(cx).value() != *self.had,
-            (Shows::Form, None) => self.in_the_form(cx) != blank(),
+            (Shows::Form, None) => {
+                self.in_the_form(cx) != blank() || self.wrong_limit(cx).is_some()
+            }
             // What can't be written was typed since the file was read.
             (Shows::Form, Some(_)) => self.text(cx).as_ref() != Ok(&self.had),
         }
@@ -294,10 +337,12 @@ impl Editing {
                     self.form = blank();
                     Ok(String::new())
                 } else {
-                    draft::project_of(&text, self.base.as_ref()).map(|project| {
-                        self.form = project;
-                        String::new()
-                    })
+                    draft::project_of(&text, self.base.as_ref())
+                        .map(|project| {
+                            self.form = project;
+                            String::new()
+                        })
+                        .map_err(|why| self.why_not(&why, cx))
                 }
             }
         };
@@ -312,7 +357,7 @@ impl Editing {
                         .update(cx, |field, cx| field.set_value(text, window, cx)),
                 }
             }
-            Err(why) => self.trouble = Some(self.why_not(&why, cx)),
+            Err(why) => self.trouble = Some(why),
         }
     }
 
@@ -478,6 +523,29 @@ impl ProjectsPage {
             .child(self.team(editing, palette, cx))
             .child(self.providers(editing, palette, cx))
             .child(self.at_once(editing, palette, cx))
+            .child(self.reveal.part(
+                LIMITS,
+                setting(
+                "MOST ALL TASKS TOGETHER MAY USE",
+                "Counted from the first task on. When it is used up, no request is sent and no \
+                 task begins until you raise it.",
+                editing
+                    .fields
+                    .limit
+                    .row("all tasks together", editing.saving.is_some()),
+                palette,
+                ),
+            ))
+            .child(setting(
+                "MOST EACH TASK MAY USE",
+                "You can give a task another limit when you hand it out, or later. A limit in \
+                 dollars needs a price for each provider that isn't on this machine.",
+                editing
+                    .fields
+                    .task_limit
+                    .row("each task", editing.saving.is_some()),
+                palette,
+            ))
             .child(self.worktrees(editing, palette, cx))
             .child(setting(
                 "INSTRUCTIONS",
@@ -748,10 +816,10 @@ impl ProjectsPage {
                     )
                     .child(
                         Button::new("project-leave")
-                            .label(if has_changes {
-                                "Cancel"
-                            } else {
-                                "Back to the list"
+                            .label(match (has_changes, &self.comes_from) {
+                                (true, _) => "Cancel",
+                                (false, Some(_)) => "Back to the project",
+                                (false, None) => "Back to the list",
                             })
                             .ghost()
                             .small()

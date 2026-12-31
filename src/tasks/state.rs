@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use acton_ai::accounting::Allowance;
 use acton_ai::projects::work::{ProjectView, Settle, Task, TaskError, TaskNow, TaskView};
 use acton_ai::types::ChangeId;
 use acton_ai::worktrees::Change;
@@ -29,11 +30,16 @@ pub enum Order {
         words: Arc<str>,
         /// Whether they may change files.
         writes: bool,
+        /// What it may use. `None` for what the project gives each task.
+        limit: Option<Allowance>,
     },
     /// Begin a task that waits from an earlier run, or that could not begin.
     Start(u32),
     /// Stop a task's agent. What it did stays.
     Stop(u32),
+    /// Let a task use this much from now on, also while its agent works. `None`
+    /// for what the project gives each task.
+    Limit(u32, Option<Allowance>),
     /// Open a task's chat.
     Open {
         /// The task.

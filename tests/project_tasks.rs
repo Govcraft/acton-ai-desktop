@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::accounting::Allowance;
 use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView};
 use acton_ai::projects::{FoundProject, SaveProjectTo};
 use acton_ai::worktrees::{MergeAs, WorktreeError};
@@ -186,6 +187,7 @@ impl Work {
             agent: None,
             words: Arc::from(words),
             writes,
+            limit: None,
         };
         match self.make(order).await? {
             Ok(Done::Task(task)) => Ok(task.number),
@@ -499,6 +501,55 @@ async fn closing_the_app_stops_the_agents_and_the_next_run_knows() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn a_task_whose_limit_is_used_up_goes_on_when_the_person_raises_it() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("Green tea.").with_usage(40, 60)]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let tokens = |tokens: u64| Allowance {
+        tokens: Some(tokens),
+        ..Allowance::default()
+    };
+    let order = Order::HandOut {
+        agent: None,
+        words: Arc::from("What do we sell?"),
+        writes: false,
+        limit: Some(tokens(90)),
+    };
+    let Ok(Done::Task(task)) = work.make(order).await? else {
+        anyhow::bail!("it is not handed out");
+    };
+    let number = task.number;
+    let used_up = |task: &TaskView| task.spending.is_used_up() && task.spending.tokens == 100;
+    work.task(number, |task| answered(task) && used_up(task))
+        .await?;
+
+    // What is said now reaches no model.
+    let chat = work.open(number).await?;
+    chat_shows(&chat, |view| view.settled.len() == 2).await?;
+    let says = || ChatIntent::Submit {
+        text: "And tomorrow?".to_owned(),
+    };
+    chat.bridge.intents.send(says());
+    let failed = |task: &TaskView| matches!(task.task.stage, TaskStage::Failed { .. });
+    work.task(number, failed).await?;
+    assert_eq!(rig.model.requests().len(), 1);
+
+    let raised = Order::Limit(number, Some(tokens(500)));
+    let raised = work.make(raised).await?;
+    assert!(matches!(raised, Ok(Done::Task(_))), "{raised:?}");
+    work.task(number, |task| !task.spending.is_used_up())
+        .await?;
+    chat.bridge.intents.send(says());
+    work.task(number, |task| answered(task) && task.spending.tokens == 200)
+        .await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn no_agent_works_where_the_app_keeps_its_own_files() -> anyhow::Result<()> {
     let rig = Rig::start(vec![Round::text("Yes.")]).await?;
     let home = rig.home().await?;
@@ -510,6 +561,7 @@ async fn no_agent_works_where_the_app_keeps_its_own_files() -> anyhow::Result<()
         agent: None,
         words: Arc::from("Hello"),
         writes: true,
+        limit: None,
     };
     let refused = work.make(order).await?;
     let unusable = Err(NotDone::Folder(NoFolder::Unusable(String::new())));

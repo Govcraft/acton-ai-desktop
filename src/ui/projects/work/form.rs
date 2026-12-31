@@ -18,6 +18,7 @@ use crate::trust::shown::one_line;
 use crate::ui::check::said;
 use crate::ui::choice::one_of;
 use crate::ui::kept_file::setting;
+use crate::ui::projects::limit;
 
 /// How many lines of the task are seen at once, and how many it grows to.
 const LINES: usize = 6;
@@ -27,12 +28,15 @@ const LINES_MAX: usize = 400;
 pub(super) struct Form {
     agent: Option<Arc<str>>,
     writes: bool,
+    /// Whether it gets a limit of its own, and that as it is typed.
+    has_limit: bool,
+    limit: limit::Fields,
     words: Entity<TextareaState>,
     /// Whether it is being handed out.
     under_way: bool,
     /// Why it was not.
     trouble: Option<String>,
-    _events: Subscription,
+    _events: Vec<Subscription>,
 }
 
 impl Form {
@@ -42,6 +46,7 @@ impl Form {
             agent: self.agent.clone(),
             words: self.words.read(cx).value().to_string(),
             writes: self.writes,
+            limit: self.has_limit.then(|| self.limit.typed(cx)),
         }
     }
 
@@ -65,20 +70,24 @@ impl Board {
                 .auto_grow(LINES, LINES_MAX)
                 .placeholder("What is to be done, and how you will know that it is")
         });
-        let events = cx.subscribe(&words, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Some(form) = &mut this.form
-            {
-                form.trouble = None;
-                cx.notify();
-            }
-        });
+        let mut events = vec![cx.subscribe(&words, |this, _, event, cx| {
+            this.typed_in_the_form(event, cx);
+        })];
+        let limit = limit::Fields::new(window, cx);
+        events.extend(limit.listen(Self::typed_in_the_form, cx));
+        let has_limit = draft.limit.is_some();
+        // One of its own begins with what the project gives each.
+        let typed = draft.limit;
+        let typed = typed.unwrap_or_else(|| limit::Typed::from(self.project.project.task_budget));
+        limit.fill(typed, window, cx);
         words.update(cx, |field, cx| field.set_value(draft.words, window, cx));
         // An agent may have been taken off the team since.
         let agent = draft.agent.filter(|name| self.agents.contains(name));
         let form = Form {
             agent,
             writes: draft.writes,
+            has_limit,
+            limit,
             words,
             under_way: false,
             trouble: None,
@@ -89,6 +98,15 @@ impl Board {
         self.news = None;
         self.reveal.rewind();
         cx.notify();
+    }
+
+    fn typed_in_the_form(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change)
+            && let Some(form) = &mut self.form
+        {
+            form.trouble = None;
+            cx.notify();
+        }
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Form), cx: &mut Context<Self>) {
@@ -107,11 +125,15 @@ impl Board {
             agent,
             words,
             writes,
+            limit,
         } = form.draft(cx);
         let words = words.trim();
+        let limit = limit.map(|_| form.limit.read(cx)).transpose();
         if words.is_empty() {
             form.trouble = Some(words::NO_WORDS.to_owned());
-        } else {
+        } else if let Err(why) = limit {
+            form.trouble = Some(why.to_owned());
+        } else if let Ok(limit) = limit {
             form.under_way = true;
             form.trouble = None;
             let words = Arc::from(words);
@@ -119,6 +141,7 @@ impl Board {
                 agent,
                 words,
                 writes,
+                limit,
             };
             self.ask(order, Asked::HandOut);
         }
@@ -178,6 +201,41 @@ impl Board {
                     .child(may("task-looks", "Only looks", false)),
                 palette,
             ))
+            .child(setting(
+                "MOST IT MAY USE",
+                "What all tasks of the project may use together holds too. You can raise it while \
+                 the agent works.",
+                self.limits(form, palette),
+                palette,
+            ))
+    }
+
+    /// What the task may use: as much as each of the project's, or its own.
+    fn limits(&self, form: &Form, palette: Palette) -> Div {
+        let usual = limit::says(self.project.project.task_budget);
+        let way = |id: &'static str, says: String, has_limit: bool| {
+            let button = Button::new(id).label(says).small();
+            one_of(button, form.has_limit == has_limit, palette).on_click(
+                self.does(move |this, _, cx| this.change(|form| form.has_limit = has_limit, cx)),
+            )
+        };
+        v_flex()
+            .gap(space::S3)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .child(way(
+                        "task-usual-limit",
+                        format!("As every task here: {usual}"),
+                        false,
+                    ))
+                    .child(way("task-own-limit", "A limit of its own".to_owned(), true)),
+            )
+            .children(
+                form.has_limit
+                    .then(|| form.limit.row("the task", form.under_way)),
+            )
     }
 
     /// What stays in sight under the form.

@@ -582,6 +582,7 @@ A project is what you work on: a goal, the folder it is about, the agents that w
 - Change one in the **Form**, or as **Text**, which is the whole file. It works as it does for an agent: settings the app doesn't know stay, a file that was changed elsewhere is not overwritten, and what you typed stays until you save or drop it.
 - **Who works on it** is every agent of yours, or only the ones you pick.
 - **Who may see it** is every provider you have set up, or only the ones you pick. An agent whose model runs anywhere else then gets no task in the project, so its files are not sent there.
+- **Most all tasks together may use** and **Most each task may use** are limits in dollars, in tokens or in both. See [what the tasks may use](#what-the-tasks-may-use).
 - **Git worktrees** gives each task that changes files a copy of its own, so that agents work side by side. Without them, one task at a time changes files in your folder.
 - A line says so when a project's folder is not on this machine. No agent can work in it then.
 
@@ -599,6 +600,16 @@ Open a project and press **New task**. Say what is to be done, who does it, and 
 - When somebody deletes a worktree, the task says so. If only its files are gone, they come back as the app last saw them, and what the agent changed after that is lost. If the record of it in the repository is gone too, all of it is lost. The chat can still be read.
 - The tasks and their chats are in `acton-ai/tasks` in your data folder, and the worktrees beside them. These chats are not in the list of chats, neither here nor in the `acton-ai` command.
 
+##### What the tasks may use
+
+Agents that work by themselves can use a lot while you look away. A project's form has a limit for all its tasks together and one for each task. You can give a task a limit of its own in **New task**, or later with **Limit…** over its chat. An empty field sets no limit.
+
+- **The list says what was used**, by all tasks and by each, next to the limit. "About" stands before it when the model's service did not say how much a request was, so the app had to estimate it.
+- **When a limit is used up, no further message goes to a model.** The task fails and says so. Press **Raise its limit…**, or **Raise the project's limit…**, and then **Try again**, or tell the agent how to go on. What it did so far is still there.
+- When the limit of the project is used up, tasks that have not begun wait, and begin by themselves once you raise it.
+- A limit stops the next request, not the one that is on its way, so a task can use a little more than its limit.
+- A limit in dollars needs a price for each provider that isn't on this machine. A task for one without a price is not handed out. Give the provider a price in **Settings**, or set a limit in tokens too.
+
 ##### Taking over what an agent changed
 
 Nothing an agent changed in its worktree reaches your folder before you say so, and no agent can say it for you. **See the change** lists the files with the lines that differ. Over them stands whether the change fits on your branch as it is now, and what else to know: that other commits came to your branch since, or that you have edits of your own in the same files. Then there are three ways:
@@ -607,7 +618,7 @@ Nothing an agent changed in its worktree reaches your folder before you say so, 
 - **Keep as a branch** makes a branch of the change, to merge with git later. Your folder stays as it is.
 - **Throw away** deletes the change for good. It asks first.
 
-After each of them the worktree is deleted and the task is done. Its chat can still be read. What you had typed to its agent and not sent is shown once more, so that you can copy it.
+After each of them the worktree is deleted and the task is done. Its chat can still be read. What you had typed to its agent and not sent stays on the project's page until you dismiss it, so that you can copy it. It is gone when the app closes.
 
 - **A change that doesn't fit is not merged**, and nothing in your folder is touched. The page names the files where your branch changed in the same places. Keep it as a branch and merge that with git, or throw it away and hand the task out again.
 - **You decide about the change you see.** If the agent changed something since, nothing is done, and the page shows how it is now. That holds for throwing away too. Only a change that can't be looked at is thrown away unseen, and the page says so first. While the agent is still at work the page says so, and deciding stops it first.

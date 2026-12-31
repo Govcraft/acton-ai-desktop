@@ -12,6 +12,7 @@ use crate::tasks::NotDone;
 use crate::trust::shown::one_line;
 use crate::trust::{self, NoFolder, Tools};
 use crate::ui::format;
+use crate::ui::projects::limit;
 use crate::ui::projects::words::{LINE_MAX, place_of, sentence};
 
 /// What stands in the place of the tasks when there are none.
@@ -118,6 +119,13 @@ pub fn who(task: &Task) -> String {
     format!("{agent} · {} · {how}", one_line(&task.provider, 60))
 }
 
+/// What it used so far, and the same.
+pub fn used_and_who(view: &TaskView) -> String {
+    let used = limit::used(&view.spending);
+    let parts = used.into_iter().chain([who(&view.task)]);
+    parts.collect::<Vec<_>>().join(" · ")
+}
+
 /// How a task stands.
 pub fn stands(view: &TaskView) -> String {
     let says = match &view.now {
@@ -129,6 +137,9 @@ pub fn stands(view: &TaskView) -> String {
         TaskNow::Queued(QueuedFor::Place) => "Begins when another task is done",
         TaskNow::Queued(QueuedFor::Model) => {
             "Begins when the model on this machine is free: it works on one task at a time"
+        }
+        TaskNow::Queued(QueuedFor::Budget) => {
+            "Begins when you raise the project's limit, which is used up"
         }
         TaskNow::Queued(QueuedFor::Files(other)) => {
             return format!("Begins when task {other} is done, which works in the same files");
@@ -181,6 +192,14 @@ pub fn not_done(why: &NotDone) -> String {
         NotDone::Folder(why) => no_folder(why),
         NotDone::Said(TaskError::HasChange) => {
             "Not closed: it changed files, and nobody decided what becomes of them.".to_owned()
+        }
+        NotDone::Said(TaskError::NoPrice { provider }) => format!(
+            "The provider {} has no price, so a limit in dollars can't count what it costs. Give \
+             it a price in the settings, or set a limit in tokens too.",
+            one_line(provider, 60)
+        ),
+        NotDone::Said(TaskError::NobodyCounts) => {
+            "There is a limit, and this setup does not count what is used.".to_owned()
         }
         why if is_gone(why) => {
             "Its worktree is gone, and what it changed there with it, so its agent can't go on. \
