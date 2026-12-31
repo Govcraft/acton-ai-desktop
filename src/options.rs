@@ -26,8 +26,9 @@ Options:
   -h, --help             Print this help
   -V, --version          Print the version";
 
-/// What `--version` prints.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
+/// What `--version` prints: the whole version, so that a candidate says which
+/// one it is.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("APP_VERSION"));
 
 /// What to do about the command line.
 #[derive(Debug, PartialEq, Eq)]

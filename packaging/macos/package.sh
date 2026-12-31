@@ -26,6 +26,12 @@ case $(uname -m) in
   *) echo "no package for $(uname -m)" >&2; exit 1 ;;
 esac
 
+# Whoever reports a fault goes by what the app says of itself.
+if [ "$("$binary" --version)" != "$name $version" ]; then
+  echo "error: this is not $version: $("$binary" --version)" >&2
+  exit 1
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

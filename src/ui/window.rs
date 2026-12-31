@@ -6747,7 +6747,7 @@ impl ChatWindow {
                         div()
                             .typeset(Type::META)
                             .text_color(palette.mute)
-                            .child(env!("CARGO_PKG_VERSION")),
+                            .child(env!("APP_VERSION")),
                     ),
             )
             .child(
