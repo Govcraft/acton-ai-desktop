@@ -438,7 +438,9 @@ impl ProjectsPage {
     }
 
     fn edit_button(&self, name: &str, base: Base, cx: &Context<Self>) -> Button {
-        Button::new(SharedString::from(format!("project-edit-{name}")))
+        // Two projects can have the same name, and not the same file.
+        let file = base.shown.path.display();
+        Button::new(SharedString::from(format!("project-edit-{file}")))
             .label("Change")
             .accessibility_label(format!("Change {name}"))
             .outline()
