@@ -66,6 +66,7 @@ use crate::settings::{self, SettingsView};
 use crate::setup::{self, Candidate, Origin, Problem, Setup, Using, Via};
 use crate::skills;
 use crate::spent::{self, Keeper, Spent};
+use crate::tasks;
 use crate::trust::rule::Rule;
 use crate::trust::{self, Changes, Closed, Folder, NoFolder, Safeguards, Sandbox, Tools};
 
@@ -192,6 +193,8 @@ pub struct Engine {
     agents_asked: agents::Intents,
     /// The projects, when it shares them with the engines of other folders.
     projects: Option<projects::Bridge>,
+    /// What agents do in them, when it shares that too.
+    tasks: Option<tasks::Bridge>,
     /// The settings actor, across its restarts.
     listing: SupervisedChild,
     /// The root of the app's own actors, which stops before the engine.
@@ -562,6 +565,9 @@ pub struct Launch {
     /// The folder with the person's projects. The engines that share a
     /// [`Home`] have them from it, so this is only looked at to start one.
     pub projects: Option<PathBuf>,
+    /// Where what agents are given to do in them is kept, which is looked at
+    /// like `projects`. With `None` nothing can be handed out.
+    pub tasks: Option<tasks::Places>,
     /// The person's own instructions, which the model is given with every
     /// message. `None` leaves it at the app's few words.
     pub own_instructions: Option<Arc<str>>,
@@ -597,6 +603,7 @@ impl Launch {
                 own: None,
             },
             projects: None,
+            tasks: None,
             own_instructions: None,
             home: None,
         }
@@ -812,6 +819,65 @@ fn runs_with(
     }
 }
 
+/// What the tasks of the person's projects are started with, beside the
+/// engine `ai` that the folders share: the models and the rules of the setup
+/// that `launch` has, with the rule `changes`. The folder and the chat of
+/// `launch` are of no matter.
+pub(crate) fn for_tasks(
+    ai: &ActonAI,
+    launch: &Launch,
+    changes: Changes,
+    places: tasks::Places,
+) -> tasks::Setup {
+    let model = &launch.model;
+    let (config, service) = match model {
+        Model::Scripted(_) => (ActonAIConfig::default(), None),
+        Model::Configured(config) => (ActonAIConfig::clone(config), None),
+        Model::Signed(signed) => (signed.config.clone(), Some(signed.service.clone())),
+    };
+    let offers = match model {
+        Model::Scripted(_) => vec![models::scripted()],
+        Model::Configured(_) | Model::Signed(_) => models::of_setup(&config),
+    };
+    let named = servers::named(&config);
+    let nothing = ToolSetup::Off(NoFolder::Unusable(String::new()));
+    let words = system_prompt(launch.own_instructions.as_deref(), &nothing);
+    let kept_in = [
+        launch.instructions.kept_in(),
+        launch.skills.as_ref().and_then(skills::Places::kept_in),
+        launch.agents.kept_in(),
+    ];
+    let closed = closed_here().and(launch.closed.clone()).and(Closed {
+        own: kept_in
+            .into_iter()
+            .flatten()
+            .map(Path::to_path_buf)
+            .chain(launch.memory.kept_in())
+            .collect(),
+        ..Closed::default()
+    });
+    let beside = Beside::of(model);
+    tasks::Setup {
+        ai: ai.clone(),
+        places,
+        config: setup::with_approval(config, changes),
+        offers,
+        named,
+        adds: Arc::new(move |builder| {
+            let builder = beside.put_in(builder);
+            match &service {
+                Some(service) => builder.chatgpt_service(service.clone()),
+                None => builder,
+            }
+        }),
+        words: words.whole(),
+        closed,
+        file: launch.source.as_ref().map(|source| source.file.clone()),
+        agents: launch.agents.clone(),
+        instructions: launch.instructions.clone(),
+    }
+}
+
 /// Has an engine whose model has no tools work in the empty folder kept
 /// for that, where there is one. It would be judged by the folder the app
 /// was started in otherwise.
@@ -887,6 +953,7 @@ impl Engine {
             skills: places,
             agents: agents_in,
             projects: _,
+            tasks: _,
             own_instructions,
             home,
         } = launch;
@@ -1149,6 +1216,7 @@ impl Engine {
                 None => OpenList::start(&runtime, &workspace).await?,
             };
             let projects = home.as_ref().and_then(Shared::projects);
+            let tasks = home.as_ref().and_then(Shared::tasks);
             let chats = list
                 .begin(Arc::new(ground), carried.unwrap_or_default(), for_now)
                 .await?;
@@ -1202,6 +1270,7 @@ impl Engine {
                     agents,
                     agents_asked,
                     projects,
+                    tasks,
                     listing: listed,
                     workspace: (*workspace).clone(),
                     approvals,
@@ -1306,6 +1375,13 @@ impl Engine {
     #[must_use]
     pub fn projects(&self) -> Option<projects::Bridge> {
         self.projects.clone()
+    }
+
+    /// What agents do in those projects, and the way to give them more.
+    /// `None` for an engine that shares nothing with others.
+    #[must_use]
+    pub fn tasks(&self) -> Option<tasks::Bridge> {
+        self.tasks.clone()
     }
 
     /// The agents of the person and of the project, and the way to change
@@ -1802,6 +1878,7 @@ impl Ready {
             skills: places,
             agents,
             projects,
+            tasks,
         } = background;
         // The chat's own model comes before the last pick.
         let Starts { with: picked, gone } = own_model::starts(
@@ -1934,6 +2011,7 @@ impl Ready {
             skills: places,
             agents,
             projects,
+            tasks,
             own_instructions,
             home: None,
         };
@@ -1993,6 +2071,8 @@ pub struct Background {
     pub agents: agents::Places,
     /// The folder with the person's projects. With `None` there are none.
     pub projects: Option<PathBuf>,
+    /// Where what agents are given to do in them is kept.
+    pub tasks: Option<tasks::Places>,
 }
 
 /// Which model to start the engine on.

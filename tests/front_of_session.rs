@@ -99,7 +99,7 @@ impl Rig {
             .await?;
         let standing = watch::Sender::new(Standing::from(Open {
             nth: 0,
-            conversation,
+            conversation: Some(conversation),
             session: session.clone(),
             recording: Recording::default(),
             typing: Typing::default(),
@@ -190,7 +190,7 @@ impl Rig {
         let nth = self.standing.borrow().open.nth + 1;
         self.standing.send_replace(Standing::from(Open {
             nth,
-            conversation,
+            conversation: Some(conversation),
             somebody: Arc::new(session.attend().await),
             session,
             recording: Recording::default(),

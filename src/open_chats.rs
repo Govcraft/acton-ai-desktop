@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use acton_ai::again::follow::Planning;
 use acton_ai::config::conversation::ConversationSettings;
+use acton_ai::conversation::Conversation;
 use acton_ai::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use acton_ai::memory::facts::window_holds_memory;
 use acton_ai::pictures::{self, ChatPictures, PicturesConfig};
@@ -890,9 +891,12 @@ impl Chat {
         };
         let open = self.standing.borrow().open.clone();
         let view = open.session.view();
+        let conversation = open.conversation.as_ref();
         Carried {
-            messages: open.conversation.history(),
-            added: open.conversation.added_while_it_worked(),
+            messages: conversation.map(Conversation::history).unwrap_or_default(),
+            added: conversation
+                .map(Conversation::added_while_it_worked)
+                .unwrap_or_default(),
             said: view.rows,
             rows,
             queue,
@@ -1028,7 +1032,7 @@ async fn stop_actors(workspace: &ActorHandle, actors: &SupervisedChild<Supervisi
 ///
 /// It follows the front across a restart, because a handle names only one
 /// incarnation of an actor.
-async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
+pub(crate) async fn carry_intents(mut inlet: Inlet, front: SupervisedChild) {
     loop {
         let intent = match inlet.recv().await {
             Some(Inbound::Intent(intent)) => intent,

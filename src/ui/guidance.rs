@@ -21,6 +21,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
 
 use super::calls::{block, label};
+use super::press::{Press, Presses};
 use super::window::{ChatWindow, FileAsked};
 use super::{format, reading, scrolls};
 use crate::chat::state::OPENS_AFTER;
@@ -231,8 +232,8 @@ pub(super) fn card(
     view: &InstructionsView,
     asked: &FileAsked,
     home: Option<&Path>,
+    presses: &Presses,
     palette: Palette,
-    cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     let file = view.next()?;
     let ready = asked.since.elapsed() >= OPENS_AFTER && !view.keeping;
@@ -254,9 +255,7 @@ pub(super) fn card(
             .small()
             .disabled(!ready)
             .when_some(focus, |button, focus| button.track_focus(focus))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.answer_about(shown.clone(), answer, window, cx);
-            }))
+            .on_click(presses.on(Press::AboutFile(shown, answer)))
     });
     Some(
         v_flex()
@@ -302,9 +301,7 @@ pub(super) fn card(
                             .ghost()
                             .small()
                             .disabled(!ready)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.put_off(later.clone(), window, cx);
-                            })),
+                            .on_click(presses.on(Press::AboutFileLater(later))),
                     ),
             )
             .children(view.trouble.as_ref().map(|trouble| {

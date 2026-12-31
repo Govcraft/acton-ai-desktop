@@ -9,7 +9,7 @@ use acton_ai::providers::ProviderInfo;
 use crate::models::Place;
 use crate::projects::Outcome;
 use crate::trust::shown::one_line;
-pub(super) use crate::ui::agents::{LINE_MAX, place_of, runs_at, sentence};
+pub(in crate::ui::projects) use crate::ui::agents::{LINE_MAX, place_of, runs_at, sentence};
 
 /// The page's name, at its top.
 pub const NAME: &str = "Projects";
@@ -22,8 +22,8 @@ pub const UNSAVED_TIP: &str = "What you typed there is not saved yet";
 
 /// What a project is, at the top of the list.
 pub const ABOUT: &str = "A project is a goal, the folder it is about, the agents that work on it, \
-     and the providers that may see it. Each is a file of yours in ~/.agents/projects. You can set \
-     one up here. Giving its agents tasks comes next.";
+     and the providers that may see it. Each is a file of yours in ~/.agents/projects. Open one \
+     to give its agents work.";
 
 /// What stands in the place of the projects when there are none.
 pub const NONE: &str = "There are no projects yet.";
@@ -86,6 +86,15 @@ pub fn seen_by(project: &ProjectFile) -> String {
         None => "Every provider you have set up may see it".to_owned(),
         Some([]) => "No provider may see it, so nobody can work on it".to_owned(),
         Some(named) => format!("Seen only by {}", one_line(&named.join(", "), LINE_MAX)),
+    }
+}
+
+/// That a folder of a project can't be found.
+pub const fn not_there(folders: usize) -> &'static str {
+    if folders == 1 {
+        "This folder isn't on this machine, so no agent can work in it."
+    } else {
+        "One of these folders isn't on this machine, so no agent can work in it."
     }
 }
 

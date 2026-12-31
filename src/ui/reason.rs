@@ -14,12 +14,10 @@ use acton_ai::types::ProposalId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::{
-    Div, Entity, ParentElement as _, SharedString, Styled as _, Subscription, WeakEntity, div,
-};
+use gpui_kit::{Div, Entity, ParentElement as _, SharedString, Styled as _, Subscription, div};
 
 use super::format;
-use super::window::ChatWindow;
+use super::press::{Press, Presses};
 use crate::chat::{Answer, ApprovalId};
 use crate::theme::{Palette, Type, Typeset as _, space};
 
@@ -148,11 +146,9 @@ pub(super) fn field(
     asked: &Asked,
     about: &About,
     written: &Written,
-    window: &WeakEntity<ChatWindow>,
+    presses: &Presses,
     palette: Palette,
 ) -> Div {
-    let send = (window.clone(), asked.clone());
-    let back = (window.clone(), asked.clone());
     let (sends, does) = about.sends();
     v_flex()
         .gap(space::S3)
@@ -167,10 +163,7 @@ pub(super) fn field(
                         .outline()
                         .small()
                         .disabled(written.too_many > 0)
-                        .on_click(move |_, view, cx| {
-                            let (window, asked) = &send;
-                            let _ = window.update(cx, |this, cx| this.send_no(asked, view, cx));
-                        }),
+                        .on_click(presses.on(Press::SendNo(asked.clone()))),
                 )
                 .child(
                     Button::new(SharedString::from(format!("{asked}-back")))
@@ -178,10 +171,7 @@ pub(super) fn field(
                         .accessibility_label("Back to the answers")
                         .ghost()
                         .small()
-                        .on_click(move |_, view, cx| {
-                            let (window, asked) = &back;
-                            let _ = window.update(cx, |this, cx| this.leave_no(asked, view, cx));
-                        }),
+                        .on_click(presses.on(Press::LeaveNo(asked.clone()))),
                 ),
         )
         .child(

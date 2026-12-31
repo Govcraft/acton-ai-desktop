@@ -67,6 +67,7 @@ use super::others;
 use super::picker::{self, Shown};
 use super::pictures::Hanging;
 use super::plan;
+use super::press::{Press, Presses};
 use super::projects::{self, ProjectsPage};
 use super::put_by::{KeepWords, OfTheKept, Unsaid, WrittenIn};
 use super::queued::{self, Waits, WaitsFor};
@@ -388,6 +389,8 @@ pub struct Behind {
     /// The projects there are, and the way to change them. `None` where
     /// nobody has a home folder to keep them in.
     pub projects: Option<crate::projects::Bridge>,
+    /// What agents do in them, and the way to give them work.
+    pub tasks: Option<crate::tasks::Bridge>,
     /// The `AGENTS.md` files, as the instructions actor publishes them.
     pub files: FilesFeed,
     /// Where the window says what the person answers about them.
@@ -964,6 +967,7 @@ impl ChatWindow {
             catalog,
             agents,
             projects,
+            tasks,
             files: mut steering,
             answers: file_answers,
             skills:
@@ -1290,7 +1294,14 @@ impl ChatWindow {
         let projects_focus = cx.focus_handle();
         let projects = projects.map(|projects| {
             let rest = projects_focus.clone();
-            cx.new(|cx| ProjectsPage::new(projects, here, unsaved_project, rest, window, cx))
+            let ends = projects::Ends {
+                projects,
+                tasks,
+                here,
+                unsaved: unsaved_project,
+                rest,
+            };
+            cx.new(|cx| ProjectsPage::new(ends, window, cx))
         });
         if let Some(projects) = &projects {
             cx.observe(projects, |_, _, cx| cx.notify()).detach();
@@ -1576,7 +1587,14 @@ impl ChatWindow {
     /// answer.
     fn file_question(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let asked = self.file_asked.as_ref()?;
-        guidance::card(&self.files, asked, chrome::home().as_deref(), palette, cx)
+        let presses = Self::presses(cx);
+        guidance::card(
+            &self.files,
+            asked,
+            chrome::home().as_deref(),
+            &presses,
+            palette,
+        )
     }
 
     /// Draws once more when the model that joins again has taken long
@@ -2199,6 +2217,14 @@ impl ChatWindow {
                 .projects
                 .as_ref()
                 .and_then(|projects| projects.read(cx).typed_of(cx)),
+            to_agents: self
+                .projects
+                .as_ref()
+                .is_some_and(|projects| projects.read(cx).has_words(cx)),
+            tasks: self
+                .projects
+                .as_ref()
+                .map_or(0, |projects| projects.read(cx).at_work()),
         }
     }
 
@@ -4907,6 +4933,12 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        if self.front == Front::Projects
+            && let Some(projects) = &self.projects
+            && projects.update(cx, |projects, cx| projects.go_to_question(window, cx))
+        {
+            return;
+        }
         self.back_to_the_chat(window, cx);
         self.leave_the_search(cx);
         let was_there = self.is_at_an_answer(window) || self.writing_no(window, cx).is_some();
@@ -4953,7 +4985,7 @@ impl ChatWindow {
             Front::Agents => Some(self.agents.read(cx).read_to().clone()),
             Front::Projects => {
                 let projects = self.projects.as_ref()?;
-                Some(projects.read(cx).reveal().scrolled().clone())
+                projects.read(cx).read_to(cx)
             }
             Front::Chat if self.listing => Some(self.models_scroll.clone()),
             Front::Chat if self.whom.open => Some(self.whom.scrolled.clone()),
@@ -6543,11 +6575,15 @@ impl ChatWindow {
 
     /// The way to the page with the projects.
     fn way_to_the_projects(&self, cx: &Context<Self>) -> Option<gpui_kit::Div> {
-        let unsaved = self.projects.as_ref()?.read(cx).has_typed(cx);
-        let (says, tip) = if unsaved {
-            (format!("{} •", projects::NAME), projects::UNSAVED_TIP)
+        let page = self.projects.as_ref()?.read(cx);
+        let name = match page.stands() {
+            Some(stands) => format!("{} · {stands}", projects::NAME),
+            None => projects::NAME.to_owned(),
+        };
+        let (says, tip) = if page.has_typed(cx) {
+            (format!("{name} •"), projects::UNSAVED_TIP)
         } else {
-            (projects::NAME.to_owned(), projects::WAY_IN_TIP)
+            (name, projects::WAY_IN_TIP)
         };
         let way = kept_button("projects", says.into(), tip)
             .selected(self.front == Front::Projects)
@@ -6560,20 +6596,20 @@ impl ChatWindow {
         let behind = self.behind();
         let page = self.projects.as_ref()?;
         let projects = page.read(cx);
-        let fills = projects.fills();
+        let fills = projects.fills(cx);
         let body = div()
-            .max_w(size::FIGURES)
+            .when(!projects.is_wide(cx), |body| body.max_w(size::FIGURES))
             .when(fills, |body| body.flex_1().min_h_0())
             .child(page.clone());
         let page = page::Page {
             id: "projects-page",
             name: projects::NAME,
-            scroll: projects.reveal().scrolled(),
+            scroll: projects.reveal(cx).scrolled(),
             chat: behind.as_ref(),
             focus: &self.projects_focus,
         };
         let edges = page::Edges {
-            bar: Some(projects.bar(palette)),
+            bar: Some(projects.bar(palette, cx)),
             foot: projects.foot(palette, cx),
             fills,
         };
@@ -6739,6 +6775,38 @@ impl ChatWindow {
             )
     }
 
+    /// Has the window do what the person presses in the chat.
+    fn presses(cx: &Context<Self>) -> Presses {
+        let this = cx.weak_entity();
+        Presses::to(move |press, window, cx| {
+            // Fails only when the window has closed.
+            let _ = this.update(cx, |this, cx| this.pressed(press, window, cx));
+        })
+    }
+
+    fn pressed(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) {
+        match press.clone() {
+            Press::Answer(approval, answer) => self.answer(approval, answer, window, cx),
+            Press::Judge(proposal, verdict) => self.judge(proposal, verdict, window, cx),
+            Press::WriteNo { asked, about, turn } => {
+                self.write_no(asked, &about, turn, window, cx);
+            }
+            Press::SendNo(asked) => self.send_no(&asked, window, cx),
+            Press::LeaveNo(asked) => self.leave_no(&asked, window, cx),
+            Press::Toggle(line, turn) => self.toggle(line, turn, cx),
+            Press::Unfold(what, turn) => self.unfold(what, turn, cx),
+            Press::Retry => self.retry(window, cx),
+            Press::Take(fix) => self.take(&fix, window, cx),
+            Press::Sent => self.toggle_sent(window, cx),
+            Press::Check => self.toggle_check(window, cx),
+            Press::TakeBack(message) => self.take_back(&message, window, cx),
+            Press::SendNext => self.send_next(window, cx),
+            Press::AboutFile(shown, answer) => self.answer_about(shown, answer, window, cx),
+            Press::AboutFileLater(shown) => self.put_off(shown, window, cx),
+            Press::GoAhead { asking } => self.go_ahead(asking, window, cx),
+        }
+    }
+
     /// What the calls in the chat need from the window to be drawn.
     fn tooling(&self, cx: &Context<Self>) -> Tooling {
         Tooling {
@@ -6760,6 +6828,7 @@ impl ChatWindow {
                 .as_ref()
                 .map(|news| format::records_news(news).into()),
             albums: self.hung.albums(),
+            of_a_task: false,
             sent_nothing: self.sent_nothing,
             fixes: self.fixes().into(),
             returns: self.goes_back.any().then(|| Returns {
@@ -6774,8 +6843,9 @@ impl ChatWindow {
                 busy: self.is_working() || self.leaving.is_some(),
                 earlier: self.before_it_went_back().map(Rc::new),
                 opens: self.can_open_another(),
+                window: cx.weak_entity(),
             }),
-            window: cx.weak_entity(),
+            presses: Self::presses(cx),
         }
     }
 
@@ -6926,7 +6996,12 @@ impl ChatWindow {
             .gap(space::S3)
             .border_t_1()
             .border_color(palette.line)
-            .children(queued::list(&self.queue, self.waits_for(), palette, cx))
+            .children(queued::list(
+                &self.queue,
+                self.waits_for(),
+                &Self::presses(cx),
+                palette,
+            ))
             .children(copied::row(&self.beside, palette, cx))
             .child(
                 // The keys of the search are not the ones of the message box.

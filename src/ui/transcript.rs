@@ -31,6 +31,7 @@ use super::mentions;
 use super::own_command;
 use super::pictures;
 use super::plan;
+use super::press::Press;
 use super::proposal;
 use super::remembered;
 use super::sent;
@@ -123,7 +124,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 )
                 .children(turn.retry.map(|retry| again(retry, turn, tooling))),
         )
-        .children(with_margin.then(|| margin(&turn.answer, palette)))
+        .children(with_margin.then(|| margin(&turn.answer, tooling.of_a_task, palette)))
         .into_any_element()
 }
 
@@ -274,40 +275,26 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
     let command = turn.command().is_some();
     let label = retry_label(retry, command);
     let turn = turn.number;
-    let window = tooling.window.clone();
     let fixes = tooling.fixes.iter().enumerate().map(|(index, fix)| {
-        let window = tooling.window.clone();
-        let taken = fix.clone();
         Button::new(SharedString::from(format!("fix-{turn}-{index}")))
             .label(fix.label())
             .outline()
             .small()
-            .on_click(move |_, app, cx| {
-                // Fails only when the window has closed.
-                let _ = window.update(cx, |window, cx| window.take(&taken, app, cx));
-            })
+            .on_click(tooling.presses.on(Press::Take(fix.clone())))
     });
     let sent = tooling.sent.then(|| {
-        let window = tooling.window.clone();
         Button::new(SharedString::from(format!("sent-{turn}")))
             .label(sent::NAME)
             .ghost()
             .small()
-            .on_click(move |_, app, cx| {
-                // Fails only when the window has closed.
-                let _ = window.update(cx, |window, cx| window.toggle_sent(app, cx));
-            })
+            .on_click(tooling.presses.on(Press::Sent))
     });
     let checks = (tooling.checks && !command).then(|| {
-        let window = tooling.window.clone();
         Button::new(SharedString::from(format!("check-{turn}")))
             .label(check::NAME)
             .ghost()
             .small()
-            .on_click(move |_, app, cx| {
-                // Fails only when the window has closed.
-                let _ = window.update(cx, |window, cx| window.toggle_check(app, cx));
-            })
+            .on_click(tooling.presses.on(Press::Check))
     });
     h_flex()
         .flex_wrap()
@@ -319,10 +306,7 @@ fn again(retry: Retry, turn: &Turn, tooling: &Tooling) -> Div {
                 .accessibility_label(format!("{label}: turn {turn}"))
                 .outline()
                 .small()
-                .on_click(move |_, app, cx| {
-                    // Fails only when the window has closed.
-                    let _ = window.update(cx, |window, cx| window.retry(app, cx));
-                }),
+                .on_click(tooling.presses.on(Press::Retry)),
         )
         .children(fixes)
         .children(sent)
@@ -762,7 +746,7 @@ fn receipt(row: &Row, turn: usize, palette: Palette) -> Option<Div> {
 
 /// The margin beside a turn. While the turn is in flight it names the step,
 /// how long it has run and how to stop it, so working never looks like stuck.
-fn margin(answer: &Answer, palette: Palette) -> Div {
+fn margin(answer: &Answer, of_a_task: bool, palette: Palette) -> Div {
     let column = v_flex()
         .w(size::MARGIN)
         .flex_none()
@@ -770,7 +754,7 @@ fn margin(answer: &Answer, palette: Palette) -> Div {
         .pt(space::S7)
         .gap(space::S2);
     match answer {
-        Answer::Live(live) => column.children(note(live, palette)),
+        Answer::Live(live) => column.children(note(live, of_a_task, palette)),
         Answer::Running(running) => column.children(running_note(running, palette)),
         Answer::Settled(_) | Answer::Missing | Answer::Ran(_) => column,
     }
@@ -792,12 +776,17 @@ fn running_note(running: &RunningView, palette: Palette) -> [Div; 2] {
     ]
 }
 
-fn note(live: &LiveView, palette: Palette) -> [Div; 2] {
+fn note(live: &LiveView, of_a_task: bool, palette: Palette) -> [Div; 2] {
     let (color, advice) = match live.step {
         Step::Stopping => (palette.warn, format::stopping(live)),
         Step::Asking => (palette.warn, "Nothing goes on until you answer.".to_owned()),
         Step::Sending | Step::Thinking | Step::Answering | Step::WaitingForRoom | Step::Working => {
-            (palette.ink, "Esc stops the turn.".to_owned())
+            let advice = if of_a_task {
+                "You can go back to the project meanwhile."
+            } else {
+                "Esc stops the turn."
+            };
+            (palette.ink, advice.to_owned())
         }
     };
     // For what is said where the answer goes, in windows of any width.

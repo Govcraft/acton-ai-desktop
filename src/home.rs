@@ -20,6 +20,7 @@ use crate::projects;
 use crate::settings::APPROVAL;
 use crate::setup;
 use crate::spent::Keeper;
+use crate::tasks;
 use crate::trust::Changes;
 
 /// The root of the app's own actors that the folders share.
@@ -35,6 +36,8 @@ pub struct Home {
     /// What is known of the person's projects. `None` where nobody said which
     /// folder has them.
     projects: Option<projects::actor::Kept>,
+    /// What agents do in those projects. `None` where nothing is handed out.
+    tasks: Option<tasks::actor::Kept>,
     /// The root of the app's own actors.
     common: SupervisorHandle,
     /// Where this run's count against the caps is kept, which is told what
@@ -48,6 +51,7 @@ pub struct Shared {
     ai: ActonAI,
     chats: OpenList,
     projects: Option<projects::actor::Kept>,
+    tasks: Option<tasks::actor::Kept>,
 }
 
 impl Shared {
@@ -84,6 +88,11 @@ impl Shared {
     pub(crate) fn projects(&self) -> Option<projects::Bridge> {
         Some(self.projects.as_ref()?.bridge())
     }
+
+    /// What agents do in them, for a window.
+    pub(crate) fn tasks(&self) -> Option<tasks::Bridge> {
+        Some(self.tasks.as_ref()?.bridge())
+    }
 }
 
 impl Home {
@@ -104,6 +113,7 @@ impl Home {
             source,
             spent,
             projects,
+            tasks,
             ..
         } = launch;
         // The rule about changes that the window has is everybody's to begin
@@ -151,13 +161,21 @@ impl Home {
                 }
                 None => None,
             };
-            anyhow::Ok((chats, projects))
+            let tasks = match tasks.clone().filter(|_| projects.is_some()) {
+                Some(places) => {
+                    let setup = engine::for_tasks(&ai, launch, changes, places);
+                    Some(tasks::actor::Kept::start(&runtime, &common, setup).await?)
+                }
+                None => None,
+            };
+            anyhow::Ok((chats, projects, tasks))
         };
         match begun.await {
-            Ok((chats, projects)) => Ok(Self {
+            Ok((chats, projects, tasks)) => Ok(Self {
                 ai,
                 chats,
                 projects,
+                tasks,
                 common,
                 spent: spent.clone(),
             }),
@@ -182,6 +200,7 @@ impl Home {
             ai: self.ai.clone(),
             chats: self.chats.clone(),
             projects: self.projects.clone(),
+            tasks: self.tasks.clone(),
         }
     }
 
@@ -194,6 +213,11 @@ impl Home {
     pub async fn shutdown(self) -> anyhow::Result<()> {
         if let Some(projects) = &self.projects {
             projects.close();
+        }
+        // Their agents stop and what they did is written down, while there
+        // is still something to write it with.
+        if let Some(tasks) = &self.tasks {
+            tasks.leave().await;
         }
         if let Err(error) = self.common.stop().await {
             tracing::warn!(%error, "what the folders share did not stop cleanly");

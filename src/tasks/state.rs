@@ -1,0 +1,174 @@
+//! What a window is shown of the tasks.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use acton_ai::projects::work::{ProjectView, Task, TaskError, TaskNow, TaskView};
+
+use super::chat::TaskChat;
+use super::id::OrderId;
+use crate::trust::NoFolder;
+
+/// How many outcomes stay to be read.
+const KEPT: usize = 32;
+
+/// Something the person asks for in a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// Give an agent work.
+    HandOut {
+        /// Who does it. `None` for no agent in particular, on the model that
+        /// the setup names first.
+        agent: Option<Arc<str>>,
+        /// What is to be done.
+        words: Arc<str>,
+        /// Whether they may change files.
+        writes: bool,
+    },
+    /// Begin a task that waits from an earlier run, or that could not begin.
+    Start(u32),
+    /// Stop a task's agent. What it did stays.
+    Stop(u32),
+    /// Open a task's chat.
+    Open {
+        /// The task.
+        number: u32,
+        /// Whether the person agreed that it goes to somebody new.
+        agreed: bool,
+    },
+    /// The person is done with a task that has no change to merge.
+    Close(u32),
+}
+
+/// What came of an order that was carried out.
+#[derive(Clone, Debug)]
+pub enum Done {
+    /// The task, as it is now.
+    Task(Box<Task>),
+    /// The task's chat is open.
+    Open(u32, Box<TaskChat>),
+}
+
+/// Why nothing came of an order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotDone {
+    /// No agent works in the project's folder.
+    Folder(NoFolder),
+    /// The engine says why.
+    Said(TaskError),
+    /// The task was opened, and its chat can't be shown.
+    NotShown(Arc<str>),
+    /// Nobody answered. The list says whether it was done.
+    Unknown,
+}
+
+impl From<TaskError> for NotDone {
+    fn from(why: TaskError) -> Self {
+        Self::Said(why)
+    }
+}
+
+/// How many tasks of a project need the person, and how many go on without
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    /// Their agents wait for an answer.
+    pub ask: usize,
+    /// Their agents work, or are about to.
+    pub work: usize,
+}
+
+impl Count {
+    fn of<'a>(tasks: impl Iterator<Item = &'a TaskView>) -> Self {
+        let mut count = Self::default();
+        for task in tasks {
+            match task.now {
+                TaskNow::Asks(_) => count.ask += 1,
+                TaskNow::Starting | TaskNow::Working => count.work += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
+    /// How many are at work, asking or not. They break off when the app
+    /// closes.
+    #[must_use]
+    pub const fn at_work(self) -> usize {
+        self.ask + self.work
+    }
+}
+
+/// Everything there is to show.
+#[derive(Clone, Default)]
+pub struct TasksView {
+    /// The projects that were opened, by the names of their files.
+    pub(super) projects: BTreeMap<Arc<str>, ProjectView>,
+    /// What came of the latest orders, the newest last.
+    came: Vec<(OrderId, Result<Done, NotDone>)>,
+}
+
+impl fmt::Debug for TasksView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TasksView")
+            .field("projects", &self.projects.keys())
+            .field("came", &self.came)
+            .finish()
+    }
+}
+
+impl TasksView {
+    /// The project with this key, once it was opened and its tasks were
+    /// read.
+    #[must_use]
+    pub fn project(&self, key: &str) -> Option<&ProjectView> {
+        self.projects.get(key)
+    }
+
+    /// How many tasks of one project need the person.
+    #[must_use]
+    pub fn count_in(&self, key: &str) -> Count {
+        let project = self.projects.get(key);
+        Count::of(project.into_iter().flat_map(|project| &*project.tasks))
+    }
+
+    /// The same of all projects.
+    #[must_use]
+    pub fn count(&self) -> Count {
+        let projects = self.projects.values();
+        Count::of(projects.flat_map(|project| &*project.tasks))
+    }
+
+    /// What came of the order `id`. `None` while it is under way.
+    #[must_use]
+    pub fn came_of(&self, id: &OrderId) -> Option<&Result<Done, NotDone>> {
+        let mut came = self.came.iter().rev();
+        came.find(|(which, _)| which == id).map(|(_, came)| came)
+    }
+
+    pub(super) fn has_come(&mut self, id: OrderId, came: Result<Done, NotDone>) {
+        self.came.push((id, came));
+        let old = self.came.len().saturating_sub(KEPT);
+        self.came.drain(..old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_came_of_an_order_is_found_by_its_name_for_a_while() {
+        let mut view = TasksView::default();
+        let (first, second) = (OrderId::new(), OrderId::new());
+        view.has_come(first.clone(), Err(NotDone::Unknown));
+        assert!(view.came_of(&second).is_none());
+        assert!(matches!(view.came_of(&first), Some(Err(NotDone::Unknown))));
+        for _ in 0..KEPT {
+            view.has_come(OrderId::new(), Err(NotDone::Unknown));
+        }
+        assert!(view.came_of(&first).is_none());
+        assert_eq!(view.came.len(), KEPT);
+    }
+}

@@ -17,7 +17,7 @@ use acton_ai::session::back::{Did, NotBack, PutFile, Work};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, SharedString, Window, div};
+use gpui_kit::{Context, Div, SharedString, WeakEntity, Window, div};
 
 use super::calls::{Tooling, label};
 use super::format;
@@ -75,6 +75,8 @@ pub struct Returns {
     pub earlier: Option<Rc<Listed>>,
     /// Whether another chat can be opened now.
     pub opens: bool,
+    /// The window, which goes back.
+    pub window: WeakEntity<ChatWindow>,
 }
 
 /// `1 file`, `3 files`.
@@ -383,7 +385,7 @@ pub fn button(at: &EntryId, turn: usize, tooling: &Tooling) -> Option<Button> {
         press(
             format!("back-{turn}"),
             NAME,
-            tooling,
+            returns,
             move |this, app, cx| {
                 this.go_back(at.clone(), app, cx);
             },
@@ -399,10 +401,10 @@ pub fn button(at: &EntryId, turn: usize, tooling: &Tooling) -> Option<Button> {
 fn press(
     id: String,
     text: impl Into<SharedString>,
-    tooling: &Tooling,
+    returns: &Returns,
     does: impl Fn(&mut ChatWindow, &mut Window, &mut Context<ChatWindow>) + 'static,
 ) -> Button {
-    let window = tooling.window.clone();
+    let window = returns.window.clone();
     Button::new(SharedString::from(id))
         .label(text)
         .on_click(move |_, app, cx| {
@@ -419,7 +421,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
         press(
             format!("back-close-{turn}"),
             text,
-            tooling,
+            returns,
             ChatWindow::stay,
         )
         .ghost()
@@ -429,7 +431,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
         press(
             format!("back-undo-{turn}"),
             text,
-            tooling,
+            returns,
             ChatWindow::undo_back,
         )
         .outline()
@@ -448,7 +450,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
             let look = press(
                 format!("back-look-{turn}"),
                 "Look again",
-                tooling,
+                returns,
                 move |this, app, cx| this.go_back(at.clone(), app, cx),
             )
             .outline()
@@ -465,7 +467,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
                 press(
                     format!("back-earlier-{turn}"),
                     OPEN_EARLIER,
-                    tooling,
+                    returns,
                     move |this, _, cx| this.open_saved(&chat, cx),
                 )
                 .outline()
@@ -511,7 +513,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
                 press(
                     format!("back-go-{turn}-{choice:?}"),
                     says,
-                    tooling,
+                    returns,
                     move |this, app, cx| match choice {
                         Choice::Chat => this.take_the_chat_back(app, cx),
                         Choice::Files => this.put_back(false, app, cx),
@@ -526,7 +528,7 @@ pub fn card(at: &EntryId, turn: usize, tooling: &Tooling, palette: Palette) -> O
                 .undo
                 .as_ref()
                 .map(|_| undo("Undo the last going back").disabled(returns.busy));
-            offered(offer, turn, returns, tooling, palette)
+            offered(offer, turn, returns, palette)
                 .into_iter()
                 .chain(returns.chat.then(|| note(KEPT, palette)))
                 .chain(nothing)
@@ -558,13 +560,7 @@ impl Returns {
 }
 
 /// What the person can pick from, in lists.
-fn offered(
-    offer: &Offer,
-    turn: usize,
-    returns: &Returns,
-    tooling: &Tooling,
-    palette: Palette,
-) -> Vec<Div> {
+fn offered(offer: &Offer, turn: usize, returns: &Returns, palette: Palette) -> Vec<Div> {
     let plain =
         |file: &FileChange| line(returns.name(&file.path), fate(file.was, file.now), palette);
     let named = offer.work.asks_for().enumerate().map(|(place, file)| {
@@ -583,7 +579,7 @@ fn offered(
             } else {
                 "Put it back too"
             },
-            tooling,
+            returns,
             move |this, _, cx| this.mark(&path, turn, cx),
         )
         .accessibility_label(format!("{does} {named}"))

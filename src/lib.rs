@@ -77,6 +77,7 @@ pub mod settings;
 pub mod setup;
 pub mod skills;
 pub mod spent;
+pub mod tasks;
 pub mod their_path;
 pub mod theme;
 pub mod trust;

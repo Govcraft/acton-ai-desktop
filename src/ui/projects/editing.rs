@@ -83,7 +83,7 @@ pub(super) struct Editing {
 
 /// What is typed of a project and not saved, for the window after this one.
 #[derive(Clone, Debug)]
-pub(in crate::ui) struct Unsaved {
+pub(super) struct Typed {
     base: Option<Base>,
     shows: Shows,
     form: ProjectFile,
@@ -91,7 +91,7 @@ pub(in crate::ui) struct Unsaved {
     text: String,
 }
 
-impl Unsaved {
+impl Typed {
     /// What the person knows the project by: the name its file has, or else
     /// the one they typed.
     pub(super) fn name(&self) -> Option<String> {
@@ -178,18 +178,14 @@ impl Editing {
     }
 
     /// Goes on with what was typed in another window.
-    pub(super) fn again(
-        unsaved: Unsaved,
-        window: &mut Window,
-        cx: &mut Context<ProjectsPage>,
-    ) -> Self {
-        let Unsaved {
+    pub(super) fn again(typed: Typed, window: &mut Window, cx: &mut Context<ProjectsPage>) -> Self {
+        let Typed {
             base,
             shows,
             form,
             text,
             ..
-        } = unsaved;
+        } = typed;
         let mut editing = Self::open(base, window, cx);
         editing.shows = shows;
         editing.trouble = None;
@@ -206,8 +202,8 @@ impl Editing {
     }
 
     /// What is typed here and not saved.
-    pub(super) fn unsaved(&self, cx: &App) -> Option<Unsaved> {
-        self.has_changes(cx).then(|| Unsaved {
+    pub(super) fn unsaved(&self, cx: &App) -> Option<Typed> {
+        self.has_changes(cx).then(|| Typed {
             base: self.base.clone(),
             shows: self.shows,
             form: self.in_the_form(cx),

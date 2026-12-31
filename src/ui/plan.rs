@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
 
 use super::calls::{CallKey, Tooling, label};
+use super::press::Press;
 use super::reason::{self, About, Asked};
 use super::transcript;
 use super::window::ChatWindow;
@@ -125,27 +126,24 @@ pub(super) fn answers(
             &asked,
             &About::Plan,
             written,
-            &tooling.window,
+            &tooling.presses,
             palette,
         ));
     }
     let button = |id: &str, text: &'static str, answer: Answer| {
-        let window = tooling.window.clone();
-        let approval = approval.clone();
         Button::new(SharedString::from(format!("{approval}-{id}")))
             .label(text)
             .small()
             // A question that has only just appeared takes no answer yet.
             .disabled(!open)
-            .on_click(move |_, view, cx| {
-                // Fails only when the window has closed.
-                let _ = window.update(cx, |this, cx| {
-                    this.answer(approval.clone(), answer.clone(), view, cx);
-                });
-            })
+            .on_click(tooling.presses.on(Press::Answer(approval.clone(), answer)))
     };
     let yes = tooling.reached_by_key(button("yes", GO_AHEAD, Answer::Yes).outline(), &asked);
-    let say = (tooling.window.clone(), asked);
+    let say = Press::WriteNo {
+        asked,
+        about: About::Plan,
+        turn,
+    };
     card.child(
         h_flex()
             .flex_wrap()
@@ -159,13 +157,7 @@ pub(super) fn answers(
                     .ghost()
                     .small()
                     .disabled(!open)
-                    .on_click(move |_, view, cx| {
-                        let (window, asked) = &say;
-                        // Fails only when the window has closed.
-                        let _ = window.update(cx, |this, cx| {
-                            this.write_no(asked.clone(), &About::Plan, turn, view, cx);
-                        });
-                    }),
+                    .on_click(tooling.presses.on(say)),
             ),
     )
     .child(small(CONSEQUENCE, palette))
@@ -174,17 +166,13 @@ pub(super) fn answers(
 /// What stands under the last answer when it may be a plan: the model
 /// often writes it there and does not ask with it.
 pub(super) fn offer(turn: usize, tooling: &Tooling, palette: Palette) -> Div {
-    let button = |id: &str, text: &'static str, asks: bool| {
-        let window = tooling.window.clone();
+    let button = |id: &str, text: &'static str, asking: bool| {
         Button::new(SharedString::from(format!("{id}-{turn}")))
             .label(text)
             .accessibility_label(format!("{text}: the plan of turn {turn}"))
             .outline()
             .small()
-            .on_click(move |_, view, cx| {
-                // Fails only when the window has closed.
-                let _ = window.update(cx, |this, cx| this.go_ahead(asks, view, cx));
-            })
+            .on_click(tooling.presses.on(Press::GoAhead { asking }))
     };
     v_flex()
         .pl(size::INDENT)

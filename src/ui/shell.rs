@@ -134,6 +134,7 @@ fn behind(
         catalog: engine.catalog(),
         agents: engine.agents(),
         projects: engine.projects(),
+        tasks: engine.tasks(),
         files: chat.instructions(),
         answers: chat.instruction_intents(),
         skills: engine.skills(),

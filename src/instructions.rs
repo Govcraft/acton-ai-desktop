@@ -24,7 +24,7 @@ use acton_ai::instructions::{
 };
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::watch;
-use acton_reactive::prelude::{ActorHandleInterface as _, SupervisedChild};
+use acton_reactive::prelude::{ActorHandle, ActorHandleInterface as _, SupervisedChild};
 
 /// The person's own file, in their home folder.
 const OWN: [&str; 2] = [".agents", "AGENTS.md"];
@@ -193,13 +193,18 @@ pub async fn carry(mut inlet: Inlet, files: SupervisedChild) {
             tracing::warn!("no actor is running to take what was said about a file");
             continue;
         };
-        match intent {
-            Intent::Answer { shown, answer } => files.send(AnswerAbout { shown, answer }).await,
-            Intent::Later { shown } => files.send(DecideLater { shown }).await,
-            Intent::AskAgain { shown } => files.send(AskAgain { shown }).await,
-            Intent::Told { news } => files.send(LeftOutTold { news }).await,
-            Intent::Look => files.send(LookNow).await,
-        }
+        tell(&files, intent).await;
+    }
+}
+
+/// Tells the engine's actor for the files what the person said.
+pub(crate) async fn tell(files: &ActorHandle, intent: Intent) {
+    match intent {
+        Intent::Answer { shown, answer } => files.send(AnswerAbout { shown, answer }).await,
+        Intent::Later { shown } => files.send(DecideLater { shown }).await,
+        Intent::AskAgain { shown } => files.send(AskAgain { shown }).await,
+        Intent::Told { news } => files.send(LeftOutTold { news }).await,
+        Intent::Look => files.send(LookNow).await,
     }
 }
 
