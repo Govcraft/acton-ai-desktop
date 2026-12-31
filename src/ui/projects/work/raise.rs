@@ -49,6 +49,13 @@ impl Board {
         if !is_shown {
             self.show_task(number, window, cx);
         }
+        let set_aside = self.set_aside.take();
+        if let Some(raising) = set_aside.filter(|raising| raising.number == number) {
+            window.focus(&raising.focus(cx), cx);
+            self.raising = Some(raising);
+            cx.notify();
+            return;
+        }
         let Some(view) = self.task_now(number) else {
             return;
         };
@@ -108,7 +115,10 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raising = self.raising.as_mut();
+        if came.is_ok() {
+            self.set_aside = None;
+        }
+        let raising = self.raising.as_mut().or(self.set_aside.as_mut());
         let raising = raising.filter(|raising| raising.number == number);
         match (raising, came) {
             (Some(_), Ok(_)) => self.leave_the_limit(window, cx),

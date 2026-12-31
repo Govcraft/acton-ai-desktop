@@ -221,7 +221,9 @@ impl Board {
         };
         // It is behind what the task changed, and behind the new limit.
         self.change = None;
-        self.raising = None;
+        if let Some(raising) = self.raising.take() {
+            self.set_aside = Some(raising);
+        }
         let was_there = question.is_focused(window);
         if !was_there && shown.turns.last().is_some_and(Turn::asks) {
             shown.scroller.update(cx, |it, cx| it.scroll_to_end(cx));
@@ -258,6 +260,7 @@ impl Board {
         words.update(cx, |field, cx| field.set_value(typed, window, cx));
         self.news = None;
         self.raising = None;
+        self.set_aside = None;
         self.reveal.rewind();
         self.task = Some(TaskPage {
             number,

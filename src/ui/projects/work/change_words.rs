@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use acton_ai::projects::work::{Task, TaskError, TaskStage};
 use acton_ai::worktrees::{
-    Change, ChangedFile, HowChanged, LeftOut, NotKept, NotMerged, WorktreeError,
+    Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged, WorktreeError,
 };
 
 use crate::diff::Note;
@@ -73,19 +73,15 @@ pub fn name(file: &Path) -> String {
     one_line(&file.to_string_lossy(), LINE_MAX)
 }
 
-/// Whether a change that is no commit on the branch may still be one of the
-/// files in the folder, because of what the person has not committed there.
-pub const fn comes_as_edits(why: &NotMerged) -> bool {
-    matches!(why, NotMerged::NeedsEditsCommitted(_) | NotMerged::Nothing)
-}
-
 /// The branch that a merge goes to, where there can be one.
 pub fn goes_to(change: &Change, as_edits: bool) -> Option<&str> {
-    match &change.fits {
-        Ok(into) => Some(&into.branch),
-        Err(why) if as_edits && comes_as_edits(why) => change.branch.as_deref(),
-        Err(_) => None,
-    }
+    // The message does not decide it.
+    let how = if as_edits {
+        MergeAs::Edits
+    } else {
+        MergeAs::Commit(String::new())
+    };
+    change.goes_to(&how)
 }
 
 /// What to know before the person decides about a change.
@@ -359,15 +355,6 @@ mod tests {
         assert!(changed_since(&NotDone::Said(TaskError::NotMerged(failed))));
         let clash = NotMerged::Clashes(vec!["a".into()]);
         assert!(!changed_since(&NotDone::Said(TaskError::NotMerged(clash))));
-    }
-
-    #[test]
-    fn what_undoes_or_builds_on_uncommitted_edits_comes_as_edits() {
-        let files = || vec![PathBuf::from("a")];
-        assert!(comes_as_edits(&NotMerged::Nothing));
-        assert!(comes_as_edits(&NotMerged::NeedsEditsCommitted(files())));
-        assert!(!comes_as_edits(&NotMerged::Clashes(files())));
-        assert!(!comes_as_edits(&NotMerged::InTheWay(files())));
     }
 
     #[test]

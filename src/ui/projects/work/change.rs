@@ -263,10 +263,7 @@ impl Board {
         let was = page.change.replace(Arc::clone(&change));
         let is_first = was.is_none();
         let is_new = was.is_none_or(|was| was.id != change.id);
-        let as_edits = change
-            .fits
-            .as_ref()
-            .is_err_and(change_words::comes_as_edits);
+        let as_edits = change.fits.is_err() && change_words::goes_to(&change, true).is_some();
         if is_first && as_edits {
             page.as_edits = true;
         }

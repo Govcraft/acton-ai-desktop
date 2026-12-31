@@ -133,16 +133,18 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-    /// Starts the owner under `workspace`, for the projects in `folder`. The
-    /// folder need not be there.
+    /// Starts the owner under `workspace`, for the projects in `folder`, whose
+    /// tasks are kept in `tasks`. Neither need be there. A project with work
+    /// that nobody decided about is not deleted.
     pub(crate) async fn start(
         runtime: &mut ActorRuntime,
         workspace: &SupervisorHandle,
         folder: PathBuf,
+        tasks: PathBuf,
     ) -> anyhow::Result<Self> {
         let (published, _) = watch::channel(ProjectsView::default());
         let start = Start {
-            keeper: ProjectKeeper::spawn(runtime, folder).await,
+            keeper: ProjectKeeper::spawn(runtime, folder, tasks).await,
             feed: published.clone(),
         };
         let config = child("projects", workspace, runtime)?;

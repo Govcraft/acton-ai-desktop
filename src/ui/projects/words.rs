@@ -128,6 +128,9 @@ pub fn went_wrong(outcome: &Outcome) -> Option<String> {
         Outcome::NotChanged(ProjectChangeError::ChangedSince { .. }) => {
             Some("Not done: the file was changed outside the app in the meantime.".to_owned())
         }
+        Outcome::NotChanged(ProjectChangeError::HasTasks(tasks)) => {
+            Some(has_tasks(tasks.at_work, tasks.undecided, tasks.unreadable))
+        }
         Outcome::NotChanged(why) => Some(format!(
             "Nothing was changed. {}",
             sentence(&why.to_string())
@@ -136,6 +139,37 @@ pub fn went_wrong(outcome: &Outcome) -> Option<String> {
             Some("The engine did not say whether that was done. The list shows it.".to_owned())
         }
     }
+}
+
+/// Why a project is not deleted that has work in it.
+fn has_tasks(at_work: usize, undecided: usize, unreadable: usize) -> String {
+    let some = |count: usize, one: &str, many: &str| match count {
+        0 => None,
+        1 => Some(format!("1 task {one}")),
+        count => Some(format!("{count} tasks {many}")),
+    };
+    let has = [
+        some(
+            at_work,
+            "is at work or waits to begin",
+            "are at work or wait to begin",
+        ),
+        some(
+            undecided,
+            "waits for you to merge, keep, throw away or close it",
+            "wait for you to merge, keep, throw away or close them",
+        ),
+        some(
+            unreadable,
+            "is from a newer version of the app",
+            "are from a newer version of the app",
+        ),
+    ];
+    let has: Vec<_> = has.into_iter().flatten().collect();
+    format!(
+        "The project was not deleted: {}. Open the project to see to that.",
+        has.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -157,6 +191,20 @@ mod tests {
         project.providers = Some(vec!["local".to_owned()]);
         assert_eq!(team(&project), "Worked on by builder, scout");
         assert_eq!(seen_by(&project), "Seen only by local");
+    }
+
+    #[test]
+    fn a_project_with_work_in_it_says_why_it_stays() {
+        assert_eq!(
+            has_tasks(0, 1, 0),
+            "The project was not deleted: 1 task waits for you to merge, keep, throw away or \
+             close it. Open the project to see to that."
+        );
+        let more = has_tasks(1, 2, 0);
+        assert!(
+            more.contains("1 task is at work or waits to begin, 2 tasks wait for you"),
+            "{more}"
+        );
     }
 
     #[test]
