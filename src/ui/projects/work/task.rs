@@ -103,6 +103,12 @@ impl TaskPage {
         self.words.read(cx).value().to_string()
     }
 
+    /// Clears the field with the words to the agent.
+    pub(super) fn empties(&self, window: &mut Window, cx: &mut App) {
+        self.words
+            .update(cx, |field, cx| field.set_value("", window, cx));
+    }
+
     /// The question whose field has the keyboard.
     pub(super) fn writing_no(&self, window: &Window, cx: &App) -> Option<Asked> {
         let mut reasons = self.chat.iter().flat_map(|chat| &chat.reasons);
@@ -814,6 +820,7 @@ impl Board {
                 sent::section("THE TASK", div().typeset(Type::UI).child(words), palette)
             }))
             .children(over)
+            .children(self.came_too_late(Some(number), palette))
             .children(is_opening.then(|| said("Opening its chat…", palette.text)))
             .children(gone.then(|| {
                 said(
@@ -895,6 +902,7 @@ impl Board {
                     .gap(space::S3)
                     .children(trouble)
                     .child(said(words::is_closed(view), palette.text))
+                    .children(self.came_too_late(Some(number), palette))
                     .children(goes_on.map(|button| h_flex().child(button))),
             );
         }

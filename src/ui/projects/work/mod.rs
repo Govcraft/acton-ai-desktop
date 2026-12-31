@@ -11,7 +11,7 @@ mod form;
 mod task;
 mod words;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ use crate::tasks::{Bridge, Done, Intent, Intents, NotDone, Order, OrderId, Tasks
 use crate::theme::{self, Palette, Type, Typeset as _, space};
 use crate::trust::shown::one_line;
 use crate::ui::check::said;
+use crate::ui::copy::CopyButton;
 use crate::ui::projects::words::{LINE_MAX, folders, sentence};
 use crate::ui::reveal::Reveal;
 use crate::ui::{chrome, sent};
@@ -42,6 +43,9 @@ pub(super) use words::count;
 
 /// What came of the last thing that was asked for, over the tasks.
 const NEWS: &str = "work-news";
+
+/// How much is shown of what was typed too late. Copying takes all of it.
+const UNSENT_MAX: usize = 400;
 
 /// A new task as it was typed, and not handed out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +88,17 @@ impl Drafts {
         } else {
             self.new.insert(Arc::clone(key), draft);
         }
+    }
+
+    /// Takes out what was typed to agents of tasks of a project that are over,
+    /// which nobody can send any more.
+    fn too_late(&mut self, key: &Arc<str>, is_over: impl Fn(u32) -> bool) -> Vec<(u32, String)> {
+        let ends = |(of, number): &(Arc<str>, u32)| of == key && is_over(*number);
+        self.commits.retain(|task, _| !ends(task));
+        let late = self.said.extract_if(|task, _| ends(task));
+        let mut late: Vec<_> = late.map(|((_, number), words)| (number, words)).collect();
+        late.sort_unstable();
+        late
     }
 
     fn keep_said(&mut self, key: &Arc<str>, number: u32, words: String) {
@@ -130,6 +145,9 @@ pub(super) struct Board {
     looks: Vec<OrderId>,
     /// What came of the last thing, and whether it went wrong.
     news: Option<(String, bool)>,
+    /// What was typed to agents whose tasks were over before it was sent, by
+    /// the number of the task, until the person puts it away.
+    unsent: Vec<(u32, String)>,
     reveal: Reveal,
     /// What takes the keyboard when a field is put away.
     rest: FocusHandle,
@@ -184,6 +202,7 @@ impl Board {
             asked: Vec::new(),
             looks: Vec::new(),
             news: None,
+            unsent: Vec::new(),
             reveal: Reveal::default(),
             rest,
             me: cx.weak_entity(),
@@ -327,7 +346,61 @@ impl Board {
         }
         self.follow_the_task();
         self.follow_the_change();
+        self.give_back_unsent(window, cx);
         cx.notify();
+    }
+
+    /// Takes what was typed to the agent of a task that is over by now out of
+    /// what can be sent, and shows it as that.
+    fn give_back_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tasks) = self.view.project(&self.key) else {
+            return;
+        };
+        let over = tasks.tasks.iter();
+        let over = over.filter(|view| view.task.stage.is_over());
+        let over: HashSet<u32> = over.map(|view| view.task.number).collect();
+        let page = self.task.as_ref();
+        if let Some(page) = page.filter(|page| over.contains(&page.number)) {
+            let typed = page.typed(cx);
+            if !typed.trim().is_empty() {
+                self.drafts.keep_said(&self.key, page.number, typed);
+                page.empties(window, cx);
+            }
+        }
+        let late = self
+            .drafts
+            .too_late(&self.key, |number| over.contains(&number));
+        self.unsent.extend(late);
+    }
+
+    /// What was typed to agents and came too late, of one task or of all.
+    fn came_too_late(&self, of: Option<u32>, palette: Palette) -> Option<Div> {
+        let unsent = self.unsent.iter();
+        let mut unsent = unsent
+            .filter(|(number, _)| of.is_none_or(|of| of == *number))
+            .peekable();
+        unsent.peek()?;
+        let each = unsent.map(|(number, words)| {
+            let (number, copied) = (*number, words.clone());
+            let copy = CopyButton::new(format!("unsent-copy-{number}"), "Copy", move || {
+                copied.clone()
+            })
+            .spoken(format!("Copy what you typed to the agent of task {number}"));
+            let away = Button::new(("unsent-away", number as usize))
+                .label("Dismiss")
+                .ghost()
+                .small()
+                .on_click(self.does(move |this, _, cx| {
+                    this.unsent.retain(|(of, _)| *of != number);
+                    cx.notify();
+                }));
+            v_flex()
+                .gap(space::S2)
+                .child(said(change_words::not_sent(number), palette.warn))
+                .child(sent::quiet(one_line(words, UNSENT_MAX), palette))
+                .child(h_flex().gap(space::S3).child(copy).child(away))
+        });
+        Some(v_flex().gap(space::S5).children(each))
     }
 
     fn came(
@@ -561,6 +634,7 @@ impl Board {
             .gap(space::S6)
             .child(about)
             .children(news)
+            .children(self.came_too_late(None, palette))
             .children(nothing.then(|| said(words::NONE, palette.text)))
             .children(parts)
             .children(unreadable)
@@ -603,5 +677,27 @@ impl Render for Board {
             Some(task) => self.task_body(task, palette, cx),
             None => self.list(palette),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_to_a_task_that_is_over_are_given_back_once() {
+        let (shop, other) = (Arc::from("shop"), Arc::from("other"));
+        let mut drafts = Drafts::default();
+        for (key, number) in [(&shop, 3), (&shop, 1), (&shop, 2), (&other, 1)] {
+            drafts.keep_said(key, number, format!("words for {number}"));
+        }
+        drafts.commits.insert((Arc::clone(&shop), 1), "Add".into());
+        let late = drafts.too_late(&shop, |number| number != 2);
+        let word = |number: u32| (number, format!("words for {number}"));
+        assert_eq!(late, [word(1), word(3)]);
+        assert!(drafts.commits.is_empty());
+        assert!(drafts.too_late(&shop, |number| number != 2).is_empty());
+        // The one that goes on, and the other project's.
+        assert_eq!(drafts.said.len(), 2);
     }
 }

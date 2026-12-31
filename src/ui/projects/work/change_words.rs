@@ -16,6 +16,13 @@ use crate::ui::projects::words::{LINE_MAX, sentence};
 pub const THROWN_AWAY: &str = "Everything the agent changed is deleted, and nothing brings it \
      back. Your folder stays as it is.";
 
+/// What to know before that when the change couldn't be looked at.
+pub const UNSEEN: &str = "The change could not be looked at, so this page can't show what goes.";
+
+/// That the commit of a branch isn't signed, where git is asked to sign.
+pub const KEPT_UNSIGNED: &str = "Your git settings ask for signed commits, and the one on this \
+     branch would not be signed.";
+
 /// What a change that is kept becomes.
 pub const KEPT: &str = "The change becomes a branch of your repository, and the task is done. \
      Your folder stays as it is.";
@@ -27,6 +34,10 @@ pub const AT_WORK: &str = "The agent is still at work. This is how far it is. Wh
 /// That the change is not the one the person decided about.
 pub const CHANGED_SINCE: &str = "The agent changed something since you looked, so nothing was \
      done. This is how it is now.";
+
+/// The same for one that could not be looked at before.
+pub const SEEN_NOW: &str = "The change can be looked at again, so nothing was done. This is how \
+     it is.";
 
 /// What is said when an agent did nothing.
 pub const NOTHING: &str = "The agent changed no files.";
@@ -239,6 +250,11 @@ pub fn settled(task: &Task) -> String {
         TaskStage::ThrownAway => format!("Task {number} is thrown away."),
         _ => format!("Task {number} is closed."),
     }
+}
+
+/// Says that words to the agent of a task came too late.
+pub fn not_sent(number: u32) -> String {
+    format!("Task {number} is over. What you had typed to its agent was not sent:")
 }
 
 /// How many files a change has, and how many lines.

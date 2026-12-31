@@ -607,12 +607,12 @@ Nothing an agent changed in its worktree reaches your folder before you say so, 
 - **Keep as a branch** makes a branch of the change, to merge with git later. Your folder stays as it is.
 - **Throw away** deletes the change for good. It asks first.
 
-After each of them the worktree is deleted and the task is done. Its chat can still be read.
+After each of them the worktree is deleted and the task is done. Its chat can still be read. What you had typed to its agent and not sent is shown once more, so that you can copy it.
 
 - **A change that doesn't fit is not merged**, and nothing in your folder is touched. The page names the files where your branch changed in the same places. Keep it as a branch and merge that with git, or throw it away and hand the task out again.
-- **You merge or keep the change you see.** If the agent changed something since, nothing is done, and the page shows how it is now. **Throw away** deletes whatever the agent has made by then, also what it changed since you looked. While the agent is still at work the page says so, and deciding stops it first.
+- **You decide about the change you see.** If the agent changed something since, nothing is done, and the page shows how it is now. That holds for throwing away too. Only a change that can't be looked at is thrown away unseen, and the page says so first. While the agent is still at work the page says so, and deciding stops it first.
 - **A task that began from edits you had not committed** goes back on top of them, as edits. To take it as a commit, commit yours first and press **Look again**.
-- **The commit is not signed**, even if your git settings ask for it. The page says so then. Take the change as edits to sign it yourself.
+- **The commit is not signed**, on your branch or on a new one, even if your git settings ask for it. The page says so then. Take the change as edits to sign it yourself.
 - Your repository's own git hooks don't run for a merge.
 
 #### Files and pictures in a message

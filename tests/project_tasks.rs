@@ -8,9 +8,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::projects::work::{Settle, Task, TaskNow, TaskStage, TaskView};
+use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView};
 use acton_ai::projects::{FoundProject, SaveProjectTo};
-use acton_ai::worktrees::MergeAs;
+use acton_ai::worktrees::{MergeAs, WorktreeError};
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
 use acton_ai_desktop::diff::Kind;
 use acton_ai_desktop::engine::{Engine, Launch, Model, ToolSetup};
@@ -420,6 +420,52 @@ async fn a_change_is_looked_at_and_merged_and_another_is_kept() -> anyhow::Resul
     assert!(
         matches!(&kept, Ok(Done::Task(task)) if is_kept(task)),
         "{kept:?}"
+    );
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_without_a_change_and_one_whose_worktree_is_gone_are_closed() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("There is nothing to do.")]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+
+    let idle = work.hand_out("Look at the tea", true).await?;
+    work.task(idle, answered).await?;
+    let looked = work.make(Order::Look(idle)).await?;
+    let Ok(Done::Looked(change)) = &looked else {
+        anyhow::bail!("{looked:?}");
+    };
+    assert!(change.files.is_empty(), "{change:?}");
+    let closed = work.make(Order::Settle(idle, Settle::Close)).await?;
+    assert!(
+        matches!(&closed, Ok(Done::Task(task)) if task.stage == TaskStage::Closed),
+        "{closed:?}"
+    );
+
+    let lost = work.hand_out("Look at the milk", true).await?;
+    work.task(lost, answered).await?;
+    let trees = std::fs::read_dir(rig.root.path().join("worktrees"))?;
+    for tree in trees {
+        let tree = tree?;
+        if tree.file_type()?.is_dir() {
+            std::fs::remove_dir_all(tree.path())?;
+        }
+    }
+    let looked = work.make(Order::Look(lost)).await?;
+    let gone = TaskError::Worktree(WorktreeError::NoSuchWorktree);
+    assert!(
+        matches!(&looked, Err(NotDone::Said(why)) if *why == gone),
+        "{looked:?}"
+    );
+    let closed = work.make(Order::Settle(lost, Settle::Close)).await?;
+    assert!(
+        matches!(&closed, Ok(Done::Task(task)) if task.stage == TaskStage::WorktreeGone),
+        "{closed:?}"
     );
     engine.shutdown().await?;
     home.shutdown().await?;
