@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: The acton-ai command, the library or the setup file
+    url: https://github.com/Govcraft/acton-ai/issues
+    about: The engine and the acton-ai command live in their own repository.
+  - name: A security problem
+    url: https://github.com/Govcraft/acton-ai-desktop/security/advisories/new
+    about: Report it privately. SECURITY.md says what helps.

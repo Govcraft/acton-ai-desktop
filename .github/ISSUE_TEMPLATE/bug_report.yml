@@ -1,0 +1,51 @@
+name: Something is wrong
+description: The app did something it should not, or did not do what it says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out keys, tokens and anything private. A setup file, a picture of the window and the record of a turn can each hold some.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what you expected
+      description: The app's own words help, such as the line under the answer. A picture is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to see it again
+      placeholder: |
+        1. Open a chat in a folder with ...
+        2. Ask ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `acton-ai-desktop --version` prints and, if you built it yourself, the commit.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Ubuntu 24.04, GNOME on Wayland
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model
+      description: If a model was answering.
+      placeholder: Ollama, qwen3:8b
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "On Linux: `journalctl --user -t acton-ai-desktop --since '10 minutes ago'`. Read it before you paste it."
+      render: text
