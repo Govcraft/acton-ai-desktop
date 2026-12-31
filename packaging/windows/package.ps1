@@ -20,6 +20,10 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = Resolve-Path $Out
 $name = "acton-ai-desktop-$Version-windows-x86_64"
 
+# Whoever reports a fault goes by what the app says of itself.
+$printed = (& (Resolve-Path $Binary) --version | Out-String).Trim()
+if ($printed -ne "acton-ai-desktop $Version") { throw "this is not ${Version}: $printed" }
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
 $files = "$work/$name"
 New-Item -ItemType Directory -Force -Path $files | Out-Null
