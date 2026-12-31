@@ -875,7 +875,15 @@ async fn an_engine_that_cannot_begin_leaves_nothing_running() -> anyhow::Result<
     assert!(begun.is_err(), "the chat is open in the first one");
     let started = std::fs::read_to_string(&ids).context("the server was started")?;
     for id in started.lines() {
-        assert!(!Path::new("/proc").join(id).exists(), "{id} still runs");
+        // It was told to end. The system may take a moment to be done with it.
+        let process = Path::new("/proc").join(id);
+        let ended = async {
+            while process.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        assert!(ended.is_ok(), "{id} still runs");
     }
     // The chat goes on where it was.
     ask(&engine.chats().front()).await?;

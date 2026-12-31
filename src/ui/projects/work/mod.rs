@@ -350,9 +350,16 @@ impl Board {
         if !std::mem::take(&mut self.is_away) {
             return;
         }
+        let asked = &self.asked;
         let pages = self.task.iter_mut().chain(&mut self.lead);
         let numbers: Vec<_> = pages
-            .filter_map(|page| page.wants_it_again().then_some(page.number))
+            .filter_map(|page| {
+                let number = page.number;
+                let is_opening = asked
+                    .iter()
+                    .any(|(_, it)| matches!(it, Asked::Open(it) if *it == number));
+                page.wants_it_again(is_opening).then_some(number)
+            })
             .collect();
         for number in numbers {
             self.follow(number);

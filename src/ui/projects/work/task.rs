@@ -86,15 +86,22 @@ pub(super) struct Shown {
     _feeds: [Task<()>; 2],
 }
 
+/// Whether a page's chat is to be opened when the person comes back to it.
+const fn is_wanted_again(wanted: bool, has_chat: bool, is_opening: bool) -> bool {
+    wanted || has_chat || is_opening
+}
+
 impl TaskPage {
     pub(super) const fn has_chat(&self) -> bool {
         self.chat.is_some()
     }
 
     /// Has a chat that was open here opened again, now that the person is
-    /// back. Says whether there was one.
-    pub(super) const fn wants_it_again(&mut self) -> bool {
-        self.wants |= self.chat.is_some();
+    /// back. Says whether there was one. One that `is_opening` counts: the
+    /// order for it ended as a look when they left, so whoever has the chat
+    /// takes it that nobody is there.
+    pub(super) const fn wants_it_again(&mut self, is_opening: bool) -> bool {
+        self.wants = is_wanted_again(self.wants, self.chat.is_some(), is_opening);
         self.wants
     }
 
@@ -1222,5 +1229,20 @@ fn shown(number: u32, chat: Box<TaskChat>, window: &mut Window, cx: &mut Context
         awaited: None,
         not_sent: None,
         _feeds: [chat_feed, files_feed],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_wanted_again;
+
+    #[test]
+    fn whoever_comes_back_gets_the_chat_that_was_open_or_about_to_be() {
+        assert!(is_wanted_again(false, true, false));
+        // They left before it was open.
+        assert!(is_wanted_again(false, false, true));
+        assert!(is_wanted_again(true, false, false));
+        // It could not be opened, and the page says why.
+        assert!(!is_wanted_again(false, false, false));
     }
 }
