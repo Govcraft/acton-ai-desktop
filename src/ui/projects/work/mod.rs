@@ -8,6 +8,7 @@
 mod change;
 mod change_words;
 mod form;
+mod raise;
 mod task;
 mod words;
 
@@ -32,12 +33,15 @@ use crate::theme::{self, Palette, Type, Typeset as _, space};
 use crate::trust::shown::one_line;
 use crate::ui::check::said;
 use crate::ui::copy::CopyButton;
+use crate::ui::projects::limit;
 use crate::ui::projects::words::{LINE_MAX, folders, sentence};
 use crate::ui::reveal::Reveal;
 use crate::ui::{chrome, sent};
 
 use change::ChangePage;
 use form::Form;
+pub(super) use raise::ChangesProject;
+use raise::Raising;
 use task::TaskPage;
 pub(super) use words::count;
 
@@ -53,6 +57,8 @@ struct Draft {
     agent: Option<Arc<str>>,
     words: String,
     writes: bool,
+    /// A limit of its own, as it is typed.
+    limit: Option<limit::Typed>,
 }
 
 impl Default for Draft {
@@ -61,6 +67,7 @@ impl Default for Draft {
             agent: None,
             words: String::new(),
             writes: true,
+            limit: None,
         }
     }
 }
@@ -75,11 +82,21 @@ pub(in crate::ui) struct Drafts {
     /// What the commit of a task's change is to say. It is no message to
     /// anybody, so nobody is asked before it goes with the app.
     commits: HashMap<(Arc<str>, u32), String>,
+    /// What was typed to agents whose tasks were over before it was sent, by
+    /// project and task, until the person puts it away. Nobody can send it
+    /// any more, so nobody is asked about it either.
+    late: Vec<(Arc<str>, u32, String)>,
 }
 
 impl Drafts {
+    /// Whether nothing is typed that could still be sent.
     pub(super) fn is_empty(&self) -> bool {
         self.new.is_empty() && self.said.is_empty()
+    }
+
+    /// Whether there is something that came too late.
+    pub(super) const fn has_late(&self) -> bool {
+        !self.late.is_empty()
     }
 
     fn keep_new(&mut self, key: &Arc<str>, draft: Draft) {
@@ -90,15 +107,17 @@ impl Drafts {
         }
     }
 
-    /// Takes out what was typed to agents of tasks of a project that are over,
-    /// which nobody can send any more.
-    fn too_late(&mut self, key: &Arc<str>, is_over: impl Fn(u32) -> bool) -> Vec<(u32, String)> {
+    /// Sets aside what was typed to agents of tasks of a project that are
+    /// over, which nobody can send any more.
+    fn too_late(&mut self, key: &Arc<str>, is_over: impl Fn(u32) -> bool) {
         let ends = |(of, number): &(Arc<str>, u32)| of == key && is_over(*number);
         self.commits.retain(|task, _| !ends(task));
         let late = self.said.extract_if(|task, _| ends(task));
         let mut late: Vec<_> = late.map(|((_, number), words)| (number, words)).collect();
         late.sort_unstable();
-        late
+        let late = late.into_iter();
+        self.late
+            .extend(late.map(|(number, words)| (Arc::clone(key), number, words)));
     }
 
     fn keep_said(&mut self, key: &Arc<str>, number: u32, words: String) {
@@ -116,6 +135,8 @@ enum Asked {
     HandOut,
     /// Something of this task's, from the list or over its chat.
     Of(u32),
+    /// That it may use something else.
+    Limit(u32),
     /// That its chat is shown.
     Open(u32),
     /// What it changed.
@@ -145,9 +166,8 @@ pub(super) struct Board {
     looks: Vec<OrderId>,
     /// What came of the last thing, and whether it went wrong.
     news: Option<(String, bool)>,
-    /// What was typed to agents whose tasks were over before it was sent, by
-    /// the number of the task, until the person puts it away.
-    unsent: Vec<(u32, String)>,
+    /// What a task may use from now on, as the person types it.
+    raising: Option<Raising>,
     reveal: Reveal,
     /// What takes the keyboard when a field is put away.
     rest: FocusHandle,
@@ -202,7 +222,7 @@ impl Board {
             asked: Vec::new(),
             looks: Vec::new(),
             news: None,
-            unsent: Vec::new(),
+            raising: None,
             reveal: Reveal::default(),
             rest,
             me: cx.weak_entity(),
@@ -265,6 +285,10 @@ impl Board {
             self.leave_change(window, cx);
             return;
         }
+        if self.raising.is_some() {
+            self.leave_the_limit(window, cx);
+            return;
+        }
         let leaves_a_no = self
             .task
             .as_ref()
@@ -283,6 +307,7 @@ impl Board {
 
     fn leave_the_task(&mut self) {
         self.task = None;
+        self.raising = None;
         for look in self.looks.drain(..) {
             self.intents.send(Intent::Leave(look));
         }
@@ -291,6 +316,9 @@ impl Board {
     pub(super) fn focus(&self, cx: &App) -> FocusHandle {
         if self.change.is_some() {
             return self.rest.clone();
+        }
+        if let Some(raising) = &self.raising {
+            return raising.focus(cx);
         }
         let form = self.form.as_ref().map(|form| form.focus(cx));
         let task = || self.task.as_ref().map(|task| task.focus(cx));
@@ -331,7 +359,7 @@ impl Board {
     fn is_busy(&self, number: u32) -> bool {
         let mut asked = self.asked.iter().map(|(_, asked)| asked);
         asked.any(|asked| {
-            matches!(asked, Asked::Of(it) | Asked::Open(it) | Asked::Settle(it) if *it == number)
+            matches!(asked, Asked::Of(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
         })
     }
 
@@ -367,18 +395,16 @@ impl Board {
                 page.empties(window, cx);
             }
         }
-        let late = self
-            .drafts
+        self.drafts
             .too_late(&self.key, |number| over.contains(&number));
-        self.unsent.extend(late);
     }
 
     /// What was typed to agents and came too late, of one task or of all.
     fn came_too_late(&self, of: Option<u32>, palette: Palette) -> Option<Div> {
-        let unsent = self.unsent.iter();
-        let mut unsent = unsent
-            .filter(|(number, _)| of.is_none_or(|of| of == *number))
-            .peekable();
+        let late = self.drafts.late.iter();
+        let late =
+            late.filter(|(key, number, _)| *key == self.key && of.is_none_or(|of| of == *number));
+        let mut unsent = late.map(|(_, number, words)| (number, words)).peekable();
         unsent.peek()?;
         let each = unsent.map(|(number, words)| {
             let (number, copied) = (*number, words.clone());
@@ -391,7 +417,9 @@ impl Board {
                 .ghost()
                 .small()
                 .on_click(self.does(move |this, _, cx| {
-                    this.unsent.retain(|(of, _)| *of != number);
+                    let key = Arc::clone(&this.key);
+                    let late = &mut this.drafts.late;
+                    late.retain(|(of, task, _)| *of != key || *task != number);
                     cx.notify();
                 }));
             v_flex()
@@ -426,6 +454,7 @@ impl Board {
             (Asked::Look(number), came) => self.looked(*number, came, cx),
             (Asked::Read(..), came) => self.lines_are(asked, came),
             (Asked::Settle(number), came) => self.settled(*number, came, window, cx),
+            (Asked::Limit(number), came) => self.limited(*number, came, window, cx),
             (Asked::Of(number), Err(why)) => {
                 let says = words::not_done(&why);
                 match self.task.as_mut().filter(|task| task.number == *number) {
@@ -539,6 +568,12 @@ impl Board {
                     cx.notify();
                 }))
         });
+        let raises = raise::is_wanted(view).then(|| {
+            button("limit", "Raise its limit…")
+                .outline()
+                .disabled(is_busy)
+                .on_click(self.does(move |this, window, cx| this.raise(number, window, cx)))
+        });
         let has_change = part == words::Part::Answered && change::is_there(view);
         let changes = has_change.then(|| {
             button("change", "See the change")
@@ -565,13 +600,14 @@ impl Board {
                                     .child(format!("{number}. {title}")),
                             )
                             .child(said(words::stands(view), color))
-                            .child(sent::quiet(words::who(&view.task), palette)),
+                            .child(sent::quiet(words::used_and_who(view), palette)),
                     )
                     .child(
                         h_flex()
                             .flex_none()
                             .gap(space::S3)
                             .children(begins)
+                            .children(raises)
                             .children(changes)
                             .child(opens),
                     ),
@@ -633,6 +669,7 @@ impl Board {
         v_flex()
             .gap(space::S6)
             .child(about)
+            .children(self.what_it_used(&view.spending, palette))
             .children(news)
             .children(self.came_too_late(None, palette))
             .children(nothing.then(|| said(words::NONE, palette.text)))
@@ -692,12 +729,17 @@ mod tests {
             drafts.keep_said(key, number, format!("words for {number}"));
         }
         drafts.commits.insert((Arc::clone(&shop), 1), "Add".into());
-        let late = drafts.too_late(&shop, |number| number != 2);
-        let word = |number: u32| (number, format!("words for {number}"));
-        assert_eq!(late, [word(1), word(3)]);
+        drafts.too_late(&shop, |number| number != 2);
+        let word = |number: u32| (Arc::clone(&shop), number, format!("words for {number}"));
+        assert_eq!(drafts.late, [word(1), word(3)]);
         assert!(drafts.commits.is_empty());
-        assert!(drafts.too_late(&shop, |number| number != 2).is_empty());
+        drafts.too_late(&shop, |number| number != 2);
+        assert_eq!(drafts.late.len(), 2);
         // The one that goes on, and the other project's.
         assert_eq!(drafts.said.len(), 2);
+        assert!(!drafts.is_empty());
+        // What came too late is no reason to ask before the app closes.
+        drafts.said.clear();
+        assert!(drafts.is_empty() && drafts.has_late());
     }
 }

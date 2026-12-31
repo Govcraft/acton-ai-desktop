@@ -8,6 +8,7 @@
 //! typed and not saved stays there while the person goes back to the chat.
 
 mod editing;
+mod limit;
 mod words;
 mod work;
 
@@ -39,10 +40,13 @@ use crate::trust::shown::one_line;
 
 use editing::{Editing, Typed};
 pub use words::{NAME, UNSAVED_TIP, WAY_IN_TIP};
-use work::{Board, Drafts, Opens};
+use work::{Board, ChangesProject, Drafts, Opens};
 
 /// What was done last, over the list.
 const NEWS: &str = "news";
+
+/// The part of the form with what all tasks may use.
+const LIMITS: &str = "limits";
 
 /// What is typed on the page and not saved or sent, for the window after
 /// this one.
@@ -89,6 +93,9 @@ pub(super) struct ProjectsPage {
     listed: Arc<[ProviderInfo]>,
     /// The project that is made or changed. The list without one.
     editing: Option<Editing>,
+    /// The project that is changed from its own page, by key. Its page comes
+    /// back afterwards.
+    comes_from: Option<Arc<str>>,
     /// The file the person may be about to delete.
     removing: Option<FileShown>,
     /// The change of the list's that is under way.
@@ -160,6 +167,7 @@ impl ProjectsPage {
             agents: Vec::new(),
             listed: Arc::default(),
             editing,
+            comes_from: None,
             removing: None,
             changing: None,
             news: None,
@@ -242,7 +250,8 @@ impl ProjectsPage {
         let file = file.and_then(|editing| editing.unsaved(cx));
         let open = self.open.as_ref();
         let work = open.map_or_else(|| self.drafts.clone(), |open| open.read(cx).drafts(cx));
-        (file.is_some() || !work.is_empty()).then_some(Unsaved { file, work })
+        let has_any = file.is_some() || !work.is_empty() || work.has_late();
+        has_any.then_some(Unsaved { file, work })
     }
 
     /// The project that something is typed of and not saved, by name. `None`
@@ -277,7 +286,8 @@ impl ProjectsPage {
 
     /// Whether something was typed here that is not saved.
     pub(super) fn has_typed(&self, cx: &App) -> bool {
-        self.unsaved(cx).is_some()
+        let unsaved = self.unsaved(cx);
+        unsaved.is_some_and(|unsaved| unsaved.file.is_some() || !unsaved.work.is_empty())
     }
 
     /// Whether what is typed in the form of a project is not saved.
@@ -346,6 +356,10 @@ impl ProjectsPage {
         };
         let open = cx.new(|cx| Board::new(opens, window, cx));
         cx.observe(&open, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&open, window, |this, _, _: &ChangesProject, window, cx| {
+            this.change_the_open(window, cx);
+        })
+        .detach();
         self.open = Some(open);
         self.removing = None;
         self.news = None;
@@ -364,9 +378,34 @@ impl ProjectsPage {
         cx.notify();
     }
 
-    /// Shows the list again.
+    /// Opens the form of the project whose tasks are shown, at its limits.
+    fn change_the_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.open.as_ref();
+        let key = key.map(|open| Arc::<str>::from(open.read(cx).key()));
+        let list = self.view.list.as_deref();
+        let found = key.as_deref().and_then(|key| list?.get(key));
+        let Some(base) = found.map(Base::from) else {
+            return;
+        };
+        self.go_to_all(window, cx);
+        self.edit(Some(base), window, cx);
+        self.comes_from = key;
+        if let Some(editing) = &self.editing {
+            window.focus(&editing.limit_focus(cx), cx);
+        }
+        self.reveal.show(LIMITS);
+    }
+
+    /// Shows the list again, or the page that the form was opened from.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
+        let list = self.view.list.as_deref();
+        let from = self.comes_from.take();
+        let from = from.and_then(|key| list?.get(&key).cloned());
+        if let Some(project) = from {
+            self.open(&project, window, cx);
+            return;
+        }
         self.reveal.rewind();
         window.focus(&self.rest, cx);
         cx.notify();
@@ -374,6 +413,7 @@ impl ProjectsPage {
 
     /// Opens a project to change it, or a new one.
     fn edit(&mut self, base: Option<Base>, window: &mut Window, cx: &mut Context<Self>) {
+        self.comes_from = None;
         let editing = Editing::open(base, window, cx);
         window.focus(&editing.focus(cx), cx);
         self.editing = Some(editing);
@@ -404,7 +444,7 @@ impl ProjectsPage {
                 editing.saving = Some(self.intents.make(Change::Save { to, text }));
                 editing.trouble = None;
             }
-            Err(why) => editing.trouble = Some(editing.why_not(&why, cx)),
+            Err(why) => editing.trouble = Some(why),
         }
         cx.notify();
     }

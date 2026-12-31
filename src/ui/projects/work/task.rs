@@ -22,7 +22,7 @@ use gpui_kit::{
     StyleRefinement, Subscription, Task, Window, div,
 };
 
-use super::{Asked as For, Board, change, words};
+use super::{Asked as For, Board, change, raise, words};
 use crate::chat::state::OPENS_AFTER;
 use crate::chat::{Answer, ChatView, EntryId, Intent as ChatIntent, Verdict};
 use crate::instructions;
@@ -219,8 +219,9 @@ impl Board {
         let Some(question) = asked.or_else(|| file.cloned()) else {
             return false;
         };
-        // It is behind what the task changed.
+        // It is behind what the task changed, and behind the new limit.
         self.change = None;
+        self.raising = None;
         let was_there = question.is_focused(window);
         if !was_there && shown.turns.last().is_some_and(Turn::asks) {
             shown.scroller.update(cx, |it, cx| it.scroll_to_end(cx));
@@ -256,6 +257,7 @@ impl Board {
             );
         words.update(cx, |field, cx| field.set_value(typed, window, cx));
         self.news = None;
+        self.raising = None;
         self.reveal.rewind();
         self.task = Some(TaskPage {
             number,
@@ -664,6 +666,16 @@ impl Board {
                     cx.notify();
                 }))
         });
+        // Where it is used up, the foot of the page has the way to raise it.
+        let limits = view.is_some_and(|view| !view.task.stage.is_over() && !raise::is_wanted(view));
+        let limits = (limits && self.raising.is_none()).then(|| {
+            Button::new("task-limit")
+                .label("Limit…")
+                .tooltip("The most this task may use")
+                .outline()
+                .small()
+                .on_click(self.does(move |this, window, cx| this.raise(number, window, cx)))
+        });
         h_flex()
             .gap(space::S5)
             .items_start()
@@ -681,8 +693,8 @@ impl Board {
                     .children(view.map(|view| {
                         let says = match part {
                             // The answer is in the chat below.
-                            Some(words::Part::Answered) => words::who(&view.task),
-                            _ => format!("{} · {}", words::stands(view), words::who(&view.task)),
+                            Some(words::Part::Answered) => words::used_and_who(view),
+                            _ => format!("{} · {}", words::stands(view), words::used_and_who(view)),
                         };
                         div()
                             .truncate()
@@ -696,6 +708,7 @@ impl Board {
                     .flex_none()
                     .gap(space::S3)
                     .children(stops)
+                    .children(limits)
                     .children(changes)
                     .children(closes)
                     .child(
@@ -880,8 +893,14 @@ impl Board {
     /// The box to say something to the agent, with what waits and what it
     /// asks above it.
     pub(super) fn tasks_foot(&self, page: &TaskPage, palette: Palette, cx: &App) -> Option<Div> {
-        let shown = page.chat.as_ref()?;
+        if let Some(raising) = self.raising.as_ref() {
+            return Some(self.raises(raising, palette));
+        }
         let view = self.task_now(page.number)?;
+        let limits = self.limits_used_up(view, palette);
+        let Some(shown) = page.chat.as_ref() else {
+            return limits;
+        };
         let trouble = page.trouble.clone().map(|why| said(why, palette.warn));
         let number = page.number;
         if view.runs.is_none() {
@@ -900,6 +919,7 @@ impl Board {
             return Some(
                 v_flex()
                     .gap(space::S3)
+                    .children(limits)
                     .children(trouble)
                     .child(said(words::is_closed(view), palette.text))
                     .children(self.came_too_late(Some(number), palette))
@@ -931,6 +951,7 @@ impl Board {
         Some(
             v_flex()
                 .gap(space::S3)
+                .children(limits)
                 .children(lost.then(|| said(words::LOST_FILES, palette.warn)))
                 .children(trouble)
                 .children(file)

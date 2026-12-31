@@ -21,8 +21,8 @@ use acton_ai::prelude::{ActonAI, ActonAIBuilder};
 use acton_ai::projects::FoundProject;
 use acton_ai::projects::work::{
     HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
-    ReadTaskDiff, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskSaid, TaskStage,
-    WatchTasks, WorkConfig, chats_of,
+    ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskSaid,
+    TaskStage, WatchTasks, WorkConfig, chats_of,
 };
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::types::ChangeId;
@@ -667,8 +667,21 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
                 agent,
                 words,
                 writes,
-            } => hand_out(&work, agent, &words, writes).await,
+                limit,
+            } => {
+                let order = HandOut {
+                    agent: agent.map(|agent| agent.to_string()),
+                    words: words.to_string(),
+                    writes,
+                    budget: limit,
+                };
+                hand_out(&work, order).await
+            }
             Order::Start(number) => said(work.ask_with_timeout(StartTask { number }, WITHIN).await),
+            Order::Limit(number, budget) => said(
+                work.ask_with_timeout(SetTaskBudget { number, budget }, WITHIN)
+                    .await,
+            ),
             Order::Stop(number) => said(work.ask_with_timeout(StopTask { number }, WITHIN).await),
             Order::Settle(number, how) => {
                 let settling = work.ask_with_timeout(SettleTask { number, how }, WITHIN);
@@ -758,17 +771,7 @@ async fn read(
     })))
 }
 
-async fn hand_out(
-    work: &ActorHandle,
-    agent: Option<Arc<str>>,
-    words: &str,
-    writes: bool,
-) -> Result<Done, NotDone> {
-    let order = HandOut {
-        agent: agent.map(|agent| agent.to_string()),
-        words: words.to_owned(),
-        writes,
-    };
+async fn hand_out(work: &ActorHandle, order: HandOut) -> Result<Done, NotDone> {
     let handed = work.ask_with_timeout(order, WITHIN).await;
     let task = handed.map_err(unknown)?.result?;
     Ok(Done::Task(Box::new(task)))
