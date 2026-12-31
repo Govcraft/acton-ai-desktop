@@ -44,6 +44,7 @@ use super::account::{AccountPanel, Lists};
 use super::back::{self, GoesBack, Returns};
 use super::calling;
 use super::calls::{CallKey, Tooling};
+use super::chat_lines::{self, Stop};
 use super::check::{self, CheckPage};
 use super::code;
 use super::copied::{self, Beside, Looked, Unsent};
@@ -169,6 +170,7 @@ const KEY_CONTEXT: &str = "Chat";
 /// Registers the window's shortcuts. Call once, when the app starts.
 pub fn init(cx: &mut App) {
     code::install(cx);
+    chat_lines::install(cx);
     cx.bind_keys([
         KeyBinding::new("escape", StopTurn, Some(KEY_CONTEXT)),
         KeyBinding::new("f1", ToggleHelp, Some(KEY_CONTEXT)),
@@ -642,6 +644,8 @@ pub struct ChatWindow {
     skill_focus: FocusHandle,
     /// The answer that keeps a chat somebody thinks of deleting.
     keep_focus: FocusHandle,
+    /// Where the keys are in the earlier versions of the chat that is open.
+    versions: Stop,
     /// Has the keyboard when the list of models was opened by a key.
     models_focus: FocusHandle,
     /// What has the keyboard while the page of figures is open.
@@ -1315,6 +1319,7 @@ impl ChatWindow {
             leave_focus: cx.focus_handle(),
             skill_focus: cx.focus_handle(),
             keep_focus: cx.focus_handle(),
+            versions: Stop::new(cx),
             models_focus: cx.focus_handle(),
             sent_focus: cx.focus_handle(),
             check,
@@ -3910,7 +3915,7 @@ impl ChatWindow {
             );
         Finding {
             input,
-            marked: None,
+            stop: Stop::new(cx),
             reveal: Reveal::default(),
             _events: events,
         }
@@ -3975,16 +3980,42 @@ impl ChatWindow {
         input.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// Goes to the next chat of those that were found.
-    pub(super) fn step_found(&mut self, way: Way, cx: &mut Context<Self>) {
-        let Some((_, found)) = self.found(cx) else {
+    /// A key went one `step` through the list of saved chats, which has these
+    /// `lines`: from the list, or from the field while something is typed
+    /// there.
+    pub(super) fn step_saved(
+        &mut self,
+        lines: &[chat_lines::Line],
+        step: chat_lines::Step,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let types = self.finding.is_focused(window, cx) && self.finding.words(cx).is_some();
+        if !types && !self.finding.stop.focus.is_focused(window) {
+            cx.propagate();
             return;
-        };
-        let place = found.step(self.finding.marked.as_ref(), way);
-        let marked = found.chats.get(place).map(|chat| chat.id.clone());
-        self.finding.marked = marked;
-        self.finding.reveal.scrolled().scroll_to_item(place);
+        }
+        self.finding.stop.at.step(lines, step);
+        self.finding.reveal.show(found::AT_THE_KEYS);
+        // The field is not to move its cursor for the same key.
         cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The same in the earlier versions of the chat that is open, which stand
+    /// under its card.
+    pub(super) fn step_versions(
+        &mut self,
+        lines: &[chat_lines::Line],
+        step: chat_lines::Step,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.versions.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.versions.at.step(lines, step);
         cx.notify();
     }
 
@@ -3992,7 +4023,7 @@ impl ChatWindow {
     /// pressing the key once more sends no message that is still written.
     fn open_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let marked = self.found(cx).and_then(|(_, found)| {
-            let place = found.place(self.finding.marked.as_ref());
+            let place = found.place(self.finding.stop.at.chat());
             found.chats.get(place).map(|chat| (*chat).clone())
         });
         let Some(chat) = marked else {
@@ -5841,6 +5872,7 @@ impl ChatWindow {
             can_find: self.can_find(cx),
             finding: &self.finding,
             keep: &self.keep_focus,
+            versions: &self.versions,
             found: self.found(cx),
             now: format::now(),
         };
@@ -6635,6 +6667,10 @@ impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::palette(cx);
         let height = window.viewport_size().height;
+        // Tab alone brings only the button into view, and not whose it is.
+        if self.finding.stop.got_the_keys(window) {
+            self.finding.reveal.show(found::AT_THE_KEYS);
+        }
         v_flex()
             .size_full()
             .key_context(KEY_CONTEXT)
