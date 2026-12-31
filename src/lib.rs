@@ -44,6 +44,7 @@ pub mod caps;
 pub mod catalog;
 pub mod chat;
 pub mod checks;
+pub mod console;
 pub mod copies;
 pub mod engine;
 pub mod engines;

@@ -1,0 +1,312 @@
+name: Release
+
+# Every run tests the commit on every system, builds and packs the app for
+# each, and starts what it packed. What it publishes depends on how it was
+# started:
+#
+# - A release tag, v1.2.3: a GitHub release.
+# - A release candidate, any tag with a hyphen such as v1.2.3-rc.1: a GitHub
+#   pre-release, which leaves the latest release as it is.
+# - By hand, on any branch: a rehearsal that publishes nothing. The packages
+#   stay on the run's page.
+#
+# Nothing is published unless every job before it passed. See RELEASING.md.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Seconds long, and first: a tag that does not fit the app's own version
+  # fails here.
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the version from the tag, or from Cargo.toml
+        id: version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          RUN: ${{ github.run_number }}
+        run: |
+          own=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ -z "$TAG" ]; then
+            version="$own-rehearsal.$RUN"
+          else
+            version=${TAG#v}
+            if [ "${version%%-*}" != "$own" ]; then
+              echo "::error::The tag is for ${version%%-*} and Cargo.toml says $own"
+              exit 1
+            fi
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
+  # Lint, licenses, and the tests on Linux.
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # The tests on macOS, Windows and Linux on arm64.
+  matrix:
+    name: Full matrix
+    uses: ./.github/workflows/full-matrix.yml
+
+  # The licenses of the crates in the app, which every package carries.
+  notices:
+    name: License notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - run: cargo fetch --locked
+      - run: packaging/notices.sh THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: THIRD-PARTY-LICENSES.txt
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: [version, notices]
+    runs-on: ${{ matrix.runner }}
+    # A program needs the C library it was built with, or a newer one. This
+    # is what makes the app start on systems from 2020 on.
+    container: ubuntu:20.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install what the build and the packing need
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git \
+            build-essential clang cmake pkg-config \
+            libasound2-dev libfontconfig-dev libssl-dev libvulkan-dev \
+            libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libzstd-dev \
+            dpkg-dev file squashfs-tools
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+      - name: Pack
+        run: |
+          packaging/linux/package.sh target/release/acton-ai-desktop \
+            "${{ needs.version.outputs.version }}" THIRD-PARTY-LICENSES.txt dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-linux-${{ matrix.arch }}
+          path: dist/*
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: [version, notices]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    env:
+      # The same as LSMinimumSystemVersion in packaging/macos/Info.plist.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+      - name: Pack
+        run: |
+          packaging/macos/package.sh target/release/acton-ai-desktop \
+            "${{ needs.version.outputs.version }}" THIRD-PARTY-LICENSES.txt dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-macos-${{ matrix.arch }}
+          path: dist/*
+
+  windows:
+    name: Windows x86_64
+    needs: [version, notices]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # Puts Microsoft's C runtime into the program. Without it the app needs
+      # a package that a fresh Windows does not have.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+      - name: Pack
+        run: |
+          packaging/windows/package.ps1 target/release/acton-ai-desktop.exe `
+            "${{ needs.version.outputs.version }}" THIRD-PARTY-LICENSES.txt dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-windows-x86_64
+          path: dist/*
+
+  # Starts each package on a machine that did not build it, and uses it. The
+  # pictures on the run's page show what the window looked like.
+  start-linux:
+    name: Start on Linux ${{ matrix.arch }}
+    needs: linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-linux-${{ matrix.arch }}
+          path: dist
+      - name: Install a screen to start it on
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xdotool imagemagick mesa-vulkan-drivers
+      - name: The .deb
+        run: |
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+          packaging/linux/check.sh deb.png acton-ai-desktop
+      - name: The AppImage
+        run: |
+          chmod +x dist/*.AppImage
+          packaging/linux/check.sh appimage.png ./dist/*.AppImage
+      - name: The archive
+        run: |
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz --strip-components=1 -C unpacked
+          packaging/linux/check.sh archive.png unpacked/bin/acton-ai-desktop
+      - name: The oldest systems
+        run: packaging/linux/check-old-systems.sh unpacked/bin/acton-ai-desktop
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-linux-${{ matrix.arch }}
+          path: "*.png"
+
+  start-macos:
+    name: Start on macOS ${{ matrix.arch }}
+    needs: macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-macos-${{ matrix.arch }}
+          path: dist
+      - run: packaging/macos/check.sh dist/*.dmg window.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-macos-${{ matrix.arch }}
+          path: "*.png"
+
+  start-windows:
+    name: Start on Windows
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-windows-x86_64
+          path: dist
+      - run: packaging/windows/check.ps1 (Get-Item dist/*-setup.exe) window.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-windows
+          path: "*.png"
+
+  release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, ci, matrix, start-linux, start-macos, start-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: release
+        run: |
+          sha256sum -- * > checksums-sha256.txt
+          cat checksums-sha256.txt
+      - name: Write the notes
+        run: packaging/release-notes.sh "$VERSION" > notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Acton AI Desktop ${{ needs.version.outputs.version }}
+          body_path: notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          # A candidate is a pre-release, and the latest release stays the one
+          # the download links lead to.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          files: release/*

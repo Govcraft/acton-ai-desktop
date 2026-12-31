@@ -371,9 +371,11 @@ mod tests {
 
     #[test]
     fn the_command_can_be_pasted_as_it_is() {
+        // Each system's shells have their own quotes.
+        let quote = if cfg!(windows) { '"' } else { '\'' };
         assert_eq!(
             command(Path::new("/home/dana/my work/cases.jsonl"), &[]),
-            "acton-ai eval chat --dataset '/home/dana/my work/cases.jsonl'"
+            format!("acton-ai eval chat --dataset {quote}/home/dana/my work/cases.jsonl{quote}")
         );
         let asks = command(Path::new("/work/cases.jsonl"), &["bash".to_owned()]);
         assert_eq!(

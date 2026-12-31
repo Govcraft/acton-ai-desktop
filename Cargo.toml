@@ -24,6 +24,14 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "signal"] }
 tracing = "0.1.45"
 
+# A program with no console of its own has to ask for one to print to.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+
+# Puts the icon and the version into the program: see build.rs.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
+
 [features]
 # Lets a script drive the real window and take screenshots of it. Debug
 # builds only; see https://gpui-kit.com/docs/driver.md.
@@ -33,6 +41,12 @@ driver = ["gpui-kit/driver"]
 acton-ai-testkit = { git = "https://github.com/Govcraft/acton-ai", rev = "ffb8c9f912ba63540f0be31f97f66cd5c6e82677", features = ["chatgpt"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["net"] }
+
+# What a release is built with: a smaller program, for a longer build.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
 
 # The sandbox starts the running program again, so this test has a `main` of
 # its own that can be that copy.

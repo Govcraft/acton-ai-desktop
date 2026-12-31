@@ -96,11 +96,11 @@ mod tests {
     fn a_picture_goes_along_by_its_full_path() {
         let folder = project();
         let at = |name: &str| folder.path().join(name).display().to_string();
-        let text = "See @a.png, @\"my shot.png\" and @notes.md.";
+        let text = "See @a.png, @\"my shot.png\" and @notes.md?";
         let taken = taken(text, &pictures(), Some(folder.path()));
         assert_eq!(
             taken.text,
-            format!("See {}, {} and @notes.md.", at("a.png"), at("my shot.png"))
+            format!("See {}, {} and @notes.md?", at("a.png"), at("my shot.png"))
         );
         assert_eq!(taken.names, ["@notes.md"]);
         assert_eq!(taken.dropped.len(), 2);

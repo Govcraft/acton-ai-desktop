@@ -406,7 +406,8 @@ mod tests {
         let paste = ReadPaste::new(path).expect("it is a path");
         let read = project.bridge.intents.read(paste).await;
         let read = read.expect("the paste is read");
-        assert_eq!(read.mentions, [format!("@\"{path}\"")]);
+        let as_a_mention = path.replace('\\', r"\\");
+        assert_eq!(read.mentions, [format!("@\"{as_a_mention}\"")]);
         let (_, after) = project.files.prepare(&look).await;
         assert_eq!(after.pictures, 1);
         assert!(after.left_out.is_empty());

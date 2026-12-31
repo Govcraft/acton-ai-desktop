@@ -6,6 +6,9 @@ experimental = ["setup-scripts"]
 [scripts.setup.own-folders]
 command = { command-line = "tests/own-folders.sh", relative-to = "workspace-root" }
 
+# Not on Windows, which does not take these folders from the environment: run
+# the tests there on a machine whose settings and chats don't matter.
 [[profile.default.scripts]]
+platform = "cfg(unix)"
 filter = "all()"
 setup = "own-folders"

@@ -1,0 +1,14 @@
+Acton AI is under the GNU General Public License, version 3 or later. It is
+made with the crates below, each under a license of its own.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
