@@ -63,4 +63,10 @@ jobs:
         # Bash, as on the other systems: Windows has another shell by default.
         # --no-fail-fast: one run reports every failure.
         shell: bash
+        env:
+          # For Windows, which reads these. Its usual folder is on the slower
+          # of two disks. Closing gives a chat two seconds to save, and with
+          # other tests writing there that was not always enough.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: cargo nextest run --locked --no-fail-fast
