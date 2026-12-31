@@ -68,6 +68,9 @@ pub(super) struct ChangePage {
     /// Since when the buttons that decide are where they are. A press that
     /// was meant for what stood there before does nothing.
     since: Instant,
+    /// Whether the last look at it failed, so that nobody knows what is in
+    /// the worktree.
+    look_failed: bool,
     /// Why nothing came of the last thing.
     trouble: Option<String>,
     is_gone: bool,
@@ -155,6 +158,7 @@ impl Board {
             from_task: self.task.is_some(),
             change: None,
             since: Instant::now(),
+            look_failed: false,
             trouble: None,
             is_gone: false,
             was_at_work: is_at_work,
@@ -248,12 +252,14 @@ impl Board {
             Ok(Done::Looked(change)) => change,
             Ok(_) => return,
             Err(why) => {
+                page.look_failed = true;
                 page.is_gone = words::is_gone(&why);
                 page.trouble = Some(words::not_done(&why));
                 self.the_buttons_moved(cx);
                 return;
             }
         };
+        page.look_failed = false;
         let was = page.change.replace(Arc::clone(&change));
         let is_first = was.is_none();
         let is_new = was.is_none_or(|was| was.id != change.id);
@@ -338,10 +344,11 @@ impl Board {
             }
             Ok(_) => {}
             Err(why) => {
-                let says = if change_words::changed_since(&why) {
-                    change_words::CHANGED_SINCE.to_owned()
-                } else {
-                    words::not_done(&why)
+                let was_seen = self.has_change(number).is_none_or(|page| !page.look_failed);
+                let says = match change_words::changed_since(&why) {
+                    true if was_seen => change_words::CHANGED_SINCE.to_owned(),
+                    true => change_words::SEEN_NOW.to_owned(),
+                    false => words::not_done(&why),
                 };
                 let Some(page) = self.has_change(number) else {
                     self.tell(format!("Task {number}: {says}"), true);
@@ -412,10 +419,41 @@ impl Board {
         self.settle(how, cx);
     }
 
-    fn end(&mut self, how: Settle, cx: &mut Context<Self>) {
-        if self.change.as_ref().is_some_and(ChangePage::is_open) {
-            self.settle(how, cx);
+    fn throw_away(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.change.as_ref().filter(|page| page.is_open()) else {
+            return;
+        };
+        let seen = page.change.as_ref().map(|change| change.id.clone());
+        let change = seen.filter(|_| !page.look_failed);
+        // Without a name it deletes whatever is there. That is only for what
+        // can't be looked at, and the page has said so.
+        if change.is_some() || page.look_failed {
+            self.settle(Settle::ThrowAway { change }, cx);
         }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.change.as_ref().is_some_and(ChangePage::is_open) {
+            self.settle(Settle::Close, cx);
+        }
+    }
+
+    fn look_again(&self, page: &ChangePage) -> Div {
+        h_flex().child(
+            Button::new("change-look")
+                .label("Look again")
+                .outline()
+                .small()
+                .disabled(self.is_looking(page.number))
+                .on_click(self.does(|this, _, cx| {
+                    if let Some(page) = &mut this.change {
+                        page.trouble = None;
+                        let number = page.number;
+                        this.ask(Order::Look(number), Asked::Look(number));
+                        cx.notify();
+                    }
+                })),
+        )
     }
 
     /// Shows the lines of a file, or puts them away.
@@ -519,10 +557,11 @@ impl Board {
         let trouble = trouble.map(|why| said(why, palette.warn));
         let body = v_flex().gap(space::S6).children(trouble);
         let Some(change) = &page.change else {
-            let looking = page.trouble.is_none();
-            return body.children(
-                looking.then(|| said("Looking at what the agent changed…", palette.text)),
-            );
+            let looking = !page.look_failed || self.is_looking(page.number);
+            let again = page.look_failed && !page.is_gone;
+            return body
+                .children(looking.then(|| said("Looking at what the agent changed…", palette.text)))
+                .children(again.then(|| self.look_again(page)));
         };
         let at_work = page
             .was_at_work
@@ -537,23 +576,7 @@ impl Board {
         let before = v_flex()
             .gap(space::S3)
             .children(before.into_iter().map(|line| before_line(line, palette)))
-            .child(
-                h_flex().child(
-                    Button::new("change-look")
-                        .label("Look again")
-                        .outline()
-                        .small()
-                        .disabled(self.is_looking(page.number))
-                        .on_click(self.does(|this, _, cx| {
-                            if let Some(page) = &mut this.change {
-                                page.trouble = None;
-                                let number = page.number;
-                                this.ask(Order::Look(number), Asked::Look(number));
-                                cx.notify();
-                            }
-                        })),
-                ),
-            );
+            .child(self.look_again(page));
         let files = change.files.iter().enumerate();
         let files = files.map(|(nth, file)| self.file(page, nth, file, palette));
         body.children(at_work)
@@ -699,15 +722,25 @@ impl Board {
                         .primary()
                         .small()
                         .disabled(!is_open)
-                        .on_click(self.does(|this, _, cx| this.end(Settle::Close, cx))),
+                        .on_click(self.does(|this, _, cx| this.close(cx))),
                 ),
             );
         }
-        let change = page.change.as_ref()?;
-        Some(match page.about {
-            About::Merge => self.merges(page, change, is_open, is_settling, palette, cx),
-            About::Keep => self.keeps(page, is_open, is_settling, palette, cx),
-            About::ThrowAway => {
+        if page.change.is_none() && !page.look_failed {
+            return None;
+        }
+        Some(match (page.about, &page.change) {
+            (About::Merge, Some(change)) => {
+                self.merges(page, change, is_open, is_settling, palette, cx)
+            }
+            (About::Keep, Some(change)) => {
+                self.keeps(page, change, is_open, is_settling, palette, cx)
+            }
+            // Nothing was seen of it, so nothing else can be done with it.
+            (About::Merge | About::Keep, None) => {
+                h_flex().child(self.turns_to(About::ThrowAway, is_settling))
+            }
+            (About::ThrowAway, _) => {
                 let throws = Button::new("change-throw-away")
                     .label(if is_settling {
                         "Throwing it away…"
@@ -717,9 +750,13 @@ impl Board {
                     .danger()
                     .small()
                     .disabled(!is_open)
-                    .on_click(self.does(|this, _, cx| this.end(Settle::ThrowAway, cx)));
+                    .on_click(self.does(|this, _, cx| this.throw_away(cx)));
                 v_flex()
                     .gap(space::S3)
+                    .children(
+                        page.look_failed
+                            .then(|| said(change_words::UNSEEN, palette.warn)),
+                    )
                     .child(said(change_words::THROWN_AWAY, palette.warn))
                     .child(self.answers(throws, is_settling))
             }
@@ -738,6 +775,20 @@ impl Board {
                     this.is_about(About::Merge, window, cx);
                 })),
         )
+    }
+
+    /// The button that asks about another way.
+    fn turns_to(&self, about: About, is_settling: bool) -> Button {
+        let (id, says) = match about {
+            About::Keep => ("change-keep", "Keep as a branch…"),
+            About::Merge | About::ThrowAway => ("change-throw", "Throw away…"),
+        };
+        Button::new(id)
+            .label(says)
+            .outline()
+            .small()
+            .disabled(is_settling)
+            .on_click(self.does(move |this, window, cx| this.is_about(about, window, cx)))
     }
 
     fn merges(
@@ -779,14 +830,6 @@ impl Board {
             (false, Some(onto)) => format!("Merge into {}", one_line(onto, 40)).into(),
             (false, None) => "Merge".into(),
         };
-        let other = |id: &'static str, says: &'static str, about: About| {
-            Button::new(id)
-                .label(says)
-                .outline()
-                .small()
-                .disabled(is_settling)
-                .on_click(self.does(move |this, window, cx| this.is_about(about, window, cx)))
-        };
         v_flex().gap(space::S3).child(how).children(message).child(
             h_flex()
                 .flex_wrap()
@@ -799,8 +842,8 @@ impl Board {
                         .disabled(!is_open || onto.is_none() || says_nothing)
                         .on_click(self.does(|this, _, cx| this.merge(cx))),
                 )
-                .child(other("change-keep", "Keep as a branch…", About::Keep))
-                .child(other("change-throw", "Throw away…", About::ThrowAway))
+                .child(self.turns_to(About::Keep, is_settling))
+                .child(self.turns_to(About::ThrowAway, is_settling))
                 // The reason itself may be scrolled out of sight.
                 .children(
                     onto.is_none()
@@ -812,6 +855,7 @@ impl Board {
     fn keeps(
         &self,
         page: &ChangePage,
+        change: &Change,
         is_open: bool,
         is_settling: bool,
         palette: Palette,
@@ -843,6 +887,11 @@ impl Board {
                 Textarea::new(&page.message)
                     .aria_label("What its commit says")
                     .disabled(is_settling),
+            )
+            .children(
+                change
+                    .wants_signing
+                    .then(|| said(change_words::KEPT_UNSIGNED, palette.warn)),
             )
             .child(self.answers(keeps, is_settling))
     }
