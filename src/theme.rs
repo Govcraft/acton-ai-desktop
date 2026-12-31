@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use acton_ai::code;
 use acton_ai::shell::Color;
+use gpui_kit::component::highlighter::HighlightThemeStyle;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{
@@ -476,7 +477,21 @@ fn config(mode: ThemeMode, swatch: Swatch) -> ThemeConfig {
     colors.success = Some(css(swatch.ok));
     colors.danger = Some(css(swatch.bad));
     colors.warning = Some(css(swatch.warn));
+    config.highlight = Some(editor(swatch));
     config
+}
+
+/// How a whole file looks where it is edited. The component library's own
+/// look is white in both appearances.
+fn editor(swatch: Swatch) -> HighlightThemeStyle {
+    let color = |hex| Some(Hsla::from(rgb(hex)));
+    let mut style = HighlightThemeStyle::default();
+    style.editor_background = color(swatch.bg);
+    style.editor_foreground = color(swatch.text);
+    style.editor_active_line = color(swatch.inset);
+    style.editor_line_number = color(swatch.mute);
+    style.editor_active_line_number = color(swatch.text);
+    style
 }
 
 /// Loads the fonts and gives the component library the brand's look.
@@ -552,6 +567,15 @@ pub(crate) mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_file_is_edited_on_the_ground_of_its_appearance() {
+        for (mode, swatch) in [(ThemeMode::Dark, DARK), (ThemeMode::Light, LIGHT)] {
+            let style = config(mode, swatch).highlight;
+            let ground = style.and_then(|style| style.editor_background);
+            assert_eq!(ground, Some(Hsla::from(rgb(swatch.bg))));
         }
     }
 

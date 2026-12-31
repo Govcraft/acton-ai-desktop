@@ -11,6 +11,7 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
+use acton_ai_desktop::agents;
 use acton_ai_desktop::engine::{self, Background, Source};
 use acton_ai_desktop::engines;
 use acton_ai_desktop::instructions;
@@ -96,6 +97,11 @@ fn main() -> anyhow::Result<ExitCode> {
         library::place::answers_here(asked.scripted),
         dirs::home_dir().as_deref(),
     );
+    // And what they answer about a project's agents.
+    let agents = agents::wanted(
+        library::place::answers_here(asked.scripted),
+        dirs::home_dir().as_deref(),
+    );
     // What is remembered about projects is the command's too: the person's
     // own run finds it where the command keeps it.
     let remembered = memory::wanted(
@@ -113,6 +119,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 instructions: steering,
                 memory: remembered,
                 skills,
+                agents,
             },
         ),
         folder: engine::folder_here(asked.workspace.as_deref()),

@@ -70,16 +70,37 @@ pub(super) struct Edges {
     pub(super) bar: Option<AnyElement>,
     /// At the bottom: what the page is there to have done.
     pub(super) foot: Option<AnyElement>,
+    /// Whether the body has all the room between the two and scrolls by
+    /// itself, as a text that is edited does. The page doesn't scroll then.
+    pub(super) fills: bool,
 }
 
 /// The same, with what stays at the page's edges.
 pub(super) fn frame_with(
     page: &Page<'_>,
-    Edges { bar, foot }: Edges,
+    Edges { bar, foot, fills }: Edges,
     body: impl IntoElement,
     palette: Palette,
     cx: &Context<ChatWindow>,
 ) -> AnyElement {
+    let inner = div().px(space::S7).pt(space::S5);
+    let middle = if fills {
+        inner
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .pb(space::S5)
+            .child(body)
+    } else {
+        // The bar that shows how long the page is stands beside what
+        // scrolls, not in it.
+        scrolls::within(
+            div().flex_1().min_h_0(),
+            page.scroll,
+            inner.id(page.id).pb(space::S6).child(body),
+        )
+    };
     v_flex()
         .track_focus(page.focus)
         .flex_1()
@@ -99,18 +120,7 @@ pub(super) fn frame_with(
                 .border_color(palette.line)
                 .child(bar)
         }))
-        // The bar that shows how long the page is stands beside what
-        // scrolls, not in it.
-        .child(scrolls::within(
-            div().flex_1().min_h_0(),
-            page.scroll,
-            div()
-                .id(page.id)
-                .px(space::S7)
-                .pt(space::S5)
-                .pb(space::S6)
-                .child(body),
-        ))
+        .child(middle)
         .children(foot.map(|foot| {
             div()
                 .flex_none()

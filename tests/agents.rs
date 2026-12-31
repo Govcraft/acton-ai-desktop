@@ -1,0 +1,217 @@
+//! Agents, through the real engine and the real actors, with no window: what
+//! the page reads, saves, renames and deletes, and what becomes of a change
+//! when somebody else changed the file first.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::agents::{AgentChangeError, AgentSource, SaveAgentTo};
+use acton_ai_desktop::account::Remembered;
+use acton_ai_desktop::agents::state::Change;
+use acton_ai_desktop::agents::{self, AgentsView, Intent, Outcome, Places};
+use acton_ai_desktop::engine::{self, Background, Engine, Opened};
+use acton_ai_desktop::setup::{self, Candidate, Origin};
+
+use acton_ai_testkit::{MockServer, Round};
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+type Test = Fallible<()>;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+const REVIEWER: &str = "---\n# The second opinion.\nname: reviewer\ndescription: Looks for \
+                        faults.\n---\nName the line.\n";
+
+/// A setup file, the person's own agents, and a project for the tools.
+struct Rig {
+    model: MockServer,
+    config: tempfile::TempDir,
+    project: tempfile::TempDir,
+}
+
+impl Rig {
+    async fn start() -> Fallible<Self> {
+        Ok(Self {
+            model: MockServer::start_looping(vec![Round::text("Yes.")]).await,
+            config: tempfile::tempdir()?,
+            project: tempfile::tempdir()?,
+        })
+    }
+
+    fn own(&self) -> PathBuf {
+        self.config.path().join("own")
+    }
+
+    async fn open(&self) -> Fallible<Opened> {
+        let file = self.config.path().join("config.toml");
+        let provider = self.model.provider_toml("local", "model-a");
+        std::fs::write(
+            &file,
+            format!("default_provider = \"local\"\n\n{provider}\n[sandbox]\nenabled = false\n"),
+        )?;
+        let setup = setup::read(&[Candidate {
+            origin: Origin::Own,
+            file,
+        }])
+        .map_err(|problem| format!("{problem:?}"))?;
+        let background = Background {
+            agents: Places {
+                answers: Some(self.config.path().join("app/agreed-files.jsonl")),
+                own: Some(self.own()),
+            },
+            ..Background::default()
+        };
+        let folder = Ok(self.project.path().to_path_buf());
+        let picked = Remembered::default();
+        engine::open_counting(Some(setup), &picked, None, folder, None, None, background)
+            .await
+            .map_err(|problem| format!("{problem:?}").into())
+    }
+}
+
+fn write(file: &Path, text: &str) -> Test {
+    std::fs::create_dir_all(file.parent().ok_or("a file is in a folder")?)?;
+    std::fs::write(file, text)?;
+    Ok(())
+}
+
+/// Has the files read again, and waits for a list that is as `wanted`.
+async fn look(engine: &Engine, wanted: impl Fn(&AgentsView) -> bool) -> Fallible<AgentsView> {
+    let agents::Bridge { intents, mut feed } = engine.agents();
+    intents.send(Intent::Look);
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if view.list.is_some() && wanted(&view) {
+                return Ok(view);
+            }
+            if !feed.changed().await {
+                return Err("the agents are published no more".into());
+            }
+        }
+    })
+    .await?
+}
+
+/// Has a change made, and waits until it is known what came of it.
+async fn make(engine: &Engine, change: Change) -> Fallible<(Outcome, AgentsView)> {
+    let agents::Bridge { intents, mut feed } = engine.agents();
+    let id = intents.make(change);
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if let Some(outcome) = view.came_of(&id) {
+                return Ok((outcome.clone(), view));
+            }
+            if !feed.changed().await {
+                return Err("the agents are published no more".into());
+            }
+        }
+    })
+    .await?
+}
+
+fn save(to: SaveAgentTo, text: &str) -> Change {
+    Change::Save {
+        to,
+        text: Arc::from(text),
+    }
+}
+
+#[tokio::test]
+async fn the_page_has_the_persons_agents_and_the_projects_apart() -> Test {
+    let rig = Rig::start().await?;
+    write(&rig.own().join("reviewer.md"), REVIEWER)?;
+    let project = rig.project.path().join(".agents/agents/porter.md");
+    write(
+        &project,
+        "---\nname: porter\ndescription: Moves.\n---\nGo.\n",
+    )?;
+    write(&rig.own().join("broken.md"), "no settings at all")?;
+    let opened = rig.open().await?;
+
+    let view = look(&opened.engine, |view| view.named("reviewer").is_some()).await?;
+    let own = view.named("reviewer").ok_or("the person's own is there")?;
+    assert_eq!(own.source, AgentSource::Own);
+    assert!(own.standing.in_force());
+    let porter = view.named("porter").ok_or("the project's is there")?;
+    assert_eq!(porter.source, AgentSource::Project);
+    assert!(!porter.standing.in_force(), "nobody has agreed to it");
+    let list = view.list.ok_or("there is a list")?;
+    assert_eq!(
+        list.problems().len(),
+        1,
+        "the file that is no agent is named"
+    );
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_is_made_renamed_and_deleted() -> Test {
+    let rig = Rig::start().await?;
+    let opened = rig.open().await?;
+    let engine = &opened.engine;
+
+    let new = SaveAgentTo::New(AgentSource::Own);
+    let (outcome, view) = make(engine, save(new, REVIEWER)).await?;
+    assert!(matches!(outcome, Outcome::Saved(_)), "{outcome:?}");
+    let made = view.named("reviewer").ok_or("the list has the new one")?;
+    let text = std::fs::read_to_string(rig.own().join("reviewer.md"))?;
+    assert_eq!(text, REVIEWER, "the file is as it was written");
+
+    let renamed = REVIEWER.replace("name: reviewer", "name: second-opinion");
+    let over = SaveAgentTo::Over(made.shown.clone());
+    let (outcome, view) = make(engine, save(over, &renamed)).await?;
+    assert!(matches!(outcome, Outcome::Saved(_)), "{outcome:?}");
+    assert!(view.named("reviewer").is_none());
+    assert!(!rig.own().join("reviewer.md").exists());
+    let now = view.named("second-opinion").ok_or("it has its new name")?;
+
+    let (outcome, view) = make(engine, Change::Remove(now.shown.clone())).await?;
+    assert!(matches!(outcome, Outcome::Removed), "{outcome:?}");
+    assert!(view.named("second-opinion").is_none());
+    assert!(!rig.own().join("second-opinion.md").exists());
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_somebody_else_wrote_meanwhile_is_neither_overwritten_nor_deleted() -> Test {
+    let rig = Rig::start().await?;
+    let file = rig.own().join("reviewer.md");
+    write(&file, REVIEWER)?;
+    let opened = rig.open().await?;
+    let engine = &opened.engine;
+    let view = look(engine, |view| view.named("reviewer").is_some()).await?;
+    let shown = view.named("reviewer").ok_or("it is there")?.shown.clone();
+
+    let theirs = REVIEWER.replace("Name the line.", "Name the file.");
+    write(&file, &theirs)?;
+    let mine = REVIEWER.replace("Name the line.", "Name the input.");
+    let changes = [
+        save(SaveAgentTo::Over(shown.clone()), &mine),
+        Change::Remove(shown),
+    ];
+    for change in changes {
+        let (outcome, view) = make(engine, change).await?;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::NotChanged(AgentChangeError::ChangedSince { .. })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file)?, theirs);
+        // The page can show at once what is there now.
+        let now = view.named("reviewer").ok_or("it is still there")?;
+        assert!(now.agent.instructions.contains("Name the file."));
+    }
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}

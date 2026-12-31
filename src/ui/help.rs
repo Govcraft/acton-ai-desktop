@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Div, SharedString, div};
 
 use super::back::GoesBack;
-use super::{check, kept};
+use super::{agents, check, kept};
 use crate::memory::MemoryView;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::{Changes, Tools};
@@ -119,6 +119,11 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
             kept::NAME,
             "In the side column: asks the questions you kept again, to see whether the answers \
              are still right after a change. Compare models has several models answer them.",
+        )),
+        Some(entry(
+            agents::NAME,
+            "In the side column: the roles you keep, each with its own instructions, and with a \
+             model and tools of its own where you give it some. Change one in a form or as text.",
         )),
         Some(entry(
             "Settings",

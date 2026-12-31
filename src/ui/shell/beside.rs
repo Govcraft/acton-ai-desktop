@@ -551,12 +551,13 @@ impl Shell {
         } = shows;
         let awaits = self.awaited.remove(came.chat.id());
         let awaits = awaits.unwrap_or_else(|| Awaits::of(&came));
-        let mut setting = None;
+        let (mut setting, mut agents) = (None, Vec::new());
         let mut has = (came.opened.running.clone(), came.opened.tools.clone());
         if let Some(from) = from {
             self.put_by.turns(from.written_in, from.written, &to);
             self.awaited.insert(from.id, from.awaits);
             setting = from.setting;
+            agents = from.agents;
             // The window knows best what the engine it was in has by now.
             if from.opened.engine.id() == came.opened.engine.id() {
                 has = (from.running, from.tools);
@@ -570,6 +571,7 @@ impl Shell {
         self.brought = Brought {
             at: awaits.at.clone().or(opens_at),
             setting,
+            agents,
             from: has_moved.then_some(before),
             ..brought
         };

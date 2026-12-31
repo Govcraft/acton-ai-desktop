@@ -58,6 +58,7 @@ flowchart TD
         PF["project-files, the engine's ProjectFiles<br/>owns what is known of the folder"]
         FF["files-found<br/>holds nothing"]
         CT["catalog<br/>owns CatalogState"]
+        AF["agents<br/>owns AgentsView"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
             SE["sessions, and the chat's session<br/>owns the conversation's view"]
@@ -67,6 +68,7 @@ flowchart TD
             CK["configuration keeper"]
             SP["settings tool"]
             AG["agreements"]
+            AK["agent keeper<br/>owns the agents' files"]
             SH["shell"]
             TR["turn records, kept files"]
             FS["fact store and its watch"]
@@ -106,6 +108,10 @@ flowchart TD
     FA -- "FactsView (latest value)" --> W
     W -- "catalog Intent (queue)" --> CT
     CT -- "Catalog (latest value)" --> W
+    W -- "agents Intent (queue)" --> AF
+    AF -- "AgentsView (latest value)" --> W
+    AF -. "tracked tasks ask LookAtAgents, SaveAgent and RemoveAgent, with a deadline" .-> AK
+    B -- "AgentsChanged" --> AF
     W -- "evals Intent (queue)" --> EV
     EV -- "EvalsView (latest value)" --> W
     EV -- "StartEvaluation, StopEvaluation" --> EA
@@ -158,6 +164,7 @@ flowchart TD
 - **project-files** finds the files an `@` may mean and reads the pictures a message names. It is the engine's actor (`acton_ai::mention::ProjectFiles`), and **files-found** passes what it finds on to the window. See "Files and pictures in a message" below.
 - **pictures** has the pictures that the answers name: which there are, what came of reading them, and which are kept. It is the engine's actor (`acton_ai::pictures::ChatPictures`). See "Pictures in an answer" below.
 - **catalog** owns what a window shows of the models a provider has besides the ones the engine runs. See "Every model a provider has" below.
+- **agents** owns what a window shows of the agents, which are files of the person's or of a project. See "The agents" below.
 - The **engine's** other actors (kernel, provider and the rest) are `acton-ai`'s own. The front shares their runtime and their broker.
 
 Two actors of the engine's library live only while nothing is set up, on a runtime of their own: its `FirstModel`, and the `Chooser` that keeps the choosing. See "Choosing a first model" below.
@@ -638,6 +645,15 @@ The engine has a configuration keeper: the actor that holds what the setup said,
 - **A front that starts again hears the rule from the desk.** In `after_start` it follows the desk's channel, whose first value is the present one. So a front its supervisor starts again goes on by a rule for tool calls that was changed while the engine ran, and the page never shows a rule the chat does not follow. `tests/settings_change.rs` checks all of this by what the requests to a model carried.
 - **The engine writes to the app's own file only.** The keeper is told which file the configuration came from (`ActonAIBuilder::config_file`), so that it can say which values are the file's, what the next start will have, and follow edits. Any file but the app's own is given to it with `config_file_is_only_read`: it reads that one and refuses a change to keep, whoever asks. `engine::started_from` decides that, and `tests/settings.rs` checks both.
 - **What is listed is what the engine was given.** The app starts the engine with `setup::chat_only` of the file, and the models of a ChatGPT plan are added to the builder afterwards. Those models are not in the keeper's list, and the page says so. Of `[defaults]` the app hands on what a turn goes by (`setup::KEPT_DEFAULTS`): its limits, and whether the model is told the date. The rest of that section stays out, and so does all of `[cli]` but the keys about chats of any kind (`setup::KEPT_OF_THE_COMMAND`: `notify`, `record_chat` and `record_chat_max_mb`).
+
+## The agents
+
+An agent is a role: instructions, and where it says so a model, an effort and the tools it is held to. Each is a Markdown file in the person's `~/.agents/agents` or in a project's `.agents/agents`, and the command reads the same ones.
+
+- **The engine's actor owns the files.** `AgentKeeper` reads, saves, renames and deletes them. The `agents` actor hands on what the page asks for and publishes one value, `AgentsView`: the list, and what came of the last changes. Each change has an ID (`ChangeId`), so the page finds the answer to its own. `agents::state` is a pure function of what happened, `apply(Event) -> Vec<Effect>`, with tests that need no actor.
+- **Nothing somebody else wrote is overwritten or deleted unseen.** A change names the file as the person was shown it (`FileShown`), and the keeper refuses it when the file is another by then. The page then shows what differs (`Change::between`, one comparison for both answers) and offers to take the file's, or to save over it, which again names what the person has been told of. Where nothing was typed the page follows the file by itself.
+- **The form and the text are two ways to the same file.** `agents::draft` goes from one to the other, and the engine's `AgentFile` writes the form into the text that was there, so comments and settings it doesn't know stay. A file that can't be read as an agent opens as text.
+- **What was typed is kept until it is saved or dropped.** Leaving the page keeps it, and the side column marks it. `Esc` asks before it drops anything. A window that another one takes the place of hands it on (`Unsaved`), and what was typed for a project's agent is shown only in that project.
 
 ## The ChatGPT sign-in
 
