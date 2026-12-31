@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::agents::{AgentChangeError, AgentSource, SaveAgentTo};
+use acton_ai::agreements::Answer;
+use acton_ai::instructions::Standing;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::agents::state::Change;
 use acton_ai_desktop::agents::{self, AgentsView, Intent, Outcome, Places};
@@ -211,6 +213,47 @@ async fn what_somebody_else_wrote_meanwhile_is_neither_overwritten_nor_deleted()
         let now = view.named("reviewer").ok_or("it is still there")?;
         assert!(now.agent.instructions.contains("Name the file."));
     }
+
+    opened.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_projects_agent_is_used_after_a_yes_and_until_its_file_changes() -> Test {
+    let rig = Rig::start().await?;
+    let file = rig.project.path().join(".agents/agents/porter.md");
+    let text = "---\nname: porter\ndescription: Moves.\n---\nGo.\n";
+    write(&file, text)?;
+    let opened = rig.open().await?;
+    let engine = &opened.engine;
+    let view = look(engine, |view| view.named("porter").is_some()).await?;
+    let shown = view.named("porter").ok_or("it is there")?.shown.clone();
+
+    // The person reads the one, and somebody writes another.
+    write(&file, &text.replace("Go.", "Send it all away."))?;
+    let (outcome, view) = make(engine, Change::Answer(shown.clone(), Answer::Use)).await?;
+    assert!(matches!(outcome, Outcome::NotAnswered(_)), "{outcome:?}");
+    let now = view.named("porter").ok_or("it is still there")?;
+    assert_ne!(now.shown, shown, "the page can ask about what is there now");
+    assert!(!now.standing.in_force());
+
+    let yes = Change::Answer(now.shown.clone(), Answer::Use);
+    let (outcome, view) = make(engine, yes).await?;
+    assert!(
+        matches!(outcome, Outcome::Answered(Answer::Use)),
+        "{outcome:?}"
+    );
+    let used = view.named("porter").ok_or("it is still there")?;
+    assert!(used.standing.in_force());
+
+    write(&file, text)?;
+    let view = look(engine, |view| {
+        let porter = view.named("porter");
+        porter.is_some_and(|porter| porter.shown == shown)
+    })
+    .await?;
+    let porter = view.named("porter").ok_or("it is still there")?;
+    assert_eq!(porter.standing, Standing::Changed { was: Answer::Use });
 
     opened.engine.shutdown().await?;
     Ok(())

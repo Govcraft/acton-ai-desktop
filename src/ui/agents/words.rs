@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::agents::{AgentChangeError, AgentFile, AgentProblem, AgentSource, FoundAgent};
+use acton_ai::agreements::Answer;
 use acton_ai::approval::make_safe;
+use acton_ai::instructions::Standing;
 use acton_ai::providers::ProviderInfo;
 
 use crate::agents::Outcome;
@@ -147,10 +149,53 @@ pub fn no_effect(agent: &AgentFile) -> Option<String> {
 
 /// What the person has said about an agent, where it can't be used yet.
 pub fn waits(found: &FoundAgent) -> Option<&'static str> {
-    (!found.standing.in_force()).then_some(match found.source {
-        AgentSource::Own => "Others can change this file, so no chat uses it before you agree.",
+    Some(match (found.standing, found.source) {
+        (standing, _) if standing.in_force() => return None,
+        (Standing::Answered(Answer::LeaveOut), _) => "Left out, as you said.",
+        (Standing::Changed { .. }, _) => {
+            "It has changed since you answered, so no chat uses it before you agree again."
+        }
+        (_, AgentSource::Own) => {
+            "Others can change this file, so no chat uses it before you agree."
+        }
         _ => "It came with the project, so no chat uses it before you agree.",
     })
+}
+
+/// What a question says when the file changed while it was open.
+pub const IS_ANOTHER: &str =
+    "The file changed while you were here. No answer was kept. This is what it says now.";
+
+/// That the person said yes to an agent that came with the project.
+pub fn agreed(found: &FoundAgent) -> Option<&'static str> {
+    let is_agreed = found.source == AgentSource::Project && found.standing.in_force();
+    is_agreed.then_some("You said yes to it as it is.")
+}
+
+/// What happens to an agent while nobody has answered, and for how long an
+/// answer holds.
+pub const CONSEQUENCE: &str = "Until you say yes, no chat runs as it and no model is given its text. \
+    It still asks before a change, as every chat does. Your answer is kept, also for the acton-ai \
+    command, and you are asked again when the file changes.";
+
+/// What the person is asked about an agent that stands as `standing` says.
+pub fn question(agent: &AgentFile, standing: Standing) -> String {
+    let name = one_line(&agent.name, LINE_MAX);
+    match standing {
+        Standing::Changed { was: Answer::Use } => {
+            format!("The agent {name} has changed since you said yes. Use it as it is now?")
+        }
+        Standing::Changed {
+            was: Answer::LeaveOut,
+        } => format!("The agent {name} has changed since you left it out. Use it now?"),
+        Standing::Answered(Answer::LeaveOut) => {
+            format!("You left out the agent {name}. Use it now?")
+        }
+        Standing::Unread => {
+            format!("What you said about the agent {name} could not be read. Use it?")
+        }
+        _ => format!("Use the agent {name}?"),
+    }
 }
 
 /// Why a file is no agent.
@@ -239,6 +284,17 @@ mod tests {
         assert!(says.starts_with("Answers on gpt-6-luna, at "), "{says}");
         agent.provider = Some("elsewhere/gpt-6-luna".to_owned());
         assert!(!answers_on(&agent, &there).1);
+    }
+
+    #[test]
+    fn a_question_says_what_the_person_said_before() {
+        let agent = AgentFile::new("porter\u{202e}", "Moves");
+        let asks = |standing| question(&agent, standing);
+        assert!(!asks(Standing::Unread).contains('\u{202e}'));
+        let changed = Standing::Changed { was: Answer::Use };
+        assert!(asks(changed).contains("changed since you said yes"));
+        let left_out = Standing::Answered(Answer::LeaveOut);
+        assert!(asks(left_out).starts_with("You left out"));
     }
 
     #[test]

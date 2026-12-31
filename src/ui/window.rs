@@ -1841,7 +1841,7 @@ impl ChatWindow {
     /// that runs would stop.
     pub(super) fn starts_over(&self, cx: &App) -> bool {
         let waits = self.settings.waits_for_an_engine() || self.tools.missing().is_some();
-        waits && !self.stakes(cx).asks()
+        waits && !self.stakes(cx).stops_something()
     }
 
     /// Turns away from the chat, which goes on without the person, for
@@ -2154,6 +2154,7 @@ impl ChatWindow {
                 .kept_elsewhere()
                 .map(|(folder, stand)| (folder_name(folder), stand))
                 .collect(),
+            agents: self.agents.read(cx).typed_of(cx),
         }
     }
 
@@ -4578,6 +4579,15 @@ impl ChatWindow {
     /// wherever the person is, and back to the message box from there. It
     /// answers nothing: that takes another key.
     fn go_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A question on the page in front is the one the person looks at.
+        if self.front == Front::Agents
+            && let Some(first) = self.agents.read(cx).first_answer()
+            && !first.is_focused(window)
+        {
+            window.focus(&first, cx);
+            cx.notify();
+            return;
+        }
         self.back_to_the_chat(window, cx);
         self.leave_the_search(cx);
         let was_there = self.is_at_an_answer(window) || self.writing_no(window, cx).is_some();
@@ -4620,7 +4630,7 @@ impl ChatWindow {
                 let kept = self.kept.as_ref()?;
                 Some(kept.read(cx).reveal().scrolled().clone())
             }
-            Front::Agents => Some(self.agents.read(cx).reveal().scrolled().clone()),
+            Front::Agents => Some(self.agents.read(cx).read_to().clone()),
             Front::Chat if self.listing => Some(self.models_scroll.clone()),
             Front::Chat if self.skills.asks() => self.skills.read_to().cloned(),
             Front::Chat => self.file_asked.as_ref().map(|asked| asked.read.clone()),

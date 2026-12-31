@@ -72,13 +72,27 @@ pub(super) struct Stakes<'a> {
     pub(super) others: Vec<Other>,
     /// The other folders that have something of their kept questions.
     pub(super) kept: Vec<(String, Questions)>,
+    /// The agents that something is typed of and not saved, by their names.
+    /// One that has none yet is `None`.
+    pub(super) agents: Vec<Option<String>>,
 }
 
 impl Stakes<'_> {
     /// Whether the person is asked first. What only waits is kept with its
     /// chat, so nothing is lost with it.
     pub(super) fn asks(&self) -> bool {
+        self.stops_something() || !self.agents.is_empty()
+    }
+
+    /// Whether something stops or is lost with an engine. What was typed of
+    /// an agent goes along to the next window, and is lost only with the app.
+    pub(super) fn stops_something(&self) -> bool {
         self.stops_here() || !self.others.is_empty() || !self.kept.is_empty()
+    }
+
+    /// Whether nothing is lost outside the chat that is open.
+    fn only_here(&self) -> bool {
+        self.others.is_empty() && self.kept.is_empty() && self.agents.is_empty()
     }
 
     /// Whether something stops in the chat that is open, or is lost there.
@@ -109,9 +123,8 @@ impl Stakes<'_> {
         } else {
             "Nothing runs in this chat any more."
         };
-        // The other chats speak for themselves.
-        let stands = (self.stops_here() || (self.others.is_empty() && self.kept.is_empty()))
-            .then(|| stands.to_owned());
+        // The others speak for themselves.
+        let stands = (self.stops_here() || self.only_here()).then(|| stands.to_owned());
         let answer = leaving.turn.as_ref().map(|_| {
             if self.saved {
                 "The answer stops. What is there by then is saved.".to_owned()
@@ -136,8 +149,18 @@ impl Stakes<'_> {
                     .iter()
                     .map(|(folder, stand)| kept_there(folder, *stand)),
             )
+            .chain(self.agents.iter().map(|name| typed_of(name.as_deref())))
             .collect()
     }
+}
+
+/// What becomes of what was typed of an agent.
+fn typed_of(agent: Option<&str>) -> String {
+    let agent = agent.map_or_else(
+        || "a new agent".to_owned(),
+        |name| format!("the agent {}", shown::name(name)),
+    );
+    format!("What you typed of {agent} isn't saved. Closing the app drops it.")
 }
 
 /// What becomes of the kept questions of another folder.
@@ -260,6 +283,7 @@ mod tests {
             runs: None,
             others: Vec::new(),
             kept: Vec::new(),
+            agents: Vec::new(),
         }
     }
 
@@ -283,6 +307,7 @@ mod tests {
             runs: None,
             others: Vec::new(),
             kept: Vec::new(),
+            agents: Vec::new(),
         };
         assert!(!nothing.asks());
         let compares = Stakes {
@@ -345,6 +370,7 @@ mod tests {
                 runs: None,
                 others: Vec::new(),
                 kept: Vec::new(),
+                agents: Vec::new(),
             };
             compares.said()
         };
@@ -449,6 +475,7 @@ mod tests {
             runs: None,
             others: Vec::new(),
             kept: Vec::new(),
+            agents: Vec::new(),
         };
         assert_eq!(over.said(), ["Nothing runs in this chat any more."]);
     }
@@ -458,12 +485,30 @@ mod tests {
         let leaving = Leaving::default();
         let result = Stakes {
             kept: vec![("~/site".to_owned(), Questions::Answered)],
+            agents: Vec::new(),
             ..stakes(&leaving)
         };
         assert!(result.asks());
         assert_eq!(
             result.said(),
             ["The result of the kept questions of ~/site can't be shown again."]
+        );
+    }
+
+    #[test]
+    fn what_was_typed_of_an_agent_is_asked_about() {
+        let nothing = Leaving::default();
+        let typed = Stakes {
+            agents: vec![Some("reviewer".to_owned()), None],
+            ..stakes(&nothing)
+        };
+        assert!(typed.asks());
+        assert_eq!(
+            typed.said(),
+            [
+                "What you typed of the agent reviewer isn't saved. Closing the app drops it.",
+                "What you typed of a new agent isn't saved. Closing the app drops it.",
+            ]
         );
     }
 
@@ -500,6 +545,7 @@ mod tests {
             runs: None,
             others,
             kept: vec![("~/site".to_owned(), Questions::Asked)],
+            agents: Vec::new(),
         };
         assert!(stops.asks());
         assert_eq!(

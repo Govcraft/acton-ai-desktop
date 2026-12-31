@@ -51,6 +51,13 @@ impl Base {
         AgentFile::parse(&self.text, &self.called())
     }
 
+    /// What its agent is called, or else the file.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.agent()
+            .map_or_else(|_| self.called(), |agent| agent.name)
+    }
+
     /// The files of `list` that can be changed, with those that are no
     /// agent's yet.
     fn all(list: &AgentList) -> impl Iterator<Item = Self> + '_ {

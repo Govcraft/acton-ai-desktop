@@ -110,7 +110,7 @@ flowchart TD
     CT -- "Catalog (latest value)" --> W
     W -- "agents Intent (queue)" --> AF
     AF -- "AgentsView (latest value)" --> W
-    AF -. "tracked tasks ask LookAtAgents, SaveAgent and RemoveAgent, with a deadline" .-> AK
+    AF -. "tracked tasks ask LookAtAgents, SaveAgent, RemoveAgent and AnswerAboutAgent, with a deadline" .-> AK
     B -- "AgentsChanged" --> AF
     W -- "evals Intent (queue)" --> EV
     EV -- "EvalsView (latest value)" --> W
@@ -653,7 +653,8 @@ An agent is a role: instructions, and where it says so a model, an effort and th
 - **The engine's actor owns the files.** `AgentKeeper` reads, saves, renames and deletes them. The `agents` actor hands on what the page asks for and publishes one value, `AgentsView`: the list, and what came of the last changes. Each change has an ID (`ChangeId`), so the page finds the answer to its own. `agents::state` is a pure function of what happened, `apply(Event) -> Vec<Effect>`, with tests that need no actor.
 - **Nothing somebody else wrote is overwritten or deleted unseen.** A change names the file as the person was shown it (`FileShown`), and the keeper refuses it when the file is another by then. The page then shows what differs (`Change::between`, one comparison for both answers) and offers to take the file's, or to save over it, which again names what the person has been told of. Where nothing was typed the page follows the file by itself.
 - **The form and the text are two ways to the same file.** `agents::draft` goes from one to the other, and the engine's `AgentFile` writes the form into the text that was there, so comments and settings it doesn't know stay. A file that can't be read as an agent opens as text.
-- **What was typed is kept until it is saved or dropped.** Leaving the page keeps it, and the side column marks it. `Esc` asks before it drops anything. A window that another one takes the place of hands it on (`Unsaved`), and what was typed for a project's agent is shown only in that project.
+- **A project's agent is asked about where it stands.** The card (`ui::agents::asking`) takes the place of the agent's line. It says in the window's words what the agent answers on and may use, has the file's text in a box of its own, and opens its buttons a moment after it appears. An answer names the file as it was shown, so one that changed meanwhile is asked about anew, and the keyboard leaves the old answer first.
+- **What was typed is kept until it is saved or dropped.** Leaving the page keeps it, and the side column marks it. `Esc` asks before it drops anything, and so does closing the app (`Stakes::agents`). A window that another one takes the place of hands it on (`Unsaved`), and what was typed for a project's agent is shown only in that project.
 
 ## The ChatGPT sign-in
 
