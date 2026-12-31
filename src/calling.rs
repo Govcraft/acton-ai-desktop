@@ -543,7 +543,7 @@ async fn follow(mut sources: Sources, caller: ActorHandle, stopping: Cancellatio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use acton_ai::prelude::ActorHost;
@@ -568,7 +568,7 @@ mod tests {
     }
 
     /// An answer that waits for the person's word on a setting.
-    fn asking() -> LiveView {
+    pub(crate) fn asking() -> LiveView {
         LiveView {
             id: EntryId::new(),
             text: Arc::default(),

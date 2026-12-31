@@ -1145,6 +1145,13 @@ async fn its_session_gave_up(mut chat: watch::Receiver<opening::Standing>) {
     }
 }
 
+/// Whether the chat drawn on `shown` waits until other requests have ended.
+/// One that nobody draws any more waits for none, whatever was drawn last.
+fn waits_for_room(shown: &mut watch::Receiver<ChatView>) -> bool {
+    let view = shown.borrow_and_update().waits_for_room();
+    view && shown.has_changed().is_ok()
+}
+
 /// Hears of it when the work of a chat stands differently.
 fn tell_how_it_stands(actor: &Running, chat: &Chat) {
     let id = chat.id().clone();
@@ -1156,7 +1163,7 @@ fn tell_how_it_stands(actor: &Running, chat: &Chat) {
         let mut told = None;
         let mut is_drawn = true;
         loop {
-            let for_room = shown.borrow_and_update().waits_for_room();
+            let for_room = waits_for_room(&mut shown);
             let now = (feed.latest().standing, for_room);
             if told != Some(now) {
                 told = Some(now);
@@ -1521,7 +1528,7 @@ fn answer_who_waits(actor: &mut Running, answers: &mut Answers) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::Intent;
+    use crate::chat::{Intent, LiveView, Step};
     use crate::engine::{Engine, Model};
     use crate::library::{self, LibraryBridge, Place};
     use crate::scripted::Pace;
@@ -1665,6 +1672,25 @@ mod tests {
         engine.shutdown().await?;
         closing.close().await;
         Ok(())
+    }
+
+    #[test]
+    fn a_chat_that_nobody_draws_any_more_waits_for_no_room() {
+        let view = ChatView {
+            live: Some(LiveView {
+                step: Step::WaitingForRoom,
+                proposal: None,
+                ..crate::calling::tests::asking()
+            }),
+            ..ChatView::default()
+        };
+        let (draws, mut shown) = watch::channel(ChatView::default());
+        assert!(!waits_for_room(&mut shown));
+        draws.send_replace(view);
+        assert!(waits_for_room(&mut shown));
+        // It has closed, with that as the last thing that was drawn.
+        drop(draws);
+        assert!(!waits_for_room(&mut shown));
     }
 
     #[test]
