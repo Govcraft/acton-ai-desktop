@@ -10,8 +10,8 @@ use std::ops::Range;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity, Focusable as _, SharedString, Subscription, Window};
 
+use super::chat_lines::{At, Stop};
 use super::reveal::Reveal;
-use super::window::Way;
 use crate::library::{ChatId, Listed};
 use crate::trust::shown;
 
@@ -31,11 +31,16 @@ const LEAD: usize = 16;
 /// than that of a question.
 const TEXT: usize = 600;
 
+/// What the list brings into view when the keys go somewhere: the line they
+/// are at then.
+pub(super) const AT_THE_KEYS: &str = "at-the-keys";
+
 /// The field, and where the person is in what it finds.
 pub(super) struct Finding {
     pub(super) input: Entity<InputState>,
-    /// The chat the keys are at. `None` for the first one.
-    pub(super) marked: Option<ChatId>,
+    /// Where the keys are in the list, while the person types here as well
+    /// as in the list itself.
+    pub(super) stop: Stop,
     /// Where the list is scrolled to. What opens on one of its chats is
     /// brought into view.
     pub(super) reveal: Reveal,
@@ -56,7 +61,7 @@ impl Finding {
 
     /// Goes back to the first chat of the list.
     pub(super) fn rewind(&mut self) {
-        self.marked = None;
+        self.stop.at = At::default();
         self.reveal.rewind();
     }
 }
@@ -92,16 +97,6 @@ impl<'a> Found<'a> {
         marked
             .and_then(|marked| self.chats.iter().position(|chat| chat.id == *marked))
             .unwrap_or(0)
-    }
-
-    /// The place one further `way` from `marked`. The list ends at both
-    /// ends.
-    pub(super) fn step(&self, marked: Option<&ChatId>, way: Way) -> usize {
-        let at = self.place(marked);
-        match way {
-            Way::Up => at.saturating_sub(1),
-            Way::Down => (at + 1).min(self.chats.len().saturating_sub(1)),
-        }
     }
 
     /// What stands under the field: the keys, or that there is nothing to
@@ -269,21 +264,13 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_stay_in_the_list_and_begin_at_the_first_chat() {
+    fn enter_opens_the_chat_the_keys_are_at_or_the_first_one() {
         let chats = [titled("one"), titled("two"), titled("three")];
         let found = Found::among(&chats, None, "");
-        let id = |place: usize| Some(&chats[place].id);
         assert_eq!(found.place(None), 0);
-        assert_eq!(found.step(None, Way::Up), 0);
-        assert_eq!(found.step(None, Way::Down), 1);
-        assert_eq!(found.step(id(1), Way::Down), 2);
-        assert_eq!(found.step(id(2), Way::Down), 2);
-        assert_eq!(found.step(id(2), Way::Up), 1);
-
+        assert_eq!(found.place(Some(&chats[2].id)), 2);
         // The one they were at was deleted, or is no longer found.
         assert_eq!(found.place(Some(&ChatId::new())), 0);
-        let none = Found::among(&chats, None, "four");
-        assert_eq!(none.step(None, Way::Down), 0);
     }
 
     #[test]

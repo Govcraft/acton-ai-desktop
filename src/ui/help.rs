@@ -109,6 +109,12 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
              on with its work, and its line says how it stands: working, waiting on you, finished \
              or failed. The earlier versions of a chat are under it.",
         )),
+        Some(entry(
+            "Arrows in the saved chats",
+            "Tab stops once at the list. Up and Down go from chat to chat, Left and Right to its \
+             Open, Rename and Delete, Home and End to the first and the last one. Enter presses \
+             the button you are at.",
+        )),
         asks_kept.then_some(entry(
             kept::NAME,
             "In the side column: asks the questions you kept again, to see whether the answers \
