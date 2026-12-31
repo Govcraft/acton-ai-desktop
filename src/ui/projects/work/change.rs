@@ -250,6 +250,7 @@ impl Board {
             Err(why) => {
                 page.is_gone = words::is_gone(&why);
                 page.trouble = Some(words::not_done(&why));
+                self.the_buttons_moved(cx);
                 return;
             }
         };
@@ -527,9 +528,7 @@ impl Board {
             .was_at_work
             .then(|| said(change_words::AT_WORK, palette.warn));
         if change.files.is_empty() {
-            let left = change_words::before(change, true)
-                .into_iter()
-                .filter(|(bears, _)| *bears == Bears::Know);
+            let left = change_words::left_out(&change.left_out);
             return body
                 .children(at_work)
                 .child(said(change_words::NOTHING, palette.text))

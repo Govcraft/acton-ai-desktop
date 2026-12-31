@@ -118,7 +118,13 @@ pub fn before(change: &Change, as_edits: bool) -> Vec<(Bears, String)> {
                         signed. Take the change as edits to commit and sign it yourself.";
         says.push((Bears::Know, unsigned.to_owned()));
     }
-    let left_out = change.left_out.iter().map(|left| {
+    says.extend(left_out(&change.left_out));
+    says
+}
+
+/// What of the agent's files no merge and no branch has.
+pub fn left_out(left: &[LeftOut]) -> impl Iterator<Item = (Bears, String)> {
+    left.iter().map(|left| {
         let says = match left {
             LeftOut::Repository(at) => format!(
                 "{} is a repository of its own. It is no part of the change and goes with the \
@@ -132,9 +138,7 @@ pub fn before(change: &Change, as_edits: bool) -> Vec<(Bears, String)> {
             _ => "Something new is no part of the change and goes with the worktree.".to_owned(),
         };
         (Bears::Know, says)
-    });
-    says.extend(left_out);
-    says
+    })
 }
 
 /// Why a change can't be merged, and what the person can do.
