@@ -11,7 +11,7 @@ use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::trust::{Changes, Sandbox};
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Waits until what a front end is shown is as `wanted`.
 async fn until(

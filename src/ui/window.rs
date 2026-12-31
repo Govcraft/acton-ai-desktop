@@ -6330,6 +6330,7 @@ impl ChatWindow {
             &self.memory,
             self.goes_back,
             self.kept.is_some(),
+            crate::their_path::no_answer(),
         );
         let body = help::body(&sections, palette);
         self.page("help-pane", help::NAME, &self.help_focus, body, palette, cx)

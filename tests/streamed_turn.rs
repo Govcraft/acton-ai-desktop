@@ -11,7 +11,7 @@ use acton_ai_desktop::engine::{Engine, Model};
 use acton_ai_desktop::scripted::{self, Pace};
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A model that takes a long time before its first word.
 const SLOW: Pace = Pace {

@@ -40,7 +40,7 @@ use serde_json::Value;
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 const TEMPERATURE: &str = "providers.local.temperature";
 

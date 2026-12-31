@@ -28,6 +28,7 @@ use acton_ai_desktop::scripted::Pace;
 use acton_ai_desktop::setup;
 use acton_ai_desktop::skills;
 use acton_ai_desktop::spent;
+use acton_ai_desktop::their_path;
 use acton_ai_desktop::theme;
 use acton_ai_desktop::ui::{self, Shell, Start};
 
@@ -71,6 +72,10 @@ fn main() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(WRONG_USAGE));
         }
     };
+    // Before anything is started, since what is started finds commands by it.
+    //
+    // SAFETY: this is the only thread. The first others are the workers below.
+    unsafe { their_path::take_over() };
     // The engine and its actors run on these workers. GPUI keeps the main
     // thread for itself. The engine sets up logging when it starts: on Linux
     // it writes to the journal under the app's name.

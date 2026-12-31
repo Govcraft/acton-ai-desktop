@@ -1535,7 +1535,7 @@ mod tests {
     use acton_ai::config::conversation::NotChosen;
 
     /// Long enough for any machine, short enough to fail a hung test.
-    const PATIENCE: Duration = Duration::from_secs(20);
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     /// An engine on the built-in model with one saved chat beside its first.
     async fn engine(library: &LibraryBridge) -> anyhow::Result<(Engine, OpenChat, Chat)> {

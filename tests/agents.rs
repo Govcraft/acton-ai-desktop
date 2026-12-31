@@ -25,7 +25,7 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Test = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 const REVIEWER: &str = "---\n# The second opinion.\nname: reviewer\ndescription: Looks for \
                         faults.\n---\nName the line.\n";

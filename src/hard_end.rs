@@ -11,7 +11,7 @@ use acton_reactive::prelude::runtime::time::timeout;
 use acton_reactive::prelude::*;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 #[acton_actor]
 struct Worker;

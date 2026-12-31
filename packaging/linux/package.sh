@@ -89,7 +89,7 @@ Priority: optional
 Homepage: https://github.com/Govcraft/acton-ai-desktop
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
 Depends: $linked, libegl1, libvulkan1, libwayland-client0, libwayland-egl1
-Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal, xdg-utils
+Recommends: fonts-dejavu-core | fonts-noto-core, mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal, xdg-utils
 Description: chat with a model that works in a folder of yours
  A desktop app for acton-ai, the Rust agent harness. It runs models on this
  machine or at a service, lets them use tools after asking you, and gives a

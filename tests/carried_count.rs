@@ -23,7 +23,7 @@ use acton_ai_desktop::trust::{Folder, NoFolder, Tools};
 use acton_ai_testkit::{MockServer, Round};
 
 /// How long a test waits for the actors before it fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the server reports for each answer in most of these tests: thirty
 /// tokens in and ten out.

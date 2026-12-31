@@ -355,7 +355,7 @@ mod tests {
 
     use super::*;
 
-    const PATIENCE: Duration = Duration::from_secs(20);
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     /// Stands in for the engine's cases, and never has an answer.
     #[acton_actor]

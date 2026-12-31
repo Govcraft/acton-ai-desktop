@@ -44,3 +44,7 @@ If it says that a library is missing, install your distribution's `libxkbcommon-
 ```bash
 tar -xzf acton-ai-desktop-*.tar.gz --strip-components=1 -C ~/.local
 ```
+
+## Commands from your terminal
+
+Started from the Finder, the Dock or a menu, the app asks your shell for its `PATH`, so that the model finds the same commands you do. It waits three seconds at most. If your shell gave no answer, the help page says why, under **When a command is not found**. Start the app from a terminal then, and it has the `PATH` of that terminal.

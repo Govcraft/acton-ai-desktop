@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts a packaged Linux app on a screen of its own and uses it as a person
 # would: it asks the built-in model to write a file and to run a command,
-# allows both, and runs a command of its own.
+# allows both, runs a command that only the terminal of that person finds, and
+# runs one of its own.
 #
 # Usage: packaging/linux/check.sh PICTURE COMMAND...
 #
@@ -25,6 +26,14 @@ mkdir "$work/home" "$work/folder"
 export HOME=$work/home XDG_RUNTIME_DIR=$work/run
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME WAYLAND_DISPLAY
 mkdir -m700 "$XDG_RUNTIME_DIR"
+
+# A command that only a person's own terminal finds. The app is not started
+# from one, and has to ask their shell where it is.
+mkdir "$work/home/tools"
+printf '#!/bin/sh\necho found\n' >"$work/home/tools/only-in-my-terminal"
+chmod +x "$work/home/tools/only-in-my-terminal"
+echo 'export PATH="$HOME/tools:$PATH"' >"$work/home/.profile"
+export SHELL=/bin/bash
 
 export DISPLAY=:97
 Xvfb "$DISPLAY" -screen 0 1280x860x24 >"$work/xvfb.log" 2>&1 &
@@ -57,12 +66,16 @@ wait_for "the screen" xdotool getdisplaygeometry
 openbox >"$work/openbox.log" 2>&1 &
 started+=("$!")
 
-"$@" --scripted --workspace "$work/folder" >"$work/app.log" 2>&1 &
+"$@" --scripted --workspace "$work/folder" </dev/null >"$work/app.log" 2>&1 &
 started+=("$!")
 wait_for "the window" xdotool search --onlyvisible --class acton-ai-desktop
 window=$(xdotool search --onlyvisible --class acton-ai-desktop | tail -1)
 xdotool windowactivate --sync "$window"
 sleep 3
+
+# F6 by the number of the key. Asked for it by name, xdotool presses Alt with it
+# on Ubuntu 26.04.
+F6=72
 
 # Sends a message, and says yes to the question it raises until the file it
 # is about is there. F6 goes to the question and Return presses its first
@@ -73,7 +86,7 @@ ask() {
   xdotool key Return
   for ((try = 0; try < 30; try++)); do
     sleep 2
-    xdotool key F6
+    xdotool key "$F6"
     sleep 1
     xdotool key Return
     sleep 1
@@ -84,6 +97,7 @@ ask() {
 }
 ask "write proof.txt" proof.txt
 ask "run env > names.txt" names.txt
+ask "run only-in-my-terminal > found.txt" found.txt
 xdotool type --delay 40 '!env > own.txt'
 xdotool key Return
 wait_for "the file your own command writes" test -s "$work/folder/own.txt"

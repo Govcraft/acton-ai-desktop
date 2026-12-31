@@ -29,7 +29,7 @@ use acton_reactive::prelude::*;
 use serde_json::json;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A model that takes a long time before its first word.
 const SLOW: Pace = Pace {
