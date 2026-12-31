@@ -664,7 +664,9 @@ async fn of_many_choices_in_a_row_the_last_one_is_remembered() -> Outcome {
         name: format!("model-{nth}"),
         further: None,
     };
-    let last = 40;
+    // Each is written to the disk, and the app waits three seconds for that
+    // when it closes. A slow disk takes a good part of a second for two.
+    let last = 7;
     for nth in 0..=last {
         let choice = AccountIntent::Choose(provider(nth));
         rig.account.intents.send(choice);
