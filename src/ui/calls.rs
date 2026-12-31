@@ -32,7 +32,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Div, FocusHandle, SharedString, WeakEntity, div};
+use gpui_kit::{AnyElement, Div, FocusHandle, SharedString, div};
 use serde_json::Value;
 
 use super::back::Returns;
@@ -40,11 +40,11 @@ use super::came::{self, Seen};
 use super::format::{self, EachTime};
 use super::pictures::Albums;
 use super::plan;
+use super::press::{Press, Presses};
 use super::reason::{self, About, Asked, Reasons};
 use super::remedy::Fix;
 use super::remembered;
 use super::transcript::mark;
-use super::window::ChatWindow;
 use crate::chat::{Answer, ApprovalId, Consent, EntryId, Progress, Said, ToolCall};
 use crate::plan_first::Guard;
 use crate::servers::{self, Server};
@@ -112,6 +112,9 @@ pub struct Tooling {
     /// The question the keyboard is taken to, and what takes it there: the
     /// first of its answers.
     pub first_asked: Option<(Asked, FocusHandle)>,
+    /// Whether the chat is of a task that an agent was given. It is closed
+    /// with the task, and Esc leads back to the project.
+    pub of_a_task: bool,
     /// Whether there is anything to show of what the last turn sent.
     pub sent: bool,
     /// Whether the answers in this chat can be checked.
@@ -126,8 +129,8 @@ pub struct Tooling {
     pub fixes: Rc<[Fix]>,
     /// What going back shows. `None` in a chat whose files have no copies.
     pub returns: Option<Returns>,
-    /// The window.
-    pub window: WeakEntity<ChatWindow>,
+    /// Who does what a button is pressed for.
+    pub(super) presses: Presses,
 }
 
 impl Tooling {
@@ -628,16 +631,13 @@ pub(super) fn extent_note(
             .child(says),
     );
     Some(note.children(button.map(|(text, verb)| {
-        let window = tooling.window.clone();
-        let call = key.clone();
+        let unfold = Press::Unfold(key.clone(), turn);
         Button::new(SharedString::from(format!("{key}-extent")))
             .label(text)
             .accessibility_label(format!("{verb} the {} {what}", shown::name(whose)))
             .outline()
             .small()
-            .on_click(move |_, _, cx| {
-                let _ = window.update(cx, |this, cx| this.unfold(call.clone(), turn, cx));
-            })
+            .on_click(tooling.presses.on(unfold))
     })))
 }
 
@@ -774,8 +774,6 @@ fn answers(
             |elsewhere| (elsewhere, None),
         );
     let button = |id: &str, text: String, answer: Answer| {
-        let window = tooling.window.clone();
-        let approval = approval.clone();
         let allows = !matches!(answer, Answer::No);
         Button::new(SharedString::from(format!("{approval}-{id}")))
             .label(text)
@@ -783,11 +781,7 @@ fn answers(
             // A question that has only just appeared takes no answer yet,
             // and a call that cannot be read in full is never allowed.
             .disabled(!open || (allows && !readable))
-            .on_click(move |_, view, cx| {
-                let _ = window.update(cx, |this, cx| {
-                    this.answer(approval.clone(), answer.clone(), view, cx);
-                });
-            })
+            .on_click(tooling.presses.on(Press::Answer(approval.clone(), answer)))
     };
     let card = v_flex()
         .gap(space::S3)
@@ -843,7 +837,7 @@ fn answers(
             &asked,
             &About::Call(name.to_string()),
             written,
-            &tooling.window,
+            &tooling.presses,
             palette,
         ));
     }
@@ -855,8 +849,11 @@ fn answers(
     } else {
         (yes, tooling.reached_by_key(no, &asked))
     };
-    let say = (tooling.window.clone(), asked);
-    let about = About::Call(name.to_string());
+    let say = Press::WriteNo {
+        asked,
+        about: About::Call(name.to_string()),
+        turn,
+    };
     card.child(
         h_flex()
             .flex_wrap()
@@ -877,12 +874,7 @@ fn answers(
                     .ghost()
                     .small()
                     .disabled(!open)
-                    .on_click(move |_, view, cx| {
-                        let (window, asked) = &say;
-                        let _ = window.update(cx, |this, cx| {
-                            this.write_no(asked.clone(), &about, turn, view, cx);
-                        });
-                    }),
+                    .on_click(tooling.presses.on(say)),
             ),
     )
     .child(
@@ -896,6 +888,7 @@ fn answers(
                     EachTime::under(tooling.guard, asks_anyway)
                 }),
                 turn.is_none(),
+                tooling.of_a_task,
             )),
     )
 }
@@ -982,12 +975,11 @@ pub fn call(
     let line = if asking.is_some() {
         line
     } else {
-        let window = tooling.window.clone();
-        let toggled = key.clone();
         // The whole line opens the call for a pointer. The button does the
         // same for the keyboard and for a screen reader.
         let verb = if opened { "Close" } else { "Open" };
-        let by_button = (window.clone(), toggled.clone());
+        let toggle = || tooling.presses.on(Press::Toggle(key.clone(), turn));
+        let by_button = toggle();
         line.cursor_pointer()
             .child(
                 Button::new(SharedString::from(format!("{key}-toggle")))
@@ -995,18 +987,14 @@ pub fn call(
                     .accessibility_label(format!("{verb} {}", spoken(&tool.name)))
                     .ghost()
                     .small()
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |click, window, cx| {
                         // The line under the button hears the same click,
                         // and would close what this opened.
                         cx.stop_propagation();
-                        let (window, toggled) = &by_button;
-                        let _ =
-                            window.update(cx, |this, cx| this.toggle(toggled.clone(), turn, cx));
+                        by_button(click, window, cx);
                     }),
             )
-            .on_click(move |_, _, cx| {
-                let _ = window.update(cx, |this, cx| this.toggle(toggled.clone(), turn, cx));
-            })
+            .on_click(toggle())
     };
 
     let body = opened.then(|| {

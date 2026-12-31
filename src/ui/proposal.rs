@@ -17,6 +17,7 @@ use gpui_kit::{Div, SharedString, div};
 
 use super::calls::{CallKey, Tooling, block, extent_note, label};
 use super::came::Seen;
+use super::press::Press;
 use super::reason::{self, About as NoTo, Asked};
 use crate::chat::{About, Proposal, Verdict};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -131,8 +132,7 @@ fn buttons(
     palette: Palette,
 ) -> Div {
     let buttons = choices(proposal).into_iter().map(|(verdict, text)| {
-        let window = tooling.window.clone();
-        let id = proposal.id.clone();
+        let id = &proposal.id;
         let button = Button::new(SharedString::from(format!("{id}-{verdict:?}")))
             .label(text)
             .small()
@@ -143,13 +143,13 @@ fn buttons(
             Verdict::ForNow => tooling.reached_by_key(button.outline(), asked),
             Verdict::Save => button.outline(),
         };
-        button.on_click(move |_, view, cx| {
-            let _ = window.update(cx, |this, cx| {
-                this.judge(id.clone(), verdict.clone(), view, cx);
-            });
-        })
+        button.on_click(tooling.presses.on(Press::Judge(id.clone(), verdict)))
     });
-    let say = (tooling.window.clone(), asked.clone());
+    let say = Press::WriteNo {
+        asked: asked.clone(),
+        about: NoTo::Setting,
+        turn: Some(turn),
+    };
     v_flex()
         .gap(space::S4)
         .child(
@@ -159,13 +159,7 @@ fn buttons(
                     .ghost()
                     .small()
                     .disabled(!proposal.open)
-                    .on_click(move |_, view, cx| {
-                        let (window, asked) = &say;
-                        // Fails only when the window has closed.
-                        let _ = window.update(cx, |this, cx| {
-                            this.write_no(asked.clone(), &NoTo::Setting, Some(turn), view, cx);
-                        });
-                    }),
+                    .on_click(tooling.presses.on(say)),
             ),
         )
         .child(
@@ -184,7 +178,7 @@ pub fn card(proposal: &Proposal, turn: usize, tooling: &Tooling, palette: Palett
     let asked = Asked::Setting(proposal.id.clone());
     let answers = tooling.reasons.get(&asked).map_or_else(
         || buttons(proposal, &asked, turn, tooling, palette),
-        |written| reason::field(&asked, &NoTo::Setting, written, &tooling.window, palette),
+        |written| reason::field(&asked, &NoTo::Setting, written, &tooling.presses, palette),
     );
     v_flex()
         .ml(size::INDENT)

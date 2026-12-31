@@ -60,6 +60,7 @@ flowchart TD
         CT["catalog<br/>owns CatalogState"]
         AF["agents<br/>owns AgentsView"]
         PJ["projects, one for all engines<br/>owns ProjectsView"]
+        TK["tasks, one for all engines<br/>owns TasksView"]
         subgraph engine["acton-ai engine"]
             K["kernel"]
             SE["sessions, and the chat's session<br/>owns the conversation's view"]
@@ -71,6 +72,7 @@ flowchart TD
             AG["agreements"]
             AK["agent keeper<br/>owns the agents' files"]
             PK["project keeper<br/>owns the projects' files"]
+            PW["project work, one for each open project<br/>owns its tasks"]
             SH["shell"]
             TR["turn records, kept files"]
             FS["fact store and its watch"]
@@ -118,6 +120,10 @@ flowchart TD
     PJ -- "ProjectsView (latest value)" --> W
     PJ -. "tracked tasks ask LookAtProjects, SaveProject and RemoveProject, with a deadline" .-> PK
     PK -- "ProjectsChanged" --> PJ
+    W -- "tasks Intent (queue)" --> TK
+    TK -- "TasksView (latest value)" --> W
+    TK -. "tracked tasks ask HandOut, StartTask, OpenTask, StopTask and SettleTask, with a deadline" .-> PW
+    PW -- "ProjectView (latest value)" --> TK
     W -- "evals Intent (queue)" --> EV
     EV -- "EvalsView (latest value)" --> W
     EV -- "StartEvaluation, StopEvaluation" --> EA
@@ -172,6 +178,7 @@ flowchart TD
 - **catalog** owns what a window shows of the models a provider has besides the ones the engine runs. See "Every model a provider has" below.
 - **agents** owns what a window shows of the agents, which are files of the person's or of a project. See "The agents" below.
 - **projects** owns what a window shows of the projects, which are files of the person's. They are the same in every folder, so the engines have one between them in their `Home`, as with **open-chats**. See "The projects" below.
+- **tasks** owns what a window shows of the tasks that agents have in the projects. There is one for all engines too. See "The tasks of a project" below.
 - The **engine's** other actors (kernel, provider and the rest) are `acton-ai`'s own. The front shares their runtime and their broker.
 
 Two actors of the engine's library live only while nothing is set up, on a runtime of their own: its `FirstModel`, and the `Chooser` that keeps the choosing. See "Choosing a first model" below.
@@ -675,6 +682,18 @@ A project is what the person works on: a goal, the folder it is about, the agent
 - **It is laid out like the agents.** `ProjectKeeper` in the engine's library owns the files, the `projects` actor publishes one `ProjectsView`, and `projects::draft` goes between the form and the text. What is said there of files that somebody else changed, and of what was typed and not saved, holds here too (`ui::kept_file` has what both pages show of it, and `Stakes::project` what closing the app asks).
 - **A form tells none apart from all.** A project without a list of agents or providers takes every one of them, and an empty list takes nobody. The buttons and the words for the two are different (`ui::projects::words`).
 - **There is one actor for all engines.** `Home` starts it, and each engine hands its windows the same ends (`Engine::projects`). An engine without a `Home`, as in most tests, has none, and its window has no way to the page.
+
+### The tasks of a project
+
+A task is a chat that one agent runs by itself. The engine's library has all that decides about it (`acton_ai::projects::work`): `ProjectWork` owns the tasks of one project, gives each a runtime, a saved chat and, where it changes files, a git worktree, and publishes how they stand. The app has the actor `tasks` in front of that, and the pages (`ui::projects::work`).
+
+- **The actor outlives every engine.** Choosing another model or folder must not stop an agent, so `Home` starts it with a runtime of its own beside the engines. It is told to leave its projects before the app ends, which breaks the tasks off in good order.
+- **What the person asks for is an order with a name** (`tasks::Order`, `OrderId`). What came of it is in the view under that name, so a page that was opened again, or a second window, never takes the outcome of another order for its own. The mailbox is free meanwhile: opening a task can take as long as copying a repository.
+- **A task's chat is drawn as any other.** `tasks::chat` puts the same `Front` over the task's session, so the page has the transcript, the questions, the queue and the card about an `AGENTS.md` of any chat. The parts say what a press is for (`ui::press`), and the page does it, without a `ChatWindow`.
+- **A chat is open while somebody looks.** Each order that opens one is a look, and the window says when it ends. Once nobody looks, a task whose agent has nothing to do is closed. One that is working, asking or holding a message stays.
+- **A folder is checked by the app's own rule** (`trust::folder`) before an agent works in it, as for a chat.
+- **Nothing a model does reaches these orders.** Only a press sends one.
+- `tests/project_tasks.rs` has the real engines, projects and git, with a scripted model.
 
 ## The ChatGPT sign-in
 

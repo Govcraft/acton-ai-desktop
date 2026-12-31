@@ -1,0 +1,294 @@
+//! What the page with the tasks of a project says.
+
+use std::path::Path;
+
+use acton_ai::projects::work::{QueuedFor, Task, TaskError, TaskNow, TaskStage, TaskView};
+use acton_ai::session::note::NewPlace;
+use acton_ai::worktrees::WorktreeError;
+
+use crate::models;
+use crate::tasks::NotDone;
+use crate::trust::shown::one_line;
+use crate::trust::{self, NoFolder, Tools};
+use crate::ui::format;
+use crate::ui::projects::words::{LINE_MAX, place_of, sentence};
+
+/// What stands in the place of the tasks when there are none.
+pub const NONE: &str = "Nobody works on this project yet. Give an agent a task.";
+
+/// What is said while the tasks are read for the first time.
+pub const LOOKING: &str = "Looking for its tasks…";
+
+/// What an agent that may change files does with them.
+pub const WRITES: &str = "It works in a worktree of its own, next to yours. It changes files \
+     there without asking, and you decide later what goes into your folder. Commands still ask.";
+
+/// The same in a project without worktrees.
+pub const WRITES_HERE: &str = "This project has no worktrees, so it works in your folder itself \
+     and asks before each change.";
+
+/// The same for one that only looks.
+pub const LOOKS: &str = "It reads your folder as it is and answers. It changes nothing.";
+
+/// What becomes of the change of a task. Merging comes with a page of its
+/// own.
+pub const TO_MERGE: &str = "Anything it changed is in its worktree. Your folder is as it was.";
+
+/// That files the agent changed were taken away.
+pub const LOST_FILES: &str = "Somebody deleted the files in its worktree. They are back as they \
+     were last seen, but what the agent changed after that is lost. It may not know.";
+
+/// Why a form without words is not handed out.
+pub const NO_WORDS: &str = "Say what is to be done first.";
+
+/// The parts of the page, in the order they stand there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// Their agents wait for an answer.
+    NeedsYou,
+    Working,
+    Waiting,
+    /// They ended before they were done.
+    BrokenOff,
+    /// There is an answer to read.
+    Answered,
+    /// Another program has them.
+    Elsewhere,
+    /// The person is done with them.
+    Over,
+}
+
+impl Part {
+    /// Every part, in order.
+    pub const ALL: [Self; 7] = [
+        Self::NeedsYou,
+        Self::Working,
+        Self::Waiting,
+        Self::BrokenOff,
+        Self::Answered,
+        Self::Elsewhere,
+        Self::Over,
+    ];
+
+    /// The part that a task stands in.
+    pub fn of(view: &TaskView) -> Self {
+        match &view.now {
+            TaskNow::Asks(_) => return Self::NeedsYou,
+            TaskNow::Starting | TaskNow::Working | TaskNow::Stopping => return Self::Working,
+            TaskNow::Queued(_) => return Self::Waiting,
+            TaskNow::Elsewhere => return Self::Elsewhere,
+            _ => {}
+        }
+        match &view.task.stage {
+            stage if stage.is_over() => Self::Over,
+            TaskStage::Waiting => Self::Waiting,
+            TaskStage::Answered { .. } => Self::Answered,
+            // Its chat is open, and it was just told something.
+            TaskStage::Working if view.now == TaskNow::Open => Self::Working,
+            _ => Self::BrokenOff,
+        }
+    }
+
+    /// The name over it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "NEEDS YOU",
+            Self::Working => "WORKING",
+            Self::Waiting => "WAITING",
+            Self::BrokenOff => "NOT FINISHED",
+            Self::Answered => "ANSWERED",
+            Self::Elsewhere => "OPEN IN ANOTHER PROGRAM",
+            Self::Over => "DONE",
+        }
+    }
+}
+
+/// Who works on a task, and how.
+pub fn who(task: &Task) -> String {
+    let agent = task.agent.as_deref();
+    let agent = agent.map_or_else(
+        || "No agent in particular".to_owned(),
+        |name| one_line(name, 60),
+    );
+    let how = if task.writes {
+        "may change files"
+    } else {
+        "only looks"
+    };
+    format!("{agent} · {} · {how}", one_line(&task.provider, 60))
+}
+
+/// How a task stands.
+pub fn stands(view: &TaskView) -> String {
+    let says = match &view.now {
+        TaskNow::Asks(1) => "Asks you a question",
+        TaskNow::Asks(many) => return format!("Asks you {many} questions"),
+        TaskNow::Starting => "Is being set up",
+        TaskNow::Working => "Is at work",
+        TaskNow::Stopping => "Is being stopped",
+        TaskNow::Queued(QueuedFor::Place) => "Begins when another task is done",
+        TaskNow::Queued(QueuedFor::Model) => {
+            "Begins when the model on this machine is free: it works on one task at a time"
+        }
+        TaskNow::Queued(QueuedFor::Files(other)) => {
+            return format!("Begins when task {other} is done, which works in the same files");
+        }
+        TaskNow::Elsewhere => "Stop it there to go on with it here",
+        _ => return how_far(&view.task.stage, view.now == TaskNow::Open),
+    };
+    says.to_owned()
+}
+
+fn how_far(stage: &TaskStage, is_open: bool) -> String {
+    match stage {
+        TaskStage::Waiting => "Has not begun".to_owned(),
+        TaskStage::Working if is_open => "Is at work".to_owned(),
+        TaskStage::Working | TaskStage::BrokenOff => {
+            "Broke off, because the program it ran in ended".to_owned()
+        }
+        TaskStage::Stopped => "You stopped it".to_owned(),
+        TaskStage::Failed { why } => format!("Failed: {}", sentence(why)),
+        TaskStage::Answered { said } => {
+            let line = said.lines().map(str::trim).find(|line| !line.is_empty());
+            one_line(line.unwrap_or("It said nothing"), LINE_MAX)
+        }
+        TaskStage::Merged { branch, .. } => format!("Merged into {}", one_line(branch, 60)),
+        TaskStage::Kept { branch } => format!("Kept as the branch {}", one_line(branch, 60)),
+        TaskStage::ThrownAway => "Thrown away".to_owned(),
+        TaskStage::Closed => "Closed. It had changed nothing".to_owned(),
+        TaskStage::WorktreeGone => {
+            "Closed. Its worktree was gone already, so what became of its change is not known"
+                .to_owned()
+        }
+        _ => "Stands in a way this version does not know".to_owned(),
+    }
+}
+
+/// How many tasks need the person and how many are at work, for the way to
+/// the page. `None` when it is neither.
+pub fn count(ask: usize, work: usize) -> Option<String> {
+    match (ask, work) {
+        (0, 0) => None,
+        (0, work) => Some(format!("{work} at work")),
+        (1, _) => Some("1 needs you".to_owned()),
+        (ask, _) => Some(format!("{ask} need you")),
+    }
+}
+
+/// Why nothing came of what the person asked for.
+pub fn not_done(why: &NotDone) -> String {
+    match why {
+        NotDone::Folder(why) => no_folder(why),
+        NotDone::Said(TaskError::HasChange) => {
+            "Not closed: it changed files, and nobody decided what becomes of them.".to_owned()
+        }
+        why if is_gone(why) => {
+            "Its worktree is gone, and what it changed there with it, so its agent can't go on. \
+             Close the task, and hand it out again if it is still to be done."
+                .to_owned()
+        }
+        NotDone::Said(why) => format!("Not done. {}", sentence(&why.to_string())),
+        NotDone::NotShown(why) => format!("The task can't be shown. {}", sentence(why)),
+        NotDone::Unknown => {
+            "The engine did not say whether that was done. The list shows it.".to_owned()
+        }
+    }
+}
+
+/// Whether the worktree of a task isn't there any more.
+pub const fn is_gone(why: &NotDone) -> bool {
+    matches!(
+        why,
+        NotDone::Said(TaskError::Worktree(WorktreeError::NoSuchWorktree))
+    )
+}
+
+fn no_folder(why: &NoFolder) -> String {
+    match why {
+        NoFolder::Unusable(why) => {
+            format!("Nobody can work in the project's folder. {}", sentence(why))
+        }
+        NoFolder::HoldsSignIn => "No agent works in this folder: ChatGPT sign-ins or the app's \
+             own files are kept there."
+            .to_owned(),
+        NoFolder::SignInUnasked => "No agent works in this folder: a ChatGPT sign-in is kept \
+             inside it, and your setup lets tools run without a question."
+            .to_owned(),
+        NoFolder::Home | NoFolder::Root => {
+            "No agent works in this folder. Give the project one of its own.".to_owned()
+        }
+    }
+}
+
+/// Where a chat would go that has not been there.
+pub fn new_place(at: &NewPlace) -> String {
+    let place = models::place_of(&at.answering.place);
+    let place = place.map_or_else(
+        || "a place that is not known here".to_owned(),
+        |place| one_line(&format::whereabouts(&place), 80),
+    );
+    format!("All that was said in this task would go to {place}, where it has not been yet.")
+}
+
+/// Where its tools work, for a question about a call. The top of the page
+/// says where a worktree of its `own` is.
+pub fn runs(tools: &Tools, own: bool, home: Option<&Path>) -> String {
+    match tools {
+        Tools::On { confinement, .. } if own => {
+            format!(
+                "Runs in the task's own worktree · {}",
+                trust::holds(*confinement)
+            )
+        }
+        tools => format::place(tools, home),
+    }
+}
+
+/// How a task stands whose chat was closed while it was shown.
+pub fn is_closed(view: &TaskView) -> String {
+    match &view.task.stage {
+        // What it said is there to read.
+        TaskStage::Answered { .. } => "Its chat is closed.".to_owned(),
+        _ => format!("{}.", stands(view)),
+    }
+}
+
+/// Where a task's agent works.
+pub fn works_in(task: &Task, folder: Option<&Path>, home: Option<&Path>) -> String {
+    let here = folder.unwrap_or(&task.folder);
+    let place = place_of(here, home);
+    match (task.writes, &task.worktree) {
+        (true, Some(_)) if folder.is_some() => {
+            format!("In a worktree of its own: {place}. It changes files there without asking.")
+        }
+        (true, Some(_)) => "In a worktree of its own".to_owned(),
+        (true, None) => format!("In {place}"),
+        (false, _) => format!("Only reads {place}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_way_in_says_first_what_needs_the_person() {
+        assert_eq!(count(0, 0), None);
+        assert_eq!(count(0, 2).as_deref(), Some("2 at work"));
+        assert_eq!(count(1, 2).as_deref(), Some("1 needs you"));
+        assert_eq!(count(3, 0).as_deref(), Some("3 need you"));
+    }
+
+    #[test]
+    fn an_answer_is_shown_by_its_first_line() {
+        let said = "\n  Quantiles are computed twice.  \nIn detail…".to_owned();
+        let says = how_far(&TaskStage::Answered { said }, false);
+        assert_eq!(says, "Quantiles are computed twice.");
+    }
+
+    #[test]
+    fn a_task_whose_program_ended_is_not_said_to_be_at_work() {
+        assert!(how_far(&TaskStage::Working, false).starts_with("Broke off"));
+        assert_eq!(how_far(&TaskStage::Working, true), "Is at work");
+    }
+}

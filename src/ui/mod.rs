@@ -43,6 +43,7 @@ mod page;
 mod picker;
 mod pictures;
 mod plan;
+mod press;
 mod projects;
 mod proposal;
 mod put_by;

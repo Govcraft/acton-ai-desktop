@@ -494,18 +494,21 @@ impl AgentsPage {
                 .children(self.answer_button(found, &name, cx))
                 .child(self.edit_button(&name, base, cx))
                 .child(
-                    Button::new(SharedString::from(format!("agent-delete-{name}")))
-                        .label("Delete…")
-                        .accessibility_label(format!("Delete {name}"))
-                        .ghost()
-                        .small()
-                        .disabled(self.changing.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.removing = Some(shown.clone());
-                            this.asking = None;
-                            this.news = None;
-                            cx.notify();
-                        })),
+                    Button::new(SharedString::from(format!(
+                        "agent-delete-{}",
+                        shown.path.display()
+                    )))
+                    .label("Delete…")
+                    .accessibility_label(format!("Delete {name}"))
+                    .ghost()
+                    .small()
+                    .disabled(self.changing.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.removing = Some(shown.clone());
+                        this.asking = None;
+                        this.news = None;
+                        cx.notify();
+                    })),
                 )
         };
         let warn = |says: String| sent::quiet(says, palette).text_color(palette.warn);
@@ -533,7 +536,9 @@ impl AgentsPage {
     }
 
     fn edit_button(&self, name: &str, base: Base, cx: &Context<Self>) -> Button {
-        Button::new(SharedString::from(format!("agent-edit-{name}")))
+        // Two agents can have one name, in the folder and of the person's own.
+        let id = format!("agent-edit-{}", base.shown.path.display());
+        Button::new(SharedString::from(id))
             .label("Change")
             .accessibility_label(format!("Change {name}"))
             .outline()

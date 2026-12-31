@@ -77,18 +77,23 @@ pub(super) struct Stakes<'a> {
     pub(super) agents: Vec<Option<String>>,
     /// The same for the project that something is typed of, if there is one.
     pub(super) project: Option<Option<String>>,
+    /// Whether something is typed for an agent of a project and not sent.
+    pub(super) to_agents: bool,
+    /// How many tasks agents are at. They go on in another engine, and end
+    /// only with the app.
+    pub(super) tasks: usize,
 }
 
 impl Stakes<'_> {
     /// Whether the person is asked first. What only waits is kept with its
     /// chat, so nothing is lost with it.
     pub(super) fn asks(&self) -> bool {
-        self.stops_something() || self.has_typed()
+        self.stops_something() || self.has_typed() || self.tasks > 0
     }
 
     /// Whether something is typed of an agent or a project and not saved.
     fn has_typed(&self) -> bool {
-        !self.agents.is_empty() || self.project.is_some()
+        !self.agents.is_empty() || self.project.is_some() || self.to_agents
     }
 
     /// Whether something stops or is lost with an engine. What was typed of
@@ -99,7 +104,7 @@ impl Stakes<'_> {
 
     /// Whether nothing is lost outside the chat that is open.
     fn only_here(&self) -> bool {
-        self.others.is_empty() && self.kept.is_empty() && !self.has_typed()
+        self.others.is_empty() && self.kept.is_empty() && !self.has_typed() && self.tasks == 0
     }
 
     /// Whether something stops in the chat that is open, or is lost there.
@@ -156,8 +161,13 @@ impl Stakes<'_> {
                     .iter()
                     .map(|(folder, stand)| kept_there(folder, *stand)),
             )
+            .chain(tasks(self.tasks))
             .chain(typed_of("agent", &self.agents))
             .chain(typed_of("project", self.project.as_slice()))
+            .chain(self.to_agents.then(|| {
+                "What you typed for an agent of a project isn't sent. Closing the app drops it."
+                    .to_owned()
+            }))
             .collect()
     }
 }
@@ -171,6 +181,20 @@ fn typed_of(what: &str, names: &[Option<String>]) -> impl Iterator<Item = String
         );
         format!("What you typed of {which} isn't saved. Closing the app drops it.")
     })
+}
+
+/// What becomes of the tasks that agents are at.
+fn tasks(at_work: usize) -> Option<String> {
+    let after = "What was done by then stays, and you can go on from there later.";
+    match at_work {
+        0 => None,
+        1 => Some(format!(
+            "An agent is at work on a task of a project, and stops. {after}"
+        )),
+        many => Some(format!(
+            "Agents are at work on {many} tasks of your projects, and stop. {after}"
+        )),
+    }
 }
 
 /// What becomes of the kept questions of another folder.
@@ -295,6 +319,8 @@ mod tests {
             kept: Vec::new(),
             agents: Vec::new(),
             project: None,
+            to_agents: false,
+            tasks: 0,
         }
     }
 
@@ -309,6 +335,27 @@ mod tests {
     }
 
     #[test]
+    fn agents_at_tasks_stop_only_with_the_app() {
+        let nothing = Leaving::default();
+        let works = Stakes {
+            tasks: 2,
+            ..stakes(&nothing)
+        };
+        assert!(works.asks() && !works.stops_something());
+        let said = works.said();
+        let [said] = said.as_slice() else {
+            panic!("{said:?}");
+        };
+        assert!(said.starts_with("Agents are at work on 2 tasks"), "{said}");
+        let typed = Stakes {
+            to_agents: true,
+            ..stakes(&nothing)
+        };
+        assert!(typed.asks() && !typed.stops_something());
+        assert_eq!(typed.said().len(), 1);
+    }
+
+    #[test]
     fn only_what_would_be_lost_is_asked_about() {
         let nothing = Stakes {
             leaving: None,
@@ -320,6 +367,8 @@ mod tests {
             kept: Vec::new(),
             agents: Vec::new(),
             project: None,
+            to_agents: false,
+            tasks: 0,
         };
         assert!(!nothing.asks());
         let compares = Stakes {
@@ -384,6 +433,8 @@ mod tests {
                 kept: Vec::new(),
                 agents: Vec::new(),
                 project: None,
+                to_agents: false,
+                tasks: 0,
             };
             compares.said()
         };
@@ -490,6 +541,8 @@ mod tests {
             kept: Vec::new(),
             agents: Vec::new(),
             project: None,
+            to_agents: false,
+            tasks: 0,
         };
         assert_eq!(over.said(), ["Nothing runs in this chat any more."]);
     }
@@ -501,6 +554,8 @@ mod tests {
             kept: vec![("~/site".to_owned(), Questions::Answered)],
             agents: Vec::new(),
             project: None,
+            to_agents: false,
+            tasks: 0,
             ..stakes(&leaving)
         };
         assert!(result.asks());
@@ -564,6 +619,8 @@ mod tests {
             kept: vec![("~/site".to_owned(), Questions::Asked)],
             agents: Vec::new(),
             project: None,
+            to_agents: false,
+            tasks: 0,
         };
         assert!(stops.asks());
         assert_eq!(

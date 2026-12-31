@@ -8,9 +8,10 @@ use acton_ai::input::Goes;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, SharedString, div, px};
+use gpui_kit::{Div, SharedString, div, px};
 
-use super::{ChatWindow, format, scrolls};
+use super::press::{Press, Presses};
+use super::{format, scrolls};
 use crate::chat::Queue;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 
@@ -138,8 +139,8 @@ fn in_a_line(text: &str, pictures: usize) -> String {
 pub(super) fn list(
     queue: &Queue,
     waits_for: WaitsFor<'_>,
+    presses: &Presses,
     palette: Palette,
-    cx: &Context<ChatWindow>,
 ) -> Option<Div> {
     if queue.is_empty() {
         return None;
@@ -176,9 +177,7 @@ pub(super) fn list(
                         })
                         .ghost()
                         .small()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.take_back(&id, window, cx);
-                        })),
+                        .on_click(presses.on(Press::TakeBack(id))),
                 ),
             )
     });
@@ -213,9 +212,7 @@ pub(super) fn list(
                                 .accessibility_label("Send the next message that waits")
                                 .outline()
                                 .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send_next(window, cx);
-                                })),
+                                .on_click(presses.on(Press::SendNext)),
                         )
                     })),
             ),

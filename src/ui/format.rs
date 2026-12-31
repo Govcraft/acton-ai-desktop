@@ -831,20 +831,27 @@ impl EachTime {
 ///
 /// `readable` says whether all of the call can be shown, `each_time` why
 /// the person is asked about every call of the tool where they are, and
-/// `alone` that no turn waits for the answer.
+/// `alone` that no turn waits for the answer. A chat `of_a_task` is closed
+/// with its task, and Esc leads away from it.
 #[must_use]
-pub fn answers_note(readable: bool, each_time: Option<EachTime>, alone: bool) -> String {
+pub fn answers_note(
+    readable: bool,
+    each_time: Option<EachTime>,
+    alone: bool,
+    of_a_task: bool,
+) -> String {
     if !readable {
         return "It cannot be allowed here, because you cannot read all of it. Deny it, and ask \
                 the model for something shorter."
             .to_owned();
     }
-    let waits = if alone {
-        "It does not run until you answer. The chat goes on meanwhile."
-    } else {
-        "Nothing runs until you answer. Esc stops the turn."
+    let waits = match (alone, of_a_task) {
+        (true, _) => "It does not run until you answer. The chat goes on meanwhile.",
+        (false, true) => "The agent waits until you answer.",
+        (false, false) => "Nothing runs until you answer. Esc stops the turn.",
     };
     let lasts = match each_time {
+        None if of_a_task => "\"Always\" lasts until this task's chat is closed.",
         None => "\"Always\" lasts until the app closes.",
         Some(EachTime::SignIns) => {
             "Every command is asked about here, because ChatGPT sign-ins are kept inside this \
@@ -2986,8 +2993,9 @@ mod tests {
 
     #[test]
     fn the_note_under_a_question_says_what_always_means_or_why_it_is_not_there() {
-        assert!(answers_note(true, None, false).contains("\"Always\" lasts until"));
-        let under = |guard, anyway| answers_note(true, Some(EachTime::under(guard, anyway)), false);
+        assert!(answers_note(true, None, false, false).contains("\"Always\" lasts until"));
+        let under =
+            |guard, anyway| answers_note(true, Some(EachTime::under(guard, anyway)), false, false);
         let reasons = [
             (Guard::Nothing, true, "Every command is asked about"),
             (Guard::Nothing, false, "this one still waits for you"),
@@ -3001,10 +3009,10 @@ mod tests {
         }
         // A call that cannot be read is not allowed, either way.
         assert_eq!(
-            answers_note(false, None, false),
-            answers_note(false, Some(EachTime::SignIns), true)
+            answers_note(false, None, false, false),
+            answers_note(false, Some(EachTime::SignIns), true, false)
         );
-        assert!(answers_note(false, None, false).contains("cannot be allowed"));
+        assert!(answers_note(false, None, false, false).contains("cannot be allowed"));
     }
 
     #[test]
@@ -3718,11 +3726,13 @@ mod tests {
 
     #[test]
     fn a_question_that_no_turn_waits_for_does_not_speak_of_one() {
-        let of_a_turn = answers_note(true, None, false);
-        let alone = answers_note(true, None, true);
+        let of_a_turn = answers_note(true, None, false, false);
+        let alone = answers_note(true, None, true, false);
         assert!(of_a_turn.contains("Esc stops the turn"));
         assert!(!alone.contains("the turn"));
         assert!(alone.contains("The chat goes on"));
+        let of_a_task = answers_note(true, None, false, true);
+        assert!(!of_a_task.contains("Esc") && !of_a_task.contains("the app"));
         // How long a yes lasts is the same for both.
         assert!(of_a_turn.ends_with("until the app closes."));
         assert!(alone.ends_with("until the app closes."));

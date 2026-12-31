@@ -1,0 +1,375 @@
+//! Agents that work in a project, through the real engine and the real
+//! actors, with no window: handing out a task, its question in its own chat,
+//! what every engine of the person's sees of it, and what becomes of it when
+//! the person looks away or the app closes.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::projects::work::{TaskNow, TaskStage, TaskView};
+use acton_ai::projects::{FoundProject, SaveProjectTo};
+use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
+use acton_ai_desktop::engine::{Engine, Launch, Model, ToolSetup};
+use acton_ai_desktop::home::Home;
+use acton_ai_desktop::projects::Outcome;
+use acton_ai_desktop::projects::state::Change;
+use acton_ai_desktop::setup::{self, Candidate, Origin};
+use acton_ai_desktop::tasks::{
+    self, Done, Intent, NotDone, Order, OrderId, Places, TaskChat, TasksView,
+};
+use acton_ai_desktop::trust::NoFolder;
+use acton_ai_testkit::{MockServer, Round};
+use anyhow::Context as _;
+use serde_json::json;
+
+/// Long enough for any machine, short enough to fail a hung test.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A setup file, the person's projects, and a folder to work in.
+struct Rig {
+    model: MockServer,
+    root: tempfile::TempDir,
+}
+
+impl Rig {
+    async fn start(rounds: Vec<Round>) -> anyhow::Result<Self> {
+        let model = MockServer::start_looping(rounds).await;
+        let root = tempfile::tempdir()?;
+        let provider = model.provider_toml("local", "model-a");
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!("default_provider = \"local\"\n\n{provider}\n[sandbox]\nenabled = false\n"),
+        )?;
+        let shop = root.path().join("shop");
+        std::fs::create_dir(&shop)?;
+        std::fs::write(shop.join("tea.txt"), "green\n")?;
+        for args in [
+            &["init", "--quiet", "--initial-branch=main"][..],
+            &["add", "."],
+            &["commit", "--quiet", "--message=Tea"],
+        ] {
+            let ran = Command::new("git")
+                .args(["-c", "user.name=Dana", "-c", "user.email=dana@example.com"])
+                .args(args)
+                .current_dir(&shop)
+                .output()?;
+            anyhow::ensure!(ran.status.success(), "{ran:?}");
+        }
+        Ok(Self { model, root })
+    }
+
+    fn shop(&self) -> PathBuf {
+        self.root.path().join("shop")
+    }
+
+    async fn home(&self) -> anyhow::Result<Home> {
+        Home::launch(&self.launch()?).await
+    }
+
+    /// An engine beside `home`.
+    async fn open(&self, home: &Home) -> anyhow::Result<Engine> {
+        let launch = Launch {
+            home: Some(home.shared()),
+            ..self.launch()?
+        };
+        Ok(Engine::launch(launch).await?.0)
+    }
+
+    fn launch(&self) -> anyhow::Result<Launch> {
+        let root = self.root.path();
+        let setup = setup::read(&[Candidate {
+            origin: Origin::Own,
+            file: root.join("config.toml"),
+        }])
+        .map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
+        Ok(Launch {
+            source: Some(setup.source),
+            projects: Some(root.join("projects")),
+            tasks: Some(Places {
+                tasks: root.join("tasks"),
+                worktrees: root.join("worktrees"),
+            }),
+            ..Launch::new(
+                Model::Configured(Box::new(setup.config)),
+                ToolSetup::Off(NoFolder::Home),
+            )
+        })
+    }
+
+    /// Has the project made whose folder is `folder`.
+    async fn project(&self, engine: &Engine, folder: &Path) -> anyhow::Result<FoundProject> {
+        let text = format!("---\nname: Shop\nfolders: [{folder:?}]\n---\n");
+        let projects = engine.projects().context("there are projects")?;
+        let to = SaveProjectTo::New;
+        let text = Arc::from(text);
+        let id = projects.intents.make(Change::Save { to, text });
+        let mut feed = projects.feed;
+        let waiting = async {
+            loop {
+                if let Some(came) = feed.latest().came_of(&id) {
+                    return match came {
+                        Outcome::Saved(found) => Ok((**found).clone()),
+                        other => anyhow::bail!("{other:?}"),
+                    };
+                }
+                anyhow::ensure!(feed.changed().await, "it is published no more");
+            }
+        };
+        tokio::time::timeout(PATIENCE, waiting).await?
+    }
+}
+
+/// A window's ends of the tasks of one project.
+struct Work {
+    ends: tasks::Bridge,
+    key: Arc<str>,
+    /// The order that opened the chat they look at.
+    looks: Option<OrderId>,
+}
+
+impl Work {
+    fn on(engine: &Engine, project: &FoundProject) -> anyhow::Result<Self> {
+        let ends = engine.tasks().context("there are tasks")?;
+        ends.intents.send(Intent::Show(Box::new(project.clone())));
+        let key = Arc::from(project.key.as_str());
+        Ok(Self {
+            ends,
+            key,
+            looks: None,
+        })
+    }
+
+    async fn shows<T>(&mut self, wanted: impl Fn(&TasksView) -> Option<T>) -> anyhow::Result<T> {
+        let waiting = async {
+            loop {
+                if let Some(found) = wanted(&self.ends.feed.latest()) {
+                    return Ok(found);
+                }
+                anyhow::ensure!(self.ends.feed.changed().await, "it is published no more");
+            }
+        };
+        let came = tokio::time::timeout(PATIENCE, waiting).await;
+        came.with_context(|| format!("it shows {:#?}", self.ends.feed.latest()))?
+    }
+
+    fn leave(&mut self) {
+        if let Some(look) = self.looks.take() {
+            self.ends.intents.send(Intent::Leave(look));
+        }
+    }
+
+    async fn task(&mut self, number: u32, is: impl Fn(&TaskView) -> bool) -> anyhow::Result<()> {
+        let key = Arc::clone(&self.key);
+        self.shows(|view| {
+            let task = view.project(&key)?.task(number)?;
+            is(task).then_some(())
+        })
+        .await
+        .with_context(|| format!("task {number}"))
+    }
+
+    async fn make(&mut self, order: Order) -> anyhow::Result<Result<Done, NotDone>> {
+        let id = self.ends.intents.make(&self.key, order);
+        self.shows(|view| view.came_of(&id).cloned()).await
+    }
+
+    async fn hand_out(&mut self, words: &str, writes: bool) -> anyhow::Result<u32> {
+        let order = Order::HandOut {
+            agent: None,
+            words: Arc::from(words),
+            writes,
+        };
+        match self.make(order).await? {
+            Ok(Done::Task(task)) => Ok(task.number),
+            other => anyhow::bail!("{other:?}"),
+        }
+    }
+
+    async fn open(&mut self, number: u32) -> anyhow::Result<TaskChat> {
+        let order = Order::Open {
+            number,
+            agreed: false,
+        };
+        let id = self.ends.intents.make(&self.key, order);
+        let came = self.shows(|view| view.came_of(&id).cloned()).await?;
+        self.looks = Some(id);
+        match came {
+            Ok(Done::Open(_, chat)) => Ok(*chat),
+            other => anyhow::bail!("{other:?}"),
+        }
+    }
+}
+
+async fn chat_shows(
+    chat: &TaskChat,
+    wanted: impl Fn(&ChatView) -> bool,
+) -> anyhow::Result<ChatView> {
+    let mut feed = chat.bridge.feed.clone();
+    let waiting = async {
+        loop {
+            let view = feed.latest();
+            if wanted(&view) {
+                return Ok(view);
+            }
+            anyhow::ensure!(feed.changed().await, "the chat is published no more");
+        }
+    };
+    let came = tokio::time::timeout(PATIENCE, waiting).await;
+    came.with_context(|| format!("the chat shows {:#?}", chat.bridge.feed.clone().latest()))?
+}
+
+fn answered(task: &TaskView) -> bool {
+    matches!(task.task.stage, TaskStage::Answered { .. })
+}
+
+/// Writes a file, runs a command, and says so.
+fn sells_black_tea() -> Vec<Round> {
+    let edit = json!({"path": "tea.txt", "content": "black\n"});
+    vec![
+        Round::tool_call("one", "write_file", edit),
+        Round::tool_call("two", "bash", json!({"command": "cat tea.txt"})),
+        Round::text("We sell black tea."),
+    ]
+}
+
+#[tokio::test]
+async fn a_task_asks_in_its_own_chat_and_every_engine_sees_it() -> anyhow::Result<()> {
+    let rig = Rig::start(sells_black_tea()).await?;
+    let home = rig.home().await?;
+    let (one, other) = (rig.open(&home).await?, rig.open(&home).await?);
+    let project = rig.project(&one, &rig.shop()).await?;
+    let mut here = Work::on(&one, &project)?;
+    let mut there = Work::on(&other, &project)?;
+
+    let number = here.hand_out("Sell black tea", true).await?;
+    // The file was written without a question. The command asks.
+    let asks = |task: &TaskView| task.now == TaskNow::Asks(1);
+    there.task(number, asks).await?;
+    let count = there.ends.feed.latest().count();
+    assert_eq!((count.ask, count.work), (1, 0));
+
+    let chat = there.open(number).await?;
+    let view = chat_shows(&chat, |view| {
+        let live = view.live.as_ref();
+        // One that just came up takes no answer yet.
+        let open = |call: &ToolCall| matches!(call.consent, Consent::Asking { open: true, .. });
+        live.is_some_and(|live| live.tools.iter().any(open))
+    })
+    .await?;
+    let live = view.live.context("it answers")?;
+    let mut calls = live.tools.iter();
+    let approval = calls.find_map(|call| call.asking().cloned());
+    let approval = approval.context("it asks")?;
+    let answer = Answer::Yes;
+    chat.bridge
+        .intents
+        .send(ChatIntent::Answer { approval, answer });
+    chat_shows(&chat, |view| view.live.is_none() && view.settled.len() == 2).await?;
+    here.task(number, answered).await?;
+    // It is there for whoever looks at it, and what it did is not in the
+    // person's folder.
+    here.task(number, |task| task.now == TaskNow::Open).await?;
+    assert_eq!(
+        std::fs::read_to_string(rig.shop().join("tea.txt"))?,
+        "green\n"
+    );
+
+    // Both windows have the same chat, and it stays open for the one when the
+    // other looks away.
+    let same = here.open(number).await?;
+    here.leave();
+    let none = here.make(Order::Close(99)).await?;
+    assert!(matches!(none, Err(NotDone::Said(_))), "{none:?}");
+    there.task(number, |task| task.now == TaskNow::Open).await?;
+    same.bridge.intents.send(ChatIntent::Submit {
+        text: "And now?".to_owned(),
+    });
+    chat_shows(&chat, |view| view.live.is_some()).await?;
+
+    here.make(Order::Stop(number))
+        .await?
+        .map_err(|why| anyhow::anyhow!("{why:?}"))?;
+    here.task(number, |task| task.now == TaskNow::AtRest)
+        .await?;
+    one.shutdown().await?;
+    other.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_that_nobody_looks_at_is_closed_when_it_is_done() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("Green tea.")]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+
+    let number = work.hand_out("What do we sell?", false).await?;
+    let done = |task: &TaskView| answered(task) && task.now == TaskNow::AtRest;
+    work.task(number, done).await?;
+    // It opens again with what was said, and stays while it is looked at.
+    let chat = work.open(number).await?;
+    chat_shows(&chat, |view| view.settled.len() == 2).await?;
+    work.leave();
+    work.task(number, done).await?;
+    let closed = work.make(Order::Close(number)).await?;
+    assert!(matches!(closed, Ok(Done::Task(_))), "{closed:?}");
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_the_app_stops_the_agents_and_the_next_run_knows() -> anyhow::Result<()> {
+    let rig = Rig::start(sells_black_tea()).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let number = work.hand_out("Sell black tea", true).await?;
+    work.task(number, |task| task.now == TaskNow::Asks(1))
+        .await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let broke_off =
+        |task: &TaskView| task.task.stage == TaskStage::BrokenOff && task.now == TaskNow::AtRest;
+    work.task(number, broke_off).await?;
+    let chat = work.open(number).await?;
+    chat_shows(&chat, |view| !view.settled.is_empty()).await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_agent_works_where_the_app_keeps_its_own_files() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("Yes.")]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let gone = rig.root.path().join("gone");
+    let project = rig.project(&engine, &gone).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let order = Order::HandOut {
+        agent: None,
+        words: Arc::from("Hello"),
+        writes: true,
+    };
+    let refused = work.make(order).await?;
+    let unusable = Err(NotDone::Folder(NoFolder::Unusable(String::new())));
+    let same = std::mem::discriminant(&refused) == std::mem::discriminant(&unusable);
+    assert!(
+        same && matches!(refused, Err(NotDone::Folder(_))),
+        "{refused:?}"
+    );
+    assert!(rig.model.requests().is_empty());
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}

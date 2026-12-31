@@ -52,8 +52,9 @@ pub struct Open {
     /// opening has rows of its own.
     pub nth: usize,
     /// The conversation, for its history. What is sent to it is the
-    /// session's to decide.
-    pub conversation: Conversation,
+    /// session's to decide. `None` for the chat of a task, which no other
+    /// engine goes on with.
+    pub conversation: Option<Conversation>,
     /// The engine's session of it.
     pub session: Session,
     /// The records of its turns.
@@ -268,7 +269,7 @@ impl Opener {
         let somebody = Arc::new(session.attend().await);
         Ok(Open {
             nth,
-            conversation,
+            conversation: Some(conversation),
             session,
             recording,
             typing,

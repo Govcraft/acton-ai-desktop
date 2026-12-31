@@ -28,6 +28,7 @@ use gpui_kit::{
 
 use super::calls::{CallKey, Tooling, block, label};
 use super::guidance::place;
+use super::press::Press;
 use super::window::{ChatWindow, Way};
 use super::{format, reading, scrolls};
 use crate::chat::state::OPENS_AFTER;
@@ -620,17 +621,13 @@ pub(super) fn beside(
     let name = shown::name(&skill.name);
     let open = tooling.opened.contains(&key);
     let does = if open { "Hide" } else { "Show" };
-    let window = tooling.window.clone();
-    let pressed = key.clone();
+    let toggle = Press::Toggle(key.clone(), Some(turn));
     let button = Button::new(SharedString::from(format!("{key}-show")))
         .label(does)
         .accessibility_label(format!("{does} what the skill {name} says: turn {turn}"))
         .outline()
         .small()
-        .on_click(move |_, _, cx| {
-            // Fails only when the window has closed.
-            let _ = window.update(cx, |this, cx| this.toggle(pressed.clone(), Some(turn), cx));
-        });
+        .on_click(tooling.presses.on(toggle));
     let text = open.then(|| {
         scrolls::short(
             SharedString::from(format!("{key}-box")),

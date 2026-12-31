@@ -576,13 +576,27 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 
 #### Projects
 
-A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. So far you set a project up here. Giving its agents tasks comes next.
+A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. **Open** shows what its agents are at, and gives them more to do.
 
 - Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folder as it is.
 - Change one in the **Form**, or as **Text**, which is the whole file. It works as it does for an agent: settings the app doesn't know stay, a file that was changed elsewhere is not overwritten, and what you typed stays until you save or drop it.
 - **Who works on it** is every agent of yours, or only the ones you pick.
 - **Who may see it** is every provider you have set up, or only the ones you pick. An agent whose model runs anywhere else then gets no task in the project, so its files are not sent there.
 - **Git worktrees** gives each task that changes files a copy of its own, so that agents work side by side. Without them, one task at a time changes files in your folder.
+- A line says so when a project's folder is not on this machine. No agent can work in it then.
+
+##### Giving agents tasks
+
+Open a project and press **New task**. Say what is to be done, who does it, and whether the agent may change files. Each task is a chat of its own that the agent works in by itself, and several go on at once. You need not wait for it: go back to your chat, or hand out the next one.
+
+- **An agent that may change files works in a git worktree of its own**, made from your folder as it is now, with what you have not committed. It changes files there without asking, and nothing of it is in your folder. Shell commands and tools that reach outside still ask. In a folder without git, or in a project without worktrees, it works in your folder and asks before each change.
+- **The list says how each stands**: which need you, which are working, waiting or not finished, and which have answered. **Projects** in the side column counts those that need you, or that are at work, from wherever you are.
+- **Open a task to see its chat.** You answer the agent's questions there, `F6` goes to the one that waits, and you can say something more to it, while it works or after. `Esc` goes back to the project and stops nothing. **Stop** does. An "Always" given there lasts until the task's chat is closed.
+- Three tasks of a project are at work at once unless you choose another number in its form. A model on this machine works on one at a time. The others wait.
+- **Closing the app stops the agents**, and it asks first. What was done by then stays. Open such a task again and press **Try again**, or tell the agent how to go on.
+- **Close task** is for one you are done with. It is refused for one that changed files, because nobody has decided what becomes of them. Looking at a change and merging it comes next. Until then it is in the worktree, whose folder the top of the chat names.
+- When somebody deletes a worktree, the task says so. If only its files are gone, they come back as the app last saw them, and what the agent changed after that is lost. If the record of it in the repository is gone too, all of it is lost. The chat can still be read.
+- The tasks and their chats are in `acton-ai/tasks` in your data folder, and the worktrees beside them. These chats are not in the list of chats, neither here nor in the `acton-ai` command.
 
 #### Files and pictures in a message
 

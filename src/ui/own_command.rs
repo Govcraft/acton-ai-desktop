@@ -21,6 +21,7 @@ use gpui_kit::{
 use super::calls::{CallKey, Tooling};
 use super::copy::CopyButton;
 use super::format;
+use super::press::Press;
 use super::transcript::mark;
 use crate::chat::{EntryId, Row, RunningView};
 use crate::own_command::{Line, Output, Ran};
@@ -131,17 +132,13 @@ fn printed(id: &EntryId, output: &Output, turn: usize, tooling: &Tooling, palett
         } else {
             ("Show all", "Show all of the output")
         };
-        let window = tooling.window.clone();
-        let key = key.clone();
+        let unfold = Press::Unfold(key.clone(), Some(turn));
         Button::new(SharedString::from(format!("{key}-extent")))
             .label(label)
             .accessibility_label(format!("{says}: turn {turn}"))
             .outline()
             .small()
-            .on_click(move |_, _, cx| {
-                // Fails only when the window has closed.
-                let _ = window.update(cx, |this, cx| this.unfold(key.clone(), Some(turn), cx));
-            })
+            .on_click(tooling.presses.on(unfold))
     });
     let copied = output.clone();
     let copy = CopyButton::new(format!("{key}-copy"), "Copy", move || copied.text())

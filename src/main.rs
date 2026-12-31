@@ -134,6 +134,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 skills,
                 agents,
                 projects: dirs::home_dir().as_deref().map(projects::folder_in),
+                tasks: library::place::tasks_here(asked.scripted),
             },
         ),
         folder: engine::folder_here(asked.workspace.as_deref()),

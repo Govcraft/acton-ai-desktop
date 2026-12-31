@@ -8,10 +8,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use acton_ai::agreements::shared_file;
+use acton_ai::projects::work;
 use acton_ai::record::ChatFiles;
+use acton_ai::worktrees::WorktreesConfig;
 
 use super::owner;
 use crate::setup::APP;
+use crate::tasks;
 
 /// The file the chats are kept in.
 const FILE: &str = "chats.db";
@@ -260,6 +263,51 @@ pub fn answers_here(scripted: bool) -> Option<PathBuf> {
     )
 }
 
+/// The folders with the tasks of a trial and with their worktrees, beside
+/// its chats.
+const TASKS: [&str; 2] = ["tasks", "worktrees"];
+
+/// Where a run keeps what agents are given to do in projects. `None` for a
+/// run that keeps nothing.
+///
+/// The rule is the one for the chats. A folder that was named wins, so a
+/// trial has tasks of its own beside its chats. Otherwise only the person's
+/// own run, on a real model, uses the person's: they are in `shared`, which
+/// the `acton-ai` command uses too, so a task can go on in either.
+#[must_use]
+pub fn tasks(
+    data_dir: Option<&Path>,
+    named: Option<&Path>,
+    run: Run,
+    shared: Option<tasks::Places>,
+) -> Option<tasks::Places> {
+    let end = if run.stand_in { STAND_IN_FOLDER } else { "" };
+    let beside = |folder: &Path| {
+        let [tasks, worktrees] = TASKS.map(|name| folder.join(format!("{name}{end}")));
+        tasks::Places { tasks, worktrees }
+    };
+    if let Some(folder) = named {
+        return Some(beside(folder));
+    }
+    match run {
+        Run { scripted: true, .. } | Run { driven: true, .. } => None,
+        Run { stand_in: true, .. } => data_dir.map(|dir| beside(&dir.join(APP))),
+        Run { .. } => shared,
+    }
+}
+
+/// Where this run of the app keeps what agents are given to do.
+#[must_use]
+pub fn tasks_here(scripted: bool) -> Option<tasks::Places> {
+    let shared = work::default_place().zip(WorktreesConfig::default_place());
+    tasks(
+        dirs::data_dir().as_deref(),
+        named_here().as_deref(),
+        run_here(scripted),
+        shared.map(|(tasks, worktrees)| tasks::Places { tasks, worktrees }),
+    )
+}
+
 /// The file in the command's folder that held the answers about projects'
 /// setup files before there was one for all of them.
 const AGREED_BEFORE: &str = "agreed-project-configs";
@@ -501,6 +549,45 @@ mod tests {
         assert_eq!(kept(None, scripted), None);
         // A system with no place for them has none.
         assert_eq!(answers(None, None, own(), None), None);
+    }
+
+    #[test]
+    fn a_trials_tasks_are_not_the_persons() {
+        let shared = tasks::Places {
+            tasks: PathBuf::from("/data/acton-ai/tasks"),
+            worktrees: PathBuf::from("/data/acton-ai/worktrees"),
+        };
+        let kept = |named, run| {
+            let data = Some(Path::new(DATA));
+            tasks(data, named, run, Some(shared.clone()))
+        };
+        let stand_in = Run {
+            stand_in: true,
+            ..own()
+        };
+        let driven = Run {
+            driven: true,
+            ..own()
+        };
+        let scripted = Run {
+            scripted: true,
+            ..own()
+        };
+        let trial = Path::new("/trial");
+
+        assert_eq!(kept(None, own()), Some(shared.clone()));
+        for run in [own(), stand_in, driven, scripted] {
+            let named = kept(Some(trial), run).expect("a place in the folder");
+            assert_eq!(named.tasks.parent(), Some(trial));
+            assert_eq!(named.worktrees.parent(), Some(trial));
+        }
+        let beside = kept(None, stand_in).expect("a place of its own");
+        assert_eq!(
+            beside.tasks,
+            Path::new(DATA).join(APP).join("tasks-stand-in")
+        );
+        assert_eq!(kept(None, driven), None);
+        assert_eq!(kept(None, scripted), None);
     }
 
     #[test]
