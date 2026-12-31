@@ -16,7 +16,7 @@ use acton_ai::instructions::{InstructionsView, LeftOutNews};
 use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
 use acton_ai::pictures::{Feed, Pictures};
-use acton_ai::prelude::Remedy;
+use acton_ai::prelude::{Remedy, skill_tool_names};
 use acton_ai::providers::ProviderLocation;
 use acton_ai::record::HistoryRoom;
 use acton_ai::session::choices::ChatSettings;
@@ -2738,7 +2738,10 @@ impl ChatWindow {
     /// answer here and which tools there are.
     fn come_to_the_agents(&self, cx: &mut Context<Self>) {
         let there = self.can_answer();
+        // Those that read skills are not sent while there is none to read.
+        let has_skills = self.skills.view().has_any();
         let tools = self.of_the_chat.tools.iter();
+        let tools = tools.filter(|name| has_skills || !skill_tool_names().contains(&name.as_str()));
         let tools = tools.map(|name| Arc::from(name.as_str())).collect();
         self.agents
             .update(cx, |agents, cx| agents.come_to(there, tools, cx));
@@ -4660,6 +4663,10 @@ impl ChatWindow {
             self.composer.update(cx, |composer, cx| {
                 composer.set_placeholder(asks_for(works), window, cx);
             });
+        }
+        // The turn may have changed the file of the agent the chat runs as.
+        if was_working && !works && self.of_the_chat.own.agent().is_some() {
+            self.agents.read(cx).look();
         }
         // The answer has finished: the model picked meanwhile takes over.
         self.take_over_if_it_can(cx);
