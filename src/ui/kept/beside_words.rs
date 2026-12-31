@@ -17,12 +17,12 @@ use acton_ai::eval::{
 use acton_ai::session::note::NewPlace;
 
 use super::words::{
-    answers, are_in, dollars, ended_early, how_often, in_copies, left_out, likely, listed,
-    not_copied, not_written, notice, questions, reason, spent, stand_ins, stops, tools,
+    answers, are_in, dollars, dollars_to, ended_early, how_often, in_copies, left_out, likely,
+    listed, not_copied, not_written, notice, questions, reason, spent, stand_ins, stops, tools,
     were_not_sent, when, why_not_sent,
 };
 use crate::account::choice::Effort;
-use crate::evals::came::{self, Question};
+use crate::evals::came::{self, Paid, Question};
 use crate::evals::plan::{AskedAs, Asks, Choice, Lacks, Plan, Whom};
 use crate::evals::state::{Asked, Ending, EvalsView, Over, Turn};
 use crate::models::{self, Offer, Place};
@@ -467,13 +467,29 @@ pub struct Figures {
     pub took: String,
 }
 
+/// How many decimals the costs of these models are given with, since they
+/// stand under each other: as many as the one that needs the most.
+pub fn decimals<'a>(asked: impl IntoIterator<Item = &'a Asked>) -> usize {
+    asked
+        .into_iter()
+        .map(|asked| format::decimals(paid(asked).microusd))
+        .max()
+        .unwrap_or_default()
+}
+
+/// What the answers of a model cost.
+fn paid(asked: &Asked) -> Paid {
+    came::paid(asked.questions.iter().flat_map(Question::results))
+}
+
 impl Figures {
-    pub fn of(results: &CandidateResults, asks: &Asks, asked: &Asked) -> Self {
+    /// `decimals` is how many the costs of all the models have.
+    pub fn of(results: &CandidateResults, asks: &Asks, asked: &Asked, decimals: usize) -> Self {
         let summary = &results.summary;
-        let paid = came::paid(asked.questions.iter().flat_map(Question::results));
+        let paid = paid(asked);
         Self {
             passed: share(summary),
-            cost: match dollars(paid) {
+            cost: match dollars_to(paid, decimals) {
                 Some(cost) => cost.replacen("at least ", "≥ ", 1),
                 None if asks.priced && paid.unknown > 0 => "not known".to_owned(),
                 None => "no price".to_owned(),
@@ -1258,7 +1274,7 @@ mod tests {
                  down. It still did not answer after 3 waits."
             )
         );
-        let figures = Figures::of(&results, &asks, &asked);
+        let figures = Figures::of(&results, &asks, &asked, 2);
         assert_eq!(figures.took, "4.0s");
 
         let plan = beside(&EIGHT, vec![asks]);
@@ -1270,6 +1286,25 @@ mod tests {
             figures_note(&results.expect("one model"), &plan)
                 .ends_with("is the middle one of those that could be judged.")
         );
+    }
+
+    #[test]
+    fn the_costs_of_all_models_have_the_same_number_of_decimals() {
+        let (large, small) = (away("large", 1, "a.test"), away("small", 1, "a.test"));
+        let cost = |asks: &Asks, micros: u64| {
+            let mut result = result(1, true, None);
+            result.cost_microusd = Some(micros);
+            let mut asked = asked(asks, Turn::Over);
+            asked.questions = vec![Question {
+                case: Arc::from("a"),
+                trials: vec![of(result)],
+            }];
+            asked
+        };
+        let both = [cost(&large, 151_300), cost(&small, 15_000)];
+        let results = given_up_on(&EIGHT, 5);
+        let shown = |asked| Figures::of(&results, &large, asked, decimals(&both)).cost;
+        assert_eq!(both.each_ref().map(shown), ["$0.1513", "$0.0150"]);
     }
 
     #[test]
