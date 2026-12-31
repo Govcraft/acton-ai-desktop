@@ -74,7 +74,7 @@ To look around without a model, start the app with `--scripted`, or from its sou
 
 ## More
 
-- [Installing it](docs/install.md), system by system
+- [Installing it](docs/install.md), updating and removing it, system by system
 - [Guide](docs/guide.md): every screen and setting
 - [The command and the app, feature by feature](docs/cli-and-desktop.md)
 - [Architecture](ARCHITECTURE.md): the rules, the actors and how a turn goes through them
