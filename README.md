@@ -13,7 +13,7 @@ It is for engineers who build and evaluate agents. Behind the window runs [acton
 
 ## What you can do
 
-- **Say yes before anything changes.** The app shows the lines an edit takes out and puts in, or the command and its folder, and waits. On Linux the sandbox keeps a command's writes inside the folder. [Tools](docs/guide.md#tools)
+- **Say yes before anything changes.** The app shows the lines an edit takes out and puts in, or the command and its folder, and waits. On Linux with Landlock in the kernel, the sandbox keeps a command's writes inside the folder. [Tools](docs/guide.md#tools)
 - **Turn an answer into a test.** Write what a right answer must have, or let the model propose it, and see at once whether this one passes. The cases go to `cases.jsonl`, the file that `acton-ai eval` runs. [Checking an answer](docs/guide.md#checking-an-answer)
 - **See how steady an answer is.** Run a turn up to 20 more times. In a git repository each run works on its own copy, so your files stay as they are. Or run it both as it was and as the chat is set now, to see whether your change helped. [Run it again](docs/guide.md#checking-an-answer)
 - **Compare models on your own questions.** Several models answer the kept questions, and the page shows how many each got right, what that cost and how long it took. It says that one passes more often only when that is more than chance. [Asking the kept questions](docs/guide.md#asking-the-kept-questions)
