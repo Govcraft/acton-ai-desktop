@@ -531,7 +531,8 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 - When the file was changed elsewhere since you opened it, nothing is overwritten. The page shows what differs, and you take the file's or save yours over it.
 - What you typed stays when you leave the page, and a dot behind **Agents** says that it isn't saved. `Esc` goes back to the list and asks before it drops anything. So does closing the app.
 - A project's agent waits for your yes, since a cloned project can bring such a file along. **Look at it** shows its file, which model it answers on and what it may use, and says when it names a provider you have not set up. **Use in this project** or **Leave out** is kept, counts for the command too, and is asked for again when the file changes. `F6` goes to the first answer.
-- A chat in the app can't run as an agent yet. `acton-ai chat --agent NAME` can, and asks about a project's agent first.
+- **Run a chat as an agent** with the button beside the model, under the message box. Once there is an agent it lists yours and the project's, and **No agent** goes back. It counts from your next message, and the chat keeps it when you open it again. An agent with a model of its own brings that model along. Where that sends a chat with turns in it to another service, the app says where to and asks first.
+- A chat keeps the agent as you picked it. When its file changes, the chat goes on as before, and **Take its new version** beside the button takes the new one.
 
 #### Files and pictures in a message
 

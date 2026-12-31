@@ -44,6 +44,7 @@ mod plan;
 mod proposal;
 mod put_by;
 mod queued;
+mod reading;
 mod reason;
 mod remedy;
 mod remembered;

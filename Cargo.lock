@@ -165,7 +165,7 @@ dependencies = [
 [[package]]
 name = "acton-ai"
 version = "0.45.0-dev"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "acton-ai-core",
  "acton-ai-macros",
@@ -237,7 +237,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-core"
 version = "0.1.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "crc",
  "mti",
@@ -269,7 +269,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-macros"
 version = "0.32.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "acton-ai-testkit"
 version = "0.1.3"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -295,7 +295,7 @@ dependencies = [
 [[package]]
 name = "acton-audit"
 version = "0.2.1"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "blake3",
  "mti",
@@ -317,9 +317,9 @@ dependencies = [
 
 [[package]]
 name = "acton-executor"
-version = "12.0.1"
+version = "12.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20aa6b43b0876bb95367a0bb594914a51d5ccb1eaa940f2ba6a10053175f3d18"
+checksum = "e71705eaefcf67747bffeec2b7cc4540904900635c5b17798a6427409b3d419b"
 dependencies = [
  "cocorico",
  "event-listener",
@@ -333,7 +333,7 @@ dependencies = [
 [[package]]
 name = "acton-inference-accounting"
 version = "0.7.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "acton-llm",
  "beankeeper",
@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "acton-llm"
 version = "0.7.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -357,9 +357,9 @@ dependencies = [
 
 [[package]]
 name = "acton-macro"
-version = "12.0.1"
+version = "12.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01f671fbb50b7508425a3df37260c13075cef11b1015d8a843e395cd1b24ac69"
+checksum = "fbca9bc716612c7a5f0428ce287318d622868c978d2f0bbf578530db6adc94aa"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -368,7 +368,7 @@ dependencies = [
 [[package]]
 name = "acton-mcp"
 version = "0.2.1"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -389,9 +389,9 @@ dependencies = [
 
 [[package]]
 name = "acton-reactive"
-version = "12.0.1"
+version = "12.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93ab3fb9ac3edd0f85d1a699afaab996871337bfbd7014c78818fbb8c5cb55ae"
+checksum = "ca777009a2e7c760205c4bd3533feabc8770dbd3b5e868dda2be3a9ee6969cbd"
 dependencies = [
  "acton-ern",
  "acton-executor",
@@ -422,7 +422,7 @@ dependencies = [
 [[package]]
 name = "acton-sandbox"
 version = "0.3.0"
-source = "git+https://github.com/Govcraft/acton-ai?rev=db3e4749735ffab36c44976ea296dbfb194bf9ca#db3e4749735ffab36c44976ea296dbfb194bf9ca"
+source = "git+https://github.com/Govcraft/acton-ai?rev=ffb8c9f912ba63540f0be31f97f66cd5c6e82677#ffb8c9f912ba63540f0be31f97f66cd5c6e82677"
 dependencies = [
  "landlock",
  "libc",
@@ -3089,7 +3089,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.24",
- "windows 0.57.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4395,7 +4395,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -6399,7 +6399,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.48.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6988,7 +6988,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -8210,7 +8210,7 @@ version = "3.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
- "dirs 5.0.1",
+ "dirs 6.0.0",
 ]
 
 [[package]]
@@ -10134,7 +10134,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

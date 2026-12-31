@@ -14,6 +14,7 @@ use acton_ai::llm::StoodIn;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
 use acton_ai::record::{ContextAt, HistoryRoom, SetupNews};
+use acton_ai::session::choices::ChatSettings;
 use acton_ai::session::note::{Agents, AnsweredBy, Bill, Dollars, TokenCap, TurnSources};
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
@@ -500,6 +501,9 @@ pub struct ChatView {
     pub returned: Arc<[Returned]>,
     /// What answers the next message.
     pub answers: Answers,
+    /// What the chat has for itself: the agent it runs as, and whom it was
+    /// moved to.
+    pub settings: ChatSettings,
     /// The providers the setup caps in tokens, and where each stands as
     /// the engine last counted.
     pub caps: Arc<Caps>,

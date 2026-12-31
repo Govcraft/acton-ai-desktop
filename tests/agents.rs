@@ -12,6 +12,9 @@ use acton_ai::instructions::Standing;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::agents::state::Change;
 use acton_ai_desktop::agents::{self, AgentsView, Intent, Outcome, Places};
+use acton_ai_desktop::bridge::{Bridge, Feed};
+use acton_ai_desktop::chat::ChatView;
+use acton_ai_desktop::chat::Intent as ChatIntent;
 use acton_ai_desktop::engine::{self, Background, Engine, Opened};
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 
@@ -94,7 +97,8 @@ async fn look(engine: &Engine, wanted: impl Fn(&AgentsView) -> bool) -> Fallible
             }
         }
     })
-    .await?
+    .await
+    .map_err(|_| format!("the agents are still {:?}", feed.latest()))?
 }
 
 /// Has a change made, and waits until it is known what came of it.
@@ -256,5 +260,98 @@ async fn a_projects_agent_is_used_after_a_yes_and_until_its_file_changes() -> Te
     assert_eq!(porter.standing, Standing::Changed { was: Answer::Use });
 
     opened.engine.shutdown().await?;
+    Ok(())
+}
+
+/// Waits until the chat is as `wanted`, which `what` says in words.
+async fn until(
+    feed: &mut Feed,
+    what: &str,
+    wanted: impl Fn(&ChatView) -> bool,
+) -> Fallible<ChatView> {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let view = feed.latest();
+            if wanted(&view) {
+                return Ok(view);
+            }
+            if !feed.changed().await {
+                return Err("the chat is published no more".into());
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("waited too long for {what}: {:?}", feed.latest()))?
+}
+
+/// What the model was told first in its last request.
+fn told(model: &MockServer) -> String {
+    let requests = model.requests();
+    requests.last().map_or_else(String::new, |last| {
+        last["messages"][0]["content"].to_string()
+    })
+}
+
+#[tokio::test]
+async fn a_chat_runs_as_an_agent_from_the_next_message_and_as_none_again() -> Test {
+    let rig = Rig::start().await?;
+    let file = rig.own().join("reviewer.md");
+    write(&file, REVIEWER)?;
+    let Opened { engine, bridge, .. } = rig.open().await?;
+    let Bridge { intents, mut feed } = bridge;
+    let list = look(&engine, |view| view.named("reviewer").is_some()).await?;
+    let found = list.named("reviewer").ok_or("it is there")?;
+    let ask = |text: &str| {
+        intents.send(ChatIntent::Submit {
+            text: text.to_owned(),
+        });
+    };
+    let runs_as = |view: &ChatView| view.settings.own.agent().map(|agent| agent.name.clone());
+
+    let agent = Some(Box::new(found.agent.clone()));
+    intents.send(ChatIntent::RunAs { agent });
+    ask("Right?");
+    let view = until(&mut feed, "the first answer", |view| {
+        view.live.is_none() && view.settled.len() == 2
+    })
+    .await?;
+    assert_eq!(runs_as(&view).as_deref(), Some("reviewer"));
+    assert!(told(&rig.model).contains("Name the line."));
+
+    // The chat keeps what it took, and the list knows of the difference.
+    write(&file, &REVIEWER.replace("Name the line.", "Name the file."))?;
+    let kept = view.settings.own.agent().ok_or("it has one")?.clone();
+    look(&engine, |view| {
+        let list = view.list.as_deref();
+        list.is_some_and(|list| list.changed_since(&kept).is_some())
+    })
+    .await?;
+    ask("And there?");
+    until(&mut feed, "the second answer", |view| {
+        view.live.is_none() && view.settled.len() == 4
+    })
+    .await?;
+    assert!(told(&rig.model).contains("Name the line."));
+
+    intents.send(ChatIntent::RunAs { agent: None });
+    ask("And now?");
+    let view = until(&mut feed, "the third answer", |view| {
+        view.live.is_none() && view.settled.len() == 6
+    })
+    .await?;
+    assert_eq!(runs_as(&view), None);
+    assert!(!told(&rig.model).contains("Name the line."));
+
+    // One that can't answer here is not taken, and the chat stays as it was.
+    let mut far = found.agent.clone();
+    far.provider = Some("nobody-has-it".to_owned());
+    intents.send(ChatIntent::RunAs {
+        agent: Some(Box::new(far)),
+    });
+    let view = until(&mut feed, "the refusal", |view| view.not_taken.is_some()).await?;
+    assert_eq!(runs_as(&view), None);
+    assert_eq!(rig.model.request_count(), 3);
+
+    engine.shutdown().await?;
     Ok(())
 }

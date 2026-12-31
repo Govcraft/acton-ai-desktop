@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use acton_ai::agents::{AgentList, AgentSource, FoundAgent};
 use acton_ai::agreements::{Answer, FileShown};
-use acton_ai::approval::make_safe;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -21,8 +20,7 @@ use crate::agents::state::Change;
 use crate::chat::state::OPENS_AFTER;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown::one_line;
-use crate::ui::calls::{block, label};
-use crate::ui::{chrome, guidance, scrolls, sent};
+use crate::ui::{chrome, guidance, reading, sent};
 
 /// The card, as the page brings it into view.
 pub(super) const CARD: &str = "asking";
@@ -94,6 +92,20 @@ impl AgentsPage {
         self.open_in_time(cx);
         // Nothing has the keyboard that could answer.
         window.focus(&self.rest, cx);
+    }
+
+    /// Comes from the chat to the question about `found`.
+    pub(in crate::ui) fn ask_about(
+        &mut self,
+        found: &FoundAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What is being typed stays in front. The question is asked from
+        // the list after that.
+        if self.editing.is_none() {
+            self.ask(found, window, cx);
+        }
     }
 
     /// Draws now, and again when the question can be answered.
@@ -218,14 +230,13 @@ impl AgentsPage {
             )
             .child(line(answers_on).when(!is_there, |line| line.text_color(palette.warn)))
             .child(line(words::may_use(&found.agent)))
-            .child(label(guidance::length(&found.text), palette))
-            .child(scrolls::within(
+            .children(reading::file(
+                "agent-asked-text",
+                format!("agent-{}", found.shown.content_hash),
+                &found.text,
                 div().max_h(tallest),
                 &asking.read,
-                div().id("agent-asked-text").child(block(
-                    format!("agent-{}", found.shown.content_hash),
-                    &make_safe(&found.text),
-                )),
+                palette,
             ))
             .child(
                 h_flex().flex_wrap().gap(space::S3).children(buttons).child(

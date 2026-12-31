@@ -510,6 +510,7 @@ mod tests {
         ChatView {
             caps: Arc::default(),
             choosing: false,
+            settings: acton_ai::session::choices::ChatSettings::default(),
             not_made: None,
             not_taken: None,
             spend: None,

@@ -14,7 +14,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, FocusHandle, Pixels, ScrollHandle, SharedString, div, px,
+    AnyElement, Context, Div, FocusHandle, Pixels, ScrollHandle, SharedString, Stateful, div, px,
 };
 
 use super::account::plan_notice;
@@ -75,7 +75,7 @@ pub(super) struct Shown<'a> {
     pub(super) window: Pixels,
 }
 
-fn label(text: &'static str, palette: Palette) -> Div {
+pub(super) fn label(text: &'static str, palette: Palette) -> Div {
     div()
         .typeset(Type::LABEL)
         .text_color(palette.mute)
@@ -309,31 +309,15 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .iter()
         .filter(|line| line.offer.origin != Origin::Plan);
     let counted = shown.menu.lines.iter().any(|line| line.cap.is_some());
-    let head = h_flex()
-        .flex_none()
-        .justify_between()
-        .px(space::S4)
-        .pt(space::S3)
-        .pb(space::S2)
-        .child(label("ANSWER WITH", palette))
-        .child(
-            Button::new("models-done")
-                .label("Done")
-                .accessibility_label("Close the list of models")
-                .tooltip("Close the list")
-                .outline()
-                .small()
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx))),
-        );
+    let done = Button::new("models-done")
+        .label("Done")
+        .accessibility_label("Close the list of models")
+        .tooltip("Close the list")
+        .outline()
+        .small()
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx)));
     let list = v_flex()
         .id("models")
-        .size_full()
-        .overflow_y_scroll()
-        .track_scroll(shown.scrolled)
-        .pl(space::S4)
-        // Room for the bar that shows how far the list is scrolled.
-        .pr(space::S5)
-        .pb(space::S4)
         .gap(space::S5)
         .child(
             v_flex()
@@ -359,10 +343,48 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
         .children(shown.more.section(shown.answers, palette, cx))
         .children(plan(shown, palette, cx))
         .child(efforts(shown, palette, cx));
+    above_the_box(
+        label("ANSWER WITH", palette),
+        done,
+        list,
+        shown.scrolled,
+        shown.focus,
+        shown.window,
+        palette,
+    )
+}
+
+/// A list as it stands above the message box in a window of the height
+/// `window`, with its name and the way out at its top.
+pub(super) fn above_the_box(
+    name: Div,
+    done: Button,
+    list: Stateful<Div>,
+    scrolled: &ScrollHandle,
+    focus: &FocusHandle,
+    window: Pixels,
+    palette: Palette,
+) -> AnyElement {
+    let head = h_flex()
+        .flex_none()
+        .justify_between()
+        .px(space::S4)
+        .pt(space::S3)
+        .pb(space::S2)
+        .child(name)
+        .child(done);
+    let list = list
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(scrolled)
+        .pl(space::S4)
+        // Room for the bar that shows how far the list is scrolled.
+        .pr(space::S5)
+        .pb(space::S4);
     v_flex()
-        .track_focus(shown.focus)
+        .track_focus(focus)
         .min_h_0()
-        .max_h(tallest(shown.window))
+        .max_h(tallest(window))
         .mx(space::S7)
         .mb(space::S3)
         .rounded(size::RADIUS)
@@ -378,7 +400,7 @@ pub(super) fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .vertical_scrollbar(shown.scrolled),
+                .vertical_scrollbar(scrolled),
         )
         .into_any_element()
 }
