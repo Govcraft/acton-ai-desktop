@@ -2,12 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use acton_ai::projects::work::{ProjectView, Task, TaskError, TaskNow, TaskView};
+use acton_ai::projects::work::{ProjectView, Settle, Task, TaskError, TaskNow, TaskView};
+use acton_ai::types::ChangeId;
+use acton_ai::worktrees::Change;
 
 use super::chat::TaskChat;
 use super::id::OrderId;
+use crate::diff::Rows;
 use crate::trust::NoFolder;
 
 /// How many outcomes stay to be read.
@@ -37,8 +41,19 @@ pub enum Order {
         /// Whether the person agreed that it goes to somebody new.
         agreed: bool,
     },
-    /// The person is done with a task that has no change to merge.
-    Close(u32),
+    /// Look at what a task changed, and whether it fits.
+    Look(u32),
+    /// Read what differs in one file of a change that was looked at.
+    Read {
+        /// The task.
+        number: u32,
+        /// The change.
+        change: ChangeId,
+        /// The file, as the change names it.
+        path: PathBuf,
+    },
+    /// Do with a task what the person decided. Its agent is stopped first.
+    Settle(u32, Settle),
 }
 
 /// What came of an order that was carried out.
@@ -48,6 +63,19 @@ pub enum Done {
     Task(Box<Task>),
     /// The task's chat is open.
     Open(u32, Box<TaskChat>),
+    /// What a task changed.
+    Looked(Arc<Change>),
+    /// What differs in a file.
+    Read(Arc<Differs>),
+}
+
+/// What differs in one file, ready to be drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Differs {
+    /// Its lines.
+    pub rows: Rows,
+    /// Whether there are more than these.
+    pub is_cut: bool,
 }
 
 /// Why nothing came of an order.

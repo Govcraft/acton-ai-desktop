@@ -134,7 +134,7 @@ fn around_the_chat(asks_kept: bool) -> Vec<Entry> {
             projects::NAME,
             "In the side column: what you work on. Each has a goal, a folder and instructions, and \
              says which agents work on it and which providers may see it. Open one to give its \
-             agents tasks, to answer what they ask and to see what they did.",
+             agents tasks, to answer what they ask, and to see what they changed and merge it.",
         )),
         Some(entry(
             "Settings",

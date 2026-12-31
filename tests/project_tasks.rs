@@ -8,9 +8,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::projects::work::{TaskNow, TaskStage, TaskView};
+use acton_ai::projects::work::{Settle, Task, TaskNow, TaskStage, TaskView};
 use acton_ai::projects::{FoundProject, SaveProjectTo};
+use acton_ai::worktrees::MergeAs;
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
+use acton_ai_desktop::diff::Kind;
 use acton_ai_desktop::engine::{Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::home::Home;
 use acton_ai_desktop::projects::Outcome;
@@ -47,6 +49,10 @@ impl Rig {
         std::fs::write(shop.join("tea.txt"), "green\n")?;
         for args in [
             &["init", "--quiet", "--initial-branch=main"][..],
+            &["config", "user.name", "Dana"],
+            &["config", "user.email", "dana@example.com"],
+            &["config", "core.autocrlf", "false"],
+            &["config", "commit.gpgSign", "false"],
             &["add", "."],
             &["commit", "--quiet", "--message=Tea"],
         ] {
@@ -280,7 +286,7 @@ async fn a_task_asks_in_its_own_chat_and_every_engine_sees_it() -> anyhow::Resul
     // other looks away.
     let same = here.open(number).await?;
     here.leave();
-    let none = here.make(Order::Close(99)).await?;
+    let none = here.make(Order::Settle(99, Settle::Close)).await?;
     assert!(matches!(none, Err(NotDone::Said(_))), "{none:?}");
     there.task(number, |task| task.now == TaskNow::Open).await?;
     same.bridge.intents.send(ChatIntent::Submit {
@@ -315,8 +321,106 @@ async fn a_task_that_nobody_looks_at_is_closed_when_it_is_done() -> anyhow::Resu
     chat_shows(&chat, |view| view.settled.len() == 2).await?;
     work.leave();
     work.task(number, done).await?;
-    let closed = work.make(Order::Close(number)).await?;
+    let closed = work.make(Order::Settle(number, Settle::Close)).await?;
     assert!(matches!(closed, Ok(Done::Task(_))), "{closed:?}");
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_is_said_in_the_moment_the_person_leaves_is_answered() -> anyhow::Result<()> {
+    let rig = Rig::start(vec![Round::text("Green tea.")]).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let number = work.hand_out("What do we sell?", false).await?;
+    work.task(number, answered).await?;
+    let chat = work.open(number).await?;
+    chat_shows(&chat, |view| view.settled.len() == 2).await?;
+
+    // The word that they left may come first: it goes another way.
+    work.leave();
+    chat.bridge.intents.send(ChatIntent::Submit {
+        text: "And tomorrow?".to_owned(),
+    });
+    work.task(number, |task| task.now == TaskNow::AtRest)
+        .await?;
+    assert_eq!(rig.model.requests().len(), 2);
+    let chat = work.open(number).await?;
+    chat_shows(&chat, |view| view.settled.len() == 4).await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_is_looked_at_and_merged_and_another_is_kept() -> anyhow::Result<()> {
+    let edit = json!({"path": "tea.txt", "content": "green\nblack\n"});
+    let rounds = vec![
+        Round::tool_call("one", "write_file", edit),
+        Round::text("We sell black tea."),
+    ];
+    let rig = Rig::start(rounds).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let mut changes = Vec::new();
+    for _ in 0..2 {
+        let number = work.hand_out("Sell black tea", true).await?;
+        work.task(number, answered).await?;
+        let Ok(Done::Looked(change)) = work.make(Order::Look(number)).await? else {
+            anyhow::bail!("task {number} has no change");
+        };
+        let [file] = &*change.files else {
+            anyhow::bail!("{change:?}");
+        };
+        let read = work.make(Order::Read {
+            number,
+            change: change.id.clone(),
+            path: file.path.clone(),
+        });
+        let Ok(Done::Read(differs)) = read.await? else {
+            anyhow::bail!("the file can't be read");
+        };
+        let rows = differs.rows.rows.iter();
+        let rows: Vec<_> = rows.map(|row| (row.kind, row.text.as_str())).collect();
+        assert_eq!(rows, [(Kind::Same, "green"), (Kind::Added, "black")]);
+        changes.push((number, change));
+    }
+
+    let [(first, one), (second, other)] = &*changes else {
+        anyhow::bail!("there are two");
+    };
+    let onto = one.fits.as_ref().map(|into| into.branch.clone());
+    let merge = Settle::Merge {
+        change: one.id.clone(),
+        onto: onto.map_err(|why| anyhow::anyhow!("{why}"))?,
+        how: MergeAs::Commit("Sell black tea".to_owned()),
+    };
+    let merged = work.make(Order::Settle(*first, merge)).await?;
+    let is_merged =
+        |task: &Task| matches!(&task.stage, TaskStage::Merged { branch, .. } if branch == "main");
+    assert!(
+        matches!(&merged, Ok(Done::Task(task)) if is_merged(task)),
+        "{merged:?}"
+    );
+    let tea = std::fs::read_to_string(rig.shop().join("tea.txt"))?;
+    assert_eq!(tea, "green\nblack\n");
+
+    let keep = Settle::KeepAsBranch {
+        change: other.id.clone(),
+        branch: "agents/black-tea".to_owned(),
+        message: "Sell black tea".to_owned(),
+    };
+    let kept = work.make(Order::Settle(*second, keep)).await?;
+    let is_kept = |task: &Task| matches!(task.stage, TaskStage::Kept { .. });
+    assert!(
+        matches!(&kept, Ok(Done::Task(task)) if is_kept(task)),
+        "{kept:?}"
+    );
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())

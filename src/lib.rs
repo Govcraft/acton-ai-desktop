@@ -46,6 +46,7 @@ pub mod chat;
 pub mod checks;
 pub mod console;
 pub mod copies;
+pub mod diff;
 pub mod engine;
 pub mod engines;
 pub mod evals;

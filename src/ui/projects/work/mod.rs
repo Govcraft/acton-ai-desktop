@@ -5,6 +5,8 @@
 //! ([`TasksView`]) and sends back what the person does. What is typed here
 //! and was not sent is kept in [`Drafts`], which outlive the page.
 
+mod change;
+mod change_words;
 mod form;
 mod task;
 mod words;
@@ -16,6 +18,7 @@ use std::sync::Arc;
 use acton_ai::agents::AgentSource;
 use acton_ai::projects::FoundProject;
 use acton_ai::projects::work::{ProjectView, TaskNow, TaskStage, TaskView};
+use acton_ai::types::ChangeId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -32,6 +35,7 @@ use crate::ui::projects::words::{LINE_MAX, folders, sentence};
 use crate::ui::reveal::Reveal;
 use crate::ui::{chrome, sent};
 
+use change::ChangePage;
 use form::Form;
 use task::TaskPage;
 pub(super) use words::count;
@@ -64,6 +68,9 @@ pub(in crate::ui) struct Drafts {
     new: HashMap<Arc<str>, Draft>,
     /// What was typed to the agent of a task.
     said: HashMap<(Arc<str>, u32), String>,
+    /// What the commit of a task's change is to say. It is no message to
+    /// anybody, so nobody is asked before it goes with the app.
+    commits: HashMap<(Arc<str>, u32), String>,
 }
 
 impl Drafts {
@@ -96,6 +103,12 @@ enum Asked {
     Of(u32),
     /// That its chat is shown.
     Open(u32),
+    /// What it changed.
+    Look(u32),
+    /// The lines of a file of its change.
+    Read(u32, ChangeId, PathBuf),
+    /// What the person decided about its change.
+    Settle(u32),
 }
 
 /// A project that is open.
@@ -110,6 +123,8 @@ pub(super) struct Board {
     /// The task that is typed. The list or a task without one.
     form: Option<Form>,
     task: Option<TaskPage>,
+    /// The change of a task, in front of its chat.
+    change: Option<ChangePage>,
     asked: Vec<(OrderId, Asked)>,
     /// The orders that opened the chat of the task, or are to.
     looks: Vec<OrderId>,
@@ -165,6 +180,7 @@ impl Board {
             drafts,
             form: None,
             task: None,
+            change: None,
             asked: Vec::new(),
             looks: Vec::new(),
             news: None,
@@ -181,7 +197,7 @@ impl Board {
 
     /// Whether a chat is shown, which scrolls by itself.
     pub(super) fn fills(&self) -> bool {
-        self.task.as_ref().is_some_and(TaskPage::has_chat)
+        self.change.is_none() && self.task.as_ref().is_some_and(TaskPage::has_chat)
     }
 
     /// What this is open for.
@@ -205,6 +221,10 @@ impl Board {
         if let Some(task) = &self.task {
             drafts.keep_said(&self.key, task.number, task.typed(cx));
         }
+        if let Some(change) = &self.change {
+            let task = (Arc::clone(&self.key), change.number);
+            drafts.commits.insert(task, change.typed(cx));
+        }
         drafts
     }
 
@@ -217,11 +237,15 @@ impl Board {
 
     /// Whether something is in front of the list of tasks.
     pub(super) const fn has_begun(&self) -> bool {
-        self.form.is_some() || self.task.is_some()
+        self.form.is_some() || self.task.is_some() || self.change.is_some()
     }
 
     /// Goes back to the list of tasks. What was typed stays with the page.
     pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.change.is_some() {
+            self.leave_change(window, cx);
+            return;
+        }
         let leaves_a_no = self
             .task
             .as_ref()
@@ -246,6 +270,9 @@ impl Board {
     }
 
     pub(super) fn focus(&self, cx: &App) -> FocusHandle {
+        if self.change.is_some() {
+            return self.rest.clone();
+        }
         let form = self.form.as_ref().map(|form| form.focus(cx));
         let task = || self.task.as_ref().map(|task| task.focus(cx));
         form.or_else(task).unwrap_or_else(|| self.rest.clone())
@@ -269,6 +296,11 @@ impl Board {
 
     fn ask(&mut self, order: Order, asked: Asked) {
         self.news = None;
+        self.ask_quietly(order, asked);
+    }
+
+    /// The same for something that follows from what the person did.
+    fn ask_quietly(&mut self, order: Order, asked: Asked) {
         let id = self.intents.make(&self.key, order);
         if matches!(asked, Asked::Open(_)) {
             self.looks.push(id.clone());
@@ -279,7 +311,9 @@ impl Board {
     /// Whether something is under way with this task.
     fn is_busy(&self, number: u32) -> bool {
         let mut asked = self.asked.iter().map(|(_, asked)| asked);
-        asked.any(|asked| matches!(asked, Asked::Of(it) | Asked::Open(it) if *it == number))
+        asked.any(|asked| {
+            matches!(asked, Asked::Of(it) | Asked::Open(it) | Asked::Settle(it) if *it == number)
+        })
     }
 
     fn take(&mut self, view: TasksView, window: &mut Window, cx: &mut Context<Self>) {
@@ -292,6 +326,7 @@ impl Board {
             }
         }
         self.follow_the_task();
+        self.follow_the_change();
         cx.notify();
     }
 
@@ -315,6 +350,9 @@ impl Board {
                 None => self.tell(words::not_done(&why), true),
             },
             (Asked::Open(number), came) => self.opened(*number, came, window, cx),
+            (Asked::Look(number), came) => self.looked(*number, came, cx),
+            (Asked::Read(..), came) => self.lines_are(asked, came),
+            (Asked::Settle(number), came) => self.settled(*number, came, window, cx),
             (Asked::Of(number), Err(why)) => {
                 let says = words::not_done(&why);
                 match self.task.as_mut().filter(|task| task.number == *number) {
@@ -339,6 +377,9 @@ impl Board {
 
     /// The name of the project and the ways on, which stay in sight.
     pub(super) fn bar(&self, palette: Palette) -> AnyElement {
+        if let Some(change) = &self.change {
+            return self.over_a_change(change, palette);
+        }
         if let Some(task) = &self.task {
             return self.over_a_task(task, palette);
         }
@@ -373,6 +414,10 @@ impl Board {
     pub(super) fn foot(&self, palette: Palette, cx: &App) -> Option<AnyElement> {
         if let Some(form) = &self.form {
             return Some(self.forms_foot(form, palette, cx).into_any_element());
+        }
+        if let Some(change) = &self.change {
+            let foot = self.changes_foot(change, palette, cx);
+            return foot.map(IntoElement::into_any_element);
         }
         self.task
             .as_ref()
@@ -421,6 +466,12 @@ impl Board {
                     cx.notify();
                 }))
         });
+        let has_change = part == words::Part::Answered && change::is_there(view);
+        let changes = has_change.then(|| {
+            button("change", "See the change")
+                .outline()
+                .on_click(self.does(move |this, window, cx| this.show_change(number, window, cx)))
+        });
         v_flex()
             .gap(space::S2)
             .pt(space::S3)
@@ -448,6 +499,7 @@ impl Board {
                             .flex_none()
                             .gap(space::S3)
                             .children(begins)
+                            .children(changes)
                             .child(opens),
                     ),
             )
@@ -543,6 +595,9 @@ impl Render for Board {
         let palette = theme::palette(cx);
         if let Some(form) = &self.form {
             return self.form(form, palette);
+        }
+        if let Some(change) = &self.change {
+            return self.change_body(change, palette);
         }
         match &self.task {
             Some(task) => self.task_body(task, palette, cx),
