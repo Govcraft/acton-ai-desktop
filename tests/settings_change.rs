@@ -765,6 +765,7 @@ async fn another_models_temperature_goes_out_when_that_model_answers() -> Outcom
 
     page.chat.send(ChatIntent::AnswerWith {
         provider: "other".to_owned(),
+        agreed: None,
     });
     page.ask("second").await?;
     assert!(
@@ -776,6 +777,7 @@ async fn another_models_temperature_goes_out_when_that_model_answers() -> Outcom
     // And back: the first model is sent with its own again.
     page.chat.send(ChatIntent::AnswerWith {
         provider: "local".to_owned(),
+        agreed: None,
     });
     page.ask("third").await?;
     assert!(
@@ -962,6 +964,7 @@ async fn a_cap_in_dollars_on_one_provider_holds_that_provider() -> Outcome {
     // The other provider goes on.
     page.chat.send(ChatIntent::AnswerWith {
         provider: "other".to_owned(),
+        agreed: None,
     });
     page.chat.send(ChatIntent::Submit {
         text: "third".to_owned(),

@@ -3,10 +3,11 @@
 use std::path::PathBuf;
 
 use acton_ai::again::NeedsYes;
-use acton_ai::agents::AgentFile;
+use acton_ai::agents::ChosenAgent;
 use acton_ai::case::{EarlierCalls, Expect};
 use acton_ai::input::Unsent;
 use acton_ai::messages::Image;
+use acton_ai::providers::ProviderLocation;
 use acton_ai::types::{BatchId, ConversationId, ProposalId, TurnId};
 use acton_reactive::prelude::*;
 
@@ -76,16 +77,28 @@ pub enum Intent {
     },
     /// Have this provider of the engine answer from the next message on.
     /// The chat stays as it is.
+    ///
+    /// The session takes no chat to a service it has not been sent to unless
+    /// the person agreed. It says so in [`ChatView::not_taken`] then.
+    ///
+    /// [`ChatView::not_taken`]: super::ChatView::not_taken
     AnswerWith {
         /// The engine's name for the provider.
         provider: String,
+        /// Where the person agreed that all of the chat goes. `None` when
+        /// they were not asked.
+        agreed: Option<ProviderLocation>,
     },
     /// Have the chat run as this agent from the next message on, or as none
-    /// any more. A turn that runs goes on as it began. Whether the chat goes
-    /// to another service with that is for the person to know before.
+    /// any more. A turn that runs goes on as it began. An agent can take the
+    /// chat to another service, which needs the person's yes as with
+    /// [`AnswerWith`](Self::AnswerWith).
     RunAs {
-        /// The agent, as its file is now.
-        agent: Option<Box<AgentFile>>,
+        /// The agent, as its file is now, and where that file is.
+        agent: Option<Box<ChosenAgent>>,
+        /// Where the person agreed that all of the chat goes. `None` when
+        /// they were not asked.
+        agreed: Option<ProviderLocation>,
     },
     /// The person leaves the chat before the model they picked could answer.
     /// It takes over when what runs is done, and then has what waits for it,

@@ -34,6 +34,7 @@ use acton_ai::config::conversation::{ConversationChoice, NotChosen, OpensOn};
 use acton_ai::input::{ReadTyped, TypedRead, Unsent, UnsentErrorKind, UnsentKept};
 use acton_ai::memory::claims_a_change_it_did_not_make;
 use acton_ai::prelude::{ActonAI, LimitsChanged};
+use acton_ai::providers::ProviderLocation;
 use acton_ai::record::ContextAt;
 use acton_ai::session::asked::{
     AnswerCall, AnswerSetting, AskedCall, ChatGuarded, GuardChat, SettingAnswer,
@@ -569,13 +570,14 @@ fn of_the_chat(front: &mut ManagedActor<Idle, Front>) {
                 Some(_) => None,
                 None => Some(NotChosen::NoAnswer),
             };
-            actor.model.outbox.chosen(refused.is_none());
+            let pick = actor.model.outbox.chosen(refused.is_none());
             if let Some(why) = refused {
                 tracing::warn!(%why, "the chat did not take a choice");
                 let not_taken = &mut actor.model.known.not_taken;
                 *not_taken = Some(NotTaken {
                     nth: not_taken.as_ref().map_or(1, |last| last.nth + 1),
                     why: Arc::new(why),
+                    pick,
                 });
             }
             let more = send_on(actor);
@@ -1351,15 +1353,17 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             post(actor, Parcel::Resume)
         }
         Intent::Retry => post(actor, Parcel::TryAgain),
-        Intent::AnswerWith { provider } => {
+        Intent::AnswerWith { provider, agreed } => {
             if let Some(choice) = pick(actor, provider) {
-                actor.model.outbox.post_errand(Errand::Choose(choice));
+                let errand = Errand::Choose(choice, agreed.clone());
+                actor.model.outbox.post_errand(errand);
             }
             None
         }
-        Intent::RunAs { agent } => {
+        Intent::RunAs { agent, agreed } => {
             let choice = ConversationChoice::Agent(agent.clone());
-            actor.model.outbox.post_errand(Errand::Choose(choice));
+            let errand = Errand::Choose(choice, agreed.clone());
+            actor.model.outbox.post_errand(errand);
             None
         }
         Intent::TakeOver { next } => {
@@ -1367,13 +1371,13 @@ fn did(actor: &mut Running, intent: &Intent) -> Bundle {
             None
         }
         Intent::Reason { effort } => {
-            let errand = Errand::Choose(ConversationChoice::Effort(*effort));
+            let errand = Errand::Choose(ConversationChoice::Effort(*effort), None);
             actor.model.outbox.post_errand(errand);
             None
         }
         Intent::Vary { temperature } => {
             let temperature = temperature.map(Finite::get);
-            let errand = Errand::Choose(ConversationChoice::Temperature(temperature));
+            let errand = Errand::Choose(ConversationChoice::Temperature(temperature), None);
             actor.model.outbox.post_errand(errand);
             None
         }
@@ -1729,9 +1733,11 @@ fn has(view: &View, row: &EntryId) -> bool {
 fn take_over(actor: &mut Running) {
     let is_done = goes_by_itself(&actor.model);
     let next = actor.model.known.takes_over.take_if(|_| is_done);
-    if let Some(choice) = next.and_then(|next| pick(actor, &next.provider)) {
+    if let Some(next) = next
+        && let Some(choice) = pick(actor, &next.provider)
+    {
         let outbox = &mut actor.model.outbox;
-        outbox.post_errand(Errand::Choose(choice));
+        outbox.post_errand(Errand::Choose(choice, next.agreed));
         outbox.post(Parcel::Resume);
     }
 }
@@ -1778,8 +1784,8 @@ fn send_on(actor: &mut Running) -> Bundle {
                     };
                     front.send(Read { said, attached }).await;
                 }
-                Errand::Choose(choice) => {
-                    let made = choose(session, choice).await;
+                Errand::Choose(choice, agreed) => {
+                    let made = choose(session, choice, agreed).await;
                     front.send(Chosen { made }).await;
                 }
             }
@@ -1820,10 +1826,18 @@ async fn asked_of<R: Request>(
 }
 
 /// Has the session take `choice` for this chat, which keeps it, and says what
-/// came of it.
+/// came of it. It may send all of the chat to the place in `agreed`.
 /// `None` when it did not say.
-async fn choose(session: Option<Session>, choice: ConversationChoice) -> Option<ChoiceMade> {
+async fn choose(
+    session: Option<Session>,
+    choice: ConversationChoice,
+    agreed: Option<ProviderLocation>,
+) -> Option<ChoiceMade> {
     let choose = ChooseForConversation::new(choice);
+    let choose = match agreed {
+        Some(place) => choose.agreed_to(place),
+        None => choose,
+    };
     let made = asked_of(session, choose, CHOICE_WAIT).await;
     match &made {
         Ok(ChoiceMade::UntilClosed { why: Some(why) }) => {

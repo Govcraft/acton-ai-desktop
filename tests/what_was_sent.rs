@@ -202,6 +202,7 @@ async fn how_full_the_chat_is_shows_while_a_turn_runs_and_not_for_another_model(
 
     bridge.intents.send(Intent::AnswerWith {
         provider: "large".to_owned(),
+        agreed: None,
     });
     let view = until(&mut bridge, |view| &*view.answers.provider == "large").await?;
     assert_eq!(view.room, None, "that model was not asked yet");

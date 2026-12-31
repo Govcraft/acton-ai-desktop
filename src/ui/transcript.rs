@@ -608,6 +608,13 @@ pub(super) fn mark(color: Hsla, filled: bool) -> Div {
     }
 }
 
+/// Who gave an answer, for the line under it. A chat can move between agents
+/// and models, so each answer names its own.
+fn who_answered(row: &Row) -> Option<String> {
+    let agent = row.agent.as_deref();
+    format::who_answered(agent, &row.asked_of, row.stand_in.as_deref())
+}
+
 /// What a finished turn took, as one line of Markdown. Code spans are drawn
 /// in the ink color, which is how the record's id stands out.
 fn receipt_line(row: &Row) -> Option<String> {
@@ -615,8 +622,7 @@ fn receipt_line(row: &Row) -> Option<String> {
         (Ending::Complete, Some(receipt)) => Some(
             format::tool_count(&row.tools)
                 .into_iter()
-                // A chat can move between models, so each turn names its own.
-                .chain(format::who_answered(&row.asked_of, row.stand_in.as_deref()))
+                .chain(who_answered(row))
                 .chain([
                     format::receipt(receipt),
                     format!("turn `{}`", format::id_tail(&receipt.turn)),
@@ -668,7 +674,7 @@ fn broke_off(row: &Row, how: &str) -> String {
     let took: Vec<String> = after
         .into_iter()
         .chain(format::tool_count(&row.tools))
-        .chain(format::who_answered(&row.asked_of, row.stand_in.as_deref()))
+        .chain(who_answered(row))
         .chain(row.receipt.as_ref().map(|receipt| {
             // One that was saved before the library said so itself is a
             // least all the same.
