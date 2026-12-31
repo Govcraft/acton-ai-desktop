@@ -322,7 +322,7 @@ pub(super) fn not_copied(servers: &[String], folders: &[PathBuf]) -> Option<Stri
     let servers = servers.iter().map(|name| make_safe(name));
     let folders = folders
         .iter()
-        .map(|path| make_safe(&path.to_string_lossy()));
+        .map(|path| make_safe(&format::as_written(path).to_string_lossy()));
     let all: Vec<String> = servers.chain(folders).collect();
     (!all.is_empty()).then(|| {
         format!(
