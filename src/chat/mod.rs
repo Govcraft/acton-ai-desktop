@@ -18,8 +18,8 @@ pub use intent::Intent;
 pub use look::WasSent;
 pub use proposal::{About, Proposal, Verdict};
 pub use state::{
-    ChatView, Ending, EntryId, LiveView, NotSent, NotTaken, Receipt, Retry, Returned, Role, Row,
-    RunningView, Said, Step, TakesOver, WentWithout,
+    ChatView, Ending, EntryId, GoOnWith, LiveView, NotSent, NotTaken, Receipt, Retry, Returned,
+    Role, Row, RunningView, Said, Step, TakesOver, WentWithout,
 };
 pub use tools::{Answer, ApprovalId, Consent, Progress, Shortened, ToolCall};
 

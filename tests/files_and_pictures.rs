@@ -357,6 +357,7 @@ async fn a_chat_goes_on_after_a_picture_its_model_refuses() -> Outcome {
 
     bridge.intents.send(Intent::AnswerWith {
         provider: "other".to_owned(),
+        agreed: None,
     });
     ask(&bridge, "And you?");
     let view = shown(&mut bridge, ended(6)).await?;

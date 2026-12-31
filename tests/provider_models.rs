@@ -180,6 +180,7 @@ async fn a_model_the_setup_does_not_name_answers_and_is_there_at_the_next_start(
     } = opened.bridge;
     chat.send(Intent::AnswerWith {
         provider: name.to_string(),
+        agreed: None,
     });
     intents.send(catalog::Intent::Used {
         name: Arc::clone(name),
@@ -268,6 +269,7 @@ async fn a_picked_model_joins_again_where_the_file_is_the_commands() -> Outcome 
     assert!(lab.server.requests().is_empty());
     chat.send(Intent::AnswerWith {
         provider: name.to_string(),
+        agreed: None,
     });
     chat.send(Intent::GoOn);
     answered(&mut turns).await?;
@@ -304,6 +306,7 @@ async fn a_model_is_never_written_to_the_commands_own_file() -> Outcome {
     } = opened.bridge;
     chat.send(Intent::AnswerWith {
         provider: name.to_string(),
+        agreed: None,
     });
     intents.send(catalog::Intent::Used { name });
     chat.send(Intent::Submit {
@@ -371,6 +374,7 @@ async fn a_name_that_is_not_on_the_list_answers_all_the_same() -> Outcome {
     } = opened.bridge;
     chat.send(Intent::AnswerWith {
         provider: came.name.to_string(),
+        agreed: None,
     });
     chat.send(Intent::Submit {
         text: "first".to_owned(),

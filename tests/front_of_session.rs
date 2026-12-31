@@ -280,7 +280,11 @@ async fn a_message_goes_to_the_chat_and_its_answer_is_shown() -> Outcome {
 async fn what_the_person_picks_answers_the_next_message() -> Outcome {
     let rig = Rig::start(vec![Round::text("Yes.")], Asked::default()).await?;
     let provider = "other".to_owned();
-    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::AnswerWith {
+        provider,
+        agreed: None,
+    })
+    .await?;
     let effort = Some(ReasoningEffort::High);
     rig.does(Intent::Reason { effort }).await?;
     // The message is sent right behind the picks, and still follows them.
@@ -297,7 +301,11 @@ async fn what_the_person_picks_answers_the_next_message() -> Outcome {
 
     // One the engine does not have is not shown as answering.
     let provider = "nobody".to_owned();
-    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::AnswerWith {
+        provider,
+        agreed: None,
+    })
+    .await?;
     rig.does(Intent::Reason { effort: None }).await?;
     let view = rig.until(|view| view.answers.effort.is_none()).await?;
     assert_eq!(&*view.answers.provider, "other");
@@ -309,7 +317,11 @@ async fn a_message_for_a_model_that_was_not_taken_waits_for_the_person() -> Outc
     let script = vec![Round::text("One."), Round::text("Two.")];
     let rig = Rig::start(script, Asked::default()).await?;
     let provider = "nobody".to_owned();
-    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::AnswerWith {
+        provider,
+        agreed: None,
+    })
+    .await?;
     rig.says("hello").await?;
     let view = rig
         .until(|view| view.queue.is_kept() && view.not_taken.is_some())
@@ -343,7 +355,11 @@ async fn nothing_goes_by_itself_after_a_model_was_not_taken() -> Outcome {
     rig.says("one that waits").await?;
     rig.until(|view| view.queue.waiting().len() == 1).await?;
     let provider = "nobody".to_owned();
-    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::AnswerWith {
+        provider,
+        agreed: None,
+    })
+    .await?;
     rig.does(Intent::Retry).await?;
     rig.does(Intent::SendNext).await?;
     rig.does(Intent::GoOn).await?;
@@ -368,7 +384,11 @@ async fn another_try_behind_a_pick_is_made_by_what_was_picked() -> Outcome {
     rig.says("hello").await?;
     rig.until(rests_with(2)).await?;
     let provider = "other".to_owned();
-    rig.does(Intent::AnswerWith { provider }).await?;
+    rig.does(Intent::AnswerWith {
+        provider,
+        agreed: None,
+    })
+    .await?;
     rig.does(Intent::Retry).await?;
     let view = rig.until(rests_with(4)).await?;
     assert_eq!(&*view.settled[3].text, "Two.");

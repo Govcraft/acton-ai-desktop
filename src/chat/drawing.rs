@@ -897,6 +897,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         made_with: of.made_with.clone(),
         news_of_stand_ins: Arc::clone(&of.news_of_stand_ins),
         asked_of: Arc::from(asked.map_or("", |by| &*by.model)),
+        agent: asked.and_then(|by| by.agent.as_deref()).map(Arc::from),
         stand_in: answer.stand_in.clone(),
         elapsed: answer.elapsed,
         truncated: answer.cut_at_limit,

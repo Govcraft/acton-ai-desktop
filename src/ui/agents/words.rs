@@ -9,8 +9,8 @@ use acton_ai::approval::make_safe;
 use acton_ai::instructions::Standing;
 use acton_ai::providers::ProviderInfo;
 
-use super::choosing::Now;
 use crate::agents::Outcome;
+use crate::agents::state::Now;
 use crate::models::{Offer, Place};
 use crate::trust::shown::one_line;
 use crate::ui::format;
@@ -138,6 +138,16 @@ pub fn may_use(agent: &AgentFile) -> String {
     }
 }
 
+/// That an agent is held to some of the tools, in a few words for the list.
+/// `None` for one that may use them all.
+pub fn held_to(agent: &AgentFile) -> Option<String> {
+    match agent.tools.as_deref()?.len() {
+        0 => Some("no tools".to_owned()),
+        1 => Some("held to 1 tool".to_owned()),
+        tools => Some(format!("held to {tools} tools")),
+    }
+}
+
 /// The choice of no agent.
 pub const NOBODY: &str = "No agent";
 
@@ -150,6 +160,10 @@ pub const HAS_CHANGED: &str = "Its file has changed since this chat took it";
 /// The same where a yes is needed first.
 pub const HAS_CHANGED_AND_ASKS: &str =
     "Its file has changed since this chat took it, and waits for your yes";
+
+/// The same where the person has said no.
+pub const HAS_CHANGED_AND_IS_LEFT_OUT: &str =
+    "Its file has changed since this chat took it, and you left that version out";
 
 /// Whom a chat runs as, beside its model.
 pub fn runs_as(agent: Option<&AgentFile>) -> String {
@@ -166,6 +180,10 @@ pub const fn since(now: Now<'_>) -> Option<&'static str> {
         Now::Another(_) => Some("Its file has changed since. This chat keeps it as it was."),
         Now::Asks(_) => Some(
             "Its file has changed since, and waits for your yes. This chat keeps it as it was.",
+        ),
+        Now::LeftOut(_) => Some(
+            "Its file has changed since, and you left that version out. This chat keeps it as it \
+             was.",
         ),
         Now::Gone => Some("Its file can't be found any more. This chat keeps it as it was."),
     }
@@ -362,8 +380,12 @@ mod tests {
         assert_eq!(may_use(&agent), "May use every tool the chat has");
         agent.tools = Some(Vec::new());
         assert_eq!(may_use(&agent), "May use no tools");
+        assert_eq!(held_to(&agent).as_deref(), Some("no tools"));
         agent.tools = Some(vec!["grep".to_owned(), "glob".to_owned()]);
         assert_eq!(may_use(&agent), "May use grep, glob");
+        assert_eq!(held_to(&agent).as_deref(), Some("held to 2 tools"));
+        agent.tools = None;
+        assert_eq!(held_to(&agent), None);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_ai::again::follow::Batch;
-use acton_ai::agents::{AgentFile, FoundAgent};
+use acton_ai::agents::{ChosenAgent, FoundAgent};
 use acton_ai::agreements::{Answer as FileAnswer, FileShown};
 use acton_ai::attention::Standing as Stood;
 use acton_ai::config::conversation::NotChosen;
@@ -17,6 +17,7 @@ use acton_ai::mention::{FilesFound, Pick, Put, ReadPaste};
 use acton_ai::messages::Image;
 use acton_ai::pictures::{Feed, Pictures};
 use acton_ai::prelude::Remedy;
+use acton_ai::providers::ProviderLocation;
 use acton_ai::record::HistoryRoom;
 use acton_ai::session::choices::ChatSettings;
 use acton_ai::session::note::{AnsweredBy, Dollars, Sent};
@@ -56,6 +57,7 @@ use super::drops::{self, Pasted};
 use super::escape::Layer;
 use super::facts::FactsPanel;
 use super::found::{self, Finding, Found};
+use super::going::{self, Going, NextModel, Picked, Yes};
 use super::in_the_way;
 use super::kept::{self, KeptPage};
 use super::leaving::{self, Other, Stakes};
@@ -90,8 +92,8 @@ use crate::caps::Caps;
 use crate::catalog::{self, Again, Catalog, Stands as Joins, Typed, Wanted};
 use crate::chat::state::{Answers, OPENS_AFTER};
 use crate::chat::{
-    Answer, ApprovalId, Back, Came, ChatView, Checking, EntryId, Intent, NotTaken, Queue, Returned,
-    Stands as Checked, Step, TakesOver, ToolCall, Verdict, WasSent, Went, Which,
+    Answer, ApprovalId, Back, Came, ChatView, Checking, EntryId, GoOnWith, Intent, NotTaken, Queue,
+    Returned, Stands as Checked, Step, TakesOver, ToolCall, Verdict, WasSent, Went, Which,
 };
 use crate::engine::{self, Engine, Next, Opened};
 use crate::engines::{EnginesNow, Loses, Questions};
@@ -478,8 +480,8 @@ struct Waiting {
     provider: String,
     /// What the person knows it as.
     name: String,
-    /// What the person agreed the chat gives up for it.
-    gives_up: Own,
+    /// What the person agreed to for it.
+    yes: Yes,
 }
 
 impl From<&TakesOver> for Waiting {
@@ -487,7 +489,10 @@ impl From<&TakesOver> for Waiting {
         Self {
             provider: next.provider.to_string(),
             name: next.name.to_string(),
-            gives_up: next.gives_up,
+            yes: Yes {
+                gives_up: next.gives_up,
+                goes_to: next.agreed.clone(),
+            },
         }
     }
 }
@@ -498,18 +503,6 @@ struct Handed {
     /// What the chat gave up for it. It gets that back if the model does
     /// not take over.
     gave_up: Own,
-}
-
-/// A model the person picked, and what they have to know before it answers.
-struct NextModel {
-    offer: Offer,
-    means: Move,
-}
-
-/// What the person picked for the chat that they are asked about first.
-enum Picked {
-    Model(NextModel),
-    Agent(Box<NextAgent>),
 }
 
 /// A way through the message box and the earlier messages.
@@ -797,7 +790,7 @@ pub struct ChatWindow {
     account: Option<Entity<AccountPanel>>,
     /// The model the person picked, while the window asks whether the chat
     /// may go on with it, for all that this means.
-    asking: Option<Picked>,
+    asking: Option<Going>,
     /// Where the window says what the person does about the saved chats.
     library: LibraryIntents,
     /// The saved chats, as the library last published them.
@@ -1460,7 +1453,7 @@ impl ChatWindow {
         this.has_checked(view.check.as_ref(), window, cx);
         this.bring_back_a_setting(window, cx);
         // What came of the chat while the person was elsewhere.
-        this.hear_what_was_not_taken(view.not_taken.as_ref());
+        this.hear_what_was_not_taken(view.not_taken.as_ref(), cx);
         this.get_back(&view.returned, window, cx);
         if this.queued.is_some() {
             // Whoever builds the window listens to it by then.
@@ -1700,7 +1693,10 @@ impl ChatWindow {
         self.queued = line.map(|line| Waiting {
             provider: line.offer.provider.clone(),
             name: line.offer.name.clone(),
-            gives_up: agreed.gives_up,
+            yes: Yes {
+                gives_up: agreed.gives_up,
+                goes_to: None,
+            },
         });
         // What waits is kept for that model already.
         self.pausing = self.queued.is_some();
@@ -1897,10 +1893,11 @@ impl ChatWindow {
         let line = menu.after_waiting(&waited.provider);
         let is_there = line.is_ok_and(|line| line.standing == Standing::Ready);
         TakesOver {
-            by_itself: is_there && waited.gives_up == Own::default(),
+            by_itself: is_there && waited.yes.gives_up == Own::default(),
             provider: waited.provider.into(),
             name: waited.name.into(),
-            gives_up: waited.gives_up,
+            gives_up: waited.yes.gives_up,
+            agreed: waited.yes.goes_to,
         }
     }
 
@@ -2552,16 +2549,23 @@ impl ChatWindow {
         // It answers already, and only the record of the pick changes.
         self.again = None;
         if let Some(line) = self.menu().answering() {
-            self.keep_what_answers(&line.offer, cx);
+            self.keep_what_answers(&line.offer, None, cx);
         }
         cx.notify();
     }
 
     /// Has the chat keep the model that answers in it, and new chats start
-    /// with it. It may answer in the place of another one until now.
-    fn keep_what_answers(&self, offer: &Offer, cx: &mut Context<Self>) {
+    /// with it. It may answer in the place of another one until now, and then
+    /// the chat goes there with that, if the person `agreed`.
+    fn keep_what_answers(
+        &self,
+        offer: &Offer,
+        agreed: Option<ProviderLocation>,
+        cx: &mut Context<Self>,
+    ) {
         self.intents.send(Intent::AnswerWith {
             provider: offer.provider.clone(),
+            agreed: going::may_go(agreed, offer, &self.running),
         });
         cx.emit(Answering(offer.choice()));
     }
@@ -2574,7 +2578,8 @@ impl ChatWindow {
         if before.is_some_and(|(again, _)| again.is_left())
             && let Some(line) = self.menu().answering()
         {
-            self.keep_what_answers(&line.offer, cx);
+            let agreed = self.running.sends_to(&line.offer);
+            self.keep_what_answers(&line.offer, agreed, cx);
         }
         self.more.picked_another();
         self.go_on();
@@ -2733,7 +2738,8 @@ impl ChatWindow {
     /// answer here and which tools there are.
     fn come_to_the_agents(&self, cx: &mut Context<Self>) {
         let there = self.can_answer();
-        let tools = self.tools.names();
+        let tools = self.of_the_chat.tools.iter();
+        let tools = tools.map(|name| Arc::from(name.as_str())).collect();
         self.agents
             .update(cx, |agents, cx| agents.come_to(there, tools, cx));
     }
@@ -3370,36 +3376,74 @@ impl ChatWindow {
         };
         let means = moving::moving(&chat, &line.offer, &self.running);
         if means.asks() {
-            self.leave_focus = cx.focus_handle();
-            self.asking = Some(Picked::Model(NextModel {
-                offer: line.offer.clone(),
-                means,
-            }));
-            cx.notify();
+            let goes = means.elsewhere.then(|| self.running.sends_to(&line.offer));
+            self.ask(
+                Going::new(Picked::Model(Box::new(NextModel {
+                    offer: line.offer.clone(),
+                    means,
+                    to: goes.flatten(),
+                }))),
+                cx,
+            );
         } else {
-            self.hand_to(line, Own::default(), false, cx);
+            self.hand_to(line, Yes::default(), false, cx);
         }
+    }
+
+    /// Puts a question about where the chat goes over the message box.
+    fn ask(&mut self, question: Going, cx: &mut Context<Self>) {
+        self.leave_focus = cx.focus_handle();
+        self.asking = Some(question);
+        cx.notify();
+    }
+
+    /// Puts away the list the person picked from, while they are asked about
+    /// the pick: it would stand over the question, with other picks in it.
+    /// The keyboard goes to the message box if it was in there.
+    pub(super) fn make_room_for_the_question(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asking.is_none() || !(self.listing || self.whom.open) {
+            return;
+        }
+        let was_there = [&self.models_focus, &self.whom.focus]
+            .into_iter()
+            .any(|list| list.contains_focused(window, cx));
+        self.listing = false;
+        self.whom.open = false;
+        if was_there {
+            self.focus_the_box(window, cx);
+        }
+        cx.notify();
     }
 
     /// The person's answer to whether the chat may go on with the model
     /// they picked.
     fn settle(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picked) = self.asking.take() else {
+        let Some(question) = self.asking.take() else {
             return;
         };
         self.focus_the_box(window, cx);
         cx.notify();
-        let NextModel { offer, means } = match picked {
+        // What was sent for a pick the chat refused waits there, and is what
+        // the person says yes for.
+        let sends = send && question.refused && self.not_made.is_some();
+        let next = match question.picked {
             Picked::Model(next) => next,
             Picked::Agent(next) => {
                 if send {
-                    self.runs_as(next.agent);
+                    self.runs_as(next.agent, Some(next.to));
+                }
+                if sends {
+                    self.intents.send(Intent::SendNext);
                 }
                 return;
             }
         };
         if !send {
-            if self.is_kept_for(&offer) {
+            if self.is_kept_for(&next.offer) {
                 self.stay_away(cx);
             } else {
                 // The model that joins again may be there by now.
@@ -3408,15 +3452,23 @@ impl ChatWindow {
             return;
         }
         // What picking it does may have changed while the question stood.
-        if let Some(line) = self.menu().line(&offer.provider) {
-            self.hand_to(line, means.refused, true, cx);
+        if let Some(line) = self.menu().line(&next.offer.provider) {
+            self.hand_to(line, next.yes(), true, cx);
+        }
+        if sends && self.handed.is_some() {
+            self.intents.send(Intent::SendNext);
         }
     }
 
     /// The person has the chat run as `agent`, or as none any more. They are
     /// asked first where that takes the whole chat somewhere else: they may
     /// know the agent, and not where it answers.
-    pub(super) fn run_as(&mut self, agent: Option<&AgentFile>, cx: &mut Context<Self>) {
+    pub(super) fn run_as(
+        &mut self,
+        agent: Option<ChosenAgent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // As with a model, a chat that is on its way here comes first.
         if self.fetching || self.leaving.is_some() {
             return;
@@ -3425,27 +3477,32 @@ impl ChatWindow {
         self.closing = false;
         let settings = &self.of_the_chat;
         let goes = (!self.turns.is_empty())
-            .then(|| settings.sent_elsewhere_as(agent, &self.running.listed))
+            .then(|| {
+                settings.sent_elsewhere_as(
+                    agent.as_ref().map(|chosen| &chosen.agent),
+                    &self.running.listed,
+                )
+            })
             .flatten();
-        self.asking = goes.map(|location| {
-            let was = settings.own.agent().map(|was| was.name.clone());
-            Picked::Agent(Box::new(NextAgent {
-                agent: agent.cloned(),
-                was,
-                place: models::Place::of(&location),
-            }))
-        });
-        if self.asking.is_some() {
-            self.leave_focus = cx.focus_handle();
-        } else {
-            self.runs_as(agent.cloned());
-        }
-        cx.notify();
+        let Some(to) = goes else {
+            self.asking = None;
+            self.runs_as(agent, None);
+            cx.notify();
+            return;
+        };
+        let next = NextAgent {
+            agent,
+            was: settings.own.agent().map(|was| was.name.clone()),
+            place: Place::of(&to),
+            to,
+        };
+        self.ask(Going::new(Picked::Agent(Box::new(next))), cx);
+        self.make_room_for_the_question(window, cx);
     }
 
-    fn runs_as(&self, agent: Option<AgentFile>) {
+    fn runs_as(&self, agent: Option<ChosenAgent>, agreed: Option<ProviderLocation>) {
         let agent = agent.map(Box::new);
-        self.intents.send(Intent::RunAs { agent });
+        self.intents.send(Intent::RunAs { agent, agreed });
     }
 
     /// Hands the chat to a model, the way its line says. What the model
@@ -3455,16 +3512,19 @@ impl ChatWindow {
     /// A model that takes another engine ends the asking of kept questions,
     /// and what came of it goes too. The person is asked about that first,
     /// unless they `agreed` to it.
-    fn hand_to(&mut self, line: &Line, gives_up: Own, agreed: bool, cx: &mut Context<Self>) {
+    fn hand_to(&mut self, line: &Line, yes: Yes, agreed: bool, cx: &mut Context<Self>) {
         if !agreed && line.standing == Standing::Restart && self.kept_goes(cx).is_some() {
-            self.leave_focus = cx.focus_handle();
-            self.asking = Some(Picked::Model(NextModel {
-                offer: line.offer.clone(),
-                means: Move {
-                    refused: gives_up,
-                    ..Move::default()
-                },
-            }));
+            self.ask(
+                Going::new(Picked::Model(Box::new(NextModel {
+                    offer: line.offer.clone(),
+                    means: Move {
+                        refused: yes.gives_up,
+                        ..Move::default()
+                    },
+                    to: yes.goes_to,
+                }))),
+                cx,
+            );
             // What waited for the model waits for the answer to this.
             if std::mem::take(&mut self.pausing) {
                 self.intents.send(Intent::Hold);
@@ -3499,7 +3559,7 @@ impl ChatWindow {
                 self.queued = Some(Waiting {
                     provider: line.offer.provider.clone(),
                     name: line.offer.name.clone(),
-                    gives_up,
+                    yes,
                 });
                 // What the person sends from here on, and what waits
                 // already, is for the model they picked.
@@ -3507,24 +3567,25 @@ impl ChatWindow {
                 self.intents.send(Intent::Pause);
             }
             Standing::Answering => {
-                self.keep_what_answers(&line.offer, cx);
+                self.keep_what_answers(&line.offer, yes.goes_to, cx);
                 self.go_on();
             }
             Standing::Blocked(_) => self.go_on(),
             Standing::Ready => {
                 told();
-                if gives_up.effort.is_some() {
+                if yes.gives_up.effort.is_some() {
                     self.intents.send(Intent::Reason { effort: None });
                 }
-                if gives_up.temperature.is_some() {
+                if yes.gives_up.temperature.is_some() {
                     self.intents.send(Intent::Vary { temperature: None });
                 }
                 self.handed = Some(Handed {
                     offer: line.offer.clone(),
-                    gave_up: gives_up,
+                    gave_up: yes.gives_up,
                 });
                 self.intents.send(Intent::AnswerWith {
                     provider: line.offer.provider.clone(),
+                    agreed: going::may_go(yes.goes_to, &line.offer, &self.running),
                 });
                 self.more.used(&line.offer.provider);
                 if !had {
@@ -3539,7 +3600,7 @@ impl ChatWindow {
                 told();
                 self.leaving = Some(Agreed {
                     choice: line.offer.choice(),
-                    gives_up,
+                    gives_up: yes.gives_up,
                 });
                 self.intents.send(Intent::HandOver);
             }
@@ -3596,7 +3657,7 @@ impl ChatWindow {
             return;
         };
         match self.menu().after_waiting(&waited.provider) {
-            Ok(line) => self.hand_to(line, waited.gives_up, false, cx),
+            Ok(line) => self.hand_to(line, waited.yes, false, cx),
             // What waits was for that model, so the person says whether
             // it goes to the one that answers.
             Err(why) => {
@@ -3608,22 +3669,63 @@ impl ChatWindow {
     }
 
     /// The chat did not take what the person picked last, so what answered
-    /// goes on answering. The window says why, unless that stands with the
-    /// messages that were meant for the model.
-    fn hear_what_was_not_taken(&mut self, last: Option<&NotTaken>) {
+    /// goes on answering. Where all that is missing is their yes to the place
+    /// it goes to, they are asked for it. Otherwise the window says why,
+    /// unless that stands with the messages that were meant for the model.
+    fn hear_what_was_not_taken(&mut self, last: Option<&NotTaken>, cx: &mut Context<Self>) {
         if let Some(last) = last.filter(|last| last.nth != self.not_taken) {
             self.not_taken = last.nth;
-            let of_a_model = format::refuses_a_model(&last.why);
+            let of_a_model = matches!(last.pick, Some(GoOnWith::Model(_)));
             let handed = of_a_model.then(|| self.handed.take()).flatten();
-            if let Some(handed) = &handed {
-                self.give_back(handed.gave_up);
+            let gave_up = handed.as_ref().map(|handed| handed.gave_up);
+            let gave_up = gave_up.unwrap_or_default();
+            self.give_back(gave_up);
+            if !self.asks_after_a_refusal(last, gave_up, cx) {
+                let name = handed.as_ref().map(|handed| handed.offer.name.as_str());
+                self.missed = Some(format::not_taken(name, &last.why));
             }
-            let name = handed.as_ref().map(|handed| handed.offer.name.as_str());
-            self.missed = Some(format::not_taken(name, &last.why));
         }
         if self.not_made.is_some() {
             self.missed = None;
         }
+    }
+
+    /// Asks the person about a pick the chat did not take for want of their
+    /// yes. Whether it did: another question or a chat that is on its way
+    /// here comes first, and they can pick again.
+    fn asks_after_a_refusal(
+        &mut self,
+        last: &NotTaken,
+        gave_up: Own,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_busy = self.fetching
+            || self.leaving.is_some()
+            || self.opening.is_some()
+            || self.closing
+            || self.asking.is_some();
+        if is_busy {
+            return false;
+        }
+        let offers = self.menu().lines.into_iter().map(|line| line.offer);
+        let was = self.of_the_chat.own.agent().map(|was| was.name.as_str());
+        let Some(picked) = going::after_a_refusal(last, gave_up, was, offers) else {
+            return false;
+        };
+        self.ask(
+            Going {
+                picked,
+                refused: true,
+                opens: Instant::now() + OPENS_AFTER,
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OPENS_AFTER).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        true
     }
 
     /// Takes over what the chat is held to, and what can be typed about a
@@ -4279,9 +4381,11 @@ impl ChatWindow {
                 );
             return Some(Self::question(self.stakes(cx).said(), leave, stay, palette));
         }
-        let NextModel { offer, means } = match self.asking.as_ref()? {
-            Picked::Model(next) => next,
-            Picked::Agent(next) => return Some(self.agent_question(next, palette, cx)),
+        let question = self.asking.as_ref()?;
+        let is_open = question.is_open(Instant::now());
+        let NextModel { offer, means, .. } = match &question.picked {
+            Picked::Model(next) => &**next,
+            Picked::Agent(next) => return Some(self.agent_question(next, is_open, palette, cx)),
         };
         let menu = self.menu();
         let line = menu.line(&offer.provider);
@@ -4299,6 +4403,7 @@ impl ChatWindow {
             .track_focus(&self.leave_focus)
             .label(yes)
             .small()
+            .disabled(!is_open)
             .on_click(cx.listener(|this, _, window, cx| this.settle(true, window, cx)));
         // With a model still on its way, a no is no word on which answers.
         let stays = if self.kept_for().is_some() && !self.is_kept_for(offer) {
@@ -4310,21 +4415,30 @@ impl ChatWindow {
             .label(stays)
             .outline()
             .small()
+            .disabled(!is_open)
             .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
         Some(Self::question(said, send, stay, palette))
     }
 
     /// The question before the chat goes elsewhere for an agent.
-    fn agent_question(&self, next: &NextAgent, palette: Palette, cx: &Context<Self>) -> Div {
+    fn agent_question(
+        &self,
+        next: &NextAgent,
+        is_open: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let send = Button::new("leave-send")
             .track_focus(&self.leave_focus)
             .label("Send the chat there")
             .small()
+            .disabled(!is_open)
             .on_click(cx.listener(|this, _, window, cx| this.settle(true, window, cx)));
         let stay = Button::new("leave-stay")
             .label("Leave it as it is")
             .outline()
             .small()
+            .disabled(!is_open)
             .on_click(cx.listener(|this, _, window, cx| this.settle(false, window, cx)));
         Self::question([next.question(self.turns.len())], send, stay, palette)
     }
@@ -4532,7 +4646,8 @@ impl ChatWindow {
         self.hear_of_the_kept(view.unsent.trouble.as_ref());
         self.picking = view.choosing;
         self.not_made.clone_from(&view.not_made);
-        self.hear_what_was_not_taken(view.not_taken.as_ref());
+        self.hear_what_was_not_taken(view.not_taken.as_ref(), cx);
+        self.make_room_for_the_question(window, cx);
         self.follow_the_guard(view);
         self.receive(window, cx);
         self.get_back(&view.returned, window, cx);

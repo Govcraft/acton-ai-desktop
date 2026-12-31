@@ -9,10 +9,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_ai::config::conversation::NotChosen;
+use acton_ai::agents::ChosenAgent;
+use acton_ai::config::conversation::{ConversationChoice, NotChosen};
 use acton_ai::llm::StoodIn;
 use acton_ai::messages::Image;
 use acton_ai::prelude::Remedy;
+use acton_ai::providers::ProviderLocation;
 use acton_ai::record::{ContextAt, HistoryRoom, SetupNews};
 use acton_ai::session::choices::ChatSettings;
 use acton_ai::session::note::{Agents, AnsweredBy, Bill, Dollars, TokenCap, TurnSources};
@@ -77,6 +79,7 @@ impl Row {
             unseen: None,
             made_with: None,
             asked_of: Arc::default(),
+            agent: None,
             stand_in: None,
             news_of_stand_ins: Arc::default(),
             elapsed: None,
@@ -222,6 +225,8 @@ pub struct Row {
     /// The model an answer was asked of, however it ended. Empty where it
     /// is not known.
     pub asked_of: Arc<str>,
+    /// The agent the chat ran as for an answer, by name.
+    pub agent: Option<Arc<str>>,
     /// Who gave the answer in the place of that model, when its provider
     /// could not and the next one of its failover chain did.
     pub stand_in: Option<Arc<AnsweredBy>>,
@@ -443,14 +448,43 @@ pub enum NotSent {
     Refused,
 }
 
-/// A model or an effort the person picked that the chat did not take. What
-/// answered before goes on answering.
+/// What the person picked that the chat did not take. What answered before
+/// goes on answering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotTaken {
     /// Tells two of them apart that say the same.
     pub nth: usize,
     /// The engine's reason.
     pub why: Arc<NotChosen>,
+    /// Whom the chat would have gone on with. `None` for an effort or a
+    /// temperature.
+    pub pick: Option<GoOnWith>,
+}
+
+/// Whom the person picked for a chat to go on with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoOnWith {
+    /// A model, by the engine's name for its provider.
+    Model(Arc<str>),
+    /// An agent, or none any more.
+    Agent(Option<Arc<ChosenAgent>>),
+}
+
+impl GoOnWith {
+    /// What was picked with `choice`. `None` for what changes nothing about
+    /// whom a message is for.
+    #[must_use]
+    pub fn of(choice: ConversationChoice) -> Option<Self> {
+        match choice {
+            ConversationChoice::Provider(chosen) => {
+                chosen.map(|chosen| Self::Model(chosen.name.into()))
+            }
+            ConversationChoice::Agent(agent) => {
+                Some(Self::Agent(agent.map(|agent| Arc::from(*agent))))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A model the person picked while an answer arrived. It answers what waits
@@ -463,6 +497,9 @@ pub struct TakesOver {
     pub name: Arc<str>,
     /// What the person agreed the chat gives up for it.
     pub gives_up: Own,
+    /// Where they agreed that all of the chat goes for it, if they were
+    /// asked.
+    pub agreed: Option<ProviderLocation>,
     /// Whether it can do so while nobody is there: this engine has it, and
     /// the chat gives nothing up. Otherwise it waits for the person.
     pub by_itself: bool,
@@ -493,8 +530,7 @@ pub struct ChatView {
     /// Why the chat did not move to the model the person picked, while
     /// messages are held that were meant for it.
     pub not_made: Option<Arc<NotChosen>>,
-    /// The last model or effort the person picked that the chat did not
-    /// take.
+    /// The last thing the person picked that the chat did not take.
     pub not_taken: Option<NotTaken>,
     /// The messages the chat did not take, oldest first. It only grows, so
     /// a reader takes up what is behind the ones it knows.

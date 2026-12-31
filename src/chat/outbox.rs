@@ -23,11 +23,12 @@
 use std::collections::VecDeque;
 
 use acton_ai::config::conversation::ConversationChoice;
+use acton_ai::providers::ProviderLocation;
 use acton_ai::session::asked::{AnswerCall, AnswerSetting};
 use acton_ai::session::chat::Submit;
 use acton_ai::session::row::Question;
 
-use super::state::EntryId;
+use super::state::{EntryId, GoOnWith};
 use crate::plan_first::Guard;
 
 /// One message to the session that needs nothing more.
@@ -55,8 +56,9 @@ pub(super) enum Errand {
     Look(Question),
     /// Read the pictures this message names.
     Read(Question),
-    /// Have the session take this choice.
-    Choose(ConversationChoice),
+    /// Have the session take this choice, which may send all of the chat to
+    /// the place the person agreed to, if they were asked.
+    Choose(ConversationChoice, Option<ProviderLocation>),
 }
 
 /// A place in the outbox.
@@ -179,14 +181,18 @@ impl Outbox {
 
     /// The session took the choice, or did not. The last model or agent that
     /// was picked is the one that counts, and an effort changes nothing about
-    /// whom a message is for.
-    pub(super) fn chosen(&mut self, taken: bool) {
-        if let Some(Item::First(Errand::Choose(
-            ConversationChoice::Provider(_) | ConversationChoice::Agent(_),
-        ))) = self.end()
-        {
+    /// whom a message is for. Says what was picked that way.
+    pub(super) fn chosen(&mut self, taken: bool) -> Option<GoOnWith> {
+        let Some(Item::First(Errand::Choose(choice, _))) = self.end() else {
+            return None;
+        };
+        if matches!(
+            choice,
+            ConversationChoice::Provider(_) | ConversationChoice::Agent(_)
+        ) {
             self.refused = !taken;
         }
+        GoOnWith::of(choice)
     }
 
     /// Takes away the errand that ran. `None` when none did.
@@ -227,11 +233,11 @@ mod tests {
     }
 
     fn effort() -> Errand {
-        Errand::Choose(ConversationChoice::Effort(None))
+        Errand::Choose(ConversationChoice::Effort(None), None)
     }
 
     fn model() -> Errand {
-        Errand::Choose(ConversationChoice::Provider(None))
+        Errand::Choose(ConversationChoice::Provider(None), None)
     }
 
     fn message() -> Parcel {
@@ -295,7 +301,7 @@ mod tests {
 
     #[test]
     fn a_message_for_an_agent_that_was_not_taken_is_held() {
-        let agent = || Errand::Choose(ConversationChoice::Agent(None));
+        let agent = || Errand::Choose(ConversationChoice::Agent(None), None);
         for (taken, goes) in [
             (true, &["submit"][..]),
             (false, &["pause", "submit", "hold", "resume"]),

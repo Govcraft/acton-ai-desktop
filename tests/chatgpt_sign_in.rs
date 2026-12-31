@@ -915,6 +915,9 @@ async fn a_chat_on_this_machine_moves_to_a_model_of_the_plan_and_keeps_its_turns
         &from.offer.place
     ));
 
+    let agreed = opened.running.sends_to(&to.offer);
+    assert!(agreed.is_some(), "the place a yes agrees to is known");
+
     let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
     intents.send(Intent::Submit {
         text: "Hello?".to_owned(),
@@ -929,6 +932,7 @@ async fn a_chat_on_this_machine_moves_to_a_model_of_the_plan_and_keeps_its_turns
 
     intents.send(Intent::AnswerWith {
         provider: on_plan.clone(),
+        agreed,
     });
     intents.send(Intent::Submit {
         text: "And you?".to_owned(),
@@ -985,12 +989,24 @@ async fn a_spend_cap_keeps_the_plans_models_out_and_the_setups_model_still_start
     );
 
     // A pick that got past the window all the same changes nothing, and
-    // what was meant for that model waits until the person sends it.
+    // what was meant for that model waits until the person sends it. As in
+    // the window, what is sent for a model that is still to come is kept:
+    // else it would go to the one that answers whenever the refusal is
+    // quicker than the message.
     let acton_ai_desktop::bridge::Bridge { intents, mut feed } = opened.bridge;
-    intents.send(Intent::AnswerWith { provider: on_plan });
+    intents.send(Intent::Pause);
+    intents.send(Intent::AnswerWith {
+        provider: on_plan,
+        agreed: None,
+    });
     intents.send(Intent::Submit {
         text: "Hello?".to_owned(),
     });
+    said(&mut feed, "the refusal", |view| {
+        view.not_taken.is_some() && !view.queue.is_empty()
+    })
+    .await?;
+    intents.send(Intent::Hold);
     said(&mut feed, "the message that waits", |view| {
         view.queue.is_held() && !view.queue.is_empty()
     })
@@ -1188,6 +1204,7 @@ async fn one_cap_on_the_sign_in_holds_every_model_of_the_plan() -> Outcome {
     // The second answer passes the cap, through the other provider.
     intents.send(Intent::AnswerWith {
         provider: "plan".to_owned(),
+        agreed: None,
     });
     ask("And again?");
     said(&mut feed, "a second answer", |view| {
@@ -1201,6 +1218,7 @@ async fn one_cap_on_the_sign_in_holds_every_model_of_the_plan() -> Outcome {
     let sent = stand_in.with(|service| service.bearers.len());
     intents.send(Intent::AnswerWith {
         provider: from_the_list,
+        agreed: None,
     });
     ask("Once more?");
     let view = said(&mut feed, "a refusal", |view| {

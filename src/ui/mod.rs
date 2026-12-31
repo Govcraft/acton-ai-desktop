@@ -26,6 +26,7 @@ mod facts;
 mod first_model;
 mod format;
 mod found;
+mod going;
 mod guidance;
 mod help;
 mod in_the_way;

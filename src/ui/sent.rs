@@ -9,6 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use acton_ai::agents::RanAs;
 use acton_ai::approval::make_safe;
 use acton_ai::record::{
     ContextAt, ContextCarried, ContextFigures, ContextLost, ContextSent, HistoryRoom, PartSize,
@@ -24,9 +25,13 @@ use super::format;
 use super::window::ChatWindow;
 use crate::chat::WasSent;
 use crate::theme::{Palette, Type, Typeset as _, size, space};
+use crate::trust::shown::one_line;
 
 /// The page's name, which the button that opens it has too.
 pub const NAME: &str = "What the model was sent";
+
+/// How much of an agent's name is shown.
+const NAME_MAX: usize = 60;
 
 /// One thing the model no longer had.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +89,15 @@ pub fn which(request: usize) -> String {
             format::count(whole(more))
         ),
     }
+}
+
+/// Whom the chat ran as in that turn, before the sentence on its requests.
+#[must_use]
+pub fn sent_as(agent: Option<&RanAs>) -> Option<String> {
+    agent.map(|agent| {
+        let name = one_line(&agent.name, NAME_MAX);
+        format!("The chat ran as {name}, version …{}.", agent.id.short())
+    })
 }
 
 /// Why there are no figures of a turn. `None` when there are.
@@ -474,6 +488,7 @@ fn drawn(figures: &ContextFigures, palette: Palette) -> Vec<Div> {
                 )
         }));
     [
+        sent_as(figures.agent.as_ref()).map(|says| quiet(says, palette)),
         Some(quiet(which(figures.request), palette)),
         Some(section("WHAT IT NO LONGER HAD", gone, palette)),
         Some(section("WHAT THE REQUEST CARRIED", sizes, palette)),
@@ -581,6 +596,8 @@ fn row(part: &Part, color: gpui_kit::Hsla) -> Div {
 mod tests {
     use acton_ai::record::{LeftOut, Summarized};
     use serde_json::json;
+
+    use acton_ai::agents::AgentFile;
 
     use super::*;
 
@@ -717,6 +734,10 @@ mod tests {
     fn the_page_says_which_request_it_shows() {
         assert!(which(1).contains("once"));
         assert!(which(3).contains("3 times"));
+        assert_eq!(sent_as(None), None);
+        let agent = RanAs::new(&AgentFile::new("reviewer", "Looks."), None);
+        let says = sent_as(Some(&agent)).expect("whom it ran as");
+        assert!(says.starts_with("The chat ran as reviewer, version …"));
     }
 
     #[test]

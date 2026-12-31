@@ -435,6 +435,20 @@ pub struct Running {
 }
 
 impl Running {
+    /// Where the engine sends what `offer` is asked, for a person who agreed
+    /// to the place it was shown with. `None` when the engine does not have
+    /// it, or sends that somewhere else by now.
+    #[must_use]
+    pub fn sends_to(&self, offer: &Offer) -> Option<ProviderLocation> {
+        let mut listed = self.listed.iter();
+        let info = listed.find(|info| info.name == offer.provider)?;
+        // The plan and a client somebody supplied keep the app's own name
+        // for their place: see `as_running`.
+        let is_named_here = offer.signed || info.location == ProviderLocation::Unknown;
+        let is_there = is_named_here || Place::of(&info.location) == offer.place;
+        is_there.then(|| info.location.clone())
+    }
+
     /// The same, for a list drawn after the setup was given a cap on the
     /// ChatGPT sign-in, which `held` says it has at the next start. That
     /// cap holds the plan's models where one in dollars cannot, so they
@@ -939,6 +953,32 @@ mod tests {
             place,
             ..scripted()
         }
+    }
+
+    #[test]
+    fn a_yes_counts_where_the_model_was_said_to_run() {
+        let config =
+            acton_ai::llm::ProviderConfig::openai_compatible("https://api.example.com/v1", "large");
+        let running = Running {
+            listed: [ProviderInfo::of("cloud", &config)].into(),
+            ..Running::default()
+        };
+        let named = |place| Offer {
+            provider: "cloud".to_owned(),
+            ..offered("large", place)
+        };
+        let far = named(Place::Away("api.example.com".to_owned()));
+        let to = ProviderLocation::at("https://api.example.com/v1");
+        assert_eq!(running.sends_to(&far), Some(to.clone()));
+        // The person read another place, or the engine has it no more.
+        assert_eq!(running.sends_to(&named(Place::Here)), None);
+        assert_eq!(Running::default().sends_to(&far), None);
+        // The plan has a name of its own for where it is.
+        let plan = Offer {
+            signed: true,
+            ..named(Place::Away(PLAN_PLACE.to_owned()))
+        };
+        assert_eq!(running.sends_to(&plan), Some(to));
     }
 
     #[test]

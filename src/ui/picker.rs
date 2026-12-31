@@ -139,7 +139,10 @@ fn action(line: &Line, queued: Option<&str>, palette: Palette, cx: &Context<Chat
             .tooltip(tooltip)
             .outline()
             .small()
-            .on_click(cx.listener(move |this, _, _, cx| this.pick(&picked, cx))),
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.pick(&picked, cx);
+                this.make_room_for_the_question(window, cx);
+            })),
     )
 }
 

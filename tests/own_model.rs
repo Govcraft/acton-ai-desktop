@@ -150,6 +150,7 @@ impl Page {
     fn picks(&self, provider: &str) {
         self.chat.send(Intent::AnswerWith {
             provider: provider.to_owned(),
+            agreed: None,
         });
     }
 
@@ -534,6 +535,7 @@ fn question(view: &ChatView) -> Option<ApprovalId> {
 fn next(provider: &str, by_itself: bool) -> Intent {
     Intent::TakeOver {
         next: Some(Box::new(TakesOver {
+            agreed: None,
             provider: provider.into(),
             name: provider.into(),
             gives_up: Own::default(),
