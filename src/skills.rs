@@ -90,6 +90,12 @@ pub struct SkillsView {
 }
 
 impl SkillsView {
+    /// Whether there is a skill for the model.
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.read.as_deref().is_some_and(|read| !read.is_empty())
+    }
+
     /// The project's skill in this file, as the person was shown it.
     #[must_use]
     pub fn theirs(&self, shown: &FileShown) -> Option<&ProjectSkill> {
@@ -324,14 +330,9 @@ pub fn by_custom(config: &ActonAIConfig) -> bool {
 
 /// What the model is told when it has skills. The tools say what they do,
 /// and this says when to use them.
-#[must_use]
-pub fn told(read: Option<&SkillRegistry>) -> Option<&'static str> {
-    read.is_some_and(|read| !read.is_empty()).then_some(
-        "There are skills for you: written instructions for certain kinds of work. Look \
-         at the list once, with `list_skills`, before the first request that one might cover. \
-         When one fits, read it with `activate_skill` and follow it.",
-    )
-}
+pub const TOLD: &str = "There are skills for you: written instructions for certain kinds of work. \
+Look at the list once, with `list_skills`, before the first request that one might cover. When one \
+fits, read it with `activate_skill` and follow it.";
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -402,9 +403,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_model_is_told_of_skills_only_where_there_are_some() {
-        assert_eq!(told(None), None);
-        assert_eq!(told(Some(&SkillRegistry::default())), None);
-        assert!(told(Some(&read(&["review"]))).is_some_and(|told| told.contains("list_skills")));
+    fn a_chat_has_skills_once_one_was_read() {
+        let view = |read| SkillsView {
+            read,
+            ..SkillsView::default()
+        };
+        assert!(!view(None).has_any());
+        assert!(!view(Some(Arc::default())).has_any());
+        assert!(view(Some(Arc::new(read(&["review"])))).has_any());
     }
 }

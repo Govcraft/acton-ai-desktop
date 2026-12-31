@@ -16,13 +16,14 @@ use acton_ai::attention::Attention;
 use acton_ai::chatgpt::ChatGpt;
 use acton_ai::config::conversation::ConversationSettings;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::conversation::ToolPrompt;
 use acton_ai::error::ActonAIErrorKind;
 use acton_ai::kept_files::DEFAULT_KEPT_LIMIT_MB;
 use acton_ai::launch::LaunchEvent;
 use acton_ai::memory::FactStoreConfig;
 use acton_ai::messages::Message;
 use acton_ai::pictures;
-use acton_ai::prelude::{ActonAI, ActonAIBuilder, ActonAIError, ProviderConfig};
+use acton_ai::prelude::{ActonAI, ActonAIBuilder, ActonAIError, ProviderConfig, skill_tool_names};
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
@@ -74,28 +75,29 @@ const ROLE: &str = "You are a helpful assistant in a desktop app.";
 const SHOWN_AS: &str = "Your answers are shown as formatted Markdown: headings, lists, tables \
 and code blocks. Math code such as LaTeX is not drawn, so write math in plain characters.";
 
+/// What the model is told of the person where it has tools.
+const SEES_CALLS: &str = "The person sees every call, and approves each one that changes \
+something before it runs.";
+
 /// What the model is told: the person's `own` instructions in place of the
 /// app's few words on what it is, then what is true of this chat whatever
-/// they say, which is how its answers are shown, that it has tools, and
-/// `of_skills` when it has skills as well.
-fn system_prompt(own: Option<&str>, tools: &ToolSetup, of_skills: Option<&str>) -> String {
-    let base = own.map_or_else(
+/// they say. That is how its answers are shown, and what its `tools` can do.
+///
+/// The engine is given this in parts, and sends with each request those that
+/// fit the tools the request offers: a chat that runs as an agent may have a
+/// few of them, and one without skills has none to read them with.
+fn system_prompt(own: Option<&str>, tools: &ToolSetup) -> ToolPrompt {
+    let base = ToolPrompt::new(own.map_or_else(
         || format!("{ROLE} {SHOWN_AS}"),
         |own| format!("{own}\n\nYou answer in a desktop app. {SHOWN_AS}"),
-    );
-    let told = match tools {
+    ));
+    match tools {
         ToolSetup::Off(_) => base,
-        ToolSetup::In { folder, .. } => format!(
-            "{base} You have tools that read and change files and run commands in the \
-             folder {}. Use paths inside that folder. The person sees every call, and approves \
-             each one that changes something before it runs. {}",
-            folder.display(),
-            pictures::TOLD
-        ),
-    };
-    match of_skills {
-        Some(skills) => format!("{told} {skills}"),
-        None => told,
+        ToolSetup::In { folder, .. } => base
+            .tools_in(folder)
+            .when_any(SEES_CALLS)
+            .when(["read_file"], pictures::TOLD)
+            .when(skill_tool_names(), skills::TOLD),
     }
 }
 
@@ -778,19 +780,28 @@ impl Beside {
 }
 
 /// What the runs of a turn that is asked again are launched with: the
-/// models and the rules of the engine that answered with `model`.
-fn runs_with(model: &Model, tools: &ToolSetup, source: Option<&Candidate>) -> LaunchedWith {
+/// models and the rules of the engine that answered with `model`, and its
+/// `words` on the tools.
+fn runs_with(
+    model: &Model,
+    tools: &ToolSetup,
+    source: Option<&Candidate>,
+    words: &ToolPrompt,
+) -> LaunchedWith {
     let config = match model {
         Model::Scripted(_) => ActonAIConfig::default(),
         Model::Configured(config) => ActonAIConfig::clone(config),
         Model::Signed(signed) => signed.config.clone(),
     };
-    let beside = Beside::of(model);
+    let (beside, words) = (Beside::of(model), words.clone());
     LaunchedWith {
         config: for_tools(config, tools),
         file: source.map(|source| source.file.clone()),
         // A run has nothing to save, whoever's file it was started from.
-        adds: Arc::new(move |builder| beside.put_in(builder).config_file_is_only_read()),
+        adds: Arc::new(move |builder| {
+            let builder = beside.put_in(builder).tool_prompt(words.clone());
+            builder.config_file_is_only_read()
+        }),
     }
 }
 
@@ -976,7 +987,9 @@ impl Engine {
             Some(home) => home.lend(builder),
             None => counting_from(builder, spent.as_ref(), &model).await,
         };
-        let runs_with = runs_with(&model, &tools, source.as_ref());
+        let words = system_prompt(own_instructions.as_deref(), &tools);
+        let prompt = words.whole();
+        let runs_with = runs_with(&model, &tools, source.as_ref(), &words);
         let apart = model.apart().filter(|_| folder.is_none());
         let builder = with_model(
             builder,
@@ -992,7 +1005,7 @@ impl Engine {
             None => builder,
         };
         let (said, mut heard) = runtime::mpsc::unbounded_channel();
-        let ai = hearing(builder, said)
+        let ai = hearing(builder.tool_prompt(words), said)
             .start_without_what_failed()
             .launch()
             .await
@@ -1016,11 +1029,6 @@ impl Engine {
             let servers = servers::connected(&ai, &named);
             let (skills, skills_answered) = skills::open(&ai, by_custom);
 
-            let prompt = system_prompt(
-                own_instructions.as_deref(),
-                &tools,
-                skills::told(ai.skills().as_deref()),
-            );
             let mut runtime = ai.runtime().clone();
             let workspace = runtime
                 .new_supervisor_with_name::<Workspace>(
@@ -2556,18 +2564,44 @@ mod tests {
     #[test]
     fn the_persons_instructions_stand_first_and_leave_the_rest_true() {
         let tools = ToolSetup::Off(NoFolder::Home);
-        let usual = system_prompt(None, &tools, Some("Skills."));
+        let usual = system_prompt(None, &tools).whole();
         assert!(usual.starts_with(ROLE), "{usual}");
 
-        let own = system_prompt(Some("Answer in French."), &tools, Some("Skills."));
+        let own = system_prompt(Some("Answer in French."), &tools).whole();
         assert!(own.starts_with("Answer in French.\n\n"), "{own}");
         assert!(!own.contains(ROLE), "{own}");
         for told in [&usual, &own] {
-            assert!(told.contains(SHOWN_AS), "{told}");
-            assert!(told.ends_with("Skills."), "{told}");
-            // Without a folder there is no picture to show.
-            assert!(!told.contains(pictures::TOLD), "{told}");
+            // Without a folder there is no tool, and no picture to show.
+            assert!(told.ends_with(SHOWN_AS), "{told}");
         }
+    }
+
+    #[test]
+    fn what_the_model_is_told_of_tools_is_true_of_those_it_has() {
+        let folder = ToolSetup::in_folder(Ok(PathBuf::from("/home/dana/shop")));
+        let words = system_prompt(None, &folder);
+        let every = ["read_file", "write_file", "edit_file", "bash", "calculate"];
+        let told = words.offered(&every);
+        let whole = format!(
+            "{ROLE} {SHOWN_AS} You have tools that read and change files and run commands in the \
+             folder /home/dana/shop. Use paths inside that folder. The person sees every call, \
+             and approves each one that changes something before it runs. {}",
+            pictures::TOLD
+        );
+        assert_eq!(told, whole);
+        let with_skills = [&every[..], &skill_tool_names()].concat();
+        let told = words.offered(&with_skills);
+        assert_eq!(told, format!("{whole} {}", skills::TOLD));
+        assert_eq!(told, words.whole());
+
+        let few = words.offered(&["calculate", "read_file"]);
+        assert!(!few.contains("run commands in the folder"), "{few}");
+        assert!(
+            few.contains("You can't change files or run commands"),
+            "{few}"
+        );
+        assert!(few.contains(pictures::TOLD), "{few}");
+        assert!(!few.contains("skills"), "{few}");
     }
 
     #[test]

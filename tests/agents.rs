@@ -368,6 +368,32 @@ async fn a_chat_runs_as_an_agent_from_the_next_message_and_as_none_again() -> Te
     assert_eq!(view.settled[5].agent, None);
     assert!(!told(&rig.model).contains("Name the line."));
 
+    // The model is told what is true of the tools it has.
+    let every = "You have tools that read and change files and run commands in the folder";
+    assert!(told(&rig.model).contains(every));
+    let mut few = found.agent.clone();
+    few.tools = Some(vec!["calculate".to_owned()]);
+    intents.send(ChatIntent::RunAs {
+        agent: Some(Box::new(few.into())),
+        agreed: None,
+    });
+    ask("How much?");
+    until(&mut feed, "the fourth answer", |view| {
+        view.live.is_none() && view.settled.len() == 8
+    })
+    .await?;
+    let said = told(&rig.model);
+    assert!(!said.contains(every), "{said}");
+    assert!(
+        said.contains("one tool, `calculate`, and no other."),
+        "{said}"
+    );
+    intents.send(ChatIntent::RunAs {
+        agent: None,
+        agreed: None,
+    });
+    until(&mut feed, "no agent", |view| runs_as(view).is_none()).await?;
+
     // One that can't answer here is not taken, and the chat stays as it was.
     let mut far = found.agent.clone();
     far.provider = Some("nobody-has-it".to_owned());
@@ -377,7 +403,7 @@ async fn a_chat_runs_as_an_agent_from_the_next_message_and_as_none_again() -> Te
     });
     let view = until(&mut feed, "the refusal", |view| view.not_taken.is_some()).await?;
     assert_eq!(runs_as(&view), None);
-    assert_eq!(rig.model.request_count(), 3);
+    assert_eq!(rig.model.request_count(), 4);
 
     engine.shutdown().await?;
     Ok(())
