@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::accounting::WithoutPrice;
+use acton_ai::agents::AgentKeeper;
 use acton_ai::agreements::Agreements;
 use acton_ai::approval::desk::Approvals;
 use acton_ai::attention::Attention;
@@ -34,6 +35,7 @@ use runtime::sync::watch;
 use tokio::sync::OnceCell;
 
 use crate::account::{Choice, Effort, Plan, Remembered};
+use crate::agents::{self, AgentsView};
 use crate::bridge::Bridge;
 use crate::calling;
 use crate::caps::Books;
@@ -181,6 +183,10 @@ pub struct Engine {
     catalog: watch::Sender<Catalog>,
     /// Where the window says what the person does with them.
     models_asked: catalog::Intents,
+    /// Where the agents there are are published.
+    agents: watch::Sender<AgentsView>,
+    /// Where a window says what the person does with them.
+    agents_asked: agents::Intents,
     /// The settings actor, across its restarts.
     listing: SupervisedChild,
     /// The root of the app's own actors, which stops before the engine.
@@ -546,6 +552,8 @@ pub struct Launch {
     /// Where the person and a project keep skills by custom. `None` reads
     /// only the ones the setup names.
     pub skills: Option<skills::Places>,
+    /// Where the person and a project keep agents.
+    pub agents: agents::Places,
     /// The person's own instructions, which the model is given with every
     /// message. `None` leaves it at the app's few words.
     pub own_instructions: Option<Arc<str>>,
@@ -576,6 +584,10 @@ impl Launch {
             instructions: Wanted::Off(instructions::Off::ThisRun),
             memory: memory::Wanted::Off(memory::Off::ThisRun),
             skills: None,
+            agents: agents::Places {
+                answers: None,
+                own: None,
+            },
             own_instructions: None,
             home: None,
         }
@@ -855,6 +867,7 @@ impl Engine {
             instructions,
             memory: remembered,
             skills: places,
+            agents: agents_in,
             own_instructions,
             home,
         } = launch;
@@ -876,6 +889,7 @@ impl Engine {
                 .kept_in()
                 .into_iter()
                 .chain(places.as_ref().and_then(skills::Places::kept_in))
+                .chain(agents_in.kept_in())
                 .map(Path::to_path_buf)
                 .collect(),
             ..Closed::default()
@@ -1097,6 +1111,21 @@ impl Engine {
                 .await
                 .context("the catalog did not start")?;
 
+            // Who the person can have a chat run as.
+            let (agents, _) = watch::channel(AgentsView::default());
+            let looking = agents::Start {
+                keeper: AgentKeeper::spawn(&mut runtime, agents_in.folders(folder.as_deref()))
+                    .await,
+                feed: agents.clone(),
+            };
+            let config = child("agents", &workspace, &runtime)?;
+            let looked_after = workspace
+                .supervise_with::<agents::actor::Agents, _>(&runtime, config, move |actor| {
+                    agents::configure(actor, &looking);
+                })
+                .await
+                .context("nobody looks after the agents")?;
+
             let remembered = ground.facts.as_ref().ok().cloned();
             // One that several engines share has the list of their chats.
             let list = match &home {
@@ -1134,6 +1163,12 @@ impl Engine {
                     .tracker()
                     .spawn(catalog::actor::carry(asked, looked)),
             );
+            let (agents_asked, asked) = agents::actor::intents();
+            drop(
+                workspace
+                    .tracker()
+                    .spawn(agents::actor::carry(asked, looked_after)),
+            );
             drop(workspace.tracker().spawn(skills_answered.carry(ai.clone())));
             let (changes, no_tools) = match tools {
                 ToolSetup::In { changes, .. } => (Some(changes), None),
@@ -1147,6 +1182,8 @@ impl Engine {
                     changes_asked,
                     catalog,
                     models_asked,
+                    agents,
+                    agents_asked,
                     listing: listed,
                     workspace: (*workspace).clone(),
                     approvals,
@@ -1243,6 +1280,16 @@ impl Engine {
         catalog::Bridge {
             intents: self.models_asked.clone(),
             feed: catalog::Feed::of(&self.catalog),
+        }
+    }
+
+    /// The agents of the person and of the project, and the way to change
+    /// them, for a window.
+    #[must_use]
+    pub fn agents(&self) -> agents::Bridge {
+        agents::Bridge {
+            intents: self.agents_asked.clone(),
+            feed: agents::Feed::of(&self.agents),
         }
     }
 
@@ -1415,6 +1462,7 @@ impl Engine {
         // ends it, so the workspace that tracks it can stop.
         self.changes_asked.close();
         self.models_asked.close();
+        self.agents_asked.close();
         self.skills.answers.close();
         if let Some(facts) = &self.facts {
             facts.intents.close();
@@ -1727,6 +1775,7 @@ impl Ready {
             instructions,
             memory,
             skills: places,
+            agents,
         } = background;
         // The chat's own model comes before the last pick.
         let Starts { with: picked, gone } = own_model::starts(
@@ -1857,6 +1906,7 @@ impl Ready {
             instructions,
             memory,
             skills: places,
+            agents,
             own_instructions,
             home: None,
         };
@@ -1912,6 +1962,8 @@ pub struct Background {
     /// Where the person and a project keep skills by custom, which count
     /// besides the ones a setup names.
     pub skills: Option<skills::Places>,
+    /// Where the person and a project keep agents.
+    pub agents: agents::Places,
 }
 
 /// Which model to start the engine on.

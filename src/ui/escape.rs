@@ -20,6 +20,9 @@ pub(super) enum Layer {
     SettingsFind,
     /// What was begun on the settings page: a field, choices, or a question.
     SettingBegun,
+    /// What was begun on the page with the agents: one that is being
+    /// changed, or a question.
+    AgentBegun,
     /// A page in the place of the chat.
     Page,
     /// The field for why a tool call is declined, while it has the keyboard.
@@ -40,13 +43,14 @@ pub(super) enum Layer {
 
 impl Layer {
     /// Every layer, the topmost first.
-    const FROM_THE_TOP: [Self; 14] = [
+    const FROM_THE_TOP: [Self; 15] = [
         Self::Finding,
         Self::Search,
         Self::Rename,
         Self::Delete,
         Self::SettingsFind,
         Self::SettingBegun,
+        Self::AgentBegun,
         Self::Page,
         Self::Reason,
         Self::Typed,

@@ -7,13 +7,13 @@ use acton_ai::again::follow::Batch;
 use acton_ai::again::{
     Compared, PassRate, PromptChange, PromptFrom, Run, RunPlan, RunSet, RunsFinished,
 };
-use acton_ai::approval::{Change, ChangePart, Extent, Limits};
+use acton_ai::approval::{Change, Extent, Limits};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, SharedString, div};
 
-use super::super::calls::{change_box, change_heading, change_row, label};
+use super::super::calls::{change_heading, folded_change, label};
 use super::super::{scrolls, sent};
 use super::{CheckPage, beside_words as words, run_words, said};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -140,26 +140,13 @@ fn read(change: &PromptChange, open: bool, cx: &Context<CheckPage>) -> Button {
 
 /// What goes from a part of the prompt and what comes.
 fn lines(change: &Change, palette: Palette) -> Div {
-    let rows = change
-        .folded(AROUND)
-        .into_iter()
-        .filter_map(|part| match part {
-            ChangePart::Row(row) => Some(change_row(row, palette)),
-            ChangePart::Same(many) => Some(
-                div()
-                    .px(space::S3)
-                    .text_color(palette.mute)
-                    .child(format!("· {many} lines that are the same")),
-            ),
-            _ => None,
-        });
     v_flex()
         .gap(space::S1)
         .child(change_heading(change, palette))
         .child(scrolls::short(
             "runs-change",
             size::ANSWER,
-            change_box(rows, palette),
+            folded_change(change, AROUND, palette),
         ))
 }
 

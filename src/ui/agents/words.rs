@@ -1,0 +1,259 @@
+//! What the page with the agents says.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use acton_ai::agents::{AgentChangeError, AgentFile, AgentProblem, AgentSource, FoundAgent};
+use acton_ai::approval::make_safe;
+use acton_ai::providers::ProviderInfo;
+
+use crate::agents::Outcome;
+use crate::models::{Offer, Place};
+use crate::trust::shown::one_line;
+use crate::ui::format;
+
+/// The most of a line somebody else wrote.
+pub const LINE_MAX: usize = 300;
+
+/// The page's name, at its top.
+pub const NAME: &str = "Agents";
+
+/// What the way to the page says when the pointer rests on it.
+pub const WAY_IN_TIP: &str = "Who a chat can run as, each with a model and tools of its own";
+
+/// The same while something typed there is not saved.
+pub const UNSAVED_TIP: &str = "What you typed there is not saved yet";
+
+/// What an agent is, at the top of the list.
+pub const ABOUT: &str = "An agent is a role with its own instructions. It can have a model of its \
+     own, and be held to some of the tools. Each is a file, which the acton-ai command uses too: \
+     acton-ai chat --agent NAME starts a chat as one. A chat here can't run as one yet.";
+
+/// What stands in the place of the agents when there are none.
+pub const NONE: &str = "There are no agents yet.";
+
+/// What is said while the folders are looked at for the first time.
+pub const LOOKING: &str = "Looking for agents…";
+
+/// What the text of a file is for.
+pub const AS_TEXT: &str = "The whole file: its settings between the two lines of dashes, and the \
+     instructions under them.";
+
+/// What the person is asked before what they typed is dropped.
+pub const DROP: &str = "Drop what you changed? The file stays as it is.";
+
+/// The same for an agent that has no file yet.
+pub const DROP_NEW: &str = "Drop this new agent? What you typed is lost.";
+
+/// Said over the form while the file is not what it was.
+pub const CHANGED: &str = "Not saved: the file was changed outside the app since you opened it.";
+
+/// What the lines under that show.
+pub const DIFFERS: &str = "+ IS IN THE FILE NOW · − IS ONLY IN YOURS";
+
+/// Said over the form while the file is not there any more.
+pub const GONE: &str = "The file is not there any more. If you save, it is made again.";
+
+/// Whose agents these are, over them.
+pub const fn group(source: AgentSource) -> &'static str {
+    match source {
+        AgentSource::Own => "YOURS, IN EVERY PROJECT",
+        _ => "THIS PROJECT'S",
+    }
+}
+
+/// Where a file is, the way the person writes it.
+pub fn place_of(path: &Path, home: Option<&Path>) -> String {
+    one_line(&format::folder(path, home), LINE_MAX)
+}
+
+/// What can answer in the chat's engine.
+#[derive(Clone, Debug, Default)]
+pub struct Answering {
+    /// The models to pick from.
+    pub offers: Vec<Offer>,
+    /// What the engine says of its providers.
+    pub listed: Arc<[ProviderInfo]>,
+}
+
+impl Answering {
+    /// The model of this name, as it is offered.
+    pub fn offer(&self, provider: Option<&str>) -> Option<&Offer> {
+        let mut offers = self.offers.iter();
+        offers.find(|offer| Some(offer.provider.as_str()) == provider)
+    }
+
+    /// The model `agent` names, and where it runs. `None` for one of a
+    /// provider that is not set up. A provider that is there has further
+    /// models, which are on no list before they are used.
+    pub fn runs_on(&self, agent: &AgentFile) -> Option<(String, String)> {
+        let name = agent.provider.as_deref()?;
+        if let Some(offer) = self.offer(Some(name)) {
+            return Some((offer.name.clone(), runs_at(&offer.place)));
+        }
+        let place = Place::of(&agent.provider_among(&self.listed)?.location);
+        let model = name.split_once('/').map_or(name, |(_, model)| model);
+        Some((one_line(model, LINE_MAX), runs_at(&place)))
+    }
+}
+
+/// Where an agent answers. Whether that is as it should be: a provider the
+/// person has not set up is not.
+pub fn answers_on(agent: &AgentFile, there: &Answering) -> (String, bool) {
+    let Some(name) = &agent.provider else {
+        return ("Answers on whatever the chat is on".to_owned(), true);
+    };
+    let effort = agent
+        .effort
+        .map(|effort| format!(", effort {effort}"))
+        .unwrap_or_default();
+    there.runs_on(agent).map_or_else(
+        || {
+            let name = one_line(name, LINE_MAX);
+            let says = format!("Answers on {name}, which you have not set up here{effort}");
+            (says, false)
+        },
+        |(model, place)| (format!("Answers on {model}, {place}{effort}"), true),
+    )
+}
+
+/// Where a model runs, as it follows its name.
+pub fn runs_at(place: &Place) -> String {
+    match place {
+        Place::Here => "on this machine".to_owned(),
+        Place::BuiltIn => "in the app".to_owned(),
+        Place::Away(_) => format!("at {}", format::whereabouts(place)),
+    }
+}
+
+/// What an agent may use.
+pub fn may_use(agent: &AgentFile) -> String {
+    match agent.tools.as_deref() {
+        None => "May use every tool the chat has".to_owned(),
+        Some([]) => "May use no tools".to_owned(),
+        Some(tools) => format!("May use {}", one_line(&tools.join(", "), LINE_MAX)),
+    }
+}
+
+/// That settings in the file have no effect.
+pub fn no_effect(agent: &AgentFile) -> Option<String> {
+    let names = one_line(&agent.unknown.join("”, “"), LINE_MAX);
+    match agent.unknown.len() {
+        0 => None,
+        1 => Some(format!("The setting “{names}” means nothing here.")),
+        _ => Some(format!("The settings “{names}” mean nothing here.")),
+    }
+}
+
+/// What the person has said about an agent, where it can't be used yet.
+pub fn waits(found: &FoundAgent) -> Option<&'static str> {
+    (!found.standing.in_force()).then_some(match found.source {
+        AgentSource::Own => "Others can change this file, so no chat uses it before you agree.",
+        _ => "It came with the project, so no chat uses it before you agree.",
+    })
+}
+
+/// Why a file is no agent.
+pub fn problem(problem: &AgentProblem) -> String {
+    sentence(&problem.why.to_string())
+}
+
+/// A reason in the engine's words, as a sentence with nothing hidden in it.
+pub fn sentence(why: &str) -> String {
+    let why = make_safe(why);
+    let mut letters = why.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    let said = format!("{}{}", first.unwrap_or_default(), letters.as_str());
+    let said = one_line(&said, LINE_MAX);
+    if said.ends_with(['.', '…', '!', '?']) {
+        said
+    } else {
+        format!("{said}.")
+    }
+}
+
+/// What the person is asked before a file is deleted.
+pub fn sure(found: &str, home: Option<&Path>, path: &Path) -> String {
+    format!(
+        "Delete {found}? Its file {} is gone for good then. Chats that already use it keep it.",
+        place_of(path, home)
+    )
+}
+
+/// Why nothing came of a change, or `None` when it was made.
+pub fn went_wrong(outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Saved(_) | Outcome::Removed | Outcome::Answered(_) => None,
+        Outcome::NotChanged(AgentChangeError::ChangedSince { .. }) => {
+            Some("Not done: the file was changed outside the app in the meantime.".to_owned())
+        }
+        Outcome::NotChanged(why) => Some(format!(
+            "Nothing was changed. {}",
+            sentence(&why.to_string())
+        )),
+        Outcome::NotAnswered(why) => Some(format!("That was not kept. {}", sentence(why))),
+        Outcome::Unknown => {
+            Some("The engine did not say whether that was done. The list shows it.".to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acton_ai::llm::ProviderConfig;
+
+    use crate::models;
+
+    #[test]
+    fn an_agent_says_where_it_answers() {
+        let there = Answering {
+            offers: vec![models::scripted()],
+            ..Answering::default()
+        };
+        let mut agent = AgentFile::new("reviewer", "Looks");
+        assert_eq!(
+            answers_on(&agent, &there),
+            ("Answers on whatever the chat is on".to_owned(), true)
+        );
+        agent.provider = Some(there.offers[0].provider.clone());
+        let (says, is_there) = answers_on(&agent, &there);
+        assert!(is_there && says.ends_with("in the app"), "{says}");
+        agent.provider = Some("evil\u{202e}".to_owned());
+        let (says, is_there) = answers_on(&agent, &there);
+        assert!(!is_there && says.contains("not set up here"));
+        assert!(!says.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn a_further_model_of_a_provider_that_is_there_is_set_up() {
+        let hosted = ProviderConfig::openai("k").with_model("gpt-5.5");
+        let there = Answering {
+            offers: Vec::new(),
+            listed: Arc::from([ProviderInfo::of("chatgpt", &hosted)]),
+        };
+        let mut agent = AgentFile::new("reviewer", "Looks");
+        agent.provider = Some("chatgpt/gpt-6-luna".to_owned());
+        let (says, is_there) = answers_on(&agent, &there);
+        assert!(is_there, "{says}");
+        assert!(says.starts_with("Answers on gpt-6-luna, at "), "{says}");
+        agent.provider = Some("elsewhere/gpt-6-luna".to_owned());
+        assert!(!answers_on(&agent, &there).1);
+    }
+
+    #[test]
+    fn no_tools_is_told_apart_from_every_tool() {
+        let mut agent = AgentFile::new("reviewer", "Looks");
+        assert_eq!(may_use(&agent), "May use every tool the chat has");
+        agent.tools = Some(Vec::new());
+        assert_eq!(may_use(&agent), "May use no tools");
+        agent.tools = Some(vec!["grep".to_owned(), "glob".to_owned()]);
+        assert_eq!(may_use(&agent), "May use grep, glob");
+    }
+
+    #[test]
+    fn a_reason_becomes_a_sentence() {
+        assert_eq!(sentence("the name is taken"), "The name is taken.");
+        assert_eq!(sentence("Really?"), "Really?");
+    }
+}

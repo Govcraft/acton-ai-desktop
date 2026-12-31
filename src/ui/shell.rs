@@ -132,6 +132,7 @@ fn behind(
         settings: engine.settings(),
         changes: engine.settings_intents(),
         catalog: engine.catalog(),
+        agents: engine.agents(),
         files: chat.instructions(),
         answers: chat.instruction_intents(),
         skills: engine.skills(),
@@ -457,6 +458,7 @@ impl Shell {
             names,
             at: left.opens_at(),
             setting: left.typed_setting(cx),
+            agents: left.unsaved_agents(cx),
             ..Brought::default()
         };
         if before.is_some() && before.as_ref() != folder.as_ref().ok() {
@@ -514,6 +516,7 @@ impl Shell {
             typed: chat.sent_here(),
             at: chat.stands_at(),
             setting: chat.typed_setting(cx),
+            agents: chat.unsaved_agents(cx),
             stays: true,
             ..Brought::default()
         }

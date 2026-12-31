@@ -23,7 +23,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use acton_ai::approval::{
-    Change, ChangeKind, ChangeRow, Extent, Limits, SETTINGS_TOOL, call_parts, make_safe, outcome,
+    Change, ChangeKind, ChangePart, ChangeRow, Extent, Limits, SETTINGS_TOOL, call_parts,
+    make_safe, outcome,
 };
 use acton_ai::tools::present_plan::{self, PRESENT_PLAN_TOOL};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -497,6 +498,25 @@ fn caution(text: impl Into<SharedString>, palette: Palette) -> Div {
         .typeset(Type::SMALL)
         .text_color(palette.warn)
         .child(text.into())
+}
+
+/// The lines of a change to a long text: what goes and what comes, with
+/// `around` of the lines that stay on each side. The rest is only counted.
+pub(super) fn folded_change(change: &Change, around: usize, palette: Palette) -> Div {
+    let rows = change
+        .folded(around)
+        .into_iter()
+        .filter_map(|part| match part {
+            ChangePart::Row(row) => Some(change_row(row, palette)),
+            ChangePart::Same(many) => Some(
+                div()
+                    .px(space::S3)
+                    .text_color(palette.mute)
+                    .child(format!("· {many} lines that are the same")),
+            ),
+            _ => None,
+        });
+    change_box(rows, palette)
 }
 
 /// What stands above the lines of a change: what the call does to the

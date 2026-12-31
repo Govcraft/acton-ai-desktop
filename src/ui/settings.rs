@@ -1426,7 +1426,7 @@ pub(super) fn pane(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>
         &page,
         page::Edges {
             bar: Some(bar(shown, &all, &open, cx).into_any_element()),
-            foot: None,
+            ..page::Edges::default()
         },
         list(shown, &open, palette, cx),
         palette,

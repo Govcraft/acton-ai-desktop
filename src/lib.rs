@@ -36,6 +36,7 @@
 //! streamed turn from the key press to the receipt.
 
 pub mod account;
+pub mod agents;
 pub mod between;
 pub mod bridge;
 pub mod calling;

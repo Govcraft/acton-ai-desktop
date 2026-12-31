@@ -522,6 +522,17 @@ A folder with a `SKILL.md` is one skill, and the other files in it are not read 
 - Where the model has no tools, it is given no skills.
 - A path that is not there is left out, and **Settings** names it. It also names a `SKILL.md` that can't be used, and says why. Any other file that is not a skill is passed over.
 
+#### Agents
+
+An agent is a role you keep for a kind of work, such as a reviewer that never edits. It has instructions of its own, and can have its own model, effort and tools. **Agents**, in the side column, lists them, makes new ones, and changes or deletes them.
+
+- Yours are in `~/.agents/agents`, one Markdown file each, and are there in every folder. A project's are in its `.agents/agents`. `acton-ai agent` lists the same files.
+- Change one in the **Form**, or as **Text**, which is the whole file. Comments and settings the app doesn't know stay in it.
+- When the file was changed elsewhere since you opened it, nothing is overwritten. The page shows what differs, and you take the file's or save yours over it.
+- What you typed stays when you leave the page, and a dot behind **Agents** says that it isn't saved. `Esc` goes back to the list and asks before it drops anything.
+- A project's agent is marked until you have agreed to it, since a cloned project can bring such a file along.
+- A chat in the app can't run as an agent yet. `acton-ai chat --agent NAME` can, and asks about a project's agent first.
+
 #### Files and pictures in a message
 
 Type `@` in the message box to name a file or a folder of the project. A list opens above the box and follows what you type. `Up` and `Down` go through it, `Enter` or `Tab` picks, a click does too, and `Esc` closes it. After a folder the list goes on with what is in it. A name with a space in it is written in quotes, as in `@"my plan.png"`.
