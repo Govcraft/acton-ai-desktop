@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use acton_ai::mention::{Coverage, Looking};
 use acton_ai::messages::Usage;
+use acton_ai::session::row::What;
 use acton_ai_desktop::chat::{ChatView, Consent, Intent as ChatIntent, Step};
 use acton_ai_desktop::engine::{Carried, Engine, Launch, Model, Source, ToolSetup};
 use acton_ai_desktop::engines::{
@@ -926,9 +927,17 @@ async fn a_chat_waits_near_a_cap_for_one_in_another_folder() -> anyhow::Result<(
     assert_eq!(waits(&chats.watch().borrow(), &two.chat), Some(true));
     assert_eq!(rig.model.request_count(), 1);
 
+    // With nobody there it closes as soon as it is done, whether its last
+    // answer was drawn by then or not. Its session has it either way.
+    let mut said = two.chat.session().watch();
     one.chat.bridge().intents.send(ChatIntent::Stop);
-    let view = shown(&two.chat, "the answer", |view| view.settled.len() == 2).await?;
-    assert_eq!(&*view.settled[1].text, "Hi.");
+    let answered = said.wait_for(|view| {
+        let last = view.rows.last().map(|row| &row.what);
+        matches!(last, Some(What::Answer(answer)) if &*answer.text == "Hi.")
+    });
+    tokio::time::timeout(PATIENCE, answered)
+        .await
+        .context("it never answered")??;
     assert_eq!(rig.model.request_count(), 2);
 
     engines.shutdown().await;
