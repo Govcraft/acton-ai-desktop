@@ -77,11 +77,7 @@ impl Board {
             let asks = |now: &TaskNow| matches!(now, TaskNow::Asks(_));
             view.tasks.iter().filter(|task| asks(&task.now)).count()
         });
-        let name = match waits {
-            0 => "Tasks".to_owned(),
-            1 => "Tasks · 1 needs you".to_owned(),
-            many => format!("Tasks · {many} need you"),
-        };
+        let asks = self.tasks().map_or(0, |view| view.asks.len());
         let way = |id: &'static str, name: String, tasks: bool| {
             let button = Button::new(id).label(name).small();
             one_of(button, self.shows_tasks == tasks, palette).on_click(self.does(
@@ -94,8 +90,12 @@ impl Board {
         h_flex()
             .flex_none()
             .gap(space::S3)
-            .child(way("project-talk", "Conversation".to_owned(), false))
-            .child(way("project-list", name, true))
+            .child(way(
+                "project-talk",
+                words::with_count("Conversation", asks),
+                false,
+            ))
+            .child(way("project-list", words::with_count("Tasks", waits), true))
     }
 
     /// The conversation, with its box under it.

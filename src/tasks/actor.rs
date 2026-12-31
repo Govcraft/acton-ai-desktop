@@ -19,7 +19,9 @@ use acton_ai::instructions::InstructionFilesConfig;
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::{ActonAI, ActonAIBuilder};
 use acton_ai::projects::FoundProject;
-use acton_ai::projects::work::coordinator::{AnswerStart, OpenCoordinator, StopAll};
+use acton_ai::projects::work::coordinator::{
+    AnswerStart, CloseCoordinator, OpenCoordinator, StopAll,
+};
 use acton_ai::projects::work::{
     HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
     ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskRuns,
@@ -592,11 +594,18 @@ fn at_rest(actor: &Running, key: &Arc<str>) -> Vec<u32> {
         return Vec::new();
     };
     let view = start.feed.borrow();
-    let tasks = view.project(key).into_iter().flat_map(|now| &*now.tasks);
+    let Some(now) = view.project(key) else {
+        return Vec::new();
+    };
+    let own = now.coordinator.as_ref();
+    // It has to hear of what goes on in the project.
+    let own = own.filter(|own| own.now == TaskNow::Open && !now.is_under_way());
+    let tasks = now.tasks.iter();
     tasks
         // One that was told something and has not begun on it is at work.
         .filter(|one| one.now == TaskNow::Open && one.task.stage != TaskStage::Working)
         .map(|one| one.task.number)
+        .chain(own.map(|_| COORDINATOR))
         .filter(|number| {
             let task = (Arc::clone(key), *number);
             let is_seen = actor.model.looks.values().any(|seen| *seen == task);
@@ -633,7 +642,15 @@ fn close(actor: &Running, key: &Arc<str>, number: u32) {
         return;
     };
     drop(actor.handle().tracker().spawn(async move {
-        if let Err(error) = work.ask_with_timeout(StopTask { number }, WITHIN).await {
+        let closed = if number == COORDINATOR {
+            // Refused when something began meanwhile. It rests later then.
+            let closed = work.ask_with_timeout(CloseCoordinator, WITHIN).await;
+            closed.map(drop)
+        } else {
+            let closed = work.ask_with_timeout(StopTask { number }, WITHIN).await;
+            closed.map(drop)
+        };
+        if let Err(error) = closed {
             tracing::warn!(%error, "a task's chat may stay open");
         }
     }));

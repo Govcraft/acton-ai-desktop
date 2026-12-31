@@ -664,6 +664,19 @@ async fn the_person_decides_what_the_coordinator_starts_and_hears_what_came_of_i
     assert_eq!(told.reports[0].task, 1);
     assert_eq!(work.ends.feed.latest().count(), Default::default());
 
+    // With nothing under way and nobody there it is closed, so that a
+    // terminal can have it. It opens again with what was said.
+    let said = view.settled.len();
+    drop(chat);
+    work.leave();
+    work.shows(|view| {
+        let own = view.project(&key)?.coordinator.as_ref()?;
+        (own.now == TaskNow::AtRest).then_some(())
+    })
+    .await?;
+    let chat = work.open(COORDINATOR).await?;
+    chat_shows(&chat, |view| view.settled.len() == said).await?;
+
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())

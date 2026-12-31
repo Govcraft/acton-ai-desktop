@@ -368,6 +368,8 @@ pub mod size {
     pub const CODE_HEAD: Pixels = px(36.0);
     /// How far an answer sits in from its question's mark.
     pub const INDENT: Pixels = px(22.0);
+    /// The column that says how one of the model's steps stands.
+    pub const STEP: Pixels = px(40.0);
     /// The least width the words of a line over the message box get. With less
     /// the buttons go under them.
     pub const NOTE: Pixels = px(240.0);

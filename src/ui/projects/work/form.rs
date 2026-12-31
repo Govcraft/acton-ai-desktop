@@ -64,7 +64,9 @@ impl Form {
 impl Board {
     /// Opens the form, with what was typed in it before.
     pub(super) fn begin_a_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.drafts.new.get(&self.key).cloned().unwrap_or_default();
+        let draft = self.drafts.new.get(&self.key).cloned();
+        let is_new = draft.is_none();
+        let draft = draft.unwrap_or_default();
         let words = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(LINES, LINES_MAX)
@@ -83,6 +85,11 @@ impl Board {
         words.update(cx, |field, cx| field.set_value(draft.words, window, cx));
         // An agent may have been taken off the team since.
         let agent = draft.agent.filter(|name| self.agents.contains(name));
+        // Where the person named one agent for the project, that is the one.
+        let agent = agent.or_else(|| match &*self.agents {
+            [only] if is_new && self.project.project.team.is_some() => Some(Arc::clone(only)),
+            _ => None,
+        });
         let form = Form {
             agent,
             writes: draft.writes,

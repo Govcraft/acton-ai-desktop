@@ -6,6 +6,7 @@
 //! [`plan_first`](crate::plan_first).
 
 use acton_ai::approval::{Limits, make_safe};
+use acton_ai::tools::plan::{Plan, PlanStepStatus, plan_from_tool_call};
 use acton_ai::tools::present_plan;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -104,6 +105,62 @@ pub(super) fn text(key: &CallKey, plan: &str, palette: Palette) -> Div {
             false,
             palette,
         ))
+}
+
+/// The steps that the model wrote down for itself with this call, for the
+/// person to see how far it is.
+pub(super) fn steps_of(tool: &ToolCall) -> Option<Plan> {
+    plan_from_tool_call(&tool.name, &tool.arguments)
+}
+
+/// How far the model is with its steps, and with which, for a call's line.
+pub(super) fn how_far(plan: &Plan) -> String {
+    let (done, all) = (plan.completed_count(), plan.step_count());
+    let now = plan.in_progress().or_else(|| plan.next_open());
+    now.map_or_else(
+        || format!("all {all} steps done"),
+        |now| format!("{done} of {all} steps done · {}", now.title().as_str()),
+    )
+}
+
+/// The steps, each with how it stands.
+pub(super) fn steps(plan: &Plan, palette: Palette) -> Div {
+    let rows = plan.steps().iter().map(|step| {
+        let (stands, color) = match step.status() {
+            PlanStepStatus::Completed => ("done", palette.ok),
+            PlanStepStatus::InProgress => ("now", palette.text),
+            PlanStepStatus::Pending => ("later", palette.mute),
+        };
+        h_flex()
+            .gap(space::S3)
+            .items_start()
+            .child(
+                div()
+                    .flex_none()
+                    .w(size::STEP)
+                    .typeset(Type::META)
+                    .text_color(color)
+                    .child(stands),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .typeset(Type::UI)
+                    .child(make_safe(step.title().as_str()).to_string()),
+            )
+    });
+    let note = plan.note().map(|note| {
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(make_safe(note.as_str()).to_string())
+    });
+    v_flex()
+        .gap(space::S2)
+        .child(label("THE MODEL'S STEPS", palette))
+        .children(rows)
+        .children(note)
 }
 
 /// The answers to a plan the model shows. While the person writes what

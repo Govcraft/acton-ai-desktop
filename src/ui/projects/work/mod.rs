@@ -187,6 +187,8 @@ pub(super) struct Board {
     asked: Vec<(OrderId, Asked)>,
     /// The orders that opened the chat of a page, or are to, with its number.
     looks: Vec<(OrderId, u32)>,
+    /// Whether something else is in front, so that nobody looks at a chat.
+    is_away: bool,
     /// What came of the last thing, and whether it went wrong.
     news: Option<(String, bool)>,
     /// What a task may use from now on, as the person types it.
@@ -249,6 +251,7 @@ impl Board {
             change: None,
             asked: Vec::new(),
             looks: Vec::new(),
+            is_away: false,
             news: None,
             raising: None,
             set_aside: None,
@@ -331,11 +334,29 @@ impl Board {
         drafts
     }
 
-    /// Has the tasks looked at again: another program may have worked on
-    /// them.
-    pub(super) fn look(&self) {
+    /// Something else comes to the front. The chats that were open here
+    /// close when their agents have nothing to do, so that another program
+    /// can open them.
+    pub(super) fn goes_away(&mut self) {
+        self.is_away = true;
+        self.leaves(|_| true);
+    }
+
+    /// The page is in front again. The tasks are looked at again, because
+    /// another program may have worked on them, and the chats are opened.
+    pub(super) fn comes_back(&mut self) {
         let project = Box::new((*self.project).clone());
         self.intents.send(Intent::Show(project));
+        if !std::mem::take(&mut self.is_away) {
+            return;
+        }
+        let pages = self.task.iter_mut().chain(&mut self.lead);
+        let numbers: Vec<_> = pages
+            .filter_map(|page| page.wants_it_again().then_some(page.number))
+            .collect();
+        for number in numbers {
+            self.follow(number);
+        }
     }
 
     /// Whether something is in front of the project's own page.
@@ -545,7 +566,11 @@ impl Board {
                     None => self.tell(says, true),
                 }
             }
-            (Asked::Start | Asked::StopAll, Err(why)) => self.tell(words::not_done(&why), true),
+            (Asked::Start, Err(why)) => {
+                self.is_not_answered(cx);
+                self.tell(words::not_done(&why), true);
+            }
+            (Asked::StopAll, Err(why)) => self.tell(words::not_done(&why), true),
             (Asked::Of(number), Ok(_)) => {
                 if let Some(task) = self.page_mut(*number) {
                     task.done();

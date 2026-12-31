@@ -91,6 +91,20 @@ impl TaskPage {
         self.chat.is_some()
     }
 
+    /// Has a chat that was open here opened again, now that the person is
+    /// back. Says whether there was one.
+    pub(super) const fn wants_it_again(&mut self) -> bool {
+        self.wants |= self.chat.is_some();
+        self.wants
+    }
+
+    /// Whether the chat on the page is this one, and goes on.
+    fn shows(&self, chat: &TaskChat) -> bool {
+        self.chat
+            .as_ref()
+            .is_some_and(|shown| shown.chat.is_still(chat))
+    }
+
     /// Something was not done. The engine may have closed the chat to find
     /// out, and the person is still there.
     pub(super) fn refused(&mut self, why: String) {
@@ -332,8 +346,10 @@ impl Board {
         let Some(page) = self.page(number).filter(|page| page.wants) else {
             return;
         };
-        let is_open = (page.chat.is_some() && self.runs(number)) || page.asks_to_go.is_some();
-        if !is_open && !self.is_busy(number) && self.can_be_opened(number) {
+        let is_seen = self.looks.iter().any(|(_, seen)| *seen == number);
+        let is_open = page.chat.is_some() && self.runs(number) && is_seen;
+        let is_open = is_open || page.asks_to_go.is_some();
+        if !is_open && !self.is_away && !self.is_busy(number) && self.can_be_opened(number) {
             // Why it was closed, if it was, is still to be read.
             let trouble = self.page_mut(number).and_then(|page| page.trouble.take());
             self.open_chat(number, false);
@@ -365,6 +381,8 @@ impl Board {
             return;
         };
         match came {
+            // The person was away, and it went on behind the page.
+            Ok(Done::Open(_, chat)) if page.shows(&chat) => {}
             Ok(Done::Open(_, chat)) => {
                 page.chat = Some(shown(number, chat, window, cx));
                 self.ask_about_the_next_file(number, cx);

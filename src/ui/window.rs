@@ -2844,6 +2844,11 @@ impl ChatWindow {
             // The page opens with the last turn the next time.
             self.look_at(None);
         }
+        if self.front == Front::Projects
+            && let Some(projects) = &self.projects
+        {
+            projects.update(cx, |projects, cx| projects.goes_away(cx));
+        }
         self.front = front;
         self.page_scroll.set_offset(point(px(0.0), px(0.0)));
         self.leave_the_search(cx);

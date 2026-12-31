@@ -597,7 +597,7 @@ Open a project and write in its box what it needs, or how it stands. What answer
 - **Stop everything** stops every agent of the project and its answer. What they did stays. Nothing is started from then on until you write to it again. **Stop answering** stops only its answer, and the agents go on.
 - **Its agent is yours to choose** in the project's form. An agent brings its role and its model with it. Without one, the model that your setup names first answers.
 - The tasks stand beside the conversation. In a narrow window, **Conversation** and **Tasks** switch between the two.
-- The conversation is kept, and is the one that `acton-ai project chat` opens in a terminal. One program has it open at a time.
+- The conversation is kept, and is the one that `acton-ai project chat` opens in a terminal. One program has it open at a time. The app closes it soon after you leave the page or go back to your chat, once nothing is under way in the project. It is there again when you come back.
 
 ##### Giving agents tasks
 
@@ -605,7 +605,7 @@ You can also hand out a task yourself. Open a project and press **New task**. Sa
 
 - **An agent that may change files works in a git worktree of its own**, made from your folder as it is now, with what you have not committed. It changes files there without asking, and nothing of it is in your folder. Shell commands and tools that reach outside still ask. In a folder without git, or in a project without worktrees, it works in your folder and asks before each change.
 - **The list says how each stands**: which need you, which have answered, and which are working, waiting or not finished. **Projects** in the side column counts those that need you, or that are at work, from wherever you are.
-- **Open a task to see its chat.** You answer the agent's questions there, `F6` goes to the one that waits, and you can say something more to it, while it works or after. `Esc` goes back to the project and stops nothing. **Stop** does. An "Always" given there lasts until the task's chat is closed.
+- **Open a task to see its chat.** You answer the agent's questions there, `F6` goes to the one that waits, and you can say something more to it, while it works or after. `Esc` goes back to the project and stops nothing. **Stop** does. An "Always" given there lasts until the task's chat is closed, which it is soon after you look at something else, once the agent has answered.
 - Three tasks of a project are at work at once unless you choose another number in its form. A model on this machine works on one at a time. The others wait.
 - **Closing the app stops the agents**, and it asks first. What was done by then stays. Open such a task again and press **Try again**, or tell the agent how to go on.
 - **See the change**, on a task that has answered or at the top of its chat, shows what the agent changed, and there you decide what becomes of it. See the next part.
@@ -627,7 +627,7 @@ Agents that work by themselves can use a lot while you look away. A project's fo
 
 Nothing an agent changed in its worktree reaches your folder before you say so, and no agent can say it for you. **See the change** lists the files with the lines that differ. Over them stands whether the change fits on your branch as it is now, and what else to know: that other commits came to your branch since, or that you have edits of your own in the same files. Then there are three ways:
 
-- **Merge** takes over the change, all of it or nothing. **As one commit** makes one commit on the branch your folder is on, with the words in the field and in your name. **As edits you commit** puts the change in your folder, and the commit is yours to make. Your own uncommitted edits stay, and stay uncommitted.
+- **Merge** takes over the change, all of it or nothing. **As one commit** makes one commit on the branch your folder is on, with the words in the field and in your name. The field starts with a short title and what you asked for. **As edits you commit** puts the change in your folder, and the commit is yours to make. Your own uncommitted edits stay, and stay uncommitted.
 - **Keep as a branch** makes a branch of the change, to merge with git later. Your folder stays as it is.
 - **Throw away** deletes the change for good. It asks first.
 
