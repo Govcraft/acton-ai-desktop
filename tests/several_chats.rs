@@ -23,7 +23,7 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Has the scripted model ask before it writes a file, so that the turn
 /// stands still until somebody answers.

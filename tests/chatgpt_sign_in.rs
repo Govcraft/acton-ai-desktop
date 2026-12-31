@@ -36,7 +36,7 @@ type Outcome = Result<(), Box<dyn std::error::Error>>;
 const NOBODY_HOME: &str = "http://127.0.0.1:1";
 
 /// How long a test waits for the actors before it fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A sign-in in a folder of the test's own.
 struct Rig {

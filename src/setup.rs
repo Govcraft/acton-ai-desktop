@@ -804,13 +804,13 @@ pub enum Via {
 mod tests {
     use super::*;
 
-    /// The files the `acton-ai` command reads, named the way it names them.
     /// An absolute path of either system. One on Windows begins with a drive.
     fn at(path: &str) -> PathBuf {
         let drive = if cfg!(windows) { "C:" } else { "" };
         PathBuf::from(format!("{drive}{path}"))
     }
 
+    /// The files the `acton-ai` command reads, named the way it names them.
     fn commands() -> Vec<PathBuf> {
         vec![
             PathBuf::from("acton-ai.toml"),

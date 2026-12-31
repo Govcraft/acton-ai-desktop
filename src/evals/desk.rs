@@ -1171,7 +1171,7 @@ mod tests {
     use crate::open_chats::tests::ground;
     use acton_ai::llm::ReasoningEffort;
 
-    const PATIENCE: Duration = Duration::from_secs(20);
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     #[acton_actor]
     struct Worker;

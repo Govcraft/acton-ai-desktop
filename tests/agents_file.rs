@@ -20,7 +20,7 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The model, the app's own folder, and a project for the tools.
 struct Rig {

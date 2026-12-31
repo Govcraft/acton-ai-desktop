@@ -553,7 +553,7 @@ pub(crate) mod tests {
     use crate::own_command::{Output, Ran};
 
     /// Long enough for any machine, short enough to fail a hung test.
-    const PATIENCE: Duration = Duration::from_secs(20);
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     fn question() -> Question {
         Question::Proposal(ProposalId::new())

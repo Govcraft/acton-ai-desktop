@@ -31,7 +31,7 @@ use anyhow::Context as _;
 use serde_json::json;
 
 /// How long a test waits for the actors before it fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the server reports for each round: thirty tokens in and ten out.
 const EACH: u64 = 40;

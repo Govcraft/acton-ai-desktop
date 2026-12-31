@@ -39,13 +39,14 @@ const fn entry(with: &'static str, does: &'static str) -> Entry {
 
 /// The page for a chat with these tools and this memory, in which this can
 /// go back to an earlier message. `asks_kept` says whether it can ask the
-/// project's kept questions.
+/// project's kept questions, and `no_commands` why commands may not be found.
 #[must_use]
 pub fn sections(
     tools: &Tools,
     memory: &MemoryView,
     goes_back: GoesBack,
     asks_kept: bool,
+    no_commands: Option<&'static str>,
 ) -> Vec<Section> {
     let asking = asking(tools, memory);
     [
@@ -88,6 +89,10 @@ pub fn sections(
         Some(Section {
             name: "AROUND THE CHAT",
             entries: around_the_chat(asks_kept),
+        }),
+        no_commands.map(|why| Section {
+            name: "WHEN A COMMAND IS NOT FOUND",
+            entries: vec![entry("Your PATH", why)],
         }),
     ]
     .into_iter()
@@ -379,7 +384,7 @@ mod tests {
 
     /// What the page suggests to ask for.
     fn suggested(tools: &Tools, memory: &MemoryView) -> Vec<Entry> {
-        sections(tools, memory, ALL, true)
+        sections(tools, memory, ALL, true, None)
             .into_iter()
             .find(|section| section.name == "THINGS TO ASK FOR")
             .map(|section| section.entries)
@@ -391,15 +396,30 @@ mod tests {
         assert!(suggested(&Tools::Off(NoFolder::Home), &remembering()).is_empty());
         // The keys and the buttons are there all the same.
         assert_eq!(
-            sections(&Tools::Off(NoFolder::Home), &remembering(), ALL, true).len(),
-            sections(&on(Changes::Ask), &remembering(), ALL, true).len() - 1
+            sections(&Tools::Off(NoFolder::Home), &remembering(), ALL, true, None).len(),
+            sections(&on(Changes::Ask), &remembering(), ALL, true, None).len() - 1
         );
+    }
+
+    #[test]
+    fn a_shell_that_gave_no_answer_is_named_last_and_only_then() {
+        let last = |why| {
+            let tools = on(Changes::Ask);
+            let mut all = sections(&tools, &remembering(), ALL, true, why);
+            all.pop().expect("there are sections")
+        };
+
+        assert_eq!(
+            last(Some("it took too long")).entries[0].does,
+            "it took too long"
+        );
+        assert_eq!(last(None).name, "AROUND THE CHAT");
     }
 
     #[test]
     fn naming_a_file_is_offered_only_where_there_are_files() {
         let named = |tools| {
-            sections(&tools, &remembering(), ALL, true)
+            sections(&tools, &remembering(), ALL, true, None)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "@")
@@ -412,7 +432,7 @@ mod tests {
     #[test]
     fn a_no_with_words_is_named_only_where_the_person_is_asked() {
         let named = |changes| {
-            sections(&on(changes), &remembering(), ALL, true)
+            sections(&on(changes), &remembering(), ALL, true, None)
                 .iter()
                 .flat_map(|section| &section.entries)
                 .any(|entry| entry.with == "Deny and say why")
@@ -431,6 +451,7 @@ mod tests {
                 &remembering(),
                 GoesBack { chat, files },
                 true,
+                None,
             )
             .into_iter()
             .flat_map(|section| section.entries)

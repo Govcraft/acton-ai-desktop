@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the app from a .dmg as a person would, starts it from there and
-# asks its built-in model to write a file, which it allows.
+# asks its built-in model to write a file and to run a command, which it allows.
 #
 # Usage: packaging/macos/check.sh IMAGE PICTURE
 #
@@ -33,6 +33,15 @@ fi
 
 folder=$work/folder
 mkdir "$folder"
+
+# A command that only a person's own terminal finds: the Finder does not know
+# the folder that their zsh, the usual shell on a Mac, names in its start file.
+mkdir "$work/tools"
+printf '#!/bin/sh\necho found\n' >"$work/tools/only-in-my-terminal"
+chmod +x "$work/tools/only-in-my-terminal"
+echo "export PATH=\"$work/tools:\$PATH\"" >>~/.zprofile
+launchctl setenv SHELL /bin/zsh
+
 # As the Finder starts it: with the environment of the desktop, not ours.
 open -n "$app" --args --scripted --workspace "$folder"
 
@@ -47,21 +56,28 @@ pgrep -x acton-ai-desktop
 keys() { osascript -e "tell application \"System Events\" to $1"; }
 osascript -e 'tell application "Acton AI" to activate'
 sleep 2
-keys 'keystroke "write proof.txt"'
-keys 'key code 36' # Return
-# F6 goes to the question and Return presses its first button. Before the
-# question is there, neither does anything.
-for _ in $(seq 30); do
-  sleep 2
-  keys 'key code 97' # F6
-  sleep 1
-  keys 'key code 36'
-  sleep 1
-  if [ -s "$folder/proof.txt" ]; then
-    sleep 3
-    echo "the window opened and a tool wrote a file"
-    exit 0
-  fi
-done
-echo "error: no tool wrote the file" >&2
-exit 1
+
+# Sends a message, and says yes to the question it raises until the file it is
+# about is there. F6 goes to the question and Return presses its first button.
+# Before the question is there, neither does anything.
+ask() {
+  keys "keystroke \"$1\""
+  keys 'key code 36' # Return
+  for _ in $(seq 30); do
+    sleep 2
+    keys 'key code 97' # F6
+    sleep 1
+    keys 'key code 36'
+    sleep 1
+    if [ -s "$folder/$2" ]; then
+      sleep 3
+      return
+    fi
+  done
+  echo "error: no tool wrote $2" >&2
+  exit 1
+}
+ask "write proof.txt" proof.txt
+ask "run only-in-my-terminal > found.txt" found.txt
+grep -qx found "$folder/found.txt"
+echo "the window opened, a tool wrote a file and a command of the terminal ran"

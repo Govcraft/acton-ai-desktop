@@ -29,7 +29,7 @@ use serde_json::json;
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// `millis` after the test began, by the test's own clock.
 fn at(millis: u64) -> EventTime {

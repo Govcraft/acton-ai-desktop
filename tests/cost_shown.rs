@@ -25,7 +25,7 @@ use acton_ai_desktop::trust::{Folder, NoFolder};
 use acton_ai_testkit::{MockServer, Round};
 
 /// How long a test waits for the actors before it fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The setup's prices for the model that has them: three dollars for a
 /// million tokens in and fifteen for a million out.

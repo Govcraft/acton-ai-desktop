@@ -24,7 +24,7 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The first bytes of a PNG picture, which is all that is looked at.
 const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of it";

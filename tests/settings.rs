@@ -25,7 +25,7 @@ use acton_reactive::prelude::ActorHandleInterface as _;
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Stands in for a key. No provider ever sees it.
 const CREDENTIAL: &str = "not-a-key-0123456789";

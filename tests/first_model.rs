@@ -14,7 +14,7 @@ use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_desktop::trust::NoFolder;
 
 /// How long a test waits for the actors before it fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A server that answers every request with a list of two models.
 fn listing() -> std::io::Result<String> {

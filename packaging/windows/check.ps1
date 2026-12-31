@@ -1,5 +1,6 @@
 # Installs the app as a person would, starts it from there and asks its
-# built-in model to write a file, which it allows. Then it removes the app.
+# built-in model to write a file and to run a command, which it allows. Then it
+# removes the app. The command needs Git for Windows.
 #
 # Usage: packaging/windows/check.ps1 INSTALLER PICTURE
 #
@@ -19,6 +20,24 @@ function Save-Screen {
   $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
   [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
   $image.Save([IO.Path]::GetFullPath($Picture))
+}
+
+# Sends a message, and says yes to the question it raises until the file it is
+# about is there. F6 goes to the question and Enter presses its first button.
+# Before the question is there, neither does anything.
+function Ask([string] $Message, [string] $File) {
+  $shell.SendKeys($Message)
+  $shell.SendKeys('{ENTER}')
+  foreach ($try in 1..30) {
+    Start-Sleep 2
+    $shell.SendKeys('{F6}')
+    Start-Sleep 1
+    $shell.SendKeys('{ENTER}')
+    Start-Sleep 1
+    $at = "$folder\$File"
+    if ((Test-Path $at) -and (Get-Item $at).Length -gt 0) { Start-Sleep 3; return }
+  }
+  throw "no tool wrote $File"
 }
 
 $setup = Start-Process -Wait -PassThru $Installer '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
@@ -46,20 +65,11 @@ try {
   Start-Sleep 8
   $shell = New-Object -ComObject WScript.Shell
   $shell.AppActivate($app.Id) | Out-Null
-  $shell.SendKeys('write proof.txt')
-  $shell.SendKeys('{ENTER}')
-  # F6 goes to the question and Enter presses its first button. Before the
-  # question is there, neither does anything.
-  foreach ($try in 1..30) {
-    Start-Sleep 2
-    $shell.SendKeys('{F6}')
-    Start-Sleep 1
-    $shell.SendKeys('{ENTER}')
-    Start-Sleep 1
-    if (Test-Path "$folder\proof.txt") { break }
-  }
-  Start-Sleep 3
-  if (-not (Test-Path "$folder\proof.txt")) { throw 'no tool wrote the file' }
+  Ask 'write proof.txt' 'proof.txt'
+  # In Git's bash, and not in the one that belongs to Windows.
+  Ask 'run uname > system.txt' 'system.txt'
+  $system = Get-Content "$folder\system.txt"
+  if ($system -notmatch '^(MINGW|MSYS)') { throw "the command ran in '$system'" }
 } finally {
   Save-Screen
   if (-not $app.HasExited) {
@@ -71,4 +81,4 @@ try {
 $gone = Start-Process -Wait -PassThru "$home_of_app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
 if ($gone.ExitCode -ne 0) { throw "the uninstaller ended with $($gone.ExitCode)" }
 if (Test-Path $exe) { throw 'the app is still there after it was removed' }
-Write-Output 'the app installs, opens its window, writes a file with a tool, and goes away again'
+Write-Output 'the app installs, opens its window, writes a file with a tool, runs a command, and goes away again'

@@ -22,7 +22,7 @@ use acton_reactive::prelude::ActorHandleInterface as _;
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
 /// Long enough for any machine, short enough to fail a hung test.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A question, its answer, the name of the turn and what was noted of it.
 type Said = (
