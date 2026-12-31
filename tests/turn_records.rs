@@ -1,6 +1,7 @@
 //! The records of a saved chat's turns, through the real engine, the real
 //! library and the real files, with no window.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -207,6 +208,8 @@ async fn every_turn_of_a_saved_chat_leaves_a_record_that_goes_with_the_chat() ->
     assert_ne!(status(0), None);
     assert_ne!(status(0), status(1));
     assert_ne!(status(1), Some(Value::from("running")));
+    // Elsewhere the folder they lie in decides who may read them.
+    #[cfg(unix)]
     for (file, _) in &records {
         assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o077, 0);
     }
@@ -353,6 +356,8 @@ async fn a_record_that_cannot_be_kept_is_said_and_the_turn_goes_on() -> Outcome 
     Ok(())
 }
 
+/// Only on Unix, where a folder can be closed to changes of what is in it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_that_cannot_be_removed_with_a_chat_is_named() -> Outcome {
     let data = tempfile::tempdir()?;

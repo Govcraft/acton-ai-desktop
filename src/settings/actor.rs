@@ -919,8 +919,8 @@ mod tests {
     }
 
     const SOON: Duration = Duration::from_millis(1);
-    const LATER: Duration = Duration::from_millis(60);
-    const A_WHILE: Duration = Duration::from_millis(20);
+    const LATER: Duration = Duration::from_secs(1);
+    const A_WHILE: Duration = Duration::from_millis(100);
 
     #[tokio::test]
     async fn an_answer_in_time_is_told_and_nothing_is_given_back() {

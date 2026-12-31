@@ -12,12 +12,16 @@ use std::time::Duration;
 use acton_ai_desktop::account::Remembered;
 use acton_ai_desktop::bridge::Bridge;
 use acton_ai_desktop::chat::{ChatView, Consent, Ending, Intent, Progress, Retry};
-use acton_ai_desktop::engine::{self, Carried, Engine, Opened, Shutdown};
+use acton_ai_desktop::engine::{self, Carried, Engine, Opened};
 use acton_ai_desktop::library::{self, LibraryBridge, LibraryIntent, Place};
-use acton_ai_desktop::program_end::{ENDS_WITHIN, ProgramEnd};
 use acton_ai_desktop::setup::{self, Candidate, Origin, Problem};
 use acton_ai_testkit::{MockServer, Round, tool_results};
 use serde_json::json;
+
+#[cfg(unix)]
+use acton_ai_desktop::engine::Shutdown;
+#[cfg(unix)]
+use acton_ai_desktop::program_end::{ENDS_WITHIN, ProgramEnd};
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type Outcome = Fallible<()>;

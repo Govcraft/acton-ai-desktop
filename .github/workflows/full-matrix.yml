@@ -1,0 +1,66 @@
+name: Full matrix
+
+# Compile and test on every system a release ships for besides Linux on
+# x86_64, which ci.yml tests. Two of these machines are Macs, of which the
+# whole account gets five at a time, so this does not run for a pull request
+# or a push to main. It runs
+#
+# - from release.yml, for a release candidate (v1.2.3-rc.1), a release
+#   (v1.2.3) and a rehearsal started by hand. Nothing is published unless
+#   every one of them passed for that same commit;
+# - by hand on any branch (Actions > Full matrix > Run workflow), for a
+#   change that may behave differently on another system, before it merges.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # See ci.yml: with debug information the tests fill the disk.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    name: Test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the packages GPUI builds against
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config \
+            libasound2-dev libfontconfig-dev libssl-dev libvulkan-dev \
+            libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libzstd-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Only a run on main saves a cache. A tag can read main's caches and
+          # no other's, so a run on main before tagging warms them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Tests
+        # Bash, as on the other systems: Windows has another shell by default.
+        # --no-fail-fast: one run reports every failure.
+        shell: bash
+        run: cargo nextest run --locked --no-fail-fast

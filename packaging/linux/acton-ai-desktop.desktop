@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Acton AI
+GenericName=AI agent
+Comment=Chat with a model that works in a folder of yours
+Exec=acton-ai-desktop
+Icon=acton-ai-desktop
+Terminal=false
+Categories=Development;
+Keywords=AI;LLM;agent;chat;model;
+StartupNotify=true
+StartupWMClass=acton-ai-desktop

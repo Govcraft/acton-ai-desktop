@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts the app from a mounted AppImage.
+#
+# The app brings no libraries along, so there is no library path to set. The
+# AppImage runtime puts names of its own into the environment. The app hands
+# its environment to the commands you run and to MCP servers, and ARGV0 for
+# one breaks programs that look at the name they were started under when zsh
+# starts them. So they all go before the app starts.
+here=$(dirname "$(readlink -f "$0")")
+unset ARGV0 APPDIR APPIMAGE OWD
+exec "$here/usr/bin/acton-ai-desktop" "$@"

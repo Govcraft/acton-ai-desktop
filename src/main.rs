@@ -3,6 +3,10 @@
 //! The binary is wiring only: it starts the workers, sets the engine going
 //! on them, and opens a window on GPUI's main thread without waiting for it.
 
+// Windows opens a console beside any other kind of program. A debug build
+// keeps it, for what is written there.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use anyhow::Context as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
@@ -12,6 +16,7 @@ use std::process::ExitCode;
 
 use acton_ai_desktop::account::{self, AccountBridge, choice};
 use acton_ai_desktop::agents;
+use acton_ai_desktop::console;
 use acton_ai_desktop::engine::{self, Background, Source};
 use acton_ai_desktop::engines;
 use acton_ai_desktop::instructions;
@@ -56,10 +61,12 @@ fn main() -> anyhow::Result<ExitCode> {
     let asked = match options::read(std::env::args_os().skip(1)) {
         Ok(Asked::Open(options)) => options,
         Ok(Asked::Print(text)) => {
+            console::attach();
             writeln!(std::io::stdout(), "{text}").context("nothing could be printed")?;
             return Ok(ExitCode::SUCCESS);
         }
         Err(refused) => {
+            console::attach();
             writeln!(std::io::stderr(), "{refused}").context("nothing could be printed")?;
             return Ok(ExitCode::from(WRONG_USAGE));
         }

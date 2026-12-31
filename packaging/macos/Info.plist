@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Acton AI</string>
+	<key>CFBundleExecutable</key>
+	<string>acton-ai-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>acton-ai-desktop</string>
+	<key>CFBundleIdentifier</key>
+	<string>ai.govcraft.acton-ai-desktop</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Acton AI</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- package.sh writes the version here. Apple allows numbers only, so a
+	     candidate has the number of its release. -->
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>VERSION</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<!-- What the window's shaders are compiled for. package.sh builds
+	     nothing: release.yml builds the program for the same system. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>GPL-3.0-or-later</string>
+</dict>
+</plist>

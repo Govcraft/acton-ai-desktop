@@ -152,7 +152,9 @@ async fn the_window_is_shown_what_the_engine_holds_and_no_credential() -> Outcom
     assert!(!temperature.about.is_empty());
     // A setting nothing sets is listed too, with what applies.
     let sandbox = setting(&view, "sandbox.enabled").ok_or("no sandbox")?;
-    assert_eq!(sandbox.value.as_deref(), Some("true"));
+    // The engine's choice, which is another on Windows.
+    let applies = if cfg!(windows) { "false" } else { "true" };
+    assert_eq!(sandbox.value.as_deref(), Some(applies));
     assert_eq!(&*sandbox.source, "default");
     assert_eq!(sandbox.provider, None);
     // Under the engine's headings, in its order.

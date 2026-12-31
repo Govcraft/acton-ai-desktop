@@ -2,7 +2,6 @@
 //! engine, the real library and the real files, with no window. The model
 //! is a script.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -293,7 +292,12 @@ async fn a_changed_file_is_copied_as_it_was_and_the_copy_goes_with_the_chat() ->
     let mut copies = 0;
     for file in files_under(&own)? {
         copies += usize::from(std::fs::read(&file)? == BEFORE.as_bytes());
-        assert_eq!(std::fs::metadata(&file)?.permissions().mode() & 0o077, 0);
+        // Elsewhere the folder it lies in decides that.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&file)?.permissions().mode() & 0o077, 0);
+        }
     }
     assert_eq!(copies, 1);
 

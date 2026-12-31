@@ -805,18 +805,24 @@ mod tests {
     use super::*;
 
     /// The files the `acton-ai` command reads, named the way it names them.
+    /// An absolute path of either system. One on Windows begins with a drive.
+    fn at(path: &str) -> PathBuf {
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        PathBuf::from(format!("{drive}{path}"))
+    }
+
     fn commands() -> Vec<PathBuf> {
         vec![
             PathBuf::from("acton-ai.toml"),
-            PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+            at("/home/dana/.config/acton-ai/config.toml"),
         ]
     }
 
     fn known() -> Vec<Candidate> {
         candidates(
-            Some(Path::new("/home/dana/.config")),
+            Some(&at("/home/dana/.config")),
             &commands(),
-            Some(Path::new("/work/cloned")),
+            Some(&at("/work/cloned")),
         )
     }
 
@@ -828,7 +834,7 @@ mod tests {
             candidates[0],
             Candidate {
                 origin: Origin::Own,
-                file: PathBuf::from("/home/dana/.config/acton-ai-desktop/config.toml"),
+                file: at("/home/dana/.config/acton-ai-desktop/config.toml"),
             }
         );
         assert_eq!(candidates.len(), 3);
@@ -836,7 +842,7 @@ mod tests {
             candidates[2],
             Candidate {
                 origin: Origin::Shared,
-                file: PathBuf::from("/home/dana/.config/acton-ai/config.toml"),
+                file: at("/home/dana/.config/acton-ai/config.toml"),
             }
         );
     }
@@ -847,7 +853,7 @@ mod tests {
             known()[1],
             Candidate {
                 origin: Origin::Folder,
-                file: PathBuf::from("/work/cloned/acton-ai.toml"),
+                file: at("/work/cloned/acton-ai.toml"),
             }
         );
         assert!(!Origin::Folder.is_read());
@@ -867,7 +873,7 @@ mod tests {
         let candidates = known();
 
         let found = first_existing(&candidates, |file| {
-            file == Path::new("/home/dana/.config/acton-ai/config.toml")
+            file == at("/home/dana/.config/acton-ai/config.toml")
         });
         assert_eq!(found, candidates.get(2));
 
@@ -880,7 +886,7 @@ mod tests {
     #[test]
     fn a_file_that_came_with_the_folder_is_never_the_one_used() {
         let candidates = known();
-        let only_in_folder = |file: &Path| file == Path::new("/work/cloned/acton-ai.toml");
+        let only_in_folder = |file: &Path| file == at("/work/cloned/acton-ai.toml");
 
         assert_eq!(first_existing(&candidates, only_in_folder), None);
         assert_eq!(
@@ -1246,17 +1252,14 @@ total_usd = 5.0
     fn no_file_anywhere_says_where_the_app_looked() {
         let candidates = candidates(
             None,
-            &[
-                PathBuf::from("acton-ai.toml"),
-                PathBuf::from("/nowhere/config.toml"),
-            ],
-            Some(Path::new("/nowhere/started-here")),
+            &[PathBuf::from("acton-ai.toml"), at("/nowhere/config.toml")],
+            Some(&at("/nowhere/started-here")),
         );
 
         assert_eq!(
             read(&candidates).map(|setup| setup.source).unwrap_err(),
             Problem::NoFile {
-                looked_in: vec![PathBuf::from("/nowhere/config.toml")],
+                looked_in: vec![at("/nowhere/config.toml")],
                 unread: None,
                 own: None,
             }
