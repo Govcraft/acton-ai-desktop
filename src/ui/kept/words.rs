@@ -257,8 +257,14 @@ pub fn cost(asked: &Asks, now: u64) -> String {
 /// `$0.0310`, or `at least $0.0310` where some of it is not known. `None`
 /// where nothing is.
 pub(super) fn dollars(paid: Paid) -> Option<String> {
+    dollars_to(paid, format::decimals(paid.microusd))
+}
+
+/// The same with that many decimals, for costs that stand under each other.
+pub(super) fn dollars_to(paid: Paid, decimals: usize) -> Option<String> {
     let least = if paid.unknown > 0 { "at least " } else { "" };
-    (paid.microusd > 0).then(|| format!("{least}{}", format::dollars(paid.microusd)))
+    let cost = format::dollars_to(paid.microusd, decimals);
+    (paid.microusd > 0).then(|| format!("{least}{cost}"))
 }
 
 /// When an earlier asking was.

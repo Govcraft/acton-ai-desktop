@@ -112,6 +112,10 @@ pub fn tokens_against(cap: TokenCap) -> String {
     )
 }
 
+/// A hundredth of a cent, the least that is shown, in millionths of a
+/// dollar.
+const FINEST: u64 = 100;
+
 /// An amount of money, from millionths of a dollar: `$12.35`, `$0.42`,
 /// `$0.0421`.
 ///
@@ -119,27 +123,53 @@ pub fn tokens_against(cap: TokenCap) -> String {
 /// a hundredth of a cent, without the zeros that say nothing, because one
 /// answer often costs less than a cent. Something that cost less than
 /// that is said to have cost less than that, and is not shown as nothing.
+///
+/// Amounts that stand under each other are for [`dollars_to`].
 #[must_use]
 pub fn dollars(micros: u64) -> String {
-    /// A cent, and a hundredth of one, in millionths of a dollar.
-    const CENT: u64 = 10_000;
-    const FINEST: u64 = 100;
-    if micros == 0 {
-        return "$0.00".to_owned();
-    }
-    if micros >= 100 * CENT {
-        let cents = micros.saturating_add(CENT / 2) / CENT;
-        return format!("${}.{:02}", count(cents / 100), cents % 100);
-    }
-    let finest = micros.saturating_add(FINEST / 2) / FINEST;
-    if finest == 0 {
-        return "under $0.0001".to_owned();
+    dollars_to(micros, decimals(micros))
+}
+
+/// How many decimals [`dollars`] gives an amount: two, three or four.
+///
+/// Amounts in one column are all given the most that one of them has, so
+/// that their points stand under each other.
+#[must_use]
+pub fn decimals(micros: u64) -> usize {
+    const DOLLAR: u64 = 1_000_000;
+    if micros == 0 || micros >= DOLLAR {
+        return 2;
     }
     // Rounding can reach the dollar: 99.996 cents is a dollar.
-    let (whole, part) = (finest / 10_000, finest % 10_000);
-    let digits = format!("{part:04}");
-    let kept = digits.trim_end_matches('0').len().max(2);
-    format!("${whole}.{}", &digits[..kept])
+    match rounded(micros, FINEST) {
+        0 => 4,
+        finest if finest.is_multiple_of(100) => 2,
+        finest if finest.is_multiple_of(10) => 3,
+        _ => 4,
+    }
+}
+
+/// An amount of money with that many decimals, of which there are never
+/// more than four: `$0.0150` with four of them.
+#[must_use]
+pub fn dollars_to(micros: u64, decimals: usize) -> String {
+    if micros > 0 && rounded(micros, FINEST) == 0 {
+        return "under $0.0001".to_owned();
+    }
+    let decimals = decimals.min(4);
+    let (parts, part) = match decimals {
+        0..=2 => (100, 10_000),
+        3 => (1_000, 1_000),
+        _ => (10_000, FINEST),
+    };
+    let decimals = decimals.max(2);
+    let all = rounded(micros, part);
+    format!("${}.{:0decimals$}", count(all / parts), all % parts)
+}
+
+/// How many of `part` an amount is, to the nearest.
+const fn rounded(micros: u64, part: u64) -> u64 {
+    micros.saturating_add(part / 2) / part
 }
 
 /// Where the dollars stand against the setup's spend cap:
@@ -2401,6 +2431,23 @@ mod tests {
         assert_eq!(dollars(49), "under $0.0001");
         assert_eq!(dollars(1), "under $0.0001");
         assert_eq!(dollars(50), "$0.0001");
+    }
+
+    #[test]
+    fn amounts_in_one_column_have_the_same_number_of_decimals() {
+        let column = |amounts: &[u64]| {
+            let most = amounts.iter().map(|&amount| decimals(amount)).max();
+            let most = most.unwrap_or_default();
+            let shown = amounts.iter().map(|&amount| dollars_to(amount, most));
+            shown.collect::<Vec<_>>()
+        };
+        assert_eq!(column(&[151_300, 15_000]), ["$0.1513", "$0.0150"]);
+        assert_eq!(column(&[5_000, 420_000]), ["$0.005", "$0.420"]);
+        assert_eq!(column(&[420_000, 1_250_000]), ["$0.42", "$1.25"]);
+        assert_eq!(column(&[12_345_678, 42_100]), ["$12.3457", "$0.0421"]);
+        // Less than can be shown stays words, and the rest is not cut to
+        // cents beside it.
+        assert_eq!(column(&[12, 420_000]), ["under $0.0001", "$0.4200"]);
     }
 
     fn costing(bill: Bill) -> String {

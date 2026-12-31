@@ -474,12 +474,16 @@ impl KeptPage {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let results = over.of_several()?;
+        let finished = |asks: &Asks| results.finished.iter().find(|one| one.name == *asks.name);
+        let shown = self
+            .each(plan)
+            .filter(|(_, asks, _)| finished(asks).is_some());
+        let decimals = words::decimals(shown.map(|(_, _, asked)| asked));
         let models: Vec<_> = self
             .each(plan)
             .filter_map(|(at, asks, asked)| {
-                let mut finished = results.finished.iter();
-                let finished = finished.find(|one| one.name == *asks.name)?;
-                let figures = Figures::of(finished, asks, asked);
+                let finished = finished(asks)?;
+                let figures = Figures::of(finished, asks, asked, decimals);
                 let rows = Rows {
                     plan,
                     model: at,
