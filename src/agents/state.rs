@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use acton_ai::agents::{AgentChangeError, AgentList, FoundAgent, SaveAgentTo};
+use acton_ai::agents::{AgentChangeError, AgentFile, AgentList, FoundAgent, SaveAgentTo};
 use acton_ai::agreements::{Answer, FileShown};
+use acton_ai::instructions::Standing;
 
 use super::id::ChangeId;
 
@@ -70,6 +71,38 @@ impl AgentsView {
     pub fn named(&self, name: &str) -> Option<&FoundAgent> {
         let mut all = self.list.as_deref()?.iter();
         all.find(|found| found.agent.name == name)
+    }
+}
+
+/// What has become of the file of the agent a chat runs as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Now<'a> {
+    /// It is what the chat took, as far as anybody knows.
+    Same,
+    /// It says something else, and can be taken as it is.
+    Another(&'a FoundAgent),
+    /// It says something else, and waits for the person's word first.
+    Asks(&'a FoundAgent),
+    /// It says something else, and the person said to leave that out.
+    LeftOut(&'a FoundAgent),
+    /// It isn't there any more, or can't be read.
+    Gone,
+}
+
+/// What has become of the file of `kept`, by the agents there are.
+#[must_use]
+pub fn now<'a>(kept: &AgentFile, list: Option<&'a AgentList>) -> Now<'a> {
+    let Some(list) = list else {
+        return Now::Same;
+    };
+    match list.changed_since(kept) {
+        Some(found) if found.standing.in_force() => Now::Another(found),
+        Some(found) if found.standing == Standing::Answered(Answer::LeaveOut) => {
+            Now::LeftOut(found)
+        }
+        Some(found) => Now::Asks(found),
+        None if list.iter().any(|found| found.agent.name == kept.name) => Now::Same,
+        None => Now::Gone,
     }
 }
 
@@ -166,5 +199,12 @@ mod tests {
 
         view.apply(Event::Looked(Ok(list)));
         assert_eq!(view.trouble, None);
+    }
+
+    #[test]
+    fn a_file_nobody_has_looked_for_is_not_said_to_be_gone() {
+        let kept = AgentFile::new("reviewer", "Looks");
+        assert_eq!(now(&kept, None), Now::Same);
+        assert_eq!(now(&kept, Some(&AgentList::default())), Now::Gone);
     }
 }

@@ -5,7 +5,8 @@
 //! is drawn here comes from two places: the chat says whom it runs as, and
 //! the app's actor for the agents says what their files say by now.
 
-use acton_ai::agents::{AgentFile, AgentList, FoundAgent};
+use acton_ai::agents::{AgentFile, AgentList, ChosenAgent, FoundAgent};
+use acton_ai::providers::ProviderLocation;
 use acton_ai::session::choices::ChatSettings;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -13,6 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, FocusHandle, Pixels, ScrollHandle, SharedString, div};
 
 use super::words;
+use crate::agents::state::{Now, now};
 use crate::models::Place;
 use crate::theme::{Palette, Type, Typeset as _, space};
 use crate::trust::shown::one_line;
@@ -44,44 +46,20 @@ impl Choosing {
 /// has not been sent. They are asked first.
 pub struct NextAgent {
     /// Whom it would run as.
-    pub agent: Option<AgentFile>,
+    pub agent: Option<ChosenAgent>,
     /// Whom it runs as now.
     pub was: Option<String>,
     /// Where it would go.
     pub place: Place,
+    /// The same by the engine's word, which a yes agrees to.
+    pub to: ProviderLocation,
 }
 
 impl NextAgent {
     /// What the person is asked in a chat of so many turns.
     pub fn question(&self, turns: usize) -> String {
-        let agent = self.agent.as_ref().map(|agent| agent.name.as_str());
+        let agent = self.agent.as_ref().map(|chosen| chosen.agent.name.as_str());
         words::goes_elsewhere(agent, self.was.as_deref(), &self.place, turns)
-    }
-}
-
-/// What has become of the file of the agent a chat runs as.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Now<'a> {
-    /// It is what the chat took, as far as anybody knows.
-    Same,
-    /// It says something else, and can be taken as it is.
-    Another(&'a FoundAgent),
-    /// It says something else, and waits for the person's word first.
-    Asks(&'a FoundAgent),
-    /// It isn't there any more, or can't be read.
-    Gone,
-}
-
-/// What has become of the file of `kept`, by the agents there are.
-pub fn now<'a>(kept: &AgentFile, list: Option<&'a AgentList>) -> Now<'a> {
-    let Some(list) = list else {
-        return Now::Same;
-    };
-    match list.changed_since(kept) {
-        Some(found) if found.standing.in_force() => Now::Another(found),
-        Some(found) => Now::Asks(found),
-        None if list.iter().any(|found| found.agent.name == kept.name) => Now::Same,
-        None => Now::Gone,
     }
 }
 
@@ -108,7 +86,12 @@ pub fn in_the_row(
         .min_w_0()
         .max_w_full()
         .on_click(cx.listener(|this, _, window, cx| this.toggle_agents_list(window, cx)));
-    let newer = kept.and_then(|kept| newer_button("runs-as-newer", now(kept, list), palette, cx));
+    // What the person has left out is for the list to say, and not a thing to
+    // see to.
+    let newer = kept
+        .map(|kept| now(kept, list))
+        .filter(|now| !matches!(now, Now::LeftOut(_)))
+        .and_then(|now| newer_button("runs-as-newer", now, palette, cx));
     let button = div().min_w_0().max_w_full().child(button);
     std::iter::once(button.into_any_element())
         .chain(newer.map(IntoElement::into_any_element))
@@ -127,19 +110,25 @@ fn newer_button(
     Some(match now {
         Now::Same | Now::Gone => return None,
         Now::Another(found) => {
-            let (name, agent) = (shown_name(&found.agent), found.agent.clone());
+            let (name, agent) = (shown_name(&found.agent), ChosenAgent::from(found));
             button
                 .label("Take its new version")
                 .accessibility_label(format!("Take the new version of {name}"))
                 .tooltip(words::HAS_CHANGED)
-                .on_click(cx.listener(move |this, _, _, cx| this.run_as(Some(&agent), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_as(Some(agent.clone()), window, cx);
+                }))
         }
-        Now::Asks(found) => {
+        Now::Asks(found) | Now::LeftOut(found) => {
             let (name, found) = (shown_name(&found.agent), found.clone());
+            let tip = match now {
+                Now::LeftOut(_) => words::HAS_CHANGED_AND_IS_LEFT_OUT,
+                _ => words::HAS_CHANGED_AND_ASKS,
+            };
             button
                 .label("Look at its new version")
                 .accessibility_label(format!("Look at the new version of {name}"))
-                .tooltip(words::HAS_CHANGED_AND_ASKS)
+                .tooltip(tip)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.look_at_agent(&found, window, cx)),
                 )
@@ -179,7 +168,7 @@ pub fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> A
             is_it(palette)
         } else {
             use_button("nobody", words::NOBODY)
-                .on_click(cx.listener(|this, _, _, cx| this.run_as(None, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.run_as(None, window, cx)))
                 .into_any_element()
         },
     );
@@ -189,6 +178,8 @@ pub fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> A
         let agent = &found.agent;
         let is_kept = is_kept(&found);
         let (answers, is_there) = words::answers_on(agent, shown.there);
+        let answers = std::iter::once(answers).chain(words::held_to(agent));
+        let answers = answers.collect::<Vec<_>>().join(" · ");
         let since = kept.filter(|_| is_kept).map(|kept| now(kept, shown.list));
         let says = [
             Some(quiet(
@@ -226,9 +217,11 @@ pub fn panel(shown: &Shown<'_>, palette: Palette, cx: &Context<ChatWindow>) -> A
                 )
                 .into_any_element()
         } else if is_there {
-            let agent = agent.clone();
+            let agent = ChosenAgent::from(found);
             use_button(&name, &name)
-                .on_click(cx.listener(move |this, _, _, cx| this.run_as(Some(&agent), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_as(Some(agent.clone()), window, cx);
+                }))
                 .into_any_element()
         } else {
             // Why stands in its line.
@@ -331,9 +324,10 @@ mod tests {
     fn a_chat_that_goes_elsewhere_for_an_agent_says_where_and_with_what() {
         let place = Place::Away("api.example.com".to_owned());
         let mut next = NextAgent {
-            agent: Some(AgentFile::new("reviewer", "Looks")),
+            agent: Some(AgentFile::new("reviewer", "Looks").into()),
             was: Some("planner".to_owned()),
             place,
+            to: ProviderLocation::at("https://api.example.com"),
         };
         let says = next.question(2);
         assert!(says.starts_with("reviewer answers from"), "{says}");
@@ -345,12 +339,5 @@ mod tests {
         assert!(says.starts_with("Without planner"), "{says}");
         assert!(says.contains("api.example.com"), "{says}");
         assert!(says.contains("its one turn"), "{says}");
-    }
-
-    #[test]
-    fn a_file_nobody_has_looked_for_is_not_said_to_be_gone() {
-        let kept = AgentFile::new("reviewer", "Looks");
-        assert_eq!(now(&kept, None), Now::Same);
-        assert_eq!(now(&kept, Some(&AgentList::default())), Now::Gone);
     }
 }

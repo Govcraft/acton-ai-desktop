@@ -570,6 +570,7 @@ async fn a_chat_with_nothing_to_do_closes_when_the_person_leaves_it() -> Outcome
     let second = opened_again(&chats, &library, &listed).await?;
     second.bridge().intents.send(Intent::AnswerWith {
         provider: "nobody".to_owned(),
+        agreed: None,
     });
     chats.let_go(second.id(), Seen::default()).await;
     let list = until(&mut now, "the second close", |now| now.chats.is_empty()).await?;

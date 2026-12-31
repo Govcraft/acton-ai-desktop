@@ -287,6 +287,7 @@ async fn a_model_here_without_a_price_shows_no_dollars_and_keeps_the_runs_figure
     // not a zero, and not a word about a price.
     chat.bridge.intents.send(Intent::AnswerWith {
         provider: "free".to_owned(),
+        agreed: None,
     });
     let view = ask(&mut chat.bridge, 2).await;
     assert_eq!(free.request_count(), 1);

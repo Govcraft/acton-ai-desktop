@@ -162,6 +162,7 @@ async fn a_model_picked_mid_chat_gets_the_whole_chat_with_the_next_message() -> 
     // nothing awaited in between, as a window would.
     intents.send(Intent::AnswerWith {
         provider: "b".to_owned(),
+        agreed: None,
     });
     ask(&intents, "second");
     let view = answered(&mut feed, 2).await?;
@@ -225,6 +226,7 @@ async fn a_further_model_of_a_provider_is_picked_like_any_other() -> Outcome {
     let Bridge { intents, mut feed } = opened.bridge;
     intents.send(Intent::AnswerWith {
         provider: "a/model/big".to_owned(),
+        agreed: None,
     });
     ask(&intents, "first");
     let view = answered(&mut feed, 1).await?;
@@ -263,6 +265,7 @@ async fn a_message_for_a_model_the_engine_does_not_have_waits_for_the_person() -
     loop {
         intents.send(Intent::AnswerWith {
             provider: "nobody".to_owned(),
+            agreed: None,
         });
         ask(&intents, "first");
         let view = said(&mut feed, "what became of the message", |view| {
@@ -317,6 +320,7 @@ async fn the_effort_goes_out_with_the_next_message_and_can_be_taken_back() -> Ou
     // The effort stays with the chat when another model takes over.
     intents.send(Intent::AnswerWith {
         provider: "b".to_owned(),
+        agreed: None,
     });
     ask(&intents, "third");
     answered(&mut feed, 3).await?;
@@ -502,6 +506,7 @@ async fn a_chat_goes_to_a_smaller_model_once_it_gives_up_what_that_one_refuses()
     // With its effort the chat stays where it is, and says so.
     let there = || Intent::AnswerWith {
         provider: "b".to_owned(),
+        agreed: None,
     };
     intents.send(there());
     let view = said(&mut feed, "the refusal", |view| view.not_taken.is_some()).await?;

@@ -1792,6 +1792,7 @@ mod tests {
             not_taken: Some(NotTaken {
                 nth: 2,
                 why: Arc::new(NotChosen::NoAnswer),
+                pick: None,
             }),
             ..ChatView::default()
         };

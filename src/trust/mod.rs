@@ -28,7 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::config::{ActonAIConfig, ApprovalMode};
-use acton_ai::prelude::BuiltinTools;
 pub use acton_ai::safe_defaults::Confinement;
 use acton_ai::safe_defaults::WorkFolder;
 
@@ -451,21 +450,6 @@ impl Tools {
                 }
             }
         }
-    }
-
-    /// The tools the model has, by the names it calls them: the built-in
-    /// ones and those of the servers.
-    #[must_use]
-    pub fn names(&self) -> Vec<Arc<str>> {
-        if matches!(self, Self::Off(_)) {
-            return Vec::new();
-        }
-        let built_in = BuiltinTools::available().into_iter().map(Arc::from);
-        let served = self
-            .servers()
-            .iter()
-            .flat_map(|server| server.tools.iter().cloned());
-        built_in.chain(served).collect()
     }
 
     /// Whether the person is asked about every shell command.

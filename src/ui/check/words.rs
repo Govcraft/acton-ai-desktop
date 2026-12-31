@@ -4,6 +4,7 @@ use std::path::Path;
 
 use acton_ai::approval::make_safe;
 use acton_ai::case::{Carried, CaseError, CasesErrorKind, CheckFailure, Kept};
+use acton_ai::memory::note::Noted;
 use acton_ai::messages::Usage;
 
 use crate::checks::draft::{Judged, Kind, Stands, Wrong};
@@ -253,6 +254,25 @@ pub fn command(dataset: &Path, asks_first: &[String]) -> String {
     format!("acton-ai eval chat --dataset {dataset}{unasked}")
 }
 
+/// What the case holds that nobody said in the chat: the model was told it
+/// with a question, and the person may not think of it when they share it.
+fn told_besides(told: &[Noted]) -> Option<String> {
+    let ran = told.iter().filter(|it| matches!(it, Noted::Command(_)));
+    let printed = match ran.count() {
+        0 => None,
+        1 => Some("what a command you ran printed".to_owned()),
+        ran => Some(format!("what {ran} commands you ran printed")),
+    };
+    let mut memory = told
+        .iter()
+        .filter(|it| matches!(it, Noted::MemoryChanged(_)));
+    let news = memory
+        .next()
+        .map(|_| "news of the project's memory".to_owned());
+    let both: Vec<_> = printed.into_iter().chain(news).collect();
+    (!both.is_empty()).then(|| format!("It also holds {}.", both.join(" and ")))
+}
+
 /// What the person should know of the case before they run or share it.
 pub fn notes(kept: &Kept) -> Vec<String> {
     let made = &kept.made;
@@ -311,6 +331,7 @@ pub fn notes(kept: &Kept) -> Vec<String> {
                 many(made.generated, "value", "values")
             ),
         ),
+        told_besides(&made.told()),
         Some(
             "The case holds what was said in this chat up to that question. Read it before you \
              share the file."
@@ -327,6 +348,9 @@ mod tests {
     use std::sync::Arc;
 
     use acton_ai::case::Observed;
+    use acton_ai::memory::note;
+    use acton_ai::messages::Message;
+    use acton_ai::shell::NOTE_OPENING;
 
     use super::*;
     use crate::checks::draft::{Line, judge};
@@ -379,6 +403,31 @@ mod tests {
         assert_eq!(
             asks,
             "acton-ai eval chat --dataset /work/cases.jsonl --approval auto"
+        );
+    }
+
+    #[test]
+    fn a_case_that_holds_what_nobody_said_names_it() {
+        let other = Noted::Other("Somebody else answers.".to_owned());
+        assert_eq!(told_besides(&[other]), None);
+        let command = || {
+            let name = "note_01h455vb4pex5vsknk084sn02q";
+            let said = Message::user(format!(
+                "[note {name}] The app wrote this.\n{NOTE_OPENING}\n$ ls\na.txt\n\
+                 [exit code 0]\n[end of note {name}]"
+            ));
+            let read = note::read(&said).expect("a message of the person's");
+            read.notes.into_iter().next().expect("a note")
+        };
+        let said = told_besides(&[command()]);
+        assert_eq!(
+            said.as_deref(),
+            Some("It also holds what a command you ran printed.")
+        );
+        let said = told_besides(&[command(), command()]);
+        assert_eq!(
+            said.as_deref(),
+            Some("It also holds what 2 commands you ran printed.")
         );
     }
 

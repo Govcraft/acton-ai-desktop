@@ -1031,11 +1031,15 @@ pub fn through(model: &str, provider: &str) -> String {
     )
 }
 
-/// The model that gave an answer, and the one that was `asked` where that is
+/// The agent the chat ran as, the model that gave an answer, and the one that was `asked` where that is
 /// another. `None` where neither is known.
 #[must_use]
-pub fn who_answered(asked: &str, stand_in: Option<&AnsweredBy>) -> Option<String> {
-    match stand_in {
+pub fn who_answered(
+    agent: Option<&str>,
+    asked: &str,
+    stand_in: Option<&AnsweredBy>,
+) -> Option<String> {
+    let model = match stand_in {
         None => (!asked.is_empty()).then(|| asked.to_owned()),
         // The name alone would not say that it was another one.
         Some(by) if asked.is_empty() || by.model == asked => Some(through(&by.model, &by.provider)),
@@ -1043,6 +1047,11 @@ pub fn who_answered(asked: &str, stand_in: Option<&AnsweredBy>) -> Option<String
             "{} instead of {asked}",
             shown::one_line(&by.model, SETUP_VALUE_MAX)
         )),
+    };
+    let agent = agent.map(|agent| shown::one_line(agent, SETUP_VALUE_MAX));
+    match (agent, model) {
+        (Some(agent), Some(model)) => Some(format!("{agent} on {model}")),
+        (agent, model) => agent.or(model),
     }
 }
 
@@ -1120,6 +1129,7 @@ fn setup_change(change: &SetupChange) -> String {
 fn changed_part(changed: &ChangedPart) -> String {
     let part = match changed.part {
         SetupPart::Version => "the version of the engine".to_owned(),
+        SetupPart::Agent => "the agent".to_owned(),
         SetupPart::Provider => "the provider".to_owned(),
         SetupPart::Model => "the model".to_owned(),
         SetupPart::SystemPrompt => "the instructions".to_owned(),
@@ -1130,10 +1140,13 @@ fn changed_part(changed: &ChangedPart) -> String {
         // One this version of the app has no words for.
         other => other.to_string(),
     };
-    match (&changed.from, &changed.to) {
+    // A chat that runs as nobody has no such part.
+    let nobody = || (changed.part == SetupPart::Agent).then_some("nobody");
+    let of = |value: &Option<String>| value.clone().or_else(|| nobody().map(str::to_owned));
+    match (of(&changed.from), of(&changed.to)) {
         (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() => {
             let line = |value: &str| shown::one_line(value, SETUP_VALUE_MAX);
-            format!("{part} (from {} to {})", line(from), line(to))
+            format!("{part} (from {} to {})", line(&from), line(&to))
         }
         _ => part,
     }
@@ -1493,12 +1506,6 @@ pub fn missed(name: &str, why: &Missed) -> String {
     format!("{name} did not take over: {why}.")
 }
 
-/// Whether it was a model the chat did not take. Of any other setting the
-/// engine says what it takes or why it stays.
-pub const fn refuses_a_model(why: &NotChosen) -> bool {
-    !matches!(why, NotChosen::Takes { .. } | NotChosen::Fixed { .. })
-}
-
 /// What the window says when the chat did not take a pick: of the model
 /// `name`, or of an effort.
 pub fn not_taken(name: Option<&str>, why: &NotChosen) -> String {
@@ -1515,6 +1522,10 @@ pub fn not_chosen(why: &NotChosen) -> String {
         NotChosen::NotListed => "the setup does not have it".to_owned(),
         NotChosen::NoAnswer => "the setup did not say in time whether it can".to_owned(),
         NotChosen::Closed => "the chat has ended".to_owned(),
+        NotChosen::SentElsewhere { to } => format!(
+            "it sends all of the chat to {}, and you have not said yes to that",
+            whereabouts(&Place::of(to))
+        ),
         why => shown::one_line(&why.to_string(), WHY_MAX),
     }
 }
@@ -2011,6 +2022,7 @@ mod tests {
     use std::sync::Arc;
 
     use acton_ai::llm::ReasoningEffort;
+    use acton_ai::providers::ProviderLocation;
     use acton_ai::skills::SkillInfo;
 
     use super::*;
@@ -2032,7 +2044,14 @@ mod tests {
             not_taken(None, &effort),
             "What you picked was not taken: reasoning_effort takes low or high."
         );
-        assert!(!refuses_a_model(&effort) && refuses_a_model(&NotChosen::NotListed));
+        let elsewhere = NotChosen::SentElsewhere {
+            to: ProviderLocation::at("https://api.example.com/v1"),
+        };
+        assert_eq!(
+            not_taken(Some("Stand-in"), &elsewhere),
+            "Stand-in did not take over: it sends all of the chat to api.example.com, and you \
+             have not said yes to that."
+        );
     }
 
     #[test]
@@ -2128,6 +2147,21 @@ mod tests {
             ),
             "{changed}"
         );
+        let agent = |name: &str| {
+            let mut record = crate::records::tests::asked(&[("local", "model-a")]);
+            if !name.is_empty() {
+                record.meta = serde_json::json!({ "agent": { "name": name } });
+            }
+            Setup::of_record(&record).remove(0)
+        };
+        for (was, now, says) in [
+            ("", "pirate", "the agent (from nobody to pirate)"),
+            ("pirate", "german", "the agent (from pirate to german)"),
+            ("german", "", "the agent (from german to nobody)"),
+        ] {
+            let change = agent(now).change_from(&agent(was)).expect("another one");
+            assert!(setup_change(&change).contains(says), "{says}");
+        }
         let both = said(&[("local", "model-b"), ("backup", "model-c")]);
         assert_eq!(both.len(), 2);
         assert!(both[1].starts_with("backup answered part of this turn. Its setup is …"));
@@ -2136,9 +2170,12 @@ mod tests {
     #[test]
     fn an_answer_names_who_gave_it_and_who_was_asked() {
         let by = |provider: &str, model: &str| AnsweredBy::new(provider, model, Sent::Here);
-        assert_eq!(who_answered("", None), None);
-        assert_eq!(who_answered("large", None).as_deref(), Some("large"));
-        let said = |asked, by: AnsweredBy| who_answered(asked, Some(&by));
+        assert_eq!(who_answered(None, "", None), None);
+        assert_eq!(who_answered(None, "large", None).as_deref(), Some("large"));
+        let as_agent = |asked| who_answered(Some("reviewer"), asked, None);
+        assert_eq!(as_agent("large").as_deref(), Some("reviewer on large"));
+        assert_eq!(as_agent("").as_deref(), Some("reviewer"));
+        let said = |asked, by: AnsweredBy| who_answered(None, asked, Some(&by));
         assert_eq!(
             said("large", by("backup", "small")).as_deref(),
             Some("small instead of large")
