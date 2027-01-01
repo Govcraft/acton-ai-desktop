@@ -43,7 +43,11 @@ pub enum Order {
         limit: Option<Allowance>,
     },
     /// Begin a task that waits from an earlier run, or that could not begin.
+    /// Have one that was stopped, failed or broke off go on where it was.
     Start(u32),
+    /// Leave tasks that broke off as they are. The person isn't asked about
+    /// them again.
+    PutOff(Vec<u32>),
     /// Stop a task's agent. What it did stays.
     Stop(u32),
     /// Let a task use this much from now on, also while its agent works. `None`

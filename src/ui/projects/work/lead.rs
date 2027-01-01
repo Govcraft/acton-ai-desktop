@@ -59,6 +59,8 @@ impl Board {
             .min_h_0()
             .gap(space::S4)
             .children(news)
+            .children(self.what_went_on(palette))
+            .children(self.broke_off_card(palette))
             .children((!is_beside).then(|| self.switch(palette)))
             .child(
                 div()

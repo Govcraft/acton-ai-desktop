@@ -134,6 +134,7 @@ pub fn brief(outcome: &Outcome, max: usize) -> String {
         Outcome::Calculated { answer, .. } if is_number(answer) => {
             format!("= {}", one_line(answer, max))
         }
+        Outcome::Planned { done, steps, .. } => format!("{done} of {steps} done"),
         Outcome::Task { number, .. } => format!("task {number}"),
         Outcome::Tasks { tasks, .. } => counted(*tasks, "task", "tasks"),
         Outcome::Team { agents, .. } => counted(*agents, "agent", "agents"),

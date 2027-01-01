@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use acton_ai::accounting::Allowance;
 use acton_ai::projects::work::coordinator::StartAnswer;
-use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView};
+use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView, WhyNot};
 use acton_ai::projects::{FoundProject, ProjectChangeError, SaveProjectTo};
 use acton_ai::worktrees::{MergeAs, WorktreeError};
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
@@ -264,6 +264,15 @@ fn sells_black_tea() -> Vec<Round> {
         Round::tool_call("three", "bash", json!({"command": "cat tea.txt"})),
         Round::text("We sell black tea."),
     ]
+}
+
+/// The same from a model whose command was cut off before it had an answer: it
+/// is told so when its task goes on, and calls it again.
+fn sells_black_tea_after_a_break() -> Vec<Round> {
+    let mut rounds = sells_black_tea();
+    let again = Round::tool_call("four", "bash", json!({"command": "cat tea.txt"}));
+    rounds.insert(3, again);
+    rounds
 }
 
 #[tokio::test]
@@ -609,6 +618,91 @@ async fn closing_the_app_stops_the_agents_and_the_next_run_knows() -> anyhow::Re
     work.task(number, broke_off).await?;
     let chat = work.open(number).await?;
     chat_shows(&chat, |view| !view.settled.is_empty()).await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+/// Has a task break off while it asks, and gives its number.
+async fn breaks_off(rig: &Rig) -> anyhow::Result<(FoundProject, u32)> {
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let number = work.hand_out("Sell black tea", true).await?;
+    work.task(number, |task| task.now == TaskNow::Asks(1))
+        .await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok((project, number))
+}
+
+#[tokio::test]
+async fn a_task_that_stopped_as_the_app_closed_goes_on_when_the_person_says_so()
+-> anyhow::Result<()> {
+    let rig = Rig::start(sells_black_tea_after_a_break()).await?;
+    let (project, number) = breaks_off(&rig).await?;
+    let asked = |view: &TasksView| {
+        let waiting = view.project(&project.key)?.waiting_to_go_on();
+        let waiting = waiting.map(|(one, why)| (one.task.number, why.clone()));
+        Some(waiting.collect::<Vec<_>>())
+    };
+
+    // They say no, and are not asked again in the next run either.
+    for run in 1..=2 {
+        let home = rig.home().await?;
+        let engine = rig.open(&home).await?;
+        let mut work = Work::on(&engine, &project)?;
+        work.task(number, |task| task.now == TaskNow::AtRest)
+            .await?;
+        let waits = asked(&work.ends.feed.latest());
+        if run == 1 {
+            assert_eq!(waits, Some(vec![(number, WhyNot::TheyLeft)]));
+            let put_off = work.make(Order::PutOff(vec![number])).await?;
+            assert!(matches!(put_off, Ok(Done::Heard)), "{put_off:?}");
+        } else {
+            assert_eq!(waits, Some(Vec::new()));
+            // It goes on where it was: its agent asks for the command again.
+            let goes_on = work.make(Order::Start(number)).await?;
+            assert!(matches!(goes_on, Ok(Done::Task(_))), "{goes_on:?}");
+            work.task(number, |task| task.now == TaskNow::Asks(1))
+                .await?;
+        }
+        engine.shutdown().await?;
+        home.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_goes_on_by_itself_after_the_app_was_killed() -> anyhow::Result<()> {
+    let rig = Rig::start(sells_black_tea_after_a_break()).await?;
+    let (project, number) = breaks_off(&rig).await?;
+    // The file of a task whose program died differs in this from that of one
+    // the person left. The library's tests kill a real one.
+    let file = |path: &Path| path.extension().is_some_and(|ends| ends == "json");
+    let of_the_project = rig.root.path().join("tasks").join(&project.key);
+    let mut changed = 0;
+    for entry in std::fs::read_dir(of_the_project)? {
+        let path = entry?.path();
+        if file(&path) {
+            let text = std::fs::read_to_string(&path)?;
+            changed += text.matches("the_person_left").count();
+            std::fs::write(&path, text.replace("the_person_left", "died"))?;
+        }
+    }
+    assert_eq!(changed, 1);
+
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let mut work = Work::on(&engine, &project)?;
+    work.task(number, |task| task.now == TaskNow::Asks(1))
+        .await?;
+    let view = work.ends.feed.latest();
+    let now = view.project(&project.key).context("it is open")?;
+    let went_on: Vec<_> = now.went_on().map(|one| one.task.number).collect();
+    assert_eq!(went_on, [number]);
+    assert_eq!(now.waiting_to_go_on().count(), 0);
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())

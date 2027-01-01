@@ -189,17 +189,22 @@ impl Board {
         }
     }
 
+    /// What takes the keyboard of the question that is up.
+    pub(super) fn start_at(&self, cx: &App) -> Option<FocusHandle> {
+        let (up, _) = self.start_now()?;
+        let written = up.writes.as_ref();
+        Some(written.map_or_else(|| up.focus.clone(), |written| written.focus(cx)))
+    }
+
     /// Takes the keyboard to the question that is up, and from there back to
     /// the box. Says whether one is up.
     pub(super) fn go_to_a_start(&mut self, window: &mut Window, cx: &mut App) -> bool {
         if self.has_begun() {
             return false;
         }
-        let Some((up, _)) = self.start_now() else {
+        let Some(to) = self.start_at(cx) else {
             return false;
         };
-        let written = up.writes.as_ref();
-        let to = written.map_or_else(|| up.focus.clone(), |written| written.focus(cx));
         self.shows_tasks = false;
         let to = if to.is_focused(window) {
             self.focus(cx)

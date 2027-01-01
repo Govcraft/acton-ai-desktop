@@ -8,6 +8,7 @@
 mod change;
 mod change_words;
 mod form;
+mod going_on;
 mod lead;
 mod raise;
 mod start;
@@ -45,6 +46,7 @@ use crate::ui::{chrome, sent};
 
 use change::ChangePage;
 use form::Form;
+use going_on::GoingOn;
 use raise::Raising;
 use start::StartAsked;
 use task::TaskPage;
@@ -169,6 +171,10 @@ enum Asked {
     Start,
     /// That everything stops.
     StopAll,
+    /// That a task goes on that stopped before it was done.
+    GoOn(u32),
+    /// That tasks which broke off stay as they are.
+    PutOff(Vec<u32>),
 }
 
 /// A project that is open.
@@ -187,6 +193,8 @@ pub(super) struct Board {
     lead: Option<TaskPage>,
     /// What the coordinator asks to start.
     start: Option<StartAsked>,
+    /// What broke off when a program ended, and what the person says to it.
+    going_on: GoingOn,
     /// Whether the tasks are in front of the conversation, where a window has
     /// no room for both.
     shows_tasks: bool,
@@ -255,6 +263,7 @@ impl Board {
             task: None,
             lead: None,
             start: None,
+            going_on: GoingOn::default(),
             shows_tasks: false,
             change: None,
             asked: Vec::new(),
@@ -271,6 +280,7 @@ impl Board {
         this.lead = Some(this.new_page(COORDINATOR, words::TO_THE_LEAD, window, cx));
         this.follow(COORDINATOR);
         this.follow_the_starts(window, cx);
+        this.follow_what_broke_off(window, cx);
         this
     }
 
@@ -475,7 +485,7 @@ impl Board {
     fn is_busy(&self, number: u32) -> bool {
         let mut asked = self.asked.iter().map(|(_, asked)| asked);
         asked.any(|asked| {
-            matches!(asked, Asked::Of(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
+            matches!(asked, Asked::Of(it) | Asked::GoOn(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
         })
     }
 
@@ -498,6 +508,7 @@ impl Board {
             self.follow(number);
         }
         self.follow_the_starts(window, cx);
+        self.follow_what_broke_off(window, cx);
         self.follow_the_change();
         self.give_back_unsent(window, cx);
         cx.notify();
@@ -593,6 +604,13 @@ impl Board {
             }
             (Asked::Start, Err(why)) => {
                 self.is_not_answered(cx);
+                self.tell(words::not_done(&why), true);
+            }
+            (Asked::GoOn(number), Err(why)) => {
+                self.tell(words::did_not_go_on(*number, &why), true);
+            }
+            (Asked::PutOff(tasks), Err(why)) => {
+                self.are_not_put_off(tasks);
                 self.tell(words::not_done(&why), true);
             }
             (Asked::StopAll, Err(why)) => self.tell(words::not_done(&why), true),
@@ -691,6 +709,7 @@ impl Board {
         let color = match (part, &view.task.stage) {
             (words::Part::NeedsYou, _) => palette.warn,
             (_, TaskStage::Failed { .. }) => palette.bad,
+            _ if words::cannot_go_on(view) => palette.bad,
             _ => palette.text,
         };
         let is_busy = self.is_busy(number);
@@ -723,6 +742,20 @@ impl Board {
                     this.ask(Order::Start(number), Asked::Of(number));
                     cx.notify();
                 }))
+        });
+        let is_used_up = raise::is_wanted(view)
+            || self
+                .tasks()
+                .is_some_and(|project| project.spending.is_used_up());
+        // Open, its chat may be about to close.
+        let rests = matches!(view.now, TaskNow::AtRest | TaskNow::Open);
+        let goes_on = rests && view.task.stage.can_go_on() && !view.chat_is_gone && !is_used_up;
+        let goes_on = goes_on.then(|| {
+            button("go-on", "Go on")
+                .tooltip("Its agent takes up the work where it was")
+                .outline()
+                .disabled(is_busy)
+                .on_click(self.does(move |this, _, cx| this.has_it_go_on(number, cx)))
         });
         let raises = raise::is_wanted(view).then(|| {
             button("limit", "Raise its limit…")
@@ -768,6 +801,7 @@ impl Board {
                             .flex_wrap()
                             .gap(space::S3)
                             .children(begins)
+                            .children(goes_on)
                             .children(raises)
                             .children(changes)
                             .child(opens),
