@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use acton_ai::projects::work::{Settle, TaskNow, TaskView};
+use acton_ai::projects::work::{Settle, Spending, TaskNow, TaskView};
+use acton_ai::types::ChangeId;
 use acton_ai::worktrees::{Change, ChangedFile, MergeAs};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -251,6 +252,49 @@ impl Board {
         }
     }
 
+    /// Has the agent of a task fit its change to the branch.
+    fn fit(&mut self, cx: &mut Context<Self>) {
+        self.makes_another(|number, change| Order::Fit { number, change }, cx);
+    }
+
+    /// Puts the change before that back, or the fitted one again.
+    fn swap(&mut self, cx: &mut Context<Self>) {
+        self.makes_another(|number, change| Order::Swap { number, change }, cx);
+    }
+
+    fn makes_another(&mut self, order: fn(u32, ChangeId) -> Order, cx: &mut Context<Self>) {
+        let Some(page) = self.change.as_mut().filter(|page| page.is_open()) else {
+            return;
+        };
+        let Some(change) = &page.change else { return };
+        page.trouble = None;
+        let (number, change) = (page.number, change.id.clone());
+        self.ask(order(number, change), Asked::Fit(number));
+        cx.notify();
+    }
+
+    /// The change of a task is another one now, or it is known why not.
+    pub(super) fn came_of_the_fit(
+        &mut self,
+        number: u32,
+        came: Result<Done, NotDone>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(why) = came {
+            if change_words::changed_since(&why) {
+                if let Some(page) = self.has_change(number) {
+                    page.trouble = Some(change_words::CHANGED_SINCE.to_owned());
+                }
+            } else {
+                self.is_not_checked(number, &why);
+            }
+        }
+        if self.has_change(number).is_some() {
+            self.ask_quietly(Order::Look(number), Asked::Look(number));
+            self.the_buttons_moved(cx);
+        }
+    }
+
     /// What a look at the change found.
     pub(super) fn looked(
         &mut self,
@@ -454,10 +498,12 @@ impl Board {
     /// What there is to do about what the page knows.
     fn asks_again(&self, page: &ChangePage) -> Div {
         let checks = (!page.was_at_work).then(|| self.checks_again(page.number));
+        let allows = (!page.was_at_work).then(|| self.allows_it(page.number));
         h_flex()
             .flex_wrap()
             .gap(space::S3)
             .children(checks.flatten())
+            .children(allows.flatten())
             .child(self.look_again(page))
     }
 
@@ -886,40 +932,114 @@ impl Board {
             (false, Some(onto)) => format!("Merge into {}", one_line(onto, 40)).into(),
             (false, None) => "Merge".into(),
         };
-        v_flex().gap(space::S3).child(how).children(message).child(
-            h_flex()
-                .flex_wrap()
-                .gap(space::S3)
-                .child(
-                    Button::new("change-merge")
-                        .label(merge)
-                        .map(|button| match self.may_be_right(number) {
-                            true => button.primary(),
-                            false => button.outline(),
-                        })
-                        .small()
-                        .disabled(!is_open || onto.is_none() || says_nothing)
-                        .on_click(self.does(|this, _, cx| this.merge(cx))),
-                )
-                .child(self.turns_to(About::Keep, is_settling))
-                .child(self.turns_to(About::ThrowAway, is_settling))
-                .children(self.can_begin_from(number).then(|| {
-                    Button::new("change-check")
-                        .label("New task from it…")
-                        .tooltip("Hand out a task that begins with this change")
-                        .outline()
-                        .small()
-                        .disabled(is_settling)
-                        .on_click(self.does(move |this, window, cx| {
-                            this.begin_from(number, window, cx);
-                        }))
-                }))
-                // The reason itself may be scrolled out of sight.
-                .children(
-                    onto.is_none()
-                        .then(|| sent::quiet(change_words::STOPPED, palette)),
-                ),
-        )
+        let is_busy = self.is_busy(number) || page.was_at_work;
+        let clashes = change_words::can_be_fitted(change).filter(|_| !page.as_edits);
+        let is_kept = clashes.is_some() && change_words::keeps_the_fitted(change);
+        let fits = clashes.map(|files| {
+            let is_shut = !is_open || is_busy;
+            self.fits_it(number, files, is_shut, is_kept, palette)
+        });
+        let (fits, below) = fits.unzip();
+        // Nothing can be merged then, so the way on is the first button.
+        let merges = fits.is_none().then(|| {
+            Button::new("change-merge")
+                .label(merge)
+                .map(|button| match self.may_be_right(number) {
+                    true => button.primary(),
+                    false => button.outline(),
+                })
+                .small()
+                .disabled(!is_open || onto.is_none() || says_nothing)
+                .on_click(self.does(|this, _, cx| this.merge(cx)))
+        });
+        let message = message.filter(|_| fits.is_none());
+        let other = change.has_other_version.then(|| {
+            let (label, tip) = change_words::other_version(change);
+            Button::new("change-other")
+                .label(label)
+                .tooltip(tip)
+                .map(|button| match is_kept {
+                    true => button.primary(),
+                    false => button.outline(),
+                })
+                .small()
+                .disabled(!is_open || is_busy)
+                .on_click(self.does(|this, _, cx| this.swap(cx)))
+        });
+        let (first, other) = if is_kept {
+            (other, None)
+        } else {
+            (None, other)
+        };
+        v_flex()
+            .gap(space::S3)
+            .child(how)
+            .children(message)
+            .children(below)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .children(first)
+                    .children(fits)
+                    .children(merges)
+                    .children(other)
+                    .child(self.turns_to(About::Keep, is_settling))
+                    .child(self.turns_to(About::ThrowAway, is_settling))
+                    .children(self.can_begin_from(number).then(|| {
+                        Button::new("change-check")
+                            .label("New task from it…")
+                            .tooltip("Hand out a task that begins with this change")
+                            .outline()
+                            .small()
+                            .disabled(is_settling)
+                            .on_click(self.does(move |this, window, cx| {
+                                this.begin_from(number, window, cx);
+                            }))
+                    }))
+                    // The reason itself may be scrolled out of sight.
+                    .children(
+                        (onto.is_none() && clashes.is_none())
+                            .then(|| sent::quiet(change_words::STOPPED, palette)),
+                    ),
+            )
+    }
+
+    /// The button that has the agent of a task fit its change to the branch,
+    /// and what comes of it. `is_kept` says that a fitted one is there to take
+    /// again, which costs nothing and so comes first.
+    fn fits_it(
+        &self,
+        number: u32,
+        files: usize,
+        is_shut: bool,
+        is_kept: bool,
+        palette: Palette,
+    ) -> (Button, Div) {
+        let view = self.task_now(number);
+        let agent = view.and_then(|view| view.task.agent.as_deref());
+        let who = agent.map_or_else(|| "its agent".to_owned(), |name| one_line(name, 40));
+        let project = self.tasks().map(|view| &view.spending);
+        let task = view.map(|view| &view.spending);
+        let is_used_up = task.into_iter().chain(project).any(Spending::is_used_up);
+        let below = if is_used_up {
+            said(change_words::USED_UP, palette.warn)
+        } else if is_kept {
+            sent::quiet(change_words::fits_it_again(&who), palette)
+        } else {
+            let who = agent.map_or_else(|| "Its agent".to_owned(), |_| who.clone());
+            sent::quiet(change_words::fits_it(&who, files), palette)
+        };
+        let button = Button::new("change-fit")
+            .label(format!("Have {who} fit it in"))
+            .map(|button| match is_kept {
+                true => button.outline(),
+                false => button.primary(),
+            })
+            .small()
+            .disabled(is_shut || is_used_up)
+            .on_click(self.does(|this, _, cx| this.fit(cx)));
+        (button, below)
     }
 
     fn keeps(

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::accounting::Allowance;
+use acton_ai::agreements::Answer;
 use acton_ai::projects::work::coordinator::StartAnswer;
 use acton_ai::projects::work::{
     CheckCommand, ProjectView, Settle, Task, TaskCheck, TaskError, TaskNow,
@@ -235,6 +236,13 @@ impl TasksView {
     pub fn checks_to_ask_about(&self, key: &str) -> impl Iterator<Item = &CheckCommand> {
         let checks = self.checks.get(key).into_iter().flat_map(|it| it.iter());
         checks.filter(|check| check.answer.is_none())
+    }
+
+    /// The commands of a project that the person said no to. Nobody asks about
+    /// them again, so the way to a yes is where the project is changed.
+    pub fn checks_refused(&self, key: &str) -> impl Iterator<Item = &CheckCommand> {
+        let checks = self.checks.get(key).into_iter().flat_map(|it| it.iter());
+        checks.filter(|check| check.answer == Some(Answer::LeaveOut))
     }
 
     /// Whether agents' commands run without a sandbox.

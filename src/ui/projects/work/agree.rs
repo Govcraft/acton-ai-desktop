@@ -187,7 +187,7 @@ impl Board {
                         .child(
                             Button::new("check-command-no")
                                 .label("Don't use it")
-                                .tooltip("The work is not checked with it. Change the project to name another")
+                                .tooltip("The work is not checked with it. You can allow it later, where you change the project")
                                 .outline()
                                 .small()
                                 .disabled(is_shut)

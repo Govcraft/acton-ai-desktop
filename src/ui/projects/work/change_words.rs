@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use acton_ai::projects::work::{Task, TaskError, TaskStage};
 use acton_ai::worktrees::{
-    Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged, WorktreeError,
+    Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotFitted, NotKept, NotMerged, WorktreeError,
 };
 
 use crate::diff::Note;
@@ -153,7 +153,22 @@ fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
             ),
         }
     });
-    since.chain(brings)
+    let fitted = change.fitted.iter().flat_map(|fitted| {
+        let does = if fitted.has_answer {
+            "Its agent fitted it to your branch."
+        } else {
+            "Its agent has to fit it to your branch, or is at it."
+        };
+        let both = format!("{does} Both had changed {}.", names(&fitted.clashed));
+        let unseen = (!fitted.not_marked.is_empty()).then(|| {
+            format!(
+                "Look at {}: git could not show where they clash.",
+                names(&fitted.not_marked)
+            )
+        });
+        [both].into_iter().chain(unseen)
+    });
+    since.chain(brings).chain(fitted)
 }
 
 /// A task as the engine names it beside a change, as in `task 3`.
@@ -221,8 +236,11 @@ pub fn not_merged(why: &NotMerged) -> String {
             one_line(what, 60)
         ),
         NotMerged::Clashes(files) => format!(
-            "It doesn't fit: your branch changed in the same places, in {}. Keep it as a branch \
-             and merge that with git, or throw it away and hand the task out again.",
+            "Your branch changed in the same places since: {}.",
+            names(files)
+        ),
+        NotMerged::StillClashes(files) => format!(
+            "Places where both changed are not put right yet, in {}.",
             names(files)
         ),
         NotMerged::NeedsEditsCommitted(files) => format!(
@@ -254,6 +272,71 @@ pub fn not_merged(why: &NotMerged) -> String {
     }
 }
 
+/// Whether the agent of a task can put right what keeps its change from
+/// being merged, and in how many files.
+pub fn can_be_fitted(change: &Change) -> Option<usize> {
+    match &change.fits {
+        Err(NotMerged::Clashes(files) | NotMerged::StillClashes(files)) => Some(files.len()),
+        _ => None,
+    }
+}
+
+/// Whether the change before the fitted one is there, which clashes, and the
+/// fitted one is kept. Taking that one again costs nothing.
+pub const fn keeps_the_fitted(change: &Change) -> bool {
+    change.has_other_version && change.fitted.is_none()
+}
+
+/// What comes of taking the fitted change again that is kept, and of having
+/// `who` fit the one before it once more.
+pub fn fits_it_again(who: &str) -> String {
+    format!(
+        "Taking the fitted change again costs nothing. If you have {who} fit this one in once \
+         more, that replaces it."
+    )
+}
+
+/// What comes of having `who` fit its change to the branch.
+pub fn fits_it(who: &str, files: usize) -> String {
+    let files = match files {
+        1 => "the file".to_owned(),
+        2 => "the two files".to_owned(),
+        many => format!("the {many} files"),
+    };
+    format!("{who} works on {files} again. You see the new change before anything is merged.")
+}
+
+/// Why nobody is asked to do that now.
+pub const USED_UP: &str = "Its limit or the project's is used up, so its agent can't work on it. \
+     Raise that first.";
+
+/// The button that brings the change before back, or the fitted one again,
+/// and what becomes of the one that is there.
+pub const fn other_version(change: &Change) -> (&'static str, &'static str) {
+    if change.fitted.is_some() {
+        (
+            "Go back to the change before",
+            "What its agent did since is kept, and you can take it again",
+        )
+    } else {
+        (
+            "Take the fitted change again",
+            "The change that is here now is kept, and you can come back to it",
+        )
+    }
+}
+
+/// Why a change was not fitted to the branch, or not put back.
+pub fn not_fitted(why: &NotFitted) -> String {
+    match why {
+        NotFitted::NothingClashes => {
+            "Nothing clashes with your branch any more. Look again.".to_owned()
+        }
+        NotFitted::NotNow(why) => not_merged(why),
+        why => sentence(&why.to_string()),
+    }
+}
+
 /// Why a change did not become a branch.
 pub fn not_kept(why: &NotKept) -> String {
     match why {
@@ -275,6 +358,7 @@ pub const fn changed_since(why: &NotDone) -> bool {
             TaskError::Worktree(SINCE)
                 | TaskError::NotMerged(NotMerged::Failed(SINCE))
                 | TaskError::NotABranch(NotKept::Failed(SINCE))
+                | TaskError::NotFitted(NotFitted::Failed(SINCE))
         )
     )
 }

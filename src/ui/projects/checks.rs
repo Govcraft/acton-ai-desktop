@@ -8,16 +8,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acton_ai::projects::ProjectFile;
-use acton_ai::projects::work::{TaskCheck, USUAL_MINUTES, USUAL_TRIES};
+use acton_ai::projects::work::{CheckCommand, TaskCheck, USUAL_MINUTES, USUAL_TRIES};
+use acton_ai::projects::{FoundProject, ProjectFile};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, Entity, SharedString, Subscription, Window, div};
+use gpui_kit::{
+    App, Context, Div, Entity, FocusHandle, Focusable as _, SharedString, Subscription, Window, div,
+};
 
 use super::editing::Editing;
-use super::{ProjectsPage, check_words, words, work};
+use super::{CHECK, ProjectsPage, check_words, words, work};
 use crate::projects::checks::Typed;
 use crate::tasks::{Done, Intent, Order, OrderId};
 use crate::theme::{Palette, Type, Typeset as _, size, space};
@@ -79,6 +81,14 @@ impl Fields {
             each: Vec::new(),
             _hears,
         }
+    }
+
+    /// The first field.
+    pub(super) fn focus(&self, cx: &App) -> FocusHandle {
+        let own = self.each.first().filter(|_| self.by_folder);
+        own.map_or(&self.one, |own| &own.field)
+            .read(cx)
+            .focus_handle(cx)
     }
 
     pub(super) fn typed(&self, cx: &App) -> Typed {
@@ -178,6 +188,14 @@ impl Fields {
     }
 }
 
+/// That the person allows a command which they had said no to.
+pub(super) struct Allowing {
+    /// The answers that are on their way, one for each folder.
+    orders: Vec<OrderId>,
+    /// Why one was not kept.
+    why_not: Option<String>,
+}
+
 /// A command that the person tries.
 pub(super) struct Trial {
     order: OrderId,
@@ -203,19 +221,73 @@ impl ProjectsPage {
         }
     }
 
+    /// The project that is changed, as its file is now.
+    fn that_is_changed(&self) -> Option<&FoundProject> {
+        let base = self.editing.as_ref()?.base.as_ref()?;
+        let mut all = self.view.list.as_deref()?.iter();
+        all.find(|found| found.shown.path == base.shown.path)
+    }
+
+    /// Has the engine say what the person answered about the commands of the
+    /// project that is changed. Its page may not have been open yet.
+    pub(super) fn look_at_its_check(&mut self) {
+        let found = self.that_is_changed();
+        let found = found.filter(|found| found.project.check.is_some()).cloned();
+        let (Some(found), Some(editing), Some(tasks)) = (found, &mut self.editing, &self.tasks)
+        else {
+            return;
+        };
+        if editing.looked_at.as_ref() != Some(&found) {
+            let prepare = Intent::Prepare(Box::new(found.clone()));
+            tasks.intents.send(prepare);
+            editing.looked_at = Some(found);
+        }
+    }
+
+    /// Has a command check work from now on that the person had said no to.
+    fn allow(&mut self, checks: &[CheckCommand], cx: &mut Context<Self>) {
+        let key = self.that_is_changed().map(|found| found.key.clone());
+        let (Some(key), Some(editing), Some(tasks)) = (key, &mut self.editing, &self.tasks) else {
+            return;
+        };
+        let key: Arc<str> = key.as_str().into();
+        let orders = checks.iter().cloned().map(|check| {
+            let agrees = true;
+            tasks
+                .intents
+                .make(&key, Order::AnswerCheck { check, agrees })
+        });
+        editing.allowing = Some(Allowing {
+            orders: orders.collect(),
+            why_not: None,
+        });
+        cx.notify();
+    }
+
+    /// Takes in whether that was kept.
+    pub(super) fn take_the_yes(&mut self) {
+        let allowing = self.editing.as_mut().and_then(|it| it.allowing.as_mut());
+        let Some(Allowing { orders, why_not }) = allowing else {
+            return;
+        };
+        orders.retain(|order| match self.work.came_of(order) {
+            None => true,
+            Some(Ok(_)) => false,
+            Some(Err(why)) => {
+                *why_not = Some(work::not_done(why));
+                false
+            }
+        });
+    }
+
     /// Runs `command` once in `folder` of the project that is changed.
     fn try_it(&mut self, folder: &Path, command: &str, cx: &mut Context<Self>) {
         self.stop_trying();
-        let list = self.view.list.as_deref();
-        let (Some(editing), Some(tasks)) = (&mut self.editing, &self.tasks) else {
+        let found = self.that_is_changed().cloned();
+        let (Some(found), Some(editing), Some(tasks)) = (found, &mut self.editing, &self.tasks)
+        else {
             return;
         };
-        let base = editing.base.as_ref();
-        let found = list.and_then(|list| {
-            let mut all = list.iter();
-            all.find(|found| base.is_some_and(|base| found.shown.path == base.shown.path))
-        });
-        let Some(found) = found.cloned() else { return };
         let key: Arc<str> = Arc::from(found.key.as_str());
         let command: Arc<str> = Arc::from(command);
         tasks.intents.send(Intent::Prepare(Box::new(found)));
@@ -309,12 +381,16 @@ impl ProjectsPage {
             .gap(space::S3)
             .children(ways)
             .children(inputs)
+            .children(self.refused(editing, &project, palette, cx))
             .children(self.trials(editing, &project, palette, cx))
             .when(self.work.is_unconfined(), |sets| {
                 sets.child(said(check_words::UNCONFINED, palette.warn))
             });
         let mut all = vec![
-            setting("CHECK THE WORK", check_words::COMMAND, sets, palette),
+            self.reveal.part(
+                CHECK,
+                setting("CHECK THE WORK", check_words::COMMAND, sets, palette),
+            ),
             self.agent_picked(
                 ("WHO ELSE LOOKS AT THE WORK", check_words::CHECKER),
                 ("project-checker", "Nobody else"),
@@ -376,6 +452,66 @@ impl ProjectsPage {
             h_flex().flex_wrap().gap(space::S3).children(row),
             palette,
         )
+    }
+
+    /// The commands in the fields that the person said no to, each with the way
+    /// to a yes, and what came of that.
+    fn refused(
+        &self,
+        editing: &Editing,
+        project: &ProjectFile,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Vec<Div> {
+        let (Some(found), Some(home)) = (self.that_is_changed(), chrome::home()) else {
+            return Vec::new();
+        };
+        let typed = project.checks_at(&home);
+        let refused = self.work.checks_refused(&found.key).filter(|check| {
+            let mut typed = typed.iter();
+            typed.any(|(folder, command)| *folder == check.folder && *command == check.command)
+        });
+        let mut each: Vec<Vec<CheckCommand>> = Vec::new();
+        for check in refused {
+            let same = each.iter_mut().find(|it| it[0].command == check.command);
+            match same {
+                Some(same) => same.push(check.clone()),
+                None => each.push(vec![check.clone()]),
+            }
+        }
+        let allowing = editing.allowing.as_ref();
+        let is_kept = allowing.is_some_and(|it| it.orders.is_empty() && it.why_not.is_none());
+        let why_not = allowing.and_then(|it| it.why_not.clone());
+        let is_shut = allowing.is_some_and(|it| !it.orders.is_empty());
+        let allowed = (is_kept && each.is_empty())
+            .then(|| div().child(said(check_words::ALLOWED, palette.ok)));
+        let boxes = each.into_iter().enumerate().map(|(at, checks)| {
+            let places = checks.iter();
+            let places = places.map(|check| words::place_of(&check.folder, Some(&home)));
+            let places = places.collect::<Vec<_>>().join(", ");
+            // All of it: what the field cuts off could be what matters.
+            let id = SharedString::from(format!("project-check-refused-{at}"));
+            let command = block(format!("{id}-text"), &checks[0].command);
+            v_flex()
+                .gap(space::S2)
+                .child(said(check_words::refused(&places), palette.warn))
+                .child(scrolls::short(id, size::QUESTION, command))
+                .child(
+                    h_flex().child(
+                        Button::new(("project-check-allow", at))
+                            .label("Use it")
+                            .tooltip("It runs each time an agent has answered and has changed files there")
+                            .outline()
+                            .small()
+                            .disabled(is_shut)
+                            .on_click(cx.listener(move |this, _, _, cx| this.allow(&checks, cx))),
+                    ),
+                )
+        });
+        boxes
+            .chain(allowed)
+            .chain(why_not.map(|why| div().child(said(why, palette.warn))))
+            .collect()
     }
 
     /// The ways to try what is typed, and what came of it.

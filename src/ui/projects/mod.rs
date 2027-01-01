@@ -43,13 +43,16 @@ use crate::trust::shown::one_line;
 
 use editing::{Editing, Typed};
 pub use words::{NAME, UNSAVED_TIP, WAY_IN_TIP};
-use work::{Board, Drafts, FromBoard, Opens};
+use work::{Board, Drafts, FromBoard, Opens, Part};
 
 /// What was done last, over the list.
 const NEWS: &str = "news";
 
 /// The part of the form with what all tasks may use.
 const LIMITS: &str = "limits";
+
+/// The part of the form with how the work is checked.
+const CHECK: &str = "check";
 
 /// What is typed on the page and not saved or sent, for the window after
 /// this one.
@@ -152,6 +155,7 @@ impl ProjectsPage {
                     let taken = this.update(cx, |this, cx| {
                         this.work = view;
                         this.take_the_trial();
+                        this.take_the_yes();
                         cx.notify();
                     });
                     if taken.is_err() {
@@ -371,7 +375,7 @@ impl ProjectsPage {
         let open = cx.new(|cx| Board::new(opens, window, cx));
         cx.observe(&open, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&open, window, |this, _, event, window, cx| match event {
-            FromBoard::ChangesProject => this.change_the_open(window, cx),
+            FromBoard::ChangesProject(part) => this.change_the_open(*part, window, cx),
             FromBoard::HasLimit(limit) => this.limit_the_open(*limit, window, cx),
         })
         .detach();
@@ -395,8 +399,8 @@ impl ProjectsPage {
         cx.notify();
     }
 
-    /// Opens the form of the project whose tasks are shown, at its limits.
-    fn change_the_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the form of the project whose tasks are shown, at a part of it.
+    fn change_the_open(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.open.as_ref();
         let key = key.map(|open| Arc::<str>::from(open.read(cx).key()));
         let list = self.view.list.as_deref();
@@ -408,9 +412,16 @@ impl ProjectsPage {
         self.edit(Some(base), window, cx);
         self.comes_from = key;
         if let Some(editing) = &self.editing {
-            window.focus(&editing.limit_focus(cx), cx);
+            let focus = match part {
+                Part::Limits => editing.limit_focus(cx),
+                Part::Check => editing.fields.check.focus(cx),
+            };
+            window.focus(&focus, cx);
         }
-        self.reveal.show(LIMITS);
+        self.reveal.show(match part {
+            Part::Limits => LIMITS,
+            Part::Check => CHECK,
+        });
     }
 
     /// Has the file of the project whose tasks are shown say this limit.
@@ -476,6 +487,7 @@ impl ProjectsPage {
         let editing = Editing::open(base, window, cx);
         window.focus(&editing.focus(cx), cx);
         self.editing = Some(editing);
+        self.look_at_its_check();
         self.removing = None;
         self.news = None;
         self.reveal.rewind();
@@ -520,6 +532,7 @@ impl ProjectsPage {
         self.look_for_the_folders(cx);
         self.take_the_saved(window, cx);
         self.take_the_limit(window, cx);
+        self.look_at_its_check();
         if let (Some(open), Some(list)) = (&self.open, self.view.list.as_deref()) {
             open.update(cx, |open, _| {
                 if let Some(project) = list.get(open.key()) {
