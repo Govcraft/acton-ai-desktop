@@ -321,11 +321,15 @@ async fn a_chat_whose_session_fails_for_good_is_listed_as_failed_wherever_it_is(
         assert!(now.borrow().opened(chat.id()).is_none());
         // What waited does so until the person sends it, and is nowhere else.
         // The session may have taken it up before it failed for the last
-        // time. Then it is in the chat, but only if the store has it.
+        // time. Then it is in the chat, as a turn or added to the answer that
+        // was under way, but only if the store has it.
         let view = again.bridge().feed.latest();
         let waits = view.queue.waiting().iter().map(|one| &*one.text);
         let stands = view.settled.iter().map(|turn| &*turn.text);
-        let found = waits.chain(stands).filter(|text| *text == "Then sort them");
+        let added = view.settled.iter().flat_map(|turn| turn.said.iter());
+        let added = added.map(|one| &*one.text);
+        let found = waits.chain(stands).chain(added);
+        let found = found.filter(|text| *text == "Then sort them");
         assert_eq!(found.count(), 1, "in {view:?}");
         assert!(view.queue.is_empty() || view.queue.is_held());
         let here = view.unsent.here.ok_or("what was in the box is gone")?;

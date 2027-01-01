@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::agents::AgentSource;
-use acton_ai::projects::{ProjectFile, ProjectFileError};
+use acton_ai::projects::{FoundProject, ProjectFile, ProjectFileError};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
@@ -82,6 +82,11 @@ pub(super) struct Editing {
     pub(super) trouble: Option<String>,
     /// The command that was tried last.
     pub(super) trial: Option<checks::Trial>,
+    /// A command that the person had said no to, and allows now.
+    pub(super) allowing: Option<checks::Allowing>,
+    /// The project for which the engine was asked what the person said of its
+    /// commands.
+    pub(super) looked_at: Option<FoundProject>,
     /// Whether the person is asked if what they typed goes.
     pub(super) dropping: bool,
     /// What became of the file since.
@@ -186,6 +191,8 @@ impl Editing {
             saving: None,
             trouble,
             trial: None,
+            allowing: None,
+            looked_at: None,
             dropping: false,
             since: Since::Same,
             _events: events,

@@ -28,6 +28,7 @@ use crate::trust::shown::one_line;
 use crate::ui::check::said;
 use crate::ui::kept_file::setting;
 use crate::ui::projects::limit;
+use crate::ui::projects::words::LINE_MAX;
 use crate::ui::scrolls;
 use crate::ui::sent;
 
@@ -102,9 +103,26 @@ fn begins_with(asked: &AskedStart) -> Option<String> {
 /// What it wants, over the question.
 fn heading(asked: &AskedStart) -> String {
     match asked.task {
+        Some(number) if asked.clashes.is_some() => {
+            format!("IT WANTS TASK {number} FITTED TO YOUR BRANCH")
+        }
         None => "IT WANTS TO START A TASK".to_owned(),
         Some(number) => format!("IT WANTS TO GO ON WITH TASK {number}"),
     }
+}
+
+/// What the agent would be told, or what it would put right.
+fn what(asked: &AskedStart) -> SharedString {
+    let Some(files) = &asked.clashes else {
+        return asked.words.clone().into();
+    };
+    let files = files.iter().map(|file| file.to_string_lossy());
+    let files = files.collect::<Vec<_>>().join(", ");
+    format!(
+        "Your branch changed in the same places since: {}.",
+        one_line(&files, LINE_MAX)
+    )
+    .into()
 }
 
 /// Why the person is asked.
@@ -121,6 +139,11 @@ fn why(why: WhyAsked) -> String {
         WhyAsked::EachTime => "You are asked each time, as the project's settings say.".to_owned(),
         WhyAsked::PersonsTask => {
             "You are asked because you handed this task out yourself.".to_owned()
+        }
+        WhyAsked::ChangesWhatIsThere => {
+            "You are asked because the change that is there now becomes another one. You see it \
+             before anything is merged, and can go back to this one."
+                .to_owned()
         }
         // And whatever reason a later engine has.
         _ => "It needs your yes.".to_owned(),
@@ -404,9 +427,7 @@ impl Board {
     pub(super) fn start_card(&self, palette: Palette) -> Option<Div> {
         let (up, asked) = self.start_now()?;
         let is_shut = up.is_answered || up.since.elapsed() < OPENS_AFTER;
-        let words = div()
-            .typeset(Type::UI)
-            .child(SharedString::from(asked.words.clone()));
+        let words = div().typeset(Type::UI).child(what(asked));
         let below: AnyElement = match &up.writes {
             Some(Writes::No { words, .. }) => self.no_with_words(words, is_shut),
             Some(Writes::Limit {
@@ -458,6 +479,7 @@ impl Board {
                 .on_click(self.does(Self::writes_a_limit))
         });
         let (yes, yes_says) = match asked.task {
+            Some(_) if asked.clashes.is_some() => ("Have it fitted", "Yes, have it fitted"),
             None => ("Start it", "Yes, start this task"),
             Some(_) => ("Go on", "Yes, go on with this task"),
         };
@@ -576,6 +598,7 @@ mod tests {
             WhyAsked::ManyStarts,
             WhyAsked::EachTime,
             WhyAsked::PersonsTask,
+            WhyAsked::ChangesWhatIsThere,
         ] {
             let says = why(reason);
             assert!(says.starts_with("You are asked") && says.ends_with('.'));

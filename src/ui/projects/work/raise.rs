@@ -9,7 +9,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, FocusHandle, Subscription, Window};
 
-use super::{Asked, Board, FromBoard, words};
+use super::{Asked, Board, FromBoard, Part, words};
 use crate::tasks::{Done, NotDone, Order};
 use crate::theme::{Palette, space};
 use crate::ui::check::said;
@@ -238,7 +238,7 @@ impl Board {
             .label("Raise the project's limit…")
             .outline()
             .small()
-            .on_click(self.does(|_, _, cx| cx.emit(FromBoard::ChangesProject)));
+            .on_click(self.does(|_, _, cx| cx.emit(FromBoard::ChangesProject(Part::Limits))));
         used_up("The project", spending, raises, palette)
     }
 }

@@ -112,7 +112,10 @@ fn command(check: &TaskCheck) -> String {
 
 /// What came of the check, where the person decides about the work. `None`
 /// for a task that changed nothing.
-pub fn came(check: &TaskCheck) -> Option<String> {
+///
+/// `is_refused` says that the person said no to its command, about which
+/// nobody asks them again.
+pub fn came(check: &TaskCheck, is_refused: bool) -> Option<String> {
     let after = sent_back(check.sent_back);
     Some(match &check.outcome {
         CheckOutcome::NothingToCheck => return None,
@@ -131,6 +134,11 @@ pub fn came(check: &TaskCheck) -> Option<String> {
                 failed => format!("The check failed: {} {failed}.{after}", command(check)),
             }
         }
+        CheckOutcome::Undecided(Undecided::NotAgreed) if is_refused => format!(
+            "The work was not checked, because you said that {} may not check work. You can allow \
+             it where you change the project.",
+            command(check)
+        ),
         CheckOutcome::Undecided(why) => undecided(why, &command(check)),
         _ => NOT_KNOWN.to_owned(),
     })
@@ -252,6 +260,16 @@ pub fn asks(place: &str) -> String {
     format!("The project has this command for {place}:")
 }
 
+/// That the person said no to the command below. `place` is the folder as they
+/// write it.
+pub fn refused(place: &str) -> String {
+    format!("You said that this command may not check work in {place}:")
+}
+
+/// What comes of taking that back.
+pub const ALLOWED: &str = "The command may check work now. What was not checked before can be \
+     checked on the page about its change.";
+
 /// What saying yes to a command means.
 pub fn means(is_unconfined: bool) -> String {
     let runs = if is_unconfined { UNCONFINED } else { CONFINED };
@@ -289,32 +307,48 @@ mod tests {
     fn a_check_says_who_says_so_and_how_often_its_agent_was_sent_back() {
         let passed = check(json!("passed"), json!({ "sent_back": 1 }));
         assert_eq!(
-            came(&passed).as_deref(),
+            came(&passed, false).as_deref(),
             Some("The check passed: “make test”. Its agent was sent back to work once before.")
         );
         let failed = json!({ "failed": { "exited": 2 } });
         let failed = check(failed, json!({ "sent_back": 2, "printed": "1 failed\n" }));
         assert_eq!(
-            came(&failed).as_deref(),
+            came(&failed, false).as_deref(),
             Some(
                 "The check failed: “make test” ended with exit code 2. Its agent was sent back to \
                  work twice and did not put it right."
             )
         );
         assert_eq!(printed(&failed), [("WHAT IT PRINTED", "1 failed")]);
-        assert_eq!(came(&check(json!("nothing_to_check"), json!({}))), None);
+        assert_eq!(
+            came(&check(json!("nothing_to_check"), json!({})), false),
+            None
+        );
 
         let verdict = json!({ "agent": "reviewer", "provider": "local", "why": "No test." });
         let said = json!({ "by_agent": verdict, "printed": "ok" });
         let said = check(json!({ "failed": "said_so" }), said);
         assert_eq!(
-            came(&said).as_deref(),
+            came(&said, false).as_deref(),
             Some(
                 "The check failed: “make test” passed, and reviewer says that the work is not \
                  right."
             )
         );
         assert!(printed(&said).is_empty());
+    }
+
+    #[test]
+    fn a_command_that_was_refused_is_not_said_to_be_asked_about() {
+        let open = check(json!({ "undecided": "not_agreed" }), json!({}));
+        let asked = came(&open, false).expect("there is something to say");
+        assert!(asked.contains("page asks you"), "{asked}");
+        let refused = came(&open, true).expect("there is something to say");
+        assert!(!refused.contains("asks you"), "{refused}");
+        assert!(
+            refused.contains("where you change the project"),
+            "{refused}"
+        );
     }
 
     #[test]

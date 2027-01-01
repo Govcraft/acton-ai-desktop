@@ -436,6 +436,12 @@ pub fn not_done(why: &NotDone) -> String {
         NotDone::Said(TaskError::NotFromTask { task, why }) => not_from(*task, why),
         NotDone::Said(TaskError::NotMerged(why)) => change_words::not_merged(why),
         NotDone::Said(TaskError::NotABranch(why)) => change_words::not_kept(why),
+        NotDone::Said(TaskError::NotFitted(why)) => change_words::not_fitted(why),
+        NotDone::Said(TaskError::NewPlace(_)) => {
+            "Its agent answers somewhere else by now. Open the task, which asks you about that, \
+             and come back here."
+                .to_owned()
+        }
         NotDone::Said(why) => format!("Not done. {}", sentence(&why.to_string())),
         NotDone::NotShown(why) => format!("The task can't be shown. {}", sentence(why)),
         NotDone::Unknown => {

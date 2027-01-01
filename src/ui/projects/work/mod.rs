@@ -85,10 +85,20 @@ impl Default for Draft {
     }
 }
 
+/// A part of a project's form that a page leads to.
+#[derive(Clone, Copy)]
+pub(super) enum Part {
+    /// What all its tasks may use.
+    Limits,
+    /// How the tasks' work is checked.
+    Check,
+}
+
 /// What the page asks of the one it stands on, which has the projects' files.
 pub(super) enum FromBoard {
-    /// The person wants to change the project whose tasks are shown.
-    ChangesProject,
+    /// The person wants to change the project whose tasks are shown, at this
+    /// part of its form.
+    ChangesProject(Part),
     /// All its tasks together may use this much from now on.
     HasLimit(Allowance),
 }
@@ -172,6 +182,9 @@ enum Asked {
     Settle(u32),
     /// That its work is checked once more.
     Check(u32),
+    /// That its agent fits its change to the branch, or that the change before
+    /// comes back.
+    Fit(u32),
     /// Whether a command may check work in a folder.
     Agree((PathBuf, String)),
     /// Whether the coordinator may start something.
@@ -496,7 +509,7 @@ impl Board {
     fn is_busy(&self, number: u32) -> bool {
         let mut asked = self.asked.iter().map(|(_, asked)| asked);
         asked.any(|asked| {
-            matches!(asked, Asked::Of(it) | Asked::GoOn(it) | Asked::Check(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
+            matches!(asked, Asked::Of(it) | Asked::GoOn(it) | Asked::Check(it) | Asked::Fit(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
         })
     }
 
@@ -619,6 +632,7 @@ impl Board {
                 self.tell(words::not_done(&why), true);
             }
             (Asked::Check(number), Err(why)) => self.is_not_checked(*number, &why),
+            (Asked::Fit(number), came) => self.came_of_the_fit(*number, came, cx),
             (Asked::Agree(which), Err(why)) => {
                 self.is_not_agreed(which);
                 self.tell(words::not_done(&why), true);

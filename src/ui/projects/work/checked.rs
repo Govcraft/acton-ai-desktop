@@ -2,7 +2,7 @@
 //! its change, and having it checked again.
 
 use acton_ai::approval::make_safe;
-use acton_ai::projects::work::{CheckOutcome, TaskCheck, TaskStage, TaskView};
+use acton_ai::projects::work::{CheckOutcome, TaskCheck, TaskStage, TaskView, Undecided};
 use acton_ai::worktrees::Change;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, v_flex};
@@ -11,7 +11,7 @@ use gpui_kit::{Div, SharedString};
 
 use super::change::before_line;
 use super::change_words::Bears;
-use super::{Asked, Board};
+use super::{Asked, Board, FromBoard, Part};
 use crate::tasks::Order;
 use crate::theme::{Palette, size, space};
 use crate::trust::shown::one_line;
@@ -74,6 +74,33 @@ impl Board {
         })
     }
 
+    /// Whether the work of a task was not checked because the person said no
+    /// to the command.
+    fn is_refused(&self, view: &TaskView) -> bool {
+        let not_agreed = CheckOutcome::Undecided(Undecided::NotAgreed);
+        let check = of(view).filter(|check| check.outcome == not_agreed);
+        let command = check.and_then(|check| check.command.as_deref());
+        let mut refused = self.view.checks_refused(&self.key);
+        command.is_some_and(|command| {
+            refused.any(|check| check.command == command && check.folder == view.task.folder)
+        })
+    }
+
+    /// The button that leads to where the person can take that back.
+    pub(super) fn allows_it(&self, number: u32) -> Option<Button> {
+        let view = self.task_now(number)?;
+        self.is_refused(view).then(|| {
+            Button::new("change-check-allow")
+                .label("Change the project…")
+                .tooltip("You can allow the command there")
+                .outline()
+                .small()
+                .on_click(self.does(|_, _, cx| {
+                    cx.emit(FromBoard::ChangesProject(Part::Check));
+                }))
+        })
+    }
+
     /// What the check says of the change of a task, for the page about it.
     pub(super) fn check_of(&self, number: u32, now: &Change, palette: Palette) -> Option<Div> {
         let view = self.task_now(number)?;
@@ -115,7 +142,10 @@ impl Board {
         Some(
             v_flex()
                 .gap(space::S3)
-                .children(check_words::came(check).map(|says| before_line((bears, says), palette)))
+                .children(
+                    check_words::came(check, self.is_refused(view))
+                        .map(|says| before_line((bears, says), palette)),
+                )
                 .children(
                     besides
                         .into_iter()

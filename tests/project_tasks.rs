@@ -15,7 +15,7 @@ use acton_ai::projects::work::{
     WhyNot,
 };
 use acton_ai::projects::{FoundProject, ProjectChangeError, SaveProjectTo};
-use acton_ai::worktrees::{MergeAs, WorktreeError};
+use acton_ai::worktrees::{MergeAs, NotMerged, WorktreeError};
 use acton_ai_desktop::agents;
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
 use acton_ai_desktop::diff::Kind;
@@ -970,19 +970,18 @@ async fn a_command_that_a_file_brings_checks_nothing_before_a_yes() -> anyhow::R
     )
     .await?;
 
-    let agrees = Order::AnswerCheck {
-        check,
-        agrees: true,
-    };
-    let agreed = work.make(agrees).await?;
-    assert!(matches!(agreed, Ok(Done::Heard)), "{agreed:?}");
-    work.shows(|view| {
-        view.checks_to_ask_about(&key)
-            .next()
-            .is_none()
-            .then_some(())
-    })
-    .await?;
+    // After a no they aren't asked again, and can still say yes.
+    for agrees in [false, true] {
+        let check = check.clone();
+        let answered = work.make(Order::AnswerCheck { check, agrees }).await?;
+        assert!(matches!(answered, Ok(Done::Heard)), "{answered:?}");
+        work.shows(|view| {
+            let is_asked = view.checks_to_ask_about(&key).next().is_some();
+            let is_refused = view.checks_refused(&key).next().is_some();
+            (!is_asked && is_refused != agrees).then_some(())
+        })
+        .await?;
+    }
     let checks = work.make(Order::Check(number)).await?;
     assert!(matches!(checks, Ok(Done::Heard)), "{checks:?}");
     work.task(number, comes_to(CheckOutcome::Passed)).await?;
@@ -1036,6 +1035,71 @@ async fn who_typed_a_command_has_agreed_to_it_and_can_try_it() -> anyhow::Result
     let key = Arc::clone(&work.key);
     let view = work.ends.feed.latest();
     assert_eq!(view.checks_to_ask_about(&key).count(), 0);
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_that_clashes_is_fitted_by_its_agent_and_can_go_back() -> anyhow::Result<()> {
+    let both = json!({"path": "tea.txt", "content": "black\nwhite\n"});
+    let mut rounds = sells_black_tea();
+    rounds.remove(2);
+    rounds.extend([
+        Round::tool_call("four", "read_file", json!({"path": "tea.txt"})),
+        Round::tool_call("five", "write_file", both),
+        Round::text("We sell both."),
+    ]);
+    let rig = Rig::start(rounds).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let project = rig.project(&engine, &rig.shop()).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let number = work.hand_out("Sell black tea", true).await?;
+    work.task(number, answered).await?;
+
+    std::fs::write(rig.shop().join("tea.txt"), "white\n")?;
+    let ran = Command::new("git")
+        .args(["commit", "--quiet", "--all", "--message=White"])
+        .current_dir(rig.shop())
+        .output()?;
+    anyhow::ensure!(ran.status.success(), "{ran:?}");
+    let look = async |work: &mut Work| match work.make(Order::Look(number)).await? {
+        Ok(Done::Looked(change)) => Ok(change),
+        other => Err(anyhow::anyhow!("{other:?}")),
+    };
+    let before = look(&mut work).await?;
+    assert!(
+        matches!(before.fits, Err(NotMerged::Clashes(_))),
+        "{:?}",
+        before.fits
+    );
+
+    let fits = Order::Fit {
+        number,
+        change: before.id.clone(),
+    };
+    let fitted = work.make(fits.clone()).await?;
+    assert!(matches!(fitted, Ok(Done::Heard)), "{fitted:?}");
+    let says = |task: &TaskView| match &task.task.stage {
+        TaskStage::Answered { said } => said == "We sell both.",
+        _ => false,
+    };
+    work.task(number, says).await?;
+    let after = look(&mut work).await?;
+    assert!(after.fits.is_ok() && after.has_other_version);
+    assert_ne!(after.id, before.id);
+    // The one that they saw is no more, so nothing is done for it.
+    let again = work.make(fits).await?;
+    assert!(again.is_err(), "{again:?}");
+
+    let swap = Order::Swap {
+        number,
+        change: after.id.clone(),
+    };
+    let swapped = work.make(swap).await?;
+    assert!(matches!(swapped, Ok(Done::Heard)), "{swapped:?}");
+    assert_eq!(look(&mut work).await?.id, before.id);
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())
