@@ -3036,7 +3036,7 @@ impl ChatWindow {
         match fix {
             // The settings open at the setting with its field open, and the
             // person decides what it becomes.
-            Fix::ChangeTheCap(key) | Fix::AllowRepeats(key) => {
+            Fix::ChangeTheCap(key) | Fix::AllowRepeats(key) | Fix::AllowRounds(key) => {
                 self.turn_to(Front::Settings, window, cx);
                 self.edit_setting(key, window, cx);
             }

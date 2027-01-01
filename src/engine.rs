@@ -24,6 +24,7 @@ use acton_ai::memory::FactStoreConfig;
 use acton_ai::messages::Message;
 use acton_ai::pictures;
 use acton_ai::prelude::{ActonAI, ActonAIBuilder, ActonAIError, ProviderConfig, skill_tool_names};
+use acton_ai::prompt::CHAT_MAX_TOOL_ROUNDS;
 use acton_ai::providers::ProviderInfo;
 use acton_ai::record::{ContextAt, DEFAULT_RECORDS_LIMIT_MB};
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
@@ -741,7 +742,9 @@ pub(crate) fn with_model(
     };
     let builder = builder
         .safe_start(as_given(config), start)
-        .context("the setup could not be applied")?;
+        .context("the setup could not be applied")?
+        // Work on files takes more than the library gives a bare prompt.
+        .tool_rounds_unless_set(CHAT_MAX_TOOL_ROUNDS);
     let builder = match service {
         Some(service) => builder.chatgpt_service(service),
         None => builder,

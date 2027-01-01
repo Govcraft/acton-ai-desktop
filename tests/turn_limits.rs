@@ -107,8 +107,27 @@ async fn a_turn_that_repeats_itself_stops_where_the_file_says() -> Outcome {
     let Ending::Failed(reason) = &view.settled[1].ending else {
         return Err(format!("it ended as {:?}", view.settled[1].ending).into());
     };
-    assert!(reason.contains("maximum tool rounds (9)"), "{reason}");
+    assert!(
+        reason.contains("stopped after 9 rounds of tool calls"),
+        "{reason}"
+    );
     assert!(loose.requests().len() > asked);
+    Ok(())
+}
+
+/// Work on files takes more rounds than the library gives a bare prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_has_many_rounds_where_the_file_names_no_number() -> Outcome {
+    let rounds = (0..12).map(|round| {
+        let sum = json!({ "expression": format!("{round} + 1") });
+        Round::tool_call(&format!("call_{round}"), "calculate", sum)
+    });
+    let rounds = rounds.chain([Round::text("It is counted.")]).collect();
+    let model = MockServer::start(rounds).await;
+
+    let view = turn(&model, "").await?;
+
+    assert_eq!(&*view.settled[1].text, "It is counted.");
     Ok(())
 }
 
