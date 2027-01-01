@@ -73,8 +73,9 @@ impl Writes {
     }
 }
 
-/// Who would do it, on what, and how.
-fn who(asked: &AskedStart) -> String {
+/// Who would do it, on what, and how, and in which `folder` where that has
+/// to be said.
+fn who(asked: &AskedStart, folder: Option<String>) -> String {
     let agent = asked.agent.as_deref();
     let agent = agent.map_or_else(
         || "No agent in particular".to_owned(),
@@ -86,7 +87,16 @@ fn who(asked: &AskedStart) -> String {
         "only looks"
     };
     let provider = one_line(&asked.provider, NAME_MAX);
-    format!("{agent} · {provider} · {how}")
+    let folder = folder.map_or_else(String::new, |folder| format!(" · in {folder}"));
+    format!("{agent} · {provider} · {how}{folder}")
+}
+
+/// That it would not begin with the person's own files.
+fn begins_with(asked: &AskedStart) -> Option<String> {
+    let from = asked.from_task?;
+    Some(format!(
+        "It begins with what task {from} changed, which you have not merged."
+    ))
 }
 
 /// What it wants, over the question.
@@ -421,7 +431,11 @@ impl Board {
                     size::READING_LEAST * 2.0,
                     words,
                 ))
-                .child(sent::quiet(who(asked), palette))
+                .child(sent::quiet(
+                    who(asked, self.folder_of(&asked.folder)),
+                    palette,
+                ))
+                .children(begins_with(asked).map(|says| said(says, palette.text)))
                 .child(sent::quiet(why(asked.why), palette))
                 .child(below)
                 .children(waiting.map(|says| sent::quiet(says, palette))),

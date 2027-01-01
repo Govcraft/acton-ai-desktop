@@ -1,10 +1,10 @@
 //! What became of a project's tasks, before the answer of its coordinator
 //! that heard of it. Nobody typed it, so it doesn't look like a message.
 
-use acton_ai::projects::work::{ReportedState, TaskReport, TasksReported};
+use acton_ai::projects::work::{ReportedLimit, ReportedState, TaskReport, TasksReported};
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{Div, div};
+use gpui_kit::{Div, SharedString, div};
 
 use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown::one_line;
@@ -34,6 +34,9 @@ fn became(report: &TaskReport) -> String {
                 one_line(branch, NAME_MAX)
             )
         }
+        ReportedState::TakenByTheUser { .. } => {
+            format!("You took the change of task {number} as edits to your files")
+        }
         ReportedState::KeptByTheUser { branch } => {
             format!(
                 "You kept task {number} as the branch {}",
@@ -58,9 +61,31 @@ fn words(report: &TaskReport) -> Option<String> {
     (!words.is_empty()).then_some(words)
 }
 
+/// What is said of the limit that a task has.
+const fn limit(report: &TaskReport) -> Option<&'static str> {
+    match report.limit {
+        Some(ReportedLimit::UsedUp) => Some("Its limit is used up"),
+        Some(ReportedLimit::Raised) => Some("You raised its limit"),
+        _ => None,
+    }
+}
+
 /// The news before an answer.
 pub(super) fn before(told: Option<&TasksReported>, palette: Palette) -> Option<Div> {
-    let reports = &told?.reports;
+    let told = told?;
+    let reports = &told.reports;
+    let small = |says: SharedString| {
+        div()
+            .typeset(Type::SMALL)
+            .text_color(palette.mute)
+            .child(says)
+    };
+    let raised = told.limit_raised.then(|| {
+        div()
+            .typeset(Type::UI_STRONG)
+            .text_color(palette.ink)
+            .child("You raised the project's limit")
+    });
     let each = reports.iter().map(|report| {
         let color = match report.state {
             ReportedState::Failed { .. } => palette.bad,
@@ -75,14 +100,17 @@ pub(super) fn before(told: Option<&TasksReported>, palette: Palette) -> Option<D
                     .text_color(color)
                     .child(became(report)),
             )
-            .children(words(report).map(|words| {
-                div()
-                    .typeset(Type::SMALL)
-                    .text_color(palette.mute)
-                    .child(words)
-            }))
+            .children(words(report).map(|words| small(words.into())))
+            .children(limit(report).map(|says| small(says.into())))
     });
-    (!reports.is_empty()).then(|| v_flex().pl(size::INDENT).gap(space::S3).children(each))
+    let is_news = !reports.is_empty() || told.limit_raised;
+    is_news.then(|| {
+        v_flex()
+            .pl(size::INDENT)
+            .gap(space::S3)
+            .children(each)
+            .children(raised)
+    })
 }
 
 #[cfg(test)]
@@ -106,5 +134,13 @@ mod tests {
             report(r#"{"task":4,"title":"Tea","state":"merged_by_the_user","branch":"main"}"#);
         assert_eq!(became(&merged), "You merged task 4 into main");
         assert_eq!(words(&merged).as_deref(), Some("Tea"));
+
+        // What is not committed is not merged.
+        let taken = report(
+            r#"{"task":4,"title":"Tea","state":"taken_by_the_user","branch":"main","limit":"raised"}"#,
+        );
+        assert!(became(&taken).contains("as edits"));
+        assert_eq!(limit(&taken), Some("You raised its limit"));
+        assert_eq!(limit(&merged), None);
     }
 }

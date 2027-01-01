@@ -99,7 +99,8 @@ impl ChangePage {
 
 /// Whether there is a change of a task to look at.
 pub(super) fn is_there(view: &TaskView) -> bool {
-    view.task.worktree.is_some() && !view.task.stage.is_over()
+    // One that only reads has a worktree when it began with another's change.
+    view.task.writes && view.task.worktree.is_some() && !view.task.stage.is_over()
 }
 
 /// What a commit of the task says unless the person writes something else.
@@ -474,7 +475,10 @@ impl Board {
         let number = page.number;
         let view = self.task_now(number);
         let title = view.map_or("", |view| view.task.title.as_str());
-        let who = view.map(|view| words::who(&view.task));
+        let who = view.map(|view| {
+            let folder = self.folder_of(&view.task.folder);
+            words::who_and_where(&view.task, folder)
+        });
         let much = page
             .change
             .as_ref()
@@ -701,6 +705,11 @@ impl Board {
     ) -> Option<Div> {
         let number = page.number;
         let is_settling = self.is_settling(number);
+        let keeps_it = self.tasks().map(|view| {
+            let others = view.come_after(number).map(|one| one.task.number);
+            others.collect::<Vec<_>>()
+        });
+        let keeps_it = keeps_it.and_then(|others| change_words::kept_by(&others));
         // One that is looked at again may be about to change.
         let is_open = page.is_open() && !is_settling && !self.is_looking(number);
         let is_empty = page
@@ -731,7 +740,9 @@ impl Board {
                 self.merges(page, change, is_open, is_settling, palette, cx)
             }
             (About::Keep, Some(change)) => {
-                self.keeps(page, change, is_open, is_settling, palette, cx)
+                let keeps_it = keeps_it.map(|says| said(says, palette.warn));
+                let keeps = self.keeps(page, change, is_open, is_settling, palette, cx);
+                v_flex().gap(space::S3).children(keeps_it).child(keeps)
             }
             // Nothing was seen of it, so nothing else can be done with it.
             (About::Merge | About::Keep, None) => {
@@ -755,6 +766,7 @@ impl Board {
                             .then(|| said(change_words::UNSEEN, palette.warn)),
                     )
                     .child(said(change_words::THROWN_AWAY, palette.warn))
+                    .children(keeps_it.map(|says| said(says, palette.warn)))
                     .child(self.answers(throws, is_settling))
             }
         })
@@ -797,6 +809,7 @@ impl Board {
         palette: Palette,
         cx: &App,
     ) -> Div {
+        let number = page.number;
         let onto = change_words::goes_to(change, page.as_edits);
         let says_nothing = !page.as_edits && page.typed(cx).trim().is_empty();
         let takes = |id: &'static str, says: &'static str, as_edits: bool| {
@@ -841,6 +854,17 @@ impl Board {
                 )
                 .child(self.turns_to(About::Keep, is_settling))
                 .child(self.turns_to(About::ThrowAway, is_settling))
+                .children(self.can_begin_from(number).then(|| {
+                    Button::new("change-check")
+                        .label("Have it checked…")
+                        .tooltip("Hand out a task that begins with this change")
+                        .outline()
+                        .small()
+                        .disabled(is_settling)
+                        .on_click(self.does(move |this, window, cx| {
+                            this.begin_from(number, window, cx);
+                        }))
+                }))
                 // The reason itself may be scrolled out of sight.
                 .children(
                     onto.is_none()

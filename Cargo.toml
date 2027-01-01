@@ -8,7 +8,7 @@ repository = "https://github.com/Govcraft/acton-ai-desktop"
 publish = false
 
 [dependencies]
-acton-ai = { git = "https://github.com/Govcraft/acton-ai", rev = "aef3e531a08b2c3cc7bb0cf6310b5e052351d6fa", version = "0.45.0-dev" }
+acton-ai = { git = "https://github.com/Govcraft/acton-ai", rev = "fe1106266b23da5cf1a51654b05decab8ea6988b", version = "0.45.0-dev" }
 acton-reactive = "12.1.0"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
@@ -38,7 +38,7 @@ embed-resource = "3.0.12"
 driver = ["gpui-kit/driver"]
 
 [dev-dependencies]
-acton-ai-testkit = { git = "https://github.com/Govcraft/acton-ai", rev = "aef3e531a08b2c3cc7bb0cf6310b5e052351d6fa", features = ["chatgpt"] }
+acton-ai-testkit = { git = "https://github.com/Govcraft/acton-ai", rev = "fe1106266b23da5cf1a51654b05decab8ea6988b", features = ["chatgpt"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["net"] }
 

@@ -178,7 +178,7 @@ impl std::fmt::Debug for Setup {
 struct Work {
     /// The engine's actor for it.
     actor: ActorHandle,
-    /// Where its agents work, as its file last said.
+    /// The first of its folders, as its file last said.
     folder: Option<PathBuf>,
 }
 
@@ -447,7 +447,8 @@ fn work_of(actor: &Running, key: &str) -> Option<ActorHandle> {
     works.get(key).map(|work| work.actor.clone())
 }
 
-/// The folder that the agents of a project work in.
+/// The folder that the agents of a project work in unless somebody says
+/// another.
 fn folder_of(project: &FoundProject) -> Option<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     project.project.folders_at(&home).into_iter().next()
@@ -677,14 +678,24 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         // The rest is about the worktree or about the task alone.
-        let needs_folder = matches!(
-            order,
-            Order::HandOut { .. }
-                | Order::Start(_)
-                | Order::Open { .. }
-                | Order::Settle(_, Settle::Merge { .. })
-        );
-        if needs_folder && let Err(why) = may_work_in(&start, &key).await {
+        let of = match &order {
+            Order::HandOut {
+                folder: Some(folder),
+                ..
+            } => Some(Where::Folder(folder.clone())),
+            Order::HandOut {
+                from_task: Some(number),
+                ..
+            }
+            | Order::Start(number)
+            | Order::Open { number, .. }
+            | Order::Settle(number, Settle::Merge { .. }) => Some(Where::Task(*number)),
+            Order::HandOut { .. } => Some(Where::First),
+            _ => None,
+        };
+        if let Some(of) = of
+            && let Err(why) = may_work_in(&start, &key, of).await
+        {
             me.send(Came { id, came: Err(why) }).await;
             return;
         }
@@ -693,12 +704,16 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
                 agent,
                 words,
                 writes,
+                folder,
+                from_task,
                 limit,
             } => {
                 let order = HandOut {
                     agent: agent.map(|agent| agent.to_string()),
                     words: words.to_string(),
                     writes,
+                    folder,
+                    from_task,
                     budget: limit,
                 };
                 hand_out(&work, order).await
@@ -759,13 +774,32 @@ fn said(answer: Result<TaskSaid, AskError>) -> Result<Done, NotDone> {
     Ok(Done::Task(Box::new(task)))
 }
 
+/// Which folder of a project an order is about.
+enum Where {
+    /// Its first, where its coordinator is at home too.
+    First,
+    /// This one.
+    Folder(PathBuf),
+    /// The one that the task with this number works in.
+    Task(u32),
+}
+
 /// Refuses a folder of the project that no agent may work in: one with the
 /// app's own files or a sign-in, or one that isn't there.
-async fn may_work_in(start: &Start, key: &str) -> Result<(), NotDone> {
-    let folder = {
+async fn may_work_in(start: &Start, key: &str, of: Where) -> Result<(), NotDone> {
+    let folder = match of {
+        Where::Folder(folder) => Some(folder),
+        Where::First => None,
+        Where::Task(number) => {
+            let view = start.feed.borrow();
+            let task = view.project(key).and_then(|view| view.task(number));
+            task.map(|view| view.task.folder.clone())
+        }
+    };
+    let folder = folder.or_else(|| {
         let works = start.works.borrow();
         works.get(key).and_then(|work| work.folder.clone())
-    };
+    });
     // The engine says it when there is none.
     let Some(folder) = folder else {
         return Ok(());

@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use acton_ai::projects::work::{QueuedFor, Task, TaskError, TaskNow, TaskStage, TaskView};
+use acton_ai::projects::FolderTrouble;
+use acton_ai::projects::work::{
+    NotFromTask, ProjectView, QueuedFor, Task, TaskError, TaskNow, TaskStage, TaskView,
+};
 use acton_ai::session::note::NewPlace;
 use acton_ai::worktrees::WorktreeError;
 
@@ -73,6 +76,10 @@ pub const WRITES_HERE: &str = "This project has no worktrees, so it works in you
 
 /// The same for one that only looks.
 pub const LOOKS: &str = "It reads your folder as it is and answers. It changes nothing.";
+
+/// The same for one that begins with the change of another task.
+pub const LOOKS_AT_A_COPY: &str = "It reads the files as that task left them, and sees what \
+     changed line by line. It changes nothing.";
 
 /// Where the change of a task is until the person decides about it.
 pub const TO_MERGE: &str = "Anything it changed is in its worktree. Your folder is as it was.";
@@ -146,6 +153,66 @@ impl Part {
     }
 }
 
+/// That agents work in a folder itself. `place` is its name, where the
+/// project has several.
+pub fn no_worktrees(place: Option<&str>, why: &str) -> String {
+    let place = place.map_or_else(|| "your folder".to_owned(), str::to_owned);
+    format!(
+        "Agents work in {place} itself, one that changes files at a time. {}",
+        sentence(why)
+    )
+}
+
+/// That no task begins in a folder of the project.
+pub fn unusable(folder: &Path, why: &FolderTrouble, home: Option<&Path>) -> String {
+    let place = place_of(folder, home);
+    let of = |other: &Path| place_of(other, home);
+    match why {
+        FolderTrouble::Missing => {
+            format!("{place} isn't on this machine, so no agent can work in it.")
+        }
+        FolderTrouble::SameAs(other) => format!(
+            "No task begins in {place}: it is the same folder as {}. Take one of them out.",
+            of(other)
+        ),
+        FolderTrouble::Within(other) => format!(
+            "No task begins in {place}: it lies in {}, which the project has too. Take one of \
+             them out.",
+            of(other)
+        ),
+        FolderTrouble::Around(other) => format!(
+            "No task begins in {place}: {} lies in it, which the project has too. Take one of \
+             them out.",
+            of(other)
+        ),
+        _ => format!("No task begins in {place}."),
+    }
+}
+
+/// What to call one of the project's folders, where it has several: by its
+/// own name, unless another has that too.
+pub fn folder_in(view: &ProjectView, folder: &Path, home: Option<&Path>) -> Option<String> {
+    (view.folders.len() > 1).then(|| {
+        let paths = view.folders.iter().map(|one| one.path.as_path());
+        called(folder, paths, home)
+    })
+}
+
+/// What to call `folder` among others.
+pub fn called<'a>(
+    folder: &Path,
+    among: impl Iterator<Item = &'a Path>,
+    home: Option<&Path>,
+) -> String {
+    let name = folder.file_name();
+    let is_shared = |other: &Path| other != folder && other.file_name() == name;
+    let own = name.filter(|_| !among.into_iter().any(is_shared));
+    own.map_or_else(
+        || place_of(folder, home),
+        |name| one_line(&name.to_string_lossy(), 60),
+    )
+}
+
 /// Who works on a task, and how.
 pub fn who(task: &Task) -> String {
     let agent = task.agent.as_deref();
@@ -161,10 +228,16 @@ pub fn who(task: &Task) -> String {
     format!("{agent} · {} · {how}", one_line(&task.provider, 60))
 }
 
+/// The same with the folder that it works in, where that has to be said.
+pub fn who_and_where(task: &Task, folder: Option<String>) -> String {
+    let who = who(task);
+    folder.map_or_else(|| who.clone(), |folder| format!("{who} · in {folder}"))
+}
+
 /// What it used so far, and the same.
-pub fn used_and_who(view: &TaskView) -> String {
+pub fn used_and_who(view: &TaskView, folder: Option<String>) -> String {
     let used = limit::used(&view.spending);
-    let parts = used.into_iter().chain([who(&view.task)]);
+    let parts = used.into_iter().chain([who_and_where(&view.task, folder)]);
     parts.collect::<Vec<_>>().join(" · ")
 }
 
@@ -204,6 +277,10 @@ fn how_far(stage: &TaskStage, is_open: bool) -> String {
         TaskStage::Answered { said } => {
             let line = said.lines().map(str::trim).find(|line| !line.is_empty());
             one_line(line.unwrap_or("It said nothing"), LINE_MAX)
+        }
+        // It is in no commit of the app's.
+        TaskStage::Merged { commit: None, .. } => {
+            "Done. You took its change as edits to your files".to_owned()
         }
         TaskStage::Merged { branch, .. } => format!("Merged into {}", one_line(branch, 60)),
         TaskStage::Kept { branch } => format!("Kept as the branch {}", one_line(branch, 60)),
@@ -254,6 +331,7 @@ pub fn not_done(why: &NotDone) -> String {
              Close the task, and hand it out again if it is still to be done."
                 .to_owned()
         }
+        NotDone::Said(TaskError::NotFromTask { task, why }) => not_from(*task, why),
         NotDone::Said(TaskError::NotMerged(why)) => change_words::not_merged(why),
         NotDone::Said(TaskError::NotABranch(why)) => change_words::not_kept(why),
         NotDone::Said(why) => format!("Not done. {}", sentence(&why.to_string())),
@@ -261,6 +339,18 @@ pub fn not_done(why: &NotDone) -> String {
         NotDone::Unknown => {
             "The engine did not say whether that was done. The list shows it.".to_owned()
         }
+    }
+}
+
+/// Why a task can't begin with what another one changed.
+fn not_from(task: u32, why: &NotFromTask) -> String {
+    match why {
+        NotFromTask::AtWork => format!("Task {task} is at work again. Wait until it is done."),
+        NotFromTask::IsOver => {
+            format!("You have decided about task {task} by now. Begin with your files instead.")
+        }
+        NotFromTask::NoChange => format!("Task {task} has no change to begin with."),
+        why => format!("It can't begin with task {task}: {why}."),
     }
 }
 
@@ -327,18 +417,33 @@ pub fn is_closed(view: &TaskView) -> String {
     }
 }
 
-/// Where a task's agent works.
-pub fn works_in(task: &Task, folder: Option<&Path>, home: Option<&Path>) -> String {
-    let here = folder.unwrap_or(&task.folder);
-    let place = place_of(here, home);
-    match (task.writes, &task.worktree) {
+/// Where a task's agent works. `of` is the folder of the project, where
+/// that has to be said.
+pub fn works_in(
+    task: &Task,
+    folder: Option<&Path>,
+    of: Option<&str>,
+    home: Option<&Path>,
+) -> String {
+    let place = place_of(folder.unwrap_or(&task.folder), home);
+    let works = match (task.writes, &task.worktree) {
         (true, Some(_)) if folder.is_some() => {
             format!("In a worktree of its own: {place}. It changes files there without asking.")
         }
         (true, Some(_)) => "In a worktree of its own".to_owned(),
         (true, None) => format!("In {place}"),
         (false, _) => format!("Only reads {place}"),
+    };
+    let of = of.filter(|_| task.worktree.is_some());
+    let of = of.map(|of| format!("It was made from {of}."));
+    let from = task
+        .from_task
+        .map(|from| format!("It began with what task {from} had changed."));
+    let more: Vec<_> = of.into_iter().chain(from).collect();
+    if more.is_empty() {
+        return works;
     }
+    format!("{}. {}", works.trim_end_matches('.'), more.join(" "))
 }
 
 #[cfg(test)]
@@ -360,6 +465,23 @@ mod tests {
         let said = "\n  Quantiles are computed twice.  \nIn detail…".to_owned();
         let says = how_far(&TaskStage::Answered { said }, false);
         assert_eq!(says, "Quantiles are computed twice.");
+    }
+
+    #[test]
+    fn a_folder_goes_by_its_name_unless_another_has_it_too() {
+        let all = ["/home/dana/shop", "/home/dana/old/shop", "/srv/client"].map(Path::new);
+        let call = |folder| called(folder, all.into_iter(), Some(Path::new("/home/dana")));
+        assert_eq!(all.map(call), ["~/shop", "~/old/shop", "client"]);
+    }
+
+    #[test]
+    fn a_change_that_was_taken_as_edits_is_not_called_merged() {
+        let merged = |commit: Option<&str>| TaskStage::Merged {
+            branch: "main".to_owned(),
+            commit: commit.map(str::to_owned),
+        };
+        assert_eq!(how_far(&merged(Some("1234")), false), "Merged into main");
+        assert!(how_far(&merged(None), false).contains("as edits"));
     }
 
     #[test]

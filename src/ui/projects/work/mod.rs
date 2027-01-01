@@ -15,7 +15,7 @@ mod task;
 mod words;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::accounting::Allowance;
@@ -59,6 +59,10 @@ struct Draft {
     agent: Option<Arc<str>>,
     words: String,
     writes: bool,
+    /// The folder that it works in, where the person picked one.
+    folder: Option<PathBuf>,
+    /// The task whose change it begins with.
+    from_task: Option<u32>,
     /// A limit of its own, as it is typed.
     limit: Option<limit::Typed>,
 }
@@ -69,6 +73,8 @@ impl Default for Draft {
             agent: None,
             words: String::new(),
             writes: true,
+            folder: None,
+            from_task: None,
             limit: None,
         }
     }
@@ -89,6 +95,8 @@ impl EventEmitter<FromBoard> for Board {}
 pub(in crate::ui) struct Drafts {
     /// New tasks, by the key of their project.
     new: HashMap<Arc<str>, Draft>,
+    /// The folder that the last task of a project was handed out for.
+    folders: HashMap<Arc<str>, PathBuf>,
     /// What was typed to the agent of a task, or to the coordinator.
     said: HashMap<(Arc<str>, u32), String>,
     /// What the commit of a task's change is to say. It is no message to
@@ -144,7 +152,7 @@ impl Drafts {
 
 /// What the person asked for and has heard nothing of yet.
 enum Asked {
-    HandOut,
+    HandOut(Option<PathBuf>),
     /// Something of this task's, from the list or over its chat.
     Of(u32),
     /// That it may use something else.
@@ -443,6 +451,12 @@ impl Board {
         self.view.project(&self.key)
     }
 
+    /// What to call the folder that a task works in, where the project has
+    /// several.
+    fn folder_of(&self, folder: &Path) -> Option<String> {
+        words::folder_in(self.tasks()?, folder, chrome::home().as_deref())
+    }
+
     fn ask(&mut self, order: Order, asked: Asked) {
         self.news = None;
         self.ask_quietly(order, asked);
@@ -550,14 +564,18 @@ impl Board {
         cx: &mut Context<Self>,
     ) {
         match (asked, came) {
-            (Asked::HandOut, Ok(Done::Task(task))) => {
+            (Asked::HandOut(folder), Ok(Done::Task(task))) => {
+                if let Some(folder) = folder {
+                    let key = Arc::clone(&self.key);
+                    self.drafts.folders.insert(key, folder.clone());
+                }
                 if self.form.take().is_some() {
                     self.to_the_box(window, cx);
                 }
                 self.drafts.new.remove(&self.key);
                 self.tell(format!("Handed out as task {}.", task.number), false);
             }
-            (Asked::HandOut, Err(why)) => match &mut self.form {
+            (Asked::HandOut(_), Err(why)) => match &mut self.form {
                 Some(form) => form.refused(words::not_done(&why)),
                 None => self.tell(words::not_done(&why), true),
             },
@@ -739,7 +757,10 @@ impl Board {
                                     .child(format!("{number}. {title}")),
                             )
                             .child(said(words::stands(view), color))
-                            .child(sent::quiet(words::used_and_who(view), palette)),
+                            .child(sent::quiet(
+                                words::used_and_who(view, self.folder_of(&view.task.folder)),
+                                palette,
+                            )),
                     )
                     .child(
                         h_flex()
@@ -797,12 +818,17 @@ impl Board {
             );
             said(says, palette.warn)
         });
-        let in_your_folder = view.no_worktrees.as_ref().map(|why| {
-            let why = sentence(&why.to_string());
-            let says = format!(
-                "Agents work in your folder itself, one that changes files at a time. {why}"
-            );
-            sent::quiet(says, palette)
+        let called = |folder: &Path| words::folder_in(view, folder, home.as_deref());
+        let in_your_folder = view.folders.iter().filter_map(|folder| {
+            let why = folder.no_worktrees.as_ref()?;
+            let place = called(&folder.path);
+            let says = words::no_worktrees(place.as_deref(), &why.to_string());
+            Some(sent::quiet(says, palette))
+        });
+        let unusable = view.folders.iter().filter_map(|folder| {
+            let why = folder.trouble.as_ref()?;
+            let says = words::unusable(&folder.path, why, home.as_deref());
+            Some(said(says, palette.warn))
         });
         v_flex()
             .gap(space::S6)
@@ -811,6 +837,7 @@ impl Board {
             .children(nothing.then(|| said(words::NONE, palette.text)))
             .children(parts)
             .children(unreadable)
+            .children(unusable)
             .children(in_your_folder)
     }
 }
