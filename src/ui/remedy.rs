@@ -17,6 +17,9 @@ pub enum Fix {
     /// Open the setting that says how often a model may repeat itself, by
     /// its key. It is offered once the engine lists that setting.
     AllowRepeats(Arc<str>),
+    /// Open the setting that says how many rounds of tool calls a turn may
+    /// take, by its key.
+    AllowRounds(Arc<str>),
     /// Sign in with ChatGPT.
     SignIn,
     /// Open the list of models.
@@ -32,6 +35,7 @@ impl Fix {
         match self {
             Self::ChangeTheCap(_) => "Change the cap",
             Self::AllowRepeats(_) => "Allow more repeats",
+            Self::AllowRounds(_) => "Allow more rounds",
             Self::SignIn => "Sign in with ChatGPT",
             Self::PickModel => "Pick another model",
             Self::NewChat => "Start a new chat",
@@ -56,6 +60,7 @@ pub fn fixes(remedies: &[Remedy], signs_in: bool, changes: impl Fn(&str) -> bool
         let fix = match remedy {
             Remedy::RaiseCap { setting: key } => setting(key, Fix::ChangeTheCap),
             Remedy::AllowMoreRepeats { setting: key } => setting(key, Fix::AllowRepeats),
+            Remedy::AllowMoreRounds { setting: key } => setting(key, Fix::AllowRounds),
             Remedy::SignIn { .. } => signs_in.then_some(Fix::SignIn),
             Remedy::PickModel { .. } | Remedy::UseStrongerModel => Some(Fix::PickModel),
             Remedy::Shorten => Some(Fix::NewChat),
@@ -120,6 +125,18 @@ mod tests {
             [Fix::PickModel, Fix::AllowRepeats(key.into())]
         );
         assert_eq!(fixes(&remedies, true, |_| false), [Fix::PickModel]);
+    }
+
+    #[test]
+    fn a_turn_that_took_too_many_rounds_has_a_button_for_their_number() {
+        let key = "defaults.max_tool_rounds";
+        let remedies = [Remedy::AllowMoreRounds {
+            setting: key.split('.').map(ToOwned::to_owned).collect(),
+        }];
+        assert_eq!(
+            fixes(&remedies, true, |asked| asked == key),
+            [Fix::AllowRounds(key.into())]
+        );
     }
 
     #[test]
