@@ -561,6 +561,7 @@ impl ProjectsPage {
     fn folders(&self, editing: &Editing, palette: Palette, cx: &Context<Self>) -> Div {
         let home = chrome::home();
         let folders = &editing.form.folders;
+        let several = folders.len() > 1;
         let rows = folders.iter().enumerate().map(|(at, folder)| {
             let place = words::place_of(folder, home.as_deref());
             h_flex()
@@ -572,6 +573,17 @@ impl ProjectsPage {
                         .typeset(Type::META)
                         .child(place.clone()),
                 )
+                .children((several && at == 0).then(|| sent::quiet("the first", palette)))
+                .children((at > 0).then(|| {
+                    Button::new(("project-folder-first", at))
+                        .label("Make first")
+                        .accessibility_label(format!("Make {place} the first"))
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change(|form| comes_first(&mut form.folders, at), cx);
+                        }))
+                }))
                 .child(
                     Button::new(("project-folder-out", at))
                         .label("Take out")
@@ -595,7 +607,11 @@ impl ProjectsPage {
         let here = here.map(|here| {
             let place = words::place_of(&here, home.as_deref());
             Button::new("project-folder-here")
-                .label(format!("Use {place}"))
+                .label(if folders.is_empty() {
+                    format!("Use {place}")
+                } else {
+                    format!("Add {place}")
+                })
                 .outline()
                 .small()
                 .on_click(cx.listener(move |this, _, _, cx| this.take_in(&here, cx)))
@@ -605,19 +621,27 @@ impl ProjectsPage {
                 .label(if folders.is_empty() {
                     "Choose a folder…"
                 } else {
-                    "Choose another…"
+                    "Add a folder…"
                 })
                 .outline()
                 .small()
                 .on_click(cx.listener(|_, _, window, cx| Self::choose_a_folder(window, cx))),
         );
-        let about = if folders.len() > 1 {
-            "Agents work in the first folder. The others are kept in the file, and are not used yet."
+        let (name, about) = if several {
+            (
+                "FOLDERS",
+                "A task works in one of them, and reads the others. It is the first unless you or \
+                 the project's conversation say another.",
+            )
         } else {
-            "Where its agents work. A git repository lets several of them change files at the same time."
+            (
+                "FOLDER",
+                "Where its agents work. A git repository lets several of them change files at the \
+                 same time. A project can have several folders.",
+            )
         };
         let sets = v_flex().gap(space::S3).children(rows).child(ways);
-        setting("FOLDER", about, sets, palette)
+        setting(name, about, sets, palette)
     }
 
     /// Whether the folder of the chat is one of the project's.
@@ -647,8 +671,7 @@ impl ProjectsPage {
         .detach();
     }
 
-    /// Makes `folder` the one it is about. Where the file has several, it
-    /// comes after them.
+    /// Adds `folder` to those it is about.
     fn take_in(&mut self, folder: &Path, cx: &mut Context<Self>) {
         let folder = as_written(folder, chrome::home().as_deref());
         self.change(|form| goes_in(&mut form.folders, folder), cx);
@@ -984,16 +1007,18 @@ fn as_written(folder: &Path, home: Option<&Path>) -> PathBuf {
     )
 }
 
-/// Agents work in one folder so far, so a new one takes the place of that.
-/// Those that somebody wrote in the file beside it stay.
+/// Adds `folder` after the others, unless it is one of them.
 fn goes_in(folders: &mut Vec<PathBuf>, folder: PathBuf) {
-    if folders.contains(&folder) {
-        return;
+    if !folders.contains(&folder) {
+        folders.push(folder);
     }
-    if folders.len() == 1 {
-        folders.clear();
+}
+
+/// Puts the folder `at` this place before the others, which keep their order.
+fn comes_first(folders: &mut [PathBuf], at: usize) {
+    if let Some(up_to) = folders.get_mut(..=at) {
+        up_to.rotate_right(1);
     }
-    folders.push(folder);
 }
 
 /// Has the list name `name`, or not any more.
@@ -1023,17 +1048,17 @@ mod tests {
     }
 
     #[test]
-    fn a_new_folder_takes_the_place_of_the_one() {
+    fn a_folder_goes_after_the_others_and_can_be_made_the_first() {
         let [one, two, three] = ["/srv/one", "/srv/two", "/srv/three"].map(PathBuf::from);
         let mut folders = Vec::new();
-        goes_in(&mut folders, one);
-        goes_in(&mut folders, two.clone());
-        assert_eq!(folders, std::slice::from_ref(&two));
-        // Two that somebody wrote in the file both stay.
-        folders.push(three.clone());
-        goes_in(&mut folders, two.clone());
-        goes_in(&mut folders, PathBuf::from("/srv/four"));
-        assert_eq!(folders, [two, three, PathBuf::from("/srv/four")]);
+        for folder in [&one, &two, &three, &two] {
+            goes_in(&mut folders, folder.clone());
+        }
+        assert_eq!(folders, [one.clone(), two.clone(), three.clone()]);
+        comes_first(&mut folders, 2);
+        assert_eq!(folders, [three, one, two]);
+        comes_first(&mut folders, 3);
+        assert_eq!(folders.len(), 3);
     }
 
     #[test]

@@ -125,8 +125,58 @@ pub fn before(change: &Change, as_edits: bool) -> Vec<(Bears, String)> {
                         signed. Take the change as edits to commit and sign it yourself.";
         says.push((Bears::Know, unsigned.to_owned()));
     }
+    says.extend(began(change).map(|says| (Bears::Know, says)));
     says.extend(left_out(&change.left_out));
     says
+}
+
+/// What there is to know of the changes that this one began with.
+fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
+    let after = change.after.iter().filter(|after| after.has_changed);
+    let since = after.map(|after| {
+        let first = whose(&after.made_for);
+        format!(
+            "{} has changed since this one began, which has what that was then.",
+            capital(&first)
+        )
+    });
+    let brings = change.brings.iter().map(|one| {
+        let whose = whose(&one.made_for);
+        match &one.kept_as {
+            None => format!("It brings the work of {whose} along, which you threw away."),
+            Some(branch) => format!(
+                "It brings the work of {whose} along, which you kept as the branch {}.",
+                one_line(branch, 60)
+            ),
+        }
+    });
+    since.chain(brings)
+}
+
+/// A task as the engine names it beside a change, as in `task 3`.
+fn whose(made_for: &str) -> String {
+    one_line(made_for, LINE_MAX)
+}
+
+fn capital(says: &str) -> String {
+    let mut letters = says.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
+}
+
+/// Which tasks keep the work of one that is thrown away or kept.
+pub fn kept_by(tasks: &[u32]) -> Option<String> {
+    let named: Vec<_> = tasks.iter().map(ToString::to_string).collect();
+    match named.as_slice() {
+        [] => None,
+        [one] => Some(format!(
+            "Task {one} began with this change and keeps it. Merging that one brings both."
+        )),
+        many => Some(format!(
+            "Tasks {} began with this change and keep it. Merging one of them brings both.",
+            many.join(", ")
+        )),
+    }
 }
 
 /// What of the agent's files no merge and no branch has.
@@ -151,6 +201,10 @@ pub fn left_out(left: &[LeftOut]) -> impl Iterator<Item = (Bears, String)> {
 /// Why a change can't be merged, and what the person can do.
 pub fn not_merged(why: &NotMerged) -> String {
     match why {
+        NotMerged::ComesAfter { made_for } => format!(
+            "It builds on a change that isn't merged. Decide about {} first, then about this one.",
+            whose(made_for)
+        ),
         NotMerged::Nothing => "There is nothing to merge: it is all there already.".to_owned(),
         NotMerged::OtherBranch { now: None } => {
             "Your folder is on no branch. Switch to one, and look again.".to_owned()
@@ -235,7 +289,7 @@ pub fn settled(task: &Task) -> String {
             commit.get(..8).unwrap_or(commit)
         ),
         TaskStage::Merged { commit: None, .. } => {
-            format!("The change of task {number} is in your folder now. Commit it yourself.")
+            format!("The change of task {number} is in your files now. Commit it yourself.")
         }
         TaskStage::Kept { branch } => {
             format!(

@@ -2189,7 +2189,7 @@ impl ChatWindow {
         if !std::mem::take(&mut self.closing) {
             return;
         }
-        self.focus_the_box(window, cx);
+        self.focus_front(window, cx);
         cx.notify();
         if close && self.within.is_some() {
             self.close(cx);
@@ -4465,19 +4465,7 @@ impl ChatWindow {
             return Some(Self::question(said, send, stay, palette));
         }
         if self.closing {
-            let leave = Button::new("closing-close")
-                .track_focus(&self.leave_focus)
-                .label("Close the app")
-                .small()
-                .on_click(cx.listener(|this, _, window, cx| this.settle_closing(true, window, cx)));
-            let stay = Button::new("closing-stay")
-                .label("Stay here")
-                .outline()
-                .small()
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.settle_closing(false, window, cx)),
-                );
-            return Some(Self::question(self.stakes(cx).said(), leave, stay, palette));
+            return Some(self.closing_question(palette, cx));
         }
         let question = self.asking.as_ref()?;
         let is_open = question.is_open(Instant::now());
@@ -4570,6 +4558,32 @@ impl ChatWindow {
                     .children(said.into_iter().map(|line| div().child(line))),
             )
             .child(h_flex().flex_none().gap(space::S3).child(send).child(stay))
+    }
+
+    /// Whether the app may close, with what stops then.
+    fn closing_question(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let leave = Button::new("closing-close")
+            .track_focus(&self.leave_focus)
+            .label("Close the app")
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| this.settle_closing(true, window, cx)));
+        let stay = Button::new("closing-stay")
+            .label("Stay here")
+            .outline()
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| this.settle_closing(false, window, cx)));
+        Self::question(self.stakes(cx).said(), leave, stay, palette)
+    }
+
+    /// The same under a page that is in front of the chat.
+    fn closing_under_a_page(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        self.closes_on_a_page()
+            .then(|| self.closing_question(palette, cx).mt(space::S3))
+    }
+
+    /// Whether the person is asked about closing while a page is in front.
+    fn closes_on_a_page(&self) -> bool {
+        self.closing && self.front != Front::Chat
     }
 
     /// The list of models and the effort levels, while it is open.
@@ -4929,6 +4943,15 @@ impl ChatWindow {
     /// wherever the person is, and back to the message box from there. It
     /// answers nothing: that takes another key.
     fn go_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closes_on_a_page() {
+            if self.leave_focus.is_focused(window) {
+                self.focus_front(window, cx);
+            } else {
+                window.focus(&self.leave_focus, cx);
+            }
+            cx.notify();
+            return;
+        }
         // A question on the page in front is the one the person looks at.
         if self.front == Front::Agents
             && let Some(first) = self.agents.read(cx).first_answer()
@@ -6099,6 +6122,10 @@ impl ChatWindow {
     /// Escape was pressed. It closes the topmost thing that is open, and
     /// stops the answer only when nothing lies over it.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closes_on_a_page() {
+            self.settle_closing(false, window, cx);
+            return;
+        }
         let topmost = Layer::topmost(|layer| self.is_open(layer, window, cx));
         let Some(layer) = topmost else {
             cx.propagate();
@@ -6240,8 +6267,7 @@ impl ChatWindow {
             self.close(cx);
             return;
         }
-        // The question stands over the message box.
-        self.back_to_the_chat(window, cx);
+        // The question stands at the foot of whatever is in front.
         self.opening = None;
         self.asking = None;
         self.leave_focus = cx.focus_handle();
@@ -7282,92 +7308,97 @@ impl Render for ChatWindow {
                     .min_h_0()
                     .items_start()
                     .child(self.sidebar(palette, cx))
-                    .child(match self.front {
-                        Front::Settings => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.settings_pane(palette, cx)),
-                        Front::Help => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.help_pane(palette, cx)),
-                        Front::Sent => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.sent_pane(palette, cx)),
-                        Front::Check => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.check_pane(palette, cx)),
-                        Front::Kept => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .children(self.kept_pane(palette, cx)),
-                        Front::Agents => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.agents_pane(palette, cx)),
-                        Front::Projects => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .children(self.projects_pane(palette, cx)),
-                        Front::Chat => v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .on_drag_move(cx.listener(Self::files_are_over))
-                            .drag_over::<ExternalPaths>(move |pane, _, _, _| {
-                                pane.bg(palette.wash(palette.ink))
-                            })
-                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                                this.drop_files(dropped.paths(), window, cx);
-                            }))
-                            .child(self.header(palette, cx))
-                            .children(self.chat_notes(palette))
-                            .child(self.transcript(palette, cx))
-                            .children(self.models(height, palette, cx))
-                            .children(self.whom(height, palette, cx))
-                            .children(self.questions_alone(height, palette, cx))
-                            // One question about a file at a time, and the
-                            // one the person's message waits for first.
-                            .children(if self.skills.asks() {
-                                self.skills.card(
-                                    &self.skill_focus,
+                    .child(
+                        match self.front {
+                            Front::Settings => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.settings_pane(palette, cx)),
+                            Front::Help => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.help_pane(palette, cx)),
+                            Front::Sent => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.sent_pane(palette, cx)),
+                            Front::Check => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.check_pane(palette, cx)),
+                            Front::Kept => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .children(self.kept_pane(palette, cx)),
+                            Front::Agents => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.agents_pane(palette, cx)),
+                            Front::Projects => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .children(self.projects_pane(palette, cx)),
+                            Front::Chat => v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .on_drag_move(cx.listener(Self::files_are_over))
+                                .drag_over::<ExternalPaths>(move |pane, _, _, _| {
+                                    pane.bg(palette.wash(palette.ink))
+                                })
+                                .on_drop(cx.listener(
+                                    |this, dropped: &ExternalPaths, window, cx| {
+                                        this.drop_files(dropped.paths(), window, cx);
+                                    },
+                                ))
+                                .child(self.header(palette, cx))
+                                .children(self.chat_notes(palette))
+                                .child(self.transcript(palette, cx))
+                                .children(self.models(height, palette, cx))
+                                .children(self.whom(height, palette, cx))
+                                .children(self.questions_alone(height, palette, cx))
+                                // One question about a file at a time, and the
+                                // one the person's message waits for first.
+                                .children(if self.skills.asks() {
+                                    self.skills.card(
+                                        &self.skill_focus,
+                                        chrome::home().as_deref(),
+                                        palette,
+                                        cx,
+                                    )
+                                } else {
+                                    self.file_question(palette, cx)
+                                })
+                                .children(guidance::news(
+                                    &self.files,
                                     chrome::home().as_deref(),
                                     palette,
                                     cx,
-                                )
-                            } else {
-                                self.file_question(palette, cx)
-                            })
-                            .children(guidance::news(
-                                &self.files,
-                                chrome::home().as_deref(),
-                                palette,
-                                cx,
-                            ))
-                            .children(self.failed_note(palette, cx))
-                            .children(self.leaving_note(palette, cx))
-                            .children(self.others_note(palette, cx))
-                            .children(self.beside_note(palette, cx))
-                            .children(self.leave_question(palette, cx))
-                            .children(self.runs_note(palette, cx))
-                            .children(self.again_note(palette, cx))
-                            .children(self.missed_note(palette, cx))
-                            .children(self.moved_note(palette, cx))
-                            .children(self.came_note(palette, cx))
-                            .children(self.not_reopened_note(palette, cx))
-                            .children(self.not_sent_note(palette, cx))
-                            .children(self.kept_words_note(palette, cx))
-                            .child(self.composer(palette, cx)),
-                    }),
+                                ))
+                                .children(self.failed_note(palette, cx))
+                                .children(self.leaving_note(palette, cx))
+                                .children(self.others_note(palette, cx))
+                                .children(self.beside_note(palette, cx))
+                                .children(self.leave_question(palette, cx))
+                                .children(self.runs_note(palette, cx))
+                                .children(self.again_note(palette, cx))
+                                .children(self.missed_note(palette, cx))
+                                .children(self.moved_note(palette, cx))
+                                .children(self.came_note(palette, cx))
+                                .children(self.not_reopened_note(palette, cx))
+                                .children(self.not_sent_note(palette, cx))
+                                .children(self.kept_words_note(palette, cx))
+                                .child(self.composer(palette, cx)),
+                        }
+                        .children(self.closing_under_a_page(palette, cx)),
+                    ),
             )
     }
 }

@@ -185,12 +185,17 @@ impl Work {
 
     async fn task(&mut self, number: u32, is: impl Fn(&TaskView) -> bool) -> anyhow::Result<()> {
         let key = Arc::clone(&self.key);
-        self.shows(|view| {
-            let task = view.project(&key)?.task(number)?;
-            is(task).then_some(())
+        let came = self
+            .shows(|view| {
+                let task = view.project(&key)?.task(number)?;
+                is(task).then_some(())
+            })
+            .await;
+        came.with_context(|| {
+            let view = self.ends.feed.latest();
+            let task = view.project(&key).and_then(|project| project.task(number));
+            format!("task {number} is {task:?}")
         })
-        .await
-        .with_context(|| format!("task {number}"))
     }
 
     async fn make(&mut self, order: Order) -> anyhow::Result<Result<Done, NotDone>> {
@@ -203,6 +208,8 @@ impl Work {
             agent: None,
             words: Arc::from(words),
             writes,
+            folder: None,
+            from_task: None,
             limit: None,
         };
         match self.make(order).await? {
@@ -252,8 +259,9 @@ fn answered(task: &TaskView) -> bool {
 fn sells_black_tea() -> Vec<Round> {
     let edit = json!({"path": "tea.txt", "content": "black\n"});
     vec![
-        Round::tool_call("one", "write_file", edit),
-        Round::tool_call("two", "bash", json!({"command": "cat tea.txt"})),
+        Round::tool_call("one", "read_file", json!({"path": "tea.txt"})),
+        Round::tool_call("two", "write_file", edit),
+        Round::tool_call("three", "bash", json!({"command": "cat tea.txt"})),
         Round::text("We sell black tea."),
     ]
 }
@@ -406,7 +414,8 @@ async fn a_chat_stays_open_for_who_left_and_came_back_while_it_was_opened() -> a
 async fn a_change_is_looked_at_and_merged_and_another_is_kept() -> anyhow::Result<()> {
     let edit = json!({"path": "tea.txt", "content": "green\nblack\n"});
     let rounds = vec![
-        Round::tool_call("one", "write_file", edit),
+        Round::tool_call("one", "read_file", json!({"path": "tea.txt"})),
+        Round::tool_call("two", "write_file", edit),
         Round::text("We sell black tea."),
     ];
     let rig = Rig::start(rounds).await?;
@@ -468,6 +477,66 @@ async fn a_change_is_looked_at_and_merged_and_another_is_kept() -> anyhow::Resul
         matches!(&kept, Ok(Done::Task(task)) if is_kept(task)),
         "{kept:?}"
     );
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_works_in_the_folder_it_is_given_or_begins_from_another() -> anyhow::Result<()> {
+    let edit = json!({"path": "tea.txt", "content": "green\nblack\n"});
+    let rounds = vec![
+        Round::tool_call("one", "read_file", json!({"path": "tea.txt"})),
+        Round::tool_call("two", "write_file", edit),
+        Round::text("We sell black tea."),
+    ];
+    let rig = Rig::start(rounds).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let (shop, cellar) = (rig.shop(), rig.root.path().join("cellar"));
+    std::fs::create_dir(&cellar)?;
+    let text = format!("---\nname: Shop\nfolders: [{shop:?}, {cellar:?}]\n---\n");
+    let to = SaveProjectTo::New;
+    let text = Arc::from(text);
+    let Outcome::Saved(project) = change(&engine, Change::Save { to, text }).await? else {
+        anyhow::bail!("it is not saved");
+    };
+    let mut work = Work::on(&engine, &project)?;
+    let order = |writes, folder, from_task| Order::HandOut {
+        agent: None,
+        words: Arc::from("Sell black tea"),
+        writes,
+        folder,
+        from_task,
+        limit: None,
+    };
+
+    let first = work.hand_out("Sell black tea", true).await?;
+    work.task(first, answered).await?;
+    let made = work.make(order(false, None, Some(first))).await?;
+    let Ok(Done::Task(checks)) = made else {
+        anyhow::bail!("{made:?}");
+    };
+    assert!(checks.folder.ends_with("shop"), "{checks:?}");
+    assert_eq!(checks.from_task, Some(first));
+    let began = |task: &TaskView| task.task.worktree.is_some() && task.runs.is_some();
+    work.task(checks.number, began).await?;
+    // The model on this machine works on one at a time.
+    let stopped = work.make(Order::Stop(checks.number)).await?;
+    assert!(stopped.is_ok(), "{stopped:?}");
+
+    let made = work.make(order(false, Some(cellar), None)).await?;
+    let Ok(Done::Task(below)) = made else {
+        anyhow::bail!("{made:?}");
+    };
+    assert!(below.folder.ends_with("cellar"), "{below:?}");
+    work.task(below.number, |task| task.runs.is_some()).await?;
+
+    // A folder that the project does not have is none to work in.
+    let outside = rig.root.path().join("outside");
+    std::fs::create_dir(&outside)?;
+    let refused = work.make(order(false, Some(outside), None)).await?;
+    assert!(refused.is_err(), "{refused:?}");
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())
@@ -560,6 +629,8 @@ async fn a_task_whose_limit_is_used_up_goes_on_when_the_person_raises_it() -> an
         agent: None,
         words: Arc::from("What do we sell?"),
         writes: false,
+        folder: None,
+        from_task: None,
         limit: Some(tokens(90)),
     };
     let Ok(Done::Task(task)) = work.make(order).await? else {
@@ -631,6 +702,8 @@ async fn no_agent_works_where_the_app_keeps_its_own_files() -> anyhow::Result<()
         agent: None,
         words: Arc::from("Hello"),
         writes: true,
+        folder: None,
+        from_task: None,
         limit: None,
     };
     let refused = work.make(order).await?;

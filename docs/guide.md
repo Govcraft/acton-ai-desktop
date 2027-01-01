@@ -576,16 +576,17 @@ An agent is a role you keep for a kind of work, such as a reviewer that never ed
 
 #### Projects
 
-A project is what you work on: a goal, the folder it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. **Open** is where you give it work: you say in a conversation what the project needs, and see beside it what its agents are at.
+A project is what you work on: a goal, the folders it is about, the agents that work on it, and what they are all told. **Projects**, in the side column, lists yours, makes new ones, and changes or deletes them. **Open** is where you give it work: you say in a conversation what the project needs, and see beside it what its agents are at.
 
-- Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folder as it is. A project with a task that waits, is at work, or is not merged, kept, thrown away or closed yet is not deleted, and the page says how many there are.
+- Each is a Markdown file in `~/.agents/projects`, and is there in every folder. Deleting a project deletes that file and leaves its folders as they are. A project with a task that waits, is at work, or is not merged, kept, thrown away or closed yet is not deleted, and the page says how many there are.
 - Change one in the **Form**, or as **Text**, which is the whole file. It works as it does for an agent: settings the app doesn't know stay, a file that was changed elsewhere is not overwritten, and what you typed stays until you save or drop it.
 - **Who works on it** is every agent of yours, or only the ones you pick.
 - **Who may see it** is every provider you have set up, or only the ones you pick. An agent whose model runs anywhere else then gets no task in the project, so its files are not sent there.
 - **Most all tasks together may use** and **Most each task may use** are limits in dollars, in tokens or in both. See [what the tasks may use](#what-the-tasks-may-use).
 - **Who you talk with** is the agent that answers in the project's conversation, and **How tasks start** is whether it asks you before each task. See [the conversation](#talking-with-a-project).
 - **Git worktrees** gives each task that changes files a copy of its own, so that agents work side by side. Without them, one task at a time changes files in your folder.
-- A line says so when a project's folder is not on this machine. No agent can work in it then.
+- **Folders** lists where the project's agents work. **Add a folder…** adds one, **Make first** moves one to the top, and **Take out** takes one off the list and leaves it on the disk. See [several folders](#a-project-with-several-folders).
+- A line says so when a folder of a project is not on this machine, or can't be worked in. The others go on.
 
 ##### Talking with a project
 
@@ -609,9 +610,29 @@ You can also hand out a task yourself. Open a project and press **New task**. Sa
 - Three tasks of a project are at work at once unless you choose another number in its form. A model on this machine works on one at a time. The others wait.
 - **Closing the app stops the agents**, and it asks first. What was done by then stays. Open such a task again and press **Try again**, or tell the agent how to go on.
 - **See the change**, on a task that has answered or at the top of its chat, shows what the agent changed, and there you decide what becomes of it. See the next part.
-- **Close task** is for one that changed no files.
+- **Close task** is for one that changed no files. One that began with another's change to check it is closed the same way.
 - When somebody deletes a worktree, the task says so. If only its files are gone, they come back as the app last saw them, and what the agent changed after that is lost. If the record of it in the repository is gone too, all of it is lost. The chat can still be read.
 - The tasks and their chats are in `acton-ai/tasks` in your data folder, and the worktrees beside them. These chats are not in the list of chats, neither here nor in the `acton-ai` command.
+
+##### A project with several folders
+
+An app and its website, or a library and what uses it, can be one project. Each task then works in one of the folders, and its page and the list say which.
+
+- **The first folder counts** unless somebody says another. **New task** asks where the agent works, and starts from what you picked last. In the conversation, the coordinator picks the folder, and the question before a task names it.
+- **An agent reads the other folders and changes nothing there.** It sees them as they are on the disk, not what other tasks changed in their worktrees.
+- Where commands run in a sandbox, they can't write in the other folders either. Where they don't, nothing but your answer to its question keeps a command from that, so read what it asks to run.
+- **Git is a matter of each folder.** In one without git, one task at a time changes files in the folder itself, and the others still get worktrees.
+- A folder that was missing when a task's chat was opened can be read only once you open the chat again.
+- Another first folder keeps the project's conversation.
+
+##### Beginning with another task's change
+
+What an agent changed in its worktree is seen by no other task until you merge it. To have it checked, or to build on it, hand out a task that begins with it.
+
+- **Have it checked…**, beside what you can do with a change, opens **New task** with that change picked. So does picking a task under **It begins with** in the form. The coordinator can do the same when one agent is to check what another wrote.
+- The new task works in a copy of the other's files. Nothing it does shows in the other's worktree.
+- **Changes are merged in their order.** When the second one changed files too, the page says to decide about the first before it. If you keep or throw away the first, the second still has that work, and its page says that merging it brings both.
+- When the first one changed after the second began, the page of the second says so.
 
 ##### What the tasks may use
 

@@ -35,6 +35,10 @@ pub enum Order {
         words: Arc<str>,
         /// Whether they may change files.
         writes: bool,
+        /// The folder of the project that they work in. `None` for its first.
+        folder: Option<PathBuf>,
+        /// The task whose change they begin with, while nobody merged that.
+        from_task: Option<u32>,
         /// What it may use. `None` for what the project gives each task.
         limit: Option<Allowance>,
     },

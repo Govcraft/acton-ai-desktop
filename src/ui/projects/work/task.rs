@@ -813,10 +813,11 @@ impl Board {
                             .child(format!("{number}. {}", one_line(title, LINE_MAX))),
                     )
                     .children(view.map(|view| {
+                        let who = words::used_and_who(view, self.folder_of(&view.task.folder));
                         let says = match part {
                             // The answer is in the chat below.
-                            Some(words::Part::Answered) => words::used_and_who(view),
-                            _ => format!("{} · {}", words::stands(view), words::used_and_who(view)),
+                            Some(words::Part::Answered) => who,
+                            _ => format!("{} · {who}", words::stands(view)),
                         };
                         div()
                             .truncate()
@@ -852,9 +853,10 @@ impl Board {
         let folder = view.runs.as_ref().map(|runs| runs.folder.as_path());
         let home = chrome::home();
         let is_done =
-            matches!(view.task.stage, TaskStage::Answered { .. }) && view.task.worktree.is_some();
+            matches!(view.task.stage, TaskStage::Answered { .. }) && change::is_there(view);
+        let of = self.folder_of(&view.task.folder);
         Some(Top {
-            works: words::works_in(&view.task, folder, home.as_deref()),
+            works: words::works_in(&view.task, folder, of.as_deref(), home.as_deref()),
             merge: (is_done && !page.is_gone).then_some(words::TO_MERGE),
         })
     }
