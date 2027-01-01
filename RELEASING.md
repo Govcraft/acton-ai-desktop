@@ -12,7 +12,7 @@ Nothing is published unless every job passed. The app does not go to crates.io, 
 
 ## Steps
 
-1. Set `version` in `Cargo.toml` to the version of the release, without a hyphen, and merge that. A tag for another version fails within a minute.
+1. Set `version` in `Cargo.toml` to the version of the release, without a hyphen, and merge that. A tag for another version fails within a minute. Write what is new for the people who use the app into `packaging/notes/VERSION.md`, such as `packaging/notes/0.1.0-rc.2.md`. The release's page begins with it.
 2. Run the workflow by hand on `main`. That also warms the build caches, which a tag can only read from `main`.
 3. Look at the pictures on the run's page. They show the window that each package opened.
 4. Tag the commit `v0.1.0-rc.1`, and try the packages of the pre-release on real machines. A fault gets a fix on `main` and the next candidate.
