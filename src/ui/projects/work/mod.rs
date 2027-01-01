@@ -5,8 +5,10 @@
 //! ([`TasksView`]) and sends back what the person does. What is typed here
 //! and was not sent is kept in [`Drafts`], which outlive the page.
 
+mod agree;
 mod change;
 mod change_words;
+mod checked;
 mod form;
 mod going_on;
 mod lead;
@@ -44,13 +46,14 @@ use crate::ui::projects::words::{LINE_MAX, folders, sentence};
 use crate::ui::reveal::Reveal;
 use crate::ui::{chrome, sent};
 
+use agree::Agreeing;
 use change::ChangePage;
 use form::Form;
 use going_on::GoingOn;
 use raise::Raising;
 use start::StartAsked;
 use task::TaskPage;
-pub(super) use words::count;
+pub(super) use words::{count, not_done};
 
 /// How much is shown of what was typed too late. Copying takes all of it.
 const UNSENT_MAX: usize = 400;
@@ -167,6 +170,10 @@ enum Asked {
     Read(u32, ChangeId, PathBuf),
     /// What the person decided about its change.
     Settle(u32),
+    /// That its work is checked once more.
+    Check(u32),
+    /// Whether a command may check work in a folder.
+    Agree((PathBuf, String)),
     /// Whether the coordinator may start something.
     Start,
     /// That everything stops.
@@ -195,6 +202,8 @@ pub(super) struct Board {
     start: Option<StartAsked>,
     /// What broke off when a program ended, and what the person says to it.
     going_on: GoingOn,
+    /// The commands that the person is asked about before they check work.
+    agreeing: Agreeing,
     /// Whether the tasks are in front of the conversation, where a window has
     /// no room for both.
     shows_tasks: bool,
@@ -264,6 +273,7 @@ impl Board {
             lead: None,
             start: None,
             going_on: GoingOn::default(),
+            agreeing: Agreeing::default(),
             shows_tasks: false,
             change: None,
             asked: Vec::new(),
@@ -281,6 +291,7 @@ impl Board {
         this.follow(COORDINATOR);
         this.follow_the_starts(window, cx);
         this.follow_what_broke_off(window, cx);
+        this.follow_the_commands(window, cx);
         this
     }
 
@@ -485,7 +496,7 @@ impl Board {
     fn is_busy(&self, number: u32) -> bool {
         let mut asked = self.asked.iter().map(|(_, asked)| asked);
         asked.any(|asked| {
-            matches!(asked, Asked::Of(it) | Asked::GoOn(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
+            matches!(asked, Asked::Of(it) | Asked::GoOn(it) | Asked::Check(it) | Asked::Open(it) | Asked::Settle(it) | Asked::Limit(it) if *it == number)
         })
     }
 
@@ -509,6 +520,7 @@ impl Board {
         }
         self.follow_the_starts(window, cx);
         self.follow_what_broke_off(window, cx);
+        self.follow_the_commands(window, cx);
         self.follow_the_change();
         self.give_back_unsent(window, cx);
         cx.notify();
@@ -604,6 +616,11 @@ impl Board {
             }
             (Asked::Start, Err(why)) => {
                 self.is_not_answered(cx);
+                self.tell(words::not_done(&why), true);
+            }
+            (Asked::Check(number), Err(why)) => self.is_not_checked(*number, &why),
+            (Asked::Agree(which), Err(why)) => {
+                self.is_not_agreed(which);
                 self.tell(words::not_done(&why), true);
             }
             (Asked::GoOn(number), Err(why)) => {
@@ -790,6 +807,7 @@ impl Board {
                                     .child(format!("{number}. {title}")),
                             )
                             .child(said(words::stands(view), color))
+                            .children(checked::in_short(view, palette))
                             .child(sent::quiet(
                                 words::used_and_who(view, self.folder_of(&view.task.folder)),
                                 palette,

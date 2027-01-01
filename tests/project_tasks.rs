@@ -10,14 +10,19 @@ use std::time::Duration;
 
 use acton_ai::accounting::Allowance;
 use acton_ai::projects::work::coordinator::StartAnswer;
-use acton_ai::projects::work::{Settle, Task, TaskError, TaskNow, TaskStage, TaskView, WhyNot};
+use acton_ai::projects::work::{
+    CheckFailure, CheckOutcome, Settle, Task, TaskError, TaskNow, TaskStage, TaskView, Undecided,
+    WhyNot,
+};
 use acton_ai::projects::{FoundProject, ProjectChangeError, SaveProjectTo};
 use acton_ai::worktrees::{MergeAs, WorktreeError};
+use acton_ai_desktop::agents;
 use acton_ai_desktop::chat::{Answer, ChatView, Consent, Intent as ChatIntent, ToolCall};
 use acton_ai_desktop::diff::Kind;
 use acton_ai_desktop::engine::{Engine, Launch, Model, ToolSetup};
 use acton_ai_desktop::home::Home;
 use acton_ai_desktop::projects::Outcome;
+use acton_ai_desktop::projects::draft::Typing;
 use acton_ai_desktop::projects::state::Change;
 use acton_ai_desktop::setup::{self, Candidate, Origin};
 use acton_ai_desktop::tasks::{
@@ -99,6 +104,7 @@ impl Rig {
                 tasks: root.join("tasks"),
                 worktrees: root.join("worktrees"),
             }),
+            agents: agents::wanted(Some(root.join("agreed").join("files.jsonl")), Some(root)),
             ..Launch::new(
                 Model::Configured(Box::new(setup.config)),
                 ToolSetup::Off(NoFolder::Home),
@@ -121,8 +127,17 @@ impl Rig {
         let text = format!("---\nname: Shop\nfolders: [{folder:?}]\n{lines}---\n");
         let to = SaveProjectTo::New;
         let text = Arc::from(text);
-        match change(engine, Change::Save { to, text }).await? {
-            Outcome::Saved(found) => Ok(*found),
+        match change(
+            engine,
+            Change::Save {
+                to,
+                text,
+                agrees: None,
+            },
+        )
+        .await?
+        {
+            Outcome::Saved(found, _) => Ok(*found),
             other => anyhow::bail!("{other:?}"),
         }
     }
@@ -507,7 +522,16 @@ async fn a_task_works_in_the_folder_it_is_given_or_begins_from_another() -> anyh
     let text = format!("---\nname: Shop\nfolders: [{shop:?}, {cellar:?}]\n---\n");
     let to = SaveProjectTo::New;
     let text = Arc::from(text);
-    let Outcome::Saved(project) = change(&engine, Change::Save { to, text }).await? else {
+    let Outcome::Saved(project, _) = change(
+        &engine,
+        Change::Save {
+            to,
+            text,
+            agrees: None,
+        },
+    )
+    .await?
+    else {
         anyhow::bail!("it is not saved");
     };
     let mut work = Work::on(&engine, &project)?;
@@ -904,6 +928,114 @@ async fn stopping_everything_takes_back_what_the_coordinator_asks() -> anyhow::R
     let now = latest.project(&key).context("it is open")?;
     assert!(now.tasks.is_empty());
 
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+/// Sells black tea without a command that asks.
+#[cfg(unix)]
+fn sells_it_unasked() -> Vec<Round> {
+    let mut rounds = sells_black_tea();
+    rounds.remove(2);
+    rounds
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_a_file_brings_checks_nothing_before_a_yes() -> anyhow::Result<()> {
+    let rig = Rig::start(sells_it_unasked()).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let lines = "check: grep black tea.txt\n";
+    let project = rig.project_with(&engine, &rig.shop(), lines).await?;
+    let mut work = Work::on(&engine, &project)?;
+    let key = Arc::clone(&work.key);
+    let check = work
+        .shows(|view| view.checks_to_ask_about(&key).next().cloned())
+        .await?;
+    assert_eq!(check.command, "grep black tea.txt");
+    assert!(work.ends.feed.latest().is_unconfined());
+
+    let number = work.hand_out("Sell black tea", true).await?;
+    let comes_to = |wanted: CheckOutcome| {
+        move |task: &TaskView| {
+            let check = task.task.check.as_ref();
+            answered(task) && check.is_some_and(|check| check.outcome == wanted)
+        }
+    };
+    work.task(
+        number,
+        comes_to(CheckOutcome::Undecided(Undecided::NotAgreed)),
+    )
+    .await?;
+
+    let agrees = Order::AnswerCheck {
+        check,
+        agrees: true,
+    };
+    let agreed = work.make(agrees).await?;
+    assert!(matches!(agreed, Ok(Done::Heard)), "{agreed:?}");
+    work.shows(|view| {
+        view.checks_to_ask_about(&key)
+            .next()
+            .is_none()
+            .then_some(())
+    })
+    .await?;
+    let checks = work.make(Order::Check(number)).await?;
+    assert!(matches!(checks, Ok(Done::Heard)), "{checks:?}");
+    work.task(number, comes_to(CheckOutcome::Passed)).await?;
+    engine.shutdown().await?;
+    home.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn who_typed_a_command_has_agreed_to_it_and_can_try_it() -> anyhow::Result<()> {
+    let rig = Rig::start(sells_black_tea()).await?;
+    let home = rig.home().await?;
+    let engine = rig.open(&home).await?;
+    let (shop, command) = (rig.shop(), "grep black tea.txt");
+    let text = format!("---\nname: Tea\nfolders: [{shop:?}]\ncheck: {command}\n---\n");
+    let saves = Change::Save {
+        to: SaveProjectTo::New,
+        text: Arc::from(text),
+        agrees: Typing::over(&[], rig.root.path().to_path_buf()).map(Arc::new),
+    };
+    let Outcome::Saved(project, None) = change(&engine, saves).await? else {
+        anyhow::bail!("it is saved, and what they agreed to is kept");
+    };
+
+    let mut work = Work::on(&engine, &project)?;
+    let mut tries = async |folder: &Path, command: &str| {
+        let order = Order::Try {
+            folder: folder.to_path_buf(),
+            command: Arc::from(command),
+        };
+        work.make(order).await
+    };
+    let outcome = |tried: Result<Done, NotDone>| match tried {
+        Ok(Done::Tried(check)) => Ok((check.outcome, check.printed)),
+        other => Err(anyhow::anyhow!("{other:?}")),
+    };
+    // Nobody sells black tea yet.
+    let (came, _) = outcome(tries(&shop, command).await?)?;
+    assert_eq!(came, CheckOutcome::Failed(CheckFailure::Exited(1)));
+    let (came, printed) = outcome(tries(&shop, "cat tea.txt").await?)?;
+    assert_eq!((came, printed.trim()), (CheckOutcome::Passed, "green"));
+    let elsewhere = tries(rig.root.path(), command).await?;
+    assert!(
+        matches!(
+            elsewhere,
+            Err(NotDone::Said(TaskError::NotItsFolder { .. }))
+        ),
+        "{elsewhere:?}"
+    );
+    let key = Arc::clone(&work.key);
+    let view = work.ends.feed.latest();
+    assert_eq!(view.checks_to_ask_about(&key).count(), 0);
     engine.shutdown().await?;
     home.shutdown().await?;
     Ok(())

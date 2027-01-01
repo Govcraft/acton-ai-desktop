@@ -28,7 +28,7 @@ use acton_ai::projects::work::TasksReported;
 use acton_ai::record::{ContextAt, SetupNews};
 use acton_ai::session::asked::AskedCall;
 use acton_ai::session::note::{self, AgentCall, Cost, Dollars, Tool};
-use acton_ai::session::row::{self, Added, Answer, Question, What};
+use acton_ai::session::row::{self, Added, Answer, AskedBy, Question, What};
 use acton_ai::session::view::{self, RunningCommand, RunningTurn, View, Without};
 use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
@@ -811,6 +811,7 @@ fn settled(
                     id: row.id.clone(),
                     attached: of.attached.clone().unwrap_or_else(|| pictures_of(said)),
                     skill: said.skill.clone(),
+                    by: said.by,
                     ..Row::complete(Role::User, &said.text)
                 }),
                 What::Answer(answer) => {
@@ -877,6 +878,7 @@ fn answered(id: &EntryId, answer: &Answer, of: &OfRow, noticed: Option<&Noticed>
         id: id.clone(),
         role: Role::Assistant,
         text,
+        by: AskedBy::ThePerson,
         said: added(&answer.added, &answer.text),
         tools: tools.into(),
         for_agents: of_agents(&answer.for_agents, &answer.text).into(),

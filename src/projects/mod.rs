@@ -20,6 +20,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod actor;
+pub mod checks;
 pub mod draft;
 mod id;
 pub mod limit;

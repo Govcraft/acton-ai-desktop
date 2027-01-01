@@ -7,6 +7,8 @@
 //! typed ([`editing`]) and the question before a file is deleted. What was
 //! typed and not saved stays there while the person goes back to the chat.
 
+mod check_words;
+mod checks;
 mod editing;
 mod limit;
 mod words;
@@ -32,7 +34,7 @@ use gpui_kit::{
 use super::check::said;
 use super::reveal::Reveal;
 use super::{chrome, sent};
-use crate::projects::draft::{Base, Since, goes_to, text_of};
+use crate::projects::draft::{Base, Since, Typing, goes_to, text_of};
 use crate::projects::state::Change;
 use crate::projects::{Bridge, ChangeId, Intent, Intents, Outcome, ProjectsView};
 use crate::tasks::{self, TasksView, state::Count};
@@ -149,6 +151,7 @@ impl ProjectsPage {
                     let view = feed.latest();
                     let taken = this.update(cx, |this, cx| {
                         this.work = view;
+                        this.take_the_trial();
                         cx.notify();
                     });
                     if taken.is_err() {
@@ -157,6 +160,7 @@ impl ProjectsPage {
                 }
             })
         });
+        cx.on_release(|this, _| this.stop_trying()).detach();
         Self {
             intents,
             tasks,
@@ -428,7 +432,8 @@ impl ProjectsPage {
         match text {
             Ok(text) => {
                 let (to, text) = (goes_to(Some(&base), false), Arc::from(text));
-                self.limiting = Some(self.intents.make(Change::Save { to, text }));
+                let agrees = None;
+                self.limiting = Some(self.intents.make(Change::Save { to, text, agrees }));
             }
             Err(why) => {
                 let why = Some(words::sentence(&why.to_string()));
@@ -451,6 +456,7 @@ impl ProjectsPage {
 
     /// Shows the list again, or the page that the form was opened from.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_trying();
         self.editing = None;
         let list = self.view.list.as_deref();
         let from = self.comes_from.take();
@@ -493,8 +499,14 @@ impl ProjectsPage {
                     Since::Same => (editing.base.as_ref(), false),
                 };
                 let to = goes_to(base, gone);
+                // Who typed a command agreed to it, and not to one that the
+                // file had already or that somebody else put there since.
+                let had: Vec<_> = editing.base.iter().chain(base).collect();
+                let agrees = chrome::home()
+                    .and_then(|home| Typing::over(&had, home))
+                    .map(Arc::new);
                 let text = Arc::from(text);
-                editing.saving = Some(self.intents.make(Change::Save { to, text }));
+                editing.saving = Some(self.intents.make(Change::Save { to, text, agrees }));
                 editing.trouble = None;
             }
             Err(why) => editing.trouble = Some(why),
@@ -579,9 +591,12 @@ impl ProjectsPage {
             editing.saving = None;
             return;
         }
-        if let Outcome::Saved(found) = outcome {
+        if let Outcome::Saved(found, trouble) = outcome {
             let name = one_line(&found.project.name, words::LINE_MAX);
-            self.news = Some((format!("Saved {name}."), false));
+            self.news = Some(match trouble {
+                None => (format!("Saved {name}."), false),
+                Some(why) => (words::not_agreed(&name, why), true),
+            });
         }
         self.close(window, cx);
     }

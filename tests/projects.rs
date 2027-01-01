@@ -107,7 +107,11 @@ async fn make(engine: &Engine, change: Change) -> anyhow::Result<(Outcome, Proje
 
 fn save(to: SaveProjectTo, text: &str) -> Change {
     let text = Arc::from(text);
-    Change::Save { to, text }
+    Change::Save {
+        to,
+        text,
+        agrees: None,
+    }
 }
 
 fn has(view: &ProjectsView, key: &str) -> bool {
@@ -123,7 +127,7 @@ async fn a_project_is_made_and_deleted_and_every_engine_shows_it() -> anyhow::Re
     let other = rig.open(&home).await?;
 
     let (outcome, view) = make(&one, save(SaveProjectTo::New, SHOP)).await?;
-    assert!(matches!(outcome, Outcome::Saved(_)), "{outcome:?}");
+    assert!(matches!(outcome, Outcome::Saved(..)), "{outcome:?}");
     let file = rig.projects().join("the-shop.md");
     assert_eq!(std::fs::read_to_string(&file)?, SHOP);
     let list = view.list.context("there is a list")?;

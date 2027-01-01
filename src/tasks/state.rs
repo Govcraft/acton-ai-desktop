@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use acton_ai::accounting::Allowance;
 use acton_ai::projects::work::coordinator::StartAnswer;
-use acton_ai::projects::work::{ProjectView, Settle, Task, TaskError, TaskNow};
+use acton_ai::projects::work::{
+    CheckCommand, ProjectView, Settle, Task, TaskCheck, TaskError, TaskNow,
+};
 use acton_ai::types::{ChangeId, StartQuestionId};
 use acton_ai::worktrees::Change;
 
@@ -71,6 +73,39 @@ pub enum Order {
         /// The file, as the change names it.
         path: PathBuf,
     },
+    /// Have the work of a task checked once more.
+    Check(u32),
+    /// Have its agent fit a change that clashes to the person's branch.
+    Fit {
+        /// The task.
+        number: u32,
+        /// The change that they looked at.
+        change: ChangeId,
+    },
+    /// Put the change from before that back, or the fitted one again.
+    Swap {
+        /// The task.
+        number: u32,
+        /// The change that they looked at, which goes.
+        change: ChangeId,
+    },
+    /// Say whether a command that the project's file names may check work.
+    AnswerCheck {
+        /// The command and its folder, as the person was shown them.
+        check: CheckCommand,
+        /// Whether it may.
+        agrees: bool,
+    },
+    /// Run a command once in a folder of the project as it is, which the
+    /// person typed or sees.
+    Try {
+        /// The folder, by its whole path.
+        folder: PathBuf,
+        /// The command.
+        command: Arc<str>,
+    },
+    /// Stop a command that is being tried.
+    StopTrying,
     /// Do with a task what the person decided. Its agent is stopped first.
     Settle(u32, Settle),
     /// Answer whether the coordinator may start something.
@@ -91,6 +126,8 @@ pub enum Done {
     Looked(Arc<Change>),
     /// What differs in a file.
     Read(Arc<Differs>),
+    /// What came of a command that was tried.
+    Tried(Box<TaskCheck>),
     /// It was heard. The project's view says what follows.
     Heard,
 }
@@ -157,7 +194,7 @@ impl Count {
     fn adds(&mut self, now: Option<&TaskNow>) {
         match now {
             Some(TaskNow::Asks(_)) => self.ask += 1,
-            Some(TaskNow::Starting | TaskNow::Working) => self.work += 1,
+            Some(TaskNow::Starting | TaskNow::Working | TaskNow::Checking(_)) => self.work += 1,
             _ => {}
         }
     }
@@ -168,6 +205,10 @@ impl Count {
 pub struct TasksView {
     /// The projects that were opened, by the names of their files.
     pub(super) projects: BTreeMap<Arc<str>, ProjectView>,
+    /// The commands that check the work in them.
+    pub(super) checks: BTreeMap<Arc<str>, Arc<[CheckCommand]>>,
+    /// Whether agents' commands run without a sandbox, as the setup says.
+    pub(super) is_unconfined: bool,
     /// What came of the latest orders, the newest last.
     came: Vec<(OrderId, Result<Done, NotDone>)>,
 }
@@ -187,6 +228,19 @@ impl TasksView {
     #[must_use]
     pub fn project(&self, key: &str) -> Option<&ProjectView> {
         self.projects.get(key)
+    }
+
+    /// The commands of a project that the person has to be asked about before
+    /// they check any work.
+    pub fn checks_to_ask_about(&self, key: &str) -> impl Iterator<Item = &CheckCommand> {
+        let checks = self.checks.get(key).into_iter().flat_map(|it| it.iter());
+        checks.filter(|check| check.answer.is_none())
+    }
+
+    /// Whether agents' commands run without a sandbox.
+    #[must_use]
+    pub const fn is_unconfined(&self) -> bool {
+        self.is_unconfined
     }
 
     /// How many tasks of one project need the person.

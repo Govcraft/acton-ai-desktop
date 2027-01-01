@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use acton_ai::projects::work::{Settle, TaskView};
+use acton_ai::projects::work::{Settle, TaskNow, TaskView};
 use acton_ai::worktrees::{Change, ChangedFile, MergeAs};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -31,6 +31,7 @@ use crate::trust::shown::one_line;
 use crate::ui::calls::{change_box, label};
 use crate::ui::check::said;
 use crate::ui::choice::one_of;
+use crate::ui::projects::check_words;
 use crate::ui::projects::words::LINE_MAX;
 use crate::ui::sent;
 use crate::ui::transcript::mark;
@@ -239,6 +240,17 @@ impl Board {
         }
     }
 
+    /// Why the work is not checked once more.
+    pub(super) fn is_not_checked(&mut self, number: u32, why: &NotDone) {
+        let says = words::not_done(why);
+        if let Some(page) = self.has_change(number) {
+            page.trouble = Some(says);
+            self.reveal.rewind();
+        } else {
+            self.tell(says, true);
+        }
+    }
+
     /// What a look at the change found.
     pub(super) fn looked(
         &mut self,
@@ -313,6 +325,9 @@ impl Board {
         let lines = match came {
             Ok(Done::Read(differs)) => Lines::Read(differs),
             Ok(_) => return,
+            // It is no longer what the page shows. That is looked at again
+            // once its agent has answered.
+            Err(_) if page.was_at_work => Lines::Not(change_words::CHANGES_IT.to_owned()),
             Err(why) => Lines::Not(words::not_done(&why)),
         };
         page.lines.insert(path.clone(), lines);
@@ -434,6 +449,16 @@ impl Board {
         if self.change.as_ref().is_some_and(ChangePage::is_open) {
             self.settle(Settle::Close, cx);
         }
+    }
+
+    /// What there is to do about what the page knows.
+    fn asks_again(&self, page: &ChangePage) -> Div {
+        let checks = (!page.was_at_work).then(|| self.checks_again(page.number));
+        h_flex()
+            .flex_wrap()
+            .gap(space::S3)
+            .children(checks.flatten())
+            .child(self.look_again(page))
     }
 
     fn look_again(&self, page: &ChangePage) -> Div {
@@ -564,20 +589,35 @@ impl Board {
                 .children(looking.then(|| said("Looking at what the agent changed…", palette.text)))
                 .children(again.then(|| self.look_again(page)));
         };
-        let at_work = page
-            .was_at_work
-            .then(|| said(change_words::AT_WORK, palette.warn));
+        let now = self.task_now(page.number).map(|view| &view.now);
+        let at_work = match now {
+            Some(TaskNow::Checking(step)) => Some(format!(
+                "{}. Whatever you decide stops that first.",
+                check_words::step(*step)
+            )),
+            _ => page.was_at_work.then(|| change_words::AT_WORK.to_owned()),
+        };
+        let at_work = at_work.map(|says| said(says, palette.warn));
+        let checked = (!page.was_at_work)
+            .then(|| self.check_of(page.number, change, palette))
+            .flatten();
         if change.files.is_empty() {
             let left = change_words::left_out(&change.left_out);
             return body
                 .children(at_work)
-                .child(said(change_words::NOTHING, palette.text))
+                .children(
+                    self.only_in(page.number)
+                        .is_none()
+                        .then(|| said(change_words::NOTHING, palette.text)),
+                )
+                .children(checked)
                 .children(left.map(|line| before_line(line, palette)));
         }
         let before = v_flex()
             .gap(space::S3)
             .children(before.into_iter().map(|line| before_line(line, palette)))
-            .child(self.look_again(page));
+            .children(checked)
+            .child(self.asks_again(page));
         let files = change.files.iter().enumerate();
         let files = files.map(|(nth, file)| self.file(page, nth, file, palette));
         body.children(at_work)
@@ -716,7 +756,8 @@ impl Board {
             .change
             .as_ref()
             .is_some_and(|change| change.files.is_empty());
-        if page.is_gone || is_empty {
+        let only_in = self.only_in(number);
+        if page.is_gone || (is_empty && only_in.is_none()) {
             return Some(
                 h_flex().child(
                     Button::new("change-close")
@@ -736,6 +777,10 @@ impl Board {
             return None;
         }
         Some(match (page.about, &page.change) {
+            // Git alone has what there is to merge.
+            (About::Merge | About::Keep, _) if only_in.is_some() => {
+                h_flex().child(self.turns_to(About::ThrowAway, is_settling))
+            }
             (About::Merge, Some(change)) => {
                 self.merges(page, change, is_open, is_settling, palette, cx)
             }
@@ -765,6 +810,7 @@ impl Board {
                         page.look_failed
                             .then(|| said(change_words::UNSEEN, palette.warn)),
                     )
+                    .children(only_in.map(|commit| said(check_words::loses(commit), palette.bad)))
                     .child(said(change_words::THROWN_AWAY, palette.warn))
                     .children(keeps_it.map(|says| said(says, palette.warn)))
                     .child(self.answers(throws, is_settling))
@@ -847,7 +893,10 @@ impl Board {
                 .child(
                     Button::new("change-merge")
                         .label(merge)
-                        .primary()
+                        .map(|button| match self.may_be_right(number) {
+                            true => button.primary(),
+                            false => button.outline(),
+                        })
                         .small()
                         .disabled(!is_open || onto.is_none() || says_nothing)
                         .on_click(self.does(|this, _, cx| this.merge(cx))),
@@ -856,7 +905,7 @@ impl Board {
                 .child(self.turns_to(About::ThrowAway, is_settling))
                 .children(self.can_begin_from(number).then(|| {
                     Button::new("change-check")
-                        .label("Have it checked…")
+                        .label("New task from it…")
                         .tooltip("Hand out a task that begins with this change")
                         .outline()
                         .small()
@@ -919,7 +968,7 @@ impl Board {
 }
 
 /// How something bears on a merge, with its mark.
-fn before_line((bears, says): (Bears, String), palette: Palette) -> Div {
+pub(super) fn before_line((bears, says): (Bears, String), palette: Palette) -> Div {
     let (color, is_full) = match bears {
         Bears::Well => (palette.ok, true),
         Bears::Know => (palette.warn, true),

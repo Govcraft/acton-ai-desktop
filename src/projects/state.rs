@@ -7,6 +7,7 @@ use std::sync::Arc;
 use acton_ai::agreements::FileShown;
 use acton_ai::projects::{FoundProject, ProjectChangeError, ProjectList, SaveProjectTo};
 
+use super::draft::Typing;
 use super::id::ChangeId;
 
 /// How many outcomes stay to be read. A window asks for one change at a
@@ -22,6 +23,10 @@ pub enum Change {
         to: SaveProjectTo,
         /// All of the file's text.
         text: Arc<str>,
+        /// What the person saw while they typed it, when they typed the whole
+        /// text or a form: who typed a command that checks the tasks' work
+        /// agreed to it. `None` where nothing in it counts for that.
+        agrees: Option<Arc<Typing>>,
     },
     /// Delete the file, as the person was shown it.
     Remove(FileShown),
@@ -30,8 +35,9 @@ pub enum Change {
 /// What came of a change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The file says this now.
-    Saved(Box<FoundProject>),
+    /// The file says this now. The words say why it isn't kept that the
+    /// person agreed to a command in it, where it is not.
+    Saved(Box<FoundProject>, Option<Arc<str>>),
     /// The file is gone.
     Removed,
     /// Nothing was changed.

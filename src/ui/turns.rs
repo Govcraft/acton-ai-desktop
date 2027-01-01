@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use acton_ai::projects::work::TasksReported;
+use acton_ai::session::row::AskedBy;
 use acton_ai::shell::MARK;
 use acton_ai::skills::SkillsTold;
 use acton_ai::types::ProposalId;
@@ -149,6 +150,14 @@ impl Turn {
         let question = self.question.as_ref();
         self.reported().is_some()
             && question.is_none_or(|row| row.text.is_empty() && row.attached.says() == 0)
+    }
+
+    /// Whether the person's own words began it, and not news of tasks or what
+    /// a project's check said.
+    #[must_use]
+    pub fn is_the_persons(&self) -> bool {
+        let question = self.question.as_ref();
+        !self.is_for_news() && question.is_none_or(|row| row.by == AskedBy::ThePerson)
     }
 
     /// What else this turn's question went to the model without.

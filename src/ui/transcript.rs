@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use acton_ai::approval::make_safe;
 use acton_ai::plain_math;
+use acton_ai::session::row::AskedBy;
 use acton_ai::tools::{HowRead, Source};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewStyle};
@@ -35,6 +36,7 @@ use super::press::Press;
 use super::proposal;
 use super::remembered;
 use super::reported;
+use super::scrolls;
 use super::sent;
 use super::skills;
 use super::turns::{self, Answer, Turn};
@@ -83,11 +85,13 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                     turn.command()
                         .map(|command| own_command::command(command, palette)),
                 )
-                .children(
-                    turn.question
-                        .as_ref()
-                        .and_then(|row| question(&row.text, palette)),
-                )
+                .children(turn.question.as_ref().and_then(|row| match row.by {
+                    AskedBy::TheirCheck => Some(told("SENT BACK BY THE CHECK", row, palette)),
+                    AskedBy::TheirBranch => {
+                        Some(told("ASKED TO FIT ITS CHANGE TO YOUR BRANCH", row, palette))
+                    }
+                    _ => question(&row.text, palette),
+                }))
                 .children(
                     turn.question
                         .as_ref()
@@ -128,7 +132,7 @@ pub fn turn(turn: &Turn, with_margin: bool, tooling: &Tooling, palette: Palette)
                 .children(
                     turn.retry
                         // Nobody asked what began for news of tasks alone.
-                        .filter(|retry| *retry == Retry::TryAgain || !turn.is_for_news())
+                        .filter(|retry| *retry == Retry::TryAgain || turn.is_the_persons())
                         .map(|retry| again(retry, turn, tooling)),
                 ),
         )
@@ -238,6 +242,23 @@ fn header(turn: &Turn, tooling: &Tooling, palette: Palette) -> Div {
                 .as_ref()
                 .and_then(|row| back::button(&row.id, turn.number, tooling)),
         )
+}
+
+/// What an agent was told that the person did not write, under what it is.
+fn told(what: &'static str, row: &Row, palette: Palette) -> Div {
+    let text = div()
+        .typeset(Type::SMALL)
+        .text_color(palette.mute)
+        .child(SharedString::from(Arc::clone(&row.text)));
+    v_flex()
+        .pl(size::INDENT)
+        .gap(space::S2)
+        .child(calls::label(what, palette))
+        .child(scrolls::short(
+            SharedString::from(format!("told-{}", row.id)),
+            size::QUESTION,
+            text,
+        ))
 }
 
 /// What the person asked, or said while the model worked, behind the

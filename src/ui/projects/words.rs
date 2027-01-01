@@ -125,10 +125,19 @@ pub fn sure(found: &str, home: Option<&Path>, path: &Path) -> String {
     )
 }
 
+/// That a project was saved, and that it isn't kept that the person agreed to
+/// the command in it.
+pub fn not_agreed(name: &str, why: &str) -> String {
+    format!(
+        "Saved {name}. That you agreed to its command could not be kept, so its page asks you. {}",
+        sentence(why)
+    )
+}
+
 /// Why nothing came of a change, or `None` when it was made.
 pub fn went_wrong(outcome: &Outcome) -> Option<String> {
     match outcome {
-        Outcome::Saved(_) | Outcome::Removed => None,
+        Outcome::Saved(..) | Outcome::Removed => None,
         Outcome::NotChanged(ProjectChangeError::ChangedSince { .. }) => {
             Some("Not done: the file was changed outside the app in the meantime.".to_owned())
         }

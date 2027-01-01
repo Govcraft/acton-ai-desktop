@@ -19,6 +19,7 @@ use acton_ai::providers::ProviderLocation;
 use acton_ai::record::{ContextAt, HistoryRoom, SetupNews};
 use acton_ai::session::choices::ChatSettings;
 use acton_ai::session::note::{Agents, AnsweredBy, Bill, Dollars, TokenCap, TurnSources};
+use acton_ai::session::row::AskedBy;
 use acton_ai::session::view::{Leaving, Without};
 use acton_ai::skills::{SkillsTold, StartedSkill};
 use acton_ai::types::{ConversationId, TurnId};
@@ -66,6 +67,7 @@ impl Row {
             id: EntryId::new(),
             role,
             text: Arc::from(text),
+            by: AskedBy::ThePerson,
             tools: Arc::default(),
             for_agents: Arc::default(),
             sources: Arc::default(),
@@ -191,6 +193,9 @@ pub struct Row {
     pub role: Role,
     /// The text, as Markdown for an answer. Of a command, the command.
     pub text: Arc<str>,
+    /// Who asked a question. Not each one is the person's: a project's check
+    /// sends an agent back to work with one.
+    pub by: AskedBy,
     /// The tools an answer called, in the order it called them. Each one
     /// says where in the text it was called.
     pub tools: Arc<[ToolCall]>,

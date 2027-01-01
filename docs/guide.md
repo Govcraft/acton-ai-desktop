@@ -616,6 +616,16 @@ You can also hand out a task yourself. Open a project and press **New task**. Sa
 - When somebody deletes a worktree, the task says so. If only its files are gone, they come back as the app last saw them, and what the agent changed after that is lost. If the record of it in the repository is gone too, all of it is lost. The chat can still be read.
 - The tasks and their chats are in `acton-ai/tasks` in your data folder, and the worktrees beside them. These chats are not in the list of chats, neither here nor in the `acton-ai` command.
 
+##### Checking the work
+
+A project can have a command that says whether a task's work is right, such as its tests, and a second agent that looks at it. Both are in the project's form.
+
+- **Check the work** holds the command. It runs in the task's own folder each time the agent has answered and has changed files, and passes when it ends with 0. With several folders it can be the same in each, or **One for each folder**. **Try it now** runs it once in your own folder as it is and shows what it printed, so you see that it works before a task depends on it. What it writes there stays.
+- **When it fails, the app finds out why first.** It runs the command once more without the agent's change. Where it fails then too, the change is not the reason: the page says so, and nobody is sent back to work. Otherwise the agent is told what the command printed and works on, twice unless you choose otherwise. After that the task waits for you.
+- **Who else looks at the work** names another agent. It reads the change after the command has passed, can change nothing, and says whether the work is right and why. Give it another model than the one that did the work. What it uses counts for the limits of the task and the project, and the page shows it apart.
+- **See the change** says what came of it, under **Before you decide**: who says that the work is right, what the command printed, and whether the files have changed since. **Check it again** runs all of it once more. A check decides nothing. You can merge a change whose check failed.
+- **A command that you did not type waits for your yes.** A project's file can come from somewhere else, so its page shows the whole command, the folder and whether it runs in a sandbox. Until you press **Use it**, tasks are not checked with it. You are asked again when it changes.
+
 ##### A project with several folders
 
 An app and its website, or a library and what uses it, can be one project. Each task then works in one of the folders, and its page and the list say which.
@@ -631,7 +641,7 @@ An app and its website, or a library and what uses it, can be one project. Each 
 
 What an agent changed in its worktree is seen by no other task until you merge it. To have it checked, or to build on it, hand out a task that begins with it.
 
-- **Have it checked…**, beside what you can do with a change, opens **New task** with that change picked. So does picking a task under **It begins with** in the form. The coordinator can do the same when one agent is to check what another wrote.
+- **New task from it…**, beside what you can do with a change, opens **New task** with that change picked. So does picking a task under **It begins with** in the form. The coordinator can do the same when one agent is to check what another wrote.
 - The new task works in a copy of the other's files. Nothing it does shows in the other's worktree.
 - **Changes are merged in their order.** When the second one changed files too, the page says to decide about the first before it. If you keep or throw away the first, the second still has that work, and its page says that merging it brings both.
 - When the first one changed after the second began, the page of the second says so.
